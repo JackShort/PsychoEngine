@@ -81,16 +81,15 @@ pub struct Maps{
 }
 pub fn texture_edge(settings:&Value)->Result<u32>{
     let edge=settings.int("textureEdge",512)?;
-    ensure!(matches!(edge,512|1024|2048|4096),"textureEdge must be 512, 1024, 2048 or 4096");
+    ensure!(matches!(edge,512|1024|2048|4096|8192),"textureEdge must be 512, 1024, 2048, 4096 or 8192");
     Ok(edge)
 }
-/// A virtual source is cut into tiles that stream by camera demand. 4096
-/// always streams this way, `virtual:true` also takes 1024 and 2048. A
-/// blended material keeps the whole-pyramid path, at most 2048, because
-/// transparent surfaces ask for no tiles. A cutout streams.
-pub fn virtual_edge(settings:&Value,cap:u32,limit:u32,flags:u32)->Option<u32>{
-    let blended=flags&material::ALPHA!=0&&flags&material::CUTOUT==0;
-    if blended||!(cap==4096||settings.flag("virtual")){return None}
+/// A virtual source is cut into tiles that stream by camera demand. 4096 and
+/// 8192 always stream this way, `virtual:true` also takes 1024 and 2048.
+/// Alpha-blended surfaces stream through the same tile cache (driven by CPU
+/// screen-coverage demand) so 4K/8K translucent materials add zero new bindings.
+pub fn virtual_edge(settings:&Value,cap:u32,limit:u32,_flags:u32)->Option<u32>{
+    if !(cap>=4096||settings.flag("virtual")){return None}
     material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|edge|*edge<=limit.min(cap))
 }
 impl Maps{
@@ -281,16 +280,17 @@ pub fn maps(files:&BTreeMap<String,Vec<u8>>,a:&Value)->Result<Maps>{
 /// A surface name owns its slot until explicitly moved. New automatic
 /// bindings are visual-only, even when the first free slot is a terrain role.
 pub fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
+    let invalid_slot=material::MAX_LAYERS as u32;
     let used=p.assets.iter().filter(|(id,a)|a.format=="surface"&&*id!=key)
-        .map(|(_,a)|a.settings.int("slot",255)).collect::<Result<BTreeSet<_>>>()?;
+        .map(|(_,a)|a.settings.int("slot",invalid_slot)).collect::<Result<BTreeSet<_>>>()?;
     let old=p.assets.get(key).filter(|a|a.format=="surface");
     if let (Some(a),Some(b))=(request.get("slot"),settings.get("slot")){
         ensure!(a==b,"conflicting slot and settings.slot");
     }
     let auto=request.get("slot").is_none()&&settings.get("slot").is_none();
     let slot=if !auto{
-        request.int("slot",settings.int("slot",255)?)?
-    }else if let Some(prev)=old{prev.settings.int("slot",255)?}else{
+        request.int("slot",settings.int("slot",invalid_slot)?)?
+    }else if let Some(prev)=old{prev.settings.int("slot",invalid_slot)?}else{
         (0..material::MAX_LAYERS as u32).find(|i|!used.contains(i)).context("all named surface slots are occupied")?
     };
     ensure!(slot<material::MAX_LAYERS as u32&&!used.contains(&slot),"missing, invalid or duplicate material slot {slot}");
@@ -410,7 +410,7 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
     for (k,a)in &p.assets{
         if a.format!="surface"{continue}
         let data=assets::bytes(root,a)?;
-        let slot=a.settings.int("slot",255)?;let flags=a.settings.int("flags",0)?;
+        let slot=a.settings.int("slot",material::MAX_LAYERS as u32)?;let flags=a.settings.int("flags",0)?;
         ensure!(occupied.insert(slot),"duplicate texture slot {slot}");
         let stream=material::parse(&data).map_err(anyhow::Error::msg)?;
         let detail_edge=material::detail::stack(&stream).map_err(anyhow::Error::msg)?;
@@ -442,4 +442,38 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
     index.materials.sort_by_key(|m|m.slot);
     material::detail::Layout::new(&index.materials).map_err(anyhow::Error::msg)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_edge_and_alpha_blended_virtual_routing_support_4k_and_8k() {
+        for edge in [512u32, 1024, 2048, 4096, 8192] {
+            assert_eq!(texture_edge(&json!({"textureEdge": edge})).unwrap(), edge);
+        }
+        assert!(texture_edge(&json!({"textureEdge": 16384})).is_err());
+
+        // Alpha-blended (ALPHA without CUTOUT) routes through virtual tiles at 4096 and 8192.
+        let blended = material::ALPHA | material::MODEL;
+        assert_eq!(virtual_edge(&json!({}), 4096, 4096, blended), Some(4096));
+        assert_eq!(virtual_edge(&json!({}), 8192, 8192, blended), Some(8192));
+        assert_eq!(virtual_edge(&json!({}), 8192, 4096, blended), Some(4096));
+        assert_eq!(virtual_edge(&json!({"virtual": true}), 2048, 2048, blended), Some(2048));
+        // Without virtual:true, 1024/2048 stay on the whole-pyramid detail arrays.
+        assert_eq!(virtual_edge(&json!({}), 2048, 4096, blended), None);
+
+        // Encoding an alpha-blended virtual surface emits valid MVP1 pages alongside MAT1 fallback.
+        let img = RgbaImage::from_fn(1024, 1024, |x, y| {
+            image::Rgba([(x & 255) as u8, (y & 255) as u8, 128, ((x + y) & 255) as u8])
+        });
+        let maps = Maps { color: Some(img), ..Default::default() };
+        let encoded = maps.encode(500, blended, &json!({"textureEdge": 4096})).unwrap();
+        let tiles = material::parse(&encoded).unwrap();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].slot, 500);
+        let pages = material::tiled::stream_pages(&encoded).unwrap();
+        assert_eq!(material::tiled::check_pages(&pages, blended).unwrap(), Some(1024));
+    }
 }

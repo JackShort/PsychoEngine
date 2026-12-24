@@ -308,6 +308,12 @@ fn cloud_height_profile(h: f32, ctype: f32, top_mod: f32, anvil: f32) -> f32 {
     return prof;
 }
 
+// What the origin of a streamed world adds to a coordinate of the pattern, in tiles of `size` metres
+// and without the whole ones. Taken off last, it changes no bit in a world that never moved.
+fn cloud_moved(size: f32) -> vec2f {
+    return fract(f.origin.xz / size);
+}
+
 fn cloud_wind_offset() -> vec2f {
     return f.cloud_motion.xy * f.weather.x * f.eye.w;
 }
@@ -329,7 +335,7 @@ fn cloud_density_sample(p: vec3f, alt: f32, dist: f32, high_detail: bool) -> f32
     let shear_vec = f.cloud_motion.xy * (clamp(thick * 0.045, 25.0, 220.0) * h);
     let wxz = pxz - drift + shear_vec;
     let weather_tile = clamp(thick * 6.5, 8000.0, 32000.0);
-    let w_tex = textureSampleLevel(cloud_weather_tex, sky_sampler, wxz / weather_tile, 0.0);
+    let w_tex = textureSampleLevel(cloud_weather_tex, sky_sampler, wxz / weather_tile - cloud_moved(weather_tile), 0.0);
     let local_type = sat(f.cloud_shape.y * (0.62 + 0.72 * w_tex.g));
     let anvil = f.cloud_shape.w;
     let h_prof = cloud_height_profile(h, local_type, w_tex.b, anvil);
@@ -348,7 +354,8 @@ fn cloud_density_sample(p: vec3f, alt: f32, dist: f32, high_detail: bool) -> f32
     let shape_scale = clamp(thick * 1.85, 1800.0, 12000.0);
     let boil = f.eye.w * f.cloud_motion.z * 7.5;
     let base_uvw = vec3f(wxz.x, alt - boil, wxz.y) / shape_scale;
-    let base_n = textureSampleLevel(cloud_shape_tex, sky_sampler, base_uvw, 0.0);
+    let moved = cloud_moved(shape_scale);
+    let base_n = textureSampleLevel(cloud_shape_tex, sky_sampler, base_uvw - vec3f(moved.x, 0.0, moved.y), 0.0);
     let low_fbm = base_n.g * 0.625 + base_n.b * 0.25 + base_n.a * 0.125;
     let base_shape = cloud_remap_sat(base_n.r, (1.0 - low_fbm) * 0.32, 1.0);
     let shaped = base_shape * h_prof;
@@ -362,9 +369,11 @@ fn cloud_density_sample(p: vec3f, alt: f32, dist: f32, high_detail: bool) -> f32
     if high_detail && lod_w > 0.02 && (f.cloud_detail.x > 0.001 || f.cloud_detail.z > 0.001) {
         let detail_scale = shape_scale * 0.165;
         let det_uvw = vec3f(wxz.x, alt - boil * 1.35, wxz.y) / detail_scale;
-        let curl_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw * 0.5, 0.0);
+        let half_moved = cloud_moved(detail_scale * 2.0);
+        let det_moved = vec3f(half_moved.x, 0.0, half_moved.y);
+        let curl_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw * 0.5 - det_moved, 0.0);
         let curl_xy = (curl_tap.ba * 2.0 - 1.0) * (f.cloud_detail.z * mix(0.28, 0.95, h) * 0.16);
-        let det_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw + vec3f(curl_xy.x, 0.0, curl_xy.y), 0.0);
+        let det_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw + vec3f(curl_xy.x, 0.0, curl_xy.y) - det_moved * 2.0, 0.0);
         let high_fbm = det_tap.r * 0.65 + det_tap.g * 0.35;
         // Wispy bases transitioning to billowing cauliflower crowns at higher h.
         let det_mod = mix(high_fbm, 1.0 - high_fbm, sat(h * 4.5));
@@ -430,8 +439,9 @@ fn cloud_eval_cirrus(eye: vec3f, ray: vec3f, alt_eye: f32, near_t: f32, t_limit:
     let drift = cloud_wind_offset() * 1.55;
     let uv0 = (pxz - drift) / 52000.0;
     let uv1 = (vec2f(pxz.x * 0.82 - pxz.y * 0.57, pxz.x * 0.57 + pxz.y * 0.82) - drift * 1.25) / 23000.0;
-    let w0 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv0, 0.0).a;
-    let w1 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv1, 0.0).a;
+    let turned = vec2f(f.origin.x * 0.82 - f.origin.z * 0.57, f.origin.x * 0.57 + f.origin.z * 0.82);
+    let w0 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv0 - cloud_moved(52000.0), 0.0).a;
+    let w1 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv1 - fract(turned / 23000.0), 0.0).a;
     let wisp = sat(w0 * 0.64 + w1 * 0.42 - 0.06);
     let thr = mix(0.84, 0.22, cirrus_cov);
     let dens = smoothstep(thr, min(0.99, thr + 0.36), wisp) * cirrus_cov;

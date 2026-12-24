@@ -456,10 +456,7 @@ impl Binding {
 }
 impl Pipelines {
     pub fn new(d: &Device) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("cloth wrap"),
-            source: w::ShaderSource::Wgsl(WGSL.into()),
-        });
+        let module = gpu::module(d, "cloth wrap", WGSL.into());
         let entry = |binding, ty, has_dynamic_offset, size| w::BindGroupLayoutEntry {
             binding,
             visibility: w::ShaderStages::COMPUTE,
@@ -483,16 +480,7 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry| {
-            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let make = |entry| super::pipeline(d, &module, entry, &pipeline_layout);
         let align = d.limits().min_uniform_buffer_offset_alignment.max(size_of::<Params>() as u32);
         Self { normals: make("wrap_normals"), vertices: make("wrap_vertices"), layout, align }
     }
@@ -577,7 +565,7 @@ impl Surface {
         Self { wrap, base_vertex, offset, now: 0, before: None, submitted: false, epoch: 0, binding: None }
     }
     pub fn bank(&self) -> u32 {
-        self.wrap.len() as u32 * BYTES
+        (self.wrap.len() as u32).saturating_mul(BYTES)
     }
     pub fn begin_frame(&mut self) {
         self.submitted = false;

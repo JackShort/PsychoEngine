@@ -1,9 +1,14 @@
 // Two rows a particle: local position and life, then velocity and foam.
 // Life 0 is a free slot. Two regions sharing the pool take half each.
 struct Slot {r:u32,index:u32,room:u32,ok:bool}
+fn poolTotal() -> u32 {
+    let configured=u32(max(spec[79].y,spec[159].y));
+    let full=select(131072u,configured,configured>0u);
+    return select(full,max(256u,full/4u),spare()==1u);
+}
 fn poolRoom() -> u32 {
     let share=max(1u,u32(max(spec[1].w,spec[81].w)));
-    return select(131072u,32768u,spare()==1u)/share;
+    return poolTotal()/share;
 }
 fn slotOf(i:u32) -> Slot {
     let room=poolRoom();

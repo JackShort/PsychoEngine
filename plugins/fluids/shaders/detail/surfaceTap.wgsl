@@ -5,7 +5,7 @@ fn surfaceAt(g:Grid,x:vec3f) -> f32 {
     let a=min(u32(q.z),n.z-2u);
     let k=a/4u;
     let lane=a&3u;
-    let inv=vec2f(1./1024.,1./640.);
+    let inv=1./vec2f(textureDimensions(sheet));
     let base=vec2f(vec2u((k%g.columns)*n.x,g.row+(k/g.columns)*n.y));
     let s=textureSampleLevel(sheet,linearClamp,(base+q.xy+.5)*inv,0.);
     var hi=s[min(3u,lane+1u)];

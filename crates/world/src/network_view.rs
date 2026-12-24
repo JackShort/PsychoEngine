@@ -1332,8 +1332,8 @@ pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
         if has_sdk_data {
             let sdk = next_play.sdk.get_or_insert_with(|| crate::sdk::Storage {
                 version: 1,
-                members: BTreeMap::new(),
-                generations: BTreeMap::new(),
+                members: Default::default(),
+                generations: Default::default(),
                 timers: BTreeMap::new(),
                 queue: Vec::new(),
                 streams: BTreeMap::new(),
@@ -1365,8 +1365,8 @@ pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
     if !subtree.timers.is_empty() {
         let sdk = next_play.sdk.get_or_insert_with(|| crate::sdk::Storage {
             version: 1,
-            members: BTreeMap::new(),
-            generations: BTreeMap::new(),
+            members: Default::default(),
+            generations: Default::default(),
             timers: BTreeMap::new(),
             queue: Vec::new(),
             streams: BTreeMap::new(),

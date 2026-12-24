@@ -909,12 +909,20 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
         "expected volumetric fish forward progress, got {fish_pos:?}"
     );
 
-    // A room below a landscape with a hole: its floor is walkable beside the
-    // hole as well, not the ground above it.
+    // A lower 3D room on a Void baseline with static floor and ceiling slabs:
+    // its floor is walkable via the nav floor rather than any legacy heightfield.
     let mut p = flat_project(Some(json!({})));
-    p.game.terrain.as_mut().unwrap().landscape = Some(
-        serde_json::from_value(json!({"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]})).unwrap(),
-    );
+    p.game.terrain.as_mut().unwrap().form = world::Landform::Void;
+    for (id, y) in [("lower_floor", -3.65), ("upper_slab", 0.0)] {
+        p.scene.entities.push(serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "components": {
+                "Transform": {"translation": [5.0, y, 0.0]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [12.0, 0.25, 12.0]}}
+            }
+        })).unwrap());
+    }
     add_walker(&mut p, "walker", [9.0, -3.1, 0.0], json!({"id": 1, "group": 1}), false, false);
     let stage = Stage::from_project(&p);
     let mut physics = build_physics(&p);
@@ -934,9 +942,9 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
     let at = state.members[1].pos;
     assert!(at[0] < 1.0, "stuck in the room at {at:?}");
 
-    // On a deck 3 m above the ground, and over deep water, the deck is the floor.
-    p.game.terrain.as_mut().unwrap().landscape = None;
-    p.scene.entities.retain(|e| e.id != "walker");
+    // On a deck 3 m above flat ground, the deck is the floor.
+    p.game.terrain.as_mut().unwrap().form = world::Landform::Flat;
+    p.scene.entities.retain(|e| e.id != "walker" && e.id != "lower_floor" && e.id != "upper_slab");
     add_walker(&mut p, "walker", [4.0, 3.3, 0.0], json!({"id": 1, "group": 1}), false, false);
     let stage = Stage::from_project(&p);
     let mut physics = build_physics(&p);
@@ -1445,6 +1453,165 @@ fn dynamic_budgets_exceed_legacy_384k_cap_and_snapshot_cleanly() {
     assert_eq!(restored.groups[40].active, 1);
 }
 
+#[test]
+fn lifted_caps_members_over_4096_groups_over_64_streams_over_16_obstacles_over_256() {
+    // 1. Explicit large budgets exceeding all legacy ceilings (>4096 members, >64 groups, >16 streams, >256 obstacles).
+    let mut groups_cfg = Vec::new();
+    for g in 1..=80u32 {
+        groups_cfg.push(json!({"group": g, "style": 2, "tint": [0.2, 0.5, 0.8]}));
+    }
+    let mut streams_cfg = Vec::new();
+    for s in 1..=20u32 {
+        streams_cfg.push(json!({
+            "stream": s,
+            "count": 12,
+            "columns": 4,
+            "origin": [(s as f32) * 8.0, 0.0, 0.0],
+            "direction": [0.0, 0.0, 1.0],
+            "distance": 24.0
+        }));
+    }
+    let mut p = flat_project(Some(json!({
+        "active": true,
+        "budgets": {
+            "maxMembers": 8192,
+            "maxGroups": 128,
+            "maxStreams": 32,
+            "maxObstacles": 512,
+            "maxLogical": 50_000,
+            "maxAmbient": 100_000,
+            "maxNodes": 8192,
+            "maxEdges": 32_768,
+            "maxFields": 64,
+            "maxPoints": 256
+        },
+        "groups": groups_cfg,
+        "streams": streams_cfg
+    })));
+    add_walker(
+        &mut p,
+        "hero_5000",
+        [0.0, 0.9, 0.0],
+        json!({"id": 5000, "group": 80}),
+        false,
+        false,
+    );
+    add_walker(
+        &mut p,
+        "hero_5001",
+        [2.0, 0.9, 0.0],
+        json!({"id": 5001, "group": 80}),
+        false,
+        false,
+    );
+    for o in 0..300u32 {
+        let x = ((o % 20) as f32) * 3.0 + 40.0;
+        let z = ((o / 20) as f32) * 3.0 + 40.0;
+        add_obstacle(&mut p, &format!("obs_{o}"), [x, 0.5, z], [0.4, 0.5, 0.4], 0.2);
+    }
+
+    assert!(
+        CrowdsPlugin.validate_project(&p).is_empty(),
+        "lifted budgets should validate cleanly without issues"
+    );
+
+    let stage = Stage::from_project(&p);
+    let mut physics = build_physics(&p);
+    let mut poses = build_poses(&p);
+    let mut state = init_state(&p, 73);
+    let other = BTreeMap::new();
+    let reg = PluginRegistry::new();
+
+    assert_eq!(state.max_members, 8192);
+    assert_eq!(state.max_groups, 128);
+    assert_eq!(state.district.max_streams, 32);
+    assert_eq!(state.district.active_stream_count(), 20);
+    assert_eq!(state.obstacles.len(), 300);
+    assert_eq!(state.ids, vec![5000, 5001]);
+
+    // Move group 80 (exceeding old 64-group cap) and step simulation.
+    let ack = run_cmd(
+        &mut state,
+        1,
+        &stage,
+        &mut physics,
+        &mut poses,
+        "move",
+        json!({"group": 80, "destination": [0.0, 0.9, 10.0]}),
+    );
+    assert_eq!(ack["accepted"], true);
+
+    for tick in 1..=10 {
+        step_full(&mut state, tick, &stage, &mut physics, &mut poses, &other, &reg);
+    }
+
+    // Dynamic GPU district buffer packs all 20 streams (beyond legacy GPU_STREAMS = 8).
+    assert_eq!(state.gpu_district[0][3], 20.0);
+    assert_eq!(state.gpu_district.len(), 8 + 20 * 5 + 20 * 12);
+
+    let tr = run_query(&state, 10, &stage, &physics, &poses, "trace", json!({"id": 5000}));
+    assert_eq!(tr["id"], 5000);
+    assert_eq!(tr["group"], 80);
+    assert!(tr["position"][2].as_f64().unwrap() > 0.0);
+
+    let ped20 = run_query(
+        &state,
+        10,
+        &stage,
+        &physics,
+        &poses,
+        "pedestrians",
+        json!({"stream": 20}),
+    );
+    let active_ids = ped20["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v.as_u64().unwrap_or(0) != 0)
+        .count();
+    assert_eq!(active_ids, 12);
+    assert!(ped20["positions"][0][2].as_f64().unwrap() > 0.0);
+
+    // Snapshot/restore round-trip preserves all 20 streams, 300 obstacles, group 80, and member 5000.
+    let snap = state.snapshot();
+    let mut restored = init_state(&p, 73);
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+    assert_eq!(restored.district.active_stream_count(), 20);
+    assert_eq!(restored.obstacles.len(), 300);
+    assert_eq!(restored.groups[80].active, 1);
+
+    // 2. Auto-grow budgets without explicit `budgets` block in config.
+    let mut auto_p = flat_project(Some(json!({
+        "active": true,
+        "groups": groups_cfg,
+        "streams": streams_cfg
+    })));
+    add_walker(
+        &mut auto_p,
+        "auto_5000",
+        [0.0, 0.9, 0.0],
+        json!({"id": 5000, "group": 80}),
+        false,
+        false,
+    );
+    for o in 0..300u32 {
+        let x = ((o % 20) as f32) * 3.0 + 40.0;
+        let z = ((o / 20) as f32) * 3.0 + 40.0;
+        add_obstacle(&mut auto_p, &format!("auto_obs_{o}"), [x, 0.5, z], [0.4, 0.5, 0.4], 0.2);
+    }
+    assert!(
+        CrowdsPlugin.validate_project(&auto_p).is_empty(),
+        "auto-grow budgets should accept >4096 member id, >64 groups, >16 streams, >256 obstacles"
+    );
+    let auto_state = init_state(&auto_p, 73);
+    assert!(auto_state.max_members >= 5000);
+    assert!(auto_state.max_groups >= 80);
+    assert!(auto_state.district.max_streams >= 20);
+    assert_eq!(auto_state.district.active_stream_count(), 20);
+    assert_eq!(auto_state.obstacles.len(), 300);
+}
+
 // ============================================================================
 // 9. Psychoscript Schema & TypeScript Declarations
 // ============================================================================
@@ -1537,11 +1704,18 @@ fn author_plugin_cooker_all_presets_edit_validate_and_patch_op() {
     assert_eq!(edited["valid"], true);
     assert_eq!(edited["source"]["groups"][0]["count"], 6);
 
-    // Invalid edits and overlapping footprints are rejected cleanly.
+    // Lifted caps allow > 256 group members in cooker recipes, while invalid edits and overlapping footprints fail cleanly.
+    let expanded = cook_handle(
+        "edit",
+        &json!({"preset": "walkers", "changes": [{"op": "replace", "path": "/groups/0/count", "value": 300}]}),
+    )
+    .unwrap();
+    assert_eq!(expanded["valid"], true);
+    assert_eq!(expanded["source"]["groups"][0]["count"], 300);
     assert!(
         cook_handle(
             "edit",
-            &json!({"preset": "walkers", "changes": [{"op": "replace", "path": "/groups/0/count", "value": 257}]})
+            &json!({"preset": "walkers", "changes": [{"op": "replace", "path": "/groups/0/count", "value": -1}]})
         )
         .is_err()
     );

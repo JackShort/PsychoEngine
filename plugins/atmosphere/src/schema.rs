@@ -13,16 +13,20 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use world::{Issue, Project, Result};
 
-pub const CAP: usize = 8;
+pub const CAP: usize = world::budgets::SAFE_MAX_COUNT;
 pub const U24: u32 = 16_777_215;
-pub const MAX_GRID_CELLS: u32 = 256;
+pub const MAX_GRID_AXIS: u32 = 256;
+pub const MAX_GRID_CELLS: u32 = 1_048_576;
+/// Minimum/initial GPU `storm` storage buffer row count (`256 × vec4f` = 4 KiB).
+/// Grows dynamically whenever a scene has > 8 regions, clouds, surfaces, or strikes.
 pub const STORM_ROWS: usize = 256;
 pub const STORM_GPU_BYTES: u64 = (STORM_ROWS as u64) * 16;
 pub const TRAVEL_STRIDE: usize = 16;
 pub const TRAVEL_LIFE: u32 = 45;
-pub const TRAVEL_ROWS: usize = (CAP + 1) * TRAVEL_STRIDE;
+/// Minimum/initial GPU `stormTravel` row count (`(8 + 1) × 16 = 144`).
+/// Grows dynamically whenever a scene has > 8 local regions.
+pub const TRAVEL_ROWS: usize = 9 * TRAVEL_STRIDE;
 pub const TRAVEL_GPU_BYTES: u64 = (TRAVEL_ROWS as u64) * 16;
-pub const CLIMATE_GRID_WORDS: usize = 12 + (MAX_GRID_CELLS as usize) * 8;
 pub const UNSUPPORTED_FIELD_V1_BITS: u32 = 31;
 
 /// Packet group indices matching the GPU `storm` buffer layout.
@@ -989,8 +993,10 @@ impl AtmosphereConfig {
         }
         let mut total = 1u32;
         for i in 0..3 {
-            if !(1..=8).contains(&self.resolution[i]) {
-                return Err("atmosphere.resolution components must be within [1, 8]".into());
+            if !(1..=MAX_GRID_AXIS).contains(&self.resolution[i]) {
+                return Err(format!(
+                    "atmosphere.resolution components must be within [1, {MAX_GRID_AXIS}]"
+                ));
             }
             total = total.saturating_mul(self.resolution[i]);
             let lo = self.center[i] - self.span[i] * 0.5;

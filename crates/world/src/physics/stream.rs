@@ -49,7 +49,6 @@ impl Physics {
             }
         }
         self.0.broad.invalidate();
-        self.0.step_cache.invalidate_all();
         Ok(())
     }
     /// Remove a batch of bodies in a single pass over events and remaining bodies.
@@ -99,7 +98,6 @@ impl Physics {
             }
         }
         self.0.broad.invalidate();
-        self.0.step_cache.invalidate_all();
         Ok(())
     }
     /// Express every stored point in a frame whose origin moved by `-delta`.
@@ -134,7 +132,6 @@ impl Physics {
             }
         }
         self.0.broad.shift_origin(vec(delta));
-        self.0.step_cache.on_shift();
         Ok(())
     }
 }

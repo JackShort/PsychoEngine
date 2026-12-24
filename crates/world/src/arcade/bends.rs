@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 /// Volumes a level can hold at once, authored and scripted together, and the
 /// rows the renderer draws. One more is an error. Volumes that were removed
 /// and are still easing out share the rows left over, most pressed first.
-pub const MAX_BENDS: usize = 8;
+pub const MAX_BENDS: usize = 64;
 const DT: f32 = 1. / 60.;
 
 fn unit() -> [f32; 4] {
@@ -381,4 +381,27 @@ struct BendPatch {
     ease_in: Option<f32>,
     ease_out: Option<f32>,
     active: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_bends_support_up_to_64_active_volumes() {
+        assert_eq!(MAX_BENDS, 64);
+        let mut bends = RuntimeBends::default();
+        for i in 0..MAX_BENDS {
+            let mut b = RuntimeBend::new(&BendVolume::sized([2., 1.5, 2.]), [i as f32 * 3., 0., 0.], unit(), None);
+            b.level = 1.;
+            b.previous_level = 1.;
+            bends.items.insert(format!("b{i}"), b);
+        }
+        assert!(bends.validate().is_ok());
+        assert_eq!(bends.samples(1.).len(), MAX_BENDS);
+        let extra = RuntimeBend::new(&BendVolume::sized([2., 1.5, 2.]), [200., 0., 0.], unit(), None);
+        bends.items.insert("overflow".into(), extra);
+        let err = bends.validate().unwrap_err();
+        assert!(err.contains("at most 64 volumes"), "{err}");
+    }
 }

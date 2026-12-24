@@ -1,10 +1,10 @@
-//! Shared normalized clip clocks and marker choreography for 2–4 participating `Role` actors.
+//! Shared normalized clip clocks and marker choreography for 2–64 participating `Role` actors.
 
 use crate::math::{
-    ActorPose, V4, actor_pose, length, norm_quat, qinv, qmul, row, saturate, signed_angle_2d,
-    smooth, sub, xyz,
+    ActorPose, IDENTITY, V4, actor_pose, length, norm_quat, qinv, qmul, row, saturate,
+    signed_angle_2d, smooth, sub, xyz,
 };
-use crate::schema::{EnsembleComponent, RoleComponent};
+use crate::schema::{EnsembleComponent, MAX_ENSEMBLE_PARTICIPANTS, RoleComponent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use world::Result;
@@ -32,6 +32,20 @@ fn endpoint(
     Some(anchor)
 }
 
+fn marker_mask_bits(mask: f32, extra: f32) -> u64 {
+    let lo = if mask.is_finite() && mask >= 0.0 {
+        mask as u64
+    } else {
+        0
+    };
+    let hi = if extra.is_finite() && extra >= 0.0 {
+        (extra as u64) << 32
+    } else {
+        0
+    };
+    lo | hi
+}
+
 fn preflight(
     group_id: &str,
     ens: &EnsembleComponent,
@@ -40,16 +54,16 @@ fn preflight(
     poses: &BTreeMap<String, Presentation>,
 ) -> u32 {
     let n = ens.count as usize;
-    if !(2..=4).contains(&n) {
+    if !(2..=MAX_ENSEMBLE_PARTICIPANTS).contains(&n) {
         return 1;
     }
     let span = ens.duration as f32;
     let mut lead = false;
     for i in 0..n {
-        let Some(a) = ens.people[i].as_deref() else {
+        let Some(a) = ens.people.get(i).and_then(|o| o.as_deref()) else {
             return 2;
         };
-        let Some(owner) = ens.anchors[i].as_deref() else {
+        let Some(owner) = ens.anchors.get(i).and_then(|o| o.as_deref()) else {
             return 3;
         };
         if ens.people[..i].iter().any(|p| p.as_deref() == Some(a))
@@ -60,20 +74,16 @@ fn preflight(
         let Some(p) = actor_pose(a, physics, poses) else {
             return 2;
         };
-        let Some(q) = endpoint(
-            a,
-            owner,
-            ens.offsets[i],
-            ens.rotations[i],
-            roles,
-            physics,
-            poses,
-        ) else {
+        let offset = ens.offsets.get(i).copied().unwrap_or([0.0; 4]);
+        let rotation = ens.rotations.get(i).copied().unwrap_or(IDENTITY);
+        let Some(q) = endpoint(a, owner, offset, rotation, roles, physics, poses) else {
             return 3;
         };
-        let [from, to, in_ticks, out_ticks] = ens.windows[i];
-        if ens.clips[i] == 0
-            || ens.seconds[i] <= 0.0
+        let [from, to, in_ticks, out_ticks] = ens.windows.get(i).copied().unwrap_or([0.0; 4]);
+        let clip = ens.clips.get(i).copied().unwrap_or(0);
+        let secs = ens.seconds.get(i).copied().unwrap_or(0.0);
+        if clip == 0
+            || secs <= 0.0
             || from < 0.0
             || to <= from
             || to > span
@@ -100,20 +110,23 @@ fn preflight(
             return 5;
         }
     }
-    for (j, &[at, name, mask, _]) in ens.markers.iter().enumerate() {
+    for (j, &[at, name, mask, extra]) in ens.markers.iter().enumerate() {
         if name == 0.0 {
             continue;
         }
+        let bits = marker_mask_bits(mask, extra);
+        let mask_ok = bits >= 1 && (n >= 64 || bits < (1u64 << n));
         if at < 0.0
             || at > span
-            || mask < 1.0
-            || (mask as u32) >= (1 << n)
+            || !mask_ok
             || ens.markers[..j].iter().any(|m| m[1] == name)
         {
             return 6;
         }
     }
     if !lead
+        && ens.anchors.len() >= n
+        && ens.people.len() >= n
         && ens.anchors[..n]
             .iter()
             .all(|owner| ens.people[..n].iter().any(|p| p == owner))
@@ -153,10 +166,10 @@ pub fn update(
         if ens.status == 0 {
             continue;
         }
-        let count = (ens.count as usize).min(4);
+        let count = (ens.count as usize).min(MAX_ENSEMBLE_PARTICIPANTS);
         if ens.status == 3 || ens.status == 4 {
             for i in 0..count {
-                if let Some(a) = ens.people[i].as_deref()
+                if let Some(a) = ens.people.get(i).and_then(|o| o.as_deref())
                     && let Some(role) = roles.get_mut(a)
                     && role.raised != 0
                 {
@@ -164,6 +177,19 @@ pub fn update(
                 }
             }
             continue;
+        }
+        if ens.seen.len() < count {
+            ens.seen.resize(count, 0);
+        }
+        if ens.held.len() < count {
+            ens.held.resize(count, 0.0);
+        }
+        let words_per_actor = ens.markers.len().div_ceil(64);
+        if words_per_actor > 0 && ens.seen_words.len() < count * words_per_actor {
+            ens.seen_words.resize(count * words_per_actor, 0);
+            for i in 0..count {
+                ens.seen_words[i * words_per_actor] |= u64::from(ens.seen[i]);
+            }
         }
         let duration = ens.duration.max(1) as f32;
         let now = ens.cursor.min(duration);
@@ -173,28 +199,22 @@ pub fn update(
         let mut active = false;
 
         for i in 0..count {
-            let Some(a) = ens.people[i].clone() else {
+            let Some(a) = ens.people.get(i).and_then(|o| o.clone()) else {
                 return Err(format!("ensemble {group_id}: missing participant {i}"));
             };
-            let Some(owner) = ens.anchors[i].clone() else {
+            let Some(owner) = ens.anchors.get(i).and_then(|o| o.clone()) else {
                 return Err(format!("ensemble {group_id}: missing anchor {i}"));
             };
-            let Some(goal) = endpoint(
-                &a,
-                &owner,
-                ens.offsets[i],
-                ens.rotations[i],
-                roles,
-                physics,
-                poses,
-            ) else {
+            let offset = ens.offsets.get(i).copied().unwrap_or([0.0; 4]);
+            let rotation = ens.rotations.get(i).copied().unwrap_or(IDENTITY);
+            let Some(goal) = endpoint(&a, &owner, offset, rotation, roles, physics, poses) else {
                 return Err(format!(
                     "ensemble {group_id}: unable to resolve anchor pose for {owner}"
                 ));
             };
-            let w = ens.windows[i];
+            let w = ens.windows.get(i).copied().unwrap_or([0.0; 4]);
             let amount = if stopping {
-                let elapsed = (delay - ens.offsets[i][3]).max(0.0);
+                let elapsed = (delay - offset[3]).max(0.0);
                 ens.held[i].min(1.0 - smooth(elapsed / w[3].max(1.0)))
             } else {
                 gain(now, w)
@@ -203,15 +223,24 @@ pub fn update(
             active |= owns;
 
             let mut raised = 0u32;
-            if !stopping {
-                for (j, &[at, name, mask, _]) in ens.markers.iter().enumerate() {
-                    if name > 0.0
-                        && at <= now
-                        && (mask as u32) & (1 << i) != 0
-                        && ens.seen[i] & (1 << j) == 0
-                    {
-                        ens.seen[i] |= 1 << j;
-                        raised |= 1 << j;
+            if !stopping && words_per_actor > 0 {
+                let actor_bit = 1u64 << i;
+                for (j, &[at, name, mask, extra]) in ens.markers.iter().enumerate() {
+                    if name <= 0.0 || at > now {
+                        continue;
+                    }
+                    let bits = marker_mask_bits(mask, extra);
+                    if bits & actor_bit == 0 {
+                        continue;
+                    }
+                    let word_idx = i * words_per_actor + (j / 64);
+                    let marker_bit = 1u64 << (j % 64);
+                    if ens.seen_words[word_idx] & marker_bit == 0 {
+                        ens.seen_words[word_idx] |= marker_bit;
+                        if j < 32 {
+                            ens.seen[i] |= 1u32 << j;
+                            raised |= 1u32 << j;
+                        }
                         ens.events = ens.events.saturating_add(1);
                     }
                 }
@@ -236,8 +265,8 @@ pub fn update(
             role.owner = if owns { Some(owner.clone()) } else { None };
             role.goal = goal.translation.to_array();
             role.orientation = goal.rotation.to_array();
-            role.clip = ens.clips[i];
-            role.seconds = ens.seconds[i] * (now / duration);
+            role.clip = ens.clips.get(i).copied().unwrap_or(0);
+            role.seconds = ens.seconds.get(i).copied().unwrap_or(0.0) * (now / duration);
             role.lock = amount;
             role.driver = a == owner;
             role.active = owns;
@@ -291,6 +320,7 @@ pub fn handle_command(
                 if pf != 0 {
                     pf
                 } else {
+                    let count = (ens.count as usize).min(MAX_ENSEMBLE_PARTICIPANTS);
                     ens.cursor = 0.0;
                     ens.phase = 0.0;
                     ens.status = 1;
@@ -298,8 +328,9 @@ pub fn handle_command(
                     ens.seed = tick;
                     ens.interrupt_tick = 0;
                     ens.events = 0;
-                    ens.seen = [0; 4];
-                    ens.held = [0.0; 4];
+                    ens.seen = vec![0; count];
+                    ens.seen_words = vec![0; count * ens.markers.len().div_ceil(64)];
+                    ens.held = vec![0.0; count];
                     0
                 }
             }

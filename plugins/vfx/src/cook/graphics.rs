@@ -15,7 +15,7 @@ fn block(dst:&mut Vec<u8>,value:Vec4){
     for x in value{dst.extend(x.to_le_bytes())}
 }
 fn stream(d:&Value,field:&str)->Check<Vec<Vec3>>{
-    let rows=arr(d,field,3,768)?;
+    let rows=arr(d,field,3,196_608)?;
     if rows.len()%3!=0{return Err(format!("{field} needs whole triangles"))}
     let mut out=Vec::new();
     for (i,v) in rows.iter().enumerate(){
@@ -74,12 +74,14 @@ fn checked_file<'a>(d:&Value,files:&'a Files)->Check<&'a [u8]>{
 }
 /// Tile width and height, then the size of the whole picture.
 fn extent(d:&Value)->Check<[u32;4]>{
-    let w=uint(d,"tileWidth",0,1,4096)?;
-    let h=uint(d,"tileHeight",0,1,4096)?;
-    let width=w*uint(d,"columns",1,1,256)?;
-    let height=h*uint(d,"rows",1,1,256)?;
-    if width>8192||height>8192||width*height>512*512{
-        return Err("expected at most 262144 pixels and axes <=8192".into())
+    let w=uint(d,"tileWidth",0,1,8192)?;
+    let h=uint(d,"tileHeight",0,1,8192)?;
+    let cols=uint(d,"columns",1,1,256)?;
+    let rows=uint(d,"rows",1,1,256)?;
+    let width=w.checked_mul(cols).ok_or("sheet width overflow")?;
+    let height=h.checked_mul(rows).ok_or("sheet height overflow")?;
+    if width>8192||height>8192||u64::from(width)*u64::from(height)>8192*8192{
+        return Err("expected at most 67108864 pixels (8192x8192) and axes <=8192".into())
     }
     Ok([w,h,width,height])
 }
@@ -95,7 +97,7 @@ fn sheet(d:&Value)->Check<(Value,Vec<u8>)>{
     let Some(packed)=d.get("pixels") else{
         return Err("the pictures are missing. Pass the PNG in files to vfx.create and use the effect that it returns".into())
     };
-    let size=(width*height*4) as usize;
+    let size=(width as usize)*(height as usize)*4;
     let rgba=packed.as_str().and_then(|s|STANDARD.decode(s).ok()).and_then(|b|inflate(&b,size).ok())
         .filter(|b|b.len()==size).ok_or_else(||format!("pixels do not hold {width}x{height} pixels. Pass the PNG in files again"))?;
     let mut raw=Vec::new();

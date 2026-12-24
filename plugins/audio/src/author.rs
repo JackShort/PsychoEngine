@@ -415,12 +415,17 @@ pub fn probe_authored(project: &Project, rev: &str, args: &Value) -> Result<Valu
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
 
+    let resolved_budgets = scoped.budgets();
     let play_audio_size = match scoped.game.play.as_ref().map(|p| &p.audio) {
         Some(v) if v.is_object() => {
             let bytes = v.to_string().len();
             let has_graphs = v.get("graphs").is_some();
-            let limit = if has_graphs { 128 * 1024 } else { 32 * 1024 };
-            let check = world::state_size::check_audio(v);
+            let limit = if resolved_budgets.simulation.is_unconstrained() {
+                Value::Null
+            } else {
+                json!(if has_graphs { 128 * 1024 } else { 32 * 1024 })
+            };
+            let check = world::state_size::check_audio_for_budgets(v, &resolved_budgets);
             json!({
                 "present": true,
                 "bytes": bytes,
@@ -461,8 +466,8 @@ pub fn probe_authored(project: &Project, rev: &str, args: &Value) -> Result<Valu
 
     if let Some(points) = args.get("points").and_then(Value::as_array) {
         ensure!(
-            (1..=256).contains(&points.len()),
-            "audio.probe.points expects 1..=256 XYZ points"
+            !points.is_empty() && points.len() <= world::budgets::SAFE_MAX_COUNT,
+            "audio.probe.points expects at least 1 XYZ point"
         );
         let mut samples = Vec::with_capacity(points.len());
         for (i, p) in points.iter().enumerate() {

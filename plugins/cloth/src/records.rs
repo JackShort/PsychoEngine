@@ -1,5 +1,6 @@
 //! Native cloth component records loaded from `Entity.components.plugin_data`
-//! from `Entity.components.plugin_data["cloth.*"]`.
+//! (`Entity.components.plugin_data["cloth.*"]`) with dynamic `Vec`-backed storage
+//! (removing legacy fixed `VERTS = 96` and per-sheet mesh array ceilings).
 
 use crate::schema::{
     AnchorsComponent, EdgeCurvesComponent, EmblemComponent, FabricComponent, GarmentComponent,
@@ -12,9 +13,7 @@ use serde::{Deserialize, Serialize};
 use world::plugin::shift_place;
 use world::{Entity, Result};
 
-pub const VERTS: usize = 96;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Surface {
     pub version: u32,
     pub topology: u32,
@@ -23,12 +22,12 @@ pub struct Surface {
     pub triangles: u32,
     pub edges: u32,
     pub bends: u32,
-    pub rest: [[f32; 3]; VERTS],
-    pub uv: [[f32; 2]; VERTS],
-    pub faces: [u32; 480],
-    pub links: [u32; 512],
-    pub hinges: [u32; 896],
-    pub directions: [[f32; 2]; 256],
+    pub rest: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    pub faces: Vec<u32>,
+    pub links: Vec<u32>,
+    pub hinges: Vec<u32>,
+    pub directions: Vec<[f32; 2]>,
     pub active: bool,
     pub authority: bool,
     pub substeps: u32,
@@ -47,45 +46,14 @@ pub struct Surface {
     pub return_impulse: f32,
 }
 
-impl Default for Surface {
-    fn default() -> Self {
-        Self {
-            version: 0,
-            topology: 0,
-            binding: 0,
-            vertices: 0,
-            triangles: 0,
-            edges: 0,
-            bends: 0,
-            rest: [[0.0; 3]; VERTS],
-            uv: [[0.0; 2]; VERTS],
-            faces: [0; 480],
-            links: [0; 512],
-            hinges: [0; 896],
-            directions: [[0.0; 2]; 256],
-            active: false,
-            authority: false,
-            substeps: 0,
-            iterations: 0,
-            self_contact: false,
-            continuous: false,
-            scene_contact: false,
-            contact_budget: 0,
-            collision_group: 0,
-            collision_mask: 0,
-            quality: 0,
-            teleport: 0.0,
-            lift: 0.0,
-            overlay: 0,
-            rebase: [0.0; 3],
-            return_impulse: 0.0,
-        }
-    }
-}
-
 impl From<&SurfaceComponent> for Surface {
     fn from(src: &SurfaceComponent) -> Self {
-        let mut out = Self {
+        let mut directions = src.directions.clone();
+        let edges = src.edges as usize;
+        if directions.len() < edges {
+            directions.resize(edges, [1.0, 0.0]);
+        }
+        Self {
             version: src.version,
             topology: src.topology,
             binding: src.binding,
@@ -93,12 +61,12 @@ impl From<&SurfaceComponent> for Surface {
             triangles: src.triangles,
             edges: src.edges,
             bends: src.bends,
-            rest: [[0.0; 3]; VERTS],
-            uv: [[0.0; 2]; VERTS],
-            faces: [0; 480],
-            links: [0; 512],
-            hinges: [0; 896],
-            directions: [[1.0, 0.0]; 256],
+            rest: src.rest.clone(),
+            uv: src.uv.clone(),
+            faces: src.faces.clone(),
+            links: src.links.clone(),
+            hinges: src.hinges.clone(),
+            directions,
             active: src.active,
             authority: src.authority,
             substeps: src.substeps,
@@ -115,223 +83,119 @@ impl From<&SurfaceComponent> for Surface {
             overlay: src.overlay,
             rebase: src.rebase,
             return_impulse: src.return_impulse,
-        };
-        let n_rest = src.rest.len().min(out.rest.len());
-        out.rest[..n_rest].copy_from_slice(&src.rest[..n_rest]);
-        let n_uv = src.uv.len().min(out.uv.len());
-        out.uv[..n_uv].copy_from_slice(&src.uv[..n_uv]);
-        let n_faces = src.faces.len().min(out.faces.len());
-        out.faces[..n_faces].copy_from_slice(&src.faces[..n_faces]);
-        let n_links = src.links.len().min(out.links.len());
-        out.links[..n_links].copy_from_slice(&src.links[..n_links]);
-        let n_hinges = src.hinges.len().min(out.hinges.len());
-        out.hinges[..n_hinges].copy_from_slice(&src.hinges[..n_hinges]);
-        let n_dir = src.directions.len().min(out.directions.len());
-        out.directions[..n_dir].copy_from_slice(&src.directions[..n_dir]);
-        out
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Textile {
-    pub fabric: [[f32; 4]; VERTS],
-    pub mass: [f32; VERTS],
-    pub compliance: [[f32; 4]; 256],
-    pub bend: [f32; 224],
-    pub grain: [[f32; 2]; 256],
-    pub region: [u32; VERTS],
-    pub edge_group: [u32; 256],
-}
-
-impl Default for Textile {
-    fn default() -> Self {
-        Self {
-            fabric: [[0.0; 4]; VERTS],
-            mass: [0.0; VERTS],
-            compliance: [[0.0; 4]; 256],
-            bend: [0.0; 224],
-            grain: [[1.0, 0.0]; 256],
-            region: [0; VERTS],
-            edge_group: [0; 256],
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Textile {
+    pub fabric: Vec<[f32; 4]>,
+    pub mass: Vec<f32>,
+    pub compliance: Vec<[f32; 4]>,
+    pub bend: Vec<f32>,
+    pub grain: Vec<[f32; 2]>,
+    pub region: Vec<u32>,
+    pub edge_group: Vec<u32>,
 }
 
 impl From<&TextileComponent> for Textile {
     fn from(src: &TextileComponent) -> Self {
-        let mut out = Self::default();
-        let n = src.fabric.len().min(out.fabric.len());
-        out.fabric[..n].copy_from_slice(&src.fabric[..n]);
-        let n = src.mass.len().min(out.mass.len());
-        out.mass[..n].copy_from_slice(&src.mass[..n]);
-        let n = src.compliance.len().min(out.compliance.len());
-        out.compliance[..n].copy_from_slice(&src.compliance[..n]);
-        let n = src.bend.len().min(out.bend.len());
-        out.bend[..n].copy_from_slice(&src.bend[..n]);
-        let n = src.grain.len().min(out.grain.len());
-        out.grain[..n].copy_from_slice(&src.grain[..n]);
-        let n = src.region.len().min(out.region.len());
-        out.region[..n].copy_from_slice(&src.region[..n]);
-        let n = src.edge_group.len().min(out.edge_group.len());
-        out.edge_group[..n].copy_from_slice(&src.edge_group[..n]);
-        out
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Anchors {
-    pub count: u32,
-    pub ids: [u32; 16],
-    pub targets: [Option<String>; 16],
-    pub spaces: [u32; 16],
-    pub nodes: [u32; 16],
-    pub parts: [u32; 16],
-    pub assets: [u32; 16],
-    pub mesh_words: [u32; 128],
-    pub modes: [u32; 16],
-    pub auto: [bool; 16],
-    pub params: [[f32; 4]; 16],
-    pub slots: [u32; VERTS],
-    pub local: [[f32; 3]; VERTS],
-    pub normal: [[f32; 3]; VERTS],
-    pub weight: [f32; VERTS],
-}
-
-impl Default for Anchors {
-    fn default() -> Self {
         Self {
-            count: 0,
-            ids: [0; 16],
-            targets: std::array::from_fn(|_| None),
-            spaces: [0; 16],
-            nodes: [0; 16],
-            parts: [0; 16],
-            assets: [0; 16],
-            mesh_words: [0; 128],
-            modes: [0; 16],
-            auto: [false; 16],
-            params: [[0.0; 4]; 16],
-            slots: [0; VERTS],
-            local: [[0.0; 3]; VERTS],
-            normal: [[0.0, 0.0, 1.0]; VERTS],
-            weight: [0.0; VERTS],
+            fabric: src.fabric.clone(),
+            mass: src.mass.clone(),
+            compliance: src.compliance.clone(),
+            bend: src.bend.clone(),
+            grain: src.grain.clone(),
+            region: src.region.clone(),
+            edge_group: src.edge_group.clone(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Anchors {
+    pub count: u32,
+    pub ids: Vec<u32>,
+    pub targets: Vec<Option<String>>,
+    pub spaces: Vec<u32>,
+    pub nodes: Vec<u32>,
+    pub parts: Vec<u32>,
+    pub assets: Vec<u32>,
+    pub mesh_words: Vec<u32>,
+    pub modes: Vec<u32>,
+    pub auto: Vec<bool>,
+    pub params: Vec<[f32; 4]>,
+    pub slots: Vec<u32>,
+    pub local: Vec<[f32; 3]>,
+    pub normal: Vec<[f32; 3]>,
+    pub weight: Vec<f32>,
 }
 
 impl From<&AnchorsComponent> for Anchors {
     fn from(src: &AnchorsComponent) -> Self {
-        let mut out = Self::default();
-        out.count = src.count.min(16);
-        let n = src.ids.len().min(16);
-        out.ids[..n].copy_from_slice(&src.ids[..n]);
-        for (i, t) in src.targets.iter().take(16).enumerate() {
-            out.targets[i] = t.clone();
+        Self {
+            count: src.count,
+            ids: src.ids.clone(),
+            targets: src.targets.clone(),
+            spaces: src.spaces.clone(),
+            nodes: src.nodes.clone(),
+            parts: src.parts.clone(),
+            assets: src.assets.clone(),
+            mesh_words: src.mesh_words.clone(),
+            modes: src.modes.clone(),
+            auto: src.auto.clone(),
+            params: src.params.clone(),
+            slots: src.slots.clone(),
+            local: src.local.clone(),
+            normal: src.normal.clone(),
+            weight: src.weight.clone(),
         }
-        let n = src.spaces.len().min(16);
-        out.spaces[..n].copy_from_slice(&src.spaces[..n]);
-        let n = src.nodes.len().min(16);
-        out.nodes[..n].copy_from_slice(&src.nodes[..n]);
-        let n = src.parts.len().min(16);
-        out.parts[..n].copy_from_slice(&src.parts[..n]);
-        let n = src.assets.len().min(16);
-        out.assets[..n].copy_from_slice(&src.assets[..n]);
-        let n = src.mesh_words.len().min(128);
-        out.mesh_words[..n].copy_from_slice(&src.mesh_words[..n]);
-        let n = src.modes.len().min(16);
-        out.modes[..n].copy_from_slice(&src.modes[..n]);
-        let n = src.auto.len().min(16);
-        out.auto[..n].copy_from_slice(&src.auto[..n]);
-        let n = src.params.len().min(16);
-        out.params[..n].copy_from_slice(&src.params[..n]);
-        let n = src.slots.len().min(VERTS);
-        out.slots[..n].copy_from_slice(&src.slots[..n]);
-        let n = src.local.len().min(VERTS);
-        out.local[..n].copy_from_slice(&src.local[..n]);
-        let n = src.normal.len().min(VERTS);
-        out.normal[..n].copy_from_slice(&src.normal[..n]);
-        let n = src.weight.len().min(VERTS);
-        out.weight[..n].copy_from_slice(&src.weight[..n]);
-        out
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Stitches {
     pub count: u32,
-    pub seam: [u32; 64],
-    pub segment: [u32; 64],
-    pub pairs: [u32; 128],
-    pub compliance: [f32; 64],
-    pub load: [f32; 64],
-    pub duration: [u32; 64],
-}
-
-impl Default for Stitches {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            seam: [0; 64],
-            segment: [0; 64],
-            pairs: [0; 128],
-            compliance: [0.0; 64],
-            load: [0.0; 64],
-            duration: [0; 64],
-        }
-    }
+    pub seam: Vec<u32>,
+    pub segment: Vec<u32>,
+    pub pairs: Vec<u32>,
+    pub compliance: Vec<f32>,
+    pub load: Vec<f32>,
+    pub duration: Vec<u32>,
 }
 
 impl From<&StitchesComponent> for Stitches {
     fn from(src: &StitchesComponent) -> Self {
-        let mut out = Self::default();
-        out.count = src.count.min(64);
-        let n = src.seam.len().min(64);
-        out.seam[..n].copy_from_slice(&src.seam[..n]);
-        let n = src.segment.len().min(64);
-        out.segment[..n].copy_from_slice(&src.segment[..n]);
-        let n = src.pairs.len().min(128);
-        out.pairs[..n].copy_from_slice(&src.pairs[..n]);
-        let n = src.compliance.len().min(64);
-        out.compliance[..n].copy_from_slice(&src.compliance[..n]);
-        let n = src.load.len().min(64);
-        out.load[..n].copy_from_slice(&src.load[..n]);
-        let n = src.duration.len().min(64);
-        out.duration[..n].copy_from_slice(&src.duration[..n]);
-        out
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Scatter {
-    pub slot: u32,
-    pub count: u32,
-    pub map: [u32; 512],
-}
-
-impl Default for Scatter {
-    fn default() -> Self {
         Self {
-            slot: 0,
-            count: 0,
-            map: [0; 512],
+            count: src.count,
+            seam: src.seam.clone(),
+            segment: src.segment.clone(),
+            pairs: src.pairs.clone(),
+            compliance: src.compliance.clone(),
+            load: src.load.clone(),
+            duration: src.duration.clone(),
         }
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Scatter {
+    pub slot: u32,
+    pub count: u32,
+    pub map: Vec<u32>,
+}
+
 impl From<&ScatterComponent> for Scatter {
     fn from(src: &ScatterComponent) -> Self {
-        let mut out = Self {
+        Self {
             slot: src.slot,
-            count: src.count.min(512),
-            map: [0; 512],
-        };
-        let n = src.map.len().min(512);
-        out.map[..n].copy_from_slice(&src.map[..n]);
-        out
+            count: src.count,
+            map: src.map.clone(),
+        }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Playback {
     pub enabled: bool,
     pub solver: u32,
@@ -340,41 +204,19 @@ pub struct Playback {
     pub sample_tick: u32,
     pub origin: [f32; 3],
     pub previous_origin: [f32; 3],
-    pub current: [[f32; 3]; VERTS],
-    pub previous: [[f32; 3]; VERTS],
+    pub current: Vec<[f32; 3]>,
+    pub previous: Vec<[f32; 3]>,
     pub wind: [f32; 3],
     pub pressure: f32,
-    pub pinned: [u32; VERTS],
+    pub pinned: Vec<u32>,
     pub events: u32,
     pub discontinuity: bool,
-    pub opened: [u32; 2],
-}
-
-impl Default for Playback {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            solver: 0,
-            topology: 0,
-            binding: 0,
-            sample_tick: 0,
-            origin: [0.0; 3],
-            previous_origin: [0.0; 3],
-            current: [[0.0; 3]; VERTS],
-            previous: [[0.0; 3]; VERTS],
-            wind: [0.0; 3],
-            pressure: 0.0,
-            pinned: [0; VERTS],
-            events: 0,
-            discontinuity: false,
-            opened: [0; 2],
-        }
-    }
+    pub opened: Vec<u32>,
 }
 
 impl From<&PlaybackComponent> for Playback {
     fn from(src: &PlaybackComponent) -> Self {
-        let mut out = Self {
+        Self {
             enabled: src.enabled,
             solver: src.solver,
             topology: src.topology,
@@ -382,98 +224,77 @@ impl From<&PlaybackComponent> for Playback {
             sample_tick: src.sample_tick,
             origin: src.origin,
             previous_origin: src.previous_origin,
-            current: [[0.0; 3]; VERTS],
-            previous: [[0.0; 3]; VERTS],
+            current: src.current.clone(),
+            previous: src.previous.clone(),
             wind: src.wind,
             pressure: src.pressure,
-            pinned: [0; VERTS],
+            pinned: src.pinned.iter().map(|&p| u32::from(p)).collect(),
             events: src.events,
             discontinuity: src.discontinuity,
-            opened: src.opened,
-        };
-        let n = src.current.len().min(VERTS);
-        out.current[..n].copy_from_slice(&src.current[..n]);
-        let n = src.previous.len().min(VERTS);
-        out.previous[..n].copy_from_slice(&src.previous[..n]);
-        for (i, &p) in src.pinned.iter().take(VERTS).enumerate() {
-            out.pinned[i] = u32::from(p);
+            opened: src.opened.clone(),
         }
-        out
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Render {
     pub vertices: u32,
     pub triangles: u32,
-    pub uv: [[f32; 2]; 512],
-    pub map_a: [[f32; 4]; 256],
-    pub map_b: [[f32; 4]; 256],
-    pub faces: [u32; 768],
-}
-
-impl Default for Render {
-    fn default() -> Self {
-        Self {
-            vertices: 0,
-            triangles: 0,
-            uv: [[0.0; 2]; 512],
-            map_a: [[0.0; 4]; 256],
-            map_b: [[0.0; 4]; 256],
-            faces: [0; 768],
-        }
-    }
+    pub uv: Vec<[f32; 2]>,
+    /// Unified per-render-vertex barycentric mapping (`[tri, b, c, offset]`).
+    pub map: Vec<[f32; 4]>,
+    /// Unpacked 32-bit render triangle vertex indices (`3 * triangles`),
+    /// supporting arbitrarily large render vertex counts without 10-bit packing limits.
+    pub face_indices: Vec<u32>,
 }
 
 impl From<&RenderComponent> for Render {
     fn from(src: &RenderComponent) -> Self {
-        let mut out = Self {
-            vertices: src.vertices.min(512),
-            triangles: src.triangles.min(768),
-            ..Self::default()
+        let mut map = src.map_a.clone();
+        if !src.map_b.is_empty() {
+            if map.len() < 256 {
+                map.resize(256, [0.0; 4]);
+            }
+            map.extend_from_slice(&src.map_b);
+        }
+        let face_indices = if !src.indices.is_empty() {
+            src.indices.clone()
+        } else {
+            let tri_count = (src.triangles as usize).min(src.faces.len());
+            let mut out = Vec::with_capacity(tri_count * 3);
+            for &abc in &src.faces[..tri_count] {
+                out.push(abc & 1023);
+                out.push((abc >> 10) & 1023);
+                out.push(abc >> 20);
+            }
+            out
         };
-        let n = src.uv.len().min(512);
-        out.uv[..n].copy_from_slice(&src.uv[..n]);
-        let n = src.map_a.len().min(256);
-        out.map_a[..n].copy_from_slice(&src.map_a[..n]);
-        let n = src.map_b.len().min(256);
-        out.map_b[..n].copy_from_slice(&src.map_b[..n]);
-        let n = src.faces.len().min(768);
-        out.faces[..n].copy_from_slice(&src.faces[..n]);
-        out
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct EdgeCurvesData {
-    pub topology: u32,
-    pub vertices: u32,
-    pub amount: f32,
-    pub map: [u32; 512],
-}
-
-impl Default for EdgeCurvesData {
-    fn default() -> Self {
         Self {
-            topology: 0,
-            vertices: 0,
-            amount: 0.0,
-            map: [0; 512],
+            vertices: src.vertices,
+            triangles: src.triangles,
+            uv: src.uv.clone(),
+            map,
+            face_indices,
         }
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EdgeCurvesData {
+    pub topology: u32,
+    pub vertices: u32,
+    pub amount: f32,
+    pub map: Vec<u32>,
+}
+
 impl From<&EdgeCurvesComponent> for EdgeCurvesData {
     fn from(src: &EdgeCurvesComponent) -> Self {
-        let mut out = Self {
+        Self {
             topology: src.topology,
             vertices: src.vertices,
             amount: src.amount,
-            map: [0; 512],
-        };
-        let n = src.map.len().min(512);
-        out.map[..n].copy_from_slice(&src.map[..n]);
-        out
+            map: src.map.clone(),
+        }
     }
 }
 
@@ -521,6 +342,117 @@ impl Data {
         shift_place(&mut self.surface.rebase, by.map(|v| -v));
         shift_place(&mut self.playback.origin, by);
         shift_place(&mut self.playback.previous_origin, by);
+    }
+
+    /// Ensure optional and default-padded arrays match active mesh element counts
+    /// without truncating authored data or hiding missing required geometry.
+    pub fn normalize_sizes(&mut self) {
+        let n = self.surface.vertices as usize;
+        let edges = self.surface.edges as usize;
+        let mounts = self.anchors.count as usize;
+        let seams = self.stitches.count as usize;
+        let rv = self.render.vertices as usize;
+        let scatter_n = self.scatter.count as usize;
+
+        if self.surface.directions.len() < edges {
+            self.surface.directions.resize(edges, [1.0, 0.0]);
+        }
+        if self.textile.grain.len() < edges {
+            self.textile.grain.resize(edges, [1.0, 0.0]);
+        }
+        if self.textile.region.len() < n {
+            self.textile.region.resize(n, 0);
+        }
+        if self.textile.edge_group.len() < edges {
+            self.textile.edge_group.resize(edges, 0);
+        }
+
+        let a = &mut self.anchors;
+        if a.ids.len() < mounts {
+            a.ids.resize(mounts, 0);
+        }
+        if a.targets.len() < mounts {
+            a.targets.resize(mounts, None);
+        }
+        if a.spaces.len() < mounts {
+            a.spaces.resize(mounts, 0);
+        }
+        if a.nodes.len() < mounts {
+            a.nodes.resize(mounts, 0);
+        }
+        if a.parts.len() < mounts {
+            a.parts.resize(mounts, 0);
+        }
+        if a.assets.len() < mounts {
+            a.assets.resize(mounts, 0);
+        }
+        if a.mesh_words.len() < mounts.saturating_mul(8) {
+            a.mesh_words.resize(mounts.saturating_mul(8), 0);
+        }
+        if a.modes.len() < mounts {
+            a.modes.resize(mounts, 0);
+        }
+        if a.auto.len() < mounts {
+            a.auto.resize(mounts, false);
+        }
+        if a.params.len() < mounts {
+            a.params.resize(mounts, [0.0; 4]);
+        }
+        if a.slots.len() < n {
+            a.slots.resize(n, 0);
+        }
+        if a.local.len() < n {
+            a.local.resize(n, [0.0; 3]);
+        }
+        if a.normal.len() < n {
+            a.normal.resize(n, [0.0, 0.0, 1.0]);
+        }
+        if a.weight.len() < n {
+            a.weight.resize(n, 0.0);
+        }
+
+        let st = &mut self.stitches;
+        if st.seam.len() < seams {
+            st.seam.resize(seams, 0);
+        }
+        if st.segment.len() < seams {
+            st.segment.resize(seams, 0);
+        }
+        if st.pairs.len() < seams.saturating_mul(2) {
+            st.pairs.resize(seams.saturating_mul(2), 0);
+        }
+        if st.compliance.len() < seams {
+            st.compliance.resize(seams, 0.0);
+        }
+        if st.load.len() < seams {
+            st.load.resize(seams, 0.0);
+        }
+        if st.duration.len() < seams {
+            st.duration.resize(seams, 0);
+        }
+
+        if self.scatter.map.len() < scatter_n {
+            self.scatter.map.resize(scatter_n, 0);
+        }
+
+        let pb = &mut self.playback;
+        if pb.current.len() < n {
+            pb.current.resize(n, [0.0; 3]);
+        }
+        if pb.previous.len() < n {
+            pb.previous.resize(n, [0.0; 3]);
+        }
+        if pb.pinned.len() < n {
+            pb.pinned.resize(n, 0);
+        }
+        let open_words = seams.div_ceil(32).max(2);
+        if pb.opened.len() < open_words {
+            pb.opened.resize(open_words, 0);
+        }
+
+        if self.render.uv.len() < rv {
+            self.render.uv.resize(rv, [0.0; 2]);
+        }
     }
 }
 
@@ -790,6 +722,7 @@ impl EntityClothRecords {
             d.playback = pb.clone();
         }
         d.emblem = self.emblem;
+        d.normalize_sizes();
         crate::levels::validate(self, &mut d)?;
         d.edge_curves = if d.display > 0 {
             self.lower_edge_curves.clone()

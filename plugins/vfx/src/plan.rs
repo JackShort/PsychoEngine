@@ -18,7 +18,8 @@ pub fn named(kind:u32)->bool{kind==3||(CURVE..=DISTANCE_FIELD).contains(&kind)}
 pub const MODULE_EVENT: u32 = 4;
 pub const NATIVE_LIGHT: u32 = 1 << 7; // Emitter.flags
 pub const NATIVE_DRAW: u32 = 1 << 29; // Particle channel, never the screen-light bit
-pub const LAMP_CAPACITY: usize = 16;
+/// Maximum dynamic native point lights submitted per tick (matches core `MAX_LAMPS`).
+pub const LAMP_CAPACITY: usize = 256;
 // Reserved plan flag. The GPU program is an immutable project product.
 pub const PRESENTATION: u32 = 1 << 1;
 // Extend the existing optional display channel with instance age and ownership.
@@ -34,13 +35,23 @@ pub const IGNORE_OWNER: u32 = 1 << 10;
 pub const GRID_SHIFT: u32 = 11;
 pub const LIMIT_SHIFT: u32 = 16;
 pub const PLANE_FALLBACK: u32 = 1 << 6; // collision mode
+/// Emitter slots per compiled plan. Bound to 4 bits (`bits 16..19`) of the GPU
+/// particle `flags` word so the remaining 8 bits (`bits 20..27`) carry up to 256
+/// simultaneous instances without widening the 64-byte GPU particle row.
 pub const EMITTERS: usize = 16;
+/// Legacy default particle slot count (not an upper ceiling).
 pub const SLOTS: usize = 2048;
+/// Overflow-safe upper ceiling on particle slots per emitter and per plan.
+pub const MAX_SLOTS: u32 = world::budgets::SAFE_MAX_U32;
+/// Maximum compiled VIR1 custom module programs per plan.
+pub const PROGRAMS: usize = 32;
+/// Maximum lifetime curves / gradients per plan.
+pub const CURVES: usize = 128;
 pub type Vec3 = [f32; 3];
 pub type Vec4 = [f32; 4];
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Plan {
     pub magic: u32,
     pub seed: u32,
@@ -52,9 +63,9 @@ pub struct Plan {
     pub curve_count: u32,
     pub params: [Param; 16],
     pub emitters: [Emitter; EMITTERS],
-    pub programs: [Program; 8],
-    pub curves: [Curve; 32],
-    pub points: [[Vec4; 32]; 16],
+    pub programs: [Program; PROGRAMS],
+    pub curves: [Curve; CURVES],
+    pub points: [[Vec4; 32]; EMITTERS],
     // Stable effect keys in a linked library. Zero selects the single-effect layout.
     pub members: [u32; EMITTERS],
     pub emitter_salts: [u32; EMITTERS],
@@ -67,11 +78,16 @@ pub struct Plan {
     // serializes the used prefix. Earlier wire formats omit this suffix.
     pub choices: Choices,
 }
+impl Default for Plan {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct Choices {
     pub shapes:[u32;EMITTERS],
-    pub curves:[u32;32],
+    pub curves:[u32;CURVES],
     pub fields:[[u32;32];EMITTERS],
     pub ranges:[[u32;2];16],
     pub used:u32,
@@ -81,6 +97,15 @@ impl Default for Choices {
     fn default()->Self{unsafe{core::mem::zeroed()}}
 }
 impl Plan {
+    /// Total particle slot extent required across all emitters in this plan.
+    pub fn total_slots(&self) -> u32 {
+        let count = (self.emitter_count as usize).min(EMITTERS);
+        self.emitters[..count]
+            .iter()
+            .map(|e| e.first.saturating_add(e.capacity))
+            .max()
+            .unwrap_or(0)
+    }
     // One-based first emitter in a library member. This value is exactly
     // representable even when that member's 32-bit ID is not.
     pub fn visual_owner(&self,member:u32)->u32{
@@ -175,6 +200,12 @@ pub struct Emitter {
     pub b: Vec3,
     pub radius: f32,
     pub point_count: u32,
+    /// Static shape volume scale multiplier (`0.0` with unbound `shape_scale_param` means `1.0`).
+    pub shape_scale: f32,
+    /// Optional 1-based parameter slot scaling the spawn volume dynamically at birth time.
+    pub shape_scale_param: u32,
+    /// Optional soft depth fade distance in metres (`0.0` uses the default `0.46 * size`).
+    pub soft_fade_distance: f32,
     // shape 0 point a, 1 line a..b, 2 box a..b, 3 sphere at a, 4 disc at a, 5 cone a..b, 6 spline, 7 mask, 8 triangles
     pub life: f32,
     pub velocity: Vec3,
@@ -249,4 +280,4 @@ pub struct Event {
     pub inherit: f32, // signed fraction of parent velocity
     pub flags: u32,   // bit0 tint bit1 follow
 }
-const _: () = assert!(core::mem::size_of::<Plan>() <= 256 * 1024);
+const _: () = assert!(core::mem::size_of::<Plan>() <= 512 * 1024);

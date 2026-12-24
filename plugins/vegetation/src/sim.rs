@@ -1,7 +1,7 @@
 //! Unified simulation runtime (`VegetationState` + `SimPlugin` + Psychoscript API).
 //!
-//! Unifies bounded patch ecology (128 active plots, 128 dormant cross-cell plots,
-//! 128 permanent removals, 16 custom species profiles, 10 m spatial interaction index),
+//! Unifies patch ecology (dynamic active plots, dormant cross-cell plots,
+//! permanent removals, custom species profiles, 10 m spatial interaction index),
 //! live `AtmosphereField` (wind/rain/snow/wetness/sun) and `WaterField` (shoreline bank
 //! dampness & submersion) coupling, swept-disk trampling/bend physics, and GPU instance
 //! preparation inside a single canonical deterministic `PluginState`.
@@ -12,7 +12,7 @@ use crate::bend::{
     step_contact, sweep_bend,
 };
 use crate::ecology::{
-    Climate, MAX, Neighbours, Plant, PlotInput, SurfaceSample, VISITS, WeatherSample, establish,
+    Climate, MAX, Neighbours, Plant, PlotInput, SurfaceSample, WeatherSample, establish,
     grow, habitat, interact, season, unit,
 };
 use crate::schema::{
@@ -31,7 +31,7 @@ use world::plugin::{
 use world::{Issue, Project, Result, Terrain};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEVG";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Authored scene registration for a live `vegetation.Plot` entity.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +87,9 @@ pub struct VegetationState {
     /// How far the origin of a streamed world has moved since the level opened, for the
     /// places in `config` and of the tramplers, which stay as authored.
     pub frame: [f32; 3],
+    /// The phase of the gust front that `frame` stands for, in radians. It depends on where the
+    /// wind blew at each move.
+    pub front: f32,
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub stand_entities: Vec<(Vec3, StandComponent)>,
@@ -106,6 +109,7 @@ impl VegetationState {
     ) -> Result<Self> {
         config.validate()?;
         let max_plots = config.budgets.max_plots as usize;
+        let max_tramplers = config.budgets.max_bend_contacts as usize;
 
         let mut roster = BTreeMap::new();
         let mut stand_entities = Vec::new();
@@ -147,7 +151,7 @@ impl VegetationState {
             }
 
             if let Some(raw) = read_entity_component_raw(entity, "Trampler") {
-                if tramplers.len() < MAX_BEND_CONTACTS {
+                if tramplers.len() < max_tramplers {
                     let comp: TramplerComponent = world::parse_json_value(raw)
                         .map_err(|e| format!("entity {} vegetation.Trampler: {e}", entity.id))?;
                     comp.validate()?;
@@ -164,10 +168,10 @@ impl VegetationState {
             }
         }
 
-        let mut book = [Traits::EMPTY; CAP];
+        let mut book = SpeciesBook::new();
         for sp in &config.species {
             if let Some(t) = Traits::from_profile(sp) {
-                book[(sp.slot - 1) as usize] = t;
+                book.insert(sp.slot, t);
             }
         }
 
@@ -210,6 +214,7 @@ impl VegetationState {
             resolved_wetness: project.game.environment.rain * 0.65,
             resolved_snow: 0.0,
             frame: [0.0; 3],
+            front: 0.0,
             stand_entities,
             terrain_snapshot,
             gpu_instances: Vec::new(),
@@ -249,6 +254,11 @@ impl VegetationState {
             xz[1] += delta[2];
         };
         shift_place(&mut self.frame, delta);
+        let [x, _, z] = self.resolved_wind;
+        let speed = (x * x + z * z).sqrt();
+        // As in `veg_wind_offset`, whose waves repeat together every ten turns.
+        let dir = if speed > 1e-4 { [x / speed, z / speed] } else { [0.9325048, 0.3611576] };
+        self.front = (self.front + (delta[0] * dir[0] + delta[2] * dir[1]) * 0.09) % (10.0 * std::f32::consts::TAU);
         self.climate.water += delta[1];
         for plot in self.roster.values_mut() {
             shift_place(&mut plot.authored_pos, delta);
@@ -281,7 +291,9 @@ impl VegetationState {
     }
 
     pub fn rebuild_gpu_bend_sources(&mut self) {
-        let cap = (self.config.trampling.max_sources as usize).min(MAX_BEND_CONTACTS);
+        let cap = (self.config.trampling.max_sources as usize)
+            .min(self.config.budgets.max_bend_contacts as usize)
+            .min(MAX_BEND_CONTACTS);
         let recover = self.config.trampling.recover_ticks;
         self.gpu_bend_sources.clear();
         for c in self.contacts.iter().take(cap) {
@@ -521,14 +533,13 @@ impl VegetationState {
             let pos = self.resolve_entity_pos(&reg.entity_id, reg.authored_pos, ctx);
             let mut inp = reg.input;
             if inp.profile != 0 {
-                let idx = (inp.profile - 1) as usize;
-                if idx >= CAP || self.book[idx].species == 0 {
+                let Some(t) = self.book.get(&inp.profile).filter(|t| t.species != 0) else {
                     return Err(format!(
                         "vegetation plot {} references undefined profile slot {} (status 23)",
                         reg.entity_id, inp.profile
                     ));
-                }
-                inp.guild = self.book[idx].guild;
+                };
+                inp.guild = t.guild;
             }
             if !claimed.insert(inp.stable) {
                 return Err(format!(
@@ -671,6 +682,7 @@ impl VegetationState {
                 &self.climate.wind,
                 &self.book,
                 self.epoch,
+                self.config.budgets.max_visits as usize,
             );
             if dt != 0 {
                 self.epoch = self.epoch.wrapping_add(1);
@@ -751,20 +763,18 @@ impl VegetationState {
             summer: arg_vec3(args, "summerColor", [0.0; 3]),
             autumn: arg_vec3(args, "fallColor", [0.0; 3]),
         };
-        let index = (slot - 1) as usize;
         let mut accepted = false;
         if traits.is_valid() {
-            let current = self.book[index];
+            let current = self.book.get(&slot).copied().unwrap_or(Traits::EMPTY);
             let unique = !self
                 .book
                 .iter()
-                .enumerate()
-                .any(|(i, q)| i != index && q.species == traits.species);
+                .any(|(&k, q)| k != slot && q.species == traits.species);
             if unique
                 && (current.species == 0
                     || (current.species == traits.species && current.guild == traits.guild))
             {
-                self.book[index] = traits;
+                self.book.insert(slot, traits);
                 self.dirty = self.dirty.max(1);
                 accepted = true;
             }
@@ -1024,7 +1034,7 @@ impl VegetationState {
         } else {
             self.last.saturating_add(self.interval)
         };
-        let profiles = self.book.iter().filter(|t| t.species != 0).count() as u32;
+        let profiles = self.book.values().filter(|t| t.species != 0).count() as u32;
         json!({
             "tick": self.tick,
             "seed": self.world_seed,
@@ -1035,7 +1045,7 @@ impl VegetationState {
             "nextUpdate": next,
             "visits": self.visits,
             "deferred": self.deferred,
-            "visitLimit": VISITS as u32,
+            "visitLimit": self.config.budgets.max_visits,
             "plotLimit": self.config.budgets.max_plots,
             "speciesLimit": CAP as u32,
             "profiles": profiles,
@@ -1193,12 +1203,13 @@ impl VegetationState {
     }
 
     fn query_survey(&self, args: &Value, ctx: &QueryCtx<'_>) -> Result<Value> {
-        let mut pts = [[0.0f32; 2]; 16];
+        let mut pts = Vec::new();
         if let Some(arr) = args.get("points").and_then(Value::as_array) {
-            if arr.len() > 16 {
-                return Err("vegetation.survey accepts at most 16 points".into());
+            if arr.len() > MAX_PLOTS {
+                return Err(format!("vegetation.survey accepts at most {MAX_PLOTS} points"));
             }
-            for (i, item) in arr.iter().enumerate() {
+            pts.reserve(arr.len().max(16));
+            for item in arr {
                 if let Some(pair) = item.as_array()
                     && pair.len() == 2
                 {
@@ -1207,26 +1218,31 @@ impl VegetationState {
                     if !x.is_finite() || !z.is_finite() || x.abs() > 10_000.0 || z.abs() > 10_000.0 {
                         return Err("vegetation.survey point out of ±10000 m range".into());
                     }
-                    pts[i] = [x, z];
+                    pts.push([x, z]);
+                } else {
+                    pts.push([0.0, 0.0]);
                 }
             }
         }
+        if pts.len() < 16 {
+            pts.resize(16, [0.0, 0.0]);
+        }
         let seconds = ctx.tick as f32 / world::HZ as f32;
         let air = WeatherSample::default();
-        let mut biomes = [0u32; 16];
-        let mut scores = [[0.0f32; 4]; 16];
-        for i in 0..16 {
+        let mut biomes = Vec::with_capacity(pts.len());
+        let mut scores = Vec::with_capacity(pts.len());
+        for pt in &pts {
             let land = SurfaceSample::sample(
                 &ctx.stage.terrain,
                 ctx.water(),
                 ctx.stage.water_y,
-                pts[i][0],
-                pts[i][1],
+                pt[0],
+                pt[1],
                 seconds,
             );
             let h = habitat(&land, &air, &self.climate, self.day);
-            biomes[i] = h.biome;
-            scores[i] = h.scores;
+            biomes.push(h.biome);
+            scores.push(h.scores);
         }
         Ok(json!({
             "biomes": biomes,
@@ -1534,8 +1550,10 @@ impl PluginState for VegetationState {
         w.u32(self.deferred);
         w.u32(self.epoch);
 
-        // Species book (16 fixed slots)
-        for t in &self.book {
+        // Species book (sorted by 1-based slot)
+        w.u32(self.book.len() as u32);
+        for (&slot, t) in &self.book {
+            w.u32(slot);
             w.u32(t.species);
             w.u32(t.guild);
             w.u32(t.days);
@@ -1617,6 +1635,7 @@ impl PluginState for VegetationState {
         // Only a world whose origin has moved has these.
         if self.frame != [0.0; 3] {
             w.f32s(&self.frame);
+            w.f32(self.front);
         }
 
         w.0
@@ -1637,8 +1656,8 @@ impl PluginState for VegetationState {
         let water_y = r.f32()?;
 
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 512 * 1024 {
-            return Err("vegetation snapshot config exceeds 512 KiB".into());
+        if cfg_len > 64 * 1024 * 1024 {
+            return Err("vegetation snapshot config exceeds 64 MiB".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
         let config: VegetationConfig = world::parse_json_slice(cfg_bytes)
@@ -1687,9 +1706,17 @@ impl PluginState for VegetationState {
         let deferred = r.u32()?;
         let epoch = r.u32()?;
 
-        let mut book = [Traits::EMPTY; CAP];
-        for slot in &mut book {
-            *slot = Traits {
+        let book_len = r.u32()? as usize;
+        if book_len > CAP {
+            return Err("vegetation snapshot species book exceeds limit".into());
+        }
+        let mut book = SpeciesBook::new();
+        for _ in 0..book_len {
+            let slot = r.u32()?;
+            if !(1..=CAP as u32).contains(&slot) {
+                return Err("invalid species slot in vegetation snapshot".into());
+            }
+            let traits = Traits {
                 species: r.u32()?,
                 guild: r.u32()?,
                 days: r.u32()?.max(1),
@@ -1703,6 +1730,7 @@ impl PluginState for VegetationState {
                 summer: r.f32_array()?,
                 autumn: r.f32_array()?,
             };
+            book.insert(slot, traits);
         }
 
         let roster_len = r.u32()? as usize;
@@ -1737,7 +1765,7 @@ impl PluginState for VegetationState {
         if plants_len > MAX_PLOTS {
             return Err("vegetation snapshot active plots exceed limit".into());
         }
-        let mut plants = Vec::with_capacity(plants_len);
+        let mut plants = Vec::with_capacity(plants_len.min(4096));
         for _ in 0..plants_len {
             plants.push(r.plant()?);
         }
@@ -1746,7 +1774,7 @@ impl PluginState for VegetationState {
         if dormant_len > MAX_DORMANT {
             return Err("vegetation snapshot dormant plots exceed limit".into());
         }
-        let mut dormant = Vec::with_capacity(dormant_len);
+        let mut dormant = Vec::with_capacity(dormant_len.min(4096));
         for _ in 0..dormant_len {
             dormant.push(r.plant()?);
         }
@@ -1755,7 +1783,7 @@ impl PluginState for VegetationState {
         if retired_len > MAX_RETIRED {
             return Err("vegetation snapshot retired plots exceed limit".into());
         }
-        let mut retired = Vec::with_capacity(retired_len);
+        let mut retired = Vec::with_capacity(retired_len.min(4096));
         for _ in 0..retired_len {
             retired.push([r.u32()?, r.u32()?, r.u32()?]);
         }
@@ -1773,7 +1801,7 @@ impl PluginState for VegetationState {
         }
 
         let body_prev_len = r.u32()? as usize;
-        if body_prev_len > 4096 {
+        if body_prev_len > MAX_PLOTS {
             return Err("vegetation snapshot body prev map exceeds limit".into());
         }
         let mut body_prev_xz = BTreeMap::new();
@@ -1787,7 +1815,7 @@ impl PluginState for VegetationState {
         if contact_len > MAX_BEND_CONTACTS {
             return Err("vegetation snapshot contacts exceed limit".into());
         }
-        let mut contacts = Vec::with_capacity(contact_len);
+        let mut contacts = Vec::with_capacity(contact_len.min(4096));
         for _ in 0..contact_len {
             contacts.push(BendContact {
                 from: r.f32_array()?,
@@ -1803,6 +1831,7 @@ impl PluginState for VegetationState {
         let resolved_wetness = r.f32()?;
         let resolved_snow = r.f32()?;
         let frame: [f32; 3] = if r.pos < bytes.len() { r.f32_array()? } else { [0.0; 3] };
+        let front = if r.pos < bytes.len() { r.f32()? } else { 0.0 };
 
         if r.pos != bytes.len() {
             return Err("trailing bytes in vegetation snapshot".into());
@@ -1845,6 +1874,7 @@ impl PluginState for VegetationState {
             *at += Vec3::from_array(frame) - Vec3::from_array(self.frame);
         }
         self.frame = frame;
+        self.front = front;
         self.rebuild_derived(None);
         self.provisional = true;
         Ok(())
@@ -1944,7 +1974,7 @@ impl SimPlugin for VegetationPlugin {
         dst.visits = src.visits;
         dst.deferred = src.deferred;
         dst.epoch = src.epoch;
-        dst.book = src.book;
+        dst.book = src.book.clone();
         dst.plants = src.plants.clone();
         dst.dormant = src.dormant.clone();
         dst.retired = src.retired.clone();
@@ -2037,7 +2067,7 @@ fn build_script_schema() -> PluginScriptSchema {
             // --- Commands ---
             ScriptMethodDesc::command(
                 "species",
-                "Register a species trait profile in slot 1..=16 (species >= 5, guild 1..=4).",
+                "Register a species trait profile in a 1-based slot (species >= 5, guild 1..=4).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2249,7 +2279,7 @@ fn build_script_schema() -> PluginScriptSchema {
             ),
             ScriptMethodDesc::query(
                 "survey",
-                "Batch-evaluate habitat biome and guild suitability scores at up to 16 XZ points.",
+                "Batch-evaluate habitat biome and guild suitability scores at XZ points (padded to at least 16).",
                 json!({"type": "object", "properties": {"points": {"type": "array", "items": vec2}}}),
                 json!({
                     "type": "object",

@@ -5,7 +5,7 @@ use crate::coupled;
 use crate::facet;
 pub use crate::indexed::Sheet;
 use crate::indexed::Tracked;
-use crate::records::{EntityClothRecords, Surface, VERTS};
+use crate::records::{EntityClothRecords, Surface};
 use crate::schema::{
     PanelFabric, quat_nlerp, rotate_xyzw, sqrt_f32, unrotate_xyzw, vec_len, vec_limit,
 };
@@ -26,24 +26,24 @@ pub struct World {
     pub(crate) shapes: [Motion; 3],
     pub(crate) extra: Vec<Obstacle>,
     pub(crate) group_normal: Vec3,
-    pub(crate) paired: [bool; VERTS],
-    pub(crate) initial: [Vec3; VERTS],
-    ground: [GroundSample; VERTS],
-    pub hit: [Contact; VERTS],
-    pub exchange: [Vec3; VERTS],
+    pub(crate) paired: Vec<bool>,
+    pub(crate) initial: Vec<Vec3>,
+    ground: Vec<GroundSample>,
+    pub hit: Vec<Contact>,
+    pub exchange: Vec<Vec3>,
 }
 
-impl Default for World {
-    fn default() -> Self {
+impl World {
+    pub fn new(n: usize) -> Self {
         Self {
             shapes: [Motion::default(); 3],
             extra: Vec::new(),
             group_normal: Vec3::ZERO,
-            paired: [false; VERTS],
-            initial: [Vec3::ZERO; VERTS],
-            ground: [GroundSample::default(); VERTS],
-            hit: [Contact::default(); VERTS],
-            exchange: [Vec3::ZERO; VERTS],
+            paired: vec![false; n],
+            initial: vec![Vec3::ZERO; n],
+            ground: vec![GroundSample::default(); n],
+            hit: vec![Contact::default(); n],
+            exchange: vec![Vec3::ZERO; n],
         }
     }
 }
@@ -276,25 +276,26 @@ fn triangle_projection(x: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> Option<[f
 }
 
 fn self_contact(w: &mut Work, p: &mut Sheet, s: &Surface) {
+    let n = p.n as usize;
+    let words = n.div_ceil(32);
     for stitch in &p.weld[..p.seams as usize] {
         if stitch.cause != 0 {
             continue;
         }
         let a = stitch.a as usize;
         let b = stitch.b as usize;
-        for i in 0..3 {
+        for i in 0..words {
             let union = w.around[a][i] | w.around[b][i];
             w.around[a][i] = union;
             w.around[b][i] = union;
         }
     }
-    let n = p.n as usize;
     let mut max_r = 0.0f32;
     for t in &w.materials[..n] {
         max_r = max_r.max(t[1]);
     }
-    let mut node_low = [Vec3::ZERO; VERTS];
-    let mut node_high = [Vec3::ZERO; VERTS];
+    let mut node_low = vec![Vec3::ZERO; n];
+    let mut node_high = vec![Vec3::ZERO; n];
     for i in 0..n {
         let u = w.x[i];
         let v = if s.continuous { p.x[i] } else { u };
@@ -762,8 +763,9 @@ fn box_plane(xyz: [Vec3; 3], half: Vec3, margin: f32) -> Option<Plane> {
 }
 
 fn box_faces(w: &mut Work, p: &mut Sheet, s: &Surface, shape: Obstacle) {
-    let mut local = [Vec3::ZERO; VERTS];
-    for i in 0..p.n as usize {
+    let n = p.n as usize;
+    let mut local = vec![Vec3::ZERO; n];
+    for i in 0..n {
         local[i] = unrotate_xyzw(w.x[i] - shape.center, shape.q);
     }
     for f in 0..s.triangles as usize {

@@ -79,9 +79,6 @@ pub struct Terrain{
     pub paths:Vec<Trail>,
     pub brushes:Vec<Brush>,
     pub field:Option<HeightField>,
-    /// Ground kilometres across, with painted layers and holes.
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub landscape:Option<crate::landscape::Landscape>,
     /// Derived for a projected cell. Source catalogs retain authored terrain.
     #[serde(skip)] pub cell_patch:Option<Box<crate::levels::window::Patch>>,
 }
@@ -105,7 +102,7 @@ impl Default for Terrain{
     Self{form:Landform::Flat,water:Water::Dry,seed:83,elevation:0.,relief:1.65,wavelength:19.,
         center:[0.,0.],radius:[32.,32.],shore:8.,max_grade:0.73,wade_depth:0.12,
         turf:"#789741".into(),beach:"#d8be81".into(),trail:"#b68d5c".into(),water_color:"#197084".into(),
-        paths:vec![],brushes:vec![],field:None,surfaces:None,landscape:None,cell_patch:None}
+        paths:vec![],brushes:vec![],field:None,surfaces:None,cell_patch:None}
  }
 }
 /// `Terrain::road` over some of its pieces: 0 on a path's centre, 1 at its edge.
@@ -132,12 +129,9 @@ impl Terrain{
  pub fn has_ground(&self)->bool{self.form!=Landform::Void}
  pub fn validate(&self)->Result<()>{
     if let Some(config)=&self.surfaces{config.validate()?}
-    // A landscape spans kilometres, so its shape may too.
-    let large=self.landscape.is_some();
-    let limit=|small:f32,wide:f32|if large{wide}else{small};
-    let point=|v:&[f32;2]|v.iter().all(|p|p.abs()<=limit(512.,crate::landscape::REACH));
-    if !(self.elevation.abs()<=limit(40.,2000.)&&(0.0..=limit(32.,2000.)).contains(&self.relief)&&(1.0..=limit(200.,8192.)).contains(&self.wavelength)
-        &&point(&self.center)&&self.radius.iter().all(|x|(1.0..=limit(256.,8192.)).contains(x))&&(1.0..=limit(80.,2000.)).contains(&self.shore)
+    let point=|v:&[f32;2]|v.iter().all(|p|p.abs()<=512.);
+    if !(self.elevation.abs()<=40.&&(0.0..=32.).contains(&self.relief)&&(1.0..=200.).contains(&self.wavelength)
+        &&point(&self.center)&&self.radius.iter().all(|x|(1.0..=256.).contains(x))&&(1.0..=80.).contains(&self.shore)
         &&(0.0..=5.).contains(&self.max_grade)&&(0.0..=40.).contains(&self.wade_depth)){
         return Err("Invalid terrain dimensions, grade or wading limit".into())
     }
@@ -146,23 +140,16 @@ impl Terrain{
     if self.legacy()&&(!self.paths.is_empty()||!self.brushes.is_empty()||self.field.is_some()||self.elevation!=0.||self.water!=Water::River){
         return Err("Use flat, hills or island to edit elevation, paths and water".into())
     }
-    if large&&(self.paths.iter().map(|p|p.points.len()).sum::<usize>()>4096||self.brushes.len()>2048){
-        return Err("A landscape takes at most 2048 brushes and 4096 path points".into())
-    }
-    if !large&&self.paths.iter().map(|p|p.points.len()).sum::<usize>()>256||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
+    if self.paths.iter().map(|p|p.points.len()).sum::<usize>()>256||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
         return Err("Paths require at least two points, width 0.48–64 m and at most 256 total points".into())
     }
-    if !large&&self.brushes.len()>128||self.brushes.iter().any(|b|!point(&b.center)||!(0.5..=limit(256.,4096.)).contains(&b.radius)||!(0.0..=0.99).contains(&b.core)||!(b.add.abs()<=limit(40.,2000.))||b.level.is_some_and(|y|!(y.abs()<=limit(40.,2000.)))){
-        return Err(if large{"Terrain brushes on a landscape: radius 0.5–4096 m, core fraction 0–0.99 and height ±2000 m"}else{"At most 128 terrain brushes, radius 0.5–256 m, core fraction 0–0.99 and height ±40 m"}.into())
+    if self.brushes.len()>128||self.brushes.iter().any(|b|!point(&b.center)||!(0.5..=256.).contains(&b.radius)||!(0.0..=0.99).contains(&b.core)||!(b.add.abs()<=40.)||b.level.is_some_and(|y|!(y.abs()<=40.))){
+        return Err("At most 128 terrain brushes, radius 0.5–256 m, core fraction 0–0.99 and height ±40 m".into())
     }
     if let Some(f)=&self.field{
-        if !self.placed(f,limit(512.,crate::landscape::REACH))||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||!large&&f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
+        if !self.placed(f,512.)||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
             return Err("Expected 2–513 rows and columns of signed centimetres (±8000), spacing 0.25–128 m".into())
         }
-    }
-    if let Some(l)=&self.landscape{
-        l.validate(self)?;
-        if !l.layers.is_empty()&&self.surfaces.is_none(){return Err("Painted layers lie on terrain.surfaces.ground. Configure terrain.surfaces first".into())}
     }
     Ok(())
  }
@@ -174,20 +161,13 @@ impl Terrain{
     }else{f.origin.iter().all(|x|x.abs()<=reach)}
  }
  /// Call after changing any field of a terrain that may have been sampled.
- pub fn changed(&mut self){if let Some(l)=&mut self.landscape{l.forget()}}
- /// Everything the heights and holes of a landscape follow from.
- pub(crate) fn source(&self)->String{
-    let l=self.landscape.as_ref();
-    crate::fingerprint(&((&self.form,self.seed,self.elevation,self.relief,self.wavelength,self.center,self.radius,self.shore,&self.brushes,&self.field),
-        l.map(|l|(l.center,l.spacing,l.cells,&l.bands,&l.heights,&l.holes)),l.map(|l|(&l.layers,&l.paint))))
- }
+ #[inline] pub fn changed(&mut self){}
  pub fn height(&self,x:f32,z:f32)->f32{
-    if let Some(l)=&self.landscape{return l.height(self,x,z)}
     if let (Some(p),Some(field))=(&self.cell_patch,&self.field){return p.height(field,x,z);}
     if self.legacy(){return height(x,z)}
     self.relief_at(x,z,self.brushes.iter()).clamp(-80.,80.)
  }
- /// The shape before a landscape samples it, with the given brushes.
+ /// Relief evaluated with the given brushes.
  pub(crate) fn relief_at<'a>(&self,x:f32,z:f32,brushes:impl Iterator<Item=&'a Brush>)->f32{
     let mut y=self.elevation;
     if matches!(self.form,Landform::Hills|Landform::Island){
@@ -211,7 +191,6 @@ impl Terrain{
         let row=|k:usize|{let first=field.columns*k+i;field.cm[first]as f32*(1.-a)+field.cm[first+1]as f32*a};
         y+=(row(j)*(1.-b)+row(j+1)*b)*0.01;
     }
-    if let Some(l)=&self.landscape{y+=l.lift(x,z)}
     for b in brushes{
         let d=(x-b.center[0]).powi(2)+(z-b.center[1]).powi(2);
         if d>=b.radius*b.radius{continue}
@@ -220,61 +199,30 @@ impl Terrain{
     }
     y
  }
- /// Whether a landscape's ground is cut away here.
- pub fn hole(&self,x:f32,z:f32)->bool{self.landscape.as_ref().is_some_and(|l|l.open(self,x,z))}
- /// Whether an authored hole comes within `reach` metres of a point.
- pub fn hole_near(&self,x:f32,z:f32,reach:f32)->bool{self.landscape.as_ref().is_some_and(|l|l.holes.iter().any(|h|h.near(Vec2::new(x,z),reach)))}
- pub fn has_holes(&self)->bool{self.landscape.as_ref().is_some_and(|l|!l.holes.is_empty())}
- /// The height of the ground at a point, where there is any: not in a hole
- /// and not in a level without ground.
- pub fn ground(&self,x:f32,z:f32)->Option<f32>{(self.has_ground()&&!self.hole(x,z)).then(||self.height(x,z))}
- /// Ground with holes is a thin sheet, and rooms lie below it. Whether a thing
- /// belongs there because it is more than `sink` metres under the sheet.
- /// Without holes a thing under the ground has only sunk into it.
- pub fn under(&self,p:Vec3,sink:f32)->bool{self.has_holes()&&p.y+sink<self.height(p.x,p.z)}
- /// The ground that can carry or cover a thing at a point: none in a hole and
- /// none for a thing in the space below.
- pub fn ground_at(&self,p:Vec3,sink:f32)->Option<f32>{if self.under(p,sink){None}else{self.ground(p.x,p.z)}}
- /// What a particle or a point of cloth that comes from `from` meets at `to`:
- /// the height of the ground, or of the ceiling it is to the space below, and
- /// whether it is that ceiling. The ceiling hangs 0.1 m lower, so what rests on
- /// either side is well clear of the other.
- pub fn sheet(&self,from:Vec3,to:Vec3)->Option<(f32,bool)>{
-    let h=self.ground(to.x,to.z)?;
-    Some(if self.under(from,0.05){(h-0.1,true)}else{(h,false)})
+ #[inline] pub fn hole(&self,_x:f32,_z:f32)->bool{false}
+ #[inline] pub fn hole_near(&self,_x:f32,_z:f32,_reach:f32)->bool{false}
+ #[inline] pub fn has_holes(&self)->bool{false}
+ /// The height of the ground at a point, where there is any (none in a void level).
+ #[inline] pub fn ground(&self,x:f32,z:f32)->Option<f32>{self.has_ground().then(||self.height(x,z))}
+ #[inline] pub fn under(&self,_p:Vec3,_sink:f32)->bool{false}
+ /// The ground that can carry or cover a thing at a point.
+ #[inline] pub fn ground_at(&self,p:Vec3,_sink:f32)->Option<f32>{self.ground(p.x,p.z)}
+ /// What a particle or a point of cloth meets at `to`: the height of the ground
+ /// and whether it is a ceiling.
+ #[inline] pub fn sheet(&self,_from:Vec3,to:Vec3)->Option<(f32,bool)>{
+    Some((self.ground(to.x,to.z)?,false))
  }
- /// `under` for a camera or a sound, which can also have sunk into a slope. It
- /// is in the space below if the straight line to what it sees or hears gets
- /// there or to a hole without coming up through the ground.
- pub fn under_facing(&self,p:Vec3,at:Vec3)->bool{
-    if !self.under(p,0.){return false}
-    let steps=(p.distance(at)*8.).ceil().clamp(1.,4096.)as u32;
-    for i in 0..=steps{
-        let q=p.lerp(at,i as f32/steps as f32);
-        if self.hole(q.x,q.z){return true}
-        if q.y>=self.height(q.x,q.z){return false}
-    }
-    true
- }
- /// The ground's height, or minus infinity in a hole.
- pub fn floor(&self,x:f32,z:f32)->f32{if self.hole(x,z){f32::NEG_INFINITY}else{self.height(x,z)}}
- /// Whether an actor may stand on what is painted here.
- pub fn walkable(&self,x:f32,z:f32)->bool{self.landscape.as_ref().is_none_or(|l|l.walkable(x,z))}
- /// Add what a landscape knows of a point to a query's answer.
- pub fn describe(&self,x:f32,z:f32,out:&mut serde_json::Value){
-    if let Some(l)=&self.landscape{
-        let w=l.weights(x,z);
-        out["hole"]=self.hole(x,z).into();
-        out["layers"]=l.layers.iter().zip(w).map(|(l,w)|(l.id.clone(),serde_json::json!(w))).collect::<serde_json::Map<_,_>>().into();
-    }
- }
- /// Whether the ground lies between two points of a clear line. Without
- /// holes, a point under the ground counts as behind it.
- pub fn between(&self,a:Vec3,b:Vec3,tolerance:f32)->bool{
-    if !self.has_holes(){return self.height(b.x,b.z)>b.y+tolerance}
-    if self.hole(b.x,b.z){return false}
-    let under=|p:Vec3|self.height(p.x,p.z)>p.y+tolerance;
-    under(a)!=under(b)
+ #[inline] pub fn under_facing(&self,_p:Vec3,_at:Vec3)->bool{false}
+ /// The ground's height.
+ #[inline] pub fn floor(&self,x:f32,z:f32)->f32{self.height(x,z)}
+ /// Whether an actor may stand on the ground here.
+ #[inline] pub fn walkable(&self,_x:f32,_z:f32)->bool{true}
+ /// Add extra terrain metadata for a point to a query's answer.
+ #[inline] pub fn describe(&self,_x:f32,_z:f32,_out:&mut serde_json::Value){}
+ /// Whether the ground lies between two points of a clear line.
+ /// A point under the ground counts as behind it.
+ #[inline] pub fn between(&self,_a:Vec3,b:Vec3,tolerance:f32)->bool{
+    self.height(b.x,b.z)>b.y+tolerance
  }
  /// The straight pieces of paths that `road` can put below `reach` inside a
  /// rectangle.

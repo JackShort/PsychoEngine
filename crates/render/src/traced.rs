@@ -17,9 +17,10 @@ use art::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Rows the standard profile may spend on model parts and on scenery.
-/// Together with the box rows they make about 12.4 MiB at most.
-pub const VISUAL_ROWS: usize = 196_608;
+/// Rows the standard profile may spend on model parts. Buffers grow
+/// dynamically on demand proportional to actual scene rows rather than
+/// eagerly allocating the full budget.
+pub const VISUAL_ROWS: usize = 1_048_576;
 pub use art::trace::{MODEL_TRIANGLES, SCENERY_ROWS};
 
 /// Maximum edge of CPU coarse diffuse thumbnails kept for traced triangle
@@ -333,7 +334,9 @@ impl Library {
         if triangles.is_empty() {
             return None;
         }
-        if triangles.len() > limit || self.rows + triangles.len() + INSTANCE_ROWS > self.budget {
+        if triangles.len() > limit
+            || self.rows.saturating_add(triangles.len()).saturating_add(INSTANCE_ROWS) > self.budget
+        {
             self.refused += triangles.len();
             return None;
         }
@@ -342,7 +345,7 @@ impl Library {
         self.cooked += fitted.is_some() as usize;
         let model = fitted.unwrap_or_else(|| Model::build(triangles));
         self.millis += crate::timestamp() - start;
-        if self.rows + model.rows.len() + INSTANCE_ROWS > self.budget {
+        if self.rows.saturating_add(model.rows.len()).saturating_add(INSTANCE_ROWS) > self.budget {
             self.refused += triangles.len();
             return None;
         }
@@ -368,7 +371,10 @@ impl Library {
         dynamic: bool,
         active: bool,
     ) -> Option<usize> {
-        if self.rows + INSTANCE_ROWS > self.budget || !world.is_finite() || world.determinant().abs() < 1e-12 {
+        if self.rows.saturating_add(INSTANCE_ROWS) > self.budget
+            || !world.is_finite()
+            || world.determinant().abs() < 1e-12
+        {
             self.refused += self.models[model].triangles;
             return None;
         }
@@ -1021,5 +1027,54 @@ mod tests {
         assert!(hit.front && hit.albedo.x > hit.albedo.y);
         assert!(trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(4., 0., 5.), -Vec3::Z, 1e-3, 50.).is_none());
         assert!(scenery(&g, &cooked, 0).models.is_empty());
+    }
+
+    #[test]
+    fn lifted_row_budgets_accept_models_over_65536_triangles_without_eager_allocation() {
+        assert_eq!(VISUAL_ROWS, 1_048_576);
+        assert_eq!(SCENERY_ROWS, 262_144);
+        assert_eq!(MODEL_TRIANGLES, 524_288);
+
+        // Compact stays 0; standard reports lifted budget; empty library allocates 0 rows.
+        let empty = Library::new(VISUAL_ROWS);
+        let empty_mesh = assemble(&[&empty], 8192);
+        assert!(empty_mesh.rows.is_empty() && empty_mesh.model_rows.is_empty());
+        assert_eq!(summary(&empty_mesh, 0, 0, true, None)["rowBudget"], 0);
+        assert_eq!(summary(&empty_mesh, 0, 0, false, None)["rowBudget"], VISUAL_ROWS + SCENERY_ROWS);
+
+        // A model with 70,000 triangles (> old 65,536 limit) is admitted, assembled, and traced.
+        let count = 70_000usize;
+        let mut tris = Vec::with_capacity(count);
+        for idx in 0..count {
+            let x = (idx % 280) as f32 * 0.5;
+            let z = (idx / 280) as f32 * 0.5;
+            let a = vec3(x, 0., z);
+            tris.push(Triangle {
+                points: [a, a + vec3(0.4, 0., 0.), a + vec3(0., 0., 0.4)],
+                albedo: vec3(0.25, 0.75, 0.35),
+                emission: 0.,
+                two_sided: true,
+            });
+        }
+        let mut lib = Library::new(VISUAL_ROWS);
+        let model = lib.model(&tris, None).expect("70,000-triangle model must fit lifted MODEL_TRIANGLES and VISUAL_ROWS");
+        assert!(lib.place(model, Mat4::IDENTITY, Vec3::ONE, 0., 4001));
+        assert_eq!(lib.refused, 0);
+
+        let base = 8192u32;
+        let mesh = assemble(&[&lib], base);
+        assert_eq!((mesh.models, mesh.instances, mesh.triangles), (1, 1, count));
+        assert!(mesh.rows.len() < VISUAL_ROWS);
+        assert!((base as usize + mesh.rows.len()) < (1 << 24));
+
+        // Verify a triangle past index 65,536 traces cleanly through the assembled buffer.
+        let mut buf = vec![[0.; 12]; base as usize];
+        buf.extend(mesh.rows.iter().copied());
+        let hi = 68_500usize;
+        let hx = (hi % 280) as f32 * 0.5 + 0.1;
+        let hz = (hi / 280) as f32 * 0.5 + 0.1;
+        let hit = trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(hx, 4., hz), -Vec3::Y, 1e-3, 20.)
+            .expect("ray must hit triangle past old 65,536 index boundary");
+        assert!((hit.t - 4.).abs() < 1e-4 && hit.tag == 4001);
     }
 }

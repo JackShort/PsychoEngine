@@ -1,6 +1,6 @@
 # Traced meshes for indirect light and reflections
 
-On the standard profile the renderer traces rays against the triangles of a level's opaque rigid geometry, in a compute-friendly two-level hierarchy that runs on the WebGPU baseline (and through hardware ray queries on native desktop adapters that offer `EXPERIMENTAL_RAY_QUERY`). Three consumers use it: the irradiance probe update, whose rays stop at real surfaces and take their colour; glossy reflections, which find off-screen and hidden geometry where they used to fall back to the 18 × 18 box reflection probes or the sky; and lamp shadows that fall back to proxies, which see through hollow meshes. Static placements, static physics bodies, and moving rigid opaque props/bodies all share each model's resident BLAS triangle tree, updating moving placements via fast per-frame TLAS-only refit. Skinned and deforming meshes, foliage, blended and cut-out surfaces keep their box proxies, and the compact profile uses only box proxies.
+On the standard profile the renderer traces rays against the triangles of a level's opaque rigid geometry, in a compute-friendly two-level hierarchy that runs on the WebGPU baseline (and through hardware ray queries on Windows and Linux where the adapter offers `EXPERIMENTAL_RAY_QUERY`). Three consumers use it: the irradiance probe update, whose rays stop at real surfaces and take their colour; glossy reflections, which find off-screen and hidden geometry where they used to fall back to the 18 × 18 box reflection probes or the sky; and lamp shadows that fall back to proxies, which see through hollow meshes. Static placements, static physics bodies, and moving rigid opaque props/bodies all share each model's resident BLAS triangle tree, updating moving placements via fast per-frame TLAS-only refit. Skinned and deforming meshes, foliage, blended and cut-out surfaces keep their box proxies, and the compact profile uses only box proxies.
 
 ## Switch it off for one draw
 
@@ -37,7 +37,7 @@ The hierarchy has two levels. Each model has one triangle tree in model space, b
 
 ### Native ray queries
 
-wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, native only and marked experimental. Its back ends turn it on for Vulkan, for Direct3D 12 at ray tracing tier 1.1 with shader model 6.5, and for Metal devices that support ray tracing. Where the adapter offers it, the desktop player requests it (accepting wgpu's experimental-features token) and traces both the probe update pass (`probes.wgsl`) **and** the forward pass's glossy reflections and proxy lamp shadow rays (`main.wgsl`) through `crates/render/src/ray_query.rs` and `shaders/trace_native.wgsl`:
+wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, native only and marked experimental. Its back ends turn it on for Vulkan, for Direct3D 12 at ray tracing tier 1.1 with shader model 6.5, and for Metal devices that support ray tracing. Where the adapter offers it, the desktop player requests it, except [on a Mac](#ray-queries-on-a-mac) (accepting wgpu's experimental-features token) and traces both the probe update pass (`probes.wgsl`) **and** the forward pass's glossy reflections and proxy lamp shadow rays (`main.wgsl`) through `crates/render/src/ray_query.rs` and `shaders/trace_native.wgsl`:
 
 - Each traced model becomes one resident bottom-level structure (BLAS) of its triangles in model space, and active placements pack densely into the top-level structure (TLAS) so `hit.instance_index` indexes `traced_rows[0..active_count]` 1-to-1.
 - A second buffer (`traced_rows`) holds one row per dense active placement slot with its tint and emission, followed by every model's triangle rows in geometry order. Each instance's custom data is the row of its model's first triangle, so a hit reads the same row the walk would.
@@ -45,9 +45,16 @@ wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, nati
 - The linker renames the walk to `mesh_trace_walk` and adds a `mesh_trace` that takes the same arguments and keeps its rules. A shadow ray weighs each candidate and passes the back faces of closed models; any other ray takes the nearest hit, with the normal turned to face the ray and the triangle's colour times the placement's tint.
 - Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. Acceleration-structure builds/refits submit cleanly ahead of `settle_ray_queries` before both probes and forward passes run.
 
-The browser WebAssembly build and the compact profile stay strictly on the portable `trace_walk.wgsl` software walk. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` reports `models`, `instances`, `triangles`, `bytes`, `blasBuilds`, `tlasRefits`, and `reason`; it is `null` on the walk. `device.rayQueries` says whether hardware ray queries are active, and `device.rayQueryPath.stages` lists which stages use them (`["probes", "reflections", "lampShadows"]`, `["probes"]` on Metal or if an adapter rejects fragment-stage ray queries while accepting compute, or `[]` on the walk).
+The browser WebAssembly build and the compact profile stay strictly on the portable `trace_walk.wgsl` software walk. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` reports `models`, `instances`, `triangles`, `bytes`, `blasBuilds`, `tlasRefits`, and `reason`; it is `null` on the walk. `device.rayQueries` says whether hardware ray queries are active, and `device.rayQueryPath.stages` lists which stages use them (`["probes", "reflections", "lampShadows"]`, `["probes"]` on Metal when asked for or if an adapter rejects fragment-stage ray queries while accepting compute, or `[]` on the walk).
 
-On Metal the forward pass takes the walk by choice and only the probe update uses ray queries. For a fragment pipeline that holds a ray query the driver sets aside 1.4 to 1.5 GB on an M3 Max with macOS 27, even for one triangle and whatever the size of the picture; a compute pipeline takes about 0.5 GB. None of it appears in Metal's own count of the device's memory. The forward pass was also slower in every scene measured, see [the measurements](#measurements). `PSYCHOENGINE_RAY_QUERY=forward` traces it in hardware there too, for comparison. Vulkan and Direct3D 12 trace both and have not been measured.
+### Ray queries on a Mac
+
+On Metal the player passes ray queries over and takes the walk everywhere, because they cost memory and hardly any time is won:
+
+- The probe update with ray queries takes 0.7 GB more memory for the whole program, in small scenes on an M3 Max with macOS 27. Since most probes [rest](bounce-light.md#rest-and-wake), it was 0.02 to 0.03 ms slower there, and 0.04 to 0.24 ms faster in a large game. See [the measurements](#measurements).
+- For a fragment pipeline that holds a ray query the driver sets aside 1.4 to 1.5 GB, even for one triangle and whatever the size of the picture. The forward pass was also slower in every scene measured.
+
+None of this memory appears in Metal's own count of the device's memory. `PSYCHOENGINE_RAY_QUERY=on` traces the probes in hardware on a Mac, and `forward` the forward pass as well, for comparison. Vulkan and Direct3D 12 trace both and have not been measured.
 
 A device that cannot trace in hardware takes the walk for the session instead of failing. For example, wgpu can offer the feature on an adapter whose device request then fails.
 - If the device request with ray queries fails, the player requests the device again without them, as `PSYCHOENGINE_RAY_QUERY=off` would.
@@ -60,12 +67,13 @@ The player catches these failures in error scopes, so none of them reaches `erro
 |---|---|---|
 | `in use` | `ray queries` | The adapter offers ray queries and the probe rays use them. |
 | `not offered` | `walk` | The adapter does not offer them. |
+| `passed over` | `walk` | The adapter offers them, but the walk is the better choice there, as on a Mac. |
 | `switched off` | `walk` | `PSYCHOENGINE_RAY_QUERY=off`. |
 | `device creation failed` | `walk` | The request with ray queries failed. |
 | `pipeline failed` | `walk` | The probe pipeline with ray queries failed. |
 | `build failed` | `walk` | The acceleration structures failed. |
 
-Each entry also has `offered`, whether the adapter offers ray queries, and a `reason` holding wgpu's error, or the switch for `switched off`. For tests, `PSYCHOENGINE_RAY_QUERY=fail-device`, `fail-pipeline` or `fail-build` makes that step fail on purpose: the device request asks for a texture limit no adapter meets, the pipeline gets a type error, or the build reads past the end of its vertices.
+Each entry also has `offered`, whether the adapter offers ray queries, and a `reason` holding wgpu's error, the switch for `switched off`, or why they were `passed over`. For tests, `PSYCHOENGINE_RAY_QUERY=fail-device`, `fail-pipeline` or `fail-build` makes that step fail on purpose: the device request asks for a texture limit no adapter meets, the pipeline gets a type error, or the build reads past the end of its vertices.
 
 ## What is traced
 
@@ -114,7 +122,7 @@ Probe relocation still moves a probe out of a proxy box, except out of a covered
 
 Surfaces of roughness 0.08 to 0.42 get their reflection from [a pass of their own](#a-pass-for-glossy-surfaces). The rest of this section holds for smoother surfaces, and for all where that pass does not run.
 
-Opaque surfaces trace one ray along the reflected direction, spread by roughness and turned per pixel and with the temporal jitter. A hit replaces the box-projected reflection probes, lit with the sun and its shadow, lamps and the probe field; a miss keeps the box probes and the sky. The weight fades with roughness, over the last quarter of the reach, and with the size of the reflection in the pixel: where the reflection's weight is under 4 percent in every channel nothing is traced, and it reaches full weight at 10 percent. This leaves out the head-on reflections of most dielectrics. An anisotropic lobe fades by its roughness along its stretch, so brushed metal takes its reflection from the probes ([materials](materials.md#anisotropy)). A clear coat traces its own ray, mirrored about the coat's normal without the base layer's anisotropy and weighted by the coat's Fresnel term times its weight. An eye's cornea does the same about the eyeball's smooth normal. Both reflect about 2 to 4 percent head-on, so like other dielectrics they reach the 4 percent threshold only toward grazing angles; their head-on catchlights come from lamps and the reflection probes.
+Opaque surfaces trace one ray along the reflected direction, spread by roughness and turned per pixel and with the temporal jitter. A hit replaces the box-projected reflection probes, lit with the sun and its shadow, lamps and the probe field; a miss keeps the box probes and the sky. The weight fades with roughness, over the last quarter of the reach, and with the size of the reflection in the pixel: where the reflection's weight is under 4 percent in every channel nothing is traced, and it reaches full weight at 10 percent. This leaves out the head-on reflections of most dielectrics. An anisotropic lobe fades by its roughness along its stretch, so brushed metal takes its reflection from the probes ([materials](materials.md#anisotropy)). A clear coat traces its own ray, mirrored about the coat's normal without the base layer's anisotropy and weighted by the coat's Fresnel term times its weight. An eye's cornea does the same about the eyeball's smooth normal. Both reflect about 2 to 4 percent head-on, so like other dielectrics they reach the 4 percent threshold only toward grazing angles; their head-on catchlights come from lamps and the reflection probes. Glass reflects a little over 4 percent head-on, so a ray would start there and then replace a few thousandths of the probes. Glass therefore traces only where the ray replaces at least 2 percent of them, and the ray fades in up to 5 percent.
 
 Where no traced hit or box probe covers the reflection, and no filtered sky dome is set, its light comes from the probe field. The field is read about the lobe's dominant direction, which leans from the mirror direction toward the normal as the lobe widens (Lagarde and de Rousiers 2014). The read uses the same taps and visibility weights as the diffuse read at the normal. The weight is the GGX lobe's directional albedo, `lobe_albedo` in `global.wgsl`. That function is a polynomial fit of the height-correlated Smith lobe that the reference integrates, within 7 percent at a reflectance of 0.04 and within 0.06 for metals. With a filtered dome, the dome's split-sum lookup supplies the weight, and the sky replaces the field where it is open.
 
@@ -292,7 +300,18 @@ In the desktop player on the same machine, through Metal, at 1280 × 720 from ea
 | Courtyard | 9 models, 45 instances, 5,100 triangles; 553 KB of rows | 0.563 → 0.499 ms: **−0.06 to −0.10 ms**, 11 to 16 percent | 4.88 → 4.85 ms | 0.04 steps of 255 apart, two walk runs 0.003 |
 | Showcase | 22 models, 107 instances, 8,556 triangles; 926 KB of rows | 0.310 → 0.301 ms: **−0.01 to −0.04 ms**, 3 to 12 percent | 4.76 → 4.71 ms | 0.01 steps apart, two walk runs 0.61 |
 
-Those figures are from before the forward pass could trace in hardware. A later comparison on the same machine, at full scale on a high-density 1280 × 720 window with other work running, set that (`PSYCHOENGINE_RAY_QUERY=forward`) against the walk in the forward pass, two runs each in alternating order. Memory is the whole program's footprint in play.
+Those figures are from before the probes learned to rest. On 23 December the same comparison, on a Mac busy with other work, gave (medians of three alternating runs, with the range):
+
+| Scene | Indirect pass, walk → ray queries | Memory of the whole program, walk → ray queries |
+| --- | --- | --- |
+| Courtyard | 0.26 (0.25 to 0.28) → 0.27 (0.27 to 0.28) ms | 1.33 (1.30 to 1.35) → 2.04 (2.03 to 2.04) GB |
+| Courtyard, walking | 0.25 (0.25 to 0.25) → 0.28 (0.27 to 0.28) ms | 1.35 (1.33 to 1.35) → 2.03 (2.01 to 2.04) GB |
+| Showcase | 0.21 (0.21 to 0.22) → 0.25 (0.24 to 0.25) ms | 1.26 (1.26 to 1.27) → 1.95 (1.94 to 1.96) GB |
+| A forest game, two starting places | 0.52 → 0.48 ms and 0.77 → 0.53 ms | Between 6.0 and 8.9 GB from run to run either way, so no difference can be told |
+
+The forward pass didn't differ beyond the noise, since it takes the walk either way. This is why a Mac now takes the walk for the probes too.
+
+The figures of the first table are also from before the forward pass could trace in hardware. A later comparison on the same machine, at full scale on a high-density 1280 × 720 window with other work running, set that (`PSYCHOENGINE_RAY_QUERY=forward`) against the walk in the forward pass, two runs each in alternating order. Memory is the whole program's footprint in play.
 
 | Scene | Forward pass, ray queries → walk | Memory, ray queries → walk |
 | --- | --- | --- |
@@ -355,6 +374,6 @@ The native comparison needs the desktop player beside the engine:
 python3 tests/e2e/ray_queries.py target/bench-courtyard target/v030-showcase
 ```
 
-It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent.
+It exports each folder as a desktop game, plays it in a window from its opening camera with `PSYCHOENGINE_RAY_QUERY=on` and `off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent.
 
 Then it plays each folder once more with each of `fail-device`, `fail-pipeline` and `fail-build`. Each run must report no errors, report `device.rayQueries` false with no structures built and `device.rayQueryPath.path` as `walk`, and draw within the same bounds of the closest walk capture. On an adapter that offers ray queries, each run must also report the failure's `state` and a `reason`. Results go to `target/ray-queries/ray-queries.json`.

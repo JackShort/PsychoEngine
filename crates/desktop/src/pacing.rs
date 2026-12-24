@@ -159,12 +159,12 @@ impl Resolution {
     pub fn shading(&self) -> Option<Value> {
         if matches!(self.mode, Scale::Auto) { self.relief.shading() } else { None }
     }
-    /// `"auto"` or a fixed fraction from 0.46 to 1.
+    /// `"auto"` or a fixed fraction from 0.46 to 2.
     pub fn configure(&mut self, mode: &Value, frame: u32) -> bool {
         if mode == "auto" {
             self.mode = Scale::Auto;
             self.scale = self.start;
-        } else if let Some(v) = mode.as_f64().filter(|v| (0.46..=1.).contains(v)) {
+        } else if let Some(v) = mode.as_f64().filter(|v| (0.46..=2.).contains(v)) {
             self.mode = Scale::Fixed(v);
             self.scale = v;
         } else {
@@ -436,8 +436,9 @@ impl Resolution {
 }
 
 fn common_rate(hz: f64) -> f64 {
-    const COMMON: [f64; 15] = [
-        24., 30., 48., 50., 60., 72., 75., 80., 90., 96., 100., 120., 144., 165., 240.,
+    const COMMON: [f64; 19] = [
+        24., 30., 48., 50., 60., 72., 75., 80., 90., 96., 100., 120., 144., 165., 180., 240., 300.,
+        360., 480.,
     ];
     COMMON
         .into_iter()
@@ -491,7 +492,7 @@ impl Cadence {
             self.limit = None;
         } else if let Some(v) = hz
             .as_f64()
-            .filter(|v| [30., 40., 60., 90., 120.].contains(v))
+            .filter(|v| v.is_finite() && (20. ..=1000.).contains(v))
         {
             self.limit = Some(v);
         } else {
@@ -530,7 +531,7 @@ impl Cadence {
     }
     /// The median scan time rejects one missed pass or a display transition.
     pub fn callback(&mut self, scan: f64) {
-        if !scan.is_finite() || !(3. ..=45.).contains(&scan) {
+        if !scan.is_finite() || !(1. ..=45.).contains(&scan) {
             return;
         }
         self.display.push(scan);
@@ -567,7 +568,7 @@ impl Cadence {
         let display_hz = (1000. / self.refresh + 0.5).floor();
         // Choose a whole number of refreshes per update whenever possible.
         let fast_hz = if self.base == 60. {
-            display_hz.min(120.)
+            display_hz
         } else {
             display_hz / (display_hz / 45.).ceil()
         };
@@ -685,10 +686,35 @@ mod tests {
             c.selected
         };
         assert_eq!(settle(59.94), 60.);
-        assert_eq!(settle(240.), 120.);
+        assert_eq!(settle(144.), 144.);
+        assert_eq!(settle(240.), 240.);
+        assert_eq!(settle(360.), 360.);
         // Unknown and absurd rates leave the last one in place.
         assert_eq!(settle(0.), 60.);
         assert_eq!(settle(f64::NAN), 60.);
+    }
+
+    #[test]
+    fn high_refresh_callbacks_explicit_limits_and_supersampling_configure_cleanly() {
+        let mut c = Cadence::new(false, None);
+        for _ in 0..32 {
+            c.callback(1000. / 360.);
+        }
+        assert_eq!((1000. / c.refresh + 0.5).floor(), 360.);
+        for hz in [30., 60., 120., 144., 165., 240., 360.] {
+            assert!(c.configure(&json!(hz), 0), "expected {hz} Hz to be accepted");
+            assert_eq!(c.selected, hz);
+        }
+        for bad in [0., 10., 1001., -60.] {
+            assert!(!c.configure(&json!(bad), 0), "expected {bad} Hz to be rejected");
+        }
+        let mut r = Resolution::new(false, None);
+        assert!(r.configure(&json!(1.5), 0));
+        assert_eq!(r.scale, 1.5);
+        assert!(r.configure(&json!(2.0), 0));
+        assert_eq!(r.scale, 2.0);
+        assert!(!r.configure(&json!(2.5), 0));
+        assert!(!r.configure(&json!(0.4), 0));
     }
 
     fn gpu_row(frame: u32, ms: f32) -> [f32; 12] {

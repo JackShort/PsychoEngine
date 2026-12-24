@@ -60,7 +60,6 @@ impl Changes {
             || before.radius != after.radius
             || before.shore != after.shore
             || before.field != after.field
-            || before.landscape != after.landscape
             || before.wade_depth != after.wade_depth
             || before.max_grade != after.max_grade
         {

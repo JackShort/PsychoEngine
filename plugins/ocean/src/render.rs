@@ -12,8 +12,9 @@
 //! spectral compute resources (~7.76 MiB) until `OceanState::spectral_active` becomes `true`.
 
 use crate::OceanPlugin;
-use crate::schema::{HYDRO_GPU_BYTES, OceanConfig};
+use crate::schema::{DEFAULT_SPRAY_CAPACITY, HYDRO_GPU_BYTES, OceanConfig};
 use crate::sim::OceanState;
+use crate::waves;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
     FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
@@ -33,7 +34,6 @@ const SLOT_DRAW: u32 = 5;
 
 const COAST_N: u32 = 256;
 const FFT_N: u32 = 128;
-const SPRAY_CAPACITY: u32 = 12_288;
 const SURFACE_SECTORS: u32 = 256;
 const SURFACE_BANDS: u32 = 192;
 const SURFACE_VERTICES: u32 = SURFACE_SECTORS * SURFACE_BANDS * 6;
@@ -333,11 +333,13 @@ struct SpectralGpu {
     // Buffers
     uniform: wgpu::Buffer,
     sea: wgpu::Buffer,
+    sea_capacity_bytes: u64,
     modes: wgpu::Buffer,
     _fft_rows: wgpu::Buffer,
     _roots: wgpu::Buffer,
     bed: wgpu::Buffer,
     spray_drops: wgpu::Buffer,
+    spray_capacity: u32,
     spray_stats: wgpu::Buffer,
 
     // Textures & views
@@ -353,26 +355,26 @@ struct SpectralGpu {
     wake: wgpu::Texture,
     wake_view: wgpu::TextureView,
     coast_base: wgpu::Texture,
-    _coast_base_view: wgpu::TextureView,
+    coast_base_view: wgpu::TextureView,
     coast_drive: wgpu::Texture,
     coast_drive_view: wgpu::TextureView,
     coast_pressure: wgpu::Texture,
-    _coast_pressure_view: wgpu::TextureView,
+    coast_pressure_view: wgpu::TextureView,
     coast_memory: wgpu::Texture,
-    _coast_memory_view: wgpu::TextureView,
+    coast_memory_view: wgpu::TextureView,
     coast_wave_a: wgpu::Texture,
     coast_wave_a_view: wgpu::TextureView,
     coast_wave_b: wgpu::Texture,
-    _coast_wave_b_view: wgpu::TextureView,
+    coast_wave_b_view: wgpu::TextureView,
     coast_surf_a: wgpu::Texture,
     coast_surf_a_view: wgpu::TextureView,
     coast_surf_b: wgpu::Texture,
-    _coast_surf_b_view: wgpu::TextureView,
+    coast_surf_b_view: wgpu::TextureView,
 
     _air_cells: wgpu::Texture,
     air_cells_view: wgpu::TextureView,
 
-    // Compute pipelines & bind groups
+    // Compute pipelines, layouts & bind groups
     fft_rows_pipe: wgpu::ComputePipeline,
     fft_rows_bg: wgpu::BindGroup,
     fft_columns_pipe: wgpu::ComputePipeline,
@@ -380,16 +382,21 @@ struct SpectralGpu {
     froth_pipe: wgpu::ComputePipeline,
     froth_bg: wgpu::BindGroup,
     coast_floor_pipe: wgpu::ComputePipeline,
+    coast_floor_bgl: wgpu::BindGroupLayout,
     coast_floor_bg: wgpu::BindGroup,
     coast_force_pipe: wgpu::ComputePipeline,
+    coast_force_bgl: wgpu::BindGroupLayout,
     coast_force_bg: wgpu::BindGroup,
     coast_step_pipe: wgpu::ComputePipeline,
+    coast_step_bgl: wgpu::BindGroupLayout,
     coast_step_bg: [wgpu::BindGroup; 2],
     coast_finish_pipe: wgpu::ComputePipeline,
+    coast_finish_bgl: wgpu::BindGroupLayout,
     coast_finish_bg: wgpu::BindGroup,
     spray_clear_pipe: wgpu::ComputePipeline,
     spray_clear_bg: wgpu::BindGroup,
     spray_flight_pipe: wgpu::ComputePipeline,
+    spray_flight_bgl: wgpu::BindGroupLayout,
     spray_flight_bg: wgpu::BindGroup,
 
     // Render pipelines, layouts & bind groups
@@ -400,6 +407,7 @@ struct SpectralGpu {
     water_film_bgl: wgpu::BindGroupLayout,
     water_film_bg: wgpu::BindGroup,
     spray_draw_pipe: wgpu::RenderPipeline,
+    spray_draw_bgl: wgpu::BindGroupLayout,
     spray_draw_bg: wgpu::BindGroup,
 
     // Runtime state tracking
@@ -415,6 +423,7 @@ impl SpectralGpu {
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
         scene_copy_view: &wgpu::TextureView,
+        spray_capacity: u32,
     ) -> Self {
         let d = gpu.device;
         let q = gpu.queue;
@@ -424,6 +433,8 @@ impl SpectralGpu {
         let f_filter = wgpu::TextureSampleType::Float { filterable: true };
         let rgba16f = wgpu::TextureFormat::Rgba16Float;
         let rgba8 = wgpu::TextureFormat::Rgba8Unorm;
+        let spray_capacity = spray_capacity.max(64);
+        let sea_capacity_bytes = (waves::SEA_MIN_WORDS as u64) * 16;
 
         // --- Buffers ---
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
@@ -434,7 +445,7 @@ impl SpectralGpu {
         });
         let sea = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-ocean.sea"),
-            size: 46 * 16,
+            size: sea_capacity_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -470,7 +481,7 @@ impl SpectralGpu {
 
         let spray_drops = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-ocean.spray_drops"),
-            size: (SPRAY_CAPACITY * 64) as u64,
+            size: (spray_capacity as u64) * 64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1075,11 +1086,13 @@ impl SpectralGpu {
         Self {
             uniform,
             sea,
+            sea_capacity_bytes,
             modes,
             _fft_rows: fft_rows,
             _roots: roots,
             bed,
             spray_drops,
+            spray_capacity,
             spray_stats,
             _fft_long: fft_long,
             fft_long_view,
@@ -1092,21 +1105,21 @@ impl SpectralGpu {
             wake,
             wake_view,
             coast_base,
-            _coast_base_view: coast_base_view,
+            coast_base_view,
             coast_drive,
             coast_drive_view,
             coast_pressure,
-            _coast_pressure_view: coast_pressure_view,
+            coast_pressure_view,
             coast_memory,
-            _coast_memory_view: coast_memory_view,
+            coast_memory_view,
             coast_wave_a,
             coast_wave_a_view,
             coast_wave_b,
-            _coast_wave_b_view: coast_wave_b_view,
+            coast_wave_b_view,
             coast_surf_a,
             coast_surf_a_view,
             coast_surf_b,
-            _coast_surf_b_view: coast_surf_b_view,
+            coast_surf_b_view,
             _air_cells: air_cells,
             air_cells_view,
             fft_rows_pipe,
@@ -1116,16 +1129,21 @@ impl SpectralGpu {
             froth_pipe,
             froth_bg,
             coast_floor_pipe,
+            coast_floor_bgl,
             coast_floor_bg,
             coast_force_pipe,
+            coast_force_bgl,
             coast_force_bg,
             coast_step_pipe,
+            coast_step_bgl,
             coast_step_bg,
             coast_finish_pipe,
+            coast_finish_bgl,
             coast_finish_bg,
             spray_clear_pipe,
             spray_clear_bg,
             spray_flight_pipe,
+            spray_flight_bgl,
             spray_flight_bg,
             surface_draw_pipe,
             surface_draw_bgl,
@@ -1134,12 +1152,180 @@ impl SpectralGpu {
             water_film_bgl,
             water_film_bg,
             spray_draw_pipe,
+            spray_draw_bgl,
             spray_draw_bg,
             bed_digest: String::new(),
             froth_ready: false,
             history_ready: false,
             stepped_once: false,
         }
+    }
+
+    fn ensure_sea_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        needed_bytes: u64,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+        scene_copy_view: &wgpu::TextureView,
+    ) {
+        if needed_bytes <= self.sea_capacity_bytes {
+            return;
+        }
+        let new_size = needed_bytes
+            .next_power_of_two()
+            .max((waves::SEA_MIN_WORDS as u64) * 16);
+        self.sea = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-ocean.sea"),
+            size: new_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.sea_capacity_bytes = new_size;
+        self.coast_floor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.coast_floor.bg"),
+            layout: &self.coast_floor_bgl,
+            entries: &[
+                bg_buf(0, &self.sea),
+                bg_buf(1, &self.bed),
+                bg_tex(2, &self.coast_base_view),
+            ],
+        });
+        self.coast_force_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.coast_force.bg"),
+            layout: &self.coast_force_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_tex(1, &self.fft_long_view),
+                bg_tex(2, &self.fft_mid_view),
+                bg_tex(3, &self.fft_short_view),
+                bg_sam(4, repeat_sampler),
+                bg_buf(5, &self.sea),
+                bg_tex(6, &self.coast_base_view),
+                bg_tex(7, &self.coast_view),
+                bg_tex(8, &self.coast_wave_b_view),
+                bg_tex(9, &self.coast_surf_a_view),
+                bg_sam(10, clamp_sampler),
+                bg_tex(11, &self.coast_drive_view),
+                bg_tex(12, &self.coast_pressure_view),
+                bg_tex(13, &self.coast_memory_view),
+                bg_tex(14, &self.coast_wave_a_view),
+            ],
+        });
+        self.coast_step_bg = [
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pe-ocean.coast_step.a_to_b"),
+                layout: &self.coast_step_bgl,
+                entries: &[
+                    bg_uniform_dyn(0, &self.uniform),
+                    bg_buf(1, &self.sea),
+                    bg_tex(2, &self.coast_drive_view),
+                    bg_tex(3, &self.coast_pressure_view),
+                    bg_tex(4, &self.coast_surf_a_view),
+                    bg_tex(5, &self.coast_wave_a_view),
+                    bg_sam(6, clamp_sampler),
+                    bg_tex(7, &self.coast_surf_b_view),
+                    bg_tex(8, &self.coast_wave_b_view),
+                ],
+            }),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pe-ocean.coast_step.b_to_a"),
+                layout: &self.coast_step_bgl,
+                entries: &[
+                    bg_uniform_dyn(0, &self.uniform),
+                    bg_buf(1, &self.sea),
+                    bg_tex(2, &self.coast_drive_view),
+                    bg_tex(3, &self.coast_pressure_view),
+                    bg_tex(4, &self.coast_surf_b_view),
+                    bg_tex(5, &self.coast_wave_b_view),
+                    bg_sam(6, clamp_sampler),
+                    bg_tex(7, &self.coast_surf_a_view),
+                    bg_tex(8, &self.coast_wave_a_view),
+                ],
+            }),
+        ];
+        self.coast_finish_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.coast_finish.bg"),
+            layout: &self.coast_finish_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.sea),
+                bg_tex(2, &self.coast_drive_view),
+                bg_tex(3, &self.coast_pressure_view),
+                bg_tex(4, &self.coast_memory_view),
+                bg_tex(5, &self.coast_surf_a_view),
+                bg_tex(6, &self.coast_wave_a_view),
+                bg_tex(7, &self.coast_view),
+                bg_tex(8, &self.wake_view),
+                bg_tex(9, &self.coast_wave_b_view),
+            ],
+        });
+        self.spray_flight_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.spray_flight.bg"),
+            layout: &self.spray_flight_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.sea),
+                bg_tex(2, &self.fft_long_view),
+                bg_tex(3, &self.fft_mid_view),
+                bg_tex(4, &self.fft_short_view),
+                bg_sam(5, repeat_sampler),
+                bg_buf(6, &self.bed),
+                bg_tex(7, &self.coast_view),
+                bg_tex(8, &self.wake_view),
+                bg_sam(9, clamp_sampler),
+                bg_buf(10, &self.spray_stats),
+                bg_buf(11, &self.spray_drops),
+            ],
+        });
+        self.rebind_scene_copy(device, repeat_sampler, clamp_sampler, scene_copy_view);
+    }
+
+    fn ensure_spray_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        target_capacity: u32,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let target = target_capacity.max(64);
+        if target == self.spray_capacity {
+            return false;
+        }
+        self.spray_drops = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-ocean.spray_drops"),
+            size: (target as u64) * 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.spray_capacity = target;
+        self.spray_flight_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.spray_flight.bg"),
+            layout: &self.spray_flight_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.sea),
+                bg_tex(2, &self.fft_long_view),
+                bg_tex(3, &self.fft_mid_view),
+                bg_tex(4, &self.fft_short_view),
+                bg_sam(5, repeat_sampler),
+                bg_buf(6, &self.bed),
+                bg_tex(7, &self.coast_view),
+                bg_tex(8, &self.wake_view),
+                bg_sam(9, clamp_sampler),
+                bg_buf(10, &self.spray_stats),
+                bg_buf(11, &self.spray_drops),
+            ],
+        });
+        self.spray_draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-ocean.spray_draw.bg"),
+            layout: &self.spray_draw_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.spray_drops),
+            ],
+        });
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1305,6 +1491,7 @@ impl SpectralGpu {
 pub struct OceanRenderInstance {
     hdr_format: wgpu::TextureFormat,
     hydro_records: wgpu::Buffer,
+    hydro_records_bytes: u64,
     repeat_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
 
@@ -1418,12 +1605,17 @@ impl OceanRenderInstance {
 
         let cfg = OceanConfig::from_project(project).ok().flatten();
         let initial_spectral = cfg.as_ref().is_some_and(|c| c.spectral.is_some());
+        let initial_spray = cfg
+            .as_ref()
+            .and_then(|c| c.spectral.map(|s| s.spray_capacity))
+            .unwrap_or(DEFAULT_SPRAY_CAPACITY);
         let spectral = if initial_spectral {
             Some(SpectralGpu::new(
                 gpu,
                 &repeat_sampler,
                 &clamp_sampler,
                 &scene_copy_view,
+                initial_spray,
             ))
         } else {
             None
@@ -1432,6 +1624,7 @@ impl OceanRenderInstance {
         Ok(Self {
             hdr_format: gpu.hdr_format,
             hydro_records,
+            hydro_records_bytes: HYDRO_GPU_BYTES,
             repeat_sampler,
             clamp_sampler,
             scene_copy,
@@ -1485,6 +1678,7 @@ impl OceanRenderInstance {
         delta_ticks: u32,
         reset: bool,
         holes: bool,
+        spray_capacity: u32,
     ) {
         let flags = (reset as u32)
             | ((frame.offline as u32) << 1)
@@ -1519,10 +1713,11 @@ impl OceanRenderInstance {
         for step in 0..4u32 {
             write_slot(&mut staged, step as usize, [step, 4, 0, 0]);
         }
+        let cap = spray_capacity.max(64);
         write_slot(
             &mut staged,
             SLOT_SPRAY_FLIGHT as usize,
-            [6144, 7680, 10_752, 12_288],
+            [cap / 2, cap * 5 / 8, cap * 7 / 8, cap],
         );
         write_slot(
             &mut staged,
@@ -1551,7 +1746,7 @@ impl RenderPluginInstance for OceanRenderInstance {
 
         let ocean = sim.and_then(|s| s.as_any().downcast_ref::<OceanState>());
 
-        // 1. Bounded hydrology record upload (4 KiB).
+        // 1. Bounded hydrology record upload (dynamically sized storage buffer).
         if let Some(o) = ocean {
             if o.compiled_hydrology.configured {
                 let packed = o.compiled_hydrology.pack_gpu(
@@ -1559,8 +1754,19 @@ impl RenderPluginInstance for OceanRenderInstance {
                     frame.time_seconds,
                     frame.eye.to_array(),
                 );
-                gpu.queue
-                    .write_buffer(&self.hydro_records, 0, bytemuck::cast_slice(&packed));
+                let bytes: &[u8] = bytemuck::cast_slice(&packed);
+                let needed = bytes.len() as u64;
+                if needed > self.hydro_records_bytes {
+                    let new_size = needed.next_power_of_two().max(HYDRO_GPU_BYTES);
+                    self.hydro_records = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("pe-ocean.hydro_records"),
+                        size: new_size,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.hydro_records_bytes = new_size;
+                }
+                gpu.queue.write_buffer(&self.hydro_records, 0, bytes);
                 self.bounded_active = true;
             } else {
                 if self.bounded_active {
@@ -1589,6 +1795,10 @@ impl RenderPluginInstance for OceanRenderInstance {
             return;
         }
         let o = ocean.unwrap();
+        let target_spray = o
+            .config
+            .spectral
+            .map_or(DEFAULT_SPRAY_CAPACITY, |s| s.spray_capacity);
 
         if self.spectral.is_none() {
             self.spectral = Some(SpectralGpu::new(
@@ -1596,14 +1806,28 @@ impl RenderPluginInstance for OceanRenderInstance {
                 &self.repeat_sampler,
                 &self.clamp_sampler,
                 &self.scene_copy_view,
+                target_spray,
             ));
         }
         let sp = self.spectral.as_mut().unwrap();
+        let spray_resized = sp.ensure_spray_capacity(
+            gpu.device,
+            target_spray,
+            &self.repeat_sampler,
+            &self.clamp_sampler,
+        );
+        sp.ensure_sea_capacity(
+            gpu.device,
+            (o.sea_packet.len() * 16) as u64,
+            &self.repeat_sampler,
+            &self.clamp_sampler,
+            &self.scene_copy_view,
+        );
 
         let tick = o.tick;
         let same_gpu_frame = self.last_gpu_frame == Some(frame.gpu_frame);
         let rewind = self.last_tick.is_some_and(|prev| tick < prev);
-        let reset = frame.reset || rewind || !sp.history_ready;
+        let reset = frame.reset || rewind || !sp.history_ready || spray_resized;
         let delta_ticks = if reset {
             1
         } else if let Some(prev) = self.last_tick {
@@ -1618,7 +1842,16 @@ impl RenderPluginInstance for OceanRenderInstance {
         }
 
         let holes = o.terrain_snapshot.has_holes();
-        Self::upload_uniform_slots(gpu.queue, &sp.uniform, frame, tick, delta_ticks, reset, holes);
+        Self::upload_uniform_slots(
+            gpu.queue,
+            &sp.uniform,
+            frame,
+            tick,
+            delta_ticks,
+            reset,
+            holes,
+            sp.spray_capacity,
+        );
         gpu.queue
             .write_buffer(&sp.sea, 0, bytemuck::cast_slice(&o.sea_packet));
         gpu.queue
@@ -1758,7 +1991,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         });
                         pass.set_pipeline(&sp.spray_flight_pipe);
                         pass.set_bind_group(0, &sp.spray_flight_bg, &[spray_off]);
-                        pass.dispatch_workgroups(SPRAY_CAPACITY / 64, 1, 1);
+                        pass.dispatch_workgroups(sp.spray_capacity.div_ceil(64), 1, 1);
                     }
 
                     sp.stepped_once = true;
@@ -1934,7 +2167,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         pass.set_pipeline(&sp.spray_draw_pipe);
                         pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         pass.set_bind_group(1, &sp.spray_draw_bg, &[draw_off]);
-                        pass.draw(0..6, 0..SPRAY_CAPACITY);
+                        pass.draw(0..6, 0..sp.spray_capacity);
                     }
                     self.passes_encoded += 3;
                 }
@@ -1959,6 +2192,8 @@ impl RenderPluginInstance for OceanRenderInstance {
             "spectralActive": self.spectral_active,
             "spectralAllocated": self.spectral.is_some(),
             "legacyWater": self.legacy_water,
+            "hydroBufferBytes": self.hydro_records_bytes,
+            "sprayCapacity": self.spectral.as_ref().map_or(DEFAULT_SPRAY_CAPACITY, |s| s.spray_capacity),
             "extent": self.scene_copy_extent,
             "lastTick": self.last_tick,
             "passesEncoded": self.passes_encoded,

@@ -2,7 +2,7 @@
 
 use crate::collision::{Motion, Sheet, World, record};
 use crate::contact::{Contact, ObstacleShape};
-use crate::records::{EntityClothRecords, Surface, VERTS};
+use crate::records::{EntityClothRecords, Surface};
 use crate::schema::{PanelFabric, quat_nlerp, rotate_xyzw, vec_len, vec_limit};
 use crate::surface::{Work, authorized};
 use glam::Vec3;
@@ -76,9 +76,9 @@ pub(crate) fn finish(
     physics: &mut Physics,
 ) {
     let n = w.collisions.group_normal;
-    let mut mask = [0u32; VERTS];
-    let mut needs = [false; VERTS];
     let count = panel.n as usize;
+    let mut mask = vec![0u32; count];
+    let mut needs = vec![false; count];
     for k in 1..3 {
         let Motion {
             body,

@@ -1,11 +1,12 @@
 //! Species trait profiles shared across all live plots.
-//! Public slot numbers are one-based (`1..=16`). Guild is the dispersal niche (`1..=4`).
+//! Public slot numbers are one-based (`>= 1`). Guild is the dispersal niche (`1..=4`).
 
 use crate::ecology::{Plant, unit};
 use crate::schema::{MAX_SPECIES, SpeciesProfileConfig};
+use std::collections::BTreeMap;
 
 pub const CAP: usize = MAX_SPECIES;
-pub type SpeciesBook = [Traits; CAP];
+pub type SpeciesBook = BTreeMap<u32, Traits>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Traits {
@@ -138,8 +139,7 @@ impl Plant {
         if self.profile == 0 || (self.profile as usize) > CAP {
             return None;
         }
-        let t = &book[(self.profile - 1) as usize];
-        (t.species != 0).then_some(t)
+        book.get(&self.profile).filter(|t| t.species != 0)
     }
 
     pub fn public_species(&self, book: &SpeciesBook) -> u32 {

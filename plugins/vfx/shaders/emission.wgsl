@@ -6,7 +6,7 @@
 struct SourceBlock {
     indices: vec4u, // first admission, one past end, birth count, output index
     schedule: vec4u, // demand period, slots/period, seed, sprite type
-    trail: vec4u, // first trail sample, sample count (0 = local space), reserved, reserved
+    trail: vec4u, // first trail sample, sample count (0 = local space), then as bits of an f32: size spread, speed away from the upright axis
     origin: vec4f, // world xyz, seconds/birth
     volume: vec4f, // spawn half extent, phase
     velocity: vec4f, // mean, lifetime
@@ -20,7 +20,7 @@ struct TrailSample {
     pos_time: vec4f, // world xyz at sample tick, sample_seconds - eval_seconds
     rot: vec4f, // world unit quaternion (x, y, z, w)
     color: vec4f, // linear rgb * tint * emission, opacity
-    counts: vec4u, // x = cumulative births
+    counts: vec4u, // x = cumulative births, y = f32 size and z = f32 speed of the births before this sample
 }
 struct Simulated {pos:vec4f, color:vec4f, shape:vec4f}
 struct Statistics {
@@ -47,11 +47,11 @@ struct SimEmitter {
     attr_weights: vec4f,  // x = radial, y = swirl, z = ribbon half-width (0 = radius), w = spark stretch
     sub_color: vec4f,     // rgb = sub linear color, a = sub lifetime
     sub_cfg: vec4f,       // x = burst count, y = spread, z = speed, w = sub radius
-    carry: vec4f,         // xyz = how far a local emitter moved since the last step
+    carry: vec4f,         // xyz = how far the frame of its particles moved since the last step: a local emitter, or the origin of the world
 }
 struct ParticleState {
     pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive)
-    vel_life: vec4f,      // xyz = velocity, w = lifetime
+    vel_life: vec4f,      // xyz = velocity, w = size of a primary, lifetime of a sub-particle
     color_alpha: vec4f,   // rgb = linear color, a = base opacity
     state_meta: vec4u,    // x = emitter_idx (bit 31 = sub), y = rng_state, z = flags, w = local_slot
     prev_pos_size: vec4f, // xyz = previous pos, w = current radius
@@ -60,6 +60,7 @@ struct SimStepParams {
     dt_time: vec4f, // x = clamped dt [0, MAX_STEP], y = wall seconds, z = depth_valid (0/1), w = ticks since the newest ribbon point (0, 1]
     counts: vec4u,  // x = primary_count, y = sub_offset, z = sub_capacity, w = reset (0/1)
     offsets: vec4u, // x = sub_sprite_base, y = emitter_count, z = frame_index, w = ribbon points that this step passes
+    shift: vec4f,   // xyz = how far the origin of the world moved since the last step
 }
 struct SceneNode {
     lo: vec4f,
@@ -115,6 +116,15 @@ fn roll_id(v:u32)->u32{
 fn noise3_id(v:u32)->vec3f{
     return vec3f(vec3u(roll_id(v),roll_id(v+1u),roll_id(v+2u))>>vec3u(8u))*(2./16777216.)-1.;
 }
+// Where in the birth volume a particle starts, as shares of its half extents, and which way is
+// outward from the upright axis there (zero when it is not pushed outward).
+struct Birth{place:vec3f,away:vec3f}
+fn birth_draw(n:vec3f,outward:f32)->Birth{
+    if outward==0.{return Birth(n,vec3f(0.));}
+    let a=n.x*3.14159265;
+    let way=vec3f(cos(a),0.,sin(a));
+    return Birth(way*sqrt(.5+.5*n.z)+vec3f(0.,n.y,0.),way*outward);
+}
 fn q_nlerp(a:vec4f,b:vec4f,t:f32)->vec4f{
     let b_aligned=select(b,-b,dot(a,b)<0.);
     let q=mix(a,b_aligned,t);
@@ -127,10 +137,14 @@ fn quat_rotate(q:vec4f,v:vec3f)->vec3f{
 }
 // Self-contained bounded-water immersion test matching pe-ocean hydrology::pack_gpu:
 // word 0 = [patch_count, wave_count, dry_count, wake_count], word 1 = [enabled, eye_depth, 0, 0],
-// patches at word 4 (stride 5), waves at word 124 (stride 2), dry cutouts at word 188 (stride 3).
+// word 2 = [patch_offset, wave_offset, dry_offset, wake_offset] (falling back to 4/124/188/224 when zero).
+fn water_patch_offset()->u32{let o=u32(water_records[2].x);return select(4u,o,o>=4u);}
+fn water_wave_offset()->u32{let o=u32(water_records[2].y);return select(124u,o,o>=4u);}
+fn water_dry_offset()->u32{let o=u32(water_records[2].z);return select(188u,o,o>=4u);}
 fn water_clipped(p:vec3f)->bool{
-    let end=188u+3u*u32(water_records[0].z);
-    for(var k=188u;k<end;k+=3u){
+    let base=water_dry_offset();
+    let end=base+3u*u32(water_records[0].z);
+    for(var k=base;k<end;k+=3u){
         let v=p-water_records[k].xyz;
         let q=water_records[k+2u];
         let t=2.*cross(q.xyz,v);
@@ -153,13 +167,13 @@ fn water_patch_immersed(p:vec3f,head:vec4f,span:vec4f,params:vec4f)->bool{
         let u=dot(v,span.zw)*params.w;
         let x=clamp(u,0.,1.);
         edge=params.z-length(v-x*span.zw);
-        let ends=u32(head.w)>>5u;
+        let ends=(u32(head.w)>>5u)&3u;
         if (ends&1u)!=0u{edge=min(edge,u*length(span.zw));}
         if (ends&2u)!=0u{edge=min(edge,(1.-u)*length(span.zw));}
         height+=params.y*x;
     }
     if edge<0.{return false;}
-    let start=124u+2u*u32(head.y);
+    let start=water_wave_offset()+2u*u32(head.y);
     let end=start+2u*u32(head.z);
     for(var j=start;j<end;j+=2u){
         let w=water_records[j];
@@ -171,8 +185,9 @@ fn water_patch_immersed(p:vec3f,head:vec4f,span:vec4f,params:vec4f)->bool{
 fn immersed(p:vec3f)->bool{
     if water_records[1].x>.5{
         if water_clipped(p){return false;}
-        let end=4u+5u*u32(water_records[0].x);
-        for(var k=4u;k<end;k+=5u){
+        let base=water_patch_offset();
+        let end=base+5u*u32(water_records[0].x);
+        for(var k=base;k<end;k+=5u){
             let head=water_records[k];
             let bounds=water_records[k+4u];
             if head.x==4.||any(p.xz<bounds.xy)||any(p.xz>bounds.zw){continue;}
@@ -222,7 +237,8 @@ fn curl_potential(p:vec3f)->vec3f{
     );
 }
 fn curl_noise_3d(world_p:vec3f,freq:f32,scroll:f32,time:f32)->vec3f{
-    let q=world_p*freq+vec3f(.37,.71,-.53)*(time*scroll);
+    // The eddies stay in place when the origin of the world moves.
+    let q=opening_place(world_p)*freq+vec3f(.37,.71,-.53)*(time*scroll);
     let e=.05;
     let inv2e=1./(2.*e);
     let px=curl_potential(q+vec3f(e,0.,0.))-curl_potential(q-vec3f(e,0.,0.));
@@ -384,6 +400,14 @@ fn find_emitter_for_primary(gid:u32)->u32{
     return 0u;
 }
 
+// Three draws of a particle that no other of its attributes uses.
+fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,life:f32,seed:u32,spin:f32)->Simulated{
+    let draw=.5+.5*noise3_id(seed+12u);
+    let angle=(2.*draw.x-1.)*s.play.z+spin*age;
+    return Simulated(vec4f(center,radius),color,vec4f(f32(kind),angle,draw.y,sheet_frame(s,age,life,draw.z)));
+}
+// Random size of a particle around one. `Birth::size` in emission.rs draws the same.
+fn size_draw(seed:u32,spread:f32)->f32{return 1.+spread*noise3_id(seed+9u).x;}
 fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
     let clip=f.clip*vec4f(center,1.);
     let margin=radius*max(1.,aspect)*2.*f.lens.x/max(f.screen.xy,vec2f(1.));
@@ -435,12 +459,16 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
     let dst=src.indices.w+lane;
     let period=src.schedule.x;
     let slots=src.schedule.y;
-    let birth=(n/slots)*period+((n%slots)*period)/slots;
+    // (n%slots)*period/slots, split so that a high rate does not overflow.
+    let lap=n%slots;
+    let birth=(n/slots)*period+lap*(period/slots)+lap*(period%slots)/slots;
     let seed=roll_id(birth^src.schedule.z);
     var age:f32;
     var start:vec3f;
     var v0:vec3f;
     var tint_color:vec4f;
+    var size=1.;
+    let birth_at=birth_draw(noise3_id(seed),bitcast<f32>(src.trail.w));
     if src.trail.y>=2u{
         let first=src.trail.x;
         let count=src.trail.y;
@@ -466,13 +494,14 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         }
         let emit_pos=mix(s0.pos_time.xyz,s1.pos_time.xyz,frac);
         let emit_rot=q_nlerp(s0.rot,s1.rot,frac);
-        start=emit_pos+quat_rotate(emit_rot,noise3_id(seed)*src.volume.xyz);
-        v0=quat_rotate(emit_rot,src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz);
+        size=bitcast<f32>(s1.counts.y);
+        start=emit_pos+quat_rotate(emit_rot,birth_at.place*src.volume.xyz*size);
+        v0=quat_rotate(emit_rot,src.velocity.xyz+birth_at.away+noise3_id(seed+3u)*src.spread.xyz)*bitcast<f32>(s1.counts.z);
         tint_color=mix(s0.color,s1.color,frac);
     }else{
         age=(f32(src.indices.z-1u-birth)+src.volume.w)*src.origin.w;
-        v0=src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz;
-        start=src.origin.xyz+noise3_id(seed)*src.volume.xyz;
+        v0=src.velocity.xyz+birth_at.away+noise3_id(seed+3u)*src.spread.xyz;
+        start=src.origin.xyz+birth_at.place*src.volume.xyz;
         tint_color=src.color;
     }
     let relative=sat(age/src.velocity.w);
@@ -515,11 +544,17 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         }
     }
     let center=vec3f(lateral.x,y,lateral.y);
-    let radius=mix(src.size.x,src.size.y,relative);
-    let fade=smoothstep(0.,.035,relative)*(1.-smoothstep(.66,1.,relative));
+    let radius=mix(src.size.x,src.size.y,relative)*size*size_draw(seed,bitcast<f32>(src.trail.z));
+    let row=src.schedule.w>>SHEET_SHIFT;
+    var fade=smoothstep(0.,.035,relative)*(1.-smoothstep(.66,1.,relative));
+    var reach=max(1.,src.size.z);
+    if row>0u{
+        fade=sheet_fade(sheets.at[row-1u],relative);
+        reach=sheets.at[row-1u].play.w;
+    }
     let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
-    let margin=radius*max(1.,src.size.z)*2.*f.lens.x/f.screen.xy;
+    let margin=radius*reach*2.*f.lens.x/f.screen.xy;
     atomicAdd(&stats.evaluated,1u);
     var visible=clip.w>max(camera_near(),radius)&&clip.z>=0.&&clip.z<=clip.w&&
         all(abs(clip.xy)<vec2f(clip.w)+margin)&&opacity>.001;
@@ -532,6 +567,10 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         return;
     }
     atomicAdd(&stats.inView,1u);
+    if row>0u{
+        sprites[dst]=sheet_sprite(sheets.at[row-1u],src.schedule.w,center,radius,vec4f(tint_color.rgb,opacity),age,src.velocity.w,seed,src.size.w);
+        return;
+    }
     let angle=rand*TAU+src.size.w*age;
     sprites[dst]=Simulated(vec4f(center,radius),vec4f(tint_color.rgb,opacity),
                             vec4f(f32(src.schedule.w),angle,rand,src.size.z));
@@ -567,7 +606,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     let lit=f32(em.slot_info.w&SCENE_LIT);
-    let prev_p=st.pos_age.xyz;
+    let prev_p=st.pos_age.xyz+sim_params.shift.xyz;
     var vel=st.vel_life.xyz+em.accel_rain.xyz*dt;
     if em.air.x>0.{
         let damp=exp(-em.air.x*dt);
@@ -642,9 +681,10 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
-        st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
+        st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
-    // Local particles travel with their emitter. A newborn is already where the emitter is.
+    // Local particles travel with their emitter, and all of them with the origin of the world.
+    // A newborn is already in place.
     let carry=select(em.carry.xyz,vec3f(0.),just_spawned);
     st.pos_age=vec4f(st.pos_age.xyz+carry,st.pos_age.w);
     // One step, except for a particle born some time ago: after a loaded save or in a new
@@ -669,7 +709,8 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var vel=st.vel_life.xyz;
     var pos=prev_p;
     let rel=sat(age/life);
-    let radius=mix(em.size_spin.x,em.size_spin.y,rel);
+    let size=st.vel_life.w;
+    let radius=mix(em.size_spin.x,em.size_spin.y,rel)*size;
     var collided=false;
     var water_trigger=false;
     var impact_pos=pos;
@@ -685,7 +726,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             prev_p=pos;
             vel=apply_forces(prev_p,vel,em,dt,time-left);
             pos=prev_p+vel*dt;
-            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*em.collide_cfg.z);
+            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*size*em.collide_cfg.z);
 
             // 1. Explicit floor collision.
             if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
@@ -749,7 +790,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         let base_cursor=atomicAdd(&stats.subCursor,burst_n);
         atomicAdd(&stats.subSpawned,burst_n);
         let sub_life=max(.05,em.sub_color.a);
-        let sub_r=max(.002,em.sub_cfg.w);
+        let sub_r=max(.002,em.sub_cfg.w*size);
         for(var k=0u;k<burst_n;k=k+1u){
             let sub_slot=(base_cursor+k)%sub_cap;
             let state_idx=sim_params.counts.y+sub_slot;
@@ -781,12 +822,14 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     }
 
     st.pos_age=vec4f(pos,select(-1.,age,alive));
-    st.vel_life=vec4f(vel,life);
+    st.vel_life=vec4f(vel,size);
     st.state_meta=vec4u(em_idx,rng,p_flags,local_slot);
     st.prev_pos_size=vec4f(prev_p,radius);
     state_out[pid]=st;
 
-    let fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
+    let row=em.slot_info.w>>SHEET_SHIFT;
+    var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
+    if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
     let shown=select(0.,1.,alive&&enabled);
     let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
@@ -799,7 +842,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
 
-    let eff_width=select(em.attr_weights.z,radius,em.attr_weights.z<=0.);
+    let eff_width=select(em.attr_weights.z*size,radius,em.attr_weights.z<=0.);
     if ribbon_segs>=2u{
         // Connected multi-segment world-space ribbon trail over the last `ribbon_segs` ticks.
         // The history keeps one point per tick, on ticks that all particles share.
@@ -860,6 +903,17 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             vec4f(st.color_alpha.rgb,opacity),
             vec4f(7.+lit,half_d.x,half_d.y,half_d.z),
         );
+        return;
+    }
+
+    if row>0u{
+        let sheet=sheets.at[row-1u];
+        if !sprite_visible(pos,radius,sheet.play.w,opacity){
+            sprites[sprite_base]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+            return;
+        }
+        atomicAdd(&stats.inView,1u);
+        sprites[sprite_base]=sheet_sprite(sheet,em.slot_info.w,pos,radius,vec4f(st.color_alpha.rgb,opacity),age,life,rng,em.size_spin.w);
         return;
     }
 

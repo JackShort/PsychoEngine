@@ -26,6 +26,25 @@ pub(super) struct Reply{
 pub(super) struct Row{
     pub owner:String,pub state:Value,pub commands:Vec<Value>,pub streams:Map<String,u32>,
 }
+impl Reply{
+    /// Deserializing the script's own values would build all of them again,
+    /// so they move past it.
+    fn read(mut value:Value)->serde_json::Result<Self>{
+        let output=value.get_mut("output").map(Value::take);
+        let rows=value.get_mut("results").and_then(Value::as_array_mut).into_iter().flatten().map(|row|{
+            let state=row.get_mut("state").map(Value::take);
+            let commands=row.get_mut("commands").and_then(Value::as_array_mut);
+            (state,commands.into_iter().flatten().map(Value::take).collect::<Vec<_>>())
+        }).collect::<Vec<_>>();
+        let mut reply:Self=serde_json::from_value(value)?;
+        if let Some(v)=output{reply.output=v}
+        for (row,(state,commands)) in reply.results.iter_mut().zip(rows){
+            if let Some(v)=state{row.state=v}
+            row.commands=commands;
+        }
+        Ok(reply)
+    }
+}
 impl<'a> Turn<'a>{
     fn new(game:&Arcade,stage:&'a Stage,plan:&'a Plan,store:&mut Storage,mut f:Value,tick:u32,seed:u32,reload:bool)->Result<Self>{
         stage.timelines.check()?;
@@ -81,8 +100,10 @@ impl<'a> Turn<'a>{
         let sg=plan.config.uses_scene_graph();
         let mut all_visible=Vec::with_capacity(store.members.len());
         let mut marker_actors:Vec<&str>=Vec::new();
+        let mut drivers=crate::shared::Along::new(&stage.actors);
         for(id,member)in &store.members{
-            if stage.actors[id].receive==Some(false)&&member.bindings.is_empty(){continue}
+            let driver=drivers.get(id).ok_or_else(||format!("member {id} has no driver"))?;
+            if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
             all_visible.push(id.clone());
             if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
                 marker_actors.push(id.as_str());
@@ -247,7 +268,9 @@ impl<'a> Turn<'a>{
         Ok(frame)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
-        let budget=self.plan.config.behaviors.get(module).map_or(250_000,|b|b.budget);
+        // The world script grows with the project's budgets, as it does without the SDK.
+        let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
+        let budget=self.plan.config.behaviors.get(module).map_or(world_budget,|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
@@ -287,11 +310,11 @@ impl<'a> Turn<'a>{
             let label=if owners.len()>1{"first owner"}else{"owner"};
             format!("module {module}, script {script}, {mode}, {label} {} ({} rows, budget {budget}): {e}",owners[0],owners.len())
         })?;
-        let output:Reply=serde_json::from_value(value).map_err(|e|format!("{module} result: {e}"))?;
+        let output=Reply::read(value).map_err(|e|format!("{module} result: {e}"))?;
         if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
             return Err(format!("{module}: bad return ownership"))
         }
-        if output.visits>16384||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
+        if output.visits>crate::sdk::world_view::MAX_VISITS||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
         // Each invocation receives its own copy of the frozen view. Reserve
         // returned handles from a tick-local list before the next call.
         // The live store and actor view change only in the commit phase.

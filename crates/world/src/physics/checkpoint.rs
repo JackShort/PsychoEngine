@@ -213,6 +213,7 @@ impl TryFrom<Snapshot> for Physics {
                     hit(h);
                 }
             }
+            e.lift = e.lift.map(zero);
             for w in &mut p.wheels {
                 w.center = w.center.map(zero);
                 w.force = w.force.map(zero);
@@ -236,7 +237,7 @@ impl TryFrom<Snapshot> for Physics {
             e.impulse = zero(e.impulse);
             e.penetration = zero(e.penetration);
         }
-        let p = Self(data);
+        let p = Self(data.into());
         p.validate()?;
         Ok(p)
     }
@@ -258,7 +259,7 @@ impl Physics {
         let body_limit = self.max_bodies();
         if body_limit == 0
             || self.len() > body_limit
-            || self.events().len() > MAX_CONTACTS * 2
+            || self.events().len() > MAX_CONTACTS.saturating_mul(2)
             || self
                 .events()
                 .iter()
@@ -286,6 +287,7 @@ impl Physics {
                 || (b.lock_rotation && e.torque != [0.; 3])
                 || e.quiet > SLEEP_TICKS
                 || p.sleeping != (e.quiet == SLEEP_TICKS)
+                || e.lift.is_some_and(|l| !p.sleeping || b.buoyancy == 0. || !l.is_finite() || l < 0.)
                 || (p.sleeping
                     && (!p.enabled
                         || !b.can_sleep

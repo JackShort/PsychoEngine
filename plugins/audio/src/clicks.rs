@@ -7,7 +7,7 @@ use world::Result;
 
 const SIDE: usize = 32;
 const ORDER: usize = 8;
-const LIMIT: usize = 64;
+pub const LIMIT: usize = 4096;
 const FLOOR: f64 = 0.02;
 const CONTRAST: f64 = 10.;
 
@@ -39,7 +39,7 @@ pub struct Region {
 
 pub fn validate(regions: &[Region], n: usize) -> Result<usize> {
     if !(1..=LIMIT).contains(&regions.len()) {
-        return Err("repairClicks requires 1..64 regions".into());
+        return Err(format!("repairClicks requires 1..{LIMIT} regions"));
     }
     let mut work = 0;
     for (i, r) in regions.iter().enumerate() {

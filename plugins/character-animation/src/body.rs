@@ -9,8 +9,8 @@ use crate::math::{
     scale, smooth, sqrt_f32, sub, turn, xyz,
 };
 use crate::schema::{
-    AdaptationComponent, MAX_RIG_CHAINS, MAX_RIG_JOINTS, MAX_RIG_SPRINGS, MotionDetailsComponent,
-    MoverComponent, PostureComponent, RigComponent, pad_v4,
+    AdaptationComponent, MAX_RIG_CHAINS, MAX_RIG_JOINTS, MotionDetailsComponent, MoverComponent,
+    PostureComponent, RigComponent, pad_v4_vec,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -178,9 +178,9 @@ impl Goal {
 pub struct BodyRuntime {
     pub tick: u32,
     pub root: V3,
-    pub goals: [Goal; MAX],
-    pub velocity: [V3; MAX_RIG_SPRINGS],
-    pub prev: [V3; MAX_RIG_SPRINGS],
+    pub goals: Vec<Goal>,
+    pub velocity: Vec<V3>,
+    pub prev: Vec<V3>,
     pub pelvis: V3,
     pub lean: V3,
 }
@@ -223,7 +223,7 @@ struct Limb {
 }
 
 impl Limb {
-    fn set(&mut self, chain: V4, points: &[V3; N], limits: &[V4; N], n: usize) -> bool {
+    fn set(&mut self, chain: V4, points: &[V3], limits: &[V4], n: usize) -> bool {
         let [a, b, c] = xyz(chain).map(|i| i as usize);
         if a >= b || b >= c || c >= n {
             return false;
@@ -259,7 +259,7 @@ impl Limb {
         scale(ray, (1.0 - d / dist) * self.weight)
     }
 
-    fn fit(&self, p: &mut [V3; N], q: &mut [V4; N], bind: &[V4; N]) -> u32 {
+    fn fit(&self, p: &mut [V3], q: &mut [V4], bind: &[V4]) -> u32 {
         let (a, b, c) = (self.a, self.b, self.c);
         let first = sub(p[b], p[a]);
         let last = sub(p[c], p[b]);
@@ -352,7 +352,7 @@ fn transfer(
     free
 }
 
-fn descend(i: usize, spine: usize, bind: &[V4; N]) -> bool {
+fn descend(i: usize, spine: usize, bind: &[V4]) -> bool {
     let mut node = i;
     loop {
         if node == spine {
@@ -373,13 +373,13 @@ fn lean_point(point: V3, pivot: V3, lean: V3) -> V3 {
 #[allow(clippy::too_many_arguments)]
 fn adapt(
     actor_id: &str,
-    bind: &[V4; N],
+    bind: &[V4],
     limbs: &[Limb],
-    p: &mut [V3; N],
-    q: &mut [V4; N],
+    p: &mut [V3],
+    q: &mut [V4],
     mask: u32,
     tick: u32,
-    landing: &mut [V4; MAX],
+    landing: &mut [V4],
     adaptations: &mut BTreeMap<String, AdaptationComponent>,
     movers: &BTreeMap<String, MoverComponent>,
     details: &BTreeMap<String, MotionDetailsComponent>,
@@ -397,9 +397,9 @@ fn adapt(
         return mask;
     }
     let det = details.get(actor_id);
-    let pose = det.map(|d| d.pose).unwrap_or([[0.0; 4]; 8]);
+    let pose: &[V4] = det.map_or(&[], |d| d.pose.as_slice());
     let corrections = det.map(|d| d.correction).unwrap_or([[0.0; 4]; 2]);
-    let mut targets = [[0.0; 4]; MAX];
+    let mut targets = vec![[0.0; 4]; limbs.len()];
     let mut stance = mask;
     let [stride, heading, grade, rate] = corrections[1];
     let len_clamped = stride.clamp(1.0 - ad.limits[0], 1.0 + ad.limits[0]);
@@ -418,13 +418,15 @@ fn adapt(
     let tilt = qmul(turn(UP, normal), heading_q);
 
     for (i, limb) in limbs.iter().enumerate() {
-        let point = ad.landmarks[i] as usize;
-        if point == 0 || ad.owned & (1 << i) == 0 {
+        let point = ad.landmarks.get(i).copied().unwrap_or(0) as usize;
+        if point == 0 || i >= 32 || ad.owned & (1u32 << i) == 0 {
             continue;
         }
         let mut goal = *limb;
         let ankle = goal.c;
-        let mut target = add(xyz(pose[point - 1]), xyz(ad.shift[i]));
+        let pose_pt = pose.get(point - 1).copied().unwrap_or([0.0; 4]);
+        let shift_i = ad.shift.get(i).copied().unwrap_or([0.0; 4]);
+        let mut target = add(xyz(pose_pt), xyz(shift_i));
         goal.rotation = q[ankle];
         if goal.kind == 1 {
             let center = xyz(bind[ankle]);
@@ -441,9 +443,9 @@ fn adapt(
             target = add(center, adapted);
             goal.rotation = qmul(tilt, goal.rotation);
             if ad.apply_contacts {
-                stance &= !(1 << i);
-                if (mover.state[1][0] as u32) & (1 << (point - 1)) != 0 {
-                    stance |= 1 << i;
+                stance &= !(1u32 << i);
+                if (point - 1) < 32 && (mover.state[1][0] as u32) & (1u32 << (point - 1)) != 0 {
+                    stance |= 1u32 << i;
                 }
             }
         }
@@ -455,7 +457,7 @@ fn adapt(
         }
         targets[i] = row(p[ankle], status);
         if goal.kind == 1 && ad.apply_contacts && ad.mix > 0.0 {
-            landing[i] = row(p[ankle], ad.shift[i][3].clamp(0.0, 2.0));
+            landing[i] = row(p[ankle], shift_i[3].clamp(0.0, 2.0));
         }
     }
     ad.corrected = targets;
@@ -473,21 +475,27 @@ impl BodyRuntime {
         &mut self,
         rig: &RigComponent,
         n: usize,
-        bind: &[V4; N],
-        limits: &[V4; N],
-        p: &mut [V3; N],
-        q: &mut [V4; N],
+        bind: &[V4],
+        limits: &[V4],
+        p: &mut [V3],
+        q: &mut [V4],
         root: ActorPose,
         dt: f32,
         gravity: V3,
         reset: bool,
     ) {
-        let springs = rig.springs_array();
-        if springs[0][0] < 1.0 {
+        let springs = rig.springs_vec();
+        if springs.is_empty() || springs[0][0] < 1.0 {
             return;
         }
-        let colliders = rig.colliders_array();
-        let source = *p;
+        if self.prev.len() < springs.len() {
+            self.prev.resize(springs.len(), [0.0; 3]);
+        }
+        if self.velocity.len() < springs.len() {
+            self.velocity.resize(springs.len(), [0.0; 3]);
+        }
+        let colliders = rig.colliders_vec();
+        let source = p.to_vec();
         let dt = dt.max(0.001);
         for (i, s) in springs.iter().enumerate() {
             if s[0] < 1.0 || s[0] > n as f32 {
@@ -563,30 +571,36 @@ impl BodyRuntime {
         if n == 0 || n > N || m > MAX || spine >= n {
             return Err(format!("Posture {actor_id}: invalid Rig dimensions"));
         }
-        let bind = rig.bind_array();
-        let limits = rig.limits_array();
-        let frame = rig.frame_array();
+        let bind = rig.bind_vec();
+        let limits = rig.limits_vec();
+        let frame = rig.frame_vec();
         let control = rig.control;
-        let chains = rig.chains_array();
-        let poles = rig.poles_array();
-        let tips = rig.tips_array();
+        let chains = rig.chains_vec();
+        let poles = rig.poles_vec();
+        let tips = rig.tips_vec();
+
+        if self.goals.len() < m {
+            self.goals.resize(m, Goal::default());
+        }
 
         let mask = posture.plant_mask;
         let ground_mask = posture.ground_mask;
-        let mut p: [V3; N] = if posture.manual_base {
-            pad_v4(&posture.base, [0.0; 4])
+        let mut p: Vec<V3> = if posture.manual_base {
+            pad_v4_vec(&posture.base, n, [0.0; 4])
         } else {
-            bind
+            bind.clone()
         }
-        .map(xyz);
-        let mut q: [V4; N] = if posture.manual_base {
-            pad_v4(&posture.basis, IDENTITY)
+        .into_iter()
+        .map(xyz)
+        .collect();
+        let mut q: Vec<V4> = if posture.manual_base {
+            pad_v4_vec(&posture.basis, n, IDENTITY)
         } else {
             frame
         };
-        let socket = pad_v4::<MAX>(&posture.socket, [0.0; 4]);
-        let orientations = pad_v4::<MAX>(&posture.socket_rotation, IDENTITY);
-        let offsets = pad_v4::<MAX>(&posture.offsets, [0.0; 4]);
+        let socket = pad_v4_vec(&posture.socket, m, [0.0; 4]);
+        let orientations = pad_v4_vec(&posture.socket_rotation, m, IDENTITY);
+        let offsets = pad_v4_vec(&posture.offsets, m, [0.0; 4]);
 
         let root = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
         let teleport = self.tick == 0
@@ -596,10 +610,10 @@ impl BodyRuntime {
 
         let mut status = 0u32;
         let mut active = 0u32;
-        let mut limbs = [Limb::default(); MAX];
-        let mut order = [0usize; MAX];
+        let mut limbs = vec![Limb::default(); m];
+        let mut order = vec![0usize; m];
         let mut total = 0usize;
-        let mut occupied = 0u64;
+        let mut occupied = vec![false; n];
 
         for j in 0..n {
             if !(0.0..=j as f32).contains(&bind[j][3]) {
@@ -617,15 +631,16 @@ impl BodyRuntime {
                     "Posture {actor_id}: chain {i} requires direct parent links"
                 ));
             }
-            let used = (1u64 << l.a) | (1u64 << l.b) | (1u64 << l.c);
-            if used & occupied != 0 {
+            if occupied[l.a] || occupied[l.b] || occupied[l.c] {
                 return Err(format!("Posture {actor_id}: overlapping chains"));
             }
-            occupied |= used;
+            occupied[l.a] = true;
+            occupied[l.b] = true;
+            occupied[l.c] = true;
             l.pole = xyz(poles[i]);
         }
 
-        let mut landing = [[0.0, 0.0, 0.0, -1.0]; MAX];
+        let mut landing = vec![[0.0, 0.0, 0.0, -1.0]; m];
         let mask = adapt(
             actor_id,
             &bind,
@@ -646,7 +661,7 @@ impl BodyRuntime {
             let tip = add(xyz(tips[i]), xyz(offsets[i]));
             l.tip = tip;
             if !goal.manual && l.kind == 1 {
-                let want = mask & (1 << i) != 0;
+                let want = i < 32 && (mask & (1u32 << i)) != 0;
                 if teleport {
                     *goal = Goal::default();
                 }
@@ -683,7 +698,9 @@ impl BodyRuntime {
                 *goal = Goal::default();
                 continue;
             }
-            active |= 1 << i;
+            if i < 32 {
+                active |= 1u32 << i;
+            }
             let priority = goal.priority;
             let mut k = total;
             while k > 0 && self.goals[order[k - 1]].priority >= priority {
@@ -738,8 +755,6 @@ impl BodyRuntime {
             }
         }
 
-        let mut old = p;
-        let mut basis = q;
         let torso_q = turn(UP, add(UP, lean));
         for j in 0..n {
             if spine != 0 && descend(j, spine, &bind) {
@@ -748,17 +763,17 @@ impl BodyRuntime {
             }
             p[j] = add(p[j], pelvis);
         }
-        old[..n].copy_from_slice(&p[..n]);
-        basis[..n].copy_from_slice(&q[..n]);
+        let old = p.clone();
+        let basis = q.clone();
 
-        let mut targets = [[0.0; 4]; MAX];
-        let mut residuals = [[0.0; 4]; MAX];
-        let mut rotations = [IDENTITY; MAX];
-        let mut grips = [[0.0; 4]; MAX];
-        let mut thumb = [0.0f32; MAX];
-        let mut owners: Vec<Option<String>> = vec![None; MAX];
+        let mut targets = vec![[0.0; 4]; m];
+        let mut residuals = vec![[0.0; 4]; m];
+        let mut rotations = vec![IDENTITY; m];
+        let mut grips = vec![[0.0; 4]; m];
+        let mut thumb = vec![0.0f32; m];
+        let mut owners: Vec<Option<String>> = vec![None; m];
         let mut worst = 0.0f32;
-        let mut controlled = 0u64;
+        let mut controlled = vec![false; n];
 
         for i in 0..m {
             let l = &limbs[i];
@@ -774,14 +789,16 @@ impl BodyRuntime {
                     terrain,
                 );
                 self.goals[i].limit = free.fit(&mut p, &mut q, &bind);
-                controlled |= (1u64 << l.a) | (1u64 << l.b) | (1u64 << l.c);
+                controlled[l.a] = true;
+                controlled[l.b] = true;
+                controlled[l.c] = true;
             }
         }
 
         for &i in &order[..total] {
             let l = &limbs[i];
             let goal = &mut self.goals[i];
-            if controlled & (1u64 << l.c) == 0 {
+            if !controlled[l.c] {
                 goal.limit = l.fit(&mut p, &mut q, &bind);
             }
             goal.achieved = root.world_point(add(p[l.c], rot(q[l.c], l.tip)));
@@ -804,12 +821,14 @@ impl BodyRuntime {
             grips[i] = scale(goal.fingers, goal.amount);
             thumb[i] = goal.thumb * goal.amount;
             owners[i] = goal.owner.clone();
-            controlled |= (1u64 << l.a) | (1u64 << l.b) | (1u64 << l.c);
+            controlled[l.a] = true;
+            controlled[l.b] = true;
+            controlled[l.c] = true;
         }
 
-        let digits = rig.digits_array();
-        if digits[0][0] >= 1.0 {
-            let axes = rig.axis_array();
+        let digits = rig.digits_vec();
+        if !digits.is_empty() && digits[0][0] >= 1.0 {
+            let axes = rig.axis_vec();
             for drow in digits {
                 if drow[0] < 1.0 {
                     break;
@@ -817,7 +836,7 @@ impl BodyRuntime {
                 let j = drow[0] as usize - 1;
                 let index = drow[1] as usize;
                 let lane = drow[2] as usize;
-                if j >= n || index >= m || lane > 4 || controlled & (1u64 << j) != 0 {
+                if j >= n || index >= m || lane > 4 || controlled[j] {
                     return Err(format!("Posture {actor_id}: invalid digit link"));
                 }
                 let amount = if lane == 4 {
@@ -833,7 +852,7 @@ impl BodyRuntime {
         }
 
         for j in 1..n {
-            if controlled & (1u64 << j) != 0 {
+            if controlled[j] {
                 continue;
             }
             let parent = bind[j][3] as usize;
@@ -841,13 +860,13 @@ impl BodyRuntime {
                 continue;
             }
             let k = parent - 1;
-            if controlled & (1u64 << k) == 0 {
+            if !controlled[k] {
                 continue;
             }
             let change = qmul(q[k], qinv(basis[k]));
             p[j] = add(p[k], rot(change, sub(old[j], old[k])));
             q[j] = qmul(change, q[j]);
-            controlled |= 1u64 << j;
+            controlled[j] = true;
         }
 
         self.secondary(rig, n, &bind, &limits, &mut p, &mut q, root, dt, gravity, teleport);
@@ -864,13 +883,13 @@ impl BodyRuntime {
         posture.status = status;
         posture.used = used;
         posture.worst = worst;
-        posture.targets = targets.to_vec();
-        posture.residuals = residuals.to_vec();
+        posture.targets = targets;
+        posture.residuals = residuals;
         posture.achieved = (0..n).map(|i| row(p[i], bind[i][3])).collect();
-        posture.orientation = q[..n].to_vec();
-        posture.rotation = rotations.to_vec();
-        posture.grips = grips.to_vec();
-        posture.thumb = thumb.to_vec();
+        posture.orientation = q;
+        posture.rotation = rotations;
+        posture.grips = grips;
+        posture.thumb = thumb;
         posture.owners = owners;
         Ok(())
     }
@@ -991,6 +1010,9 @@ impl ControlRoom {
                     {
                         4
                     } else {
+                        if slot >= body.goals.len() {
+                            body.goals.resize(slot + 1, Goal::default());
+                        }
                         let g = &mut body.goals[slot];
                         if g.id != 0 && g.id != constraint_id && g.manual {
                             3

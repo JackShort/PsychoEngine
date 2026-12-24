@@ -11,7 +11,7 @@ fn gatherFlow(layer: u32, uv: vec2f, stop: f32) -> Gather {
     if (!enabled(b)) { return cell; }
     let size = vec2f(windowSize());
     let tex = clamp(uv * size - 0.5, vec2f(0.0), size - 1.0);
-    let base = vec2i(floor(tex)) + vec2i(0, i32(layer * 288u));
+    let base = vec2i(floor(tex)) + vec2i(layerTileOrigin(layer, textureDimensions(ranges)));
     let q = fract(tex);
     let gas = flow[b].y < 3.0;
     let tolerance = clamp(1.45 * stop / size.y, 0.005, 0.055);

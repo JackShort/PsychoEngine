@@ -1,83 +1,162 @@
-# Terrain with levels of detail
+# Partitioned 3D Mesh Terrain (`pe-terrain`)
 
-`terrain.landscape` turns the ground of a level into one square lattice of heights, up to 4,096 cells and 16 km on a side, with painted layers and holes. Everything that reads the ground reads the same lattice: drawing, shadows, bounce light, collision, scene queries, navigation and scattering. A level without `landscape` keeps the ground it had before.
+PsychoEngine authors outdoor landscapes, cliffs, caves, arches, overhangs, terraced plateaus, eroded river basins, and switchback mountain roads as **Partitioned 3D Mesh Terrain** via the compiled Tier-1 authoring plugin `pe-terrain` (`plugins/terrain`).
 
-Use it when a player can see or walk farther than about 100 m. For a small stage the plain [`terrain.configure`](../README.md) forms are enough.
+Legacy 2.5D CDLOD heightfield landscapes (`terrain.landscape`, `terrain.paint`, `terrain.hole`, `terrain.brush`, `terrain.path`) are retired. Instead of maintaining a separate heightfield renderer and 2.5D hole hacks, `pe-terrain` evaluates a deterministic, non-destructive JSON modifier stack at author/cook time and emits ordinary spatial **`VMD1` `.model` mesh partitions**, deduplicated **4-layer world-space triplanar PBR `MaterialInstance`s**, and static **`Shape::Mesh` colliders** (with per-triangle physical surfaces). Shipped game players (`crates/player` `.wasm` and `crates/desktop`) link **0 bytes** of terrain authoring, erosion, or meshing code—every terrain chunk streams, shades, casts shadows, traces GI, collides, and bakes into `pe-navigation` through the standard 3D mesh pipeline.
 
-## Author one
+---
 
-```js
-begin("Ridge","A mountain valley.",{sun:[-.5,.5,-.3]},{},[0,6,60],[0,8,-60],50,
- {form:"flat",elevation:0,water:"dry",
-  surfaces:{ground:{material:"grass",meters:3}},
-  landscape:{
-   spacing:2,cells:2048,
-   bands:[{relief:180,wavelength:1400,ridges:true},{relief:12,wavelength:140}],
-   layers:[{id:"rock",material:"rock",meters:7},
-           {id:"scree",material:"sand",meters:4,walkable:false}],
-   paint:[{layer:"rock",points:[[-300,0],[300,80]],radius:60,core:.5}],
-   holes:[{center:[24,16],size:[8,8]}]}})
-```
+## Core Workflow
 
-Later edits are single operations. They work in `scene.patch`, in `tx.stage` and as commands of their own.
+1. Disable the legacy flat ground plane with `terrain.configure { value: { form: "void", water: "dry" } }` so entity transforms stay purely world-Y and no duplicate ground plane renders underneath.
+2. Preflight partition counts, volumetric vs. projected chunk splits, and BLAKE3 prefix cache reuse with `terrain.plan`.
+3. Cook partitions, colliders, and triplanar materials with `terrain.build` (runs GPU erosion automatically on the warm `psychoengine-player` compute worker, falling back bit-for-bit to CPU if no GPU is available).
+4. Inspect gameplay invariants and render an annotated 2×2 topographic map with `terrain.inspect` (or `scene.audit { checks: ["terrain"] }`), query exact multi-level 3D surfaces with `terrain.sample3d`, and scatter biome foliage/props on top surfaces, cliffs, cave floors, and cave ceilings via `geometry.scatter` / `geometry.pcg`.
 
 ```js
-await call("terrain.paint",{base:ctx.revision,requestKey:"rock-2",
- value:{layer:"rock",points:[[40,10],[60,-30]],radius:12,core:.6,weight:1}})
-await call("terrain.hole",{base:ctx.revision,requestKey:"shaft",value:{center:[80,-12],radius:3}})
-await call("terrain.sample",{points:[[40,10],[80,-12]]})
+// Inside a script.run .psy body
+await call("scene.patch", {
+  base: ctx.revision,
+  requestKey: "void-ground",
+  ops: [{ op: "terrain.configure", value: { form: "void", water: "dry" } }]
+})
+
+const built = await call("terrain.build", {
+  base: ctx.revision,
+  requestKey: "island-1",
+  spec: {
+    id: "coastal_island",
+    seed: 42,
+    bounds: { min: [-128, -128], max: [128, 128], minY: -24, maxY: 120 },
+    partitionSize: 64,
+    resolution: "author",
+    materials: [
+      { id: "meadow", color: "#4f7c3c", roughness: 0.90, triplanarMeters: 4.0, walkable: true },
+      { id: "cliff_rock", color: "#645f59", roughness: 0.84, triplanarMeters: 6.0, walkable: false },
+      { id: "gravel", color: "#a8987e", roughness: 0.90, triplanarMeters: 3.0, walkable: true },
+      { id: "river_sand", color: "#c9b385", roughness: 0.88, triplanarMeters: 3.5, walkable: true },
+      { id: "cave_floor", color: "#58514a", roughness: 0.86, triplanarMeters: 3.0, walkable: true }
+    ],
+    regions: [
+      { id: "watchtower_ridge", shape: { type: "circle", center: [0, -28], radius: 13 }, falloff: 8 },
+      { id: "harbor_village", shape: { type: "circle", center: [-44, 46], radius: 14 }, falloff: 8 }
+    ],
+    modifiers: [
+      { kind: "landform", primitive: "island", amplitude: 46, wavelength: 150, octaves: 4, offsetY: 2 },
+      { kind: "landform", primitive: "ridged", blend: "add", amplitude: 12, wavelength: 72, octaves: 3 },
+      { kind: "erosion", iterations: 48 },
+      { kind: "pad", id: "harbor_pad", region: "harbor_village", skirtSlopeDeg: 28, material: "gravel" },
+      { kind: "pad", id: "watchtower_pad", region: "watchtower_ridge", skirtSlopeDeg: 30, material: "gravel" },
+      {
+        kind: "road", id: "switchback_road", from: "harbor_pad", to: "watchtower_pad",
+        width: 5.0, maxGrade: 0.09, autoSwitchback: true, bankSlopeDeg: 36,
+        material: "gravel", clearanceMargin: 2.5
+      },
+      {
+        kind: "river", id: "island_river",
+        source: { mode: "spline", points: [[-10, -14], [-8, 14], [4, 42], [18, 76], [28, 108]] },
+        width: 6.0, depth: 2.2, bankSlopeDeg: 32, monotonic: true,
+        bedMaterial: "river_sand", bankMaterial: "river_sand"
+      },
+      {
+        kind: "cave", id: "smuggler_cave",
+        points: [[24, 10, 12], [44, 10, 18], [66, 10, 24]],
+        radius: 4.2, radii: [4.6, 3.6, 4.6], floorFlatness: 0.85, roughnessAmplitude: 0.12,
+        wallMaterial: "cliff_rock", floorMaterial: "cave_floor"
+      },
+      {
+        kind: "weights",
+        rules: [
+          { material: "meadow", strength: 1.0, maxSlopeDeg: 30 },
+          { material: "cliff_rock", strength: 1.0, minSlopeDeg: 35 },
+          { material: "cliff_rock", strength: 0.9, minWear: 0.4 },
+          { material: "river_sand", strength: 0.85, minWetness: 0.75, maxSlopeDeg: 22 },
+          { material: "cliff_rock", strength: 1.0, caveInterior: true, ceiling: true }
+        ]
+      }
+    ]
+  }
+})
+
+const inspected = await call("terrain.inspect", {
+  id: "coastal_island",
+  topo: true,
+  topoMode: "composite",
+  contourInterval: 4.0,
+  sightlines: [{ name: "tower_to_harbor", from: "watchtower_pad", to: "harbor_pad", eyeHeight: 6.0 }],
+  profiles: [{ name: "ridge_to_harbor", from: "watchtower_pad", to: "harbor_pad", steps: 48 }]
+})
+return { built: built.details.constraints, audit: inspected.audit, topo: inspected.topoPath }
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `center`, `spacing`, `cells` | The middle of the square, metres between samples (0.25–16) and cells per side: 32, 64, … 4,096. The default, 2,048 cells of 2 m, is 4 km across. |
-| `bands` | Up to 12 octaves of noise, each with `relief` in metres and a `wavelength`. `ridges:true` folds the noise into crests. They add to the form’s own height. |
-| `heights` | A height map stretched over the square: `columns`, `rows`, `low`, `high` and `data`, which is base64 of little-endian unsigned 16-bit values, row by row from the smallest X and Z. A smooth curve runs through the samples, so a 129 × 129 map can carry the large shapes while `bands` add the small ones. |
-| `layers` | Up to four painted layers: `id`, `material` (a surface asset), `meters` (repeat size), `walkable` and an optional `mask` with `columns`, `rows` and base64 `data` of one byte per sample. They lie over `terrain.surfaces.ground`, which is required. |
-| `paint` | Brush strokes in order: `layer`, `points`, `radius`, `core` (the fraction of the radius at full strength) and `weight`. A later stroke covers earlier ones. A stroke without `layer` wipes paint away. |
-| `holes` | A `center` with a `radius` or a `size`. Every cell whose middle lies inside is open. |
+---
 
-`terrain.brush` and `terrain.path` still shape the ground and draw roads. An entry of `terrain.surfaces.cover` can name a `layer`; its plants then grow only where that layer is painted, thinning with its weight.
+## Commands (`pe-terrain`)
 
-## Holes and layers in the simulation
+| Command | Effect | Purpose |
+| --- | --- | --- |
+| `terrain.plan` | read | Validate a `TerrainSpec` and return the spatial partition grid, volumetric vs. projected chunk split, BLAKE3 prefix digests, and reusable prefix count without mutating the project. |
+| `terrain.build` | edit | Evaluate the ordered modifier stack (with BLAKE3 prefix caching and warm GPU erosion), cook watertight `VMD1` chunk meshes, deduplicated triplanar `MaterialInstance`s, and static `Shape::Mesh` colliders, and return build + constraint telemetry (`pads`, `roads`, `rivers`, `lakes`). Also works inside `scene.patch`. |
+| `terrain.inspect` | read | Return authored spec, partition lists, constraint reports, automated gameplay audits (pad flatness/flood margin, road grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, slope histogram), cross-section elevation profiles, and optional annotated topographic PNGs (`topo: true`, `topoMode`, `topoSize`, `contourInterval`). Over MCP, the rendered PNG is attached inline. |
+| `terrain.sample3d` | read | Sample up to 256 `[x, z]` world points returning `[x, y, z]`, outward normal, slope, curvature, dominant material, blended layer weights, `roadMask`, matching semantic `regions`, physical erosion `masks`, and multi-surface 3D `hits` arrays inside volumetric caves/arches/overhangs. |
+| `terrain.remove` | edit | Remove an authored terrain document and clean up all of its cooked partition entities, `VMD1` assets, and generated triplanar material instances. |
 
-A hole has no ground. Bodies fall through it, rays and sweeps pass it, and walking routes go around it. Put your own floor, stairs or cave mesh below: near a hole the ground is a thin sheet that also stops bodies from underneath, and it has no side walls. `terrain.sample` and the `terrain` scene query report `hole:true` there, and `layers` with the painted weights where there are any. The height they report inside a hole is that of the missing ground. An entity’s `y` still counts from there, at its own `x` and `z`: a floor at `y:-4` lies 4 m below the surface. Give a room one pivot, or its parts follow the slope above them.
+---
 
-Rooms may reach past their hole. On a landscape with holes everything that lies under the ground belongs to the space below, so the ground above neither carries it nor lifts it out:
+## Modifier Stack & Prefix Caching
 
-- **Water** whose surface lies below the ground fills the hole and the rooms beside it, the wave ocean included. Bodies and boats float there, and water queries answer with a `waterDepth` of `null`, because the floor is yours. A query deep in the soil beside a room finds the water as well: only you know where the walls are. A [dry box](water.md#surface-definitions) keeps a room below the water level dry.
-- **Cloth and particles** that collide with the terrain fall through a hole. Below the ground they meet it as a ceiling.
-- **Fluid regions** with `terrain:true` stand on their own floor over a hole and in a room.
-- **Crowds** look for walkable ground at the height of their feet there.
-- **Film cameras** may stand in a hole or in the room beside it, and a shot’s `clearance` does not lift them there. A camera has only sunk into a slope, and is lifted, when the straight line to its target comes up through the ground. A sound close below the ground is told apart in the same way.
-- **Scattered objects** leave a hole free: `geometry.scatter`, `geometry.pcg` points placed on the terrain, and plants.
+Modifiers execute strictly in array order. Each prefix stage is hashed with BLAKE3 (`PrefixDigests`): editing a downstream `road`, `cave`, or `weights` rule reuses cached upstream `landform` and `erosion` fields in sub-milliseconds without re-running hydraulic simulation.
 
-Without holes a thing under the ground has always just sunk into it.
+### 1. Landforms (`kind: "landform"`)
+Deterministic primitives (`flat`, `fbm`, `ridged`, `billow`, `valley`, `island`, `plateau`, `crater`, `terrace`, `heightmap`) with `blend` (`add`, `replace`, `max`, `min`, `multiply`), `amplitude`, `wavelength`, `octaves`, `offsetY`, `seedOffset`, and optional semantic `region` masking (`circle`, `rect`, `polygon` with smooth `falloff`).
 
-A ray that hits painted ground reports the material of the layer that covers more than half of it. Walking routes avoid a layer with `walkable:false` by the same rule. Bodies can still be pushed onto it.
+### 2. GPU / CPU Erosion & Physical Masks (`kind: "erosion"`)
+GeoGen-class Mei/Decaudin/Hu virtual-pipe hydraulic erosion with bedrock depth & horizontal strata resistance plus double-buffered 8-neighbor thermal/talus erosion and rock crumble:
+- Runs via 6-pass WGSL compute shaders on the warm native `psychoengine-player --preview-worker` GPU worker (deterministic bit-for-bit across runs; falls back automatically to matching scalar CPU execution when no GPU worker is available).
+- Automatically derives 6 normalized `[0, 1]` physical masks via Multi-Flow-Direction (Holmgren `p = 1.2`) hydrology, Topographic Wetness Index, 8-ray horizon sky occlusion, and 98th-percentile robust normalization: `flow`, `wear`, `sediment`, `talus`, `wetness`, and `skyOcclusion`.
 
-Heights are rounded to 1/1,024 m and computed in tiles of 64 × 64 samples when something first reads them, so a simulation that stays in one valley does not pay for the rest. Past the edge of the square the ground continues level at the height of the edge for collision, but it is not drawn. Replays of a project with a landscape carry their own simulation version. Projects without one keep their digests.
+### 3. Self-Solving Gameplay Constraints (`pad`, `road`, `river`, `lake`)
+- **`pad`**: Flattens a semantic `region` or inline `shape` to an explicit `elevation` or earthwork-balanced mean elevation, grades slope-capped retaining skirts (`skirtSlopeDeg`, `skirtWidth`), locks the flat pad interior against downstream road trenching, stamps `material`, and reports `cutVolumeM3`, `fillVolumeM3`, and `maxInteriorSlopeDeg`.
+- **`road`**: Connects named pads/regions or `[x, z]` anchors (`from`, `waypoints`, `to`). When `autoSwitchback: true`, runs deterministic heading-aware multi-ring A* over the terrain to generate contour switchbacks obeying `maxGrade`, holds elevations flat across start/end pad interiors so roads meet pads flush, carves cut/fill roadbeds, stamps `material`, populates `roadMask` (`clearanceMargin`) for `pe-pcg`, and reports `compliant`, `maxGradeObserved`, `switchbackCount`, and 3D `centerline`.
+- **`river`**: Carves U-shaped channels from either `source: { mode: "spline", points }` or `source: { mode: "autoFlow", minAccumulation, maxChannels }` (auto-tracing downhill drainage from eroded `flow`), enforces strictly monotonic downhill bed elevation when `monotonic: true`, boosts `flow` & `wetness` along riparian banks, stamps `bedMaterial`/`bankMaterial`, and exports `waterSurface` polylines (`bedY + depth * 0.65`) for `pe-ocean` / `pe-fluids`.
+- **`lake`**: Carves a basin below `waterY - depth` with graded underwater shelves (`shoreSlopeDeg`), paints `bedMaterial`, and raises shoreline `wetness`.
 
-## How it is drawn
+### 4. True 3D Volumetric Modifiers (`cave`, `arch`, `overhang`, `boolean`, `noise3d`)
+Only spatial partitions overlapped by 3D modifiers allocate narrow-band 3D SDF grids—open plains stay lightweight projected chunks. Touched chunks extract manifold meshes via Sharp-Feature QEF Dual Contouring / Surface Nets on a globally aligned Y lattice and stitch perimeter borders watertightly to adjacent projected partitions:
+- **`cave`**: Variable-radius swept 3D spline cavity (`points`, `radius`, `radii`, `floorFlatness`, `roughnessAmplitude`, `wallMaterial`, `floorMaterial`) with walkable flat tunnel floors ready for `pe-navigation` and physics capsules.
+- **`arch`**: Swept natural stone bridge (`start`, `end`, `apexY`, `radius`, `pillarRadius`, `material`) with true open air underneath.
+- **`overhang`**: Directional undercut cliff lip (`polyline`, `direction`, `baseY`, `crestY`, `depth`, `lipThickness`, `material`).
+- **`boolean`**: 3D CSG `add` / `subtract` / `smoothAdd` / `smoothSubtract` with `sphere`, `ellipsoid`, `box`, `capsule`, or `cylinder` shapes.
+- **`noise3d`**: Slope-gated 3D rock stratification / overhang displacement.
 
-The renderer picks patches of 32 × 32 cells from a quadtree by the distance to the camera in three dimensions. All patches share one grid mesh, and the vertex shader reads their heights from the lattice. Each level doubles both the size of its cells and its distance, so the number of patches stays about the same wherever the camera stands. Toward the end of its range a patch slides every second vertex onto its neighbour. By the time the next level takes over, both have the same shape: edges meet without cracks or skirts and nothing pops.
+### 5. Triplanar Material Layering (`weights`, `paint`) & Resolution (`remesh`)
+- `terrain.build` installs one shared programmable world-space 4-layer triplanar Master `MaterialAsset` (`terrain_triplanar`, working identically on Standard Thin G-Buffer, Compact, shadows, and texture baking with zero UV stretching on vertical cliffs or cave ceilings) and deduplicates per-partition `MaterialInstance`s from up to 16 palette materials.
+- `weights` rules blend materials automatically using elevation, slope, curvature, `minFlow`/`minWear`/`minSediment`/`minTalus`/`minWetness`, `caveInterior`, `ceiling`, and `region`. Explicit `paint` strokes override on top.
+- `resolution` presets (`draft`, `author`, `final`, or custom `{ minEdge, maxEdge, gridStep, voxelSize }`) and optional `remesh` modifiers control border-locked QEM adaptive simplification and collision triangle caps.
 
-This is the continuous distance-dependent method known as CDLOD. Nested rings around the camera (geometry clipmaps) draw with as little work, but they choose detail by horizontal distance alone, so a camera high above a valley pays for detail it cannot see, and holes and culling need extra passes. Precomputed sections with stitched borders switch a whole section at once and keep an index list per combination of neighbours. The quadtree needs neither, takes a hole as one bit per cell, and gives each shadow map its own selection.
+---
 
-- **Motion.** The slide belongs to the camera, not the ground, so motion vectors hold only the camera’s movement and the temporal filter keeps its history.
-- **Shadows.** Every sun cascade and shadowed lamp selects its own patches. The sun’s come from the same rings as the view, so a coarse hill never lies in the shadow of its own finer shape. Cascades stay cached while their selection does not change. Lamps always see the finest cells.
-- **Bounce light.** [Light probes](bounce-light.md) follow the camera’s target in height too, and give way to plain sky light at about 200 m, or 35 m above or below it. They read the ground within 320 m, with the painted layers’ mean colours. The fine probes reach into the room below a hole.
-- **Plants.** Cover grows in 16 m tiles in a ring around the camera, at most one new tile a frame.
-- **Far plane.** A camera on a landscape sees 1.5 times its side, up to 10 km, unless it sets `farMeters`.
+## 3D Terrain ↔ `pe-pcg` Coupling
 
-A lattice of 2,048 cells takes 17 MB on the GPU, one of 4,096 takes 67 MB, and the maps of normals and painted weights add up to 45 MB. Look at `landscape` in the renderer’s report for patches, triangles and bytes.
+`pe-terrain` registers globally with `world::terrain_surface::TerrainSurfaceHost`. Whenever a project has authored mesh terrain, `geometry.scatter`, `geometry.instance`, and `geometry.pcg` (`sample`, `filter`, `transform`) automatically sample 3D multi-surface columns with:
+- `surfaceMode`: `"top"` (default), `"all"`, `"caveFloor"`, or `"ceiling"` (downward normals `normal.y < -0.25` for hanging stalactites/vines/lamps)
+- Physical erosion & volumetric filters: `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`
+- Semantic filters: `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips `roadMask > 0.25`)
 
-## Limits
+See [geometry.md](geometry.md) for scatter and PCG graph details.
 
-- One landscape per level, on a flat, hills or island form, and not together with [streamed cells](cells.md).
-- Ground friction is one value for the whole level.
-- A custom WGSL material named in `surfaces.ground` does not run its own code on a landscape.
-- Sun shadows reach as far as the [sun cascades](lighting-depth.md).
-- The height map and masks are part of the scene. A 1,025 × 1,025 map adds 2.8 MB of text to it.
+---
 
-[highland.psy](../tests/fixtures/highland.psy) is a complete 4 km example with four painted layers, a road, grass and two holes. Measure it with `tests/e2e/scene_speed.py scenes --only highland`. `node tests/e2e/landscape.mjs target/scene-speed/highland` then checks it in a browser: patches per view, the room under a hole, painted ground, and two camera moves without a sudden change.
+## Topographic Visualization & Automated Audits
+
+Call `terrain.inspect` with `topo: true` to render a deterministic top-down PNG (`topoSize`: `128..=1024`, default `512`) persisted to `.engine/previews/`:
+- `topoMode: "composite"` (default): 2×2 contact sheet showing **Relief** (material albedo + directional hillshade + sky occlusion + elevation contours + cyan semantic regions + amber roads + blue rivers + dashed magenta caves + cyan arches + red violation crosshairs), **Slope** (`0..60°`), **Flow + Wetness**, and **Wear + Sediment + Talus** RGB.
+- Single-channel modes: `"relief"`, `"slope"`, `"flow"`, `"wear"`, `"sediment"`, `"talus"`, `"wetness"`, `"skyOcclusion"`.
+- `audit` checks pad interior flatness (`<= 3°`) and lake flood clearance (`>= 0.25 m`), road max-grade compliance, river monotonicity, cave vertical floor-to-ceiling headroom (`minCaveHeadroom`, default `2.2 m`), and 3D sightlines (`sightlines` & `profiles` accept `[x, z]` points or named pad/region IDs).
+- `scene.audit { checks: ["floating", "overlaps", "terrain"] }` folds terrain error-severity violations directly into the scene audit summary.
+
+---
+
+## Simple Flat / Void Baselines (`terrain.configure`)
+
+For flat arenas, indoor stages, or unit fixtures that do not need sculpted terrain, `terrain.configure` sets a simple `form: "flat" | "void"` baseline with optional `water` (`dry` | `sea`) and `surfaces`. When authoring with `pe-terrain`, always set `terrain.configure { value: { form: "void", water: "dry" } }`.

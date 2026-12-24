@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
+#[path="visual_rows.rs"]
+mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "visual_pool.rs"]
 mod pool;
@@ -54,11 +56,44 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
-/// Base low-byte value in `Object.meta[3]` (`instance.refs.w`) selecting an RTT
-/// layer (`RTT_SLOT_BASE + slot` for `slot in 0..world::MAX_RENDER_TARGETS`).
+/// Base 12-bit slot value selecting an RTT layer (`RTT_SLOT_BASE + slot` for
+/// `slot in 0..world::MAX_RENDER_TARGETS`). Packed with low 8 bits in
+/// `Object.meta[3]` and high 4 bits in `Object.custom_mat[2]` bits `20..23`.
 pub(crate) const RTT_SLOT_BASE: u32 = NO_LAYER + 1;
-const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 256);
+const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 4096);
 const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4));
+/// Bit shifts in `Object.custom_mat[2]` carrying the upper 4 bits of the 12-bit
+/// primary material slot (`bits 16..19`) and glow/RTT slot (`bits 20..23`).
+pub(crate) const PRIMARY_SLOT_HI_SHIFT: u32 = 16;
+pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
+/// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
+/// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
+/// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
+/// flag bits (`custom_mat[2] & 0xffff`).
+pub(crate) fn pack_material_slots(
+    primary: u32,
+    glow: u32,
+    shading_and_wind: u32,
+    morph_meta: u32,
+    custom_flags: u32,
+) -> (u32, u32, u32) {
+    debug_assert!(primary < 4096 && glow < 4096);
+    debug_assert!(shading_and_wind & 0xff == 0 && morph_meta & 0xff == 0);
+    let meta2 = (primary & 0xff) | shading_and_wind;
+    let meta3 = (glow & 0xff) | morph_meta;
+    let cm2 = (custom_flags & 0xffff)
+        | (((primary >> 8) & 0xf) << PRIMARY_SLOT_HI_SHIFT)
+        | (((glow >> 8) & 0xf) << GLOW_SLOT_HI_SHIFT);
+    (meta2, meta3, cm2)
+}
+#[cfg(test)]
+pub(crate) fn unpack_primary_slot(meta2: u32, cm2: u32) -> u32 {
+    (meta2 & 0xff) | (((cm2 >> PRIMARY_SLOT_HI_SHIFT) & 0xf) << 8)
+}
+#[cfg(test)]
+pub(crate) fn unpack_glow_slot(meta3: u32, cm2: u32) -> u32 {
+    (meta3 & 0xff) | (((cm2 >> GLOW_SLOT_HI_SHIFT) & 0xf) << 8)
+}
 /// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
 /// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
 /// leaves `meta[0] == root.tag`.
@@ -261,6 +296,9 @@ struct Volume {
     /// True if any vertex in this piece (coarse or detail) has alpha < 2/255,
     /// which could discard in `coverage_test` (`v.albedo.a < 0.005`).
     has_low_alpha: bool,
+    /// How deep a piece made of glass is. One that a scene turns into glass
+    /// has none and goes by its bounds.
+    glass: Option<art::visual::glass::Depth>,
 }
 impl Volume {
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -275,7 +313,12 @@ impl Volume {
             occluders: vec![],
             coverage: 1.,
             has_low_alpha: false,
+            glass: None,
         };
+        if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
+            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+            volume.glass = art::visual::glass::Depth::measure(&stream.vertices, indices);
+        }
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
         volume
@@ -486,7 +529,8 @@ fn resolve_piece_materials(
                 max_displacement: resolved.max_displacement_m.unwrap_or(0.0).max(0.0),
                 blend: Some(resolved.blend),
                 cutoff: resolved.cutoff,
-                flags: crate::materials::custom::material_flags(&resolved),
+                flags: crate::materials::custom::material_flags(&resolved)
+                    | crate::materials::custom::scene_flags(project, resolved.master),
                 surface_layer,
                 from_slot_map,
                 color: resolved.color.map(|hex| linear(to_rgb(hex)).to_array()),
@@ -540,6 +584,7 @@ struct Part {
     imported: bool,
     local: Mat4,
     casts: bool,
+    shadow_only: bool,
     gi: bool,
     viewmodel: bool,
     section_mask: u32,
@@ -635,6 +680,7 @@ impl Root {
         parent: Mat4,
         alpha: f32,
         casts: bool,
+        shadow_only: bool,
         gi: bool,
         viewmodel: bool,
         viewmodel_shadow: bool,
@@ -653,7 +699,8 @@ impl Root {
         let viewmodel = viewmodel || v.viewmodel;
         let viewmodel_shadow = viewmodel_shadow || v.viewmodel_shadow;
         let casts = casts && v.casts_shadow;
-        let gi = gi && v.gi;
+        let shadow_only = shadow_only || v.shadow_only;
+        let gi = gi && v.gi && !shadow_only;
         if v.kind != "group" {
             let slot = slots(v).ok_or("missing visual slot")? as usize;
             let model = manifest
@@ -738,6 +785,7 @@ impl Root {
                 imported: v.kind == "model",
                 local,
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
+                shadow_only,
                 gi: if viewmodel { false } else { gi },
                 viewmodel,
                 section_mask: v.section_mask,
@@ -774,7 +822,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -850,11 +898,15 @@ impl Program {
         }
     }
 }
+/// One draw of a piece in one list. Most pieces are in several, and sorting
+/// moves the rows, so the instance itself stays in one place.
+#[derive(Clone, Copy)]
 struct Pending {
     start: u32,
     count: u32,
     distance: f32,
-    object: Object,
+    /// Its row in the frame's instances.
+    object: u32,
     /// The forward program that shades the piece when it is opaque.
     program: Program,
     /// Whether the piece can discard fragments in the coverage prepass
@@ -894,7 +946,7 @@ impl Batch {
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
     }
-    fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
+    fn compile(&mut self, objects: &[Object], instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
         self.builtin_end = 0;
         self.starts = [0; 3];
@@ -908,7 +960,7 @@ impl Batch {
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
-                instances.push(item.object);
+                instances.push(objects[item.object as usize]);
                 if let Some(last) = self.draws.last_mut() {
                     if last.indices.start == item.start && last.custom_master == item.custom_master {
                         last.instances.end += 1;
@@ -939,6 +991,7 @@ impl Batch {
             (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
                 .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
+                .then_with(|| a.object.cmp(&b.object))
         });
         let mut groups: Vec<(bool, u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
         let mut i = 0;
@@ -981,9 +1034,7 @@ impl Batch {
                 finished_builtin = true;
             }
             let inst_start = instances.len() as u32;
-            for item in &self.pending[begin..end] {
-                instances.push(item.object);
-            }
+            instances.extend(self.pending[begin..end].iter().map(|item| objects[item.object as usize]));
             if let Some(reach) = &mut self.reach {
                 reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
             }
@@ -1071,7 +1122,9 @@ struct Stats {
     viewmodel_triangles: usize,
     /// Visible glass pieces in the transparent batch.
     refractive: usize,
-    /// Those with a rough layer, which read blurred levels of the scene.
+    /// Visible transparent pieces that fade near the scene behind them.
+    bending: usize,
+    /// Glass with a rough layer, which reads blurred levels of the scene.
     frosted: usize,
     /// Widest mean scattering radius of visible skin, in pixels.
     flesh: f32,
@@ -1106,10 +1159,12 @@ enum ViewmodelSight {
 struct Planner {
     demand: demand::Demand,
     jobs:Jobs,
-    coverage: [f32; material::MAX_LAYERS],
+    coverage: Vec<f32>,
     cells: cells::Cells,
     /// Where the frame of a streamed world stands, in metres.
     frame: Option<[f64; 3]>,
+    /// How far the origin of a streamed world has moved since the level opened.
+    origin: Vec3,
     roots: Vec<Root>,
     models: Vec<SourceModel>,
     keys: Vec<Key>,
@@ -1145,6 +1200,8 @@ struct Planner {
     pair: f32,
     transparent: Batch,
     instances: Vec<Object>,
+    /// Every piece in some list this frame, once.
+    objects: Vec<Object>,
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
@@ -1174,17 +1231,34 @@ struct Planner {
     bends: Vec<crate::bends::Row>,
     bends_moving: bool,
     /// Per colour map slot, the slot of its relief map.
-    relief: [Option<u32>; material::MAX_LAYERS],
+    relief: Vec<Option<u32>>,
     /// Per colour map slot, the slot of its secondary layered material (`layerMap`).
-    second_layer: [Option<u32>; material::MAX_LAYERS],
+    second_layer: Vec<Option<u32>>,
     /// Per layer slot, whether the layer carries a baked UV2 lightmap (flag bit 128).
-    lightmapped: [bool; material::MAX_LAYERS],
-    /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
+    lightmapped: Vec<bool>,
+    /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..16) for dynamic per-slot overrides.
     rtt_slots: BTreeMap<String, u32>,
     /// Manifest surface asset ID -> layer slot (used when resolving dynamic `ParamKind::Surface` overrides).
     surface_slots: BTreeMap<String, u32>,
 }
 impl Planner {
+    fn set_origin(&mut self, origin: Vec3) {
+        self.pres_sim.set_origin(origin);
+        let by = origin - std::mem::replace(&mut self.origin, origin);
+        if by == Vec3::ZERO {
+            return;
+        }
+        let to = Mat4::from_translation(by);
+        for (i, root) in self.roots.iter_mut().enumerate() {
+            for part in &mut root.parts {
+                part.last_shadow_stamp = 0;
+                // `sync_cells` moves the ones in cells.
+                if i < self.cells.shared {
+                    part.previous.iter_mut().for_each(|m| *m = to * *m);
+                }
+            }
+        }
+    }
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
         let catalog = &manifest.visuals;
         catalog.validate_for(stream, p.budgets().is_native())?;
@@ -1212,6 +1286,7 @@ impl Planner {
                     Mat4::IDENTITY,
                     1.,
                     true,
+                    false,
                     true,
                     false,
                     false,
@@ -1238,7 +1313,7 @@ impl Planner {
                 }
             }
         }
-        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &mut jobs)?;
+        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &jobs)?;
         let mut models = vec![];
         let mut ids = BTreeSet::new();
         let copies=catalog.copies()?;
@@ -1277,10 +1352,10 @@ impl Planner {
                     .collect(),
             });
         }
-        let mut coverage = [1.; material::MAX_LAYERS];
-        let mut relief = [None; material::MAX_LAYERS];
-        let mut second_layer = [None; material::MAX_LAYERS];
-        let mut lightmapped = [false; material::MAX_LAYERS];
+        let mut coverage = vec![1.; material::MAX_LAYERS];
+        let mut relief = vec![None; material::MAX_LAYERS];
+        let mut second_layer = vec![None; material::MAX_LAYERS];
+        let mut lightmapped = vec![false; material::MAX_LAYERS];
         for layer in &manifest.materials {
             if (layer.flags & 128) != 0
                 && let Some(dst) = lightmapped.get_mut(layer.slot as usize)
@@ -1368,6 +1443,7 @@ impl Planner {
             coverage,
             cells,
             frame: None,
+            origin: Vec3::ZERO,
             roots,
             models,
             keys: std::mem::take(&mut stream.keys),
@@ -1400,6 +1476,7 @@ impl Planner {
             strands: true,
             transparent: Batch::default(),
             instances: vec![],
+            objects: vec![],
             joints: vec![],
             stamps: Default::default(),
             morphs,
@@ -1432,7 +1509,7 @@ impl Planner {
     }
 
     fn refresh_materials(&mut self, project: &Project, manifest: &Manifest) -> Result<(), String> {
-        self.lightmapped = [false; material::MAX_LAYERS];
+        self.lightmapped.fill(false);
         for layer in &manifest.materials {
             if (layer.flags & 128) != 0
                 && let Some(dst) = self.lightmapped.get_mut(layer.slot as usize)
@@ -1492,6 +1569,7 @@ impl Planner {
         let sight = sight.into();
         self.jobs.reset();
         self.instances.clear();
+        self.objects.clear();
         self.joints.clear();
         self.stamps.clear();
         for model in &mut self.models{model.samples.reset();}
@@ -1814,7 +1892,7 @@ impl Planner {
                     true
                 } else if root.controller.is_some() && any_sun {
                     use std::hash::Hasher;
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut h = samples::Fold::default();
                     h.write(bytemuck::bytes_of(&world));
                     h.write_u32(state.opacity.to_bits());
                     h.write_u32(section_mask);
@@ -2278,7 +2356,7 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
+                    let piece_visible = show && visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts
@@ -2303,15 +2381,17 @@ impl Planner {
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     if piece_visible {
+                        let is_translucent = response.blend || opacity < 0.9999 || transmission > 0.;
                         self.demand.include(b, 0., opacity, response.texture,
                             if eff_rtt_slot.is_some() {
                                 None
                             } else {
                                 response.emissive_map.filter(|_| glow.max_element() > 0.)
-                            });
+                            },
+                            is_translucent);
                         // Relief and secondary layered maps are read where their colour map is.
-                        self.demand.include(b, 0., opacity, relief, None);
-                        self.demand.include(b, 0., opacity, second, None);
+                        self.demand.include(b, 0., opacity, relief, None, is_translucent);
+                        self.demand.include(b, 0., opacity, second, None, is_translucent);
                     }
                     let joints = piece
                         .skin
@@ -2397,8 +2477,9 @@ impl Planner {
                     }
                     let thickness = if transmission > 0. {
                         let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
-                        let world = size * vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
-                        0.25 * world.min_element().clamp(0., 1.)
+                        let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
+                        let bounds = (size * scale).min_element();
+                        0.25 * gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
                     } else {
                         0.
                     };
@@ -2434,6 +2515,14 @@ impl Planner {
                         || wind_moving
                         || has_wpo;
                     let live = part.glow[i].live(glow, uv_xform, glow_map, moving, cut);
+                    let (meta2, meta3, cm2) = pack_material_slots(
+                        response.texture.unwrap_or(NO_LAYER),
+                        glow_map,
+                        shading_bits | wind_bits,
+                        meta,
+                        custom_mat[2],
+                    );
+                    custom_mat[2] = cm2;
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -2443,7 +2532,7 @@ impl Planner {
                             response.roughness,
                             response.metallic + if live && glow.max_element() > 0. { LIVE_GLOW } else { 0. },
                             repeat,
-                            // Glass adds its thinnest extent in metres, for
+                            // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
                             if response.blend { 1. } else { 0. } + thickness,
@@ -2451,12 +2540,14 @@ impl Planner {
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),
                             pack_joints_material(joints, mat_flags),
-                            response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            glow_map | meta,
+                            meta2,
+                            meta3,
                         ],
                         uv_xform,
                         custom_mat,
                     };
+                    let object_row = self.objects.len() as u32;
+                    self.objects.push(object);
                     let (start, count) = if part.high {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
                         (gpu.loaded.unwrap() + idx, n)
@@ -2483,7 +2574,7 @@ impl Planner {
                             start,
                             count,
                             distance: bc.distance_squared(view.eye),
-                            object,
+                            object: object_row,
                             program,
                             masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
                             deferred: deferred_eligible,
@@ -2521,6 +2612,8 @@ impl Planner {
                             self.stats.transparent += 1;
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
+                            let scene = if custom_mat[0] != 0 { custom_mat[2] } else { 0 };
+                            self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                             used_cluster = true;
@@ -2559,7 +2652,7 @@ impl Planner {
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
                         use std::hash::Hasher;
-                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        let mut hash = samples::Fold::default();
                         hash.write_u32(start);
                         hash.write_u32(count);
                         match self.frame {
@@ -2575,6 +2668,7 @@ impl Planner {
                         // Storage offsets can change when an unrelated object
                         // is hidden. Only hash the data the shadow shader reads.
                         hash.write_u32(object.meta[2]);
+                        hash.write_u32((object.custom_mat[2] >> PRIMARY_SLOT_HI_SHIFT) & 0xf);
                         if has_pres_sim {
                             hash.write_u32(self.pres_sim.epoch());
                         }
@@ -2631,7 +2725,7 @@ impl Planner {
                             start,
                             count,
                             distance: bc.distance_squared(view.eye),
-                            object,
+                            object: object_row,
                             program: Program::Plain,
                             masked: shadow_masked,
                             deferred: false,
@@ -2651,8 +2745,8 @@ impl Planner {
                             || (bent && self.bends_moving)
                             || custom_masked_prog
                             || has_wpo;
-                        // Two answers: in a cascade where plants sway, and in a calm one.
-                        let attr_info = [wind_moving, false].map(|wind_moving| self.collect_shadow_attribution.then(|| {
+                        // Differs between a cascade where plants sway and a calm one.
+                        let attribution = |wind_moving: bool| {
                             let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                             use crate::shadow_attribution::{
                                 BoundsAabb, CasterBucket, CasterLod, CasterReasons,
@@ -2704,7 +2798,7 @@ impl Planner {
                                 ((root_index as u64) << 32) | (part_index as u64),
                                 BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
                             )
-                        }));
+                        };
                         let mut sun_stamps = [0u64; 2];
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2734,7 +2828,7 @@ impl Planner {
                                 start,
                                 count,
                                 distance: piece_dist,
-                                object,
+                                object: object_row,
                                 program: Program::Plain,
                                 masked: shadow_masked,
                                 deferred: false,
@@ -2751,7 +2845,8 @@ impl Planner {
                                 if piece_non_wind_dynamic {
                                     self.sun_non_wind_dynamic_hash[k] = self.sun_non_wind_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 }
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
+                                if self.collect_shadow_attribution {
+                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
                                     self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,
@@ -2772,7 +2867,8 @@ impl Planner {
                                 self.sun_static[k].pending.push(item);
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_static_count[k] += 1;
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
+                                if self.collect_shadow_attribution {
+                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
                                     self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,
@@ -2849,12 +2945,12 @@ impl Planner {
             }
             self.proxies.truncate(proxy_limit);
         }
-        self.opaque.compile(&mut self.instances, false);
-        self.transparent.compile(&mut self.instances, true);
-        self.viewmodel_opaque.compile(&mut self.instances, false);
-        self.viewmodel_transparent.compile(&mut self.instances, true);
+        self.opaque.compile(&self.objects, &mut self.instances, false);
+        self.transparent.compile(&self.objects, &mut self.instances, true);
+        self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
+        self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
         if sun_frustums.is_none() || self.shadow_keys.is_some() {
-            self.shadow.compile(&mut self.instances, false);
+            self.shadow.compile(&self.objects, &mut self.instances, false);
         } else {
             self.shadow.clear();
         }
@@ -2872,7 +2968,7 @@ impl Planner {
         for (k, action) in actions.into_iter().enumerate() {
             if action.draws_static() {
                 let n = self.sun_static[k].pending.len();
-                self.sun_static[k].compile(&mut self.instances, false);
+                self.sun_static[k].compile(&self.objects, &mut self.instances, false);
                 self.sun_drawn_parts[k] += n;
                 self.sun_drawn_draws[k] += self.sun_static[k].draws.len();
                 drawn_triangles += self.sun_static[k]
@@ -2892,7 +2988,7 @@ impl Planner {
             }
             if action.draws_dynamic() {
                 let n = self.sun_dynamic[k].pending.len();
-                self.sun_dynamic[k].compile(&mut self.instances, false);
+                self.sun_dynamic[k].compile(&self.objects, &mut self.instances, false);
                 self.sun_drawn_parts[k] += n;
                 self.sun_drawn_draws[k] += self.sun_dynamic[k].draws.len();
                 drawn_triangles += self.sun_dynamic[k]
@@ -3110,6 +3206,7 @@ impl Visuals {
         mut stream: Stream,
         trace_rows: usize,
         budgets: &crate::tier::RenderBudgets,
+        sims: Option<&dyn crate::gpu_sim::SimPrograms>,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -3156,7 +3253,7 @@ impl Visuals {
                 }
             }
         }
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,budgets.cut_indices,native)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -3274,6 +3371,9 @@ impl Visuals {
                 planner.morphs.size(0) as u64,
                 bytemuck::cast_slice(&stream.deltas),
             );
+        }
+        if let Some(sims) = sims {
+            planner.pres_sim.share_programs(sims);
         }
         planner.pres_sim.attach_gpu(d, &deltas);
         let bytes = [&vertices, &indices, &instances, &instance_ids, &joints, &deltas]
@@ -3570,6 +3670,14 @@ impl Visuals {
         self.planner.pres_sim.set_film(film);
         self.planner.sim_obstacles = obstacles;
     }
+    pub(crate) fn sim_programs(&self) -> Option<std::sync::Arc<dyn crate::gpu_sim::SimPrograms>> {
+        self.planner.pres_sim.programs()
+    }
+    /// Before the next `update`, how far the origin of a streamed world has moved since the level
+    /// opened. What the models keep of the last frame moves along: this is no motion.
+    pub fn set_origin(&mut self, origin: Vec3) {
+        self.planner.set_origin(origin);
+    }
     pub fn hold_presentation_sim(&self) -> crate::gpu_sim::Held {
         self.planner.pres_sim.hold()
     }
@@ -3729,6 +3837,12 @@ impl Visuals {
     pub(crate) fn material_demand(&self) -> &[f32] {
         &self.planner.demand.scores
     }
+    /// Screen-coverage demand from visible transparent / alpha-blended pieces,
+    /// used to drive virtual tile streaming for translucent 1K..8K materials.
+    #[allow(dead_code)]
+    pub(crate) fn translucent_material_demand(&self) -> &[f32] {
+        &self.planner.demand.translucent_scores
+    }
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.requests.iter().copied()
     }
@@ -3884,10 +3998,11 @@ impl Visuals {
     pub fn traced_updates(&self) -> &[crate::traced::DynamicUpdate] {
         &self.planner.traced_updates
     }
-    /// Whether the last update put glass in view, which is when the
-    /// transparent pass needs a copy of the opaque scene to refract.
+    /// Whether the last update put glass or a surface that bends the scene
+    /// in view, which is when the transparent pass needs a copy of the
+    /// opaque scene to refract.
     pub fn refractive(&self) -> bool {
-        self.planner.stats.refractive > 0
+        self.planner.stats.refractive > 0 || self.planner.stats.bending > 0
     }
     /// Whether any of that glass is rough.
     pub fn frosted(&self) -> bool {
@@ -4112,7 +4227,7 @@ mod strand_tests {
             start,
             count: 3,
             distance: 0.,
-            object: Object::zeroed(),
+            object: 0,
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
             deferred: false,
@@ -4123,24 +4238,24 @@ mod strand_tests {
         // Two copies of one piece wear different materials: one plain, one skin.
         batch.pending.extend([piece(30, true), piece(10, false), piece(30, false), piece(30, false), piece(20, true), piece(20, true)]);
         let mut instances = vec![];
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
         assert_eq!(batch.starts, [0, 2, 2]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.of(Program::Plain).len()), (batch.draws.len(), 2));
         // The last plain piece and the first of skin can be the same piece.
         batch.pending.extend([piece(30, true), piece(30, false)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),
@@ -4150,14 +4265,14 @@ mod strand_tests {
             piece(20, Program::Deep),
         ]);
         let mut instances = vec![];
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts = |d: &[Draw]| d.iter().map(|d| (d.indices.start, d.instances.len())).collect::<Vec<_>>();
         assert_eq!(starts(batch.of(Program::Plain)), [(10, 1), (20, 1)]);
         assert_eq!(starts(batch.of(Program::Deep)), [(20, 2)]);
         assert_eq!(starts(batch.of(Program::Living)), [(30, 1)]);
         // Without deep pieces, skin starts where plain ends.
         batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
         // Families: skin and hair live, eyes are deep with or without relief.
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [

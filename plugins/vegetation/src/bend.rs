@@ -328,8 +328,10 @@ fn scatter_canopy(
     config: &VegetationConfig,
 ) {
     let mut rng = Rng::new(seed);
+    let remaining = cap.saturating_sub(out.len());
     let count = ((canopy.radius_m * canopy.radius_m * 0.5 * canopy.density).round() as usize)
-        .clamp(4, 96);
+        .max(4)
+        .min(remaining);
     for _ in 0..count {
         if out.len() >= cap {
             break;
@@ -373,7 +375,10 @@ fn scatter_stand(
     }
     let mut rng = Rng::new(if stand.seed != 0 { stand.seed } else { seed });
     let max_cos = libm::cosf(stand.max_slope_deg.to_radians());
-    let attempts = ((area * 0.08 * stand.density).round() as usize).clamp(8, 512);
+    let remaining = cap.saturating_sub(out.len());
+    let attempts = ((area * 0.08 * stand.density).round() as usize)
+        .max(8)
+        .min(remaining);
     let guild = match stand.biome.as_str() {
         "pine" => 2.0,
         "wetland" => 4.0,
@@ -432,10 +437,8 @@ fn scatter_groundcover(
     if remaining == 0 {
         return;
     }
-    let span = gc.max_distance_m.min(48.0);
-    let target = ((span * span * 0.25 * gc.density).round() as usize)
-        .min(remaining)
-        .min(2048);
+    let span = gc.max_distance_m;
+    let target = ((span * span * 0.25 * gc.density).round() as usize).min(remaining);
     let mut rng = Rng::new(mix_u32(seed ^ 0x51a7_3c19));
     let max_cos = libm::cosf(gc.max_slope_deg.to_radians());
 

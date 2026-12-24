@@ -1365,6 +1365,7 @@ mod tests {
                 plugin_configs: BTreeMap::new(),
                 requirements: Vec::new(),
                 description: String::new(),
+                release: None,
                 retired_armies: (),
             },
             scene: Scene {

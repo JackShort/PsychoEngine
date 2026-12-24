@@ -227,9 +227,17 @@ mod tests {
         m.pieces[1].material.color[3] = f32::NAN;
         check(&m, "material.color[3]");
         m.pieces[1].material.color[3] = 1.;
-        m.pieces[1].material.texture = Some(9999);
+        m.pieces[1].material.texture = Some(500);
+        m.pieces[1].material.emissive_map = Some(2015);
+        m.pieces[1].material.relief_map = Some(600);
+        m.pieces[1].material.layer_map = Some(2014);
+        m.validate(&s).unwrap();
+        m.pieces[1].material.texture = Some(crate::material::MAX_LAYERS as u32);
         check(&m, "material.texture");
         m.pieces[1].material.texture = None;
+        m.pieces[1].material.emissive_map = None;
+        m.pieces[1].material.relief_map = None;
+        m.pieces[1].material.layer_map = None;
         m.pieces[1].max[2] = -1.;
         check(&m, "bounds.z");
         m.pieces[1].max[2] = 0.;

@@ -36,6 +36,7 @@ fn vs_main(
         veg.wind_curr.w,
         veg.tuning.y,
         veg.tuning.z,
+        veg.lag.z,
     );
     let prev = veg_blade_vertex(
         vid,
@@ -44,6 +45,7 @@ fn vs_main(
         veg.wind_prev.w,
         veg.tuning.y,
         veg.tuning.z,
+        veg.lag.z,
     );
 
     let curr_clip = f.clip * vec4f(curr.pos, 1.0);

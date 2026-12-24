@@ -11,8 +11,9 @@ use crate::acoustics::{
 use crate::schema::{
     AcousticZoneConfig, AcousticsConfig, AudioPluginConfig, BarrierComponent, BarrierMaterial,
     DopplerConfig, EmitterComponent, ListenerComponent, MAX_BARRIERS, MAX_EMITTERS, MAX_LISTENERS,
-    MAX_PORTALS, MAX_ZONES, PortalComponent, PortalConfig, RoomConfig, ZoneComponent,
-    entity_has_audio_component, read_entity_component_raw, valid_bus, valid_point3,
+    MAX_PORTALS, MAX_QUEUE_PER_EMITTER, MAX_SOUNDSCAPES, MAX_ZONES, PortalComponent, PortalConfig,
+    RoomConfig, ZoneComponent, entity_has_audio_component, read_entity_component_raw, valid_bus,
+    valid_point3,
 };
 use crate::score::{
     AudioCommand, CommandBus, CompletedTransition, PendingTransition, ScoreRuntime,
@@ -1082,14 +1083,14 @@ impl PluginState for AudioState {
         let total_commands = r.u64()?;
         let stepped_this_tick = r.bool()?;
 
-        let config: AudioPluginConfig = r.json_blob(512 * 1024)?;
+        let config: AudioPluginConfig = r.json_blob(16 * 1024 * 1024)?;
         config.validate()?;
-        let rooms: BTreeMap<String, RoomConfig> = r.json_blob(256 * 1024)?;
-        let portals: BTreeMap<String, PortalConfig> = r.json_blob(256 * 1024)?;
-        let barriers: BTreeMap<String, BarrierMaterial> = r.json_blob(256 * 1024)?;
-        let zones: Vec<AcousticZoneConfig> = r.json_blob(256 * 1024)?;
-        let zone_entities: BTreeMap<String, String> = r.json_blob(64 * 1024)?;
-        let portal_entities: BTreeMap<String, String> = r.json_blob(64 * 1024)?;
+        let rooms: BTreeMap<String, RoomConfig> = r.json_blob(16 * 1024 * 1024)?;
+        let portals: BTreeMap<String, PortalConfig> = r.json_blob(16 * 1024 * 1024)?;
+        let barriers: BTreeMap<String, BarrierMaterial> = r.json_blob(16 * 1024 * 1024)?;
+        let zones: Vec<AcousticZoneConfig> = r.json_blob(16 * 1024 * 1024)?;
+        let zone_entities: BTreeMap<String, String> = r.json_blob(4 * 1024 * 1024)?;
+        let portal_entities: BTreeMap<String, String> = r.json_blob(4 * 1024 * 1024)?;
 
         let listener_auto_room = r.bool()?;
         let listener = ListenerState {
@@ -1188,10 +1189,10 @@ impl PluginState for AudioState {
             let next_probe = r.u32()?;
             let end_sample = r.opt_u64()?;
             let q_len = r.u32()? as usize;
-            if q_len > 64 {
+            if q_len > MAX_QUEUE_PER_EMITTER {
                 return Err("emitter queue exceeds limit in audio snapshot".into());
             }
-            let mut queue = Vec::with_capacity(q_len);
+            let mut queue = Vec::with_capacity(q_len.min(512));
             for _ in 0..q_len {
                 queue.push(read_gate(&mut r)?);
             }
@@ -1203,7 +1204,7 @@ impl PluginState for AudioState {
             let total = r.u32()?;
             let active_start_id = r.opt_u64()?;
             let ctrl_len = r.u32()? as usize;
-            if ctrl_len > 64 {
+            if ctrl_len > 1024 {
                 return Err("emitter controls exceed limit in audio snapshot".into());
             }
             let mut controls = BTreeMap::new();
@@ -1212,10 +1213,10 @@ impl PluginState for AudioState {
             }
             let facts = if r.bool()? {
                 let h_len = r.u32()? as usize;
-                if h_len > 64 {
+                if h_len > 1024 {
                     return Err("probe hits exceed limit in audio snapshot".into());
                 }
-                let mut hits = Vec::with_capacity(h_len);
+                let mut hits = Vec::with_capacity(h_len.min(1024));
                 for _ in 0..h_len {
                     hits.push(r.string(128)?);
                 }
@@ -1225,7 +1226,7 @@ impl PluginState for AudioState {
                 let metres = r.f32()?;
                 let obstruction = r.f32()?;
                 let p_len = r.u32()? as usize;
-                if p_len > 16 {
+                if p_len > 64 {
                     return Err("probe path exceeds limit in audio snapshot".into());
                 }
                 let mut path = Vec::with_capacity(p_len);
@@ -1234,7 +1235,7 @@ impl PluginState for AudioState {
                 }
                 let delay_samples = r.u64()?;
                 let fc_len = r.u32()? as usize;
-                if fc_len > 64 {
+                if fc_len > 1024 {
                     return Err("probe controls exceed limit in audio snapshot".into());
                 }
                 let mut f_controls = BTreeMap::new();
@@ -1304,7 +1305,7 @@ impl PluginState for AudioState {
         }
 
         let param_len = r.u32()? as usize;
-        if param_len > 1024 {
+        if param_len > 65_536 {
             return Err("parameters exceed limit in audio snapshot".into());
         }
         let mut parameters = BTreeMap::new();
@@ -1313,7 +1314,7 @@ impl PluginState for AudioState {
         }
 
         let cue_len = r.u32()? as usize;
-        if cue_len > 1024 {
+        if cue_len > 65_536 {
             return Err("active cues exceed limit in audio snapshot".into());
         }
         let mut active_cues = BTreeMap::new();
@@ -1383,7 +1384,7 @@ impl PluginState for AudioState {
         let underwater_cutoff_hz = r.f32()?;
         let underwater_gain = r.f32()?;
         let sc_len = r.u32()? as usize;
-        if sc_len > 64 {
+        if sc_len > MAX_SOUNDSCAPES {
             return Err("soundscape gains exceed limit in audio snapshot".into());
         }
         let mut soundscape_gains = BTreeMap::new();
@@ -1408,7 +1409,7 @@ impl PluginState for AudioState {
             soundscape_gains,
         };
 
-        let last_commands: Vec<AudioCommand> = r.json_blob(512 * 1024)?;
+        let last_commands: Vec<AudioCommand> = r.json_blob(16 * 1024 * 1024)?;
         if r.pos != r.data.len() {
             return Err("trailing bytes in pe-audio snapshot".into());
         }

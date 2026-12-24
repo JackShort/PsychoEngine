@@ -1,13 +1,22 @@
 //! Static `AttentionPlan` / `Attention` / `AttentionStyle` plan validation and preview cooking.
 use super::*;
+use crate::schema::{MAX_ATTENTION_CHANGES, MAX_ATTENTION_KEEP, MAX_ATTENTION_SLOTS};
+
+const MAX_PLACEMENTS: usize = 4096;
 
 pub fn schema() -> Value {
     json!({
         "source": "profiles:{asset:{joint,tip?,options?}}, actors?, part?, cadences?, plan?, shared?",
         "options": "point in metres, target entity, basis xyzw, limits [yaw,pitch] radians, response [frequency,speed], noise, weight and capture",
-        "plan": "owner actor, anchor?, point?, keep?, slots 1..32, changes 1..8, interval 1..240 ticks, fade 1..120 ticks, margin 0..100m, radius 0..100000m (zero unlimited), pairs? array of 2-actor groups, 128 max. Optional headingHistory for an upright rig and fixed world targets",
+        "plan": "owner actor, anchor?, point?, keep?, slots 1..512, changes 1..128, interval 1..240 ticks, fade 1..120 ticks, margin 0..100m, radius 0..100000m (zero unlimited), pairs? array of 2-actor groups, 2048 max. Optional headingHistory for an upright rig and fixed world targets",
         "shared": "Optional style sharing for a plan with stable membership. Inspect each filter with gazeState.",
-        "limits": {"placements": 256, "reserved": 8, "maxCadenceTicks": 12},
+        "limits": {
+            "placements": MAX_PLACEMENTS,
+            "slots": MAX_ATTENTION_SLOTS,
+            "changes": MAX_ATTENTION_CHANGES,
+            "reserved": MAX_ATTENTION_KEEP,
+            "maxCadenceTicks": 12
+        },
         "compile": "Preview-only request payload resolving attention layout, reserved slots, pairs, and budget bounds.",
         "probe": "Returns the same preview with a schedule budget. No runtime binding, workload measurement or model lookup occurs in this tool."
     })
@@ -73,9 +82,9 @@ pub fn cook(v: &Value, compile: bool, probe: Option<&Value>) -> Reply {
     }
     let profiles = obj(&v["profiles"], "profiles")?;
     need(
-        (1..=256).contains(&profiles.len()),
+        (1..=MAX_PLACEMENTS).contains(&profiles.len()),
         "profiles",
-        "expected 1..256 asset entries",
+        &format!("expected 1..{MAX_PLACEMENTS} asset entries"),
     )?;
     for (asset, profile) in profiles {
         id(&json!(asset), "asset")?;
@@ -102,7 +111,7 @@ pub fn cook(v: &Value, compile: bool, probe: Option<&Value>) -> Reply {
             flag(x, "capture")?;
         }
     }
-    let selection = actors(v, "actors", 256)?;
+    let selection = actors(v, "actors", MAX_PLACEMENTS)?;
     need(
         v.get("actors").is_none() || !selection.is_empty(),
         "actors",
@@ -113,13 +122,13 @@ pub fn cook(v: &Value, compile: bool, probe: Option<&Value>) -> Reply {
     }
     let mut cadence = vec![1];
     if let Some(field) = v.get("cadences") {
-        cadence = array(field, "cadences", 1, 256)?
+        cadence = array(field, "cadences", 1, MAX_PLACEMENTS)?
             .iter()
             .map(|x| uint(x, "cadences", 1, 12))
             .collect::<R<_>>()?;
     }
     let limit = if selection.is_empty() {
-        256
+        MAX_PLACEMENTS
     } else {
         selection.len()
     };
@@ -144,12 +153,12 @@ pub fn cook(v: &Value, compile: bool, probe: Option<&Value>) -> Reply {
             id(field, "plan.anchor")?;
         }
         vec_or(plan, "point", [0.0; 3], -100_000.0, 100_000.0)?;
-        let slots = count(plan, "slots", 12, 1, 32)?;
-        let changes = count(plan, "changes", 3, 1, 8)?;
+        let slots = count(plan, "slots", 12, 1, MAX_ATTENTION_SLOTS)?;
+        let changes = count(plan, "changes", 3, 1, MAX_ATTENTION_CHANGES)?;
         let interval = count(plan, "interval", 12, 1, 240)?;
         let fade = count(plan, "fade", 8, 1, 120)?;
         scalar(plan, "margin", 1.25, 0.0, 100.0)?;
-        let keep = actors(plan, "keep", slots.min(8))?;
+        let keep = actors(plan, "keep", slots.min(MAX_ATTENTION_KEEP))?;
         need(
             selection.is_empty()
                 || (selection.contains(&owner) && keep.iter().all(|k| selection.contains(k))),
@@ -158,7 +167,7 @@ pub fn cook(v: &Value, compile: bool, probe: Option<&Value>) -> Reply {
         )?;
         flag(plan, "headingHistory")?;
         let radius = scalar(plan, "radius", 0.0, 0.0, 100_000.0)?;
-        let pairs = rows(plan, "pairs", 128)?;
+        let pairs = rows(plan, "pairs", MAX_PLACEMENTS / 2)?;
         need(
             pairs.is_empty() || (slots >= 2 && changes >= 2),
             "plan.pairs",

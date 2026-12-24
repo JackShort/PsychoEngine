@@ -166,12 +166,12 @@ fn note(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>,
         return;
     }
     let label = if software { format!("{} (software)", name(used)) } else { name(used) };
-    eprintln!("{label} {what}: {reason}");
+    crate::journal::say(&format!("{label} {what}: {reason}"));
     failed.push((used, reason));
     let rest = next(first, all, failed.iter().fold(Backends::empty(), |sum, (b, _)| sum | *b));
     if !rest.is_empty() {
         let next_label = if software { format!("{} (software)", name(rest)) } else { name(rest) };
-        eprintln!("Trying {next_label}");
+        crate::journal::say(&format!("Trying {next_label}"));
     }
 }
 /// The backends to start with, and all there are.

@@ -269,29 +269,45 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
 }
 #[test]
-fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
-    let mut p = project::template("blank").unwrap();
-    p.game.terrain = Some(
-        serde_json::from_value(json!({"form":"flat","elevation":3,
-            "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
-        .unwrap(),
-    );
-    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
-    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
-    // Beside the hole the room goes on, unless the camera looks out of the soil.
-    for (x, look, height) in [(0., -1., -1.), (10., -1., -1.), (10., 6., 4.)] {
+fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {
+    let sample_eye_y = |p: &world::Project, x: f64, y: f64, look: f64| -> f64 {
+        let code = world::cook_rules(&engine::kit::program(p).unwrap()).unwrap();
+        let run = world::Run::new(p, &code, p.game.seed, 0).unwrap();
         let seq: timeline::Sequence = serde_json::from_value(json!({
-            "version": 1, "title": "Sunken room", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+            "version": 1, "title": "Clearance", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
             "shots": [{"id": "hold", "range": [0, 24], "startTick": 0, "speed": 0, "muteEvents": true,
-                "tracks": {"eye": [x, -1, 0], "target": [x, look, -3], "clearance": 1}}]
+                "tracks": {"eye": [x, y, 0], "target": [x, look, -3], "clearance": 1}}]
         }))
         .unwrap();
-        seq.validate(&p).unwrap();
-        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
-        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        seq.validate(p).unwrap();
+        let take = clock::Take::record(p, &code, &seq, p, &json!({"recording": run.recording()}), None, None).unwrap();
+        let director = clock::Director { p, seq: &seq, take: &take, width: 1280, height: 720 };
         let sample = director.describe(12).unwrap();
-        let eye = sample["views"][0]["camera"]["eye"][1].as_f64().unwrap();
-        assert!((eye - height).abs() < 1e-3, "{x} {look}: {eye}");
+        sample["views"][0]["camera"]["eye"][1].as_f64().unwrap()
+    };
+
+    // Flat heightfield at y = 3 lifts a buried camera to elevation + clearance = 4, leaving elevated cameras alone.
+    let mut flat = project::template("blank").unwrap();
+    flat.game.terrain = Some(serde_json::from_value(json!({"form":"flat","elevation":3})).unwrap());
+    assert!((sample_eye_y(&flat, 10., -1., 6.) - 4.).abs() < 1e-3);
+    assert!((sample_eye_y(&flat, 10., 6., 6.) - 6.).abs() < 1e-3);
+
+    // On a Void baseline with 3D floor/ceiling slabs, a camera inside an underground room at y = -1 is not falsely lifted.
+    let mut room = project::template("blank").unwrap();
+    room.game.terrain = Some(serde_json::from_value(json!({"form":"void","water":"dry"})).unwrap());
+    for (id, y) in [("lower_floor", -2.5), ("upper_slab", 3.0)] {
+        room.scene.entities.push(serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "components": {
+                "Transform": {"translation": [10.0, y, 0.0]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [10.0, 0.25, 10.0]}}
+            }
+        })).unwrap());
+    }
+    for x in [0., 10.] {
+        let eye = sample_eye_y(&room, x, -1., -1.);
+        assert!((eye - -1.).abs() < 1e-3, "void 3D room lifted camera at x={x}: {eye}");
     }
 }
 
@@ -608,6 +624,35 @@ fn a_damaged_checkpoint_counts_as_missing() {
     assert!(filmed(&p, &code, &seq, &a, Some(&folder)).0 == plain);
     fs::remove_file(folder).unwrap();
 }
+/// A long take keeps some of its states, and what it knows of every tick.
+#[test]
+fn a_take_too_large_for_the_folder_keeps_every_second_state() {
+    let [_, p] = histories();
+    let folder = takes_folder();
+    let seq = late_shot(&p, json!({"camera":"camera"}));
+    let (code, a) = played(&p, 7, &RIDE, 500);
+    let (plain, _) = filmed(&p, &code, &seq, &a, Some(&folder));
+    let mut run = world::Run::new(&p, &code, 7, 0).unwrap();
+    for input in a["recording"]["inputs"].as_array().unwrap() {
+        run.enqueue(serde_json::from_value(input.clone()).unwrap()).unwrap();
+    }
+    let mut shelf = checkpoint::Shelf::open(Some(&folder), &p, &run, None, 500).unwrap();
+    let mut states = shelf.load().into_iter().map(|m| m.state).collect::<Vec<_>>();
+    assert_eq!((states.len(), checkpoint::every(&states)), (4, 1));
+    let bytes = |s: &[checkpoint::State]| s.iter().map(|s| s.bytes().len() as u64).collect::<Vec<_>>();
+    let whole = bytes(&states);
+    for (share, left, every) in [(whole.iter().sum(), [1, 1, 1, 1], 1), (whole[1] + whole[3], [0, 1, 0, 1], 2), (whole[3], [0, 0, 0, 1], 4), (0, [0; 4], 8)] {
+        shelf.thin(&mut states, share);
+        let kept = whole.iter().zip(left).map(|(n, k)| n * k).collect::<Vec<_>>();
+        assert_eq!((bytes(&states), checkpoint::every(&states)), (kept.clone(), every));
+        assert_eq!(bytes(&shelf.load().into_iter().map(|m| m.state).collect::<Vec<_>>()), kept);
+        // The end and the shot are replayed from the state before, and nothing else is.
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen, [vec![4], vec![2, 4]]);
+        assert!(film == plain, "{every}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
 /// A named take has no digest at its end, so its last stretch is played again to compare.
 #[test]
 fn a_named_take_proves_its_last_checkpoint() {
@@ -625,4 +670,97 @@ fn a_named_take_proves_its_last_checkpoint() {
         assert!(film == plain);
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn film_and_game_lights_allow_up_to_1024_local_lights() {
+    let p = project::template("blank").unwrap();
+    let existing = p
+        .scene
+        .entities
+        .iter()
+        .filter(|e| e.components.light.is_some())
+        .count();
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+
+    let build_seq = |adds: usize| -> Sequence {
+        let mut fixtures = serde_json::Map::new();
+        for i in 0..adds {
+            fixtures.insert(
+                format!("lamp_{i}"),
+                json!({"tracks": {"position": [i as f64 * 0.5, 2.0, 0.0], "lumens": 120.0}}),
+            );
+        }
+        let seq: Sequence = serde_json::from_value(json!({
+            "version": 1,
+            "title": "Many Lights",
+            "fps": [24, 1],
+            "sensorMm": 36,
+            "aspect": [16, 9],
+            "shots": [{
+                "id": "lit",
+                "range": [0, 2],
+                "startTick": 0,
+                "speed": 0,
+                "muteEvents": true,
+                "camera": "camera",
+                "lights": fixtures
+            }]
+        }))
+        .unwrap();
+        seq.validate(&p).unwrap();
+        seq
+    };
+
+    // 1024 combined local lights match renderer clusters::MAX_LAMPS.
+    let at_limit = lights::MAX_LOCAL_LIGHTS - existing;
+    let seq_ok = build_seq(at_limit);
+    let take_ok = clock::Take::record(
+        &p,
+        &code,
+        &seq_ok,
+        &p,
+        &json!({"recording": run.recording()}),
+        None,
+        None,
+    )
+    .unwrap();
+    let director_ok = clock::Director {
+        p: &p,
+        seq: &seq_ok,
+        take: &take_ok,
+        width: 1280,
+        height: 720,
+    };
+    let cam = director_ok.camera(&seq_ok.shots[0], 0.0).unwrap();
+    assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), at_limit);
+
+    // 1025 combined local lights are rejected with the updated 1024 message.
+    let seq_over = build_seq(at_limit + 1);
+    let take_over = clock::Take::record(
+        &p,
+        &code,
+        &seq_over,
+        &p,
+        &json!({"recording": run.recording()}),
+        None,
+        None,
+    )
+    .unwrap();
+    let director_over = clock::Director {
+        p: &p,
+        seq: &seq_over,
+        take: &take_over,
+        width: 1280,
+        height: 720,
+    };
+    let err = format!(
+        "{:#}",
+        director_over
+            .camera(&seq_over.shots[0], 0.0)
+            .err()
+            .expect("expected >1024 local lights error")
+    );
+    assert!(err.contains("exceed 1024 local lights"), "{err}");
 }

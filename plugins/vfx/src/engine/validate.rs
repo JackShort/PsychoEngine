@@ -26,8 +26,8 @@ pub fn valid(p: &Plan) -> bool {
         || p.emitter_count == 0
         || p.emitter_count as usize > EMITTERS
         || p.param_count > 16
-        || p.curve_count > 32
-        || p.program_count > 8
+        || p.curve_count > plan::CURVES as u32
+        || p.program_count > plan::PROGRAMS as u32
     {
         return false;
     }
@@ -65,15 +65,16 @@ pub fn valid(p: &Plan) -> bool {
             }
         }
     }
-    let mut context=[false;8];
+    let mut context=[false;plan::PROGRAMS];
     for (i,program) in p.programs[..p.program_count as usize].iter().enumerate(){
         if !ir::validate_inputs(program,&mut context[i]){return false}
     }
     let mut reach = [0u32; EMITTERS];
     let mut needs_parent = 0u32;
-    let mut outputs = [signals::Outputs::default(); 8];
+    let mut outputs = [signals::Outputs::default(); plan::PROGRAMS];
     let mut native=false;
     let mut named = false;
+    let max_credits = spawn_credits(p);
     for (i, e) in emitters(p).iter().enumerate() {
         let light=p.lights[i];
         if e.flags & plan::NATIVE_LIGHT != 0 {
@@ -98,16 +99,18 @@ pub fn valid(p: &Plan) -> bool {
                 || !(1..=100).contains(&trail)||trail<100 && fallback&4==0 {return false}
         }else if e.flags&(0xffff_0000|0x60)!=0{return false}
         let scale_slot = (e.flags >> 8) & 255;
-        if ![scale_slot,e.rate_param,e.width_param,e.tint_param].into_iter().all(linked){return false}
+        if ![scale_slot,e.rate_param,e.width_param,e.tint_param,e.shape_scale_param].into_iter().all(linked){return false}
         if scale_slot > p.param_count
             || scale_slot != 0 && p.params[scale_slot as usize - 1].kind > 1
+            || e.shape_scale_param != 0 && (p.params[e.shape_scale_param as usize - 1].kind > 3
+                || p.params[e.shape_scale_param as usize - 1].min[0] < 0.)
         {
             return false;
         }
         if e.key == 0
             || e.capacity == 0
-            || e.first >= SLOTS as u32
-            || e.capacity > SLOTS as u32 - e.first
+            || e.first >= plan::MAX_SLOTS
+            || e.capacity > plan::MAX_SLOTS - e.first
             || e.point_count > 32
             || e.shape > 8
             || e.burst_count > 8
@@ -131,6 +134,8 @@ pub fn valid(p: &Plan) -> bool {
                 e.inherit,
                 e.width,
                 e.stretch,
+                e.shape_scale,
+                e.soft_fade_distance,
             ])
             || e.life <= 0.
             || e.rate < 0.
@@ -138,6 +143,8 @@ pub fn valid(p: &Plan) -> bool {
             || e.radius < 0.
             || e.width < 0.
             || e.stretch < 0.
+            || e.shape_scale < 0.
+            || e.soft_fade_distance < 0.
         {
             return false;
         }
@@ -176,7 +183,7 @@ pub fn valid(p: &Plan) -> bool {
                 if e.modules[..j].iter().any(|prior|op::initializer(prior.op) && prior.param==m.param){return false}
                 if m.mode>=p.program_count{return false}
                 charge+=8+p.programs[m.mode as usize].words[1];
-                if charge>SPAWN_CREDITS{return false}
+                if charge>max_credits{return false}
                 in_birth=true;
             }else if in_birth{return false}
             if !(op::GRAVITY..=op::INSTANCE_ORBIT).contains(&m.op)

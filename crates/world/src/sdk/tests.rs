@@ -36,6 +36,16 @@ fn run(p:&Project)->Run{
     let code=cook_rules(&sdk::link(p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
     Run::new(p,&code,21,0).unwrap()
 }
+/// The handoff of a large collapsing building takes more than the 250,000 steps that suit the web.
+#[test]fn world_step_grows_with_the_budgets(){
+    let count="return {step(f){let n=0;for(let i=0;i<400000;i++)n+=i&1;return {state:{n}}}}";
+    let mut p=build(count,"return {onTick(c){}}",false);
+    let mut r=run(&p);
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["n"],200_000);
+    p.game.budgets=Some(serde_json::from_value(json!({"target":"web"})).unwrap());
+    assert!(run(&p).step().unwrap_err().contains("StepExceeded"));
+}
 #[test]fn lifecycle_and_runtime_birth(){
     let p=build(r#"
     return {step(f){
@@ -743,4 +753,164 @@ fn v1_games_keep_exact_fingerprint_and_reject_scene_graph_calls() {
         assert!(err.contains("scene_graph_disabled"), "{call}: {err}");
         assert_eq!(run_v1.state.digest(), before);
     }
+}
+
+#[test]
+fn sdk_world_step_and_query_visits_scale_with_budgets() {
+    let make = |root: &str, budgets: Option<Budgets>| {
+        let mut p = fixtures::example();
+        p.game.budgets = budgets;
+        p.game.terrain = Some(Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.game.play = Some(serde_json::from_value(json!({"sdk": {"version": 1}})).unwrap());
+        let mut entities = vec![json!({
+            "id": "camera", "name": "Opening",
+            "components": {"Transform": {"translation": [0, 4, 7]}, "Camera": {"target": [0, 0, 0], "fov": 45}}
+        })];
+        for i in 0..100 {
+            entities.push(json!({
+                "id": format!("e{i}"), "name": format!("E{i}"), "tags": ["blue"],
+                "components": {"Driver": {}}
+            }));
+        }
+        p.scene = serde_json::from_value(json!({"schema": 1, "scene": p.game.scene, "entities": entities})).unwrap();
+        p.scripts.insert(p.game.rules.clone(), root.into());
+        p
+    };
+    // Loop exceeds legacy 250k root world step cap AND 180 x 100 entities = 18,000 visits (> legacy 16,384).
+    let heavy_root = r#"return {step(f){
+        let acc = 0
+        for (let i = 0; i < 300000; i++) acc = (acc + i) % 997
+        let hits = 0
+        for (let i = 0; i < 180; i++) hits += f.query({tag: "blue", limit: 1}).rows.length
+        f.state.acc = acc
+        f.state.hits = hits
+        return {}
+    }}"#;
+    let mut unconstrained = run(&make(heavy_root, None));
+    unconstrained.step().unwrap();
+    let st = &unconstrained.state.play.as_ref().unwrap().state;
+    assert_eq!(st["hits"], 180);
+    assert!(st["acc"].as_i64().is_some());
+
+    // Opt-in web profile keeps the 250k root step guardrail.
+    let web = Some(Budgets { profile: Some("web".into()), ..Default::default() });
+    let loop_only = r#"return {step(f){let a=0;for(let i=0;i<300000;i++)a=(a+i)%997;f.state.a=a;return {}}}"#;
+    let err = run(&make(loop_only, web)).step().unwrap_err();
+    assert!(err.contains("budget 250000") || err.contains("StepExceeded"), "{err}");
+}
+
+#[test]
+fn sdk_commit_caps_lift_when_unconstrained_and_hold_on_web_profile() {
+    let web = || Some(Budgets { profile: Some("web".into()), ..Default::default() });
+
+    // 1. Binding state > 16 KiB (24 KiB string).
+    let state_proj = |budgets: Option<Budgets>| {
+        let mut p = build(
+            "return {step(){return {}}}",
+            "return {onTick(c){c.state.blob='x'.repeat(24000)}}",
+            false,
+        );
+        p.game.budgets = budgets;
+        let beh = p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().behaviors.get_mut("motion").unwrap();
+        beh.state = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {"blob": {"type": "string", "default": "", "maxLength": 32768}}
+        })).unwrap();
+        p
+    };
+    let mut rs = run(&state_proj(None));
+    rs.step().unwrap();
+    let blob = rs.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["a"].bindings["move"].state["blob"].as_str().unwrap();
+    assert_eq!(blob.len(), 24000);
+    let err = run(&state_proj(web())).step().unwrap_err();
+    assert!(err.contains("binding state exceeds 16 KiB"), "{err}");
+
+    // 2. > 64 SDK queries per tick (70 terrain requests).
+    let query_proj = |budgets: Option<Budgets>| {
+        let mut p = build(
+            r#"return {step(f){
+                if (f.tick === 1) {
+                    for (let i = 0; i < 70; i++) f.request("q" + i, {type: "terrain", point: [0, 0]})
+                } else {
+                    f.state.got = Object.keys(f.results).length
+                }
+                return {}
+            }}"#,
+            "return {}",
+            false,
+        );
+        p.game.budgets = budgets;
+        p
+    };
+    let mut rq = run(&query_proj(None));
+    rq.advance(2).unwrap();
+    assert_eq!(rq.state.play.as_ref().unwrap().state["got"], 70);
+    let qerr = run(&query_proj(web())).step().unwrap_err();
+    assert!(qerr.contains("at most 64 SDK queries per tick"), "{qerr}");
+
+    // 3. > 2048 commands, > 512 events, > 512 messages, and > 1024 timers across 12 owners.
+    let crowd = |behavior: &str, budgets: Option<Budgets>| {
+        let mut p = fixtures::example();
+        p.game.budgets = budgets;
+        p.game.terrain = Some(Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        let config = json!({
+            "version": 1,
+            "events": {"ping": {"type": "number"}},
+            "behaviors": {
+                "motion": {
+                    "script": "motion",
+                    "budget": 200000,
+                    "publish": ["ping"],
+                    "subscribe": ["ping"]
+                }
+            }
+        });
+        p.game.play = Some(serde_json::from_value(json!({"sdk": config})).unwrap());
+        let mut entities = vec![json!({
+            "id": "camera", "name": "Opening",
+            "components": {"Transform": {"translation": [0, 4, 7]}, "Camera": {"target": [0, 0, 0], "fov": 45}}
+        })];
+        for i in 0..12 {
+            entities.push(json!({
+                "id": format!("u{i}"), "name": format!("U{i}"),
+                "components": {"Driver": {"bindings": {"move": {"module": "motion"}}}}
+            }));
+        }
+        p.scene = serde_json::from_value(json!({"schema": 1, "scene": p.game.scene, "entities": entities})).unwrap();
+        p.scripts.insert(p.game.rules.clone(), "return {step(){return {}}}".into());
+        p.scripts.insert("motion".into(), behavior.into());
+        p
+    };
+    let combined = r#"return {onTick(c){
+        for (let i = 0; i < 60; i++) c.send("u0", "ping", i, "move")
+        for (let i = 0; i < 100; i++) c.schedule("t" + i, 5)
+        for (let i = 0; i < 20; i++) c.event("ok", i)
+    }}"#;
+    let mut rc = run(&crowd(combined, None));
+    rc.step().unwrap();
+    let store = rc.state.play.as_ref().unwrap().sdk.as_ref().unwrap();
+    assert_eq!(store.queue.len(), 720);
+    assert_eq!(store.timers.len(), 1200);
+    assert!(rc.events.len() >= 720);
+
+    // Web profile enforces each individual guardrail.
+    let err_msgs = run(&crowd(r#"return {onTick(c){for(let i=0;i<60;i++)c.send("u0","ping",i,"move")}}"#, web()))
+        .step()
+        .unwrap_err();
+    assert!(
+        err_msgs.contains("message delivery budget exceeded") || err_msgs.contains("SDK event budget exceeded"),
+        "{err_msgs}"
+    );
+    let err_timers = run(&crowd(r#"return {onTick(c){for(let i=0;i<100;i++)c.schedule("t"+i,5)}}"#, web()))
+        .step()
+        .unwrap_err();
+    assert!(err_timers.contains("too many live timers"), "{err_timers}");
+    let err_cmds = run(&crowd(r#"return {onTick(c){for(let i=0;i<180;i++)c.event("ok",i)}}"#, web()))
+        .step()
+        .unwrap_err();
+    assert!(err_cmds.contains("too many SDK commands"), "{err_cmds}");
 }

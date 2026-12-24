@@ -1,0 +1,170 @@
+//! A world remembers which of its bodies rest.
+//!
+//! A tick is a function of the state and the ground. A group of bodies that a
+//! tick leaves as it was, bit for bit, stays that way until something changes,
+//! so later ticks leave it out. When that is every group, the tick is skipped.
+//! This decides nothing about when a body falls asleep or wakes: the solver
+//! found that nothing happens.
+use super::solver::{Groups, Watch};
+use super::{CachedManifold, ContactEvent, Entry, PhysicsConfig, Pose, Snapshot, Terrain};
+use std::ops::{Deref, DerefMut};
+
+/// The state of a world. Whoever may change all of it wakes the world, because
+/// the only way to a mutable state forgets what rested.
+#[derive(Clone, Debug, Default)]
+pub(super) struct State {
+    data: Snapshot,
+    /// What the next tick may leave out. This is no part of the state: no
+    /// digest, save or comparison contains it, and without it a tick gives the
+    /// same.
+    groups: Option<Groups>,
+    watch: Watch,
+}
+
+impl From<Snapshot> for State {
+    fn from(data: Snapshot) -> Self {
+        Self { data, ..Self::default() }
+    }
+}
+impl Deref for State {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        &self.data
+    }
+}
+impl DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        self.forget();
+        self.data.broad.invalidate();
+        &mut self.data
+    }
+}
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+impl serde::Serialize for State {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.data.serialize(to)
+    }
+}
+
+impl State {
+    pub(super) fn forget(&mut self) {
+        if let Some(groups) = self.groups.take() {
+            self.watch.ended(groups.age);
+        }
+    }
+    /// One body to act on, and the configuration. Only its group wakes, unless
+    /// the body belongs to none.
+    pub(super) fn touch(&mut self, id: &str) -> Option<(&mut Entry, &PhysicsConfig)> {
+        if let Some(groups) = &mut self.groups {
+            if groups.touch(id) {
+                groups.asked = true;
+            } else {
+                self.forget();
+            }
+        }
+        Some((self.data.bodies.get_mut(id)?, &self.data.config))
+    }
+    /// Whether some bodies may be left out of this tick. Other ground or water
+    /// under them ends that.
+    pub(super) fn resume(&mut self, terrain: &Terrain, water_y: f32, field: bool) -> bool {
+        // A flat world has no water.
+        let field = field && self.data.config.plane.is_none();
+        let holds = self.groups.as_ref().is_some_and(|g| g.hold(terrain, water_y, field));
+        if !holds {
+            self.forget();
+        }
+        holds
+    }
+    /// Take a tick in which nothing happens, if this is one. Returns the
+    /// bodies and pairs that a full tick would have visited.
+    pub(super) fn skip(&mut self, terrain: &Terrain, water_y: f32, water_tick: Option<u32>) -> Option<usize> {
+        if !self.resume(terrain, water_y, water_tick.is_some()) {
+            return None;
+        }
+        let groups = self.groups.as_mut().filter(|g| g.resting())?;
+        groups.age += 1;
+        // The one field that a tick writes even so.
+        self.data.water_tick = water_tick.filter(|_| self.data.config.plane.is_none());
+        Some(groups.need())
+    }
+    pub(super) fn groups(&self) -> Option<&Groups> {
+        self.groups.as_ref()
+    }
+    /// All that a tick works on.
+    pub(super) fn parts(&mut self) -> (&mut Snapshot, &mut Option<Groups>, &mut Watch) {
+        (&mut self.data, &mut self.groups, &mut self.watch)
+    }
+    pub(super) fn invalidate_broad(&mut self) {
+        self.data.broad.invalidate();
+    }
+    pub(super) fn mark_static_broad_dirty(&mut self) {
+        self.data.broad.mark_static_dirty();
+    }
+    pub(super) fn clear_broad_mobile_mode(&mut self) {
+        self.data.broad.clear_mobile_mode();
+    }
+    #[cfg(test)]
+    pub(super) fn resting(&self) -> bool {
+        self.groups.as_ref().is_some_and(Groups::resting)
+    }
+}
+
+/// Equal bits, so a zero that changes its sign counts as a change.
+pub(super) fn same<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
+    a.map(f32::to_bits) == b.map(f32::to_bits)
+}
+
+impl Entry {
+    /// Whether a tick that gives a body this pose leaves the entry as it is,
+    /// with no request waiting in it.
+    pub(super) fn stays(&self, pose: &Pose, quiet: u16, lift: Option<f32>) -> bool {
+        let old = &self.pose;
+        self.quiet == quiet
+            && self.lift.map(f32::to_bits) == lift.map(f32::to_bits)
+            && same(self.force, [0.; 3])
+            && same(self.torque, [0.; 3])
+            && self.target.is_none()
+            && self.controller.is_none()
+            && self.wheels.is_empty()
+            && self.frame_motion.is_none()
+            && same(old.translation, pose.translation)
+            && same(old.rotation, pose.rotation)
+            && same(old.velocity, pose.velocity)
+            && same(old.angular_velocity, pose.angular_velocity)
+            && (old.enabled, old.sleeping, old.grounded) == (pose.enabled, pose.sleeping, pose.grounded)
+            && (&old.support, &old.frame) == (&pose.support, &pose.frame)
+            && old.movement.is_none()
+            && pose.movement.is_none()
+            && old.wheels.is_empty()
+            && pose.wheels.is_empty()
+    }
+}
+
+impl ContactEvent {
+    /// Whether the next event of the same pair says the same.
+    pub(super) fn stays(&self, next: &Self) -> bool {
+        (self.phase, self.sensor) == (next.phase, next.sensor)
+            && same(self.point, next.point)
+            && same(self.normal, next.normal)
+            && same([self.penetration, self.impulse], [next.penetration, next.impulse])
+    }
+}
+
+impl CachedManifold {
+    /// Whether the next cached warm-start manifold of the same pair is bit-identical.
+    pub(super) fn stays(&self, next: &Self) -> bool {
+        same(self.normal, next.normal)
+            && self.points.len() == next.points.len()
+            && self.points.iter().zip(&next.points).all(|(a, b)| {
+                a.feature == b.feature
+                    && same(a.local_a, b.local_a)
+                    && same(a.local_b, b.local_b)
+                    && a.normal_impulse.to_bits() == b.normal_impulse.to_bits()
+                    && same(a.tangent_impulse, b.tangent_impulse)
+            })
+    }
+}

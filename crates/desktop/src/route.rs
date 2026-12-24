@@ -1,23 +1,29 @@
 //! Headless route playback for parity checks. This is the trial that
 //! `tests/runtime/measure.mjs` runs in a browser, on the sealed files of the same
 //! build, through the same `render::Game` the window uses.
-use crate::bundle::{self, Bundle, Res};
+use crate::{bundle::{self, Bundle, Res}, crash, storage};
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 
-pub fn play(content: Option<&Path>, route: &Path, report: &Path) -> Res<()> {
-    let bundle = Bundle::open(&bundle::locate(content)?)?;
+pub fn play(content: Option<&Path>, route: &Path, report: &Path, data: Option<&Path>, trial: Option<crash::Trial>) -> Res<()> {
+    let folder = bundle::locate(content)?;
+    let bundle = Bundle::open(&folder)?;
+    crash::game(&folder, &storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), data), &bundle.manifest);
     let world = bundle.text("world.json")?;
     let code = bundle.read("orders.psbc")?;
     let text = std::fs::read_to_string(route).map_err(|e| format!("{}: {e}", route.display()))?;
     let route: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let parse = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
     let config = parse(world.clone())?["game"].take();
+    crash::settings(&config);
     let number = |key: &str, other: &str| route[key].as_u64().or(config[other].as_u64());
     let tiles = world::levels::stream::cooked::FILE;
     let cache = if bundle.has(tiles) { bundle.read(tiles)? } else { Vec::new() };
     let mut game = render::Game::with_navigation(&world, &code, &cache)?;
     drop(cache);
+    if let Some(trial) = trial {
+        trial.run(|| {});
+    }
     let start = Instant::now();
     game.reset(number("seed", "seed").unwrap_or(0) as u32, route["seat"].as_u64().unwrap_or(255) as u8)?;
     for item in route["commands"].as_array().into_iter().flatten() {

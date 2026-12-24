@@ -774,7 +774,6 @@ impl Context<'_> {
                         || !t.brushes.is_empty()
                         || t.water != Water::Dry
                         || self.has_custom_water
-                        || t.landscape.is_some()
                     {
                         for [u, v] in [[x - r, z], [x + r, z], [x, z - r], [x, z + r]] {
                             if t.normal(u, v).y + 0.0001 < floor_y

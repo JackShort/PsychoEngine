@@ -18,6 +18,15 @@ fn largest(entries: &Map<String, Value>, count: usize) -> String {
         .join(", ")
 }
 
+/// `state` must be a JSON object (no byte ceiling).
+pub fn check_object(name: &str, state: &Value) -> crate::Result<()> {
+    if state.is_object() {
+        Ok(())
+    } else {
+        Err(format!("{name} must be an object"))
+    }
+}
+
 /// `state` must be an object of at most `kib` KiB of JSON. The error names the
 /// largest top-level keys.
 pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
@@ -25,7 +34,7 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
         return Err(format!("{name} must be an object"));
     };
     let bytes = state.to_string().len();
-    let limit = kib * 1024;
+    let limit = kib.saturating_mul(1024);
     if bytes <= limit {
         return Ok(());
     }
@@ -35,6 +44,23 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
         size(bytes),
         bytes - limit
     ))
+}
+
+/// Enforce `web_kib` KiB (scaled by `vm_scale`) when simulation budgets are
+/// constrained (e.g. `profile: "web"`), and allow arbitrary JSON objects when
+/// simulation budgets are unconstrained.
+pub fn check_for_budgets(
+    name: &str,
+    state: &Value,
+    web_kib: usize,
+    budgets: &crate::ResolvedBudgets,
+) -> crate::Result<()> {
+    if budgets.simulation.is_unconstrained() {
+        check_object(name, state)
+    } else {
+        let kib = web_kib.saturating_mul(budgets.simulation.vm_scale() as usize);
+        check(name, state, kib)
+    }
 }
 
 /// `play.audio` may take 32 KiB of JSON, or 128 KiB with sound graphs. The
@@ -74,6 +100,19 @@ pub fn check_audio(audio: &Value) -> crate::Result<()> {
     ))
 }
 
+/// Enforce `check_audio` when simulation budgets are constrained (e.g.
+/// `profile: "web"`), and allow arbitrary JSON objects when unconstrained.
+pub fn check_audio_for_budgets(
+    audio: &Value,
+    budgets: &crate::ResolvedBudgets,
+) -> crate::Result<()> {
+    if budgets.simulation.is_unconstrained() {
+        check_object("play.audio", audio)
+    } else {
+        check_audio(audio)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +139,23 @@ mod tests {
         let flat = check_audio(&json!({"music": {"preset": "x".repeat(33000)}})).unwrap_err();
         assert!(flat.contains("up to 32 KiB") && flat.contains("music (32.2 KiB") && !flat.contains("play.audio.cues"), "{flat}");
         assert!(check_audio(&json!([])).is_err());
+    }
+
+    #[test]
+    fn unconstrained_budgets_lift_state_and_audio_byte_ceilings_while_web_enforces_them() {
+        let big = json!({"payload": "x".repeat(96 * 1024)});
+        let unconstrained = crate::ResolvedBudgets::default();
+        let web = crate::ResolvedBudgets::web();
+
+        assert!(check_for_budgets("state", &big, 64, &unconstrained).is_ok());
+        assert!(check_for_budgets("state", &json!([]), 64, &unconstrained).is_err());
+        let err = check_for_budgets("state", &big, 64, &web).unwrap_err();
+        assert!(err.contains("up to 64 KiB"), "{err}");
+
+        let big_audio = json!({"music": {"preset": "x".repeat(160 * 1024)}});
+        assert!(check_audio_for_budgets(&big_audio, &unconstrained).is_ok());
+        assert!(check_audio_for_budgets(&json!([]), &unconstrained).is_err());
+        let aerr = check_audio_for_budgets(&big_audio, &web).unwrap_err();
+        assert!(aerr.contains("up to 32 KiB"), "{aerr}");
     }
 }

@@ -203,6 +203,8 @@ impl Field {
     pub fn clear(&mut self) {
         self.placed = false;
         self.void.fill(false);
+        // Or the order of the first rays would tell of the scene before.
+        self.waited.fill(0);
     }
     /// Move the grids to `focus`. Probes that enter start without history.
     pub fn follow(&mut self, focus: Vec3) {
@@ -774,5 +776,16 @@ mod tests {
         f.clear();
         f.follow(Vec3::X * 60.);
         assert_eq!(f.ready, [false; 3]);
+        // Probes that still wait for their first rays are forgotten as well:
+        // the frames that follow are those of a new field.
+        run(&mut f, Vec3::X * 60., 0..3);
+        assert!(f.waited.iter().any(|n| *n > 0));
+        f.clear();
+        let mut new = Field::new(false);
+        for i in 0..40 {
+            run(&mut f, Vec3::X * 60., i..i + 1);
+            run(&mut new, Vec3::X * 60., i..i + 1);
+            assert!(f.list == new.list, "{i}");
+        }
     }
 }

@@ -102,7 +102,7 @@ impl Tier {
     /// Internal render scale for a resolve target of `width` x `height`.
     /// Non-mobile tiers return the host's scale unchanged. Mobile caps
     /// it at 0.8 and at 960 x 540 worth of pixels. The renderer still
-    /// clamps the result to its usual 0.46..1 range.
+    /// clamps the result to its usual 0.46..2 range.
     pub fn internal_scale(self, scale: f32, width: u32, height: u32) -> f32 {
         if self != Self::Mobile {
             return scale;
@@ -297,7 +297,7 @@ impl RenderBudgets {
             "froxels":self.tier.froxels(),"gpuBudgetMiB":self.gpu_budget_mib,
             "textureEdge":self.tier.texture_edge(),"materialDetail":!self.tier.compact(),"virtualCacheBytes":self.virtual_cache_bytes,
             "texturePoolBytes":self.texture_pool,"shadowPoolBytes":self.shadow_pool,
-            "maxScale":if self.tier==Tier::Mobile{0.8}else{1.0},
+            "maxScale":if self.tier==Tier::Mobile{0.8}else{2.0},
             "maxInternalPixels":if self.tier==Tier::Mobile{Some(MOBILE_PIXELS as u32)}else{None},
             "motionBlur":self.tier.lens_effects(),"depthOfField":self.tier.lens_effects(),"bloom":true,
         })
@@ -319,8 +319,8 @@ mod tests {
         assert_eq!((standard.texture_edge(), compact.texture_edge()), (512, 256));
         assert!(standard.lens_effects() && compact.lens_effects());
         assert!(!standard.compact() && compact.compact());
-        for scale in [0.46f32, 0.73, 0.85, 0.9, 1.] {
-            for [w, h] in [[640, 360], [1366, 768], [3840, 2160]] {
+        for scale in [0.46f32, 0.73, 0.85, 0.9, 1., 1.5, 2.] {
+            for [w, h] in [[640, 360], [1366, 768], [3840, 2160], [5120, 2880], [7680, 4320]] {
                 assert_eq!(standard.internal_scale(scale, w, h).to_bits(), scale.to_bits());
                 assert_eq!(compact.internal_scale(scale, w, h).to_bits(), scale.to_bits());
             }

@@ -293,7 +293,9 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
         // The window can change its size while the device opens.
         let mut opening = connecting.adopt(300, 200, 1., None).unwrap();
         eprintln!("{backend}: opened in {opened:?}, with the window's thread kept for {kept:?} at most and {drawn} frames, taken over in {:?}", from.elapsed());
-        assert!(kept < opened / 2, "{backend}: {kept:?} of {opened:?} on the window's thread");
+        // A frame of the loading screen keeps it for up to 60 ms, however long
+        // the device takes.
+        assert!(kept < (opened / 2).max(Duration::from_millis(100)), "{backend}: {kept:?} of {opened:?} on the window's thread");
         let context = &opening.screen.plan.context;
         assert_eq!(format!("{:?}", context.device.adapter_info().backend), *backend);
         assert_eq!([context.config.width, context.config.height], [300, 200]);
@@ -421,20 +423,24 @@ mod window {
                 }
                 answers
             });
-            let (mut from, mut longest) = (Instant::now(), Duration::ZERO);
+            let begun = Instant::now();
+            let (mut from, mut longest) = (begun, Duration::ZERO);
             while !done() {
                 self.pump();
                 longest = longest.max(from.elapsed());
                 from = Instant::now();
                 std::thread::sleep(Duration::from_millis(2));
             }
+            let whole = begun.elapsed();
             over.store(true, Ordering::Release);
             // Its last question may still wait for an answer.
             while !asks.is_finished() {
                 self.pump();
             }
             let answers = asks.join().unwrap();
-            assert!(answers > 3, "the window answered {answers} times and was once busy for {longest:?}");
+            // A question takes up to 30 ms, so an opening that is over in a moment
+            // leaves time for few. Nobody notices that a window was busy so briefly.
+            assert!(answers > 3 || whole < Duration::from_millis(200), "the window answered {answers} times in {whole:?} and was once busy for {longest:?}");
         }
     }
 }

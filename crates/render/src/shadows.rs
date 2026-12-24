@@ -16,10 +16,27 @@ use std::collections::BTreeSet;
 pub const LEGACY: usize = 12;
 /// Timestamp pairs: static depth, composition and the plugin copy.
 pub const UPDATES: usize = 3;
-/// Views the shader can read in one frame.
-pub const VIEWS: usize = 512;
-/// Face entries of every lamp, two 16-bit view numbers per word.
+/// Views the shader can read in one frame (first `UNIFORM_VIEWS` live in the
+/// fast-path uniform `LampBook`, remaining views overflow into `clusters`).
+pub const VIEWS: usize = 2048;
+/// Lamps whose face directory lives in the fast-path uniform `LampBook`.
+pub const UNIFORM_LAMPS: usize = 256;
+/// Views stored in the fast-path uniform `LampBook` (44,032 B total, keeping
+/// WebGPU's 64 KiB uniform limit and 49,152 B headroom intact).
+pub const UNIFORM_VIEWS: usize = 512;
+/// Face rows stored in the fast-path uniform `LampBook` (192 × 16 B = 3,072 B).
+pub const UNIFORM_FACE_ROWS: usize = UNIFORM_LAMPS * 6 / 8;
+/// Total face rows across all `MAX_LAMPS` lamps, two 16-bit view numbers per word.
 pub const FACE_ROWS: usize = MAX_LAMPS * 6 / 8;
+/// Overflow face words in `clusters` for lamps `UNIFORM_LAMPS..MAX_LAMPS`.
+pub const EXTRA_FACE_WORDS: usize = (MAX_LAMPS - UNIFORM_LAMPS) * 6 / 2;
+/// `u32` words per packed `View` (80 B = 20 words).
+pub const VIEW_WORDS: usize = std::mem::size_of::<View>() / 4;
+/// Overflow views in `clusters` for view indices `UNIFORM_VIEWS..VIEWS`.
+pub const EXTRA_VIEWS: usize = VIEWS - UNIFORM_VIEWS;
+pub const EXTRA_VIEW_WORDS: usize = EXTRA_VIEWS * VIEW_WORDS;
+/// Total `u32` words appended to `clusters` for lamps `256..1024` and views `512..2048`.
+pub const OVERFLOW_WORDS: usize = EXTRA_FACE_WORDS + EXTRA_VIEW_WORDS;
 /// How far a position rounds, at most, when the frame of a streamed world
 /// moves, in metres.
 const CARRIED: f32 = 2e-3;
@@ -214,12 +231,15 @@ impl View {
         vec4((1u32 << (self.tile >> 28)) as f32, self.near, self.far, self.tan)
     }
 }
-/// The shader's directory of views. Matches `LampBook` in sources.wgsl.
+/// The shader's fast-path uniform directory of views (lamps `0..UNIFORM_LAMPS`,
+/// views `0..UNIFORM_VIEWS`). Matches `LampBook` in sources.wgsl (44,032 B).
+/// Lamps `>= UNIFORM_LAMPS` and views `>= UNIFORM_VIEWS` overflow into
+/// `clusters` (`@binding(29)`), indexed via `Frame.shadow_book`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Book {
-    pub faces: [[u32; 4]; FACE_ROWS],
-    pub views: [View; VIEWS],
+    pub faces: [[u32; 4]; UNIFORM_FACE_ROWS],
+    pub views: [View; UNIFORM_VIEWS],
 }
 pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
 /// Tables the lamp shaders read, written once: `LampTables` in sources.wgsl.
@@ -247,9 +267,9 @@ pub fn lobe_cells() -> [[u32; 4]; LOBE_CELLS] {
         [pair(c[0], c[1]), pair(c[2], c[3]), pair(c[4], c[5]), pair(c[6], 0.)]
     })
 }
-/// Bytes of the book that a frame with `views` views must upload.
+/// Bytes of the uniform book that a frame with `views` views must upload.
 pub fn book_bytes(views: usize) -> usize {
-    FACE_ROWS * 16 + views * std::mem::size_of::<View>()
+    UNIFORM_FACE_ROWS * 16 + views.min(UNIFORM_VIEWS) * std::mem::size_of::<View>()
 }
 
 /// Quadtree buddy allocation of square tiles. Each level halves the edge.
@@ -326,6 +346,12 @@ pub struct Plan {
     /// 0 proxy, 1 map and 2 unshadowed, per lamp.
     pub modes: [u8; MAX_LAMPS],
     pub book: Box<Book>,
+    /// Overflow face directory for lamps `UNIFORM_LAMPS..MAX_LAMPS` (two 16-bit view IDs per u32).
+    pub extra_faces: Vec<u32>,
+    /// Overflow shadow views for indices `UNIFORM_VIEWS..VIEWS`.
+    pub extra_views: Vec<View>,
+    /// True when any lamp `>= UNIFORM_LAMPS` received a mapped face this frame.
+    pub overflow_faces_used: bool,
     pub views: usize,
     pub requested: usize,
     pub hits: usize,
@@ -438,6 +464,9 @@ impl Plan {
             cache: false,
             modes: [0; MAX_LAMPS],
             book: bytemuck::zeroed_box(),
+            extra_faces: vec![0; EXTRA_FACE_WORDS],
+            extra_views: vec![View::default(); EXTRA_VIEWS],
+            overflow_faces_used: false,
             views: 0,
             requested: 0,
             hits: 0,
@@ -499,10 +528,34 @@ impl Plan {
         self.compositions.clear();
         self.legacy.iter_mut().for_each(|l| *l = None);
     }
+    /// 1-based view slot stored for `(lamp, face)` across uniform and overflow directories.
+    pub fn face_view(&self, lamp: usize, face: usize) -> u16 {
+        if lamp < UNIFORM_LAMPS {
+            let index = lamp * 6 + face;
+            ((self.book.faces[index / 8][index / 2 % 4] >> (16 * (index % 2))) & 0xffff) as u16
+        } else if lamp < MAX_LAMPS {
+            let rel = (lamp - UNIFORM_LAMPS) * 6 + face;
+            ((self.extra_faces[rel / 2] >> (16 * (rel % 2))) & 0xffff) as u16
+        } else {
+            0
+        }
+    }
+    /// View entry for 0-based `index` across uniform and overflow directories.
+    pub fn view_at(&self, index: usize) -> View {
+        if index < UNIFORM_VIEWS {
+            self.book.views[index]
+        } else {
+            self.extra_views[index - UNIFORM_VIEWS]
+        }
+    }
     fn reset_frame(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.modes = [0; MAX_LAMPS];
-        self.book.faces = [[0; 4]; FACE_ROWS];
+        self.book.faces = [[0; 4]; UNIFORM_FACE_ROWS];
+        if self.overflow_faces_used {
+            self.extra_faces.fill(0);
+            self.overflow_faces_used = false;
+        }
         self.legacy_slots = [[0; 6]; MAX_LAMPS];
         self.views = 0;
         self.requested = 0;
@@ -922,9 +975,20 @@ impl Plan {
             }
             e.valid = true;
             let v = self.views;
-            let index = e.key.lamp * 6 + e.key.face as usize;
-            self.book.faces[index / 8][index / 2 % 4] |= (v as u32 + 1) << (16 * (index % 2));
-            self.book.views[v] = View::new(e.key.clip, &tile, self.edge, e.near, e.range, e.half);
+            if e.key.lamp < UNIFORM_LAMPS {
+                let index = e.key.lamp * 6 + e.key.face as usize;
+                self.book.faces[index / 8][index / 2 % 4] |= (v as u32 + 1) << (16 * (index % 2));
+            } else {
+                let rel = (e.key.lamp - UNIFORM_LAMPS) * 6 + e.key.face as usize;
+                self.extra_faces[rel / 2] |= (v as u32 + 1) << (16 * (rel % 2));
+                self.overflow_faces_used = true;
+            }
+            let view = View::new(e.key.clip, &tile, self.edge, e.near, e.range, e.half);
+            if v < UNIFORM_VIEWS {
+                self.book.views[v] = view;
+            } else {
+                self.extra_views[v - UNIFORM_VIEWS] = view;
+            }
             self.views += 1;
         }
         self.slots_used = slot;
@@ -978,7 +1042,7 @@ impl Plan {
     pub fn report(&self) -> Value {
         let assigned = self.entries.iter().filter(|e| e.tile.is_some()).map(|e| {
             let t = e.tile.unwrap();
-            json!({"source":self.ids[e.key.lamp].0,"index":e.key.lamp,"face":e.key.face,
+            json!({"source":self.ids.get(e.key.lamp).map(|v|&v.0),"index":e.key.lamp,"face":e.key.face,
                 "tile":[t.x,t.y,t.size],"texels":t.size,"wantedTexels":self.budget.largest>>e.want,
                 "direction":e.axis.to_array(),"metresPerTexelAtOneMetre":2.*e.half.tan()/t.size as f32,
                 "range":e.range,"importance":e.importance,"ageFrames":e.age,"actors":e.actors,
@@ -1041,14 +1105,13 @@ mod tests {
         assert_eq!(used + p.tiles.free_texels(), (p.edge as u64).pow(2));
         let mut views = 0;
         for e in &p.entries {
-            let index = e.key.lamp * 6 + e.key.face as usize;
-            let v = (p.book.faces[index / 8][index / 2 % 4] >> (16 * (index % 2))) & 0xffff;
+            let v = p.face_view(e.key.lamp, e.key.face as usize);
             assert_eq!(v != 0, e.valid);
             if !e.valid {
                 continue;
             }
             views += 1;
-            let view = p.book.views[v as usize - 1];
+            let view = p.view_at(v as usize - 1);
             let t = e.tile.unwrap();
             let rect = vec4(t.x as f32, t.y as f32, t.size as f32, t.size as f32) / p.edge as f32;
             assert_eq!(view.rect().to_array().map(f32::to_bits), rect.to_array().map(f32::to_bits));
@@ -1122,6 +1185,8 @@ mod tests {
         assert!(p.entries.iter().filter(|e| e.valid && e.key.lamp == 2).all(|e| e.state == State::Updated));
         p.follow(1, [].into_iter());
         assert_eq!(p.ids.len(), 1);
+        // Their tiles stay for a while, and the report still counts them.
+        assert_eq!(p.report()["assignments"].as_array().unwrap().iter().filter(|t| t["source"].is_null()).count(), p.entries.iter().filter(|e| e.tile.is_some() && e.key.lamp > 0).count());
     }
     #[test]
     fn retain_depth_for_color_changes_and_discard_moving_casters() {
@@ -1388,6 +1453,54 @@ mod tests {
         assert_eq!(fallback["proxy"], 3);
         assert_eq!(fallback["mapsEnabled"], false);
         assert_eq!(fallback["proxyUsesMeshTracing"], false);
+    }
+    #[test]
+    fn supports_1024_lamps_and_2048_views_across_uniform_and_overflow_book() {
+        assert_eq!((MAX_LAMPS, VIEWS, BOOK_BYTES, TABLE_BYTES), (1024, 2048, 44_032, 10_240));
+        assert_eq!(VIEW_WORDS, 20);
+        // 1024 mapped spotlights (1 face each) + 200 mapped point lights -> > 1000 visible faces,
+        // exercising both lamp indices >= 256 (up to 1023) and view indices >= 512 (up to 2047).
+        let ids: Vec<_> = (0..MAX_LAMPS).map(|i| (format!("l{i}"), Shadow::Map)).collect();
+        let budget = Budget {
+            edge: 8192,
+            largest: 128,
+            smallest: 64,
+            preferred: 64,
+            detail: 0.25,
+            statics: VIEWS,
+            composed: 0,
+            legacy: (256, 12),
+        };
+        let mut p = Plan::with_budget(ids, budget, 6 * MAX_LAMPS);
+        let lights: Vec<Radiance> = (0..MAX_LAMPS)
+            .map(|i| {
+                let mut l = lamp(0.);
+                let col = (i % 32) as f32 - 15.5;
+                let row = if i < 512 { (i / 32) as f32 * 1.5 + 20. } else { (31 - i / 32) as f32 * 1.5 + 20. };
+                let y = if i < 512 { 1. } else { 2. };
+                l.pos_radius = [col, y, -row, 4.];
+                l
+            })
+            .collect();
+        // Frame 0 plans and asks to grow atlas; frame 1 resizes and fills all 2048 views.
+        look(&mut p, &lights, &[], &[], &camera());
+        look(&mut p, &lights, &[], &[], &camera());
+        assert_eq!(p.views, VIEWS, "should fill all 2048 shadow views");
+        assert!(p.overflow_faces_used, "lamps >= 256 must populate extra_faces");
+        assert!(p.entries.iter().any(|e| e.valid && e.key.lamp < UNIFORM_LAMPS));
+        assert!(p.entries.iter().any(|e| e.valid && e.key.lamp == MAX_LAMPS - 1));
+        // Verify exact 20-word layout of extra_views matches sources.wgsl::lamp_entry_at.
+        let raw_words: &[u32] = bytemuck::cast_slice(&p.extra_views);
+        let sample = p.extra_views[VIEWS - UNIFORM_VIEWS - 1];
+        let base = (VIEWS - UNIFORM_VIEWS - 1) * VIEW_WORDS;
+        let cols = sample.clip.to_cols_array();
+        for k in 0..16 {
+            assert_eq!(f32::from_bits(raw_words[base + k]), cols[k]);
+        }
+        assert_eq!(raw_words[base + 16], sample.tile);
+        assert_eq!(f32::from_bits(raw_words[base + 17]), sample.near);
+        assert_eq!(f32::from_bits(raw_words[base + 18]), sample.far);
+        assert_eq!(f32::from_bits(raw_words[base + 19]), sample.tan);
     }
 }
 

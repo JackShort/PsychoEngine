@@ -567,8 +567,9 @@ impl CloudSystem {
         shadow_res: u32,
     ) -> ResolvedClouds {
         let rc = ResolvedClouds::resolve(env, weather);
-        let base_world_y = rc.sea_level + rc.base_altitude;
-        let cirrus_world_y = rc.sea_level + rc.cirrus_altitude;
+        let sea_level = rc.sea_level + f.origin.y;
+        let base_world_y = sea_level + rc.base_altitude;
+        let cirrus_world_y = sea_level + rc.cirrus_altitude;
         let temporal = rc.active && !offline && f.settings[2] == 0;
         let flags = (u32::from(temporal))
             | (u32::from(rc.sky_coupled) << 1)

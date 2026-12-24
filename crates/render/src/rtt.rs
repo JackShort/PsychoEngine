@@ -1,4 +1,4 @@
-//! Secondary 3D cameras rendered into a shared 4-layer 2D texture array
+//! Secondary 3D cameras rendered into a shared up-to-16-layer 2D texture array
 //! (`@group(0) @binding(52)` + `@binding(53)`) for picture-in-picture scopes,
 //! security cameras, and in-world monitors.
 //!
@@ -8,6 +8,7 @@
 //! per-slot render targets lazily on first activation — skipping the 3D
 //! volumetric froxel grid (analytic `integrate_air` runs instead), bloom,
 //! DoF, motion blur, and tile/cluster feedback readbacks.
+use super::far_field::Arrivals;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -107,8 +108,9 @@ pub(super) fn extract_specs(project: &world::Project) -> Vec<RttSpec> {
         .collect()
 }
 
-/// Shared 4-layer mipmapped `Rgba16Float` texture array bound at
-/// `@group(0) @binding(52)` and sampled with `@binding(53)` on forward passes.
+/// Shared mipmapped `Rgba16Float` texture array (up to `world::MAX_RENDER_TARGETS`
+/// = 16 layers, up to 2048px edge) bound at `@group(0) @binding(52)` and sampled
+/// with `@binding(53)` on forward passes.
 pub(super) struct RttAtlas {
     pub specs: Vec<RttSpec>,
     pub atlas_edge: u32,
@@ -150,12 +152,20 @@ impl RttAtlas {
                 bytes: 0,
             };
         }
-        let layers = world::MAX_RENDER_TARGETS as u32;
+        let layers = (specs.len() as u32).clamp(1, world::MAX_RENDER_TARGETS as u32);
         let (atlas_edge, mip_levels) = if specs.is_empty() {
             (1, 1)
         } else {
-            let edge: u32 = if compact { 256 } else { 512 };
-            (edge, 5.min(edge.ilog2() + 1))
+            let max_dim = d.limits().max_texture_dimension_2d;
+            let cap = if compact { 256 } else { 2048 }.min(max_dim).max(64);
+            let requested = specs
+                .iter()
+                .flat_map(|s| s.size)
+                .max()
+                .unwrap_or(512);
+            let edge = requested.clamp(64, cap).next_power_of_two().min(cap);
+            let mips = edge.ilog2().saturating_sub(4).max(5).min(edge.ilog2() + 1);
+            (edge, mips)
         };
         let bytes: usize = layers as usize
             * (0..mip_levels)
@@ -286,8 +296,10 @@ pub(super) struct RttSlot {
     pub skin: Option<BindGroup>,
     pub scene: Image,
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
-    pub refract: Option<[BindGroup; 2]>,
-    pub custom_refract: BTreeMap<u32, [BindGroup; 2]>,
+    pub refract: Option<BindGroup>,
+    pub custom_refract: BTreeMap<u32, BindGroup>,
+    pub veil: Image,
+    pub veiled: std::cell::Cell<bool>,
     pub custom_gbuf: Option<crate::custom_gbuf::CustomGbufTargets>,
     pub custom_generation: u64,
     pub color: Image,
@@ -322,6 +334,9 @@ pub(super) struct RttSlot {
     pub last_rendered_frame: Option<u32>,
     pub last_refresh_serial: u32,
     pub populated: bool,
+    /// Set while the picture lacks what was still loading when it was drawn:
+    /// what had arrived by then, and the time in milliseconds.
+    pub early: Option<(u64, f64)>,
     pub stamp: BindGroup,
 }
 
@@ -469,8 +484,9 @@ impl RttSlot {
             .or(indirect_fallback.as_ref())
             .expect("rtt indirect gbuf or fallback")
             .view;
-        let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy);
-        let dust = Targets::dust_group(d, p, r, &depth, &water);
+        let veil = Targets::veil(d, 1, 1);
+        let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy, &veil);
+        let dust = Targets::dust_group(d, p, r, &depth, &water, &veil);
         let blit_water = group(
             d,
             &p.rtt_blit,
@@ -515,6 +531,8 @@ impl RttSlot {
             scene_levels,
             refract,
             custom_refract,
+            veil,
+            veiled: Default::default(),
             custom_gbuf: None,
             custom_generation,
             color,
@@ -547,7 +565,19 @@ impl RttSlot {
             last_rendered_frame: None,
             last_refresh_serial: 0,
             populated: false,
+            early: None,
             stamp,
+        }
+    }
+
+    pub(super) fn ensure_veil(&mut self, d: &Device, p: &Programs, r: &Persistent) {
+        if self.veil.width != self.color.width || self.veil.height != self.color.height {
+            self.veil = Targets::veil(d, self.color.width, self.color.height);
+            let indirect = self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref());
+            let indirect_view = &indirect.expect("rtt indirect gbuf or fallback").view;
+            self.compose_indirect =
+                Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
+            self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         }
     }
 
@@ -612,8 +642,8 @@ impl RttSlot {
             .or(self.indirect_fallback.as_ref())
             .expect("rtt indirect gbuf or fallback")
             .view;
-        self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy);
-        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
+        self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
+        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
@@ -682,6 +712,17 @@ pub(super) fn is_due(
         return false;
     }
     current_frame.wrapping_sub(last) >= state.every
+}
+
+/// Milliseconds after which a picture drawn on demand takes in what has
+/// arrived, although a streamed world goes on loading.
+const LATEST: f64 = 2000.;
+
+/// Whether a picture that a streamed world drew before it had loaded should be
+/// drawn again: once everything is there, or after `LATEST`. A film or still
+/// has everything before it draws.
+fn is_early(early: Option<(u64, f64)>, arrivals: Arrivals, live: bool, now: f64) -> bool {
+    early.is_some_and(|(what, at)| !live || what != arrivals.what && (!arrivals.more || now - at >= LATEST))
 }
 
 pub(super) fn rtt_optic(
@@ -758,6 +799,7 @@ impl Renderer {
                     "size": slot.map(|s| s.dims).unwrap_or_else(|| spec.slot_dims(self.steady.rtt.atlas_edge)),
                     "allocated": slot.is_some(),
                     "populated": slot.is_some_and(|s| s.populated),
+                    "loading": slot.is_some_and(|s| s.early.is_some()),
                     "generation": slot.map_or(0, |s| s.generation),
                     "taa": spec.taa,
                     "bytes": slot.map_or(0, |s| s.bytes()),
@@ -775,6 +817,15 @@ impl Renderer {
         })
     }
 
+    /// A picture that shows everything that has come to rest is not early any
+    /// more. What arrives later, as the player walks on, leaves it as it is.
+    pub(super) fn rtt_settle(&mut self) {
+        let arrivals = self.cells.arrivals;
+        for slot in self.rtt_slots.iter_mut().flatten() {
+            slot.early = slot.early.filter(|(what, _)| arrivals.more || *what != arrivals.what);
+        }
+    }
+
     /// Resolve active RTT cameras that are due to render on this frame.
     pub(super) fn plan_rtt(
         &self,
@@ -790,28 +841,31 @@ impl Renderer {
             st.validate()
                 .map_err(|e| format!("renderTargets.{id}: {e}"))?;
         }
-        let host_targets = game.run.state.play.as_ref().map(|g| g.render_targets(alpha));
+        let host_targets = game.monitors(alpha);
         let atlas_edge = self.steady.rtt.atlas_edge;
         let mut due = Vec::new();
+        let now = crate::timestamp();
         for spec in &self.steady.rtt.specs {
             let state = camera
                 .render_targets
                 .get(&spec.id)
                 .cloned()
-                .or_else(|| host_targets.as_ref().and_then(|m| m.get(&spec.id).cloned()))
+                .or_else(|| host_targets.get(&spec.id).cloned())
                 .unwrap_or_else(|| spec.default_state());
             let slot = self.rtt_slots[spec.slot].as_ref();
             let populated = slot.is_some_and(|s| s.populated);
             let last_frame = slot.and_then(|s| s.last_rendered_frame);
             let last_serial = slot.map_or(0, |s| s.last_refresh_serial);
-            if !is_due(
+            let early = slot.and_then(|s| s.early);
+            let wanted = is_due(
                 &state,
                 populated,
                 last_frame,
                 last_serial,
                 self.frames,
                 global_cut,
-            ) {
+            );
+            if !wanted && !(state.active && is_early(early, self.cells.arrivals, camera.live, now)) {
                 continue;
             }
             let dims = spec.slot_dims(atlas_edge);
@@ -869,6 +923,11 @@ impl Renderer {
             {
                 s.rebind_steady(&self.device, &self.program, &self.steady, stamp.clone());
             }
+            if self.steady.world.visuals.as_ref().is_some_and(|m| !m.transparent_draws_slice().is_empty())
+                && let Some(s) = slot.as_mut()
+            {
+                s.ensure_veil(&self.device, &self.program, &self.steady);
+            }
             if refractive
                 && let Some(s) = slot.as_mut()
             {
@@ -883,7 +942,8 @@ impl Renderer {
     }
 
     /// Render every due RTT camera into `self.steady.rtt` before display views run.
-    /// Returns the updated populated bitmask, with the slots drawn now in bits 4 to 7.
+    /// Returns the updated populated bitmask (bits 0..15), with slots drawn now
+    /// marked in bits 16..31.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rtt_views(
         &mut self,
@@ -907,7 +967,7 @@ impl Renderer {
                 .expect("RTT slot must be prepared before rendering");
             let [w, h] = slot.dims;
             let (width, height) = (w as f32, h as f32);
-            let last = slot.frame;
+            let last = crate::lens::settle(&slot.frame, base_frame.origin);
             let eye = Vec3::from_array(plan.state.eye);
             let focus = Vec3::from_array(plan.state.target);
             let delta = last.eye.truncate().distance(eye);
@@ -1010,9 +1070,6 @@ impl Renderer {
                 // Pictures on screens in the scene keep a ray per pixel.
                 f.occlusion_range.w = 0.;
                 self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
-                if let Some(l) = &mut r.world.land {
-                    l.view(&self.queue, &f)
-                }
             }
             if !self.native_plugins.is_empty() {
                 self.prepare_native_plugins_for_frame(
@@ -1023,6 +1080,7 @@ impl Renderer {
                     0.0,
                     game.run.state.tick,
                     alpha,
+                    false,
                     false,
                     false,
                     false,
@@ -1041,7 +1099,10 @@ impl Renderer {
             slot.last_rendered_frame = Some(self.frames);
             slot.last_refresh_serial = plan.state.refresh_serial;
             slot.populated = true;
-            populated_mask |= 0x11u32 << plan.slot;
+            let arrivals = self.cells.arrivals;
+            let streamed = game.run.stream_region().is_some();
+            slot.early = (streamed && camera.live && arrivals.more).then(|| (arrivals.what, crate::timestamp()));
+            populated_mask |= 0x0001_0001u32 << plan.slot;
             self.rtt_slots[plan.slot] = Some(slot);
             journal.add(Pass::Rtt(plan.slot));
         }
@@ -1158,6 +1219,7 @@ impl Renderer {
         {
             self.record_custom_gbuf(e, cg, &slot.depth.view);
         }
+        let mut veil_drawn = false;
         {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("rtt sky and forward"),
@@ -1186,19 +1248,19 @@ impl Renderer {
                 pass.set_bind_group(0, &cg.resolve_groups[probe_idx], &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.draw_land(&mut pass, probe_idx);
             self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p), self.ground_lamps(probe_idx));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);
             if let Some(m) = geo.visuals.as_ref().filter(|_| p.visuals.is_some() && b.visuals.is_some()) {
-                let refract = self.quality.has(quality::REFRACTION) && m.refractive();
+                let through = !m.transparent_draws_slice().is_empty();
+                let refract = through && self.quality.has(quality::REFRACTION) && m.refractive();
                 let spread = p
                     .skin
                     .as_ref()
                     .zip(slot.skin.as_ref())
                     .filter(|_| f.shading[1] & 1 != 0);
-                if refract || spread.is_some() {
+                if through || spread.is_some() {
                     drop(pass);
                     if let Some((filter, inputs)) = spread {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -1234,24 +1296,35 @@ impl Renderer {
                             }
                         }
                     }
-                    pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                        label: Some("rtt transparent"),
-                        timestamp_writes: None,
-                        color_attachments: &opaque::transparent_attachments(
-                            &slot.color,
-                            &slot.motion,
-                            &slot.signals,
-                        )[..p.signals.formats().len()],
-                        depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                            view: &slot.depth.view,
-                            depth_ops: None,
-                            stencil_ops: None,
-                        }),
-                        ..Default::default()
-                    });
+                    if through {
+                        slot.veiled.set(true);
+                        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                            label: Some("rtt transparent"),
+                            timestamp_writes: None,
+                            color_attachments: &opaque::transparent_attachments(
+                                &slot.color,
+                                &slot.motion,
+                                &slot.veil,
+                            ),
+                            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                                view: &slot.depth.view,
+                                depth_ops: None,
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        self.record_transparent_models(&mut pass, probe_idx, slot.refract.as_ref(), &slot.custom_refract);
+                        veil_drawn = true;
+                    }
                 }
-                self.record_transparent_models(&mut pass, probe_idx, refract, slot.refract.as_ref(), &slot.custom_refract);
             }
+        }
+        if !veil_drawn && slot.veiled.replace(false) {
+            e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("rtt clear transparent veil"),
+                color_attachments: &[attach(&slot.veil.view, false)],
+                ..Default::default()
+            });
         }
         if !depth_cut {
             dispatch(
@@ -1274,6 +1347,7 @@ impl Renderer {
             self.frames.wrapping_add(1),
             true,
         );
+        r.fx.record_order(&self.device, e, &p.particles, &r.uniform);
         if self.film.is_none() {
             let (x, y) = (slot.contact.width.div_ceil(8), slot.contact.height.div_ceil(8));
             dispatch(e, "rtt contact", &p.contact_half, &slot.contact_pass, x, y, None);
@@ -1305,11 +1379,15 @@ impl Renderer {
             let sprites = if layer.is_some() { r.fx.marks() } else { r.fx.sprites() };
             if sprites > 0
                 && let (Some(dust), Some(scene_pipe)) =
-                    (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.scene_lit()))
+                    (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.look(p.detail)))
             {
                 pass.set_pipeline(scene_pipe);
                 pass.set_bind_group(0, &dust.scene, &[]);
-                pass.draw(0..6, 0..sprites);
+                if layer.is_some() {
+                    pass.draw(0..6, 0..sprites);
+                } else {
+                    r.fx.draw(&mut pass, 0..sprites);
+                }
             }
         }
         encode_native_plugins(
@@ -1426,6 +1504,23 @@ mod tests {
         st.active = false;
         assert!(!is_due(&st, false, None, 0, 0, true));
         assert!(!is_due(&st, true, Some(0), 0, 100, false));
+
+        // One that a streamed world drew too early waits for the rest.
+        let arrivals = |what, more| Arrivals { what, more, ..Default::default() };
+        let early = Some((7, 1000.));
+        assert!(!is_early(early, arrivals(7, true), true, 9000.), "nothing has arrived");
+        assert!(!is_early(early, arrivals(8, true), true, 1500.), "more is on its way");
+        assert!(is_early(early, arrivals(8, false), true, 1500.), "everything is there");
+        assert!(is_early(early, arrivals(8, true), true, 3000.), "a world that keeps loading");
+        assert!(is_early(early, arrivals(7, true), false, 1000.), "a still has everything");
+        let mut seen = Arrivals::default();
+        let mut more = |what, wanting, now| {
+            seen.note(what, wanting, now);
+            seen.more
+        };
+        assert!(more(1, true, 1000.) && more(1, true, 5000.), "files are still wanted");
+        assert!(more(2, false, 6000.) && more(2, false, 6200.) && !more(2, false, 6300.), "the last one has just come");
+        assert!(!is_early(None, arrivals(8, false), true, 9000.), "a picture of the whole world stays");
     }
 
     #[test]
@@ -1487,6 +1582,33 @@ mod tests {
         assert_eq!(s.hide_tags, [2000 + housing_idx as u32, 2000 + lens_idx as u32]);
         assert_eq!(s.slot_dims(512), [512, 288]);
         assert_eq!(s.slot_dims(256), [256, 256]);
+        assert_eq!(s.slot_dims(2048), [512, 288]);
+    }
+
+    #[test]
+    fn extract_specs_supports_sixteen_targets_at_up_to_2048() {
+        let mut project = world::fixtures::example();
+        for i in 0..world::MAX_RENDER_TARGETS {
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("rt_cam_{i}"),
+                    "name": format!("RT {i}"),
+                    "components": {
+                        "Transform": { "translation": [i as f32, 2.0, 5.0] },
+                        "RenderTarget": {
+                            "target": [0.0, 1.0, 0.0],
+                            "size": if i == 15 { [2048, 2048] } else { [512, 512] }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        let specs = extract_specs(&project);
+        assert_eq!(specs.len(), 16);
+        assert_eq!(specs[15].slot, 15);
+        assert_eq!(specs[15].slot_dims(2048), [2048, 2048]);
+        assert_eq!(specs[15].slot_dims(256), [256, 256]);
     }
 
     #[test]
@@ -1897,8 +2019,8 @@ mod tests {
         let joints_buf = upload(&d, "joints", B::STORAGE, &[TestJoint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
         let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
         let surfaces_buf = empty(&d, "surfaces", B::UNIFORM, art::material::MAX_LAYERS * 16);
-        let lamp_book_buf = empty(&d, "lamp book", B::UNIFORM, 192 * 16 + 512 * 80);
-        let lamp_tables_buf = empty(&d, "lamp tables", B::UNIFORM, 576 * 16 + 8 * 16);
+        let lamp_book_buf = empty(&d, "lamp book", B::UNIFORM, crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = empty(&d, "lamp tables", B::UNIFORM, crate::shadows::TABLE_BYTES);
 
         let verts = [
             art::visual::ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
@@ -1973,15 +2095,16 @@ mod tests {
             fr.rtt = rtt_uniform;
             q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
 
+            let (meta2, meta3, cm2) = crate::visual::pack_material_slots(no_layer, meta3, 0, 0, 0);
             let inst = TestObj {
                 current: id_rows,
                 previous: id_rows,
                 tint: vec4(0.8, 0.8, 0.8, 1.0),
                 glow: glow.extend(0.0),
                 response: vec4(1.0, 0.0, 1.0, 0.0),
-                meta: [tag, 0, no_layer, meta3],
+                meta: [tag, 0, meta2, meta3],
                 uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-                custom_mat: [0; 4],
+                custom_mat: [0, 0, cm2, 0],
             };
             q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 

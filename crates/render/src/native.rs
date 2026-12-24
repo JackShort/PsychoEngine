@@ -207,9 +207,13 @@ impl Renderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    /// Destroy the device, as a driver reset would, to test recovery from it.
+    /// Why the device is gone, for whoever got an error from drawing.
+    pub fn loss(&self) -> Option<String> {
+        loss(&self.device, &self.fault)
+    }
+    /// Lose the device, as after a driver reset, to test recovery from it.
     pub fn lose_device(&self) {
-        self.device.destroy();
+        lose(&self.device);
     }
     /// Create the device for a window and start compiling the pipelines.
     /// Arguments match `Renderer.connect` on the page, `options` included.
@@ -595,11 +599,11 @@ impl Opening {
             let (done, all) = self.progress();
             let seconds = age / 1e3;
             if all == 0 {
-                eprintln!("Still preparing the shaders after {seconds:.0} s.");
+                crate::journal::say(&format!("Still preparing the shaders after {seconds:.0} s."));
             } else if self.programs.thread.is_finished() {
-                eprintln!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not.");
+                crate::journal::say(&format!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not."));
             } else {
-                eprintln!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting());
+                crate::journal::say(&format!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting()));
             }
         }
         age >= SLOW
@@ -660,6 +664,30 @@ impl Opening {
     }
 }
 
+/// Whatever fails first on a lost device ends the frame, and that error does
+/// not say why. wgpu calls back only when it notices the loss itself, which it
+/// does not while it takes the next picture of a window.
+fn loss(device: &Device, fault: &Mutex<Option<String>>) -> Option<String> {
+    let _ = device.poll(w::PollType::Poll);
+    let known = fault.lock().unwrap().clone().filter(|reason| reason.starts_with("device_lost"));
+    #[cfg(windows)]
+    let known = known.or_else(|| {
+        let why = crate::loss::Witness::of(device).reason()?;
+        crate::journal::say(&format!("The graphics device is lost: {why}"));
+        Some(format!("device_lost: {why}"))
+    });
+    known
+}
+/// Direct3D 12 can take the device away by itself, so that everything finds out
+/// as after a real loss. Elsewhere wgpu gives it back.
+fn lose(device: &Device) {
+    #[cfg(windows)]
+    if crate::loss::remove(device) {
+        return;
+    }
+    device.destroy();
+}
+
 impl planar::PlanarRenderer {
     /// Same scripted playback opt-in as [`Renderer::set_render_when_occluded`].
     pub fn set_render_when_occluded(&mut self, enabled: bool) {
@@ -675,17 +703,21 @@ impl planar::PlanarRenderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    /// Destroy the device, as a driver reset would, to test recovery from it.
+    /// Why the device is gone, for whoever got an error from drawing.
+    pub fn loss(&self) -> Option<String> {
+        loss(&self.device, &self.fault)
+    }
+    /// Lose the device, as after a driver reset, to test recovery from it.
     pub fn lose_device(&self) {
-        self.device.destroy();
+        lose(&self.device);
     }
     pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         let flat = crate::backend::open(|attempt| wait(None, planar::Flat::connect(Some(canvas.clone().into()), compact, width, height, attempt)))?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
     pub fn open_headless(compact: bool, width: u32, height: u32) -> JsResult<Self> {
         let flat = crate::backend::open_headless(|attempt| wait(None, planar::Flat::connect(None, compact, width, height, attempt)))?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);
@@ -1132,10 +1164,9 @@ mod headless_tests {
         for _ in 0..4 {
             look(&mut renderer, &game);
         }
-        // A level with a landscape and a camera that draws into a texture, and
-        // fine maps that can also come later.
+        // A level with a camera that draws into a texture, and fine maps that
+        // can also come later.
         let mut project = game.project.clone();
-        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "landscape": {"cells": 64, "spacing": 2}})).unwrap());
         project.scene.entities.push(serde_json::from_value(json!({
             "id": "screen", "name": "Screen", "components": {
                 "Transform": {"translation": [0, 3, 6]}, "RenderTarget": {"target": [0, 0, 0], "fov": 50, "size": [64, 64]}
@@ -1153,7 +1184,7 @@ mod headless_tests {
             before = look(&mut renderer, &game);
         }
         let p = &renderer.program;
-        assert!(p.rtt && p.signals.land && p.detail && p.lighting != module);
+        assert!(p.rtt && p.detail && p.lighting != module);
         // This level goes on as it was.
         let after = look(&mut renderer, &game);
         let off: u32 = before.iter().zip(&after).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
@@ -1164,11 +1195,11 @@ mod headless_tests {
         let other = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
         renderer.replace_scene_now(&other, &manifest, &base, None, None).expect("replace_scene_now");
         look(&mut renderer, &other);
-        assert!(renderer.program.lighting == module && renderer.steady.world.land.is_some() && renderer.steady.rtt.has_targets());
-        // And one without either of them.
+        assert!(renderer.program.lighting == module && renderer.steady.rtt.has_targets());
+        // And one without it.
         renderer.replace_scene_now(&game, &manifest, &base, None, None).expect("replace_scene_now");
         look(&mut renderer, &game);
-        assert!(renderer.program.lighting == module && renderer.steady.world.land.is_none());
+        assert!(renderer.program.lighting == module && !renderer.steady.rtt.has_targets());
     }
 
     /// The thread for the old shader may be deep inside the driver when a scene
@@ -1191,7 +1222,11 @@ mod headless_tests {
         }));
         let running = || matches!(gone.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         let mut project = game.project.clone();
-        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "landscape": {"cells": 64, "spacing": 2}})).unwrap());
+        project.scene.entities.push(serde_json::from_value(json!({
+            "id": "screen", "name": "Screen", "components": {
+                "Transform": {"translation": [0, 3, 6]}, "RenderTarget": {"target": [0, 0, 0], "fov": 50, "size": [64, 64]}
+            }
+        })).unwrap());
         let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
         let other = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
         let old = renderer.program.lighting.clone();
@@ -1216,10 +1251,9 @@ mod headless_tests {
         assert!(!renderer.program.held().without(kinds).is_empty(), "nothing was compiled for the new shader");
     }
 
-    /// The pipelines know camera screens and landscapes from the start if any
-    /// level has one.
+    /// The pipelines know camera screens from the start if any level has one.
     #[test]
-    fn a_game_knows_the_screens_and_landscapes_of_its_other_levels() {
+    fn a_game_knows_the_screens_of_its_other_levels() {
         let (game, manifest, base) = test_scene();
         let opens = |initial: &str| {
             let mut project = game.project.clone();
@@ -1229,7 +1263,7 @@ mod headless_tests {
                 }
             })).unwrap());
             project.game.play.as_mut().unwrap().levels = Some(serde_json::from_value(json!({
-                "version": 1, "initial": initial, "shared": ["camera", "pillar"], "scenes": {"hall": {}, "vault": {"tags": ["vault"], "terrain": {"form": "flat", "landscape": {"cells": 64, "spacing": 2}}}}
+                "version": 1, "initial": initial, "shared": ["camera", "pillar"], "scenes": {"hall": {}, "vault": {"tags": ["vault"], "terrain": {"form": "flat"}}}
             })).unwrap());
             let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
             let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
@@ -1237,8 +1271,7 @@ mod headless_tests {
             let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
             assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
             let (r, p) = (&renderer.steady, &renderer.program);
-            assert_eq!(r.rtt.has_targets(), r.world.land.is_some());
-            (r.world.land.is_some(), p.rtt && p.signals.land)
+            (r.rtt.has_targets(), p.rtt)
         };
         assert_eq!(opens("hall"), (false, true));
         assert_eq!(opens("vault"), (true, true));
@@ -1269,12 +1302,13 @@ mod headless_tests {
     }
 
     #[test]
-    fn a_replaced_scene_shows_its_own_landscape() {
+    fn a_replaced_scene_shows_its_own_terrain() {
         let (game, manifest, base) = test_scene();
         let with = |turf: &str| {
             let mut project = game.project.clone();
+            project.game.environment.vegetation = 0.0;
             project.game.terrain = Some(serde_json::from_value(json!({
-                "form": "flat", "turf": turf, "landscape": {"cells": 64, "spacing": 2}
+                "form": "flat", "turf": turf, "trail": turf
             })).unwrap());
             let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
             Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap()
@@ -1295,14 +1329,17 @@ mod headless_tests {
             for px in image.rgba[64 * 4 * 42..].chunks_exact(4) {
                 (0..3).for_each(|k| sum[k] += u32::from(px[k]));
             }
-            (renderer.steady.world.land.is_some(), sum)
+            sum
         };
-        assert!(!look(&game, false).0);
-        let (land, [r, _, b]) = look(&with("#c02020"), true);
-        assert!(land && r > 2 * b, "red ground: {r} {b}");
-        let (land, [r, _, b]) = look(&with("#2020c0"), true);
-        assert!(land && b > 2 * r, "blue ground: {r} {b}");
-        assert!(!look(&game, true).0);
+        let base_sum = look(&game, false);
+        let [r, _, b] = look(&with("#c02020"), true);
+        assert!(r > 2 * b, "red ground: {r} {b}");
+        let [r, _, b] = look(&with("#2020c0"), true);
+        assert!(b > 2 * r, "blue ground: {r} {b}");
+        let restored = look(&game, true);
+        for k in 0..3 {
+            assert!(restored[k].abs_diff(base_sum[k]) < base_sum[k] / 10 + 256, "restored ground: {restored:?} vs {base_sum:?}");
+        }
     }
 
     #[test]

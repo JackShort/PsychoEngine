@@ -7,7 +7,7 @@ use crate::math::{
 };
 use crate::schema::{
     AttachmentsComponent, DialogueComponent, MAX_RIG_CHAINS, MAX_RIG_JOINTS, MoverComponent,
-    PoseInputComponent, PostureComponent, RigComponent, RoleComponent, pad_v4,
+    PoseInputComponent, PostureComponent, RigComponent, RoleComponent,
 };
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -284,11 +284,12 @@ pub fn update_inputs(
             att.status = BONE_MISSING;
             return Err(format!("Attachments {id}: missing joint cache on {src_id}"));
         };
-        let mut offsets = [[0.0; 4]; MAX_RIG_CHAINS];
-        let mut rotations = [IDENTITY; MAX_RIG_CHAINS];
+        let n_nodes = att.nodes.len().min(MAX_RIG_CHAINS);
+        let mut offsets = vec![[0.0; 4]; n_nodes];
+        let mut rotations = vec![IDENTITY; n_nodes];
         let mut observed = cache.tick;
-        for (j, &node) in att.nodes.iter().enumerate() {
-            if att.mask & (1 << j) == 0 {
+        for (j, &node) in att.nodes.iter().take(n_nodes).enumerate() {
+            if j >= 32 || att.mask & (1u32 << j) == 0 {
                 continue;
             }
             let Some((cur_m, _, _)) = resolve_joint_matrix(cache, node, j) else {
@@ -309,11 +310,11 @@ pub fn update_inputs(
                 return Err(format!("Attachments {id}: role attachment requires mask == 1"));
             }
             let role = roles.entry(id.clone()).or_default();
-            role.socket = xyz(offsets[0]);
-            role.socket_orientation = rotations[0];
+            role.socket = xyz(offsets.first().copied().unwrap_or([0.0; 4]));
+            role.socket_orientation = rotations.first().copied().unwrap_or(IDENTITY);
         } else if let Some(posture) = postures.get_mut(id) {
-            posture.socket = offsets.to_vec();
-            posture.socket_rotation = rotations.to_vec();
+            posture.socket = offsets;
+            posture.socket_rotation = rotations;
         }
         att.status = BONE_READY;
         att.observed = observed;
@@ -521,11 +522,11 @@ pub fn sync_presentation(
             continue;
         };
         let root = ActorPose::from_arrays(pres.translation, pres.rotation, pres.scale);
-        let chains = pad_v4::<MAX_RIG_CHAINS>(&rig.chains, [0.0; 4]);
-        let poles = pad_v4::<MAX_RIG_CHAINS>(&rig.poles, [0.0; 4]);
+        let chains = rig.chains_vec();
+        let poles = rig.poles_vec();
         let anim = pres.animation.get_or_insert_with(Default::default);
         anim.ik.clear();
-        for j in 0..(rig.count as usize).min(MAX_RIG_CHAINS) {
+        for j in 0..chains.len() {
             let target = posture.targets.get(j).copied().unwrap_or([0.0; 4]);
             if target[3] <= 0.0 {
                 continue;
@@ -587,7 +588,7 @@ pub fn apply_attention_to_cache(
     fallback_root: ActorPose,
 ) {
     let cache = pose_cache.entry(actor_id.to_owned()).or_default();
-    let max_idx = (node.max(tip) as usize).min(255);
+    let max_idx = (node.max(tip) as usize).min(MAX_RIG_JOINTS - 1);
     let root_mat = Mat4::from_scale_rotation_translation(
         fallback_root.scale,
         fallback_root.rotation,
@@ -596,6 +597,9 @@ pub fn apply_attention_to_cache(
     cache.ensure_slot(max_idx, tick, root_mat);
 
     let idx = node as usize;
+    if idx >= cache.current.len() {
+        return;
+    }
     let old_mat = cache.current[idx];
     let old_pos = old_mat.w_axis.truncate();
     let old_rot = norm_quat(quat_from_mat4(&old_mat));

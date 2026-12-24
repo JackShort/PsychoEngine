@@ -52,7 +52,10 @@ fn camera(cam: &Value) -> Result<()> {
             }
             "lights" => {
                 let lights = v.as_array().context("camera.lights must be an array")?;
-                ensure!(lights.len() <= 64, "camera accepts at most 64 local lights");
+                ensure!(
+                    lights.len() <= MAX_LOCAL_LIGHTS,
+                    "camera accepts at most {MAX_LOCAL_LIGHTS} local lights"
+                );
                 for light in lights {
                     ensure!(
                         light.as_object().is_some_and(|l| l.len() == 2),
@@ -139,8 +142,8 @@ fn validate(a: &mut Value) -> Result<()> {
     let h = a.int("height", 360)?;
     let warmup = a.int("warmup", 8)?;
     ensure!(
-        (64..=2048).contains(&w) && (64..=2048).contains(&h),
-        "diagnostic dimensions must be 64–2048 pixels"
+        (64..=MAX_DIM).contains(&w) && (64..=MAX_DIM).contains(&h),
+        "diagnostic dimensions must be 64–{MAX_DIM} pixels"
     );
     ensure!((1..=120).contains(&warmup), "warmup must be 1–120 frames");
     let passes = a.get("passes").cloned().unwrap_or_else(|| {
@@ -243,7 +246,7 @@ fn validate(a: &mut Value) -> Result<()> {
     let required = w as usize * h as usize * stride;
     ensure!(
         required <= BUDGET,
-        "{required} readback bytes exceed the 96 MiB diagnostic budget. Reduce the viewport, request fewer passes or disable isolate"
+        "{required} readback bytes exceed the 1024 MiB diagnostic budget. Reduce the viewport, request fewer passes or disable isolate"
     );
     a["passes"] = passes;
     a["overlays"] = overlays;
@@ -329,7 +332,7 @@ mod tests {
             json!({"minimum":0.5}),
             json!({"passes":["cost","cost"]}),
             json!({"overlays":["bounds"]}),
-            json!({"width":2000,"height":2000}),
+            json!({"width":8192,"height":8192}),
             json!({"camera":{"mask":[1,2,3,4]}}),
             json!({"camera":{"clusterError":-1}}),
             json!({"camera":{"clusterDepth":1}}),
@@ -393,5 +396,36 @@ mod tests {
             schema["properties"]["backend"]["enum"],
             json!(["auto", "native", "browser"])
         );
+    }
+    #[test]
+    fn lifted_local_lights_and_dimensions_match_schema() {
+        let mut root = json!({"properties":{}});
+        crate::evidence::diagnostics::guide::schema("view.diagnose", &mut root);
+        assert_eq!(
+            root["properties"]["camera"]["properties"]["lights"]["maxItems"],
+            MAX_LOCAL_LIGHTS
+        );
+        assert_eq!(root["properties"]["width"]["maximum"], MAX_DIM);
+        assert_eq!(root["properties"]["height"]["maximum"], MAX_DIM);
+
+        let light = json!({"pos_radius":[0,2,0,5],"color_watts":[1,1,1,100]});
+        let ok_lights = vec![light.clone(); MAX_LOCAL_LIGHTS];
+        validate(&mut json!({"camera":{"lights":ok_lights}})).unwrap();
+        let too_many_lights = vec![light; MAX_LOCAL_LIGHTS + 1];
+        let err = validate(&mut json!({"camera":{"lights":too_many_lights}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at most 1024 local lights"), "{err}");
+
+        // Viewport dimensions above 2048 up to 8192 validate when within the readback budget.
+        for (w, h) in [(2560, 1440), (4096, 1024), (8192, 512), (512, 8192)] {
+            validate(&mut json!({"passes":["ids","depth"],"width":w,"height":h})).unwrap();
+        }
+        for (w, h) in [(8193, 64), (64, 8193)] {
+            let err = validate(&mut json!({"passes":["ids"],"width":w,"height":h}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("64–8192"), "{w}x{h}: {err}");
+        }
     }
 }

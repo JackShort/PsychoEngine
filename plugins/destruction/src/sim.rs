@@ -1,24 +1,27 @@
 //! Unified simulation runtime (`DestructionState` + `SimPlugin` + canonical `b"PEDE"`
 //! binary snapshot/restore + 25-method Psychoscript API parity).
 
+use crate::contact;
 use crate::damage;
 use crate::debris::{self, DebrisPacket};
 use crate::dispatch;
 use crate::events;
-use crate::graph::{self, Graph, low};
-use crate::requests::{self, arg_u32, arg_vec3};
+use crate::graph::{self, Graph};
+use crate::requests::{self, arg_set, arg_u32, arg_vec3};
 use crate::schema::{
     CollectionComponent, ContactTailComponent, DebrisComponent, DestructionConfig,
     DispatchComponent, FragmentPolicyComponent, HistoryComponent, LinksComponent, NodeComponent,
     ScheduledComponent, read_entity_component_raw,
 };
+use crate::sets::{self, Edge, Flags, PartSet, Size};
 use crate::{
-    ABSENT, CONFLICT, DestructionPlugin, ID, MAX_DEBRIS_PACKETS, N, PAYLOAD_WORDS, Reply, STALE,
-    canon_f32,
+    ABSENT, CONFLICT, DestructionPlugin, ID, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL, N,
+    PAYLOAD_WORDS, RANGE, Reply, STALE, canon_f32,
 };
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
     ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
@@ -26,9 +29,13 @@ use world::plugin::{
 use world::{Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEDE";
+/// Every assembly small and undivided. These bytes never change.
 const SNAPSHOT_VERSION: u32 = 1;
+/// Sets with their length, and arrays without the zeros at their end.
+const SNAPSHOT_VERSION_WIDE: u32 = 2;
 const MAX_SNAPSHOT_COLLECTIONS: usize = 4096;
-const MAX_SNAPSHOT_NODES: usize = 65_536;
+const MAX_SNAPSHOT_NODES: usize = 1 << 20;
+const MAX_SNAPSHOT_CONFIG: usize = 256 << 20;
 
 /// Complete deterministic runtime state for one destructible assembly (or standalone debris emitter).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,8 +49,20 @@ pub struct CollectionRuntime {
     pub contact_tail: ContactTailComponent,
     pub fragment_policy: Option<FragmentPolicyComponent>,
     pub debris: Option<DebrisComponent>,
-    /// Bitmask of dynamic parts currently submerged in `WaterField` (for splash entry edge detection).
-    pub submerged: u32,
+    /// Dynamic parts currently submerged in `WaterField` (for splash entry edge detection).
+    pub submerged: PartSet,
+    /// Lookups made from the fixed parts of the components. Never saved.
+    pub made: Made,
+}
+
+/// The graph of a runtime, once made. It says nothing that the components do not.
+#[derive(Clone, Debug, Default)]
+pub struct Made(Option<Arc<Graph>>);
+
+impl PartialEq for Made {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl CollectionRuntime {
@@ -57,27 +76,53 @@ impl CollectionRuntime {
         self.debris.as_ref().is_some_and(|d| d.revision != 0)
     }
 
+    pub fn size(&self) -> Size {
+        Size::of(&self.collection)
+    }
+
+    /// Give every array the length for this assembly and make its lookups. Free when nothing has
+    /// changed since the last call.
     pub fn normalize(&mut self) {
+        let size = self.size();
+        let made = self.made.0.as_ref().is_some_and(|graph| graph.fits(self));
+        if made
+            && self.links.id.len() == size.bond_rows()
+            && self.dispatch.now.len() == size.part_rows()
+            && self.history.tick.len() == size.ring_rows()
+        {
+            return;
+        }
         self.collection.normalize();
-        self.links.normalize();
-        self.dispatch.normalize();
-        self.scheduled.normalize();
-        self.history.normalize();
-        self.contact_tail.normalize();
+        self.links.fit(size);
+        self.dispatch.fit(size);
+        self.scheduled.fit(size);
+        self.history.fit(size);
+        self.contact_tail.fit(size);
+        self.submerged.fit(size.parts);
         if let Some(ref mut fp) = self.fragment_policy {
             fp.normalize();
         }
         if let Some(ref mut d) = self.debris {
-            d.normalize();
+            d.fit(size);
+        }
+        self.made = Made(
+            self.has_collection()
+                .then(|| Arc::new(Graph::from_runtime(self))),
+        );
+    }
+
+    pub fn graph(&self) -> Arc<Graph> {
+        match &self.made.0 {
+            Some(graph) if graph.fits(self) => graph.clone(),
+            _ => Arc::new(Graph::from_runtime(self)),
         }
     }
 
-    pub fn now_owners(&self) -> [Option<String>; N] {
-        std::array::from_fn(|i| self.dispatch.now.get(i).cloned().flatten())
-    }
-
-    pub fn next_owners(&self) -> [Option<String>; N] {
-        std::array::from_fn(|i| self.dispatch.next.get(i).cloned().flatten())
+    /// The form that snapshots of version 1 can hold.
+    fn small(&self) -> bool {
+        self.size().small()
+            && !self.collection.split
+            && self.dispatch.last_payload.len() == PAYLOAD_WORDS
     }
 }
 
@@ -106,7 +151,10 @@ impl DestructionState {
                 shift_place(point, delta);
             }
             let tail = &mut rt.contact_tail;
-            for (axis, by) in [&mut tail.x, &mut tail.y, &mut tail.z].into_iter().zip(delta) {
+            for (axis, by) in [&mut tail.x, &mut tail.y, &mut tail.z]
+                .into_iter()
+                .zip(delta)
+            {
                 axis.iter_mut().for_each(|v| *v += by);
             }
             if let Some(debris) = &mut rt.debris {
@@ -136,7 +184,7 @@ impl DestructionState {
                 contact_tail: asm.contact_tail.clone(),
                 fragment_policy: asm.fragment_policy.clone(),
                 debris: asm.debris.clone(),
-                submerged: 0,
+                ..Default::default()
             };
             rt.normalize();
             collections.insert(asm.id.clone(), rt);
@@ -230,6 +278,12 @@ impl DestructionState {
             collections.insert(entity.id.clone(), rt);
         }
 
+        for node in nodes.values_mut() {
+            if let Some(rt) = node.owner.as_ref().and_then(|owner| collections.get(owner)) {
+                node.members.fit(rt.size().parts);
+            }
+        }
+
         let mut state = Self {
             tick: 0,
             config,
@@ -252,26 +306,98 @@ impl DestructionState {
 }
 
 // ============================================================================
-// Canonical Binary Snapshot Writer / Reader (Magic b"PEDE", Version 1)
+// Canonical Binary Snapshot Writer / Reader (Magic b"PEDE", versions 1 and 2)
 // ============================================================================
 
-struct Writer(Vec<u8>);
+/// A value whose zeros at the end of an array need no bytes.
+trait Zero: Copy + Default + PartialEq {}
+impl Zero for u32 {}
+impl Zero for f32 {}
+impl Zero for [f32; 3] {}
+
+struct Writer {
+    out: Vec<u8>,
+    wide: bool,
+}
 
 impl Writer {
-    fn new() -> Self {
-        Self(Vec::with_capacity(4096))
+    fn new(wide: bool) -> Self {
+        Self {
+            out: Vec::with_capacity(4096),
+            wide,
+        }
+    }
+    fn set(&mut self, set: &PartSet) {
+        if self.wide {
+            self.vec_u32(set.words());
+        } else {
+            self.u32(set.words()[0]);
+        }
+    }
+    fn sets(&mut self, sets: &[PartSet]) {
+        self.u32(sets.len() as u32);
+        sets.iter().for_each(|set| self.set(set));
+    }
+    fn flags(&mut self, flags: &Flags) {
+        if self.wide {
+            self.vec_u32(flags.words());
+        } else {
+            self.u32s(flags.words());
+        }
+    }
+    fn edges(&mut self, edges: &[Edge]) {
+        self.u32(edges.len() as u32);
+        for edge in edges {
+            match *edge {
+                Edge::Mask(mask) if self.wide => {
+                    self.bool(false);
+                    self.u32(mask);
+                }
+                Edge::Pair(ends) if self.wide => {
+                    self.bool(true);
+                    self.u32s(&ends);
+                }
+                Edge::Mask(mask) => self.u32(mask),
+                // Only an edge that names no two parts is still a pair here.
+                Edge::Pair(_) => self.u32(0),
+            }
+        }
+    }
+    /// An array that is mostly zeros until something breaks. A wide one says how many rows it has
+    /// and then holds those up to the last that is not zero.
+    fn rows<T: Zero>(&mut self, rows: &[T], write: fn(&mut Self, T)) {
+        self.u32(rows.len() as u32);
+        let mut kept = rows;
+        if self.wide {
+            let used = rows
+                .iter()
+                .rposition(|row| *row != T::default())
+                .map_or(0, |i| i + 1);
+            self.u32(used as u32);
+            kept = &rows[..used];
+        }
+        kept.iter().for_each(|row| write(self, *row));
+    }
+    fn rows_u32(&mut self, rows: &[u32]) {
+        self.rows(rows, Self::u32);
+    }
+    fn rows_f32(&mut self, rows: &[f32]) {
+        self.rows(rows, Self::f32);
+    }
+    fn rows_v3(&mut self, rows: &[[f32; 3]]) {
+        self.rows(rows, |to, row| to.f32s(&row));
     }
     fn bytes(&mut self, b: &[u8]) {
-        self.0.extend_from_slice(b);
+        self.out.extend_from_slice(b);
     }
     fn bool(&mut self, v: bool) {
-        self.0.push(u8::from(v));
+        self.out.push(u8::from(v));
     }
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.out.extend_from_slice(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
-        self.0.extend_from_slice(&canon_f32(v).to_le_bytes());
+        self.out.extend_from_slice(&canon_f32(v).to_le_bytes());
     }
     fn f32s(&mut self, vs: &[f32]) {
         for &v in vs {
@@ -327,11 +453,86 @@ impl Writer {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    wide: bool,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            wide: false,
+        }
+    }
+    /// The length of an array whose rows take at least `bytes` each. A length that the rest of the
+    /// data cannot hold is refused before anything is allocated.
+    fn len(&mut self, max_len: usize, bytes: usize) -> Result<usize> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err(format!(
+                "pe-destruction snapshot array of {len} rows exceeds {max_len}"
+            ));
+        }
+        if len * bytes > self.data.len() - self.pos {
+            return Err("truncated pe-destruction snapshot".into());
+        }
+        Ok(len)
+    }
+    fn set(&mut self) -> Result<PartSet> {
+        if self.wide {
+            Ok(PartSet::from_words(&self.vec_u32(MAX_PARTS.div_ceil(32))?))
+        } else {
+            Ok(self.u32()?.into())
+        }
+    }
+    fn sets(&mut self, max_len: usize) -> Result<Vec<PartSet>> {
+        (0..self.len(max_len, 4)?).map(|_| self.set()).collect()
+    }
+    fn flags(&mut self) -> Result<Flags> {
+        if self.wide {
+            Ok(Flags::from_words(&self.vec_u32(MAX_BONDS.div_ceil(32))?))
+        } else {
+            Ok(self.u32_array::<3>()?.into())
+        }
+    }
+    fn edges(&mut self, max_len: usize) -> Result<Vec<Edge>> {
+        let len = self.len(max_len, 4)?;
+        let edge = |_| {
+            Ok(if self.wide && self.bool()? {
+                Edge::Pair(self.u32_array()?)
+            } else {
+                Edge::Mask(self.u32()?)
+            })
+        };
+        (0..len).map(edge).collect()
+    }
+    fn rows<T: Zero>(
+        &mut self,
+        max_len: usize,
+        bytes: usize,
+        read: fn(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let len = self.len(max_len, if self.wide { 0 } else { bytes })?;
+        let used = if self.wide {
+            self.len(len, bytes)?
+        } else {
+            len
+        };
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..used {
+            out.push(read(self)?);
+        }
+        out.resize(len, T::default());
+        Ok(out)
+    }
+    fn rows_u32(&mut self, max_len: usize) -> Result<Vec<u32>> {
+        self.rows(max_len, 4, Self::u32)
+    }
+    fn rows_f32(&mut self, max_len: usize) -> Result<Vec<f32>> {
+        self.rows(max_len, 4, Self::f32)
+    }
+    fn rows_v3(&mut self, max_len: usize) -> Result<Vec<[f32; 3]>> {
+        self.rows(max_len, 12, Self::f32_array)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
@@ -349,7 +550,9 @@ impl<'a> Reader<'a> {
         match self.take(1)?[0] {
             0 => Ok(false),
             1 => Ok(true),
-            other => Err(format!("invalid bool byte {other} in pe-destruction snapshot")),
+            other => Err(format!(
+                "invalid bool byte {other} in pe-destruction snapshot"
+            )),
         }
     }
     fn u32(&mut self) -> Result<u32> {
@@ -379,10 +582,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn vec_u32(&mut self, max_len: usize) -> Result<Vec<u32>> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err("pe-destruction snapshot u32 vector exceeds limit".into());
-        }
+        let len = self.len(max_len, 4)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.u32()?);
@@ -390,10 +590,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn vec_f32(&mut self, max_len: usize) -> Result<Vec<f32>> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err("pe-destruction snapshot f32 vector exceeds limit".into());
-        }
+        let len = self.len(max_len, 4)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.f32()?);
@@ -401,10 +598,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn vec_v3(&mut self, max_len: usize) -> Result<Vec<[f32; 3]>> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err("pe-destruction snapshot vec3 vector exceeds limit".into());
-        }
+        let len = self.len(max_len, 12)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.f32_array()?);
@@ -412,10 +606,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn vec_v4(&mut self, max_len: usize) -> Result<Vec<[f32; 4]>> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err("pe-destruction snapshot vec4 vector exceeds limit".into());
-        }
+        let len = self.len(max_len, 16)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.f32_array()?);
@@ -440,10 +631,7 @@ impl<'a> Reader<'a> {
         }
     }
     fn vec_opt_string(&mut self, max_len: usize) -> Result<Vec<Option<String>>> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err("pe-destruction snapshot optional string vector exceeds limit".into());
-        }
+        let len = self.len(max_len, 1)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.opt_string(128)?);
@@ -482,9 +670,18 @@ impl PluginState for DestructionState {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut w = Writer::new();
+        let wide = self.collections.values().any(|rt| !rt.small())
+            || self
+                .nodes
+                .values()
+                .any(|node| node.members.words().len() > 1);
+        let mut w = Writer::new(wide);
         w.bytes(SNAPSHOT_MAGIC);
-        w.u32(SNAPSHOT_VERSION);
+        w.u32(if wide {
+            SNAPSHOT_VERSION_WIDE
+        } else {
+            SNAPSHOT_VERSION
+        });
         w.u32(self.tick);
 
         let mut cfg_val = serde_json::to_value(&self.config).unwrap_or(Value::Null);
@@ -498,14 +695,14 @@ impl PluginState for DestructionState {
         for (id, node) in &self.nodes {
             w.str(id);
             w.opt_str(&node.owner);
-            w.u32(node.members);
+            w.set(&node.members);
         }
 
         // Collections in deterministic BTreeMap order
         w.u32(self.collections.len() as u32);
         for (id, rt) in &self.collections {
             w.str(id);
-            w.u32(rt.submerged);
+            w.set(&rt.submerged);
 
             // CollectionComponent
             let c = &rt.collection;
@@ -524,7 +721,7 @@ impl PluginState for DestructionState {
             w.vec_v3(&c.holder_pivot);
             w.vec_v4(&c.holder_rotation);
             w.opt_str(&c.support);
-            w.u32(c.original);
+            w.set(&c.original);
             w.u32(c.active);
             w.u32(c.rate);
             w.f32(c.impulse_scale);
@@ -532,54 +729,57 @@ impl PluginState for DestructionState {
             w.f32(c.impact_floor);
             w.u32(c.layer);
             w.u32(c.mask);
+            if wide {
+                w.bool(c.split);
+            }
 
             // LinksComponent
             let l = &rt.links;
             w.vec_u32(&l.id);
-            w.vec_u32(&l.edge);
+            w.edges(&l.edge);
             w.vec_v3(&l.centre);
             w.vec_u32(&l.material);
             w.vec_f32(&l.threshold);
             w.vec_f32(&l.original);
             w.vec_f32(&l.retention);
             w.vec_f32(&l.brittle);
-            w.vec_f32(&l.retained);
-            w.vec_f32(&l.input);
-            w.vec_f32(&l.weight);
-            w.vec_u32(&l.cause);
-            w.vec_u32(&l.at);
-            w.u32s(&l.failed);
-            w.u32s(&l.goal);
+            w.rows_f32(&l.retained);
+            w.rows_f32(&l.input);
+            w.rows_f32(&l.weight);
+            w.rows_u32(&l.cause);
+            w.rows_u32(&l.at);
+            w.flags(&l.failed);
+            w.flags(&l.goal);
 
             // DispatchComponent
             let d = &rt.dispatch;
-            w.vec_u32(&d.members);
+            w.sets(&d.members);
             w.vec_opt_str(&d.bodies);
             w.vec_v3(&d.centre);
             w.vec_v4(&d.orientation);
             w.u32(d.pool_size);
             w.vec_opt_str(&d.now);
             w.vec_opt_str(&d.next);
-            w.u32(d.supported);
-            w.u32(d.next_supported);
-            w.u32(d.pins);
-            w.u32(d.goal_pins);
+            w.set(&d.supported);
+            w.set(&d.next_supported);
+            w.set(&d.pins);
+            w.set(&d.goal_pins);
             w.u32(d.effective);
             w.u32(d.commit);
             w.u32(d.abort);
-            w.u32s(&d.plan);
-            w.u32(d.plan_pins);
-            w.vec_u32(&d.pin_cause);
-            w.vec_u32(&d.plan_pin_cause);
+            w.flags(&d.plan);
+            w.set(&d.plan_pins);
+            w.rows_u32(&d.pin_cause);
+            w.rows_u32(&d.plan_pin_cause);
             w.u32(d.pending);
-            w.u32(d.restoring);
+            w.set(&d.restoring);
             w.u32(d.state_tick);
             w.u32(d.topology);
-            w.u32(d.moved);
+            w.set(&d.moved);
             w.u32(d.status);
             w.u32(d.load);
-            w.u32(d.landed);
-            w.u32(d.sleep);
+            w.set(&d.landed);
+            w.set(&d.sleep);
             w.u32(d.contact_count);
             w.u32(d.truncated);
             w.u32(d.extra_contacts);
@@ -592,7 +792,7 @@ impl PluginState for DestructionState {
             w.u32(d.last_code);
             w.u32(d.last_affected);
             w.u32(d.last_tick);
-            w.u32(d.impulse_part);
+            w.set(&d.impulse_part);
             w.f32s(&d.impulse_point);
             w.f32s(&d.impulse);
 
@@ -604,8 +804,8 @@ impl PluginState for DestructionState {
             w.vec_u32(&s.start);
             w.vec_f32(&s.amount);
             w.vec_u32(&s.mode);
-            w.vec_u32(&s.affected);
-            w.vec_f32(&s.weights);
+            w.rows_u32(&s.affected);
+            w.rows_f32(&s.weights);
             w.vec_u32(&s.cause);
             w.vec_u32(&s.reason);
             w.vec_u32(&s.last);
@@ -618,26 +818,26 @@ impl PluginState for DestructionState {
             w.u32(h.lost);
             w.u32(h.extra_from);
             w.u32(h.extra_to);
-            w.vec_u32(&h.tick);
-            w.vec_u32(&h.kind);
-            w.vec_u32(&h.part);
-            w.vec_u32(&h.bond);
-            w.vec_v3(&h.point);
-            w.vec_u32(&h.cause);
-            w.vec_u32(&h.material);
-            w.vec_f32(&h.input);
-            w.vec_f32(&h.applied);
+            w.rows_u32(&h.tick);
+            w.rows_u32(&h.kind);
+            w.rows_u32(&h.part);
+            w.rows_u32(&h.bond);
+            w.rows_v3(&h.point);
+            w.rows_u32(&h.cause);
+            w.rows_u32(&h.material);
+            w.rows_f32(&h.input);
+            w.rows_f32(&h.applied);
 
             // ContactTailComponent
             let t = &rt.contact_tail;
             w.u32(t.tick);
-            w.vec_u32(&t.part);
-            w.vec_u32(&t.material);
-            w.vec_u32(&t.cause);
-            w.vec_f32(&t.x);
-            w.vec_f32(&t.y);
-            w.vec_f32(&t.z);
-            w.vec_f32(&t.input);
+            w.rows_u32(&t.part);
+            w.rows_u32(&t.material);
+            w.rows_u32(&t.cause);
+            w.rows_f32(&t.x);
+            w.rows_f32(&t.y);
+            w.rows_f32(&t.z);
+            w.rows_f32(&t.input);
 
             // Optional FragmentPolicyComponent
             match &rt.fragment_policy {
@@ -670,11 +870,11 @@ impl PluginState for DestructionState {
                     w.bool(deb.splash);
                     w.f32s(&deb.air);
                     w.u32(deb.air_tick);
-                    w.vec_v3(&deb.drift);
-                    w.vec_u32(&deb.generation);
-                    w.vec_u32(&deb.admitted);
-                    w.vec_u32(&deb.reason);
-                    w.vec_u32(&deb.last_change);
+                    w.rows_v3(&deb.drift);
+                    w.rows_u32(&deb.generation);
+                    w.rows_u32(&deb.admitted);
+                    w.rows_u32(&deb.reason);
+                    w.rows_u32(&deb.last_change);
                     w.u32(deb.sources);
                     w.u32(deb.allocated);
                     w.u32(deb.dropped);
@@ -696,7 +896,7 @@ impl PluginState for DestructionState {
             }
         }
 
-        w.0
+        w.out
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
@@ -705,15 +905,14 @@ impl PluginState for DestructionState {
             return Err("invalid pe-destruction snapshot magic".into());
         }
         let ver = r.u32()?;
-        if ver != SNAPSHOT_VERSION {
-            return Err(format!(
-                "unsupported pe-destruction snapshot version {ver}"
-            ));
+        r.wide = ver == SNAPSHOT_VERSION_WIDE;
+        if !r.wide && ver != SNAPSHOT_VERSION {
+            return Err(format!("unsupported pe-destruction snapshot version {ver}"));
         }
         let tick = r.u32()?;
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 2 * 1024 * 1024 {
-            return Err("pe-destruction snapshot config exceeds 2 MiB".into());
+        if cfg_len > MAX_SNAPSHOT_CONFIG {
+            return Err("pe-destruction snapshot config exceeds 256 MiB".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
         let config: DestructionConfig = world::parse_json_slice(cfg_bytes)?;
@@ -727,7 +926,7 @@ impl PluginState for DestructionState {
         for _ in 0..node_count {
             let id = r.string(128)?;
             let owner = r.opt_string(128)?;
-            let members = r.u32()?;
+            let members = r.set()?;
             nodes.insert(id, NodeComponent { owner, members });
         }
 
@@ -738,25 +937,42 @@ impl PluginState for DestructionState {
         let mut collections = BTreeMap::new();
         for _ in 0..col_count {
             let id = r.string(128)?;
-            let submerged = r.u32()?;
+            let submerged = r.set()?;
+
+            let [revision, count, bonds] = r.u32_array()?;
+            let size = Size {
+                parts: count as usize,
+                bonds: bonds as usize,
+            };
+            if size.parts > MAX_PARTS || size.bonds > MAX_BONDS || !(r.wide || size.small()) {
+                return Err(format!(
+                    "pe-destruction snapshot of {count} parts and {bonds} bonds is out of bounds"
+                ));
+            }
+            let (parts, rows, ring, tail) = (
+                size.part_rows(),
+                size.bond_rows(),
+                size.ring_rows(),
+                size.tail_rows(),
+            );
 
             let collection = CollectionComponent {
-                revision: r.u32()?,
-                count: r.u32()?,
-                bonds: r.u32()?,
+                revision,
+                count,
+                bonds,
                 free: r.bool()?,
-                part: r.vec_u32(N)?,
-                local: r.vec_v3(N)?,
-                material: r.vec_u32(N)?,
-                hold: r.vec_opt_string(N)?,
-                radius: r.vec_v3(N)?,
+                part: r.vec_u32(parts)?,
+                local: r.vec_v3(parts)?,
+                material: r.vec_u32(parts)?,
+                hold: r.vec_opt_string(parts)?,
+                radius: r.vec_v3(parts)?,
                 rest: r.f32_array()?,
                 rotation: r.f32_array()?,
                 holder_frames: r.bool()?,
-                holder_pivot: r.vec_v3(N)?,
-                holder_rotation: r.vec_v4(N)?,
+                holder_pivot: r.vec_v3(parts)?,
+                holder_rotation: r.vec_v4(parts)?,
                 support: r.opt_string(128)?,
-                original: r.u32()?,
+                original: r.set()?,
                 active: r.u32()?,
                 rate: r.u32()?,
                 impulse_scale: r.f32()?,
@@ -764,54 +980,55 @@ impl PluginState for DestructionState {
                 impact_floor: r.f32()?,
                 layer: r.u32()?,
                 mask: r.u32()?,
+                split: r.wide && r.bool()?,
             };
 
             let links = LinksComponent {
-                id: r.vec_u32(crate::B)?,
-                edge: r.vec_u32(crate::B)?,
-                centre: r.vec_v3(crate::B)?,
-                material: r.vec_u32(crate::B)?,
-                threshold: r.vec_f32(crate::B)?,
-                original: r.vec_f32(crate::B)?,
-                retention: r.vec_f32(crate::B)?,
-                brittle: r.vec_f32(crate::B)?,
-                retained: r.vec_f32(crate::B)?,
-                input: r.vec_f32(crate::B)?,
-                weight: r.vec_f32(crate::B)?,
-                cause: r.vec_u32(crate::B)?,
-                at: r.vec_u32(crate::B)?,
-                failed: r.u32_array()?,
-                goal: r.u32_array()?,
+                id: r.vec_u32(rows)?,
+                edge: r.edges(rows)?,
+                centre: r.vec_v3(rows)?,
+                material: r.vec_u32(rows)?,
+                threshold: r.vec_f32(rows)?,
+                original: r.vec_f32(rows)?,
+                retention: r.vec_f32(rows)?,
+                brittle: r.vec_f32(rows)?,
+                retained: r.rows_f32(rows)?,
+                input: r.rows_f32(rows)?,
+                weight: r.rows_f32(rows)?,
+                cause: r.rows_u32(rows)?,
+                at: r.rows_u32(rows)?,
+                failed: r.flags()?,
+                goal: r.flags()?,
             };
 
             let dispatch = DispatchComponent {
-                members: r.vec_u32(1024)?,
-                bodies: r.vec_opt_string(1024)?,
-                centre: r.vec_v3(1024)?,
-                orientation: r.vec_v4(1024)?,
+                members: r.sets(MAX_POOL)?,
+                bodies: r.vec_opt_string(MAX_POOL)?,
+                centre: r.vec_v3(MAX_POOL)?,
+                orientation: r.vec_v4(MAX_POOL)?,
                 pool_size: r.u32()?,
-                now: r.vec_opt_string(N)?,
-                next: r.vec_opt_string(N)?,
-                supported: r.u32()?,
-                next_supported: r.u32()?,
-                pins: r.u32()?,
-                goal_pins: r.u32()?,
+                now: r.vec_opt_string(parts)?,
+                next: r.vec_opt_string(parts)?,
+                supported: r.set()?,
+                next_supported: r.set()?,
+                pins: r.set()?,
+                goal_pins: r.set()?,
                 effective: r.u32()?,
                 commit: r.u32()?,
                 abort: r.u32()?,
-                plan: r.u32_array()?,
-                plan_pins: r.u32()?,
-                pin_cause: r.vec_u32(N)?,
-                plan_pin_cause: r.vec_u32(N)?,
+                plan: r.flags()?,
+                plan_pins: r.set()?,
+                pin_cause: r.rows_u32(parts)?,
+                plan_pin_cause: r.rows_u32(parts)?,
                 pending: r.u32()?,
-                restoring: r.u32()?,
+                restoring: r.set()?,
                 state_tick: r.u32()?,
                 topology: r.u32()?,
-                moved: r.u32()?,
+                moved: r.set()?,
                 status: r.u32()?,
                 load: r.u32()?,
-                landed: r.u32()?,
-                sleep: r.u32()?,
+                landed: r.set()?,
+                sleep: r.set()?,
                 contact_count: r.u32()?,
                 truncated: r.u32()?,
                 extra_contacts: r.u32()?,
@@ -819,12 +1036,12 @@ impl PluginState for DestructionState {
                 impact_count: r.u32()?,
                 loaded_bonds: r.u32()?,
                 last_request: r.u32()?,
-                last_payload: r.vec_u32(PAYLOAD_WORDS)?,
+                last_payload: r.vec_u32(PAYLOAD_WORDS + MAX_PARTS / 32)?,
                 last_method: r.u32()?,
                 last_code: r.u32()?,
                 last_affected: r.u32()?,
                 last_tick: r.u32()?,
-                impulse_part: r.u32()?,
+                impulse_part: r.set()?,
                 impulse_point: r.f32_array()?,
                 impulse: r.f32_array()?,
             };
@@ -836,8 +1053,8 @@ impl PluginState for DestructionState {
                 start: r.vec_u32(crate::S)?,
                 amount: r.vec_f32(crate::S)?,
                 mode: r.vec_u32(crate::S)?,
-                affected: r.vec_u32(3 * crate::S)?,
-                weights: r.vec_f32(crate::B * crate::S)?,
+                affected: r.rows_u32(size.flag_words() * crate::S)?,
+                weights: r.rows_f32(rows * crate::S)?,
                 cause: r.vec_u32(crate::S)?,
                 reason: r.vec_u32(crate::S)?,
                 last: r.vec_u32(crate::S)?,
@@ -850,34 +1067,39 @@ impl PluginState for DestructionState {
                 lost: r.u32()?,
                 extra_from: r.u32()?,
                 extra_to: r.u32()?,
-                tick: r.vec_u32(crate::H)?,
-                kind: r.vec_u32(crate::H)?,
-                part: r.vec_u32(crate::H)?,
-                bond: r.vec_u32(crate::H)?,
-                point: r.vec_v3(crate::H)?,
-                cause: r.vec_u32(crate::H)?,
-                material: r.vec_u32(crate::H)?,
-                input: r.vec_f32(crate::H)?,
-                applied: r.vec_f32(crate::H)?,
+                tick: r.rows_u32(ring)?,
+                kind: r.rows_u32(ring)?,
+                part: r.rows_u32(ring)?,
+                bond: r.rows_u32(ring)?,
+                point: r.rows_v3(ring)?,
+                cause: r.rows_u32(ring)?,
+                material: r.rows_u32(ring)?,
+                input: r.rows_f32(ring)?,
+                applied: r.rows_f32(ring)?,
             };
 
             let contact_tail = ContactTailComponent {
                 tick: r.u32()?,
-                part: r.vec_u32(crate::T)?,
-                material: r.vec_u32(crate::T)?,
-                cause: r.vec_u32(crate::T)?,
-                x: r.vec_f32(crate::T)?,
-                y: r.vec_f32(crate::T)?,
-                z: r.vec_f32(crate::T)?,
-                input: r.vec_f32(crate::T)?,
+                part: r.rows_u32(tail)?,
+                material: r.rows_u32(tail)?,
+                cause: r.rows_u32(tail)?,
+                x: r.rows_f32(tail)?,
+                y: r.rows_f32(tail)?,
+                z: r.rows_f32(tail)?,
+                input: r.rows_f32(tail)?,
             };
 
+            let policy = if r.wide {
+                MAX_PARTS + MAX_BONDS
+            } else {
+                N + crate::B
+            };
             let fragment_policy = if r.bool()? {
                 Some(FragmentPolicyComponent {
                     length: r.u32()?,
-                    keys: r.vec_u32(N + crate::B)?,
-                    styles: r.vec_u32(N + crate::B)?,
-                    counts: r.vec_u32(N + crate::B)?,
+                    keys: r.vec_u32(policy)?,
+                    styles: r.vec_u32(policy)?,
+                    counts: r.vec_u32(policy)?,
                 })
             } else {
                 None
@@ -900,11 +1122,11 @@ impl PluginState for DestructionState {
                     splash: r.bool()?,
                     air: r.f32_array()?,
                     air_tick: r.u32()?,
-                    drift: r.vec_v3(crate::H)?,
-                    generation: r.vec_u32(crate::H)?,
-                    admitted: r.vec_u32(crate::H)?,
-                    reason: r.vec_u32(crate::H)?,
-                    last_change: r.vec_u32(crate::H)?,
+                    drift: r.rows_v3(ring)?,
+                    generation: r.rows_u32(ring)?,
+                    admitted: r.rows_u32(ring)?,
+                    reason: r.rows_u32(ring)?,
+                    last_change: r.rows_u32(ring)?,
                     sources: r.u32()?,
                     allocated: r.u32()?,
                     dropped: r.u32()?,
@@ -926,6 +1148,16 @@ impl PluginState for DestructionState {
                 None
             };
 
+            // `normalize` makes room for as many rows as these say.
+            if dispatch.pool_size as usize > MAX_POOL
+                || fragment_policy
+                    .as_ref()
+                    .is_some_and(|p| p.length as usize > policy)
+            {
+                return Err(
+                    "pe-destruction snapshot pool or fragment policy is out of bounds".into(),
+                );
+            }
             let mut rt = CollectionRuntime {
                 id: id.clone(),
                 collection,
@@ -937,6 +1169,7 @@ impl PluginState for DestructionState {
                 fragment_policy,
                 debris,
                 submerged,
+                ..Default::default()
             };
             rt.normalize();
             collections.insert(id, rt);
@@ -975,10 +1208,9 @@ fn query_owner_motion(
                     .is_some_and(|n| n.owner.as_deref() == Some(target))
                     || rt.collection.support.as_deref() == Some(source))
         });
-    if attached
-        && let (Some(pose), Some(body)) = (physics.pose(source), physics.body(source))
-    {
-        let wcom = damage::world_center_of_mass(pose.translation, pose.rotation, body.center_of_mass);
+    if attached && let (Some(pose), Some(body)) = (physics.pose(source), physics.body(source)) {
+        let wcom =
+            damage::world_center_of_mass(pose.translation, pose.rotation, body.center_of_mass);
         json!({
             "available": true,
             "enabled": pose.enabled,
@@ -1033,19 +1265,19 @@ fn query_handoff(rt: Option<&CollectionRuntime>, maps: bool) -> Value {
         "lastCue": rt.debris.as_ref().map_or(0, |d| d.last_request),
     });
     if maps {
-        let now: Vec<Option<String>> = (0..N)
-            .map(|i| rt.dispatch.now.get(i).cloned().flatten())
-            .collect();
-        let next: Vec<Option<String>> = (0..N)
-            .map(|i| rt.dispatch.next.get(i).cloned().flatten())
-            .collect();
-        v["now"] = json!(now);
-        v["next"] = json!(next);
+        let rows = rt.size().part_rows();
+        let map = |names: &[Option<String>]| -> Vec<Value> {
+            (0..rows)
+                .map(|i| json!(names.get(i).and_then(Option::as_ref)))
+                .collect()
+        };
+        v["now"] = json!(map(&rt.dispatch.now));
+        v["next"] = json!(map(&rt.dispatch.next));
     }
     v
 }
 
-fn query_inspect(rt: Option<&CollectionRuntime>, group: u32) -> Value {
+fn query_inspect(rt: Option<&CollectionRuntime>, group: Option<PartSet>) -> Value {
     let Some(rt) = rt else {
         return json!({
             "available": false,
@@ -1070,40 +1302,37 @@ fn query_inspect(rt: Option<&CollectionRuntime>, group: u32) -> Value {
         });
     };
     let revision = rt.collection.revision;
-    let supported = rt.dispatch.supported;
-    let mask = low(rt.collection.count);
-    let valid = revision != 0 && (group & !mask == 0);
-    let selection = if group == 0 { mask } else { group };
-    let owners = rt.now_owners();
-    let first = owners
-        .get(selection.trailing_zeros() as usize)
-        .cloned()
-        .flatten();
-    let uniform = (0..N).all(|i| selection & (1u32 << i) == 0 || owners[i] == first);
-
-    let count_unique = |bits: u32| -> u32 {
-        let subset = bits & mask;
-        (0..N)
-            .filter(|&i| {
-                subset & (1u32 << i) != 0
-                    && owners[i].is_some()
-                    && !owners[..i].contains(&owners[i])
-            })
-            .count() as u32
+    let supported = &rt.dispatch.supported;
+    let g = rt.graph();
+    let owners = g.owners(&rt.dispatch.now);
+    let selection = group.as_ref().filter(|group| group.within(&g.bits));
+    let valid = revision != 0 && selection.is_some();
+    let selection = selection
+        .filter(|group| !group.is_empty())
+        .unwrap_or(&g.bits);
+    let body = |i: usize| rt.dispatch.now.get(i).and_then(Option::as_ref);
+    let first = selection.first().and_then(body);
+    let uniform = selection.iter().all(|i| body(i) == first);
+    // Bodies whose lowest part is in the set. Every part of a body has the same mark.
+    let count_unique = |set: &PartSet| -> usize {
+        set.iter()
+            .take_while(|i| *i < g.n)
+            .filter(|i| owners.first(owners.slot[*i]) == Some(*i))
+            .count()
     };
 
     json!({
         "available": valid,
         "revision": revision,
-        "attached": valid && (supported & selection == selection),
+        "attached": valid && selection.within(supported),
         "supported": supported,
-        "owner": if uniform && valid { first } else { None },
+        "owner": first.filter(|_| uniform && valid),
         "pending": rt.dispatch.pending,
         "topology": rt.dispatch.topology,
         "sequence": rt.history.sequence,
         "active": rt.dispatch.load,
-        "landings": count_unique(rt.dispatch.landed),
-        "sleeping": count_unique(rt.dispatch.sleep),
+        "landings": count_unique(&rt.dispatch.landed),
+        "sleeping": count_unique(&rt.dispatch.sleep),
         "contacts": rt.dispatch.contact_count,
         "dropped": rt.dispatch.truncated,
         "extraContacts": rt.dispatch.extra_contacts,
@@ -1138,12 +1367,11 @@ fn dispatch_structural_command(
             return Reply::fail(CONFLICT);
         }
         if method == "abortRestore" {
-            let group = rt.dispatch.restoring;
-            if group == 0 {
+            let group = &rt.dispatch.restoring;
+            if group.is_empty() {
                 return Reply::fail(CONFLICT);
             }
-            let g = Graph::from_runtime(rt);
-            match damage::clearance(rt, &g, group, physics, terrain) {
+            match damage::clearance(rt, &rt.graph(), group, physics, terrain) {
                 Err(reason) => rt.dispatch.abort = reason,
                 Ok(()) => return Reply::fail(CONFLICT),
             }
@@ -1157,10 +1385,15 @@ fn dispatch_structural_command(
     if request == 0 || request < last {
         return Reply::fail(ID);
     }
+    if arg_set(args, "group").is_err() {
+        return Reply::fail(RANGE);
+    }
     let payload = requests::signature(method, args);
     let mid = requests::method_id(method);
     if request == last {
-        if mid != rt.dispatch.last_method || rt.dispatch.last_payload.as_slice() != payload.as_slice() {
+        if mid != rt.dispatch.last_method
+            || rt.dispatch.last_payload.as_slice() != payload.as_slice()
+        {
             return Reply::fail(ID);
         }
         return Reply {
@@ -1174,7 +1407,7 @@ fn dispatch_structural_command(
     if response.code != 0 {
         return response;
     }
-    rt.dispatch.last_payload = payload.to_vec();
+    rt.dispatch.last_payload = payload;
     rt.dispatch.status = 0;
     rt.dispatch.last_request = request;
     rt.dispatch.last_code = response.code;
@@ -1253,6 +1486,7 @@ impl SimPlugin for DestructionPlugin {
         let couple_atmo = dest.config.couple_atmosphere;
         let min_floor = dest.config.min_impact_floor;
 
+        let contacts = contact::Index::new(ctx.physics.events());
         for (id, rt) in dest.collections.iter_mut() {
             if !rt.has_collection() {
                 continue;
@@ -1261,6 +1495,7 @@ impl SimPlugin for DestructionPlugin {
                 rt,
                 ctx.tick,
                 ctx.physics,
+                &contacts,
                 water_field,
                 couple_ocean,
                 min_floor,
@@ -1328,11 +1563,15 @@ impl SimPlugin for DestructionPlugin {
     }
 
     fn script_schema(&self) -> PluginScriptSchema {
-        let vec3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
-        let quat = json!({"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4});
+        let vec3 =
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+        let quat =
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4});
         let entity = json!({"type": "entity"});
-        let flags = json!({"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3});
-        let weights96 = json!({"type": "array", "items": {"type": "number"}});
+        let parts = sets::part_set_schema();
+        let edge = sets::edge_schema();
+        let flags = sets::flags_schema();
+        let weights = json!({"type": "array", "items": {"type": "number"}});
         let u32_arr = json!({"type": "array", "items": {"type": "integer"}});
         let f32_arr = json!({"type": "array", "items": {"type": "number"}});
         let bool_arr = json!({"type": "array", "items": {"type": "boolean"}});
@@ -1438,8 +1677,8 @@ impl SimPlugin for DestructionPlugin {
                     json!({"type": "object", "properties": {"target": entity}}),
                     json!({"type": "object", "properties": {
                         "available": {"type": "boolean"}, "revision": {"type": "integer"}, "now": entity_arr,
-                        "next": entity_arr, "effective": {"type": "integer"}, "restoring": {"type": "integer"},
-                        "status": {"type": "integer"}, "supported": {"type": "integer"}, "sequence": {"type": "integer"},
+                        "next": entity_arr, "effective": {"type": "integer"}, "restoring": parts,
+                        "status": {"type": "integer"}, "supported": parts, "sequence": {"type": "integer"},
                         "lastRequest": {"type": "integer"}, "lastCue": {"type": "integer"}
                     }}),
                 ),
@@ -1449,17 +1688,17 @@ impl SimPlugin for DestructionPlugin {
                     json!({"type": "object", "properties": {"target": entity}}),
                     json!({"type": "object", "properties": {
                         "available": {"type": "boolean"}, "revision": {"type": "integer"}, "effective": {"type": "integer"},
-                        "restoring": {"type": "integer"}, "status": {"type": "integer"}, "supported": {"type": "integer"},
+                        "restoring": parts, "status": {"type": "integer"}, "supported": parts,
                         "sequence": {"type": "integer"}, "lastRequest": {"type": "integer"}, "lastCue": {"type": "integer"}
                     }}),
                 ),
                 ScriptMethodDesc::query(
                     "inspect",
                     "Inspect assembly topology, support state, active dynamic bodies, contacts, landings, and impacts.",
-                    json!({"type": "object", "properties": {"target": entity, "group": {"type": "integer"}}}),
+                    json!({"type": "object", "properties": {"target": entity, "group": parts}}),
                     json!({"type": "object", "properties": {
                         "available": {"type": "boolean"}, "revision": {"type": "integer"}, "attached": {"type": "boolean"},
-                        "supported": {"type": "integer"}, "owner": entity, "pending": {"type": "integer"},
+                        "supported": parts, "owner": entity, "pending": {"type": "integer"},
                         "topology": {"type": "integer"}, "sequence": {"type": "integer"}, "active": {"type": "integer"},
                         "landings": {"type": "integer"}, "sleeping": {"type": "integer"}, "contacts": {"type": "integer"},
                         "dropped": {"type": "integer"}, "extraContacts": {"type": "integer"}, "overflowBodies": {"type": "integer"},
@@ -1475,21 +1714,21 @@ impl SimPlugin for DestructionPlugin {
                         "available": {"type": "boolean"}, "failed": {"type": "boolean"}, "pending": {"type": "boolean"},
                         "input": {"type": "number"}, "weight": {"type": "number"}, "retained": {"type": "number"},
                         "threshold": {"type": "number"}, "cause": {"type": "integer"}, "at": {"type": "integer"},
-                        "material": {"type": "integer"}, "edge": {"type": "integer"}, "point": vec3
+                        "material": {"type": "integer"}, "edge": edge, "point": vec3
                     }}),
                 ),
                 ScriptMethodDesc::query(
                     "select",
                     "Dry-run spatial/material/group bond selection and return per-bond falloff weights.",
                     json!({"type": "object", "properties": {
-                        "target": entity, "group": {"type": "integer"}, "bond": {"type": "integer"},
+                        "target": entity, "group": parts, "bond": {"type": "integer"},
                         "point": vec3, "extent": vec3, "world": {"type": "boolean"},
                         "shape": {"type": "integer", "minimum": 0, "maximum": 4},
                         "falloff": {"type": "number", "minimum": 0, "maximum": 1},
                         "material": {"type": "integer"}
                     }}),
                     json!({"type": "object", "properties": {
-                        "affected": flags, "weights": weights96, "selected": {"type": "integer"}, "code": {"type": "integer"}
+                        "affected": flags, "weights": weights, "selected": {"type": "integer"}, "code": {"type": "integer"}
                     }}),
                 ),
                 ScriptMethodDesc::query(
@@ -1500,13 +1739,13 @@ impl SimPlugin for DestructionPlugin {
                         "available": {"type": "boolean"}, "active": {"type": "boolean"}, "field": {"type": "integer"},
                         "start": {"type": "integer"}, "end": {"type": "integer"}, "last": {"type": "integer"},
                         "code": {"type": "integer"}, "mode": {"type": "integer"}, "amount": {"type": "number"},
-                        "cause": {"type": "integer"}, "reason": {"type": "integer"}, "affected": flags, "weights": weights96
+                        "cause": {"type": "integer"}, "reason": {"type": "integer"}, "affected": flags, "weights": weights
                     }}),
                 ),
                 ScriptMethodDesc::query(
                     "clearance",
                     "Check whether restoration slots for a group are free of third-party body overlaps.",
-                    json!({"type": "object", "properties": {"target": entity, "group": {"type": "integer"}, "shift": vec3}}),
+                    json!({"type": "object", "properties": {"target": entity, "group": parts, "shift": vec3}}),
                     json!({"type": "object", "properties": {"clear": {"type": "boolean"}, "code": {"type": "integer"}}}),
                 ),
                 ScriptMethodDesc::query(
@@ -1515,9 +1754,9 @@ impl SimPlugin for DestructionPlugin {
                     json!({"type": "object", "properties": {"target": entity, "part": {"type": "integer"}}}),
                     json!({"type": "object", "properties": {
                         "available": {"type": "boolean"}, "supported": {"type": "boolean"}, "part": {"type": "integer"},
-                        "group": {"type": "integer"}, "anchor": {"type": "integer"}, "count": {"type": "integer"},
-                        "parts": u32_arr, "bonds": u32_arr, "reachable": {"type": "integer"},
-                        "pins": {"type": "integer"}, "topology": {"type": "integer"}
+                        "group": parts, "anchor": {"type": "integer"}, "count": {"type": "integer"},
+                        "parts": u32_arr, "bonds": u32_arr, "reachable": parts,
+                        "pins": parts, "topology": {"type": "integer"}
                     }}),
                 ),
                 ScriptMethodDesc::query(
@@ -1562,7 +1801,7 @@ impl SimPlugin for DestructionPlugin {
                     "Apply immediate or scheduled damage/weakening/break/repair load across selected bonds.",
                     json!({"type": "object", "properties": {
                         "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"},
-                        "group": {"type": "integer"}, "bond": {"type": "integer"}, "point": vec3, "extent": vec3,
+                        "group": parts, "bond": {"type": "integer"}, "point": vec3, "extent": vec3,
                         "world": {"type": "boolean"}, "shape": {"type": "integer", "minimum": 0, "maximum": 4},
                         "falloff": {"type": "number", "minimum": 0, "maximum": 1}, "material": {"type": "integer"},
                         "mode": {"type": "integer", "minimum": 0, "maximum": 4}, "amount": {"type": "number", "minimum": 0, "maximum": 100000},
@@ -1584,7 +1823,7 @@ impl SimPlugin for DestructionPlugin {
                     "Explicitly sever a structural bond or detach a part group from its anchors and incident bonds.",
                     json!({"type": "object", "properties": {
                         "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"},
-                        "group": {"type": "integer"}, "bond": {"type": "integer"}, "cause": {"type": "integer"}
+                        "group": parts, "bond": {"type": "integer"}, "cause": {"type": "integer"}
                     }}),
                     ack.clone(),
                 ),
@@ -1593,7 +1832,7 @@ impl SimPlugin for DestructionPlugin {
                     "Pin or release structural anchor bits on supported parts.",
                     json!({"type": "object", "properties": {
                         "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"},
-                        "group": {"type": "integer"}, "release": {"type": "boolean"}
+                        "group": parts, "release": {"type": "boolean"}
                     }}),
                     ack.clone(),
                 ),
@@ -1609,7 +1848,7 @@ impl SimPlugin for DestructionPlugin {
                     "restore",
                     "Restore detached parts and their incident bonds back to rest pose after clearance validation.",
                     json!({"type": "object", "properties": {
-                        "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"}, "group": {"type": "integer"}
+                        "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"}, "group": parts
                     }}),
                     ack.clone(),
                 ),
@@ -1618,7 +1857,7 @@ impl SimPlugin for DestructionPlugin {
                     "Queue a world-space impulse at a point onto a detached dynamic fragment.",
                     json!({"type": "object", "properties": {
                         "target": entity, "revision": {"type": "integer"}, "request": {"type": "integer"},
-                        "group": {"type": "integer"}, "point": vec3, "vector": vec3
+                        "group": parts, "point": vec3, "vector": vec3
                     }}),
                     ack.clone(),
                 ),
@@ -1694,26 +1933,29 @@ impl SimPlugin for DestructionPlugin {
             }
             "handoff" => Ok(query_handoff(rt, true)),
             "signal" => Ok(query_handoff(rt, false)),
-            "inspect" => Ok(query_inspect(rt, arg_u32(args, "group"))),
+            "inspect" => Ok(query_inspect(rt, arg_set(args, "group").ok())),
             "connection" => Ok(damage::connection(rt, arg_u32(args, "bond"))),
             "select" => Ok(damage::preview(rt, args, ctx.physics)),
             "field" => Ok(crate::timeline::query(rt, arg_u32(args, "field"))),
             "clearance" => {
                 let code = match rt {
                     Some(r) if r.has_collection() => {
-                        let g = Graph::from_runtime(r);
-                        let raw_group = arg_u32(args, "group");
-                        let group = if raw_group == 0 { g.bits } else { raw_group };
-                        damage::shifted(
-                            r,
-                            &g,
-                            group,
-                            arg_vec3(args, "shift"),
-                            ctx.physics,
-                            &ctx.stage.terrain,
-                        )
-                        .err()
-                        .unwrap_or(0)
+                        let g = r.graph();
+                        arg_set(args, "group")
+                            .and_then(|group| {
+                                let group = if group.is_empty() { &g.bits } else { &group };
+                                let shift = arg_vec3(args, "shift");
+                                damage::shifted(
+                                    r,
+                                    &g,
+                                    group,
+                                    shift,
+                                    ctx.physics,
+                                    &ctx.stage.terrain,
+                                )
+                            })
+                            .err()
+                            .unwrap_or(0)
                     }
                     _ => ABSENT,
                 };

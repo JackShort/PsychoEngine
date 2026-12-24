@@ -528,8 +528,8 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let world_frame_buf = empty(&d, "world frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
     let vm_frame_buf = empty(&d, "vm frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
@@ -627,15 +627,18 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         pixels
     };
 
-    let make_obj = |m: Mat4, color: Vec3| Object {
-        current: rows(m),
-        previous: rows(m),
-        tint: color.extend(1.0),
-        glow: Vec4::ZERO,
-        response: vec4(0.85, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2001, 1.0), 0, NO_LAYER, NO_LAYER],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let make_obj = |m: Mat4, color: Vec3| {
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
+        Object {
+            current: rows(m),
+            previous: rows(m),
+            tint: color.extend(1.0),
+            glow: Vec4::ZERO,
+            response: vec4(0.85, 0.0, 1.0, 0.0),
+            meta: [pack_tag_wetness(2001, 1.0), 0, meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     let eye = Vec3::ZERO;
@@ -796,4 +799,40 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         lit_px[0] > away_px[0] * 5.0 && lit_px[0] > 0.5,
         "sun-facing viewmodel must be strongly lit in world space: lit={lit_px:?} away={away_px:?}"
     );
+}
+
+#[test]
+fn shadow_only_parts_cast_without_appearing_or_bouncing_light() {
+    let p = project(json!([
+        {
+            "id": "wall",
+            "name": "Wall",
+            "components": { "Visual": { "kind": "box", "translation": [0, 0, -2] } }
+        },
+        {
+            "id": "caster",
+            "name": "Caster",
+            "components": {
+                "Visual": {
+                    "kind": "group",
+                    "shadowOnly": true,
+                    "parts": [
+                        { "kind": "box", "translation": [0.2, 0.1, -1] },
+                        { "kind": "box", "translation": [-0.2, 0.1, -1], "opacity": 0.35 }
+                    ]
+                }
+            }
+        }
+    ]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    manifest.visuals.slots = vec![0; 3];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &wide_camera(), 0., true, false, 64, None, |_| None);
+    let visible = plan.opaque.draws.len() + plan.stats.cut_programs.iter().sum::<usize>();
+    assert_eq!(visible, 1, "only the wall is drawn");
+    assert!(plan.transparent.draws.is_empty());
+    assert_eq!(plan.proxies.len(), 1, "a caster gives no bounce light");
+    assert_eq!(plan.stats.shadow, 3, "all three cast");
 }

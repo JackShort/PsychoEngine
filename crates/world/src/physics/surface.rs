@@ -7,10 +7,6 @@ use crate::Landform;
 /// The scene loader validates all authored heights once. Check indexing and
 /// noise preconditions here too so an ad-hoc malformed query cannot panic.
 pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
-    if let Some(l) = &t.landscape {
-        // Loading checked the shape. Only the lattice is indexed here.
-        return if l.bounded() { Ok(()) } else { Err("Invalid landscape dimensions".into()) };
-    }
     if !(1.0..=200.).contains(&t.wavelength)
         || !(0.0..=32.).contains(&t.relief)
         || !(-40.0..=40.).contains(&t.elevation)
@@ -39,7 +35,7 @@ pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
 }
 
 pub(in crate::physics) fn plane(t: &Terrain) -> bool {
-    t.form == Landform::Flat && t.field.is_none() && t.brushes.is_empty() && t.landscape.is_none()
+    t.form == Landform::Flat && t.field.is_none() && t.brushes.is_empty()
 }
 
 /// Ground with holes is a thin sheet with two sides. A body whose centre lies
@@ -169,7 +165,7 @@ pub(in crate::physics) fn cast(
     t: &Terrain,
     accept: impl Fn(Cast) -> bool,
 ) -> Option<Cast> {
-    let top = if t.landscape.is_some() { f64::from(crate::landscape::HEIGHT) } else { 80. };
+    let top = 80.;
     if t.form == Landform::Void || m.bounds().min.y > top + CAST_EPS {
         return None;
     }

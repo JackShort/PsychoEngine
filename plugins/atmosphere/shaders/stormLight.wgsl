@@ -1,7 +1,7 @@
 // Short light-space cone quadrature, evaluated only at occupied voxels.
 // The direct and sky paths remain separate until the view integral.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
-@group(1) @binding(1) var<storage, read> stormCache: array<vec4f, 40>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormCache: array<vec4f>;
 @group(1) @binding(2) var stormShape3D: texture_2d<f32>;
 @group(1) @binding(3) var linearClamp: sampler;
 @group(1) @binding(4) var stormLight3D: texture_storage_2d<rgba8unorm, write>;
@@ -11,7 +11,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (!cloudEnabled(gid.z) || sameLight(gid.z)) {
         return;
     }
-    let k = 132u + 6u * gid.z;
+    let k = cloudOffset() + 6u * gid.z;
     let uvw = voxel(gid);
     let mat = textureLoad(stormShape3D, texel(gid), 0);
     var incident = 1.0;

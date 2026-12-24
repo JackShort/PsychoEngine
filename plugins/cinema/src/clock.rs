@@ -120,7 +120,7 @@ pub(super) struct Take {
     /// By stretch of `STEP` ticks. A missing one is replayed when it is first read.
     rows: Vec<OnceCell<Vec<Row>>>,
     run: RefCell<world::Run>,
-    /// The state at the start of each stretch but the first.
+    /// The state at the start of each stretch but the first. A long take has only some.
     states: Vec<checkpoint::State>,
     /// A checkpoint has let this take down, so it replays from the start.
     doubt: Cell<bool>,
@@ -142,13 +142,16 @@ struct Order<'a> {
     names: Vec<String>,
     pinned: Option<&'a Recording>,
 }
+/// The last state at or before `tick`.
+fn before(states: &[checkpoint::State], tick: u32) -> Option<usize> {
+    states[..((tick / STEP) as usize).min(states.len())].iter().rposition(|s| !s.is_empty())
+}
 /// Bring `run` to `tick`, from the checkpoint before it if that is ahead.
 fn reach(run: &mut world::Run, states: &[checkpoint::State], tick: u32) -> Result<()> {
-    let index = (tick / STEP) as usize;
-    if let Some(state) = states[..index.min(states.len())].last()
-        && (run.state.tick > tick || run.state.tick < index as u32 * STEP)
+    if let Some(index) = before(states, tick)
+        && (run.state.tick > tick || run.state.tick < (index as u32 + 1) * STEP)
     {
-        run.resume(&state.saved()?).map_err(anyhow::Error::msg)?;
+        run.resume(&states[index].saved()?).map_err(anyhow::Error::msg)?;
     }
     ensure!(run.state.tick <= tick, "the take is past tick {tick}");
     let at = run.advance(tick - run.state.tick).map_err(anyhow::Error::msg)?;
@@ -163,14 +166,19 @@ impl Take {
     }
     /// Show `see` the simulation at `tick`. Going forward is cheapest.
     pub(super) fn visit(&self, tick: u32, see: impl FnOnce(&world::Run) -> Result<()>) -> Result<()> {
+        self.pass(tick, true, see)
+    }
+    /// The digest of a large game takes several times as long as its tick, so a reader of a
+    /// whole stretch compares only where the stretch ends.
+    fn pass(&self, tick: u32, compare: bool, see: impl FnOnce(&world::Run) -> Result<()>) -> Result<()> {
         let hash = self.hashes.get(tick as usize).context("tick outside the take")?;
         let mut run = self.run.borrow_mut();
         let mut go = |states: &[checkpoint::State], fresh: bool| -> Result<()> {
-            if fresh || run.state.tick > tick && (tick < STEP || states.is_empty()) {
+            if fresh || run.state.tick > tick && before(states, tick).is_none() {
                 self.restart(&mut run)?;
             }
             reach(&mut run, states, tick)?;
-            ensure!(run.state.digest() == *hash, "the replay left the take at tick {tick}");
+            ensure!(!compare || run.state.digest() == *hash, "the replay left the take at tick {tick}");
             Ok(())
         };
         if self.doubt.get() || go(&self.states, false).is_err() {
@@ -178,7 +186,8 @@ impl Take {
         }
         see(&run)
     }
-    /// The state at the end of each stretch of `STEP` ticks, unless one has let this take down.
+    /// The state at the end of each stretch of `STEP` ticks, or of some in a long take. None once
+    /// one has let this take down.
     pub(super) fn states(&self) -> &[checkpoint::State] {
         if self.doubt.get() { &[] } else { &self.states }
     }
@@ -193,13 +202,21 @@ impl Take {
         let first = tick / STEP * STEP;
         let cell = self.rows.get((tick / STEP) as usize).context("tick outside the take")?;
         if cell.get().is_none() {
-            let mut rows = vec![];
-            for t in first..=(first + STEP - 1).min(self.recording.ticks) {
-                self.visit(t, |run| {
-                    rows.push(Row::read(&self.names, self.levels.scene(t), &run.state)?);
-                    Ok(())
-                })?;
-            }
+            let last = (first + STEP - 1).min(self.recording.ticks);
+            let rows = loop {
+                let doubt = self.doubt.get();
+                let mut rows = vec![];
+                for t in first..=last {
+                    self.pass(t, t == last, |run| {
+                        rows.push(Row::read(&self.names, self.levels.scene(t), &run.state)?);
+                        Ok(())
+                    })?;
+                }
+                // If a checkpoint let the take down on the way, the rows are wrong too.
+                if self.doubt.get() == doubt {
+                    break rows;
+                }
+            };
             let _ = cell.set(rows);
         }
         cell.get().and_then(|rows| rows.get((tick - first) as usize)).context("tick outside the take")
@@ -411,6 +428,7 @@ impl Take {
                     None => shelf.keep(index, &mark),
                 }
                 states.push(mark.state);
+                shelf.thin(&mut states, checkpoint::SHARE);
                 ledger.append(mark.ledger);
             }
             stretch.push(Row::read(names, levels.scene(tick), &run.state)?);
@@ -831,8 +849,9 @@ impl Director<'_> {
         let aim = shot.tracks.get("rotation").map(|curve| DQuat::from_array(curve.value(frame).to_array()).normalize());
         let focus = || shot.number("focusMeters", frame, 10.);
         let at = aim.map_or(target, |q| eye + q * DVec3::NEG_Z * focus());
-        // Not from a room below a landscape with holes, only out of its ground.
+        // Lift out of legacy heightfield ground only when a heightfield is active.
         if clearance > 0.
+            && ground.has_ground()
             && !ground.hole(eye.x as f32, eye.z as f32)
             && !ground.under_facing(eye.as_vec3(), at.as_vec3())
         {

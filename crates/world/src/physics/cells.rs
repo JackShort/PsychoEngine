@@ -74,13 +74,14 @@ impl Physics {
         carried: &BTreeSet<&str>,
         rebase: impl Fn([f32; 3]) -> Result<[f32; 3]>,
     ) -> Result<()> {
+        let state = &mut *self.0;
         let mut common = BTreeSet::new();
-        for (id, owner) in &self.0.cell_owners {
+        for (id, owner) in &state.cell_owners {
             if old.cell_owner(id) != Some(owner.as_str()) {
                 continue;
             }
             let source = &old.0.bodies[id];
-            let next = &self.0.bodies[id];
+            let next = &state.bodies[id];
             let center = rebase(source.pose.translation)?;
             if source.body != next.body
                 || source.pose.rotation != next.pose.rotation
@@ -100,7 +101,7 @@ impl Physics {
         // Sleep, in contrast, also depends on the rest of the contact island.
         // Let affected stacks and constrained bodies settle in the new scene.
         let mut changed = BTreeSet::new();
-        for link in old.0.config.joints.iter().chain(&self.0.config.joints) {
+        for link in old.0.config.joints.iter().chain(&state.config.joints) {
             changed.insert(link.a.as_str());
             changed.insert(link.b.as_str());
         }
@@ -114,7 +115,7 @@ impl Physics {
             }
         }
         for &id in carried {
-            let (Some(source), Some(after)) = (old.0.bodies.get(id), self.0.bodies.get_mut(id))
+            let (Some(source), Some(after)) = (old.0.bodies.get(id), state.bodies.get_mut(id))
             else {
                 continue;
             };
@@ -143,11 +144,12 @@ impl Physics {
             }
             if source.body.kind == BodyKind::Dynamic
                 && source.body == after.body
-                && old.0.config.effective_gravity() == self.0.config.effective_gravity()
+                && old.0.config.effective_gravity() == state.config.effective_gravity()
                 && !changed.contains(id)
             {
                 after.pose.sleeping = before.sleeping;
                 after.quiet = source.quiet;
+                after.lift = source.lift;
             }
         }
         let pair = |a: &str, b: &str| carried.contains(a) && common.contains(b);
@@ -158,7 +160,7 @@ impl Physics {
             if pair(&contact.a, &contact.b) || pair(&contact.b, &contact.a) {
                 let mut contact = contact.clone();
                 contact.point = rebase(contact.point)?.map(zero);
-                self.0.events.push(contact);
+                state.events.push(contact);
             }
         }
         for manifold in &old.0.contact_impulses {
@@ -169,10 +171,10 @@ impl Physics {
                         pt.local_b = rebase(pt.local_b)?.map(zero);
                     }
                 }
-                self.0.contact_impulses.push(manifold);
+                state.contact_impulses.push(manifold);
             }
         }
-        self.0.callbacks_consumed = old.0.callbacks_consumed && !self.0.events.is_empty();
+        state.callbacks_consumed = old.0.callbacks_consumed && !state.events.is_empty();
         self.validate()
     }
 }

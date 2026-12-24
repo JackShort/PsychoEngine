@@ -5,6 +5,8 @@
 //! texels of a picture, the planner places the model itself.
 use super::*;
 use crate::visual::cells::{Beyond, ViewPiece, handover, leaving};
+pub(super) use art::visual::wind::effective_wind;
+use art::visual::wind::Wind;
 use std::collections::HashMap;
 use world::levels::stream::far::{self, Stand};
 
@@ -19,6 +21,8 @@ pub(super) const BUDGET: u64 = 64 << 20;
 const TRIANGLES: usize = 1_500_000;
 /// Texels of a picture per pixel of the view at which the model takes over.
 const HANDS_OVER: f32 = 0.5;
+/// The sheet of bend weights is this much smaller than that of the colours.
+const COARSER: u32 = 4;
 /// Milliseconds a live frame may spend on finding out what far cells hold,
 /// and when most of the view is still missing.
 const DERIVE: [f64; 2] = [1., 4.];
@@ -53,6 +57,8 @@ struct Shape {
     /// Half the width around the upright axis, and half the height.
     half: [f32; 2],
     triangles: usize,
+    /// The wind that moves it, and where it counts from.
+    sway: Option<(Wind, Vec3)>,
     picture: Option<Picture>,
 }
 struct Picture {
@@ -64,6 +70,7 @@ struct Picture {
 struct Baker {
     paint: RenderPipeline,
     halve: RenderPipeline,
+    halve_weight: RenderPipeline,
     halve_color: RenderPipeline,
     look: w::BindGroupLayout,
     repeat: w::Sampler,
@@ -99,6 +106,12 @@ pub(super) struct Stands {
     /// Cells in reach, nearest first, and the last ones not yet derived.
     ring: Vec<C3>,
     missing: Vec<C3>,
+    /// Whether any cell can hold a lamp, and where the eye was when the
+    /// lamps were told which cells count.
+    shines: bool,
+    lit: Option<[i32; 3]>,
+    /// Whether the light of those lamps still spreads outwards.
+    spreads: bool,
     known: HashMap<C3, Known>,
     /// By look. `None` for one that no picture can show.
     shapes: HashMap<u64, Option<Shape>>,
@@ -154,7 +167,7 @@ pub(super) fn layouts(d: &Device) -> [w::BindGroupLayout; 2] {
         count: None,
     };
     let flat = w::TextureViewDimension::D2;
-    [make(&[cells]), make(&[uniform_entry(0, false), texture_entry(1, flat), texture_entry(2, flat), sampler_entry(3)])]
+    [make(&[cells]), make(&[uniform_entry(0, false), texture_entry(1, flat), texture_entry(2, flat), sampler_entry(3), texture_entry(4, flat)])]
 }
 pub(super) const ROW: w::VertexBufferLayout<'static> = w::VertexBufferLayout {
     array_stride: std::mem::size_of::<Row>() as u64,
@@ -162,10 +175,20 @@ pub(super) const ROW: w::VertexBufferLayout<'static> = w::VertexBufferLayout {
     attributes: &w::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Float32x3, 3 => Snorm16x4],
 };
 
-/// Bytes of the two sheets of a look with their smaller levels.
+/// Bytes of the sheets of a look with their smaller levels.
 pub(super) fn bytes(edge: u32) -> u64 {
     let sheet = u64::from(edge * FRAMES).pow(2) * 4 * 4 / 3;
-    sheet + sheet / 4
+    sheet + sheet / 4 + u64::from(edge * FRAMES / COARSER).pow(2) * 2
+}
+
+/// The wind that moves a model, and where on it that counts from. All pieces
+/// share the gust of the largest one that bends. How much stronger or weaker
+/// each of them moves is in the weights of its picture.
+pub(super) fn sway(pieces: &[ViewPiece]) -> Option<(Wind, Vec3)> {
+    let bends = || pieces.iter().filter_map(|p| Some((p, p.wind?)));
+    let (p, wind) = bends().max_by_key(|(p, _)| p.indices.len())?;
+    let amplitude = bends().map(|(_, w)| w.amplitude).fold(0., f32::max);
+    Some((Wind { amplitude, ..wind }, p.place.w_axis.truncate()))
 }
 
 impl Shape {
@@ -184,7 +207,8 @@ impl Shape {
         let wide = corners().map(|p| (p - centre).with_y(0.).length()).fold(0., f32::max);
         let half = [wide.max(1e-3), ((hi.y - lo.y) * 0.5).max(1e-3)];
         let triangles = pieces.iter().map(|p| p.indices.len() / 3).sum();
-        (centre.is_finite() && half.iter().all(|v| v.is_finite())).then_some(Self { pieces, centre, half, triangles, picture: None })
+        let sway = sway(&pieces);
+        (centre.is_finite() && half.iter().all(|v| v.is_finite())).then_some(Self { pieces, centre, half, triangles, sway, picture: None })
     }
     /// What its layers have loaded. `None` until all of them have something.
     fn maps(&self, materials: &crate::materials::Materials) -> Option<u64> {
@@ -217,9 +241,10 @@ impl Baker {
             at(F::Float32x2, offset_of!(M, uv), 3),
         ];
         let mesh = [Some(w::VertexBufferLayout { array_stride: std::mem::size_of::<M>() as u64, step_mode: w::VertexStepMode::Vertex, attributes: &attributes })];
-        let make = |vs: &str, fs: &str, group: &w::BindGroupLayout, targets: usize, vertices: bool| {
+        let plain = TextureFormat::Rgba8Unorm;
+        let make = |vs: &str, fs: &str, group: &w::BindGroupLayout, targets: &[TextureFormat], vertices: bool| {
             let layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor { label: Some(fs), bind_group_layouts: &[Some(group)], immediate_size: 0 });
-            let target = Some(w::ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: w::ColorWrites::ALL });
+            let targets = targets.iter().map(|&format| Some(w::ColorTargetState { format, blend: None, write_mask: w::ColorWrites::ALL })).collect::<Vec<_>>();
             d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&layout),
@@ -233,7 +258,7 @@ impl Baker {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                fragment: Some(w::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &vec![target; targets] }),
+                fragment: Some(w::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
                 multiview_mask: None,
                 cache: None,
             })
@@ -250,9 +275,10 @@ impl Baker {
             })
         };
         Self {
-            paint: make("model", "paint", &look, 2, true),
-            halve: make("whole", "halve", &finer, 1, false),
-            halve_color: make("whole", "halve_color", &finer, 1, false),
+            paint: make("model", "paint", &look, &[plain, plain, TextureFormat::Rg8Unorm], true),
+            halve: make("whole", "halve", &finer, &[plain], false),
+            halve_weight: make("whole", "halve", &finer, &[TextureFormat::Rg8Unorm], false),
+            halve_color: make("whole", "halve_color", &finer, &[plain], false),
             look,
             repeat: sampler(w::AddressMode::Repeat),
             smooth: sampler(w::AddressMode::ClampToEdge),
@@ -279,22 +305,28 @@ impl Baker {
         // One level smaller than the colours, which hold the outline.
         let form = sheet("far shapes", size / 2, LEVELS - 1, TextureFormat::Rgba8Unorm, read);
         let full = sheet("far shapes, full size", size, 1, TextureFormat::Rgba8Unorm, read);
+        // How far wind moves what shows, and the cover.
+        let weight = sheet("far weights", size, COARSER.ilog2(), TextureFormat::Rg8Unorm, read);
         let depth = sheet("far depth", size, 1, TextureFormat::Depth32Float, none);
         let level = |t: &w::Texture, mip| {
             t.create_view(&w::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() })
         };
         let whole = |t: &w::Texture| t.create_view(&Default::default());
-        let look: [f32; 8] = [
+        let (wind, from) = shape.sway.unwrap_or((Wind { amplitude: 0., flutter: 0., frequency: 0. }, Vec3::ZERO));
+        let look: [f32; 12] = [
             shape.centre.x, shape.centre.y, shape.centre.z, shape.half[0].hypot(shape.half[1]),
-            shape.half[0], shape.half[1], edge as f32, 0.,
+            shape.half[0], shape.half[1], edge as f32, wind.frequency,
+            from.x, from.y, from.z, wind.amplitude,
         ];
         let look = upload(d, "far look", w::BufferUsages::UNIFORM, &look);
         const STRIDE: usize = 256;
         let mut rows = vec![0u8; STRIDE * shape.pieces.len()];
         for (row, p) in rows.chunks_mut(STRIDE).zip(&shape.pieces) {
+            let mut turn = Mat4::from_mat3(glam::Mat3::from_mat4(p.place).inverse().transpose());
+            turn.x_axis.w = p.wind.map_or(0., |w| w.amplitude / wind.amplitude);
             let piece = PieceRow {
                 place: p.place.to_cols_array(),
-                turn: Mat4::from_mat3(glam::Mat3::from_mat4(p.place).inverse().transpose()).to_cols_array(),
+                turn: turn.to_cols_array(),
                 color: p.color.extend(p.roughness).to_array(),
                 map: [p.texture.map_or(-1., |t| t as f32), p.first, p.cutoff, p.repeat],
             };
@@ -319,7 +351,7 @@ impl Baker {
             let depth = whole(&depth);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("far pictures"),
-                color_attachments: &[attach_clear(&level(&color, 0)), attach_clear(&whole(&full))],
+                color_attachments: &[attach_clear(&level(&color, 0)), attach_clear(&whole(&full)), attach_clear(&level(&weight, 0))],
                 depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.), store: w::StoreOp::Discard }),
@@ -349,11 +381,21 @@ impl Baker {
         for mip in 1..LEVELS - 1 {
             halve(&self.halve, &level(&form, mip - 1), &level(&form, mip));
         }
+        // Only the smallest level of the weights is kept, and nothing of them
+        // for a look that stands still.
+        let bends = shape.sway.is_some();
+        let small = sheet("far weights, small", if bends { size / COARSER } else { 1 }, 1, TextureFormat::Rg8Unorm, read);
+        if bends {
+            for mip in 1..COARSER.ilog2() {
+                halve(&self.halve_weight, &level(&weight, mip - 1), &level(&weight, mip));
+            }
+            halve(&self.halve_weight, &level(&weight, COARSER.ilog2() - 1), &whole(&small));
+        }
         q.submit([e.finish()]);
         d.create_bind_group(&w::BindGroupDescriptor {
             label: Some("far look"),
             layout: &layouts(d)[1],
-            entries: &[buf(0, &look), tex(1, &whole(&color)), tex(2, &whole(&form)), sample(3, &self.smooth)],
+            entries: &[buf(0, &look), tex(1, &whole(&color)), tex(2, &whole(&form)), sample(3, &self.smooth), tex(4, &whole(&small))],
         })
     }
 }
@@ -482,6 +524,11 @@ impl Stands {
             own.table = table;
         }
     }
+    /// A number for what is known and drawn of the far cells, and whether that
+    /// is all there is to know.
+    pub(super) fn progress(&self) -> ((u64, usize), bool) {
+        ((self.version, self.missing.len()), self.missing.is_empty() && !self.spreads)
+    }
     /// `group` is the first bind group after those of the field.
     pub(super) fn draw(&self, pass: &mut w::RenderPass<'_>, pipeline: &RenderPipeline, group: u32) {
         let (Some(rows), Some((_, cells))) = (&self.drawn.rows, &self.drawn.cells) else { return };
@@ -502,22 +549,22 @@ impl Renderer {
     /// `whole` leaves nothing for a later frame, as a film or still needs.
     pub(crate) fn far_models(&mut self, game: &Game, views: &[View], alpha: f32, whole: bool) -> Vec<Beyond> {
         let field = &mut self.cells;
-        let (Some(region), Some(live), Some(visuals)) = (
-            game.run.stream_region(),
-            game.run.active_level().and_then(|a| a.stream.as_ref()),
-            self.steady.world.visuals.as_ref(),
-        ) else {
+        let (Some(region), Some(live)) = (game.run.stream_region(), game.run.active_level().and_then(|a| a.stream.as_ref())) else {
             field.stands = Default::default();
             return vec![];
         };
         let world = &region.world;
         let manifest = &self.steady.world.manifest;
+        let lamps = &mut self.steady.lamps;
         let own = &mut field.stands;
-        if own.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
-            *own = stands::Stands { world: Some(world.clone()), baker: own.baker.take(), ..Default::default() };
+        // The lamps of far cells are found together with their models.
+        if !lamps.enter(world) || own.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
+            let shines = !world::levels::stream::cell_lights(world).is_empty();
+            *own = stands::Stands { world: Some(world.clone()), shines, baker: own.baker.take(), ..Default::default() };
         }
         let far = world.stream.far;
-        if far.standins == 0 || manifest.visuals.cells.is_empty() {
+        let visuals = self.steady.world.visuals.as_ref().filter(|_| !manifest.visuals.cells.is_empty());
+        if far.standins == 0 || visuals.is_none() && !own.shines {
             return vec![];
         }
         let size = world.size();
@@ -547,10 +594,11 @@ impl Renderer {
         {
             let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2] };
             if let Ok(content) = world.glimpse(c) {
-                known.stands = far::stands(world, &content);
+                lamps.learn(&content);
+                known.stands = visuals.map_or(vec![], |_| far::stands(world, &content));
                 known.stands.retain(|s| {
                     let shape = own.shapes.entry(s.look).or_insert_with(|| {
-                        visuals.view_pieces(&game.project, manifest, &(content.clone(), s.tree)).and_then(Shape::new)
+                        visuals?.view_pieces(&game.project, manifest, &(content.clone(), s.tree)).and_then(Shape::new)
                     });
                     shape.is_some()
                 });
@@ -561,6 +609,22 @@ impl Renderer {
             }
             own.known.insert(c, known);
         }
+        if own.shines {
+            if own.lit != Some(at) {
+                own.lit = Some(at);
+                lamps.around(own.ring.iter().filter(|c| own.known.contains_key(*c)).copied(), |c| own.known.contains_key(&c));
+            }
+            // The ring moves in steps of a cell. Up to one cell before its end
+            // the distance to the first cell that is not known moves with the eye.
+            let ends = own.missing.last().map_or(reach, |&c| away(c).min(reach)) - 1;
+            let own_cell = Vec3::from_array(std::array::from_fn(|i| ((focus[i] - origin[i]) * size as i32) as f32));
+            let side = size as f32 * 0.5 - (eye - own_cell).with_y(0.).abs().max_element();
+            let layout = self.steady.transport.layout;
+            let clusters = (layout.extent() - crate::lighting::clusters::Layout::cell(layout.levels - 1)) * 0.5;
+            let metres = (ends as f32 * size as f32 + side).clamp(0., clusters);
+            own.spreads = !lamps.reach(metres, world.stream.release(size) as f32, whole);
+        }
+        let Some(visuals) = visuals else { return vec![] };
 
         // Cells that turn live or stop being so hand over to their models.
         let now = game.run.state.tick as f32 - 1. + alpha;

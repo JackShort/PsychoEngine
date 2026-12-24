@@ -409,3 +409,29 @@ fn reload_on_second_level_dispatches_against_its_stage() {
     r.advance(6).unwrap();
     assert_eq!(save, r.recording());
 }
+
+#[test]
+fn levels_allow_up_to_1024_local_lights() {
+    let make = |count: usize| {
+        let mut p = fixture("return {step(){return {}}}");
+        for i in 0..count {
+            p.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("lamp_{i}"),
+                    "name": format!("Lamp {i}"),
+                    "tags": ["indoors"],
+                    "components": {
+                        "Transform": {"translation": [i as f32, 3.0, 0.0]},
+                        "Light": {"color": "#ffffff", "lumens": 80, "radius": 6}
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        p
+    };
+    assert!(make(256).validate().is_ok());
+    assert!(make(1024).validate().is_ok());
+    let err = make(1025).validate().unwrap_err();
+    assert!(err.contains("at most 1024 local lights"), "{err}");
+}

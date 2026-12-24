@@ -16,23 +16,20 @@ const ROWS: usize = 8;
 /// probes add it back (`floor_sample` in probes.wgsl), so heights beside a
 /// hole stay true and no slope appears in front of the walls below it.
 const OPEN_GROUND: f32 = 65536.;
-/// Mean colours of a landscape's painted layers at the end: see land.rs.
-const COLOURS: usize = 16;
 
 pub(super) struct Part {
     pub offset: usize,
     pub values: Vec<f32>,
 }
-/// Samples of one square: heights, with authored surfaces the share of each
-/// at every sample, and with painted layers their weights.
+/// Samples of one square: heights, and with authored surfaces the share of
+/// each at every sample.
 #[derive(Default)]
 struct Square {
     heights: Vec<f32>,
     shares: Vec<f32>,
-    paint: Vec<f32>,
 }
 /// Origins of both sample squares. The buffer holds the near and the wide
-/// heights, then the near and wide shares, then the near and wide paint.
+/// heights, then the near and wide shares.
 pub(super) struct Relief {
     pub near: [f32; 2],
     pub wide: [f32; 2],
@@ -50,9 +47,6 @@ impl Ground<'_> {
         let t = self.terrain;
         let half = (N / 2) as f32;
         let at = |i: usize, j: usize| vec2(origin[0] + (i as f32 - half) * step, origin[1] + (j as f32 - half) * step);
-        let (lo, hi) = (at(0, rows.start), at(N - 1, rows.end - 1));
-        let paint = t.landscape.as_ref().filter(|l| !l.layers.is_empty()).map(|l| l.brushwork(lo, hi));
-        let trails = t.landscape.as_ref().map(|_| t.trails_near(lo, hi, 4.));
         let fallback = TerrainWaterRef { terrain: t, water_y: self.water_y };
         let water = self.water.unwrap_or(&fallback);
         for j in rows {
@@ -63,17 +57,14 @@ impl Ground<'_> {
                 // A sample also says whether the cell that starts at it lies in a hole.
                 let open = t.hole(x + 0.5 * step, z + 0.5 * step);
                 out.heights.push(if open { y - OPEN_GROUND } else { y });
-                let q = |n: f32| (n.clamp(0., 1.) * 31.).round() as u32;
-                let pack = |w: [f32; 4]| (q(w[0]) | (q(w[1]) << 5) | (q(w[2]) << 10) | (q(w[3]) << 15)) as f32;
-                if let Some(paint) = &paint {
-                    out.paint.push(pack(paint.weights(p)));
-                }
-                if t.surfaces.is_none() && paint.is_none() {
+                if t.surfaces.is_none() {
                     continue;
                 }
+                let q = |n: f32| (n.clamp(0., 1.) * 31.).round() as u32;
+                let pack = |w: [f32; 4]| (q(w[0]) | (q(w[1]) << 5) | (q(w[2]) << 10) | (q(w[3]) << 15)) as f32;
                 // Region weights share the height index. Updating a material
                 // only replaces its mean albedo in the frame uniform.
-                let road = trails.as_ref().map_or_else(|| t.road(x, z), |near| world::terrain::road_distance(p, near));
+                let road = t.road(x, z);
                 let trail = 1. - world::terrain::smooth(0.05, 1.08, road * 0.79);
                 let sand = water.sand_fraction(x, z, y, world::terrain::noise(x * 0.09, z * 0.09));
                 let cliff = 1. - world::terrain::smooth(0.54, 0.92, t.normal(x, z).y);
@@ -85,7 +76,7 @@ impl Ground<'_> {
 }
 /// The buffer's parts that a finished square fills. `wide` is 0 or 1.
 fn parts(square: Square, wide: usize) -> impl Iterator<Item = Part> {
-    [square.heights, square.shares, square.paint]
+    [square.heights, square.shares]
         .into_iter()
         .enumerate()
         .filter(|(_, values)| !values.is_empty())
@@ -101,9 +92,6 @@ impl Relief {
         for part in parts(near, 0).chain(parts(wide, 1)) {
             all.resize(all.len().max(part.offset + CELLS), 0.);
             all[part.offset..part.offset + CELLS].copy_from_slice(&part.values);
-        }
-        if all.len() > 4 * CELLS {
-            all.extend([0.; COLOURS]);
         }
         (Self { near: [0.; 2], wide: [0.; 2], next: None }, all)
     }
@@ -147,28 +135,28 @@ mod tests {
     fn ground(terrain: &world::Terrain) -> Ground<'_> {
         Ground { terrain, water_y: 0., water: None }
     }
-    fn land(more: serde_json::Value) -> world::Terrain {
-        let mut land = serde_json::json!({"cells":256,"spacing":2.,"bands":[{"relief":8.,"wavelength":60.}]});
-        land.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        serde_json::from_value(serde_json::json!({"form":"flat","elevation":30,"landscape":land})).unwrap()
-    }
     #[test]
-    fn samples_mark_holes_and_keep_their_heights() {
-        let (_, whole) = Relief::new(ground(&land(serde_json::json!({}))));
-        let (_, cut) = Relief::new(ground(&land(serde_json::json!({"holes":[{"center":[24,16],"size":[8,8]}]}))));
-        let mut wide_open = 0;
-        for (i, (a, b)) in whole.iter().zip(&cut).take(2 * CELLS).enumerate() {
-            let (x, z) = ((i % CELLS % N) as i32 - 64, (i % CELLS / N) as i32 - 64);
-            let open = *b < -0.5 * OPEN_GROUND;
-            if i < CELLS {
-                assert_eq!(open, (20..28).contains(&x) && (12..20).contains(&z), "{x} {z}");
-            } else {
-                wide_open += u32::from(open);
-            }
-            assert!((a - b - if open { OPEN_GROUND } else { 0. }).abs() < 0.01, "{x} {z}: {a} {b}");
+    fn samples_record_terrain_heights_and_surface_shares() {
+        let hills: world::Terrain = serde_json::from_value(serde_json::json!({
+            "form": "hills", "elevation": 30, "relief": 8, "wavelength": 60
+        }))
+        .unwrap();
+        let (_, bare) = Relief::new(ground(&hills));
+        assert_eq!(bare.len(), 2 * CELLS);
+        for (i, &y) in bare.iter().take(CELLS).enumerate() {
+            let (x, z) = ((i % N) as f32 - 64., (i / N) as f32 - 64.);
+            assert!((y - hills.height(x, z)).abs() < 1e-4, "{x} {z}: {y}");
         }
-        // Cells of five metres whose middle lies in the hole.
-        assert!((1..=4).contains(&wide_open), "{wide_open}");
+        let mut painted = hills;
+        painted.surfaces = Some(
+            serde_json::from_value(serde_json::json!({
+                "ground": {"material": "grass", "meters": 4.0}
+            }))
+            .unwrap(),
+        );
+        let (_, with_shares) = Relief::new(ground(&painted));
+        assert_eq!(with_shares.len(), 4 * CELLS);
+        assert_eq!(&with_shares[..2 * CELLS], &bare[..]);
     }
     #[test]
     fn a_walk_moves_the_wide_square_over_several_frames_and_a_jump_at_once() {

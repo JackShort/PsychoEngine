@@ -305,7 +305,7 @@ fn source_revision(db: &Db, s: &Session, a: &Value) -> Result<(String, Project)>
 }
 pub(super) fn app(db: &Db, build: &str) -> Result<(PathBuf, Project, Vec<u8>, String)> {
     let dir = jobs::locate(db, build)?;
-    let proof = pack::verify(&dir)?;
+    let proof = pack::verify_originals(&dir)?;
     let files = project::local(&dir, &format!("app-{build}"))?;
     let p = project::cooked_world(&files)?;
     let bytes = fs::read(project::local(&files, "orders.psbc")?)?;

@@ -58,12 +58,16 @@ pub fn set_offsets(
     if gi == 0 || gi > state.max_groups {
         return Err((4, gi as u32));
     }
-    if first == 0 || count == 0 || first + count > state.max_members + 1 {
+    if first == 0
+        || count == 0
+        || first.saturating_add(count) > state.max_members.saturating_add(1)
+    {
         return Err((6, state.max_members as u32));
     }
     if points.len() < count {
         return Err((4, count as u32));
     }
+    state.ensure_group(gi);
     let min_sep = (2.0 * state.groups[gi].largest).max(0.001);
     let mut found: Vec<Option<usize>> = vec![None; count];
     let mut added = 0usize;
@@ -90,9 +94,9 @@ pub fn set_offsets(
             added += 1;
         }
     }
-    let max_offsets = state.max_members * 2;
+    let max_offsets = state.max_members.saturating_mul(2);
     if state.offsets.len() + added > max_offsets {
-        return Err((6, max_offsets as u32));
+        return Err((6, max_offsets.min(u32::MAX as usize) as u32));
     }
     for j in 0..count {
         let off = Offset {
@@ -112,15 +116,23 @@ pub fn set_offsets(
 
 fn assign(state: &mut CrowdsState, gi: usize) -> Ack {
     let g = state.groups[gi];
-    let cap = state.max_members + 1;
-    let mut seats = vec![ZERO; cap];
-    let mut roles = vec![0u32; cap];
-    let mut used = vec![false; cap];
+    let max_slot = state
+        .offsets
+        .iter()
+        .filter(|row| row.group == gi as u32)
+        .map(|row| row.slot as usize)
+        .max()
+        .unwrap_or(0)
+        .min(state.max_members);
+    let seat_cap = max_slot + 1;
+    let mut seats = vec![ZERO; seat_cap];
+    let mut roles = vec![0u32; seat_cap];
+    let mut used = vec![false; seat_cap];
     let mut count = 0usize;
     for row in &state.offsets {
         if row.group == gi as u32 {
             let j = row.slot as usize;
-            if j > 0 && j < cap {
+            if j > 0 && j < seat_cap {
                 roles[j] = row.role;
                 seats[j] = add(g.goal, local(row.point, g.heading));
                 used[j] = true;
@@ -135,7 +147,7 @@ fn assign(state: &mut CrowdsState, gi: usize) -> Ack {
     if available < g.count {
         return Err((9, available));
     }
-    let mut choices = vec![0u32; cap];
+    let mut choices = vec![0u32; state.members.len()];
     let mut changed = 0u32;
     for &id in &state.ids {
         let m = &state.members[id as usize];
@@ -210,6 +222,7 @@ pub fn edit_formation(
     if gi == 0 || gi > state.max_groups {
         return Err((4, gi as u32));
     }
+    state.ensure_group(gi);
     let dir = unit([facing[0], 0.0, facing[1]]);
     if length(dir) < 0.99 {
         return Err((4, gi as u32));
@@ -267,6 +280,7 @@ pub fn edit_gate(
     if gi == 0 || gi > state.max_groups {
         return Err((4, gi as u32));
     }
+    state.ensure_group(gi);
     let g = &mut state.groups[gi];
     g.gate = Gate {
         id: if enabled { id } else { 0 },
@@ -295,7 +309,7 @@ pub fn destination(state: &CrowdsState, id: usize) -> V {
 /// Derive one predecessor per gate lane when roster, gate, or order changes.
 /// Central columns alternate lanes across successive rows.
 pub fn schedule(state: &mut CrowdsState) {
-    let mut sorted: Vec<(u64, u32)> = Vec::with_capacity(state.ids.len());
+    let mut sorted: Vec<((u32, u32, u32, u32), u32)> = Vec::with_capacity(state.ids.len());
     for &id in &state.ids {
         let m = &mut state.members[id as usize];
         let g = &state.groups[m.group as usize];
@@ -322,9 +336,7 @@ pub fn schedule(state: &mut CrowdsState) {
         }
         let distance = (2 * col + 1).abs_diff(c);
         m.lane = lane;
-        let key = (((m.group as u64 * 4097 + lane as u64) * 4097 + row as u64) * 4097)
-            + distance as u64;
-        sorted.push((key, id));
+        sorted.push(((m.group, lane, row, distance), id));
     }
     sorted.sort_unstable();
     let mut last = 0usize;

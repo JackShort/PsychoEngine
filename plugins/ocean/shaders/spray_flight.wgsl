@@ -2,7 +2,7 @@
 // Linked with common.wgsl. Dispatch: [192, 1, 1], workgroup_size(64, 1, 1).
 
 @group(0) @binding(0) var<uniform> ocean: OceanUniform;
-@group(0) @binding(1) var<storage, read> sea: array<vec4f, 46>;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
 @group(0) @binding(2) var fftLong: texture_2d<f32>;
 @group(0) @binding(3) var fftMid: texture_2d<f32>;
 @group(0) @binding(4) var fftShort: texture_2d<f32>;
@@ -12,7 +12,7 @@
 @group(0) @binding(8) var wake: texture_2d<f32>;
 @group(0) @binding(9) var oClamp: sampler;
 @group(0) @binding(10) var<storage, read_write> counters: array<atomic<u32>, 64>;
-@group(0) @binding(11) var<storage, read_write> drops: array<SprayDrop, 12288>;
+@group(0) @binding(11) var<storage, read_write> drops: array<SprayDrop>;
 
 var<workgroup> readings: array<atomic<u32>, 13>;
 
@@ -55,8 +55,10 @@ fn sprayEnergy(v: vec3f) -> u32 {
 
 fn emitSpray(index: u32, source: u32, dt: f32) {
     if ((u32(sea[4].y) & (16u << source)) == 0u || dt <= 0.0) { return; }
-    let hulls = min(4u, u32(sea[5].x));
-    let rocks = min(8u, u32(sea[5].z));
+    let hulls = u32(sea[5].x);
+    let rocks = u32(sea[5].z);
+    let hull_off = u32(sea[6].x);
+    let rock_off = u32(sea[6].z);
     if ((source == 1u && rocks == 0u) || (source >= 2u && hulls == 0u)) { return; }
     if ((ocean.ids.w & 4u) != 0u && (index & 1u) != 0u) { return; }
 
@@ -86,13 +88,13 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
     if (source == 0u) {
         var focus = ocean.eye.xz;
         if (hulls > 0u) {
-            let vessel = sea[6u + 4u * (cluster % hulls)].xz;
+            let vessel = sea[hull_off + 4u * (cluster % hulls)].xz;
             if (distance(ocean.eye.xz, vessel) < 45.0) { focus = vessel; }
         }
         let angle = 6.2831853 * a;
         p = focus + (2.0 + 47.0 * b) * vec2f(cos(angle), sin(angle)) + scatter * 0.21;
     } else if (source == 1u) {
-        let rock = sea[30u + cluster % max(1u, rocks)];
+        let rock = sea[rock_off + cluster % max(1u, rocks)];
         if (rock.z <= 0.001) { return; }
         let angle = 6.2831853 * a + 0.14 * scatter.x;
         outward = vec2f(cos(angle), sin(angle));
@@ -102,7 +104,7 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
         let ratio = clamp(sqrt(max(0.0, relative)), 0.24, 1.15);
         p = rock.xy + outward * (ratio * rock.z + 0.025 + 0.11 * rand.z);
     } else {
-        let base = 6u + 4u * (cluster % max(1u, hulls));
+        let base = hull_off + 4u * (cluster % max(1u, hulls));
         let hull = sea[base];
         let motion = sea[base + 1u];
         let heading = sea[base + 2u];
@@ -245,7 +247,9 @@ fn cs_main(
     let source = u32(gid.x >= ocean.params.x) + u32(gid.x >= ocean.params.y) + u32(gid.x >= ocean.params.z);
     if (lane < 13u) { atomicStore(&readings[lane], 0u); }
     workgroupBarrier();
-    advanceSpray(gid.x, source);
+    if (gid.x < ocean.params.w) {
+        advanceSpray(gid.x, source);
+    }
     workgroupBarrier();
     if (lane < 13u) {
         let j = source * 16u + lane;

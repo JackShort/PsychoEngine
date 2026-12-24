@@ -29,11 +29,38 @@ pub(super) fn salt(plan: &Plan, ei: usize, seed: u32) -> u32 {
     hash(seed ^ if plan.members[ei] == 0 {plan.emitters[ei].key} else {plan.emitter_salts[ei]})
 }
 #[inline(always)]
+pub(super) fn shape_scale(e: &Emitter, instance: &Instance) -> f32 {
+    let base = if e.shape_scale == 0. && e.shape_scale_param == 0 {
+        1.
+    } else {
+        e.shape_scale
+    };
+    (base * instance.factor(e.shape_scale_param)).max(0.)
+}
+#[inline(always)]
 pub(super) fn shape(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -> Vec3 {
     match e.shape {
         0 => e.a,
-        1 => mix(e.a, e.b, random(seed, 0)),
-        2 => core::array::from_fn(|j| e.a[j] + (e.b[j] - e.a[j]) * random(seed, j as u32)),
+        1 => {
+            let p = mix(e.a, e.b, random(seed, 0));
+            let s = shape_scale(e, instance);
+            if s == 1. {
+                p
+            } else {
+                let center = scale(add(e.a, e.b), 0.5);
+                add(center, scale(sub(p, center), s))
+            }
+        }
+        2 => {
+            let p = core::array::from_fn(|j| e.a[j] + (e.b[j] - e.a[j]) * random(seed, j as u32));
+            let s = shape_scale(e, instance);
+            if s == 1. {
+                p
+            } else {
+                let center = scale(add(e.a, e.b), 0.5);
+                add(center, scale(sub(p, center), s))
+            }
+        }
         _ => complex(plan, ei, e, seed,instance),
     }
 }
@@ -42,16 +69,17 @@ fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -
     let u = random(seed, 0);
     let v = random(seed, 1);
     let w = random(seed, 2);
+    let sv = shape_scale(e, instance);
     match e.shape {
         3 => {
             let y = u * 2. - 1.;
             let r = root(1. - y * y);
             let (s, c) = sincos(TAU * v);
-            add(e.a, scale([c * r, y, s * r], cube_root(w) * e.radius))
+            add(e.a, scale([c * r, y, s * r], cube_root(w) * e.radius * sv))
         }
         4 => {
             let (s, c) = sincos(TAU * v);
-            add(e.a, scale([c, 0., s], e.radius * root(u)))
+            add(e.a, scale([c, 0., s], e.radius * sv * root(u)))
         }
         5 => {
             let (s, c) = sincos(TAU * v);
@@ -66,23 +94,24 @@ fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -
             let t = cube_root(w);
             add(
                 mix(e.a, e.b, t),
-                scale(add(scale(x, c), scale(y, s)), e.radius * t * root(u)),
+                scale(add(scale(x, c), scale(y, s)), e.radius * sv * t * root(u)),
             )
         }
         _ => {
             let pts = instance.shape_points(plan,ei,e);
             let last = pts.len() - 1;
-            if e.shape == 6 {
-                return path(pts, u * pts[last][3]);
-            }
-            if e.shape == 7 {
-                return xyz(*pts.iter().find(|p| u < p[3]).unwrap_or(&pts[last]));
-            }
-            let tri = pts
-                .chunks_exact(3)
-                .find(|a| u < a[0][3])
-                .unwrap_or(&pts[last - 2..]);
-            mix(xyz(tri[0]), mix(xyz(tri[1]), xyz(tri[2]), w), root(v))
+            let p = if e.shape == 6 {
+                path(pts, u * pts[last][3])
+            } else if e.shape == 7 {
+                xyz(*pts.iter().find(|p| u < p[3]).unwrap_or(&pts[last]))
+            } else {
+                let tri = pts
+                    .chunks_exact(3)
+                    .find(|a| u < a[0][3])
+                    .unwrap_or(&pts[last - 2..]);
+                mix(xyz(tri[0]), mix(xyz(tri[1]), xyz(tri[2]), w), root(v))
+            };
+            if sv == 1. { p } else { scale(p, sv) }
         }
     }
 }
@@ -90,12 +119,13 @@ fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -
 impl State {
     pub(super) fn enqueue(&mut self, event: Pending) {
         let stat = &mut self.emitters[event.target as usize];
-        if self.count >= EVENT_GROUPS as u32 {
+        let side = self.side as usize;
+        if self.pending[side].len() >= MAX_EVENT_GROUPS {
             inc(&mut stat.queue_dropped, event.count);
             return;
         }
-        self.pending[self.side as usize][self.count as usize] = event;
-        self.count += 1;
+        self.pending[side].push(event);
+        self.count = self.pending[side].len() as u32;
         inc(&mut stat.queued, event.count);
         inc(
             &mut self.instances[index(event.handle)].pending,
@@ -148,20 +178,20 @@ impl State {
     // prior event order, then authored emitter order and ascending instance slot.
     // Partition the bounded queue once. Do not rescan every event for every tier.
     pub(super) fn admit_by_priority(&mut self, p: &Plan, old:usize, prior:usize, credits:&mut u32){
-        let mut order=[0usize;INSTANCES];
-        let mut len=0usize;
+        let mut order=Vec::with_capacity(self.instances.len());
         for (ix,v) in self.instances.iter().enumerate(){
             if !v.active()||v.paused!=0{continue}
-            let mut pos=len;
+            let mut pos=order.len();
+            order.push(ix);
             while pos>0 && self.instances[order[pos-1]].quality.priority()<v.quality.priority(){
                 order[pos]=order[pos-1];
                 pos-=1;
             }
             order[pos]=ix;
-            len+=1;
         }
-        let mut first=[EVENT_GROUPS;256];
-        let mut next=[EVENT_GROUPS;EVENT_GROUPS];
+        let len=order.len();
+        let mut first=[usize::MAX;256];
+        let mut next=vec![usize::MAX;prior];
         for j in (0..prior).rev(){
             let event=&self.pending[old][j];
             if let Some(v)=self.inspect(event.handle).filter(|v|v.paused==0){
@@ -192,7 +222,7 @@ impl State {
         }
     }
     pub(super) fn emit(&mut self, p: &Plan, ei: usize, e: &Emitter, credits:&mut u32) {
-        for ix in 0..INSTANCES {
+        for ix in 0..self.instances.len() {
             let v = &self.instances[ix];
             if v.phase == PLAYING && v.paused == 0 && v.attachment_status == 0 && p.members[ei] == v.effect {
                 self.schedule(p, ei, e, ix, credits)
@@ -424,10 +454,27 @@ impl State {
             // births. The exponent bit keeps f32 transport normal. Generation
             // increments on reuse. Trail order comes from the packed rows.
             let old = self.particles[dst].id;
-            particle.id = if old == 0 {
-                0x0080_0000 | ((seed & 4095) << 11) | dst as u32
+            let cap = self.particles.len();
+            particle.id = if cap <= SLOTS {
+                if old == 0 {
+                    0x0080_0000 | ((seed & 4095) << 11) | dst as u32
+                } else {
+                    0x0080_0000 | ((old + 2048) & 0x007f_ffff)
+                }
             } else {
-                0x0080_0000 | ((old + 2048) & 0x007f_ffff)
+                let slot_bits = cap.next_power_of_two().trailing_zeros().min(23);
+                let step = 1u32 << slot_bits;
+                let mask = step - 1;
+                let raw = if old == 0 {
+                    ((seed.wrapping_shl(slot_bits)) & 0x3fff_ffff & !mask) | (dst as u32 & mask)
+                } else {
+                    old.wrapping_add(step) & 0x3fff_ffff
+                };
+                if (raw & 0x3f80_0000) == 0 {
+                    raw | 0x0080_0000
+                } else {
+                    raw
+                }
             };
             self.particles[dst] = particle;
             stats.live += 1;

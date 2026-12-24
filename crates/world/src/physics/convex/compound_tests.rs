@@ -93,11 +93,11 @@ fn limits_bad_members_and_invalid_snapshots_fail_atomically() {
     assert_eq!((max.vertices, max.triangles), (256, 496));
     assert_eq!(max.parts.last().unwrap().first_triangle, 372);
     dynamic(full).validate().unwrap();
-    joined((0..16).map(|i| dense(i, 8)).collect())
+    joined((0..24).map(|i| dense(i, 8)).collect())
         .validate()
         .unwrap();
-    let overflow = joined((0..13).map(|i| dense(i, 10)).collect());
-    assert!(overflow.validate().unwrap_err().contains("256 vertices"));
+    let overflow = joined((0..257).map(|i| dense(i, 32)).collect());
+    assert!(overflow.validate().unwrap_err().contains("1–256"));
     let mut w = free();
     body_at(&mut w, "gate", &dynamic(arch()), [1., 2., 3.]);
     let before = w.clone();
@@ -106,7 +106,7 @@ fn limits_bad_members_and_invalid_snapshots_fail_atomically() {
         joined(vec![Shape::Sphere { radius: 0.3 }]),
         joined(vec![arch()]),
         joined(vec![floor()]),
-        joined(vec![tetra(); 17]),
+        joined(vec![tetra(); compound::MAX_PARTS + 1]),
         joined(vec![tetra(), tetra()]),
         overflow,
     ] {

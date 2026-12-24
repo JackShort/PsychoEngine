@@ -2,9 +2,12 @@
 //! Storing the whole normalized argument tuple avoids lossy digest collisions
 //! and canonicalizes `-0.0` to `+0.0`.
 
+use crate::sets::PartSet;
+use crate::{PAYLOAD_WORDS, RANGE};
 use serde_json::Value;
 
-pub type Signature = [u32; 20];
+/// Fixed words, then the upper words of a group of more than 32 parts.
+pub type Signature = Vec<u32>;
 
 pub const METHOD_APPLY: u32 = 1;
 pub const METHOD_DETACH: u32 = 2;
@@ -50,6 +53,15 @@ pub fn arg_u32(args: &Value, key: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// A set of parts: an integer mask or an array of words, whatever the size of the assembly.
+/// Nothing at all is the empty set, as is a value of another kind. A bad word is an error.
+pub fn arg_set(args: &Value, key: &str) -> Result<PartSet, u32> {
+    match args.get(key) {
+        Some(words @ Value::Array(_)) => PartSet::from_json(words).ok_or(RANGE),
+        _ => Ok(arg_u32(args, key).into()),
+    }
+}
+
 pub fn arg_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -80,10 +92,17 @@ pub fn arg_vec3(args: &Value, key: &str) -> [f32; 3] {
 }
 
 pub fn signature(method: &str, args: &Value) -> Signature {
-    let mut words = [0u32; 20];
+    let mut words = vec![0u32; PAYLOAD_WORDS];
+    let group = arg_set(args, "group").unwrap_or_default();
+    if matches!(
+        method,
+        "apply" | "detach" | "anchor" | "restore" | "impulse"
+    ) {
+        words[0] = group.words()[0];
+        words.extend_from_slice(group.upper_words());
+    }
     match method {
         "apply" => {
-            words[0] = arg_u32(args, "group");
             words[1] = arg_u32(args, "bond");
             words[2..5].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
             words[5..8].copy_from_slice(&vec3_bits(arg_vec3(args, "extent")));
@@ -98,22 +117,16 @@ pub fn signature(method: &str, args: &Value) -> Signature {
             words[16] = arg_u32(args, "duration");
         }
         "detach" => {
-            words[0] = arg_u32(args, "group");
             words[1] = arg_u32(args, "bond");
             words[2] = arg_u32(args, "cause");
         }
         "anchor" => {
-            words[0] = arg_u32(args, "group");
             words[1] = u32::from(arg_bool(args, "release"));
         }
         "connect" => {
             words[0] = arg_u32(args, "bond");
         }
-        "restore" => {
-            words[0] = arg_u32(args, "group");
-        }
         "impulse" => {
-            words[0] = arg_u32(args, "group");
             words[1..4].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
             words[4..7].copy_from_slice(&vec3_bits(arg_vec3(args, "vector")));
         }

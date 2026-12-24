@@ -6,7 +6,7 @@
 @group(0) @binding(2) var fftMid: texture_2d<f32>;
 @group(0) @binding(3) var fftShort: texture_2d<f32>;
 @group(0) @binding(4) var oRepeat: sampler;
-@group(0) @binding(5) var<storage, read> sea: array<vec4f, 46>;
+@group(0) @binding(5) var<storage, read> sea: array<vec4f>;
 @group(0) @binding(6) var coastBase: texture_2d<f32>;
 @group(0) @binding(7) var coast: texture_2d<f32>;
 @group(0) @binding(8) var wake: texture_2d<f32>;
@@ -57,9 +57,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var clearance = 2.0;
     var shade = 0.0;
     if (sea[5].x > 0.0 && depth > -0.05) {
-        let hull_count = min(4u, u32(sea[5].x));
+        let hull_count = u32(sea[5].x);
+        let hull_off = u32(sea[6].x);
         for (var i = 0u; i < hull_count; i++) {
-            let base = 6u + 4u * i;
+            let base = hull_off + 4u * i;
             let hull = sea[base];
             let velocity = sea[base + 1u];
             let force = clamp(sea[base + 3u].w, 0.0, 3.0);

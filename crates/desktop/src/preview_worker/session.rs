@@ -332,12 +332,7 @@ fn strip_dynamic_world(world: &Value) -> Value {
         }
         if let Some(terrain) = game.get_mut("terrain").and_then(Value::as_object_mut) {
             // Surface material bindings are tracked by the `materials` fingerprint.
-            let surfaces = terrain.remove("surfaces");
-            // The renderer grows a landscape's plants itself, so no cooked
-            // file changes with them.
-            if terrain.get("landscape").is_some_and(|v| !v.is_null()) {
-                terrain.insert("cover".into(), surfaces.map_or(Value::Null, |v| v["cover"].clone()));
-            }
+            terrain.remove("surfaces");
         }
         if let Some(play) = game.get_mut("play").and_then(Value::as_object_mut) {
             play.remove("state");
@@ -767,6 +762,7 @@ impl Active {
 /// Persistent warm GPU session owned by the dedicated GPU worker thread.
 pub struct PreviewSession {
     active: Option<Active>,
+    terrain_erode: Option<super::terrain_erode::TerrainErodeContext>,
 }
 
 impl Default for PreviewSession {
@@ -777,11 +773,30 @@ impl Default for PreviewSession {
 
 impl PreviewSession {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            terrain_erode: None,
+        }
     }
 
     pub(super) fn active_mut(&mut self) -> Option<&mut Active> {
         self.active.as_mut()
+    }
+
+    fn handle_terrain_erode(
+        &mut self,
+        req: &Value,
+        cancelled: &AtomicBool,
+        progress: &ProgressTracker,
+    ) -> Res<Value> {
+        if self.terrain_erode.is_none() {
+            self.terrain_erode = Some(super::terrain_erode::TerrainErodeContext::new_headless()?);
+        }
+        let ctx = self
+            .terrain_erode
+            .as_ref()
+            .expect("terrain erode context initialized");
+        ctx.handle_request(req, cancelled, progress)
     }
 
     pub fn handle_request(
@@ -792,6 +807,9 @@ impl PreviewSession {
     ) -> Res<Value> {
         if req["mode"].as_str() == Some("diagnose") {
             return super::diagnose::handle(self, req, cancelled, progress);
+        }
+        if req["mode"].as_str() == Some("terrain_erode") {
+            return self.handle_terrain_erode(req, cancelled, progress);
         }
         let width = req["width"].as_u64().ok_or("Missing width")? as u32;
         let height = req["height"].as_u64().ok_or("Missing height")? as u32;
@@ -2726,16 +2744,16 @@ mod tests {
             ]}
         });
         assert_eq!(strip_dynamic_world(&a), strip_dynamic_world(&b));
-        // A landscape and the plants on it change it too -> Scene tier
-        let mut land = a.clone();
-        land["game"]["terrain"]["landscape"] = json!({"cells": 64});
-        assert_ne!(strip_dynamic_world(&a), strip_dynamic_world(&land));
-        let mut ground = land.clone();
+        // Terrain shape and relief changes alter structural world hash -> Scene tier,
+        // while terrain.surfaces (ground/cover material bindings) stay on the materials tier.
+        let mut hills = a.clone();
+        hills["game"]["terrain"]["form"] = json!("hills");
+        hills["game"]["terrain"]["relief"] = json!(4.0);
+        assert_ne!(strip_dynamic_world(&a), strip_dynamic_world(&hills));
+        let mut ground = hills.clone();
         ground["game"]["terrain"]["surfaces"]["ground"] = json!("stone");
-        assert_eq!(strip_dynamic_world(&land), strip_dynamic_world(&ground));
-        let mut plants = land.clone();
-        plants["game"]["terrain"]["surfaces"]["cover"] = json!([{"material": "blades", "density": 2}]);
-        assert_ne!(strip_dynamic_world(&land), strip_dynamic_world(&plants));
+        ground["game"]["terrain"]["surfaces"]["cover"] = json!([{"material": "blades", "density": 2}]);
+        assert_eq!(strip_dynamic_world(&hills), strip_dynamic_world(&ground));
         // Static entity transform changes structural world hash -> Scene tier
         let mut c = b.clone();
         c["scene"]["entities"][2]["components"]["Transform"]["translation"] = json!([1, 2, 3]);

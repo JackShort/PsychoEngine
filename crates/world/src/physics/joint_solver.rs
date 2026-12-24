@@ -378,6 +378,7 @@ impl JointWorkspace {
     }
 
     /// Rebuild rows for every joint state in `states` for the current substep.
+    #[allow(dead_code)]
     pub fn build_substep(
         &mut self,
         joints: &[Joint],
@@ -387,9 +388,21 @@ impl JointWorkspace {
         dt: f64,
         is_first_substep: bool,
     ) {
+        self.build_substep_with(|idx| &joints[idx as usize], states, bodies, h, dt, is_first_substep);
+    }
+
+    pub fn build_substep_with<'a>(
+        &mut self,
+        joint_at: impl Fn(u32) -> &'a Joint,
+        states: &mut [JointState],
+        bodies: &[SolverBody],
+        h: f64,
+        dt: f64,
+        is_first_substep: bool,
+    ) {
         self.rows.clear();
         for state in states.iter_mut() {
-            let joint = &joints[state.joint_index as usize];
+            let joint = joint_at(state.joint_index);
             let a = &bodies[state.pair.0 as usize];
             let b = &bodies[state.pair.1 as usize];
             build_substep_rows(joint, state, a, b, h, dt, is_first_substep, &mut self.rows);

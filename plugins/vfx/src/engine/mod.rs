@@ -47,12 +47,29 @@ use math::*;
 pub use validate::valid;
 
 pub const DT: f32 = 1. / 60.;
-pub const INSTANCES: usize = 16;
+/// Maximum simultaneous active VFX instances (`0..=255`, packed in 8 bits of GPU `flags` and handle low byte).
+pub const INSTANCES: usize = 256;
+/// Legacy default event-group queue size (the active queue grows dynamically up to `MAX_EVENT_GROUPS`).
 pub const EVENT_GROUPS: usize = 256;
+/// Overflow-safe upper ceiling on queued event groups per tick.
+pub const MAX_EVENT_GROUPS: usize = world::budgets::SAFE_MAX_COUNT;
+/// Baseline receipt ring capacity before growing dynamically for additional queued bursts.
 pub const REQUESTS: usize = 256;
+/// Overflow-safe upper ceiling on tracked request receipts.
+pub const MAX_REQUESTS: usize = world::budgets::SAFE_MAX_COUNT;
+/// Legacy default per-tick birth budget (actual budget scales dynamically with `birth_budget(plan)`).
 pub const BIRTH_BUDGET: u32 = SLOTS as u32;
-/// Shared in the existing admission order. Ordinary shapes cost no credits.
-pub const SPAWN_CREDITS: u32 = 1024;
+/// Base shared spawn-program credits per tick. Scales further with large slot pools via `spawn_credits(plan)`.
+/// Ordinary shapes cost no credits.
+pub const SPAWN_CREDITS: u32 = 65_536;
+/// Per-tick birth budget for `plan`: at least `plan.total_slots()` (and at least legacy `SLOTS`).
+pub fn birth_budget(plan: &Plan) -> u32 {
+    plan.total_slots().max(SLOTS as u32)
+}
+/// Per-tick shared spawn-program credit budget for `plan`.
+pub fn spawn_credits(plan: &Plan) -> u32 {
+    SPAWN_CREDITS.max(plan.total_slots().saturating_mul(32))
+}
 pub fn spawn_charge(plan: &Plan, e:&Emitter) -> u32 {
     e.modules[..e.module_count as usize].iter().rev()
         .take_while(|step| plan::op::initializer(step.op))
@@ -139,6 +156,48 @@ pub struct Stats {
     pub last_child: Vec3,
     pub last_contact_tick: u32,
     pub last_child_tick: u32,
+}
+impl Stats {
+    const ZERO: Self = Self {
+        requested: 0,
+        admitted: 0,
+        dropped: 0,
+        queue_dropped: 0,
+        deaths: 0,
+        contacts: 0,
+        first_contacts: 0,
+        child_births: 0,
+        live: 0,
+        peak: 0,
+        bounds_min: [0.; 3],
+        bounds_max: [0.; 3],
+        min_life: 0.,
+        max_life: 0.,
+        opacity: 0.,
+        rise: 0.,
+        spread: 0.,
+        min_width: 0.,
+        max_width: 0.,
+        recycled: 0,
+        queued: 0,
+        delivered: 0,
+        birth_limited: 0,
+        quality_dropped: 0,
+        missing_attachments: 0,
+        surface_misses: 0,
+        field_misses: 0,
+        custom_errors: 0,
+        invalid_particles: 0,
+        zero_opacity: 0,
+        last_event_tick: 0,
+        last_delivery_tick: 0,
+        last_parent: 0,
+        last_contact: [0.; 3],
+        last_normal: [0.; 3],
+        last_child: [0.; 3],
+        last_contact_tick: 0,
+        last_child_tick: 0,
+    };
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -312,6 +371,8 @@ pub struct Particle {
     pub stretch: f32,
     pub handle: u32,
     pub flags: u32,
+    /// Native light publication rank (`1..=LAMP_CAPACITY`) or suppression status (`> LAMP_CAPACITY`).
+    pub light_status: u32,
     pub ticks: u32,
     pub born: u32,
     pub ordinal: u32,
@@ -339,7 +400,6 @@ struct Pending {
     flags: u32,
 }
 #[derive(Clone)]
-#[repr(C)]
 pub struct State {
     pub tick: u32,
     pub fault: u32,
@@ -349,21 +409,25 @@ pub struct State {
     budget: u32,
     lookup_budget: u32,
     next_receipt: u32,
-    receipts: [Receipt; REQUESTS],
-    instances: [Instance; INSTANCES],
+    receipts: Vec<Receipt>,
+    instances: Vec<Instance>,
     emitters: [Stats; EMITTERS],
     heads: [u32; EMITTERS],
     side: u32,
     count: u32,
-    pending: [[Pending; EVENT_GROUPS]; 2],
-    particles: [Particle; SLOTS],
+    pending: [Vec<Pending>; 2],
+    particles: Vec<Particle>,
     pub scene_casts: [[u32; 2]; EMITTERS],
     /// How far the origin of a streamed world has moved since the level opened.
     /// Places written in the plan are those of the opening level, so add it to them.
     pub(crate) frame: Vec3,
 }
+impl Default for State {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 pub const STATE_BYTES: usize = core::mem::size_of::<State>();
-const _: () = assert!(STATE_BYTES <= 512 * 1024);
 
 fn index(handle: u32) -> usize {
     ((handle.wrapping_sub(1)) & 255) as usize
@@ -388,9 +452,41 @@ pub fn param(plan: &Plan, key: u32) -> Option<usize> {
 }
 
 impl State {
-    /// Only 32-bit scalar arrays are present. There are no transient pointers
-    /// or host-owned allocations in this checkpoint. Zero is the empty state.
-    pub const EMPTY: Self = unsafe { core::mem::zeroed() };
+    /// Empty simulation state with zero heap allocations until instances or slots are needed.
+    pub const EMPTY: Self = Self {
+        tick: 0,
+        fault: 0,
+        started: 0,
+        generation: 0,
+        serial: 0,
+        budget: 0,
+        lookup_budget: 0,
+        next_receipt: 0,
+        receipts: Vec::new(),
+        instances: Vec::new(),
+        emitters: [Stats::ZERO; EMITTERS],
+        heads: [0; EMITTERS],
+        side: 0,
+        count: 0,
+        pending: [Vec::new(), Vec::new()],
+        particles: Vec::new(),
+        scene_casts: [[0; 2]; EMITTERS],
+        frame: [0.; 3],
+    };
+    /// Ensure the particle pool has at least `slots` addressable cells.
+    pub fn ensure_slots(&mut self, slots: usize) {
+        if self.particles.len() < slots {
+            self.particles.resize(slots, Particle::default());
+        }
+    }
+    /// Current allocated particle pool capacity.
+    pub fn slot_capacity(&self) -> usize {
+        self.particles.len()
+    }
+    /// Current allocated instance table length.
+    pub fn instance_len(&self) -> usize {
+        self.instances.len()
+    }
     pub fn stats(&self, emitter: usize) -> Stats {
         self.emitters.get(emitter).copied().unwrap_or_default()
     }
@@ -436,8 +532,10 @@ impl State {
                 shift(&mut s.last_child)
             }
         }
-        for event in self.pending.as_flattened_mut() {
-            shift(&mut event.point)
+        for queue in &mut self.pending {
+            for event in queue {
+                shift(&mut event.point)
+            }
         }
         for a in &mut self.particles {
             shift(&mut a.body.position);
@@ -483,14 +581,16 @@ impl State {
             self.fault = 1;
             return;
         }
+        self.ensure_slots(plan.total_slots() as usize);
         self.started = 1;
         self.tick = tick;
-        self.budget = BIRTH_BUDGET;
-        self.lookup_budget = 8192;
+        self.budget = birth_budget(plan);
+        self.lookup_budget = self.budget.saturating_mul(4).max(8192);
         self.prepare(plan, env);
         let old = self.side as usize;
-        let prior = self.count as usize;
+        let prior = self.pending[old].len();
         self.side = 1 - self.side;
+        self.pending[self.side as usize].clear();
         self.count = 0;
         for s in &mut self.emitters {
             s.queued = 0
@@ -508,7 +608,7 @@ impl State {
                 self.advance(plan, ei, e, env)
             }
         }
-        let mut credits = SPAWN_CREDITS;
+        let mut credits = spawn_credits(plan);
         if self.instances.iter().any(|v|v.active()&&v.quality.priority()!=0){
             self.admit_by_priority(plan,old,prior,&mut credits);
         }else{
@@ -522,19 +622,10 @@ impl State {
                 self.emit(plan, ei, e, &mut credits);
             }
         }
+        self.pending[old].clear();
         self.finish(plan);
         if plan.has_lights() {
             self.select_lights(plan);
         }
     }
-}
-/// Regression helper for the pre-library single-effect ABI. Always remove
-/// just one zero effect key from each instance, never other state fields.
-#[cfg(test)]
-pub fn pre_library_offsets() -> [usize; INSTANCES] {
-    core::array::from_fn(|i| {
-        core::mem::offset_of!(State, instances)
-            + i * core::mem::size_of::<Instance>()
-            + core::mem::offset_of!(Instance, effect)
-    })
 }

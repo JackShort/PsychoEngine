@@ -4,14 +4,14 @@
 //! `sample`, `sampleBatch`, `volume`, `inspect`, `profile`, `contact`,
 //! `visibility`, `flux`, `slice`, and `fieldAt`.
 
-use crate::detail::{self, PARTICLES as DETAIL_PARTICLES};
+use crate::detail;
 use crate::edit::{arg_bool, arg_id, arg_optional_id, arg_u32, arg_vec3};
 use crate::math::{
     IDENTITY_Q, V, ZERO, add, cross, dot, len, mul, pack, rot, sat, sub, transmission, unit,
 };
 use crate::schema::{
-    CH_DEPTH, CH_FLOW, CH_POINT, GPU_FLOW_BYTES, GPU_LIGHT_BYTES, MODE_VISUAL, MaterialProps,
-    SOLVER_FLIP2D, SOLVER_SHALLOW, solver_channels,
+    CH_DEPTH, CH_FLOW, CH_POINT, GPU_FLOW_ROWS_PER_SLOT, GPU_LIGHT_BYTES, GPU_SLOTS, MODE_VISUAL,
+    MaterialProps, SOLVER_FLIP2D, SOLVER_SHALLOW, solver_channels,
 };
 use crate::sim::FluidsState;
 use crate::solve::{Boundary, Diagnostics, Domain, FluidRegion, Ledger, Sensor, Source};
@@ -134,9 +134,13 @@ fn head_map(a: &Domain, state_tick: u32) -> Map<String, Value> {
 }
 
 impl FluidsState {
+    pub fn coarse_flow_bytes(&self) -> u32 {
+        (self.gpu_flow.len().max(GPU_SLOTS) * GPU_FLOW_ROWS_PER_SLOT * 16) as u32
+    }
+
     pub fn published_bytes(&self) -> u32 {
         let detail_bytes = if self.has_detail() { detail::BYTES } else { 0 };
-        GPU_FLOW_BYTES + GPU_LIGHT_BYTES + detail_bytes
+        self.coarse_flow_bytes() + GPU_LIGHT_BYTES + detail_bytes
     }
 
     pub fn estimated_state_bytes(&self) -> u32 {
@@ -190,7 +194,7 @@ impl FluidsState {
             "available": solver_channels(solver),
             "stateBytes": self.estimated_state_bytes(),
             "channelBytes": self.published_bytes(),
-            "fieldBytes": GPU_FLOW_BYTES,
+            "fieldBytes": self.coarse_flow_bytes(),
             "lightBytes": GPU_LIGHT_BYTES,
         })
     }
@@ -230,7 +234,7 @@ impl FluidsState {
                 a.size[2] / cells[2].max(1.0),
             ];
             let particles = if liquid {
-                DETAIL_PARTICLES[q] / d.share.max(1)
+                d.particles_for(q) / d.share.max(1)
             } else {
                 0
             };
@@ -246,6 +250,7 @@ impl FluidsState {
             "liquid": liquid,
             "generation": d.generation,
             "share": if d.on() { d.share } else { 0 },
+            "bricks": if d.on() { d.bricks_for(0) / d.share.max(1) } else { 0 },
             "cells": cells,
             "cellSize": cell_size,
             "particles": particles,
@@ -691,7 +696,7 @@ impl FluidsState {
         m.insert("steps".into(), json!(stats.steps));
         m.insert("stateBytes".into(), json!(self.estimated_state_bytes()));
         m.insert("channelBytes".into(), json!(self.published_bytes()));
-        m.insert("fieldBytes".into(), json!(GPU_FLOW_BYTES));
+        m.insert("fieldBytes".into(), json!(self.coarse_flow_bytes()));
         m.insert("lightBytes".into(), json!(GPU_LIGHT_BYTES));
         m.insert("missingBody".into(), json!(stats.missing));
         m.insert(

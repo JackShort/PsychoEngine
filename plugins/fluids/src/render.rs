@@ -17,7 +17,10 @@
 
 use crate::FluidsPlugin;
 use crate::detail::{self, DetailPackets};
-use crate::schema::{FluidsConfig, GPU_FLOW_BYTES, GPU_SLOTS, project_uses_fluids};
+use crate::schema::{
+    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, FluidsConfig, GPU_FLOW_ROWS_PER_SLOT,
+    GPU_SLOTS, project_uses_fluids,
+};
 use crate::sim::FluidsState;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
@@ -37,8 +40,32 @@ const SLOT_RELAX_THREE: u32 = 2; // params = [0, 3, 0, 0]
 const SLOT_RELAX_FOUR: u32 = 3; // params = [1, 1, 0, 0]
 
 const POOL_CELLS: u64 = 64 * 64 * 64;
-const DETAIL_PARTICLES: u64 = 131_072;
-const DETAIL_BRICKS: u64 = 512;
+
+fn coarse_fields_extent(slots: u32, max_dim: u32) -> [u32; 2] {
+    let max_rows = (max_dim / 512).max(2);
+    let rows = slots.clamp(2, max_rows);
+    let cols = slots.div_ceil(rows).max(1);
+    [cols * 512, rows * 512]
+}
+
+fn coarse_window_extent(slots: u32, max_dim: u32) -> [u32; 2] {
+    let max_rows = (max_dim / 288).max(2);
+    let rows = slots.clamp(2, max_rows);
+    let cols = slots.div_ceil(rows).max(1);
+    [cols * 512, rows * 288]
+}
+
+fn max_coarse_slots(device: &wgpu::Device) -> u32 {
+    let lim = device.limits();
+    let max_dim = lim.max_texture_dimension_2d.max(1024);
+    let by_fields = (max_dim / 512).saturating_mul(max_dim / 512);
+    let by_window = (max_dim / 512).saturating_mul(max_dim / 288);
+    let by_buf = (lim.max_storage_buffer_binding_size as u64 / (POOL_CELLS * 4)) as u32;
+    by_fields
+        .min(by_window)
+        .min(by_buf.max(GPU_SLOTS as u32))
+        .max(GPU_SLOTS as u32)
+}
 
 /// 48-byte plugin uniform matching `FluidsUniform` in `shaders/uniform.wgsl`.
 #[repr(C)]
@@ -631,11 +658,13 @@ fn create_linked_render(
 // ============================================================================
 
 struct CoarseGpu {
+    slots: u32,
     uniform: wgpu::Buffer,
     flow: wgpu::Buffer,
-    _kernels: wgpu::Buffer,
-    _diagnostics: wgpu::Buffer,
+    kernels: wgpu::Buffer,
+    diagnostics: wgpu::Buffer,
     _fields: wgpu::Texture,
+    fields_view: wgpu::TextureView,
     _lit: wgpu::Texture,
     lit_view: wgpu::TextureView,
     _radiance: wgpu::Texture,
@@ -646,13 +675,17 @@ struct CoarseGpu {
     scattering_view: wgpu::TextureView,
     clamp_sampler: wgpu::Sampler,
 
+    clear_bgl: wgpu::BindGroupLayout,
     clear_mass_pipe: wgpu::ComputePipeline,
     clear_mass_bg: wgpu::BindGroup,
     splat_pipe: wgpu::ComputePipeline,
+    reconstruct_bgl: wgpu::BindGroupLayout,
     reconstruct_pipe: wgpu::ComputePipeline,
     reconstruct_bg: wgpu::BindGroup,
+    illuminate_bgl: wgpu::BindGroupLayout,
     illuminate_pipe: wgpu::ComputePipeline,
     illuminate_bg: wgpu::BindGroup,
+    survey_bgl: wgpu::BindGroupLayout,
     survey_pipe: wgpu::ComputePipeline,
     survey_bg: wgpu::BindGroup,
 
@@ -663,6 +696,7 @@ struct CoarseGpu {
     glints_pipe: wgpu::RenderPipeline,
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_bg: wgpu::BindGroup,
+    spray_bgl: wgpu::BindGroupLayout,
     spray_pipe: wgpu::RenderPipeline,
     spray_bg: wgpu::BindGroup,
 }
@@ -672,6 +706,8 @@ impl CoarseGpu {
         let d = gpu.device;
         let cs = wgpu::ShaderStages::COMPUTE;
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let slots = GPU_SLOTS as u32;
+        let max_dim = d.limits().max_texture_dimension_2d.max(1024);
 
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-fluids.uniform"),
@@ -682,27 +718,30 @@ impl CoarseGpu {
         let flow = create_storage_buf(
             d,
             "pe-fluids.flow",
-            u64::from(GPU_FLOW_BYTES),
+            u64::from(slots) * (GPU_FLOW_ROWS_PER_SLOT * 16) as u64,
             wgpu::BufferUsages::COPY_DST,
         );
         let kernels = create_storage_buf(
             d,
             "pe-fluids.kernels",
-            2 * POOL_CELLS * 4,
+            u64::from(slots) * POOL_CELLS * 4,
             wgpu::BufferUsages::empty(),
         );
         let diagnostics = create_storage_buf(
             d,
             "pe-fluids.diagnostics",
-            16 * 16 * 2,
+            u64::from(slots) * 16 * 16,
             wgpu::BufferUsages::COPY_SRC,
         );
 
-        let (fields, fields_view) = create_rw_tex(d, "pe-fluids.fields", 512, 1024);
-        let (lit, lit_view) = create_rw_tex(d, "pe-fluids.lit", 512, 1024);
-        let (radiance, radiance_view) = create_rw_tex(d, "pe-fluids.radiance", 512, 576);
-        let (ranges, ranges_view) = create_rw_tex(d, "pe-fluids.ranges", 512, 576);
-        let (scattering, scattering_view) = create_rw_tex(d, "pe-fluids.scattering", 512, 576);
+        let f_ext = coarse_fields_extent(slots, max_dim);
+        let w_ext = coarse_window_extent(slots, max_dim);
+        let (fields, fields_view) = create_rw_tex(d, "pe-fluids.fields", f_ext[0], f_ext[1]);
+        let (lit, lit_view) = create_rw_tex(d, "pe-fluids.lit", f_ext[0], f_ext[1]);
+        let (radiance, radiance_view) = create_rw_tex(d, "pe-fluids.radiance", w_ext[0], w_ext[1]);
+        let (ranges, ranges_view) = create_rw_tex(d, "pe-fluids.ranges", w_ext[0], w_ext[1]);
+        let (scattering, scattering_view) =
+            create_rw_tex(d, "pe-fluids.scattering", w_ext[0], w_ext[1]);
 
         let clamp_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pe-fluids.linearClamp"),
@@ -951,11 +990,13 @@ impl CoarseGpu {
         });
 
         Self {
+            slots,
             uniform,
             flow,
-            _kernels: kernels,
-            _diagnostics: diagnostics,
+            kernels,
+            diagnostics,
             _fields: fields,
+            fields_view,
             _lit: lit,
             lit_view,
             _radiance: radiance,
@@ -965,13 +1006,17 @@ impl CoarseGpu {
             _scattering: scattering,
             scattering_view,
             clamp_sampler,
+            clear_bgl,
             clear_mass_pipe,
             clear_mass_bg,
             splat_pipe,
+            reconstruct_bgl,
             reconstruct_pipe,
             reconstruct_bg,
+            illuminate_bgl,
             illuminate_pipe,
             illuminate_bg,
+            survey_bgl,
             survey_pipe,
             survey_bg,
             integrate_pipe,
@@ -981,9 +1026,109 @@ impl CoarseGpu {
             glints_pipe,
             resolve_bgl,
             resolve_bg,
+            spray_bgl,
             spray_pipe,
             spray_bg,
         }
+    }
+
+    fn ensure_slots(
+        &mut self,
+        d: &wgpu::Device,
+        scene_copy_view: &wgpu::TextureView,
+        wanted: u32,
+    ) -> bool {
+        let target = wanted.clamp(GPU_SLOTS as u32, max_coarse_slots(d));
+        if target <= self.slots {
+            return false;
+        }
+        let max_dim = d.limits().max_texture_dimension_2d.max(1024);
+        self.slots = target;
+        self.flow = create_storage_buf(
+            d,
+            "pe-fluids.flow",
+            u64::from(target) * (GPU_FLOW_ROWS_PER_SLOT * 16) as u64,
+            wgpu::BufferUsages::COPY_DST,
+        );
+        self.kernels = create_storage_buf(
+            d,
+            "pe-fluids.kernels",
+            u64::from(target) * POOL_CELLS * 4,
+            wgpu::BufferUsages::empty(),
+        );
+        self.diagnostics = create_storage_buf(
+            d,
+            "pe-fluids.diagnostics",
+            u64::from(target) * 16 * 16,
+            wgpu::BufferUsages::COPY_SRC,
+        );
+        let f_ext = coarse_fields_extent(target, max_dim);
+        let w_ext = coarse_window_extent(target, max_dim);
+        let (fields, fields_view) = create_rw_tex(d, "pe-fluids.fields", f_ext[0], f_ext[1]);
+        let (lit, lit_view) = create_rw_tex(d, "pe-fluids.lit", f_ext[0], f_ext[1]);
+        let (radiance, radiance_view) = create_rw_tex(d, "pe-fluids.radiance", w_ext[0], w_ext[1]);
+        let (ranges, ranges_view) = create_rw_tex(d, "pe-fluids.ranges", w_ext[0], w_ext[1]);
+        let (scattering, scattering_view) =
+            create_rw_tex(d, "pe-fluids.scattering", w_ext[0], w_ext[1]);
+        self._fields = fields;
+        self.fields_view = fields_view;
+        self._lit = lit;
+        self.lit_view = lit_view;
+        self._radiance = radiance;
+        self.radiance_view = radiance_view;
+        self._ranges = ranges;
+        self.ranges_view = ranges_view;
+        self._scattering = scattering;
+        self.scattering_view = scattering_view;
+
+        self.clear_mass_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.clearMass.bg"),
+            layout: &self.clear_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.flow),
+                bg_buf(2, &self.kernels),
+            ],
+        });
+        self.reconstruct_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.reconstruct.bg"),
+            layout: &self.reconstruct_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.flow),
+                bg_tex(2, &self.fields_view),
+                bg_buf(3, &self.kernels),
+            ],
+        });
+        self.illuminate_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.illuminate.bg"),
+            layout: &self.illuminate_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.flow),
+                bg_tex(2, &self.fields_view),
+                bg_sam(3, &self.clamp_sampler),
+                bg_tex(4, &self.lit_view),
+            ],
+        });
+        self.survey_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.survey.bg"),
+            layout: &self.survey_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &self.uniform),
+                bg_buf(1, &self.flow),
+                bg_tex(2, &self.lit_view),
+                bg_sam(3, &self.clamp_sampler),
+                bg_buf(4, &self.diagnostics),
+            ],
+        });
+        self.spray_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.spray.bg"),
+            layout: &self.spray_bgl,
+            entries: &[bg_uniform_dyn(0, &self.uniform), bg_buf(1, &self.flow)],
+        });
+        self.rebuild_scene_bgs(d, scene_copy_view);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1077,21 +1222,24 @@ impl CoarseGpu {
 // ============================================================================
 
 struct DetailGpu {
+    bricks: u32,
+    particles: u32,
     spec: wgpu::Buffer,
     ground: wgpu::Buffer,
     ctl: wgpu::Buffer,
-    _tally: wgpu::Buffer,
+    tally: wgpu::Buffer,
     _cells: wgpu::Buffer,
-    _bodies: wgpu::Buffer,
+    bodies: wgpu::Buffer,
     _fine: wgpu::Buffer,
     _press: wgpu::Buffer,
     _rhs: wgpu::Buffer,
     _mask: wgpu::Buffer,
-    _bricks: wgpu::Buffer,
+    bricks_buf: wgpu::Buffer,
 
     _va: wgpu::Texture,
     va_view: wgpu::TextureView,
     _vb: wgpu::Texture,
+    vb_view: wgpu::TextureView,
     _vc: wgpu::Texture,
     _sa: wgpu::Texture,
     sa_view: wgpu::TextureView,
@@ -1106,8 +1254,10 @@ struct DetailGpu {
     _sunmap: wgpu::Texture,
     sunmap_view: wgpu::TextureView,
 
+    setup_bgl: wgpu::BindGroupLayout,
     setup_pipe: wgpu::ComputePipeline,
     setup_bg: wgpu::BindGroup,
+    gas_advect_bgl: wgpu::BindGroupLayout,
     gas_advect_pipe: wgpu::ComputePipeline,
     gas_advect_bg: wgpu::BindGroup,
     gas_force_pipe: wgpu::ComputePipeline,
@@ -1128,6 +1278,7 @@ struct DetailGpu {
     lift_bg: wgpu::BindGroup,
     project_pipe: wgpu::ComputePipeline,
     project_bg: wgpu::BindGroup,
+    move_bgl: wgpu::BindGroupLayout,
     move_pipe: wgpu::ComputePipeline,
     move_bg: wgpu::BindGroup,
     spread_pipe: wgpu::ComputePipeline,
@@ -1135,6 +1286,7 @@ struct DetailGpu {
     skin_pipe: wgpu::ComputePipeline,
     skin_a_bg: wgpu::BindGroup,
     skin_b_bg: wgpu::BindGroup,
+    reduce_bgl: wgpu::BindGroupLayout,
     reduce_pipe: wgpu::ComputePipeline,
     reduce_bg: wgpu::BindGroup,
     glow_pipe: wgpu::ComputePipeline,
@@ -1160,11 +1312,19 @@ impl DetailGpu {
         gpu: &GpuCtx<'_>,
         coarse: &CoarseGpu,
         scene_copy_view: &wgpu::TextureView,
+        bricks_raw: u32,
+        particles_raw: u32,
     ) -> Self {
         let d = gpu.device;
         let cs = wgpu::ShaderStages::COMPUTE;
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let frag = wgpu::ShaderStages::FRAGMENT;
+
+        let brick_count = detail::normalize_bricks(bricks_raw);
+        let particle_count = detail::normalize_particles(particles_raw);
+        let atlas_h = detail::atlas_height_for_bricks(brick_count);
+        let glow_h = detail::glow_height_for_bricks(brick_count);
+        let pool_cells = u64::from(brick_count) * 512;
 
         let spec = create_storage_buf(
             d,
@@ -1183,55 +1343,55 @@ impl DetailGpu {
         let cells = create_storage_buf(
             d,
             "pe-fluids.detail.cells",
-            POOL_CELLS * 7 * 4,
+            pool_cells * 7 * 4,
             wgpu::BufferUsages::empty(),
         );
         let bodies = create_storage_buf(
             d,
             "pe-fluids.detail.bodies",
-            DETAIL_PARTICLES * 32,
+            u64::from(particle_count) * 32,
             wgpu::BufferUsages::empty(),
         );
         let fine = create_storage_buf(
             d,
             "pe-fluids.detail.fine",
-            POOL_CELLS * 16,
+            pool_cells * 16,
             wgpu::BufferUsages::empty(),
         );
         let press = create_storage_buf(
             d,
             "pe-fluids.detail.press",
-            POOL_CELLS * 4,
+            pool_cells * 4,
             wgpu::BufferUsages::empty(),
         );
         let rhs = create_storage_buf(
             d,
             "pe-fluids.detail.rhs",
-            POOL_CELLS * 4,
+            pool_cells * 4,
             wgpu::BufferUsages::empty(),
         );
         let mask = create_storage_buf(
             d,
             "pe-fluids.detail.mask",
-            POOL_CELLS * 4,
+            pool_cells * 4,
             wgpu::BufferUsages::empty(),
         );
         let bricks = create_storage_buf(
             d,
             "pe-fluids.detail.bricks",
-            DETAIL_BRICKS * 4 * 16,
+            u64::from(brick_count) * 4 * 16,
             wgpu::BufferUsages::empty(),
         );
 
-        let (va, va_view) = create_rw_tex(d, "pe-fluids.detail.va", 512, 640);
-        let (vb, vb_view) = create_rw_tex(d, "pe-fluids.detail.vb", 512, 640);
-        let (vc, vc_view) = create_rw_tex(d, "pe-fluids.detail.vc", 512, 640);
-        let (sa, sa_view) = create_rw_tex(d, "pe-fluids.detail.sa", 512, 640);
-        let (sb, sb_view) = create_rw_tex(d, "pe-fluids.detail.sb", 512, 640);
-        let (sc, sc_view) = create_rw_tex(d, "pe-fluids.detail.sc", 512, 640);
-        let (sheet, sheet_view) = create_rw_tex(d, "pe-fluids.detail.sheet", 1024, 640);
-        let (draft, draft_view) = create_rw_tex(d, "pe-fluids.detail.draft", 1024, 640);
-        let (glow, glow_view) = create_rw_tex(d, "pe-fluids.detail.glow", 256, 32);
+        let (va, va_view) = create_rw_tex(d, "pe-fluids.detail.va", 512, atlas_h);
+        let (vb, vb_view) = create_rw_tex(d, "pe-fluids.detail.vb", 512, atlas_h);
+        let (vc, vc_view) = create_rw_tex(d, "pe-fluids.detail.vc", 512, atlas_h);
+        let (sa, sa_view) = create_rw_tex(d, "pe-fluids.detail.sa", 512, atlas_h);
+        let (sb, sb_view) = create_rw_tex(d, "pe-fluids.detail.sb", 512, atlas_h);
+        let (sc, sc_view) = create_rw_tex(d, "pe-fluids.detail.sc", 512, atlas_h);
+        let (sheet, sheet_view) = create_rw_tex(d, "pe-fluids.detail.sheet", 1024, atlas_h);
+        let (draft, draft_view) = create_rw_tex(d, "pe-fluids.detail.draft", 1024, atlas_h);
+        let (glow, glow_view) = create_rw_tex(d, "pe-fluids.detail.glow", 256, glow_h);
         let (sunmap, sunmap_view) = create_rw_tex(d, "pe-fluids.detail.sunmap", 512, 256);
 
         // 1. setup
@@ -1902,20 +2062,23 @@ impl DetailGpu {
         });
 
         Self {
+            bricks: brick_count,
+            particles: particle_count,
             spec,
             ground,
             ctl,
-            _tally: tally,
+            tally,
             _cells: cells,
-            _bodies: bodies,
+            bodies,
             _fine: fine,
             _press: press,
             _rhs: rhs,
             _mask: mask,
-            _bricks: bricks,
+            bricks_buf: bricks,
             _va: va,
             va_view,
             _vb: vb,
+            vb_view,
             _vc: vc,
             _sa: sa,
             sa_view,
@@ -1929,8 +2092,10 @@ impl DetailGpu {
             glow_view,
             _sunmap: sunmap,
             sunmap_view,
+            setup_bgl,
             setup_pipe,
             setup_bg,
+            gas_advect_bgl,
             gas_advect_pipe,
             gas_advect_bg,
             gas_force_pipe,
@@ -1951,6 +2116,7 @@ impl DetailGpu {
             lift_bg,
             project_pipe,
             project_bg,
+            move_bgl,
             move_pipe,
             move_bg,
             spread_pipe,
@@ -1958,6 +2124,7 @@ impl DetailGpu {
             skin_pipe,
             skin_a_bg,
             skin_b_bg,
+            reduce_bgl,
             reduce_pipe,
             reduce_bg,
             glow_pipe,
@@ -2068,6 +2235,68 @@ impl DetailGpu {
         })
     }
 
+    fn rebuild_coarse_bgs(
+        &mut self,
+        d: &wgpu::Device,
+        coarse: &CoarseGpu,
+        scene_copy_view: &wgpu::TextureView,
+    ) {
+        self.setup_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.detail.setup.bg"),
+            layout: &self.setup_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &coarse.uniform),
+                bg_buf(1, &self.spec),
+                bg_buf(2, &coarse.flow),
+                bg_buf(3, &self.ctl),
+                bg_buf(4, &self.tally),
+            ],
+        });
+        self.gas_advect_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.detail.gasAdvect.bg"),
+            layout: &self.gas_advect_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &coarse.uniform),
+                bg_buf(1, &self.spec),
+                bg_buf(2, &coarse.flow),
+                bg_buf(3, &self.ctl),
+                bg_tex(4, &self.va_view),
+                bg_tex(5, &self.sa_view),
+                bg_sam(6, &coarse.clamp_sampler),
+                bg_tex(7, &self.vb_view),
+                bg_tex(8, &self.sb_view),
+            ],
+        });
+        self.move_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.detail.move.bg"),
+            layout: &self.move_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &coarse.uniform),
+                bg_buf(1, &self.spec),
+                bg_buf(2, &coarse.flow),
+                bg_buf(3, &self.ctl),
+                bg_buf(4, &self.ground),
+                bg_tex(5, &self.va_view),
+                bg_tex(6, &self.vb_view),
+                bg_buf(7, &self.bodies),
+                bg_buf(8, &self.tally),
+            ],
+        });
+        self.reduce_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-fluids.detail.reduce.bg"),
+            layout: &self.reduce_bgl,
+            entries: &[
+                bg_uniform_dyn(0, &coarse.uniform),
+                bg_buf(1, &self.spec),
+                bg_buf(2, &coarse.flow),
+                bg_tex(3, &self.va_view),
+                bg_tex(4, &self.sa_view),
+                bg_buf(5, &self.bricks_buf),
+            ],
+        });
+        self.rebuild_scene_bgs(d, coarse, scene_copy_view);
+    }
+
     fn rebuild_scene_bgs(
         &mut self,
         d: &wgpu::Device,
@@ -2144,11 +2373,19 @@ impl FluidsRenderInstance {
 
         // Allocate DetailGpu eagerly ONLY if the authored config already enables detail;
         // otherwise keep it None until runtime script calls `detail({enabled: true})`.
-        let wants_detail = FluidsConfig::from_project(project)
-            .ok()
-            .flatten()
-            .is_some_and(|c| c.has_detail());
-        let detail = wants_detail.then(|| DetailGpu::new(gpu, &coarse, &scene_copy_view));
+        let cfg_opt = FluidsConfig::from_project(project).ok().flatten();
+        let detail = cfg_opt
+            .as_ref()
+            .filter(|c| c.has_detail())
+            .map(|c| {
+                DetailGpu::new(
+                    gpu,
+                    &coarse,
+                    &scene_copy_view,
+                    c.resolved_detail_bricks(),
+                    c.resolved_detail_particles(),
+                )
+            });
 
         Ok(Self {
             hdr_format: gpu.hdr_format,
@@ -2235,17 +2472,51 @@ impl RenderPluginInstance for FluidsRenderInstance {
         self.has_coarse_visible = state.has_coarse_visible;
         self.has_detail_active = state.has_detail_active;
 
-        // Lazily allocate DetailGpu ONLY when detailed fluids become active.
-        if self.has_detail_active && self.detail.is_none() {
-            self.detail = Some(DetailGpu::new(gpu, &self.coarse, &self.scene_copy_view));
-            self.last_ground_gen = 0;
+        // Grow coarse presentation slots dynamically to fit all visible regions.
+        let wanted_slots = (state.gpu_flow.len() as u32).max(GPU_SLOTS as u32);
+        let coarse_grown = self
+            .coarse
+            .ensure_slots(gpu.device, &self.scene_copy_view, wanted_slots);
+
+        // Lazily allocate (or resize) DetailGpu ONLY when detailed fluids become active.
+        let mut detail_reallocated = false;
+        if self.has_detail_active {
+            let want_bricks = state.detail_bricks();
+            let want_particles = state.detail_particles();
+            let needs_alloc = self
+                .detail
+                .as_ref()
+                .is_none_or(|d| d.bricks != want_bricks || d.particles != want_particles);
+            if needs_alloc {
+                self.detail = Some(DetailGpu::new(
+                    gpu,
+                    &self.coarse,
+                    &self.scene_copy_view,
+                    want_bricks,
+                    want_particles,
+                ));
+                self.last_ground_gen = 0;
+                detail_reallocated = true;
+            } else if coarse_grown
+                && let Some(det) = &mut self.detail
+            {
+                det.rebuild_coarse_bgs(gpu.device, &self.coarse, &self.scene_copy_view);
+            }
+        } else if coarse_grown
+            && let Some(det) = &mut self.detail
+        {
+            det.rebuild_coarse_bgs(gpu.device, &self.coarse, &self.scene_copy_view);
         }
 
-        // Upload coarse 2-slot flow packet whenever any visible fluid exists.
+        // Upload dynamic coarse flow slots whenever any visible fluid exists.
         if self.has_coarse_visible || self.has_detail_active {
-            let mut flow_bytes = Vec::with_capacity(GPU_FLOW_BYTES as usize);
-            for slot in &state.gpu_flow {
-                flow_bytes.extend_from_slice(bytemuck::cast_slice(&slot.rows));
+            let slot_cap = self.coarse.slots as usize;
+            let slot_bytes = GPU_FLOW_ROWS_PER_SLOT * 16;
+            let mut flow_bytes = vec![0u8; slot_cap * slot_bytes];
+            for (slot_idx, slot) in state.gpu_flow.iter().take(slot_cap).enumerate() {
+                let off = slot_idx * slot_bytes;
+                flow_bytes[off..off + slot_bytes]
+                    .copy_from_slice(bytemuck::cast_slice(&slot.rows));
             }
             gpu.queue.write_buffer(&self.coarse.flow, 0, &flow_bytes);
         }
@@ -2257,7 +2528,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
         let tick = state.tick;
         let (gap, reset_flag) = match self.last_tick {
             None => (1u32, true),
-            Some(prev) if frame.reset || tick < prev => (1u32, true),
+            Some(prev) if frame.restart || detail_reallocated || tick < prev => (1u32, true),
             Some(prev) => (tick - prev, false),
         };
         // Advance detailed simulation once per committed tick (extra camera views on the
@@ -2266,7 +2537,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
         self.last_tick = Some(tick);
 
         let flags = u32::from(reset_flag) | if frame.compact_profile { 4u32 } else { 0u32 };
-        let ids = [tick, gap.max(1), 0, flags];
+        let ids = [tick, gap.max(1), self.coarse.slots, flags];
         let sun_dir = frame.sun_dir.normalize_or_zero();
         let sun = [sun_dir.x, sun_dir.y, sun_dir.z, frame.sun_strength];
         self.upload_uniforms(gpu.queue, ids, sun);
@@ -2291,29 +2562,30 @@ impl RenderPluginInstance for FluidsRenderInstance {
             RenderStage::PreCompute => {
                 // 1. Coarse presentation reconstruction passes
                 if self.has_coarse_visible {
+                    let slots = self.coarse.slots;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("pe-fluids.coarse.precompute"),
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.coarse.clear_mass_pipe);
                     pass.set_bind_group(0, &self.coarse.clear_mass_bg, &[off0]);
-                    pass.dispatch_workgroups(8, 8, 32);
+                    pass.dispatch_workgroups(8, 8, 16 * slots);
 
                     pass.set_pipeline(&self.coarse.splat_pipe);
                     pass.set_bind_group(0, &self.coarse.clear_mass_bg, &[off0]);
-                    pass.dispatch_workgroups(96, 2, 2);
+                    pass.dispatch_workgroups(96, slots, 2);
 
                     pass.set_pipeline(&self.coarse.reconstruct_pipe);
                     pass.set_bind_group(0, &self.coarse.reconstruct_bg, &[off0]);
-                    pass.dispatch_workgroups(8, 8, 32);
+                    pass.dispatch_workgroups(8, 8, 16 * slots);
 
                     pass.set_pipeline(&self.coarse.illuminate_pipe);
                     pass.set_bind_group(0, &self.coarse.illuminate_bg, &[off0]);
-                    pass.dispatch_workgroups(8, 8, 32);
+                    pass.dispatch_workgroups(8, 8, 16 * slots);
 
                     pass.set_pipeline(&self.coarse.survey_pipe);
                     pass.set_bind_group(0, &self.coarse.survey_bg, &[off0]);
-                    pass.dispatch_workgroups(2, 1, 1);
+                    pass.dispatch_workgroups(slots, 1, 1);
 
                     self.passes_encoded += 5;
                 }
@@ -2323,6 +2595,11 @@ impl RenderPluginInstance for FluidsRenderInstance {
                     && self.should_step_sim
                     && let Some(det) = &self.detail
                 {
+                    let brick_rows_1 = det.bricks.div_ceil(32);
+                    let brick_rows_2 = (det.bricks * 2).div_ceil(32);
+                    let skin_rows = (det.bricks * 8).div_ceil(64);
+                    let particle_groups = det.particles.div_ceil(256);
+
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("pe-fluids.detail.precompute"),
                         timestamp_writes: None,
@@ -2334,45 +2611,45 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                     pass.set_pipeline(&det.gas_advect_pipe);
                     pass.set_bind_group(0, &det.gas_advect_bg, &[off0]);
-                    pass.dispatch_workgroups(32, 32, 1);
+                    pass.dispatch_workgroups(32, brick_rows_2, 1);
 
                     pass.set_pipeline(&det.gas_force_pipe);
                     pass.set_bind_group(0, &det.gas_force_bg, &[off0]);
-                    pass.dispatch_workgroups(32, 32, 1);
+                    pass.dispatch_workgroups(32, brick_rows_2, 1);
 
                     // 2 half-step liquid/multigrid substeps (exact match to render.py)
                     for step_off in [off0, off1] {
                         pass.set_pipeline(&det.scatter_pipe);
                         pass.set_bind_group(0, &det.scatter_bg, &[off0]);
-                        pass.dispatch_workgroups(512, 1, 1);
+                        pass.dispatch_workgroups(particle_groups, 1, 1);
 
                         pass.set_pipeline(&det.prepare_pipe);
                         pass.set_bind_group(0, &det.prepare_bg, &[step_off]);
-                        pass.dispatch_workgroups(32, 32, 1);
+                        pass.dispatch_workgroups(32, brick_rows_2, 1);
 
                         // 2 turns × 2 red-black colors implicit Bingham viscosity
                         for _ in 0..2 {
                             for color_off in [off0, off1] {
                                 pass.set_pipeline(&det.viscous_pipe);
                                 pass.set_bind_group(0, &det.viscous_bg, &[color_off]);
-                                pass.dispatch_workgroups(32, 16, 1);
+                                pass.dispatch_workgroups(32, brick_rows_1, 1);
                             }
                         }
 
                         pass.set_pipeline(&det.divergence_pipe);
                         pass.set_bind_group(0, &det.divergence_bg, &[step_off]);
-                        pass.dispatch_workgroups(32, 32, 1);
+                        pass.dispatch_workgroups(32, brick_rows_2, 1);
 
                         // Brick-level V-cycle multigrid pressure solve
                         pass.set_pipeline(&det.relax_pipe);
                         pass.set_bind_group(0, &det.relax_bg, &[off0]);
-                        pass.dispatch_workgroups(32, 16, 1);
+                        pass.dispatch_workgroups(32, brick_rows_1, 1);
                         pass.set_bind_group(0, &det.relax_bg, &[off1]);
-                        pass.dispatch_workgroups(32, 16, 1);
+                        pass.dispatch_workgroups(32, brick_rows_1, 1);
 
                         pass.set_pipeline(&det.restrict_pipe);
                         pass.set_bind_group(0, &det.restrict_bg, &[off0]);
-                        pass.dispatch_workgroups(32, 16, 1);
+                        pass.dispatch_workgroups(32, brick_rows_1, 1);
 
                         pass.set_pipeline(&det.lift_pipe);
                         pass.set_bind_group(0, &det.lift_bg, &[off0]);
@@ -2380,37 +2657,37 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                         pass.set_pipeline(&det.relax_pipe);
                         pass.set_bind_group(0, &det.relax_bg, &[off_r3]);
-                        pass.dispatch_workgroups(32, 16, 1);
+                        pass.dispatch_workgroups(32, brick_rows_1, 1);
                         pass.set_bind_group(0, &det.relax_bg, &[off_r4]);
-                        pass.dispatch_workgroups(32, 16, 1);
+                        pass.dispatch_workgroups(32, brick_rows_1, 1);
 
                         pass.set_pipeline(&det.project_pipe);
                         pass.set_bind_group(0, &det.project_bg, &[step_off]);
-                        pass.dispatch_workgroups(32, 32, 1);
+                        pass.dispatch_workgroups(32, brick_rows_2, 1);
 
                         pass.set_pipeline(&det.move_pipe);
                         pass.set_bind_group(0, &det.move_bg, &[step_off]);
-                        pass.dispatch_workgroups(512, 1, 1);
+                        pass.dispatch_workgroups(particle_groups, 1, 1);
                     }
 
                     // Surface skinning + brick reduction + fire glow + Beer sunmap
                     pass.set_pipeline(&det.spread_pipe);
                     pass.set_bind_group(0, &det.spread_bg, &[off0]);
-                    pass.dispatch_workgroups(512, 1, 1);
+                    pass.dispatch_workgroups(particle_groups, 1, 1);
 
                     pass.set_pipeline(&det.skin_pipe);
                     pass.set_bind_group(0, &det.skin_a_bg, &[off0]);
-                    pass.dispatch_workgroups(64, 64, 1);
+                    pass.dispatch_workgroups(64, skin_rows, 1);
                     pass.set_bind_group(0, &det.skin_b_bg, &[off1]);
-                    pass.dispatch_workgroups(64, 64, 1);
+                    pass.dispatch_workgroups(64, skin_rows, 1);
 
                     pass.set_pipeline(&det.reduce_pipe);
                     pass.set_bind_group(0, &det.reduce_bg, &[off0]);
-                    pass.dispatch_workgroups(32, 16, 1);
+                    pass.dispatch_workgroups(32, brick_rows_1, 1);
 
                     pass.set_pipeline(&det.glow_pipe);
                     pass.set_bind_group(0, &det.glow_bg, &[off0]);
-                    pass.dispatch_workgroups(32, 16, 1);
+                    pass.dispatch_workgroups(32, brick_rows_1, 1);
 
                     pass.set_pipeline(&det.shade_pipe);
                     pass.set_bind_group(0, &det.shade_bg, &[off0]);
@@ -2429,6 +2706,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                 // 1. Coarse fluid translucent rendering
                 if self.has_coarse_visible {
+                    let slots = self.coarse.slots;
                     encoder.copy_texture_to_texture(
                         ctx.hdr_color_texture.as_image_copy(),
                         self.scene_copy.as_image_copy(),
@@ -2447,7 +2725,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         cpass.set_pipeline(&self.coarse.integrate_pipe);
                         cpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         cpass.set_bind_group(1, &self.coarse.integrate_bg, &[off0]);
-                        cpass.dispatch_workgroups(gx, gy, 2);
+                        cpass.dispatch_workgroups(gx, gy, slots);
                     }
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2498,7 +2776,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         rpass.set_pipeline(&self.coarse.glints_pipe);
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &self.coarse.resolve_bg, &[off0]);
-                        rpass.draw(0..3, 0..4);
+                        rpass.draw(0..3, 0..(2 * slots));
                     }
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2538,7 +2816,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         rpass.set_pipeline(&self.coarse.spray_pipe);
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &self.coarse.spray_bg, &[off0]);
-                        rpass.draw(0..6, 0..(2 * 96 * 6));
+                        rpass.draw(0..6, 0..(slots * 96 * 6));
                     }
                     self.passes_encoded += 4;
                 }
@@ -2676,7 +2954,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         rpass.set_pipeline(&det.drops_pipe);
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &det.drops_bg, &[off0]);
-                        rpass.draw(0..(6 * 65_536), 0..2);
+                        rpass.draw(0..(6 * 65_536), 0..det.particles.div_ceil(65_536));
                     }
                     self.passes_encoded += 4;
                 }
@@ -2704,8 +2982,11 @@ impl RenderPluginInstance for FluidsRenderInstance {
     fn report(&self) -> Value {
         json!({
             "coarseVisible": self.has_coarse_visible,
+            "coarseSlots": self.coarse.slots,
             "detailActive": self.has_detail_active,
             "detailAllocated": self.detail.is_some(),
+            "detailBricks": self.detail.as_ref().map_or(DEFAULT_DETAIL_BRICKS, |d| d.bricks),
+            "detailParticles": self.detail.as_ref().map_or(DEFAULT_DETAIL_PARTICLES, |d| d.particles),
             "passesEncoded": self.passes_encoded,
             "extent": self.extent,
         })

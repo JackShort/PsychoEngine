@@ -1,0 +1,278 @@
+use super::*;
+use serde_json::json;
+use std::{fs, process::Command};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pe-crash-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+/// Fails as `PE_CRASH_CHILD` says, in a process of its own.
+#[test]
+fn child() {
+    let Ok(how) = std::env::var("PE_CRASH_CHILD") else { return };
+    open();
+    if how == "early" {
+        panic!("before the game was read");
+    }
+    let data = crate::storage::data_dir("unused", None);
+    game(Path::new("content"), &data, &json!({"project":"bell-yard","build":"b1"}));
+    settings(&json!({"name":"Bell Yard","release":{"version":"1.4.0-beta.2"}}));
+    render::journal::say(&format!("Could not load {}", data.join("saves").join("slot.json").display()));
+    let trial = match how.as_str() {
+        "held" => {
+            let _held = lock(&HIDDEN);
+            panic!("with a lock held");
+        }
+        "heap" => {
+            // The thread that waits has begun by then.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            #[cfg(any(windows, target_os = "macos"))]
+            fault::lock_heap();
+            Trial::Fault
+        }
+        // Threads that hold the locks of Windows most of the time.
+        #[cfg(windows)]
+        "busy" => {
+            for i in 0..8 {
+                std::thread::spawn(move || loop {
+                    if i % 2 == 0 {
+                        fault::load_a_library();
+                    } else {
+                        std::hint::black_box(vec![1u8; 100_000]);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Trial::Fault
+        }
+        "ended" => {
+            println!("{}", ended("the device was lost"));
+            return;
+        }
+        // As a library does that finds an error.
+        #[cfg(unix)]
+        // SAFETY: the end of the program is what was asked for.
+        "abort" => unsafe { libc::abort() },
+        other => Trial::parse(other).unwrap(),
+    };
+    trial.run(|| {});
+}
+/// The report of a child that failed, its dump and its exit code.
+fn fail(how: &str) -> (String, Option<Vec<u8>>, Option<i32>, String) {
+    // Two folders that do not exist yet, with a character beyond ASCII.
+    let dir = scratch(how);
+    let data = dir.join("Zoë").join("saves");
+    let (code, said) = run(how, &data);
+    let mut files: Vec<_> = fs::read_dir(data.join(FOLDER)).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    assert!(files.iter().all(|f| ours(f.file_name().unwrap().to_str().unwrap())), "{files:?}");
+    let read = |kind: &str| files.iter().find(|f| f.extension().unwrap() == kind).map(|f| fs::read(f).unwrap());
+    let text = String::from_utf8(read("txt").unwrap()).unwrap();
+    let dump = read("dmp");
+    fs::remove_dir_all(dir).unwrap();
+    // Nobody can be recognised in it.
+    let folder = data.parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
+    assert!(!text.contains(&folder) && !text.contains(":\\"), "{text}");
+    for name in ["USERNAME", "USER", "COMPUTERNAME"] {
+        if let Ok(name) = std::env::var(name) {
+            assert!(!text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == name.to_lowercase()), "{text}");
+        }
+    }
+    println!("{text}");
+    (text, dump, code, said)
+}
+/// Exit code and output of a child that failed.
+fn run(how: &str, data: &Path) -> (Option<i32>, String) {
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["crash::tests::child", "--exact", "--nocapture"])
+        .env("PE_CRASH_CHILD", how)
+        .env("PSYCHOENGINE_PLAYER_DATA", data)
+        .output()
+        .unwrap();
+    (run.status.code(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+}
+#[test]
+fn a_report_that_cannot_be_written_holds_nothing_up() {
+    // No folder can be made below a file.
+    let dir = scratch("refused");
+    fs::write(dir.join("file"), "x").unwrap();
+    let native = [("fault", 0xc000_0005u32 as i32, "The game stopped because of an error: access violation")];
+    for (how, code, what) in [("panic", 101, "--crash-test asked for this panic"), ("held", 101, "with a lock held")].iter().chain(native.iter().filter(|_| cfg!(windows))) {
+        let begun = std::time::Instant::now();
+        let (got, said) = run(how, &dir.join("file").join("saves"));
+        assert!(got == Some(*code) && said.contains(what) && !said.contains(SAVED), "{how}: {got:?}\n{said}");
+        assert!(begun.elapsed() < PATIENCE * 2, "{how} took {:?}", begun.elapsed());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+fn complete(text: &str) {
+    assert!(text.starts_with("Bell Yard stopped because of an error."), "{text}");
+    for part in ["Game:          bell-yard, build b1\n", concat!("PsychoEngine ", env!("CARGO_PKG_VERSION"), "\n"), "Graphics card: none opened\n", "Could not load <game data>", "slot.json\n"] {
+        assert!(text.contains(part), "{part:?} is missing in\n{text}");
+    }
+}
+#[test]
+fn a_panic_leaves_a_readable_report() {
+    let (text, dump, code, said) = fail("panic");
+    complete(&text);
+    assert!(text.contains("--crash-test asked for this panic") && dump.is_none(), "{text}");
+    assert!(text.contains("\nVersion:       1.4.0-beta.2\n"), "{text}");
+    assert!(code.is_some_and(|c| c != 0) && said.contains("--crash-test asked for this panic") && said.contains(SAVED), "{said}");
+    #[cfg(any(windows, target_os = "macos"))]
+    assert!(text.matches("+0x").count() > 5 && text.contains(if cfg!(windows) { "System:        Windows 1" } else { "System:        macOS " }), "{text}");
+    #[cfg(target_os = "macos")]
+    symbols(&text);
+    #[cfg(windows)]
+    assert!(text.lines().find_map(|l| l.strip_prefix("Symbols:")).is_some_and(|id| id.trim().len() > 32 && id.trim().bytes().all(|b| b.is_ascii_hexdigit())), "{text}");
+}
+#[test]
+fn a_crash_before_the_game_is_known_is_reported_too() {
+    let (text, ..) = fail("early");
+    assert!(text.contains("before the game was read") && text.contains("Game:          unknown") && !text.contains("Version:"), "{text}");
+}
+#[test]
+fn a_failure_that_ends_the_game_in_order_is_reported() {
+    let (text, dump, code, said) = fail("ended");
+    complete(&text);
+    assert!(text.contains("What happened: the device was lost\n") && !text.contains("Stack") && dump.is_none(), "{text}");
+    assert!(code == Some(0) && said.contains("the device was lost\n\nA report was saved on this computer. It has not been sent to anyone.\n"), "{said}");
+}
+/// The ID in a report is the one in the program's file.
+#[cfg(target_os = "macos")]
+fn symbols(text: &str) {
+    let exe = std::env::current_exe().unwrap();
+    let tool = Command::new("dwarfdump").arg("--uuid").arg(&exe).output().unwrap();
+    let id = String::from_utf8(tool.stdout).unwrap().split_whitespace().nth(1).unwrap().replace('-', "");
+    assert!(text.contains(&format!("\nSymbols:       {id} ({})\n", exe.file_name().unwrap().to_str().unwrap())), "{id}\n{text}");
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_fault_leaves_a_report() {
+    for (how, signal, what) in [("fault", libc::SIGSEGV, "access violation writing address 0x8"), ("overflow", 0, "stack overflow"), ("abort", libc::SIGABRT, "the program or a library gave up")] {
+        let begun = std::time::Instant::now();
+        let (text, _, exit, said) = fail(how);
+        complete(&text);
+        symbols(&text);
+        assert!(text.contains(&format!("What happened: {what} (signal ")), "{text}");
+        // The function that failed and its callers, by name because a test's program has names.
+        assert!(text.matches("+0x").count() > 5 && text.contains(if how == "abort" { "5child" } else { "5Trial3run" }), "{text}");
+        assert!(exit.is_none() && said.contains(&format!("The game stopped because of an error: {what}")) && said.contains(SAVED), "{exit:?} {said}");
+        assert!(signal == 0 || text.contains(&format!("(signal {signal}, ")), "{text}");
+        assert!(begun.elapsed() < PATIENCE, "{how} took {:?}", begun.elapsed());
+    }
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fault_with_the_heap_locked_still_leaves_the_text() {
+    let begun = std::time::Instant::now();
+    let (text, _, exit, said) = fail("heap");
+    assert!(begun.elapsed() < PATIENCE * 3, "{:?}", begun.elapsed());
+    assert!(said.contains("The game stopped because of an error: access violation") && said.contains(SAVED), "{said}");
+    complete(&text);
+    assert!(text.matches("+0x").count() > 5 && text.contains("Crash Reports.") && exit.is_none(), "{text}");
+}
+#[cfg(windows)]
+#[test]
+fn a_native_fault_leaves_a_report_and_a_dump() {
+    for (how, code, what) in [("fault", 0xc000_0005u32, "access violation writing address 0x8 "), ("overflow", 0xc000_00fd, "stack overflow ")] {
+        let (text, dump, exit, said) = fail(how);
+        complete(&text);
+        assert!(text.contains(&format!("What happened: {what}(code {code:#010x}) in ")), "{text}");
+        assert!(text.matches("+0x").count() > 5 && text.contains(".dmp, beside this file"), "{text}");
+        assert_eq!(exit.map(|c| c as u32), Some(code), "{said}");
+        assert!(said.contains("A report was saved on this computer"), "{said}");
+        let dump = dump.unwrap();
+        assert!(dump.starts_with(b"MDMP") && dump.len() < 16 << 20, "{} bytes", dump.len());
+        // Neither where the program lies nor who runs it.
+        let exe = std::env::current_exe().unwrap();
+        let secrets = [exe.parent().unwrap().to_string_lossy().into_owned(), std::env::var("USERPROFILE").unwrap(), "Zoë".into()];
+        for secret in secrets {
+            let wide: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            for what in [secret.as_bytes(), &wide] {
+                let at = dump.windows(what.len()).position(|w| w.eq_ignore_ascii_case(what));
+                assert!(at.is_none(), "the dump holds {secret}: {:x?}", &dump[at.unwrap().saturating_sub(64)..][..192]);
+            }
+        }
+    }
+}
+#[cfg(windows)]
+#[test]
+fn a_fault_with_the_heap_locked_still_leaves_the_text() {
+    let begun = std::time::Instant::now();
+    let (text, _, exit, said) = fail("heap");
+    assert!(begun.elapsed() < PATIENCE * 4, "{:?}", begun.elapsed());
+    // The thread that has the lock tells the player.
+    assert!(said.contains("The game stopped because of an error: access violation") && said.contains(SAVED), "{said}");
+    complete(&text);
+    assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{text}");
+    assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005));
+}
+/// Whoever pauses the threads that hold a lock must not wait for it.
+#[cfg(windows)]
+#[test]
+fn a_fault_among_busy_threads_leaves_a_dump() {
+    for _ in 0..10 {
+        let begun = std::time::Instant::now();
+        let (text, dump, code, _) = fail("busy");
+        assert_eq!(code, Some(0xc000_0005u32 as i32));
+        assert!(text.contains("Memory dump: 2") && dump.is_some_and(|d| d.starts_with(b"MDMP")), "{text}");
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
+    }
+}
+#[test]
+fn paths_and_names_stay_out() {
+    let hidden = Hidden {
+        folders: [(r"C:\Users\Bo Li\AppData\Roaming\game", "<game data>"), (r"C:\Users\Bo Li", "<user folder>")].map(|(p, l)| (p.to_string(), l)).to_vec(),
+        names: vec![("Bo Li".into(), "<user>"), ("PC-7".into(), "<computer>")],
+    };
+    for (text, want) in [
+        ("nothing to hide: a/b.rs:12:3", "nothing to hide: a/b.rs:12:3"),
+        (r"read C:\Users\Bo Li\AppData\Roaming\game\storage\a.json (os error 2)", r"read <game data>\storage\a.json (os error 2)"),
+        (r#"read "c:/users/bo li\\x.json""#, r#"read "<user folder>\\x.json""#),
+        (r"D:\Private Games\Echo\x.mesh: missing", r"<folder>\x.mesh: missing"),
+        (r"D:\Games (new)\a b.txt and E:\c\d.txt", r"<folder>\a b.txt and <folder>\d.txt"),
+        (r"\\?\D:\deep\er\x", r"\\?\<folder>\x"),
+        (r"from \\server\share\x.bin", r"from <folder>\x.bin"),
+        ("/home/bo/games/x.pak, https://example.com/a", "<folder>/x.pak, https://example.com/a"),
+        ("saved by bo li on pc-7", "saved by <user> on <computer>"),
+        ("Bo Lisa stays", "Bo Lisa stays"),
+        (r"C:\Users\Bo Li2\x", r"<folder>\x"),
+        ("Zoë • 日本 C:", "Zoë • 日本 C:"),
+    ] {
+        assert_eq!(hidden.clean(text), want, "{text}");
+    }
+}
+#[test]
+fn old_reports_go_and_other_files_stay() {
+    let dir = scratch("tidy");
+    let write = |name: &str| fs::write(dir.join(name), "x").unwrap();
+    for day in 1..=8 {
+        write(&format!("2026-12-0{day}-101500000-77.txt"));
+        write(&format!("2026-12-0{day}-101500000-77.dmp"));
+    }
+    write("notes.txt");
+    write("2026-12-01.txt");
+    tidy(&dir);
+    let mut left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left.len(), 12, "{left:?}");
+    assert_eq!((left[0].as_str(), left[1].as_str(), left[11].as_str()), ("2026-12-01.txt", "2026-12-04-101500000-77.dmp", "notes.txt"));
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn times_are_dates() {
+    for (seconds, want) in [(0, "1970-01-01 00:00:00"), (951_782_400, "2000-02-29 00:00:00"), (1_798_035_330, "2026-12-23 14:15:30"), (4_107_542_399, "2100-02-28 23:59:59"), (4_107_542_400, "2100-03-01 00:00:00")] {
+        assert_eq!(Time::at(seconds).to_string(), want);
+    }
+}
+#[test]
+fn the_newest_messages_are_kept() {
+    for i in 0..LINES + 3 {
+        line(&format!("line {i}"));
+    }
+    line(&"é".repeat(LENGTH));
+    let recent = lock(&RECENT);
+    assert!(recent.len() == LINES && recent.back().is_some_and(|(_, l)| l.len() == LENGTH + 4));
+}

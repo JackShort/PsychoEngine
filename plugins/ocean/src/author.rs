@@ -8,9 +8,9 @@
 use crate::OceanPlugin;
 use crate::hydrology::validate_point;
 use crate::schema::{
-    HYDRO_GPU_BYTES, HullComponent, MAX_DRY, MAX_HULLS, MAX_IMPULSES, MAX_PIECES, MAX_ROCKS,
-    MAX_TILES, MAX_WAKES, MAX_WAVES, MAX_WAVES_PER_BODY, OceanConfig, PieceComponent,
-    PiecePartsComponent, RockComponent, WaterKind,
+    HYDRO_GPU_BYTES, HullComponent, MAX_DRY, MAX_HULLS, MAX_IMPULSES, MAX_PIECES,
+    MAX_RIPPLES_PER_PLAN, MAX_ROCKS, MAX_SPRAY_CAPACITY, MAX_TILES, MAX_WAKES, MAX_WAVES,
+    MAX_WAVES_PER_BODY, OceanConfig, PieceComponent, PiecePartsComponent, RockComponent, WaterKind,
 };
 use crate::sim::OceanState;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,7 +28,7 @@ use world::{Project, Run, Terrain};
 
 pub const WATER_GUIDE: &str = "Use water.configure with value {bodies:[{id:'bay',kind:'lake',center:[0,0],radius:[8,6],height:1,flow:[0.7,0],waves:[{direction:[1,0],amplitude:0.1,wavelength:6}]}]} or {spectral:{level:0,wind:[-10,0],fetch:90000}}. Choose ocean, lake, river or waterfall. A dry box with follow uses local Body coordinates. Body.buoyancy of 2 floats half-submerged. Use water.sample with world XYZ points at an authored tick, water.query for live run data, or return {queries:{bay:{type:'water',point:[0,0,0]}}} and read f.hits.bay next tick. Use ocean.describe/create/edit/validate/spectrum/trim/compile for spectral ocean authoring.";
 
-const COOK_LIMIT: usize = 512 * 1024;
+const COOK_LIMIT: usize = 64 * 1024 * 1024;
 
 const SWITCHES: [&str; 9] = [
     "whitecaps",
@@ -464,8 +464,8 @@ fn parse_points(args: &Value) -> Result<Vec<[f32; 3]>> {
         .as_array()
         .context("points must be a list of [x,y,z]")?;
     ensure!(
-        (1..=256).contains(&raw.len()),
-        "expected 1–256 XYZ points"
+        (1..=world::budgets::SAFE_MAX_COUNT).contains(&raw.len()),
+        "expected at least 1 XYZ point"
     );
     let mut out = Vec::with_capacity(raw.len());
     for (i, p) in raw.iter().enumerate() {
@@ -792,14 +792,14 @@ pub fn document_digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(v).unwrap_or_default()))
 }
 
-/// Apply RFC 6902 JSON Pointer ops (`1..=32`) with optional SHA-256 `expected` precondition.
+/// Apply RFC 6902 JSON Pointer ops with optional SHA-256 `expected` precondition.
 pub fn patch_document(mut source: Value, args: &Value) -> CookResult<Value> {
     normalize_document(&mut source);
     let mut canonical = args.clone();
     normalize_document(&mut canonical);
-    let ops = list(&canonical, "ops", "args", 32)?;
+    let ops = list(&canonical, "ops", "args", world::budgets::SAFE_MAX_COUNT)?;
     if ops.is_empty() {
-        return Err("edit expects 1 to 32 ops".into());
+        return Err("edit expects at least 1 op".into());
     }
     if let Some(expected) = args.get("expected") {
         if expected.as_str() != Some(&document_digest(&source)) {
@@ -1155,7 +1155,13 @@ pub fn analyse_document(v: &Value, args: &Value) -> CookResult<Value> {
     cook_id(&v["name"], "name")?;
     let fields = fields_contract();
     let sea = &v["sea"];
-    typed(sea, &fields["configure"], "sea", true)?;
+    let mut sea_for_typed = sea.clone();
+    if let Some(obj) = sea_for_typed.as_object_mut() {
+        if let Some(cap) = obj.remove("sprayCapacity") {
+            uint(&cap, "sea.sprayCapacity", 64, u64::from(MAX_SPRAY_CAPACITY))?;
+        }
+    }
+    typed(&sea_for_typed, &fields["configure"], "sea", true)?;
     let spectrum = cook_spectrum(sea, args)?;
     let mut alerts = Vec::new();
     let flags = sea["sources"].as_u64().unwrap_or(0);
@@ -1292,19 +1298,18 @@ pub fn analyse_document(v: &Value, args: &Value) -> CookResult<Value> {
     }
 
     let mut calls = vec![json!({"tick": 1, "method": "configure", "args": sea})];
-    let mut recent = Vec::<u64>::new();
+    let mut prev_tick: Option<u64> = None;
     let mut scheduled_ripples = Vec::new();
-    for (i, event) in list(v, "ripples", "source", 96)?.iter().enumerate() {
+    for (i, event) in list(v, "ripples", "source", MAX_RIPPLES_PER_PLAN)?
+        .iter()
+        .enumerate()
+    {
         let path = format!("ripples[{i}]");
         let tick = uint(&event["tick"], &format!("{path}.tick"), 1, u32::MAX as u64)?;
-        if recent.last().is_some_and(|j| tick < *j) {
+        if prev_tick.is_some_and(|j| tick < j) {
             return Err(format!("{path} precedes an earlier entry. Sort by tick"));
         }
-        recent.retain(|&j| tick - j < 20);
-        if recent.len() >= MAX_IMPULSES {
-            return Err(format!("{path} exceeds eight ripple events in 20 ticks"));
-        }
-        recent.push(tick);
+        prev_tick = Some(tick);
         let mut data = event.clone();
         data.as_object_mut().unwrap().remove("tick");
         typed(&data, &fields["ripple"], &path, true)?;
@@ -1395,7 +1400,7 @@ pub fn cook_handle(method: &str, args: &Value) -> CookResult<Value> {
                 "rocks": MAX_ROCKS,
                 "pieces": MAX_PIECES,
                 "ripplesPer20Ticks": MAX_IMPULSES,
-                "ripplesPerPlan": 96,
+                "ripplesPerPlan": MAX_RIPPLES_PER_PLAN,
                 "patchMetres": 128,
                 "spacingM": 0.5
             },

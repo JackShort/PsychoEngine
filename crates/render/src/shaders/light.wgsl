@@ -172,6 +172,11 @@ fn sun_disk(k:u32,count:u32,spin:f32)->vec2f{
    let a=f32(k)*2.39996323+spin;
    return sqrt((f32(k)+.5)/f32(count))*vec2f(cos(a),sin(a));
 }
+fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
+   let r=1.15/sun_side(i);
+   let d0=vec2f(.3827,-.9239)*r;let d1=vec2f(.9239,.3827)*r;
+   return .25*(sun_compare(i,uv+d0,z)+sun_compare(i,uv-d0,z)+sun_compare(i,uv+d1,z)+sun_compare(i,uv-d1,z));
+}
 // Percentage-closer soft shadow. A search finds the mean blocker depth,
 // which sets the disk that the comparison taps cover: a contact stays
 // sharp and a shadow widens with distance from its caster. Each tap
@@ -203,9 +208,12 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
       let d=sun_depth(i,uv+o);
       if d<z+clamp(dot(slope,o),-limit,limit)-bias{near+=d;found+=1.;}
    }
-   // The comparison disk never leaves the searched one, so a search that
-   // is all open or all blocked already is the answer.
-   if found==0.{return 1.;}
+   // The search passes over blockers within its own bias, and a small one can
+   // stand between its taps. A small fixed filter settles both. Without it the
+   // turned pattern decides, and a contact shadow breaks into dots.
+   if found==0.{return sun_four(i,uv,z);}
+   // The comparison disk never leaves the searched one, so a search that is all
+   // blocked already is the answer.
    if found==f32(f.cascade.y){return 0.;}
    let gap=max(0.,z-near/found)*span;
    let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
@@ -249,9 +257,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
    if soft{return sun_soft(i,uv,coord.z,n,px);}
    if !filtered{return sun_compare(i,uv,coord.z);}
-   let r=1.15/sun_side(i);
-   let d0=vec2f(.3827,-.9239)*r;let d1=vec2f(.9239,.3827)*r;
-   return .25*(sun_compare(i,uv+d0,coord.z)+sun_compare(i,uv-d0,coord.z)+sun_compare(i,uv+d1,coord.z)+sun_compare(i,uv-d1,coord.z));
+   return sun_four(i,uv,coord.z);
 }
 // How far `p` is toward the border of cascade `i`, where one is the border.
 // The near and far pair alone keep their square. With distant cascades each

@@ -10,6 +10,7 @@ fn gridOf(r: u32) -> Grid {
     let shape = spec[b + 4u + spare()];
     let n = max(vec3u(shape.xyz), vec3u(8u));
     let half = u32(max(1.0, spec[b + 1u].w)) - 1u;
+    let atlas_h = select(640u, u32(spec[b + 79u].z), spec[b + 79u].z > 0.0);
     return Grid(
         r,
         u32(head.y),
@@ -17,7 +18,7 @@ fn gridOf(r: u32) -> Grid {
         u32(shape.w),
         spec[b + 3u].xyz / vec3f(n),
         512u / n.x,
-        r * half * 320u,
+        r * half * (atlas_h / 2u),
         u32(spec[b + 16u].x),
     );
 }

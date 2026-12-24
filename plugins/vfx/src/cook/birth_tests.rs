@@ -123,8 +123,16 @@ fn streams_follow_ordinal_and_local_step_instead_of_declaration_order() -> Check
 #[test]
 fn credits_bound_bursts_and_the_next_birth_preserves_its_ordinal() -> Check<()> {
     let mut doc = example();
-    doc["emitters"][0]["capacity"] = json!(512);
-    doc["emitters"][0]["spawn"]["bursts"] = json!([{"time":0,"count":500}]);
+    // Add enough spawn steps so charge exceeds SPAWN_CREDITS / burst on a single tick.
+    let mods = doc["emitters"][0]["spawn"]["modules"]
+        .as_array_mut()
+        .unwrap();
+    for k in 2..=7 {
+        mods.push(json!({"id":format!("paint{k}"),"module":"shade"}));
+    }
+    let burst = 1900u32;
+    doc["emitters"][0]["capacity"] = json!(2000);
+    doc["emitters"][0]["spawn"]["bursts"] = json!([{"time":0,"count":burst}]);
     doc["emitters"]
         .as_array_mut()
         .unwrap()
@@ -135,20 +143,21 @@ fn credits_bound_bursts_and_the_next_birth_preserves_its_ordinal() -> Check<()> 
     let limit = sys.info[0]["spawnPrograms"]["maxBirthsIfAlone"]
         .as_u64()
         .unwrap() as u32;
+    assert!(limit > 0 && limit < burst, "limit={limit} burst={burst}");
     let mut state = Box::new(sim::State::EMPTY);
     state.play(p, 1, 8, [0.; 3], 0);
     state.step(p, 1, &mut sim::Empty);
     let q = state.stats(0);
     assert_eq!(q.live, limit);
-    assert_eq!(q.birth_limited, 501 - limit);
+    assert_eq!(q.birth_limited, burst + 1 - limit);
     assert_eq!(q.dropped, 0);
     assert_eq!(state.stats(1).live, 5);
     state.step(p, 2, &mut sim::Empty);
     let next = state.particle(p, 0, limit as usize).unwrap();
-    assert_eq!(next.ordinal, 501);
+    assert_eq!(next.ordinal, burst + 1);
     assert_eq!(
         json!(next.body.position),
-        preview(&doc, 501, 8)?["result"]["position"]
+        preview(&doc, burst + 1, 8)?["result"]["position"]
     );
     Ok(())
 }

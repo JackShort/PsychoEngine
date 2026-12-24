@@ -1,6 +1,6 @@
 // Atmospheric sky evaluation is shared across all wet receiver pixels.
 // Samples core @group(0) sky dome directly via global.wgsl `panorama` / `horizon`.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
 @group(1) @binding(1) var stormDome: texture_storage_2d<rgba16float, write>;
 
 @compute @workgroup_size(8, 8, 1)

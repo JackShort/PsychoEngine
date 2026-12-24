@@ -5,7 +5,7 @@ use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
 use flate2::{Compression,write::GzEncoder};
 use super::{desktop::{Os,Player},project::{atomic,local,cook_for}};
-use world::Project;
+use world::{Project,Release};
 
 #[path="pack_reuse.rs"]
 mod reuse;
@@ -486,7 +486,12 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
    Ok((verify(dest)?,compressed_only_files))
 }
 pub fn verify(dest:&Path)->Result<Value>{
-    verify_layout(dest,None)
+    verify_layout(dest,None,true)
+}
+/// The same without the gzip and Brotli copies, for a reader of the originals alone. Unpacking
+/// the copies again takes most of the time of `verify`.
+pub fn verify_originals(dest:&Path)->Result<Value>{
+    verify_layout(dest,None,false)
 }
 /// The explicit export opt-in for the presentation-only debug draw pass.
 pub fn debug_draw_requested(args:&Value)->Result<bool>{
@@ -513,7 +518,7 @@ pub fn mark_debug_draw(dest:&Path,max_file_bytes:Option<u64>)->Result<Value>{
 /// and Brotli file remains mandatory. Never use this for sealing or serving.
 pub fn verify_hosted(dest: &Path, options: ExportOptions) -> Result<Value> {
     options.validate()?;
-    verify_layout(dest, Some(options))
+    verify_layout(dest, Some(options), true)
 }
 
 #[derive(Default)]
@@ -550,7 +555,7 @@ impl Distribution {
         Ok(Some(size))
     }
 }
-fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
+fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<Value>{
    let mut layout=Distribution{limit:hosted.and_then(|o|o.max_file_bytes),..Default::default()};
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
    ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
@@ -563,7 +568,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
    ensure!(fs::read(local(dest,&format!("{folder}/manifest.json"))?)?==bytes,"inconsistent manifests");
    for name in ["manifest.json".into(),format!("{folder}/manifest.json")]{
        layout.record(&name,bytes.len())?;
-       layout.gzip(dest,&name,&bytes,None,hosted.is_some())?;
+       if copies{layout.gzip(dest,&name,&bytes,None,hosted.is_some())?;}
    }
    for (name,item) in entries{
        ensure!(item["path"]==format!("{folder}/{name}")&&item["type"]==mime(name),"unexpected manifest path or type");
@@ -611,6 +616,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
        }else if name=="index.html"{
            check_notice_link(std::str::from_utf8(&original)?,&folder,entries.contains_key(NOTICES))?;
        }
+       if !copies{return Ok(layout);}
        let gzip=item["gzipSha256"].as_str();
        ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
        let transfer=item["transfer"].as_u64().filter(|&n|n>0)
@@ -669,10 +675,22 @@ fn browser_only(name:&str)->bool{
 /// What a native export adds to the sealed build.
 #[derive(Default)]
 pub struct NativeOptions{
-    /// PNG bytes of the game's own icon. Without one the player shows the PsychoEngine seal.
-    pub icon:Option<Vec<u8>>,
+    /// The project folder, which holds the icon.
+    pub root:PathBuf,
+    /// A PNG in the project, instead of the one in `game.release`. Without
+    /// either the player shows the PsychoEngine seal.
+    pub icon:Option<String>,
     /// A macOS application bundle around the player.
     pub app:bool,
+}
+impl NativeOptions{
+    /// The game's own icon. A project can check it before a long build.
+    pub fn picture(&self,release:Option<&Release>)->Result<Option<::image::RgbaImage>>{
+        let named=release.and_then(|r|r.icon.as_deref());
+        let Some((path,from))=self.icon.as_deref().map(|p|(p,"")).or(named.map(|p|(p," from game.release.icon"))) else{return Ok(None)};
+        let bytes=fs::read(local(&self.root,path)?).with_context(||format!("cannot read the icon {path}{from}"))?;
+        icon_image(&bytes).with_context(||format!("cannot use the icon {path}{from}")).map(Some)
+    }
 }
 /// The seal the player falls back to, also used for an application bundle.
 const SEAL:&[u8]=include_bytes!("../../../assets/favicons/icon-512.png");
@@ -682,7 +700,8 @@ pub const NATIVE_ICON:&str="desktop/icon.png";
 /// image is centred on a transparent square.
 fn icon_image(bytes:&[u8])->Result<::image::RgbaImage>{
     let decoded=crate::image::Image::decode(bytes).context("the icon must be a PNG")?;
-    ensure!(decoded.w.min(decoded.h)>=16,"the icon must be at least 16 pixels on a side");
+    ensure!(decoded.w.min(decoded.h)>=16,"the icon must be at least 16 pixels on a side. It is {} by {}",decoded.w,decoded.h);
+    ensure!(decoded.pixels.iter().any(|p|p[3]>0),"every pixel of the icon is transparent");
     let raw=decoded.pixels.concat();
     let source=::image::RgbaImage::from_raw(decoded.w,decoded.h,raw).context("invalid icon")?;
     let side=decoded.w.max(decoded.h);
@@ -740,9 +759,12 @@ fn icns(image:&::image::RgbaImage)->Result<Vec<u8>>{
     out.extend_from_slice(&body);
     Ok(out)
 }
-fn plist(name:&str,id:&str,executable:&str,version:&str)->String{
+fn plist(name:&str,id:&str,executable:&str,version:&str,copyright:Option<&str>)->String{
     let x=|s:&str|s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+    // macOS reads numbers only, so the label of a beta stays out.
+    let version=version.split('-').next().unwrap_or_default();
     let version=if !version.is_empty()&&version.split('.').all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())){version}else{"1.0"};
+    let copyright=copyright.map_or(String::new(),|c|format!("\n  <key>NSHumanReadableCopyright</key><string>{}</string>",x(c)));
     format!(r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -758,7 +780,7 @@ fn plist(name:&str,id:&str,executable:&str,version:&str)->String{
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{version}</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHighResolutionCapable</key><true/>{copyright}
 </dict>
 </plist>
 "#,name=x(name),executable=x(executable),id=x(id))
@@ -788,7 +810,10 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     if target.os==Os::Windows{
         crate::desktop::windows::check_names(sealed["files"].as_object().context("missing files")?.keys().map(String::as_str).filter(|n|!browser_only(n)))?;
     }
-    let icon=options.icon.as_deref().map(icon_image).transpose()?;
+    let release:Option<Release>=serde_json::from_value(game["release"].clone())?;
+    let release=release.unwrap_or_default();
+    release.validate().map_err(|e|anyhow::anyhow!("game.release: {e}"))?;
+    let icon=options.picture(Some(&release))?;
     // Everything the player reads sits in `content` beside it, or in
     // `Resources/content` of an application bundle, where it also looks.
     let bundle=options.app.then(||dest.join(format!("{id}.app/Contents")));
@@ -830,11 +855,17 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
     let name=game["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
-    let version=sealed["version"].as_str().unwrap_or_default();
+    // A game without a version of its own shows the engine's.
+    let version=release.version.as_deref().or(sealed["version"].as_str()).unwrap_or_default();
+    let copyright=release.copyright.as_deref();
+    let mut warnings=player.warnings.clone();
+    if let Some(i)=icon.as_ref().filter(|i|i.width()<256){
+        warnings.push(format!("the icon is {} pixels wide, so it looks blurred where Windows and macOS show it large. Use a square of 1024 pixels",i.width()));
+    }
     let used=if icon.is_some(){"game"}else{"default"};
     let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
     let program=if target.os==Os::Windows{
-        let brand=crate::desktop::windows::Brand{name,executable:&executable,version,icon:&image};
+        let brand=crate::desktop::windows::Brand{name,executable:&executable,version,company:release.company.as_deref(),copyright,icon:&image};
         Cow::Owned(crate::desktop::windows::branded(&player.bytes,&brand)?)
     }else{Cow::Borrowed(&player.bytes)};
     crate::desktop::write_program(&programs.join(&executable),&program)?;
@@ -843,14 +874,17 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     let mut out=json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
         "executable":executable,"playerSha256":sha(&program),"icon":used,"target":target.to_string()});
     if !player.extras.is_empty(){out["shaderCompiler"]=crate::desktop::describe(&player.extras)}
-    if !player.warnings.is_empty(){out["warnings"]=json!(player.warnings)}
+    if let Some(v)=&release.version{out["version"]=json!(v)}
     if let Some(b)=&bundle{
         fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;
         fs::write(b.join("Resources/THIRD-PARTY-NOTICES.txt"),&player.notices)?;
-        fs::write(b.join("Info.plist"),plist(name,&id,&executable,version))?;
+        fs::write(b.join("Info.plist"),plist(name,&id,&executable,version,copyright))?;
         out["app"]=json!(format!("{id}.app"));
         out["executable"]=json!(format!("{id}.app/Contents/MacOS/{executable}"));
+        warnings.extend(crate::desktop::seal(&dest.join(format!("{id}.app"))));
+        out["playerSha256"]=json!(sha(&fs::read(programs.join(&executable))?));
     }
+    if !warnings.is_empty(){out["warnings"]=json!(warnings)}
     Ok(out)
 }
 fn encoding(header:&str,has_br:bool)->&'static str{
@@ -1000,6 +1034,74 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_desktop_export_takes_its_details_and_icon_from_the_project()->Result<()>{
+        let dir=std::env::temp_dir().join(format!("engine-desktop-release-{}-{}",std::process::id(),crate::store::now()));
+        let _guard=Staging(dir.clone());
+        fs::create_dir_all(dir.join("assets"))?;
+        let picture=|name:&str,w:u32,h:u32,colour:[u8;4]|fs::write(dir.join("assets").join(name),png_bytes(&::image::RgbaImage::from_pixel(w,h,::image::Rgba(colour)))?).map_err(anyhow::Error::from);
+        picture("red.png",300,300,[255,0,0,255])?;
+        picture("blue.png",64,64,[0,0,255,255])?;
+        picture("tiny.png",300,8,[255;4])?;
+        picture("clear.png",64,64,[9,9,9,0])?;
+        fs::write(dir.join("assets/photo.png"),b"\xff\xd8\xff\xe0 a JPEG")?;
+        let player=Player{target:crate::desktop::Target::host(),bytes:std::fs::read(std::env::current_exe()?)?,notices:b"notices".to_vec(),extras:vec![],warnings:vec![]};
+        let made=std::cell::Cell::new(0);
+        let export=|release:Value,icon:Option<&str>|->Result<(PathBuf,Value)>{
+            made.set(made.get()+1);
+            let (from,dest)=(dir.join(format!("web{}",made.get())),dir.join(format!("desktop{}",made.get())));
+            let build="0123456789abcdef0123";
+            let folder=format!("app-{build}");
+            let world=serde_json::to_vec(&json!({"game":{"name":"Quarry","release":release},"scene":{"entities":[]}}))?;
+            let mut files=BTreeMap::new();
+            fs::create_dir_all(&from)?;
+            for (key,data) in [("world.json",&world[..]),("orders.psbc",b"psbc"),("interface.pui",b"pui")]{
+                files.insert(key,emit(&from,&format!("{folder}/{key}"),data,true)?);
+            }
+            let bytes=serde_json::to_vec(&json!({"build":build,"project":"quarry","version":crate::VERSION,"renderer":"spatial","files":files}))?;
+            fs::write(from.join("manifest.json"),&bytes)?;
+            fs::write(from.join(&folder).join("manifest.json"),&bytes)?;
+            fs::create_dir_all(&dest)?;
+            let options=NativeOptions{root:dir.clone(),icon:icon.map(str::to_string),app:false};
+            let out=export_native(&from,&dest,&player,&options)?;
+            Ok((dest,out))
+        };
+        let colour=|dest:&Path|->Result<[u8;4]>{Ok(crate::image::Image::decode(&fs::read(dest.join("content").join(NATIVE_ICON))?)?.pixels[0])};
+        let details=json!({"version":"3.1.4-beta.2","company":"Two Lamps","copyright":"© 2026 Two Lamps","icon":"assets/red.png"});
+        let (dest,out)=export(details.clone(),None)?;
+        assert_eq!((out["version"].as_str(),out["icon"].as_str(),out.get("warnings")),(Some("3.1.4-beta.2"),Some("game"),None));
+        assert_eq!(colour(&dest)?,[255,0,0,255]);
+        if cfg!(windows){
+            let program=fs::read(dest.join(out["executable"].as_str().unwrap()))?;
+            for text in ["CompanyName","Two Lamps","© 2026 Two Lamps","3.1.4-beta.2"]{
+                let text:Vec<u8>=text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                // The test program holds this text as UTF-8 only.
+                assert!(program.windows(text.len()).any(|w|w==text));
+            }
+        }
+        // The option of an export wins, and a small picture is worth a word.
+        let (dest,out)=export(details,Some("assets/blue.png"))?;
+        assert_eq!(colour(&dest)?,[0,0,255,255]);
+        assert!(out["warnings"][0].as_str().unwrap().contains("64 pixels wide"));
+        let (dest,out)=export(Value::Null,None)?;
+        assert_eq!((out.get("version"),out["icon"].as_str(),dest.join("content").join(NATIVE_ICON).exists()),(None,Some("default"),false));
+        for (icon,why) in [("photo","must be a PNG"),("tiny","It is 300 by 8"),("clear","transparent"),("gone","cannot read the icon assets/gone.png from game.release.icon")]{
+            let path=format!("assets/{icon}.png");
+            let said=format!("{:#}",export(json!({"icon":path}),None).unwrap_err());
+            assert!(said.contains(why)&&said.contains(&path)&&said.contains("game.release.icon"),"{said}");
+            let said=format!("{:#}",export(Value::Null,Some(&path)).unwrap_err());
+            assert!(said.contains(&path)&&!said.contains("game.release"),"{said}");
+        }
+        assert!(format!("{:#}",export(json!({"version":"one"}),None).unwrap_err()).contains("game.release: version is one to four numbers"));
+        Ok(())
+    }
+    #[test]
+    fn a_mac_bundle_shows_numbers_and_the_copyright(){
+        let text=plist("Quarry","quarry","quarry","1.2.0-beta.1",Some("© A & B"));
+        assert!(text.contains("<key>CFBundleShortVersionString</key><string>1.2.0</string>"));
+        assert!(text.contains("<true/>\n  <key>NSHumanReadableCopyright</key><string>© A &amp; B</string>\n</dict>"));
+        assert!(plist("Quarry","quarry","quarry","0.2.2",None).contains("<true/>\n</dict>"));
+    }
+    #[test]
     fn compressed_only_and_max_file_bytes_roundtrip_and_verify()->Result<()>{
         let dir = std::env::temp_dir().join(format!(
             "engine-compressed-only-{}-{}",
@@ -1126,6 +1228,7 @@ mod tests {
             }
         }
         assert!(verify(&all_compressed).is_err());
+        assert_eq!(verify_originals(&all_compressed)?["manifestSha256"], sha(&fs::read(all_compressed.join("manifest.json"))?));
         let report = hosted()?;
         assert_eq!(report["hosted"]["omittedGzip"], omitted);
         assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
@@ -1142,6 +1245,7 @@ mod tests {
             assert!(format!("{:#}",hosted().unwrap_err()).contains(file));
             fs::write(&path,b"corrupt")?;
             assert!(hosted().is_err());
+            assert!(verify_originals(&all_compressed).is_err());
             fs::write(&path,bytes)?;
         }
         hosted()?;

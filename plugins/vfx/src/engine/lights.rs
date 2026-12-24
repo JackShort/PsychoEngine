@@ -1,17 +1,14 @@
 //! Native point lights are a bounded publication of the fixed-tick state.
-//! Store the chosen rank on each particle so a new Wasm instance can recover
-//! exactly the previous accepted IDs and flux before integrating the next tick.
+//! Store the chosen rank on each particle (`Particle.light_status`) so restore
+//! recovers exact previous accepted IDs and flux before integrating the next tick.
 use super::*;
 use plan::{LAMP_CAPACITY, NativeLight};
 
-// Particle.flags bits 3..7 are independent of contact counts, break and follow.
-// Zero means no native record, 1..16 are publication ranks.
-const MASK: u32 = 31 << 3;
-const OVERFLOW: u32 = 17;
-const POLICY: u32 = 18;
-const DARK: u32 = 19;
-const OUTSIDE: u32 = 20;
-const _: () = assert!(LAMP_CAPACITY < OVERFLOW as usize);
+// Zero means no native record; 1..=LAMP_CAPACITY are publication ranks.
+const OVERFLOW: u32 = LAMP_CAPACITY as u32 + 1;
+const POLICY: u32 = LAMP_CAPACITY as u32 + 2;
+const DARK: u32 = LAMP_CAPACITY as u32 + 3;
+const OUTSIDE: u32 = LAMP_CAPACITY as u32 + 4;
 
 #[derive(Default)]
 pub struct LightStats {
@@ -41,19 +38,23 @@ fn inside([x, y, z]: Vec3) -> bool {
 // Sort by descending priority then ascending stable ID. Slot is payload.
 type Key = (u32, u32, usize);
 #[inline(never)]
-fn insert(top: &mut [Key; LAMP_CAPACITY], key: Key) {
-    let mut k = LAMP_CAPACITY - 1;
+fn insert(top: &mut [Key; LAMP_CAPACITY], len: &mut usize, key: Key) {
+    let mut k = (*len).min(LAMP_CAPACITY - 1);
+    if *len < LAMP_CAPACITY {
+        *len += 1;
+    }
     while k != 0 && key < top[k - 1] {
         k -= 1
     }
-    top.copy_within(k..LAMP_CAPACITY - 1, k + 1);
+    top.copy_within(k..(*len - 1), k + 1);
     top[k] = key;
 }
 
 impl State {
     pub(super) fn select_lights(&mut self, plan: &Plan) {
-        // Keep the 16 best sort keys, without sorting or allocating the pool.
+        // Keep the best LAMP_CAPACITY sort keys without sorting the full pool.
         let mut top = [(u32::MAX, u32::MAX, usize::MAX); LAMP_CAPACITY];
+        let mut top_len = 0usize;
         for (ei, e) in emitters(plan).iter().enumerate() {
             if e.flags & plan::NATIVE_LIGHT == 0 {
                 continue;
@@ -73,8 +74,8 @@ impl State {
                     let (now, prev) = projected(e, v, a, self.tick);
                     if inside(now) & inside(prev) {
                         let key = (!spec.priority, a.id, ix);
-                        if key < top[LAMP_CAPACITY - 1] {
-                            insert(&mut top, key);
+                        if top_len < LAMP_CAPACITY || key < top[LAMP_CAPACITY - 1] {
+                            insert(&mut top, &mut top_len, key);
                         }
                         // Winners get their final rank only after all emitters.
                         OVERFLOW
@@ -82,15 +83,14 @@ impl State {
                         OUTSIDE
                     }
                 };
-                a.flags = (a.flags & !MASK) | (status << 3);
+                a.light_status = status;
             }
         }
-        for (rank, (_, _, ix)) in top.into_iter().enumerate() {
+        for (rank, (_, _, ix)) in top[..top_len].iter().copied().enumerate() {
             if ix == usize::MAX {
                 break;
             }
-            let a = &mut self.particles[ix];
-            a.flags = (a.flags & !MASK) | (((rank + 1) as u32) << 3);
+            self.particles[ix].light_status = (rank + 1) as u32;
         }
     }
 
@@ -115,7 +115,7 @@ impl State {
             }
             for j in 0..self.emitters[ei].live {
                 let a = &self.particles[slot(e, self.heads[ei], j)];
-                match (a.flags & MASK) >> 3 {
+                match a.light_status {
                     OVERFLOW => s.capacity += 1,
                     POLICY => s.policy += 1,
                     DARK => s.dark += 1,

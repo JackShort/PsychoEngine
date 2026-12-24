@@ -19,11 +19,10 @@ use world::Project;
 use world::plugin::{PluginId, PluginState};
 
 pub const BIN_COUNT: usize = 64;
+const DEFAULT_INSTANCES: u32 = 16;
 const COUNTER_WORDS: usize = 128; // covers stats[0..96] with headroom
 const LOOKS_WORDS: usize = 200 * EMITTERS + 4 * 208;
-const FIELDS_VEC4S: usize = 4 * 16 * 66;
-const CONTROLS_VEC4S: usize = 17 * 16;
-const SURFACES_VEC4S: usize = 9 * EMITTERS;
+const SURFACES_VEC4S: usize = (EMITTERS / 4) + EMITTERS * 8;
 const DEFAULT_MESH_VERTICES: u32 = 24; // 8-triangle octahedron default
 
 /// Embedded native WGSL shader sources and linked shader table for `naga` validation.
@@ -84,9 +83,40 @@ struct VfxUniform {
     eye: [f32; 4],
     screen: [f32; 4],
     clip: [[f32; 4]; 4],
+    origin: [f32; 4],
+    soft_fade: [[f32; 4]; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<VfxUniform>() == 144);
+const _: () = assert!(std::mem::size_of::<VfxUniform>() == 224);
+
+fn max_gpu_slots(device: &wgpu::Device, inst_cap: u32) -> u32 {
+    let limits = device.limits();
+    let max_storage = limits.max_storage_buffer_binding_size as u64;
+    let by_particle = max_storage / 64;
+    let max_words_bits = max_storage / (BIN_COUNT as u64 * 2 * 4);
+    let max_words_trails = max_storage / ((inst_cap.max(1) as u64) * 4);
+    let by_words = max_words_bits.min(max_words_trails).saturating_mul(32);
+    let by_dispatch = (limits.max_compute_workgroups_per_dimension as u64).saturating_mul(64);
+    let by_layers = (u32::MAX / 3) as u64;
+    by_particle
+        .min(by_words)
+        .min(by_dispatch)
+        .min(by_layers)
+        .max(1) as u32
+}
+
+fn accumulate_passes(slots: u32) -> u32 {
+    let target = (slots as u64).max(1);
+    let mut span = 1u64;
+    let mut passes = 0u32;
+    while span < target {
+        span = span.saturating_mul(8);
+        passes += 1;
+    }
+    // Even pass count guarantees final arc lengths land back in `lengths` (A -> B -> A).
+    let passes = passes.max(2);
+    if passes % 2 == 1 { passes + 1 } else { passes }
+}
 
 fn make_storage_buf(device: &wgpu::Device, label: &str, size: u64, copy_dst: bool) -> wgpu::Buffer {
     let mut usage = wgpu::BufferUsages::STORAGE;
@@ -372,7 +402,11 @@ pub struct VfxRenderInstance {
     extent: [u32; 2],
     hdr_format: wgpu::TextureFormat,
     uploaded_config_hash: [u8; 32],
+    slot_capacity: u32,
+    instance_capacity: u32,
+    max_workgroups_per_dim: u32,
     live_count: u32,
+    prev_live_count: u32,
     veil_count: u32,
     has_presentation: bool,
     has_surfaces: bool,
@@ -397,9 +431,9 @@ pub struct VfxRenderInstance {
     bits: wgpu::Buffer,
     ordered: wgpu::Buffer,
     trails: wgpu::Buffer,
-    _links: wgpu::Buffer,
-    _lengths: wgpu::Buffer,
-    _scratch: wgpu::Buffer,
+    links: wgpu::Buffer,
+    lengths: wgpu::Buffer,
+    scratch: wgpu::Buffer,
     forms: wgpu::Buffer,
     atlas: wgpu::Buffer,
     looks: wgpu::Buffer,
@@ -414,14 +448,21 @@ pub struct VfxRenderInstance {
     _receiver_ids: wgpu::Texture,
     receiver_ids_view: wgpu::TextureView,
 
-    // Layouts needed on resize and for a flipbook
+    // Layouts needed on dynamic buffer growth, resize, mesh/flipbook upload
+    generate_bgl: wgpu::BindGroupLayout,
     publish_bgl: wgpu::BindGroupLayout,
     display_bgl: wgpu::BindGroupLayout,
+    reset_bgl: wgpu::BindGroupLayout,
     classify_bgl: wgpu::BindGroupLayout,
+    rank_bgl: wgpu::BindGroupLayout,
+    link_bgl: wgpu::BindGroupLayout,
+    accumulate_bgl: wgpu::BindGroupLayout,
     light_bgl: wgpu::BindGroupLayout,
+    mesh_bgl: wgpu::BindGroupLayout,
     veil_bgl: wgpu::BindGroupLayout,
     sheets_bgl: wgpu::BindGroupLayout,
     receiver_bgl: wgpu::BindGroupLayout,
+    trail_bgl: wgpu::BindGroupLayout,
 
     // Compute pipelines & bind groups
     generate_pipe: wgpu::ComputePipeline,
@@ -462,12 +503,176 @@ pub struct VfxRenderInstance {
 }
 
 impl VfxRenderInstance {
+    /// Dynamically grow particle-slot and instance-capacity GPU storage buffers
+    /// (clamped only by `device.limits().max_storage_buffer_binding_size`).
+    fn ensure_capacities(
+        &mut self,
+        device: &wgpu::Device,
+        required_slots: u32,
+        required_instances: u32,
+    ) {
+        let max_inst = crate::engine::INSTANCES as u32;
+        let target_inst = required_instances
+            .clamp(DEFAULT_INSTANCES, max_inst)
+            .next_power_of_two()
+            .min(max_inst);
+        let new_inst = self.instance_capacity.max(target_inst);
+
+        let hw_max = max_gpu_slots(device, new_inst);
+        let clamped_req = required_slots.max(SLOTS as u32).min(hw_max);
+        let target_slots = clamped_req
+            .checked_next_power_of_two()
+            .unwrap_or(hw_max)
+            .min(hw_max);
+        let new_slots = self.slot_capacity.max(target_slots);
+
+        let grow_slots = new_slots > self.slot_capacity;
+        let grow_inst = new_inst > self.instance_capacity;
+        if !grow_slots && !grow_inst {
+            return;
+        }
+
+        self.slot_capacity = new_slots;
+        self.instance_capacity = new_inst;
+        let slots = self.slot_capacity as u64;
+        let words = self.slot_capacity.div_ceil(32) as u64;
+        let inst = self.instance_capacity as u64;
+
+        if grow_slots {
+            self.source = make_storage_buf(device, "vfx_source", 64 * slots, true);
+            self.extra = make_storage_buf(device, "vfx_extra", 16 * slots, true);
+            self.pose = make_storage_buf(device, "vfx_pose", 16 * slots, false);
+            self.particles = make_storage_buf(device, "vfx_particles", 64 * slots, false);
+            self.projected = make_storage_buf(device, "vfx_projected", 16 * slots, false);
+            self.bits = make_storage_buf(device, "vfx_bits", (2 * BIN_COUNT as u64) * words * 4, false);
+            self.ordered = make_storage_buf(device, "vfx_ordered", 2 * slots * 4, false);
+            self.links = make_storage_buf(device, "vfx_links", 2 * slots * 4, false);
+            self.lengths = make_storage_buf(device, "vfx_lengths", 2 * slots * 4, false);
+            self.scratch = make_storage_buf(device, "vfx_scratch", 2 * slots * 4, false);
+            self.endpoints = make_storage_buf(device, "vfx_endpoints", 16 * slots, true);
+            self.prev_live_count = 0;
+        }
+        if grow_inst {
+            self.veils = make_storage_buf(device, "vfx_veils", inst * EMITTERS as u64 * 96, true);
+            self.fields = make_storage_buf(device, "vfx_fields", 4 * inst * 66 * 16, false);
+            self.controls = make_storage_buf(device, "vfx_controls", 17 * inst * 16, true);
+        }
+        self.trails = make_storage_buf(device, "vfx_trails", inst * words * 4, false);
+        self.rebuild_all_bind_groups(device);
+    }
+
+    fn rebuild_all_bind_groups(&mut self, device: &wgpu::Device) {
+        self.generate_bg = buffer_group(
+            device,
+            "vfx_generate_bg",
+            &self.generate_bgl,
+            &[&self.uniform_alpha, &self.looks, &self.controls, &self.fields],
+        );
+        self.publish_bg = buffer_group(
+            device,
+            "vfx_publish_bg",
+            &self.publish_bgl,
+            &[&self.uniform_alpha, &self.source, &self.particles, &self.atlas],
+        );
+        self.display_bg = buffer_group(
+            device,
+            "vfx_display_bg",
+            &self.display_bgl,
+            &[
+                &self.uniform_alpha,
+                &self.source,
+                &self.particles,
+                &self.atlas,
+                &self.looks,
+                &self.controls,
+                &self.extra,
+                &self.endpoints,
+                &self.fields,
+            ],
+        );
+        self.reset_bg = buffer_group(
+            device,
+            "vfx_reset_bg",
+            &self.reset_bgl,
+            &[
+                &self.uniform_alpha,
+                &self.bins,
+                &self.bits,
+                &self.counters,
+                &self.ordered,
+                &self.trails,
+            ],
+        );
+        self.rank_bg = buffer_group(
+            device,
+            "vfx_rank_bg",
+            &self.rank_bgl,
+            &[&self.uniform_alpha, &self.bins, &self.bits, &self.ordered, &self.counters],
+        );
+        self.link_bg = buffer_group(
+            device,
+            "vfx_link_bg",
+            &self.link_bgl,
+            &[
+                &self.uniform_alpha,
+                &self.particles,
+                &self.pose,
+                &self.trails,
+                &self.counters,
+                &self.links,
+                &self.lengths,
+            ],
+        );
+        self.accumulate_bg_ab = buffer_group(
+            device,
+            "vfx_acc_ab_bg",
+            &self.accumulate_bgl,
+            &[&self.uniform_alpha, &self.lengths, &self.scratch],
+        );
+        self.accumulate_bg_ba = buffer_group(
+            device,
+            "vfx_acc_ba_bg",
+            &self.accumulate_bgl,
+            &[&self.uniform_alpha, &self.scratch, &self.lengths],
+        );
+        self.mesh_bg = buffer_group(
+            device,
+            "vfx_mesh_bg",
+            &self.mesh_bgl,
+            &[
+                &self.uniform_alpha,
+                &self.ordered,
+                &self.particles,
+                &self.pose,
+                &self.projected,
+                &self.forms,
+            ],
+        );
+        self.rebuild_scene_bind_groups(device);
+    }
+
     /// Upload the mesh and the flipbook of the effect. Without them the built-in mesh and an empty sheet stay.
     fn upload_bank(&mut self, gpu: &GpuCtx<'_>, bank: &crate::cook::graphics::Bank) {
         if !bank.forms.is_empty() || self.own_mesh {
             self.own_mesh = !bank.forms.is_empty();
             let built_in = default_octahedron_geometry();
             let forms = if self.own_mesh { bank.forms.as_slice() } else { &built_in };
+            if forms.len() as u64 > self.forms.size() {
+                self.forms = make_storage_buf(gpu.device, "vfx_forms", forms.len() as u64, true);
+                self.mesh_bg = buffer_group(
+                    gpu.device,
+                    "vfx_mesh_bg",
+                    &self.mesh_bgl,
+                    &[
+                        &self.uniform_alpha,
+                        &self.ordered,
+                        &self.particles,
+                        &self.pose,
+                        &self.projected,
+                        &self.forms,
+                    ],
+                );
+            }
             gpu.queue.write_buffer(&self.forms, 0, forms);
             // The second row holds the vertices of the fine and the coarse mesh and the larger of both.
             self.mesh_vertices = f32::from_le_bytes(forms[24..28].try_into().unwrap()) as u32;
@@ -568,6 +773,32 @@ impl VfxRenderInstance {
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.receiver_ids_view) },
             ],
         });
+        self.trail_alpha_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx_trail_alpha_bg"),
+            layout: &self.trail_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_alpha.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.particles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.pose.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.links.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.lengths.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.ordered.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.scene_copy_view) },
+            ],
+        });
+        self.trail_glow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx_trail_glow_bg"),
+            layout: &self.trail_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_glow.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.particles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.pose.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.links.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.lengths.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.ordered.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.scene_copy_view) },
+            ],
+        });
     }
 }
 
@@ -609,26 +840,34 @@ impl RenderPlugin for VfxPlugin {
             mapped_at_creation: false,
         });
 
-        let source = make_storage_buf(device, "vfx_source", (64 * SLOTS) as u64, true);
-        let extra = make_storage_buf(device, "vfx_extra", (16 * SLOTS) as u64, true);
-        let veils = make_storage_buf(device, "vfx_veils", (16 * EMITTERS * 96) as u64, true);
-        let pose = make_storage_buf(device, "vfx_pose", (16 * SLOTS) as u64, false);
-        let particles = make_storage_buf(device, "vfx_particles", (64 * SLOTS) as u64, false);
-        let projected = make_storage_buf(device, "vfx_projected", (16 * SLOTS) as u64, false);
+        let initial_inst = DEFAULT_INSTANCES;
+        let hw_max = max_gpu_slots(device, initial_inst);
+        let initial_slots = (SLOTS as u32).min(hw_max).max(1);
+        let words = initial_slots.div_ceil(32) as u64;
+        let slots64 = initial_slots as u64;
+        let inst64 = initial_inst as u64;
+        let max_workgroups_per_dim = device.limits().max_compute_workgroups_per_dimension.max(1);
+
+        let source = make_storage_buf(device, "vfx_source", 64 * slots64, true);
+        let extra = make_storage_buf(device, "vfx_extra", 16 * slots64, true);
+        let veils = make_storage_buf(device, "vfx_veils", inst64 * EMITTERS as u64 * 96, true);
+        let pose = make_storage_buf(device, "vfx_pose", 16 * slots64, false);
+        let particles = make_storage_buf(device, "vfx_particles", 64 * slots64, false);
+        let projected = make_storage_buf(device, "vfx_projected", 16 * slots64, false);
         let counters = make_storage_buf(device, "vfx_counters", (COUNTER_WORDS * 4) as u64, false);
         let bins = make_storage_buf(device, "vfx_bins", (2 * BIN_COUNT * 4) as u64, false);
-        let bits = make_storage_buf(device, "vfx_bits", (2 * BIN_COUNT * BIN_COUNT * 4) as u64, false);
-        let ordered = make_storage_buf(device, "vfx_ordered", (2 * SLOTS * 4) as u64, false);
-        let trails = make_storage_buf(device, "vfx_trails", ((SLOTS / 32) * 16 * 4) as u64, false);
-        let links = make_storage_buf(device, "vfx_links", (2 * SLOTS * 4) as u64, false);
-        let lengths = make_storage_buf(device, "vfx_lengths", (2 * SLOTS * 4) as u64, false);
-        let scratch = make_storage_buf(device, "vfx_scratch", (2 * SLOTS * 4) as u64, false);
+        let bits = make_storage_buf(device, "vfx_bits", (2 * BIN_COUNT as u64) * words * 4, false);
+        let ordered = make_storage_buf(device, "vfx_ordered", 2 * slots64 * 4, false);
+        let trails = make_storage_buf(device, "vfx_trails", inst64 * words * 4, false);
+        let links = make_storage_buf(device, "vfx_links", 2 * slots64 * 4, false);
+        let lengths = make_storage_buf(device, "vfx_lengths", 2 * slots64 * 4, false);
+        let scratch = make_storage_buf(device, "vfx_scratch", 2 * slots64 * 4, false);
         let forms = make_storage_buf(device, "vfx_forms", (32 + 32 * 768) as u64, true);
         let atlas = make_storage_buf(device, "vfx_atlas", (32 + 64) as u64, true);
         let looks = make_storage_buf(device, "vfx_looks", (LOOKS_WORDS * 4) as u64, true);
-        let fields = make_storage_buf(device, "vfx_fields", (FIELDS_VEC4S * 16) as u64, false);
-        let controls = make_storage_buf(device, "vfx_controls", (CONTROLS_VEC4S * 16) as u64, true);
-        let endpoints = make_storage_buf(device, "vfx_endpoints", (16 * SLOTS) as u64, true);
+        let fields = make_storage_buf(device, "vfx_fields", 4 * inst64 * 66 * 16, false);
+        let controls = make_storage_buf(device, "vfx_controls", 17 * inst64 * 16, true);
+        let endpoints = make_storage_buf(device, "vfx_endpoints", 16 * slots64, true);
         let surfaces = make_storage_buf(device, "vfx_surfaces", (SURFACES_VEC4S * 16) as u64, true);
 
         let default_mesh = default_octahedron_geometry();
@@ -795,6 +1034,7 @@ impl RenderPlugin for VfxPlugin {
                 bgl_storage(3, v_only, true),
                 bgl_storage(4, v_only, true),
                 bgl_storage(5, v_only, true),
+                bgl_tex_f32(6, f_only),
             ],
         });
 
@@ -915,6 +1155,7 @@ impl RenderPlugin for VfxPlugin {
                 wgpu::BindGroupEntry { binding: 3, resource: links.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: lengths.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: ordered.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
             ],
         });
         let trail_glow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -927,6 +1168,7 @@ impl RenderPlugin for VfxPlugin {
                 wgpu::BindGroupEntry { binding: 3, resource: links.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: lengths.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: ordered.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
             ],
         });
 
@@ -1017,7 +1259,11 @@ impl RenderPlugin for VfxPlugin {
             extent: gpu.extent,
             hdr_format: gpu.hdr_format,
             uploaded_config_hash: [0; 32],
+            slot_capacity: initial_slots,
+            instance_capacity: initial_inst,
+            max_workgroups_per_dim,
             live_count: 0,
+            prev_live_count: 0,
             veil_count: 0,
             has_presentation: false,
             has_surfaces: false,
@@ -1037,9 +1283,9 @@ impl RenderPlugin for VfxPlugin {
             bits,
             ordered,
             trails,
-            _links: links,
-            _lengths: lengths,
-            _scratch: scratch,
+            links,
+            lengths,
+            scratch,
             forms,
             atlas,
             looks,
@@ -1051,13 +1297,20 @@ impl RenderPlugin for VfxPlugin {
             scene_copy_view,
             _receiver_ids: receiver_ids,
             receiver_ids_view,
+            generate_bgl,
             publish_bgl,
             display_bgl,
+            reset_bgl,
             classify_bgl,
+            rank_bgl,
+            link_bgl,
+            accumulate_bgl,
             light_bgl,
+            mesh_bgl,
             veil_bgl,
             sheets_bgl,
             receiver_bgl,
+            trail_bgl,
             generate_pipe,
             generate_bg,
             publish_pipe,
@@ -1110,23 +1363,25 @@ impl RenderPluginInstance for VfxRenderInstance {
         let sh = frame.screen.y.max(1.0);
         let profile_flag = if frame.compact_profile { 4u32 } else { 0u32 };
 
-        let mut u_alpha = VfxUniform {
-            clock: [frame.time_seconds, frame.dt, frame.tick as f32, frame.alpha],
-            ids: [frame.tick, 0, frame.gpu_frame, profile_flag],
-            params: [SLOTS as u32, EMITTERS as u32, 0, 0],
-            eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
-            screen: [sw, sh, 1.0 / sw, 1.0 / sh],
-            clip: frame.clip.to_cols_array_2d(),
-        };
-        let mut u_glow = u_alpha;
-        u_glow.params[2] = 64;
+        let mut soft_fade = [[0.0f32; 4]; 4];
 
         if let Some(vfx) = sim.and_then(|s| s.as_any().downcast_ref::<VfxState>()) {
-            let live = vfx.packed_rows.len().min(SLOTS);
+            let required_slots = (vfx.effective_slots().min(u32::MAX as usize) as u32)
+                .max(vfx.packed_rows.len().min(u32::MAX as usize) as u32);
+            let required_instances = (vfx.runtime.instance_len() as u32).max(DEFAULT_INSTANCES);
+            self.ensure_capacities(gpu.device, required_slots, required_instances);
+
+            let cap = self.slot_capacity as usize;
+            let live = vfx.packed_rows.len().min(cap);
             self.live_count = live as u32;
-            self.veil_count = vfx.packed_veils.len().min(16 * EMITTERS) as u32;
+            let max_veils = self.instance_capacity as usize * EMITTERS;
+            self.veil_count = vfx.packed_veils.len().min(max_veils) as u32;
             self.has_presentation = !vfx.presentation_code.is_empty();
             self.has_surfaces = !vfx.surfaces_table.is_empty();
+
+            for i in 0..EMITTERS {
+                soft_fade[i / 4][i % 4] = vfx.plan.emitters[i].soft_fade_distance;
+            }
 
             if live > 0 {
                 queue.write_buffer(&self.source, 0, bytemuck::cast_slice(&vfx.packed_rows[..live]));
@@ -1135,11 +1390,14 @@ impl RenderPluginInstance for VfxRenderInstance {
                     queue.write_buffer(&self.endpoints, 0, bytemuck::cast_slice(&vfx.packed_extras[..live]));
                 }
             }
-            if live < SLOTS {
-                // Zero-out one tail sentinel particle or full unused tail to prevent stale ghosts
-                let zeros = vec![0u32; (SLOTS - live) * 16];
-                queue.write_buffer(&self.source, (live * 64) as u64, bytemuck::cast_slice(&zeros));
+            if live < self.prev_live_count as usize {
+                let clear_n = (self.prev_live_count as usize).min(cap) - live;
+                if clear_n > 0 {
+                    let zeros = vec![0u32; clear_n * 16];
+                    queue.write_buffer(&self.source, (live * 64) as u64, bytemuck::cast_slice(&zeros));
+                }
             }
+            self.prev_live_count = live as u32;
             if self.veil_count > 0 {
                 queue.write_buffer(
                     &self.veils,
@@ -1148,7 +1406,8 @@ impl RenderPluginInstance for VfxRenderInstance {
                 );
             }
             if !vfx.packed_display.is_empty() {
-                queue.write_buffer(&self.controls, 0, bytemuck::cast_slice(&vfx.packed_display));
+                let disp_n = vfx.packed_display.len().min(self.instance_capacity as usize);
+                queue.write_buffer(&self.controls, 0, bytemuck::cast_slice(&vfx.packed_display[..disp_n]));
             }
             if vfx.config_hash != self.uploaded_config_hash {
                 self.uploaded_config_hash = vfx.config_hash;
@@ -1164,12 +1423,23 @@ impl RenderPluginInstance for VfxRenderInstance {
                     queue.write_buffer(&self.surfaces, 0, &vfx.surfaces_table[..len]);
                 }
             }
-            u_alpha.params[0] = SLOTS as u32;
-            u_glow.params[0] = SLOTS as u32;
         } else {
             self.live_count = 0;
             self.veil_count = 0;
         }
+
+        let u_alpha = VfxUniform {
+            clock: [frame.time_seconds, frame.dt, frame.tick as f32, frame.alpha],
+            ids: [frame.tick, self.instance_capacity, frame.gpu_frame, profile_flag],
+            params: [self.slot_capacity, EMITTERS as u32, 0, 0],
+            eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
+            screen: [sw, sh, 1.0 / sw, 1.0 / sh],
+            clip: frame.clip.to_cols_array_2d(),
+            origin: frame.origin.extend(0.0).to_array(),
+            soft_fade,
+        };
+        let mut u_glow = u_alpha;
+        u_glow.params[2] = 64;
 
         queue.write_buffer(&self.uniform_alpha, 0, bytemuck::bytes_of(&u_alpha));
         queue.write_buffer(&self.uniform_glow, 0, bytemuck::bytes_of(&u_glow));
@@ -1181,7 +1451,7 @@ impl RenderPluginInstance for VfxRenderInstance {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &RenderPassCtx<'_>,
     ) {
-        let chunks = (SLOTS as u32).div_ceil(BIN_COUNT as u32);
+        let chunks = self.slot_capacity.div_ceil(BIN_COUNT as u32);
         match stage {
             RenderStage::PreCompute => {
                 if self.live_count == 0 && self.veil_count == 0 {
@@ -1194,7 +1464,7 @@ impl RenderPluginInstance for VfxRenderInstance {
                 if self.has_presentation {
                     cpass.set_pipeline(&self.generate_pipe);
                     cpass.set_bind_group(0, &self.generate_bg, &[]);
-                    cpass.dispatch_workgroups(4 * 16, 1, 1);
+                    cpass.dispatch_workgroups(4 * self.instance_capacity, 1, 1);
 
                     cpass.set_pipeline(&self.display_pipe);
                     cpass.set_bind_group(0, &self.display_bg, &[]);
@@ -1229,9 +1499,19 @@ impl RenderPluginInstance for VfxRenderInstance {
                         label: Some("vfx_classify_and_link"),
                         timestamp_writes: None,
                     });
+                    let words = self.slot_capacity.div_ceil(32);
+                    let members_len = (BIN_COUNT as u32 * 2).saturating_mul(words);
+                    let trails_len = self.instance_capacity.saturating_mul(words);
+                    let indices_len = self.slot_capacity.saturating_mul(2);
+                    let reset_elems = members_len
+                        .max(trails_len)
+                        .max(indices_len)
+                        .max(COUNTER_WORDS as u32);
+                    let reset_groups = reset_elems.div_ceil(64).min(self.max_workgroups_per_dim);
+
                     cpass.set_pipeline(&self.reset_pipe);
                     cpass.set_bind_group(0, &self.reset_bg, &[]);
-                    cpass.dispatch_workgroups((BIN_COUNT * 2) as u32, 1, 1);
+                    cpass.dispatch_workgroups(reset_groups, 1, 1);
 
                     cpass.set_pipeline(&self.classify_pipe);
                     cpass.set_bind_group(0, &self.classify_bg, &[]);
@@ -1246,7 +1526,8 @@ impl RenderPluginInstance for VfxRenderInstance {
                     cpass.dispatch_workgroups(chunks, 1, 1);
 
                     cpass.set_pipeline(&self.accumulate_pipe);
-                    for step in 0..4u32 {
+                    let passes = accumulate_passes(self.slot_capacity);
+                    for step in 0..passes {
                         let bg = if step % 2 == 0 {
                             &self.accumulate_bg_ab
                         } else {
@@ -1293,7 +1574,7 @@ impl RenderPluginInstance for VfxRenderInstance {
                     multiview_mask: None,
                 });
 
-                let slots = self.live_count.min(SLOTS as u32);
+                let slots = self.live_count.min(self.slot_capacity);
                 if slots > 0 {
                     // 1. Screen-space particle lights
                     rpass.set_pipeline(&self.light_pipe);
@@ -1317,7 +1598,7 @@ impl RenderPluginInstance for VfxRenderInstance {
                 }
 
                 if slots > 0 {
-                    // 4. Alpha sprites, decals, and distortion (3 layers * slots)
+                    // 4. Alpha sprites, decals, and distortion (3 layers * slot_capacity)
                     if self.has_surfaces {
                         rpass.set_pipeline(&self.receiver_pipe);
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
@@ -1327,9 +1608,9 @@ impl RenderPluginInstance for VfxRenderInstance {
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &self.sheets_alpha_bg, &[]);
                     }
-                    // The shader reads the layer from the instance: each layer owns SLOTS instances.
+                    // The shader reads the layer from the instance: each layer owns `slot_capacity` instances.
                     for layer in 0..3 {
-                        let first = layer * SLOTS as u32;
+                        let first = layer * self.slot_capacity;
                         rpass.draw(0..6, first..first + slots);
                     }
 
@@ -1375,7 +1656,8 @@ impl RenderPluginInstance for VfxRenderInstance {
             "ownFlipbook": self.own_atlas,
             "computePipelines": 8,
             "renderPipelines": 8,
-            "slots": SLOTS,
+            "slots": self.slot_capacity,
+            "instances": self.instance_capacity,
             "emitters": EMITTERS,
         })
     }

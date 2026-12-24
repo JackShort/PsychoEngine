@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 pub(super) struct Demand {
     clip: Mat4,
     extent: [Vec3; 3],
-    pub(super) scores: [f32; MAX_LAYERS],
-    pieces: [u32; MAX_LAYERS],
+    pub(super) scores: Vec<f32>,
+    pub(super) translucent_scores: Vec<f32>,
+    pieces: Vec<u32>,
 }
 
 impl Default for Demand {
@@ -15,8 +16,9 @@ impl Default for Demand {
         Self {
             clip: Mat4::IDENTITY,
             extent: [Vec3::ZERO; 3],
-            scores: [0.; MAX_LAYERS],
-            pieces: [0; MAX_LAYERS],
+            scores: vec![0.; MAX_LAYERS],
+            translucent_scores: vec![0.; MAX_LAYERS],
+            pieces: vec![0; MAX_LAYERS],
         }
     }
 }
@@ -25,6 +27,7 @@ impl Demand {
     pub(super) fn begin(&mut self, clip: Mat4) {
         self.aim(clip);
         self.scores.fill(0.);
+        self.translucent_scores.fill(0.);
         self.pieces.fill(0);
     }
     /// Project the following bounds through another view of the same frame.
@@ -50,6 +53,7 @@ impl Demand {
         opacity: f32,
         color: Option<u32>,
         emission: Option<u32>,
+        translucent: bool,
     ) {
         if (color.is_none() && emission.is_none()) || opacity <= 0. {
             return;
@@ -77,6 +81,9 @@ impl Demand {
             // the unbound sentinel if a layer has no authored map.
             if i < MAX_LAYERS {
                 self.scores[i] = (self.scores[i] + area).min(1.);
+                if translucent {
+                    self.translucent_scores[i] = (self.translucent_scores[i] + area).min(1.);
+                }
                 self.pieces[i] += 1;
             }
         }
@@ -115,35 +122,39 @@ mod tests {
         let mut scores = Demand::default();
         let clip = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1., 0.1, 100.);
         scores.begin(clip);
-        scores.include(box_at(0., -3., 2.), 0., 1., Some(117), Some(3));
-        scores.include(box_at(0., -9., 2.), 0., 1., Some(14), Some(14));
-        scores.include(box_at(0., 4., 2.), 0., 1., Some(1), None);
-        scores.include(box_at(28., -9., 2.), 0., 1., Some(2), None);
-        assert!((scores.scores[117] - 0.25).abs() < 1e-5);
-        assert_eq!(scores.scores[117], scores.scores[3]);
+        scores.include(box_at(0., -3., 2.), 0., 1., Some(500), Some(3), false);
+        scores.include(box_at(0., -9., 2.), 0., 1., Some(14), Some(14), true);
+        scores.include(box_at(0., 4., 2.), 0., 1., Some(1), None, false);
+        scores.include(box_at(28., -9., 2.), 0., 1., Some(2), None, false);
+        assert!((scores.scores[500] - 0.25).abs() < 1e-5);
+        assert_eq!(scores.scores[500], scores.scores[3]);
+        assert_eq!(scores.translucent_scores[500], 0.);
         assert!((scores.scores[14] - 1. / 64.).abs() < 1e-5);
+        assert_eq!(scores.translucent_scores[14], scores.scores[14]);
         assert_eq!(scores.pieces[14], 1);
         assert_eq!(scores.report().as_array().unwrap().len(), 3);
         assert_eq!(scores.report()[2]["slot"], 14);
         scores.begin(clip);
         assert_eq!(scores.report(), json!([]));
-        assert_eq!(scores.scores[117], 0.);
+        assert_eq!(scores.scores[500], 0.);
+        assert_eq!(scores.translucent_scores[14], 0.);
     }
 
     #[test]
     fn clip_edges_deformation_and_instance_accumulation_are_bounded() {
         let mut scores = Demand::default();
         scores.begin(Mat4::IDENTITY);
-        scores.include(box_at(1., 0., 1.), 0., 1., Some(5), None);
+        scores.include(box_at(1., 0., 1.), 0., 1., Some(5), None, false);
         assert_eq!(scores.scores[5], 0.125);
-        scores.include(box_at(1.75, 0., 1.), 0.5, 1., None, Some(5));
+        scores.include(box_at(1.75, 0., 1.), 0.5, 1., None, Some(5), false);
         assert_eq!(scores.scores[5], 0.25);
         for _ in 0..16 {
-            scores.include(box_at(0., 0., 2.), 0., 0.25, Some(5), None);
+            scores.include(box_at(0., 0., 2.), 0., 0.25, Some(5), None, true);
         }
         assert_eq!(scores.scores[5], 1.);
+        assert_eq!(scores.translucent_scores[5], 1.);
         scores.begin(Mat4::perspective_rh(1., 1., 0.1, 100.));
-        scores.include(box_at(0., 0., 4.), 0., 1., Some(6), None);
+        scores.include(box_at(0., 0., 4.), 0., 1., Some(6), None, false);
         assert_eq!(scores.scores[6], 1.);
     }
 }

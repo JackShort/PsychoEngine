@@ -19,7 +19,7 @@ struct Cover { @builtin(position) pos:vec4f, @location(0) @interpolate(flat) lay
 }
 // Per moved tile: where destination texel p reads, origin + p * scale,
 // as origin xy and scale z, which is 1, or 2 for a tile that halves.
-@group(0) @binding(3) var<uniform> moves:array<vec4f,512>;
+@group(0) @binding(3) var<uniform> moves:array<vec4f,2048>;
 // A tile carried into a resized atlas or static cache at its new place.
 // A halving tile keeps the nearest depth of each 2 by 2 texels, so its
 // casters stay whole.

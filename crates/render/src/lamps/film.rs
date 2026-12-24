@@ -165,6 +165,7 @@ mod tests {
 
     #[test]
     fn a_dimmer_uses_no_slot_and_a_key_cannot_displace_the_last_source() {
+        let last = MAX_LAMPS - 1;
         let mut lamps = setup(MAX_LAMPS);
         let original = lamps.current.clone();
         assert!(lamps.direct(&[key()]).is_err());
@@ -172,27 +173,28 @@ mod tests {
         lamps
             .direct(&[Cue::Dim {
                 id: "fade".into(),
-                source: "lamp255".into(),
+                source: format!("lamp{last}"),
                 dimmer: 0.25,
             }])
             .unwrap();
         assert_eq!(
-            lamps.current[255].color_watts[3],
-            original[255].color_watts[3] * 0.25
+            lamps.current[last].color_watts[3],
+            original[last].color_watts[3] * 0.25
         );
-        assert_eq!(lamps.current[..255], original[..255]);
+        assert_eq!(lamps.current[..last], original[..last]);
         let all: Vec<u32> = (0..MAX_LAMPS as u32).collect();
         assert!(lamps.film_slots(&all).next().is_none());
     }
 
     #[test]
     fn fixture_identity_includes_the_last_slot() {
-        let mut lamps = setup(MAX_LAMPS - 1);
+        let last = MAX_LAMPS - 1;
+        let mut lamps = setup(last);
         lamps.direct(&[key()]).unwrap();
-        assert_eq!(lamps.film_slots(&[255]).next(), Some("key"));
-        let earlier: Vec<u32> = (0..255).collect();
+        assert_eq!(lamps.film_slots(&[last as u32]).next(), Some("key"));
+        let earlier: Vec<u32> = (0..last as u32).collect();
         assert!(lamps.film_slots(&earlier).next().is_none());
-        let fixture = lamps.current[255];
+        let fixture = lamps.current[last];
         assert_eq!(fixture.pos_radius, [1., 2., 3., 8.]);
         assert_eq!(fixture.color_watts[..3], [0.2, 0.6, 1.]);
         assert_eq!(fixture.cone[1], 0.5);

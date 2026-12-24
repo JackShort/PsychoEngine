@@ -14,24 +14,24 @@ use world::{Issue, Project, Result, valid_id};
 
 pub const PLUGIN_ID: &str = "character-animation";
 
-pub const MAX_RIG_JOINTS: usize = 48;
-pub const MAX_RIG_CHAINS: usize = 12;
-pub const MAX_RIG_DIGITS: usize = 16;
-pub const MAX_RIG_SPRINGS: usize = 8;
-pub const MAX_RIG_COLLIDERS: usize = 8;
-pub const MAX_LIBRARY_PAGES: usize = 128;
-pub const MAX_LIBRARY_POINTS: usize = 8;
-pub const MAX_MOTION_PAGE_VECS: usize = 256;
-pub const MAX_SPEECH_PAGE_VECS: usize = 256;
-pub const MAX_UTTERANCE_FRAMES: usize = 8192;
-pub const MAX_UTTERANCE_PAGES: usize = 128;
-pub const MAX_ATTENTION_SLOTS: usize = 32;
-pub const MAX_ATTENTION_CHANGES: usize = 8;
-pub const MAX_ATTENTION_KEEP: usize = 8;
-pub const MAX_ENSEMBLE_PARTICIPANTS: usize = 4;
-pub const MAX_ENSEMBLE_MARKERS: usize = 24;
-pub const MAX_PUPPET_BODIES: usize = 16;
-pub const MAX_BANK_SAMPLES: usize = 96;
+pub const MAX_RIG_JOINTS: usize = 1024;
+pub const MAX_RIG_CHAINS: usize = 128;
+pub const MAX_RIG_DIGITS: usize = 128;
+pub const MAX_RIG_SPRINGS: usize = 256;
+pub const MAX_RIG_COLLIDERS: usize = 256;
+pub const MAX_LIBRARY_PAGES: usize = 8192;
+pub const MAX_LIBRARY_POINTS: usize = 64;
+pub const MAX_MOTION_PAGE_VECS: usize = 8192;
+pub const MAX_SPEECH_PAGE_VECS: usize = 8192;
+pub const MAX_UTTERANCE_FRAMES: usize = 262_144;
+pub const MAX_UTTERANCE_PAGES: usize = 8192;
+pub const MAX_ATTENTION_SLOTS: usize = 512;
+pub const MAX_ATTENTION_CHANGES: usize = 128;
+pub const MAX_ATTENTION_KEEP: usize = 128;
+pub const MAX_ENSEMBLE_PARTICIPANTS: usize = 64;
+pub const MAX_ENSEMBLE_MARKERS: usize = 512;
+pub const MAX_PUPPET_BODIES: usize = 256;
+pub const MAX_BANK_SAMPLES: usize = 4096;
 
 pub const ALL_COMPONENT_NAMES: [&str; 25] = [
     "MotionBank",
@@ -122,8 +122,11 @@ impl AnimationConfig {
         if !(10..=240).contains(&self.sample_rate_hz) {
             return Err("character-animation.sampleRateHz must be within [10, 240]".into());
         }
-        if self.max_actors > 65_536 {
-            return Err("character-animation.maxActors must be within [0, 65536]".into());
+        if self.max_actors > world::budgets::SAFE_MAX_U32 {
+            return Err(format!(
+                "character-animation.maxActors must be within [0, {}]",
+                world::budgets::SAFE_MAX_U32
+            ));
         }
         for key in self.profiles.keys() {
             if !valid_id(key) {
@@ -287,15 +290,15 @@ fn check_quat(q: V4, name: &str) -> Result<()> {
 // 1. MotionBank & Performer (Legacy 96-sample performer runtime)
 // ============================================================================
 
-/// Compact 96-sample looping motion bank for legacy `Performer` actors.
+/// Looping motion bank for `Performer` actors (up to 4,096 samples).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.MotionBank",
-    summary = "Shared 96-sample looping motion bank storing trajectory and limb landmarks."
+    summary = "Shared looping motion bank storing trajectory and limb landmarks."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MotionBankComponent {
-    #[pe(min = 0, max = 96)]
+    #[pe(min = 0, max = 4096)]
     pub count: u32,
     pub first: Vec<V4>,
     pub middle: Vec<V4>,
@@ -305,15 +308,16 @@ pub struct MotionBankComponent {
 impl MotionBankComponent {
     pub fn validate(&self) -> Result<()> {
         if self.count as usize > MAX_BANK_SAMPLES {
-            return Err("MotionBank.count must be <= 96".into());
+            return Err(format!("MotionBank.count must be <= {MAX_BANK_SAMPLES}"));
         }
+        let max_slice = MAX_BANK_SAMPLES * 8;
         for (name, slice) in [
             ("MotionBank.first", &self.first),
             ("MotionBank.middle", &self.middle),
             ("MotionBank.last", &self.last),
         ] {
-            if slice.len() > 256 {
-                return Err(format!("{name} exceeds 256 vec4 entries"));
+            if slice.len() > max_slice {
+                return Err(format!("{name} exceeds {max_slice} vec4 entries"));
             }
             check_vec4_slice(slice, -512.0, 512.0, name)?;
         }
@@ -522,11 +526,11 @@ impl_bin_struct!(PerformerComponent {
 pub struct RigComponent {
     #[pe(min = 1, max = 1)]
     pub version: u32,
-    #[pe(min = 1, max = 48)]
+    #[pe(min = 1, max = 1024)]
     pub joints: u32,
-    #[pe(min = 0, max = 12)]
+    #[pe(min = 0, max = 128)]
     pub count: u32,
-    #[pe(min = 0, max = 47)]
+    #[pe(min = 0, max = 1023)]
     pub spine: u32,
     pub bind: Vec<V4>,
     pub frame: Vec<V4>,
@@ -538,7 +542,7 @@ pub struct RigComponent {
     pub springs: Vec<V4>,
     pub colliders: Vec<V4>,
     pub axis: Vec<V4>,
-    #[pe(min = 0, max = 47)]
+    #[pe(min = 0, max = 1023)]
     pub mirror: Vec<u32>,
     #[pe(min = 0.0, max = 10.0)]
     pub control: V4,
@@ -573,10 +577,10 @@ impl RigComponent {
             return Err("Rig.version must be 1".into());
         }
         if !(1..=MAX_RIG_JOINTS as u32).contains(&self.joints) {
-            return Err("Rig.joints must be within [1, 48]".into());
+            return Err(format!("Rig.joints must be within [1, {MAX_RIG_JOINTS}]"));
         }
         if self.count as usize > MAX_RIG_CHAINS {
-            return Err("Rig.count must be within [0, 12]".into());
+            return Err(format!("Rig.count must be within [0, {MAX_RIG_CHAINS}]"));
         }
         if self.spine >= self.joints {
             return Err("Rig.spine must be < Rig.joints".into());
@@ -587,19 +591,21 @@ impl RigComponent {
             || self.axis.len() > MAX_RIG_JOINTS
             || self.mirror.len() > MAX_RIG_JOINTS
         {
-            return Err("Rig joint arrays exceed 48 entries".into());
+            return Err(format!("Rig joint arrays exceed {MAX_RIG_JOINTS} entries"));
         }
         if self.chains.len() > MAX_RIG_CHAINS
             || self.tips.len() > MAX_RIG_CHAINS
             || self.poles.len() > MAX_RIG_CHAINS
         {
-            return Err("Rig chain arrays exceed 12 entries".into());
+            return Err(format!("Rig chain arrays exceed {MAX_RIG_CHAINS} entries"));
         }
         if self.digits.len() > MAX_RIG_DIGITS {
-            return Err("Rig.digits exceeds 16 entries".into());
+            return Err(format!("Rig.digits exceeds {MAX_RIG_DIGITS} entries"));
         }
         if self.springs.len() > MAX_RIG_SPRINGS || self.colliders.len() > MAX_RIG_COLLIDERS {
-            return Err("Rig springs/colliders exceed 8 entries".into());
+            return Err(format!(
+                "Rig springs/colliders exceed {MAX_RIG_SPRINGS}/{MAX_RIG_COLLIDERS} entries"
+            ));
         }
         check_vec4_slice(&self.bind, -10_000.0, 10_000.0, "Rig.bind")?;
         for q in &self.frame {
@@ -614,41 +620,41 @@ impl RigComponent {
         check_vec4_slice(&self.colliders, -10_000.0, 10_000.0, "Rig.colliders")?;
         check_vec4_slice(&self.axis, -10_000.0, 10_000.0, "Rig.axis")?;
         if self.mirror.iter().any(|&m| m >= MAX_RIG_JOINTS as u32) {
-            return Err("Rig.mirror index must be < 48".into());
+            return Err(format!("Rig.mirror index must be < {MAX_RIG_JOINTS}"));
         }
         check_slice_f32(&self.control, 0.0, 10.0, "Rig.control")?;
         Ok(())
     }
 
-    pub fn bind_array(&self) -> [V4; MAX_RIG_JOINTS] {
-        pad_v4(&self.bind, [0.0; 4])
+    pub fn bind_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.bind, (self.joints as usize).min(MAX_RIG_JOINTS), [0.0; 4])
     }
-    pub fn frame_array(&self) -> [V4; MAX_RIG_JOINTS] {
-        pad_v4(&self.frame, IDENTITY)
+    pub fn frame_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.frame, (self.joints as usize).min(MAX_RIG_JOINTS), IDENTITY)
     }
-    pub fn limits_array(&self) -> [V4; MAX_RIG_JOINTS] {
-        pad_v4(&self.limits, [0.0; 4])
+    pub fn limits_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.limits, (self.joints as usize).min(MAX_RIG_JOINTS), [0.0; 4])
     }
-    pub fn chains_array(&self) -> [V4; MAX_RIG_CHAINS] {
-        pad_v4(&self.chains, [0.0; 4])
+    pub fn chains_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.chains, (self.count as usize).min(MAX_RIG_CHAINS), [0.0; 4])
     }
-    pub fn tips_array(&self) -> [V4; MAX_RIG_CHAINS] {
-        pad_v4(&self.tips, [0.0; 4])
+    pub fn tips_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.tips, (self.count as usize).min(MAX_RIG_CHAINS), [0.0; 4])
     }
-    pub fn poles_array(&self) -> [V4; MAX_RIG_CHAINS] {
-        pad_v4(&self.poles, [0.0; 4])
+    pub fn poles_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.poles, (self.count as usize).min(MAX_RIG_CHAINS), [0.0; 4])
     }
-    pub fn digits_array(&self) -> [V4; MAX_RIG_DIGITS] {
-        pad_v4(&self.digits, [0.0; 4])
+    pub fn digits_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.digits, self.digits.len().min(MAX_RIG_DIGITS), [0.0; 4])
     }
-    pub fn springs_array(&self) -> [V4; MAX_RIG_SPRINGS] {
-        pad_v4(&self.springs, [0.0; 4])
+    pub fn springs_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.springs, self.springs.len().min(MAX_RIG_SPRINGS), [0.0; 4])
     }
-    pub fn colliders_array(&self) -> [V4; MAX_RIG_COLLIDERS] {
-        pad_v4(&self.colliders, [0.0; 4])
+    pub fn colliders_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.colliders, self.colliders.len().min(MAX_RIG_COLLIDERS), [0.0; 4])
     }
-    pub fn axis_array(&self) -> [V4; MAX_RIG_JOINTS] {
-        pad_v4(&self.axis, [0.0; 4])
+    pub fn axis_vec(&self) -> Vec<V4> {
+        pad_v4_vec(&self.axis, (self.joints as usize).min(MAX_RIG_JOINTS), [0.0; 4])
     }
 }
 
@@ -685,7 +691,6 @@ pub struct PostureComponent {
     pub manual_base: bool,
     pub base: Vec<V4>,
     pub basis: Vec<V4>,
-    #[pe(min = 0, max = 4095)]
     pub plant_mask: u32,
     pub ground_mask: u32,
     pub reset: bool,
@@ -755,17 +760,14 @@ impl PostureComponent {
         if !(1..=10).contains(&self.iterations) {
             return Err("Posture.iterations must be within [1, 10]".into());
         }
-        if self.plant_mask > 4095 {
-            return Err("Posture.plantMask must be within [0, 4095]".into());
-        }
         if self.base.len() > MAX_RIG_JOINTS || self.basis.len() > MAX_RIG_JOINTS {
-            return Err("Posture base/basis arrays exceed 48 entries".into());
+            return Err(format!("Posture base/basis arrays exceed {MAX_RIG_JOINTS} entries"));
         }
         if self.offsets.len() > MAX_RIG_CHAINS
             || self.socket.len() > MAX_RIG_CHAINS
             || self.socket_rotation.len() > MAX_RIG_CHAINS
         {
-            return Err("Posture effector arrays exceed 12 entries".into());
+            return Err(format!("Posture effector arrays exceed {MAX_RIG_CHAINS} entries"));
         }
         check_vec4_slice(&self.base, -10_000.0, 10_000.0, "Posture.base")?;
         for q in &self.basis {
@@ -825,17 +827,13 @@ impl_bin_struct!(PostureComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ContactIndexComponent {
-    #[pe(min = 0, max = 4095)]
     pub common: Vec<u32>,
 }
 
 impl ContactIndexComponent {
     pub fn validate(&self) -> Result<()> {
         if self.common.len() > MAX_LIBRARY_PAGES {
-            return Err("ContactIndex.common exceeds 128 entries".into());
-        }
-        if self.common.iter().any(|&m| m > 4095) {
-            return Err("ContactIndex.common mask must be within [0, 4095]".into());
+            return Err(format!("ContactIndex.common exceeds {MAX_LIBRARY_PAGES} entries"));
         }
         Ok(())
     }
@@ -843,11 +841,11 @@ impl ContactIndexComponent {
 
 impl_bin_struct!(ContactIndexComponent { common });
 
-/// One 16-sample page of packed motion-matching trajectory and landmark features.
+/// One page of packed motion-matching trajectory and landmark features.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.MotionPage",
-    summary = "16-sample page (256 vec4 rows) of fitted trajectory and landmark pose features."
+    summary = "Page of fitted trajectory and landmark pose features."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MotionPageComponent {
@@ -857,7 +855,7 @@ pub struct MotionPageComponent {
 impl MotionPageComponent {
     pub fn validate(&self) -> Result<()> {
         if self.samples.len() > MAX_MOTION_PAGE_VECS {
-            return Err("MotionPage.samples exceeds 256 vec4 rows".into());
+            return Err(format!("MotionPage.samples exceeds {MAX_MOTION_PAGE_VECS} vec4 rows"));
         }
         check_vec4_slice(&self.samples, -10_000.0, 10_000.0, "MotionPage.samples")
     }
@@ -865,24 +863,24 @@ impl MotionPageComponent {
 
 impl_bin_struct!(MotionPageComponent { samples });
 
-/// Shared searchable motion library directory referencing up to 128 `MotionPage` entities.
+/// Shared searchable motion library directory referencing up to 8,192 `MotionPage` entities.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.Library",
-    summary = "Shared motion-matching directory indexing up to 128 MotionPage entities."
+    summary = "Shared motion-matching directory indexing MotionPage entities."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct LibraryComponent {
-    #[pe(min = 1, max = 128)]
+    #[pe(min = 1, max = 8192)]
     pub count: u32,
-    #[pe(min = 1, max = 8)]
+    #[pe(min = 1, max = 64)]
     pub points: u32,
     pub pages: Vec<Option<String>>,
     pub tags: Vec<V4>,
     pub format: Vec<V4>,
     pub centroid: Vec<V4>,
     pub span: Vec<V4>,
-    #[pe(min = 1, max = 256)]
+    #[pe(min = 1, max = 8192)]
     pub fallback: u32,
     #[pe(min = 0.001, max = 100.0)]
     pub normalization: V4,
@@ -907,13 +905,13 @@ impl Default for LibraryComponent {
 impl LibraryComponent {
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_LIBRARY_PAGES as u32).contains(&self.count) {
-            return Err("Library.count must be within [1, 128]".into());
+            return Err(format!("Library.count must be within [1, {MAX_LIBRARY_PAGES}]"));
         }
         if !(1..=MAX_LIBRARY_POINTS as u32).contains(&self.points) {
-            return Err("Library.points must be within [1, 8]".into());
+            return Err(format!("Library.points must be within [1, {MAX_LIBRARY_POINTS}]"));
         }
-        if !(1..=256).contains(&self.fallback) {
-            return Err("Library.fallback must be within [1, 256]".into());
+        if !(1..=MAX_LIBRARY_PAGES as u32).contains(&self.fallback) {
+            return Err(format!("Library.fallback must be within [1, {MAX_LIBRARY_PAGES}]"));
         }
         if self.pages.len() > MAX_LIBRARY_PAGES
             || self.tags.len() > MAX_LIBRARY_PAGES
@@ -921,7 +919,7 @@ impl LibraryComponent {
             || self.centroid.len() > MAX_LIBRARY_PAGES
             || self.span.len() > MAX_LIBRARY_PAGES
         {
-            return Err("Library page arrays exceed 128 entries".into());
+            return Err(format!("Library page arrays exceed {MAX_LIBRARY_PAGES} entries"));
         }
         for p in &self.pages {
             check_opt_id(p, "Library.pages")?;
@@ -989,9 +987,9 @@ impl_bin_struct!(MoverComponent {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MotionDetailsComponent {
     pub identity: u32,
-    pub history: [V4; 12],
-    pub offsets: [V4; 16],
-    pub pose: [V4; 8],
+    pub history: Vec<V4>,
+    pub offsets: Vec<V4>,
+    pub pose: Vec<V4>,
     pub costs: [V4; 2],
     pub alternatives: [V4; 3],
     pub rejected: [V4; 2],
@@ -1001,6 +999,23 @@ pub struct MotionDetailsComponent {
 
 impl MotionDetailsComponent {
     pub fn validate(&self) -> Result<()> {
+        if self.history.len() > MAX_LIBRARY_POINTS * 2 {
+            return Err(format!(
+                "MotionDetails.history exceeds {} entries",
+                MAX_LIBRARY_POINTS * 2
+            ));
+        }
+        if self.offsets.len() > MAX_LIBRARY_POINTS * 2 {
+            return Err(format!(
+                "MotionDetails.offsets exceeds {} entries",
+                MAX_LIBRARY_POINTS * 2
+            ));
+        }
+        if self.pose.len() > MAX_LIBRARY_POINTS {
+            return Err(format!(
+                "MotionDetails.pose exceeds {MAX_LIBRARY_POINTS} entries"
+            ));
+        }
         check_vec4_slice(&self.history, -10_000.0, 10_000.0, "MotionDetails.history")?;
         check_vec4_slice(&self.offsets, -10_000.0, 10_000.0, "MotionDetails.offsets")?;
         check_vec4_slice(&self.pose, -10_000.0, 10_000.0, "MotionDetails.pose")?;
@@ -1171,9 +1186,9 @@ pub struct AttentionPlanComponent {
     #[pe(min = -100000.0, max = 100000.0)]
     pub point: V3,
     pub keep: Vec<Option<String>>,
-    #[pe(min = 1, max = 32)]
+    #[pe(min = 1, max = 512)]
     pub slots: u32,
-    #[pe(min = 1, max = 8)]
+    #[pe(min = 1, max = 128)]
     pub changes: u32,
     #[pe(min = 1, max = 240)]
     pub interval: u32,
@@ -1230,16 +1245,18 @@ impl AttentionPlanComponent {
         check_opt_id(&self.anchor, "AttentionPlan.anchor")?;
         check_slice_f32(&self.point, -100_000.0, 100_000.0, "AttentionPlan.point")?;
         if self.keep.len() > MAX_ATTENTION_KEEP {
-            return Err("AttentionPlan.keep exceeds 8 entries".into());
+            return Err(format!("AttentionPlan.keep exceeds {MAX_ATTENTION_KEEP} entries"));
         }
         for k in &self.keep {
             check_opt_id(k, "AttentionPlan.keep")?;
         }
         if !(1..=MAX_ATTENTION_SLOTS as u32).contains(&self.slots) {
-            return Err("AttentionPlan.slots must be within [1, 32]".into());
+            return Err(format!("AttentionPlan.slots must be within [1, {MAX_ATTENTION_SLOTS}]"));
         }
         if !(1..=MAX_ATTENTION_CHANGES as u32).contains(&self.changes) {
-            return Err("AttentionPlan.changes must be within [1, 8]".into());
+            return Err(format!(
+                "AttentionPlan.changes must be within [1, {MAX_ATTENTION_CHANGES}]"
+            ));
         }
         if !(1..=240).contains(&self.interval) {
             return Err("AttentionPlan.interval must be within [1, 240]".into());
@@ -1498,27 +1515,27 @@ impl_bin_struct!(AttentionMemberComponent {
 // 5. Ensemble Choreography (Ensemble & Role)
 // ============================================================================
 
-/// Shared normalized timeline and marker coordinator for 2–4 participating `Role` actors.
+/// Shared normalized timeline and marker coordinator for 2–64 participating `Role` actors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.Ensemble",
-    summary = "Synchronized 2–4 participant choreography timeline with locks, offsets, and markers."
+    summary = "Synchronized multi-participant choreography timeline with locks, offsets, and markers."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct EnsembleComponent {
-    #[pe(min = 2, max = 4)]
+    #[pe(min = 2, max = 64)]
     pub count: u32,
-    pub people: [Option<String>; MAX_ENSEMBLE_PARTICIPANTS],
-    pub anchors: [Option<String>; MAX_ENSEMBLE_PARTICIPANTS],
+    pub people: Vec<Option<String>>,
+    pub anchors: Vec<Option<String>>,
     #[pe(min = 0, max = 65535)]
-    pub clips: [u32; MAX_ENSEMBLE_PARTICIPANTS],
+    pub clips: Vec<u32>,
     #[pe(min = 0.0, max = 3600.0)]
-    pub seconds: [f32; MAX_ENSEMBLE_PARTICIPANTS],
+    pub seconds: Vec<f32>,
     #[pe(min = 1, max = 86400)]
     pub duration: u32,
-    pub windows: [V4; MAX_ENSEMBLE_PARTICIPANTS],
-    pub offsets: [V4; MAX_ENSEMBLE_PARTICIPANTS],
-    pub rotations: [V4; MAX_ENSEMBLE_PARTICIPANTS],
+    pub windows: Vec<V4>,
+    pub offsets: Vec<V4>,
+    pub rotations: Vec<V4>,
     pub markers: Vec<V4>,
     #[pe(min = 0.0, max = 1000.0)]
     pub limits: V4,
@@ -1529,9 +1546,11 @@ pub struct EnsembleComponent {
     pub seed: u32,
     pub epoch: u32,
     pub status: u32,
-    pub seen: [u32; MAX_ENSEMBLE_PARTICIPANTS],
+    pub seen: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen_words: Vec<u64>,
     pub interrupt_tick: u32,
-    pub held: [f32; MAX_ENSEMBLE_PARTICIPANTS],
+    pub held: Vec<f32>,
     pub events: u32,
 }
 
@@ -1539,14 +1558,14 @@ impl Default for EnsembleComponent {
     fn default() -> Self {
         Self {
             count: 2,
-            people: Default::default(),
-            anchors: Default::default(),
-            clips: [0; 4],
-            seconds: [0.0; 4],
+            people: Vec::new(),
+            anchors: Vec::new(),
+            clips: Vec::new(),
+            seconds: Vec::new(),
             duration: 60,
-            windows: [[0.0; 4]; 4],
-            offsets: [[0.0; 4]; 4],
-            rotations: [IDENTITY; 4],
+            windows: Vec::new(),
+            offsets: Vec::new(),
+            rotations: Vec::new(),
             markers: Vec::new(),
             limits: [4.0, 3.1416, 0.2, 1.0],
             speed: 1.0,
@@ -1555,9 +1574,10 @@ impl Default for EnsembleComponent {
             seed: 0,
             epoch: 0,
             status: 0,
-            seen: [0; 4],
+            seen: Vec::new(),
+            seen_words: Vec::new(),
             interrupt_tick: 0,
-            held: [0.0; 4],
+            held: Vec::new(),
             events: 0,
         }
     }
@@ -1565,8 +1585,24 @@ impl Default for EnsembleComponent {
 
 impl EnsembleComponent {
     pub fn validate(&self) -> Result<()> {
-        if !(2..=4).contains(&self.count) {
-            return Err("Ensemble.count must be within [2, 4]".into());
+        if !(2..=MAX_ENSEMBLE_PARTICIPANTS as u32).contains(&self.count) {
+            return Err(format!(
+                "Ensemble.count must be within [2, {MAX_ENSEMBLE_PARTICIPANTS}]"
+            ));
+        }
+        if self.people.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.anchors.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.clips.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.seconds.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.windows.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.offsets.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.rotations.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.seen.len() > MAX_ENSEMBLE_PARTICIPANTS
+            || self.held.len() > MAX_ENSEMBLE_PARTICIPANTS
+        {
+            return Err(format!(
+                "Ensemble participant arrays exceed {MAX_ENSEMBLE_PARTICIPANTS} entries"
+            ));
         }
         for p in &self.people {
             check_opt_id(p, "Ensemble.people")?;
@@ -1587,7 +1623,7 @@ impl EnsembleComponent {
             check_quat(*q, "Ensemble.rotations")?;
         }
         if self.markers.len() > MAX_ENSEMBLE_MARKERS {
-            return Err("Ensemble.markers exceeds 24 entries".into());
+            return Err(format!("Ensemble.markers exceeds {MAX_ENSEMBLE_MARKERS} entries"));
         }
         check_vec4_slice(&self.markers, -16_777_215.0, 16_777_215.0, "Ensemble.markers")?;
         check_slice_f32(&self.limits, 0.0, 1000.0, "Ensemble.limits")?;
@@ -1615,6 +1651,7 @@ impl_bin_struct!(EnsembleComponent {
     epoch,
     status,
     seen,
+    seen_words,
     interrupt_tick,
     held,
     events
@@ -1710,7 +1747,7 @@ impl_bin_struct!(RoleComponent {
 // 6. Physical Reactions (Puppet & Drive)
 // ============================================================================
 
-/// Physical animation puppet coordinating up to 16 dynamic `Drive` bodies and recovery.
+/// Physical animation puppet coordinating up to 256 dynamic `Drive` bodies and recovery.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.Puppet",
@@ -1718,12 +1755,14 @@ impl_bin_struct!(RoleComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PuppetComponent {
-    #[pe(min = 1, max = 16)]
+    #[pe(min = 1, max = 256)]
     pub count: u32,
-    pub bodies: [Option<String>; MAX_PUPPET_BODIES],
-    #[pe(min = 0, max = 15)]
+    pub bodies: Vec<Option<String>>,
+    #[pe(min = 0, max = 255)]
     pub root: u32,
     pub mask: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_words: Vec<u64>,
     #[pe(min = 0.01, max = 20.0)]
     pub clearance: V3,
     #[pe(min = 1)]
@@ -1739,6 +1778,8 @@ pub struct PuppetComponent {
     pub start: u32,
     pub span: u32,
     pub prior: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_words: Vec<u64>,
     pub transition: f32,
     pub clip: u32,
     pub face_up: bool,
@@ -1757,9 +1798,10 @@ impl Default for PuppetComponent {
     fn default() -> Self {
         Self {
             count: 1,
-            bodies: Default::default(),
+            bodies: Vec::new(),
             root: 0,
             mask: 0,
+            mask_words: Vec::new(),
             clearance: [0.26, 0.62, 0.9],
             world_mask: 1,
             recovery_clips: [0, 0],
@@ -1770,6 +1812,7 @@ impl Default for PuppetComponent {
             start: 0,
             span: 0,
             prior: 0,
+            prior_words: Vec::new(),
             transition: 0.0,
             clip: 0,
             face_up: false,
@@ -1787,10 +1830,13 @@ impl Default for PuppetComponent {
 impl PuppetComponent {
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_PUPPET_BODIES as u32).contains(&self.count) {
-            return Err("Puppet.count must be within [1, 16]".into());
+            return Err(format!("Puppet.count must be within [1, {MAX_PUPPET_BODIES}]"));
         }
         if self.root >= self.count {
             return Err("Puppet.root must be < Puppet.count".into());
+        }
+        if self.bodies.len() > MAX_PUPPET_BODIES {
+            return Err(format!("Puppet.bodies exceeds {MAX_PUPPET_BODIES} entries"));
         }
         for b in &self.bodies {
             check_opt_id(b, "Puppet.bodies")?;
@@ -1808,6 +1854,48 @@ impl PuppetComponent {
         check_slice_f32(&self.angular, -200.0, 200.0, "Puppet.angular")?;
         Ok(())
     }
+
+    pub fn body_active(&self, index: usize) -> bool {
+        if !self.mask_words.is_empty() {
+            let word = self.mask_words.get(index / 64).copied().unwrap_or(0);
+            (word & (1u64 << (index % 64))) != 0
+        } else {
+            index < 32 && (self.mask & (1u32 << index)) != 0
+        }
+    }
+
+    pub fn body_prior(&self, index: usize) -> bool {
+        if !self.prior_words.is_empty() {
+            let word = self.prior_words.get(index / 64).copied().unwrap_or(0);
+            (word & (1u64 << (index % 64))) != 0
+        } else {
+            index < 32 && (self.prior & (1u32 << index)) != 0
+        }
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.mask != 0 || self.mask_words.iter().any(|&w| w != 0)
+    }
+
+    pub fn set_mask_u32(&mut self, mask: u32) {
+        self.mask = mask;
+        self.mask_words.clear();
+    }
+
+    pub fn set_mask_words(&mut self, words: Vec<u64>) {
+        self.mask = (words.first().copied().unwrap_or(0) & (u32::MAX as u64)) as u32;
+        self.mask_words = words;
+    }
+
+    pub fn snapshot_prior(&mut self) {
+        self.prior = self.mask;
+        self.prior_words = self.mask_words.clone();
+    }
+
+    pub fn clear_mask(&mut self) {
+        self.mask = 0;
+        self.mask_words.clear();
+    }
 }
 
 impl_bin_struct!(PuppetComponent {
@@ -1815,6 +1903,7 @@ impl_bin_struct!(PuppetComponent {
     bodies,
     root,
     mask,
+    mask_words,
     clearance,
     world_mask,
     recovery_clips,
@@ -1825,6 +1914,7 @@ impl_bin_struct!(PuppetComponent {
     start,
     span,
     prior,
+    prior_words,
     transition,
     clip,
     face_up,
@@ -1846,7 +1936,7 @@ impl_bin_struct!(PuppetComponent {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DriveComponent {
     pub puppet: Option<String>,
-    #[pe(min = 0, max = 47)]
+    #[pe(min = 0, max = 1023)]
     pub joint: u32,
     #[pe(min = -50.0, max = 50.0)]
     pub point: V3,
@@ -1923,7 +2013,7 @@ impl DriveComponent {
     pub fn validate(&self) -> Result<()> {
         check_opt_id(&self.puppet, "Drive.puppet")?;
         if self.joint >= MAX_RIG_JOINTS as u32 {
-            return Err("Drive.joint must be within [0, 47]".into());
+            return Err(format!("Drive.joint must be within [0, {}]", MAX_RIG_JOINTS - 1));
         }
         check_slice_f32(&self.point, -50.0, 50.0, "Drive.point")?;
         check_quat(self.orientation, "Drive.orientation")?;
@@ -1974,11 +2064,11 @@ impl_bin_struct!(DriveComponent {
 // 7. Speech & Dialogue (SpeechPage, Utterance, Dialogue)
 // ============================================================================
 
-/// 64-frame page (256 vec4 rows) of pre-baked mouth, metadata, and gesture curves.
+/// Page of pre-baked mouth, metadata, and gesture curves.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.SpeechPage",
-    summary = "64-frame page (256 vec4 lanes) of mouth visemes, cues, confidence, and brow/head gestures."
+    summary = "Page of mouth visemes, cues, confidence, and brow/head gestures."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct SpeechPageComponent {
@@ -1988,7 +2078,7 @@ pub struct SpeechPageComponent {
 impl SpeechPageComponent {
     pub fn validate(&self) -> Result<()> {
         if self.frames.len() > MAX_SPEECH_PAGE_VECS {
-            return Err("SpeechPage.frames exceeds 256 vec4 rows".into());
+            return Err(format!("SpeechPage.frames exceeds {MAX_SPEECH_PAGE_VECS} vec4 rows"));
         }
         check_vec4_slice(&self.frames, -16_777_215.0, 16_777_215.0, "SpeechPage.frames")
     }
@@ -1996,16 +2086,16 @@ impl SpeechPageComponent {
 
 impl_bin_struct!(SpeechPageComponent { frames });
 
-/// Directory entity indexing up to 128 `SpeechPage` entities (up to 8,192 frames).
+/// Directory entity indexing up to 8,192 `SpeechPage` entities (up to 262,144 frames).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "character-animation.Utterance",
-    summary = "Paged speech track directory indexing up to 128 SpeechPage entities (8,192 frames)."
+    summary = "Paged speech track directory indexing SpeechPage entities."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct UtteranceComponent {
     pub pages: Vec<Option<String>>,
-    #[pe(min = 1, max = 8192)]
+    #[pe(min = 1, max = 262144)]
     pub size: u32,
     #[pe(min = 10, max = 120)]
     pub fps: u32,
@@ -2029,13 +2119,13 @@ impl Default for UtteranceComponent {
 impl UtteranceComponent {
     pub fn validate(&self) -> Result<()> {
         if self.pages.len() > MAX_UTTERANCE_PAGES {
-            return Err("Utterance.pages exceeds 128 entries".into());
+            return Err(format!("Utterance.pages exceeds {MAX_UTTERANCE_PAGES} entries"));
         }
         for p in &self.pages {
             check_opt_id(p, "Utterance.pages")?;
         }
         if !(1..=MAX_UTTERANCE_FRAMES as u32).contains(&self.size) {
-            return Err("Utterance.size must be within [1, 8192]".into());
+            return Err(format!("Utterance.size must be within [1, {MAX_UTTERANCE_FRAMES}]"));
         }
         if !(10..=120).contains(&self.fps) {
             return Err("Utterance.fps must be within [10, 120]".into());
@@ -2295,7 +2385,7 @@ impl PoseInputComponent {
             return Err("PoseInput.stage must be within [0, 2]".into());
         }
         if self.nodes.len() > MAX_RIG_JOINTS || self.weights.len() > MAX_RIG_JOINTS {
-            return Err("PoseInput nodes/weights exceed 48 entries".into());
+            return Err(format!("PoseInput nodes/weights exceed {MAX_RIG_JOINTS} entries"));
         }
         check_slice_f32(&self.weights, 0.0, 1.0, "PoseInput.weights")?;
         Ok(())
@@ -2338,8 +2428,7 @@ pub struct AttachmentsComponent {
     pub part: u32,
     pub asset: u32,
     pub mesh: [u32; 8],
-    pub nodes: [u32; MAX_RIG_CHAINS],
-    #[pe(min = 0, max = 4095)]
+    pub nodes: Vec<u32>,
     pub mask: u32,
     pub role: bool,
     pub status: u32,
@@ -2349,8 +2438,8 @@ pub struct AttachmentsComponent {
 impl AttachmentsComponent {
     pub fn validate(&self) -> Result<()> {
         check_opt_id(&self.source, "Attachments.source")?;
-        if self.mask > 4095 {
-            return Err("Attachments.mask must be within [0, 4095]".into());
+        if self.nodes.len() > MAX_RIG_CHAINS {
+            return Err(format!("Attachments.nodes exceeds {MAX_RIG_CHAINS} entries"));
         }
         Ok(())
     }
@@ -2376,17 +2465,16 @@ impl_bin_struct!(AttachmentsComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct AdaptationComponent {
-    #[pe(min = 0, max = 8)]
-    pub landmarks: [u32; MAX_RIG_CHAINS],
-    pub shift: [V4; MAX_RIG_CHAINS],
-    #[pe(min = 0, max = 4095)]
+    #[pe(min = 0, max = 64)]
+    pub landmarks: Vec<u32>,
+    pub shift: Vec<V4>,
     pub owned: u32,
     pub apply_contacts: bool,
     #[pe(min = 0.0, max = 2.0)]
     pub limits: V4,
     #[pe(min = 0.0, max = 1.0)]
     pub mix: f32,
-    pub corrected: [V4; MAX_RIG_CHAINS],
+    pub corrected: Vec<V4>,
     pub requested: V4,
     pub applied: V4,
     pub clipped: u32,
@@ -2397,13 +2485,13 @@ pub struct AdaptationComponent {
 impl Default for AdaptationComponent {
     fn default() -> Self {
         Self {
-            landmarks: [0; MAX_RIG_CHAINS],
-            shift: [[0.0; 4]; MAX_RIG_CHAINS],
+            landmarks: Vec::new(),
+            shift: Vec::new(),
             owned: 0,
             apply_contacts: false,
             limits: [0.2, 0.52, 0.48, 0.14],
             mix: 1.0,
-            corrected: [[0.0; 4]; MAX_RIG_CHAINS],
+            corrected: Vec::new(),
             requested: [0.0; 4],
             applied: [0.0; 4],
             clipped: 0,
@@ -2415,13 +2503,18 @@ impl Default for AdaptationComponent {
 
 impl AdaptationComponent {
     pub fn validate(&self) -> Result<()> {
+        if self.landmarks.len() > MAX_RIG_CHAINS
+            || self.shift.len() > MAX_RIG_CHAINS
+            || self.corrected.len() > MAX_RIG_CHAINS
+        {
+            return Err(format!("Adaptation arrays exceed {MAX_RIG_CHAINS} entries"));
+        }
         if self.landmarks.iter().any(|&l| l > MAX_LIBRARY_POINTS as u32) {
-            return Err("Adaptation.landmarks entries must be within [0, 8]".into());
+            return Err(format!(
+                "Adaptation.landmarks entries must be within [0, {MAX_LIBRARY_POINTS}]"
+            ));
         }
         check_vec4_slice(&self.shift, -10_000.0, 10_000.0, "Adaptation.shift")?;
-        if self.owned > 4095 {
-            return Err("Adaptation.owned must be within [0, 4095]".into());
-        }
         check_slice_f32(&self.limits, 0.0, 2.0, "Adaptation.limits")?;
         check_f32(self.mix, 0.0, 1.0, "Adaptation.mix")?;
         Ok(())
@@ -2447,9 +2540,9 @@ impl_bin_struct!(AdaptationComponent {
 // Padding Helper
 // ============================================================================
 
-pub fn pad_v4<const N: usize>(src: &[V4], default: V4) -> [V4; N] {
-    let mut out = [default; N];
-    let n = src.len().min(N);
+pub fn pad_v4_vec(src: &[V4], len: usize, default: V4) -> Vec<V4> {
+    let mut out = vec![default; len];
+    let n = src.len().min(len);
     out[..n].copy_from_slice(&src[..n]);
     out
 }

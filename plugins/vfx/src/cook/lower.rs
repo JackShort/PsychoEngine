@@ -57,7 +57,7 @@ pub fn with_variants(doc:&Value,variants:resolve::Variants)->Check<System>{
         }
         s.plan.param_count=map.len() as u32;
     }
-    for (i,def) in arr(doc,"modules",0,8)?.iter().enumerate(){
+    for (i,def) in arr(doc,"modules",0,PROGRAMS)?.iter().enumerate(){
         let label=name(string(def,"id")?)?;
         if s.programs.insert(label.into(),i as u32).is_some(){return Err(format!("modules.{label}: duplicate ID"))}
         let linked=compiler::bind(def,&doc["params"])?;
@@ -82,9 +82,14 @@ pub fn with_variants(doc:&Value,variants:resolve::Variants)->Check<System>{
                 .map_err(|e|format!("emitters.{label}.presentation: {e}"))?;
         }
         e.flags|=seed_flag|quality_flag;
-        s.slots+=e.capacity;
-        if s.slots>SLOTS as u32 {return Err(format!("emitters.{label}.capacity: aggregate {} exceeds {SLOTS} slots",s.slots))}
+        s.slots=s.slots.checked_add(e.capacity).filter(|&total|total<=MAX_SLOTS)
+            .ok_or_else(||format!("emitters.{label}.capacity: aggregate exceeds {MAX_SLOTS} slots"))?;
         s.plan.emitters[i]=e;
+    }
+    for (i,r) in emitters.iter().enumerate(){
+        let label=s.names[i].clone();
+        let e=s.plan.emitters[i];
+        birth::describe(&mut s,i,&e,&r["spawn"]).map_err(|e|format!("emitters.{label}.{e}"))?;
     }
     signals::link(&mut s,doc,emitters)?;
     response::link(&mut s)?;
@@ -173,17 +178,17 @@ fn parameter(label:&str,d:&Value)->Check<Param>{
     Ok(p)
 }
 fn multiplier(s:&System,v:&Value,k:&str,default:f32)->Check<(f32,u32)>{
-    if !v[k].is_object(){return Ok((num(v,k,default,0.,100000.)?,0))}
+    if !v[k].is_object(){return Ok((num(v,k,default,0.,1e7)?,0))}
     let x=&v[k];
     fields(x,"param scale")?;
     let index=s.lookup(string(x,"param")?)?;
     let param=s.plan.params[index as usize-1];
     if param.kind>3||param.min[0]<0.{return Err(format!("{k}.param: expected nonnegative scalar multiplier"))}
-    Ok((num(x,"scale",1.,0.,100000.)?,index))
+    Ok((num(x,"scale",1.,0.,1e7)?,index))
 }
 fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     fields(r,"id space init spawn start duration period capacity overflow shape render update events fallback presentation description")?;
-    let mut e=Emitter{key:key(&s.names[i]),first:s.slots,capacity:uint(r,"capacity",0,1,SLOTS as u32)?,
+    let mut e=Emitter{key:key(&s.names[i]),first:s.slots,capacity:uint(r,"capacity",0,1,MAX_SLOTS)?,
         flags:selector(r,"space","world local","world")? | selector(r,"overflow","drop replaceOldest","drop")?<<1,
         start:seconds(r,"start")?,duration:seconds(r,"duration")?,period:seconds(r,"period")?,..Default::default()};
     if r.get("duration").is_none(){e.duration=seconds(doc,"duration")?}
@@ -191,13 +196,13 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     let spawn=&r["spawn"];
     fields(spawn,"rate perMetre bursts eventOnly inherit teleport bridge modules")?;
     (e.rate,e.rate_param)=multiplier(s,spawn,"rate",0.)?;
-    e.per_metre=num(spawn,"perMetre",0.,0.,1024.)?;
+    e.per_metre=num(spawn,"perMetre",0.,0.,1e6)?;
     e.teleport=num(spawn,"teleport",10.,0.,1e5)?;
     e.inherit=num(spawn,"inherit",0.,-16.,16.)?;
     if flag(spawn,"bridge")?{e.flags|=4}
     for (j,b) in arr(spawn,"bursts",0,8)?.iter().enumerate(){
         fields(b,"time count")?;
-        e.bursts[j]=[seconds(b,"time")?,uint(b,"count",0,1,65535)?];
+        e.bursts[j]=[seconds(b,"time")?,uint(b,"count",0,1,MAX_SLOTS)?];
         e.burst_count+=1;
     }
     if flag(spawn,"eventOnly")?&&(e.burst_count!=0||e.per_metre>0.||e.rate>0.){
@@ -210,16 +215,20 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
             return Err(format!("spawn.bursts: tick {} outside emission window",b[0]))
         }
     }
-    if let Some(x)=r.get("shape"){shape(&mut e,x,&mut s.plan.points[i]).map_err(|e|format!("shape.{e}"))?}
-    if let Some((name,variants))=s.variants.get(&(s.names[i].clone(),String::new())){
-        let slot=s.lookup(name)?;
+    if let Some(x)=r.get("shape"){
+        let mut points=[[0.;4];32];
+        shape(s,&mut e,x,&mut points).map_err(|e|format!("shape.{e}"))?;
+        s.plan.points[i]=points;
+    }
+    if let Some((name,variants))=s.variants.get(&(s.names[i].clone(),String::new())).cloned(){
+        let slot=s.lookup(&name)?;
         s.plan.choices.shapes[i]=slot;
         let count=e.point_count as usize;
         if count*variants.len()>32{return Err(format!("shape.asset.{name}: all variants must fit 32 points"))}
         for (ordinal,x) in variants.iter().enumerate().skip(1){
             let mut next=Emitter::default();
             let mut points=[[0.;4];32];
-            shape(&mut next,x,&mut points).map_err(|e|format!("shape.asset.{name}[{ordinal}]: {e}"))?;
+            shape(s,&mut next,x,&mut points).map_err(|e|format!("shape.asset.{name}[{ordinal}]: {e}"))?;
             if next.shape!=e.shape||next.point_count!=e.point_count{return Err(format!("shape.asset.{name}[{ordinal}]: expected the same shape and {count} points"))}
             s.plan.points[i][ordinal*count..(ordinal+1)*count].copy_from_slice(&points[..count]);
         }
@@ -261,8 +270,9 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
             inherit:num(event,"inherit",0.,-16.,16.)?,flags:flag(event,"tint")? as u32 | (flag(event,"follow")? as u32)<<1};
         e.event_count+=1;
     }
-    let (main,passes,light,filter)=render(r)?;
+    let (main,passes,light,filter,soft_fade)=render(r)?;
     e.render=main;
+    e.soft_fade_distance=soft_fade;
     if let Some(spec)=light{
         s.plan.magic=LIGHT_MAGIC;
         s.plan.lights[i]=spec;
@@ -271,7 +281,7 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     let mut fallback=Value::Null;
     if let Some(lod)=r.get("fallback"){
         fields(lod,"through render minimumRatePercent trailPercent")?;
-        let (draw,choices,_,_)=render(lod).map_err(|x|format!("fallback.{x}"))?;
+        let (draw,choices,_,_,_)=render(lod).map_err(|x|format!("fallback.{x}"))?;
         if draw&63!=1&&draw&63!=4{return Err("fallback.render: expected a single sprite or ribbon".into())}
         let through=uint(lod,"through",1,0,2)?;
         let floor=uint(lod,"minimumRatePercent",0,0,100)?;
@@ -298,7 +308,6 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
             "frame":frame,"explicit":item.get("frame").is_some()}))
     }).collect();
     if !forces.is_empty(){s.info[i]["forceFrames"]=json!(forces)}
-    birth::describe(s,i,&e,spawn)?;
     if let Some(spec)=filter{
         s.info[i]["materialFilter"]=spec.describe(i);
         s.surfaces.insert(i,spec);
@@ -308,13 +317,17 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
         s.info[i]["nativeLight"]=json!({"channel":"lamps","lumens":spec.lumens,"radius":spec.radius,
             "priority":spec.priority,"scattering":spec.scattering,"screenFallback":false});
     }
+    if soft_fade>0.{
+        s.info[i]["softFadeDistance"]=json!(soft_fade);
+    }
     Ok(e)
 }
-fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>,Option<surfaces::Filter>)>{
+fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>,Option<surfaces::Filter>,f32)>{
     let mut flags=0;
     let mut passes=vec![];
     let mut light=None;
     let mut filter=None;
+    let mut soft_fade:Option<f32>=None;
     for renderer in arr(r,"render",1,6)?{
         let which=selector(renderer,"type","sprite mesh ribbon decal light distortion","sprite")?;
         if which==4 && selector(renderer,"transport","screen native","screen")?==1 {
@@ -326,33 +339,55 @@ fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>,Option<surfaces::
                 scattering:num(renderer,"scattering",0.,0.,4.)?,
             });
         }else if which==4{
-            fields(renderer,"type appearance soft align blend emissive transport")?;
+            fields(renderer,"type appearance soft softFadeDistance align blend emissive transport")?;
         }else if which==3{
-            fields(renderer,"type appearance soft align blend emissive materialFilter")?;
+            fields(renderer,"type appearance soft softFadeDistance align blend emissive materialFilter")?;
             if let Some(row)=renderer.get("materialFilter"){
                 filter=Some(surfaces::parse(row).map_err(|e|format!("render.decal.materialFilter.{e}"))?);
             }
         }else{
-            fields(renderer,"type appearance soft align blend emissive")?;
+            fields(renderer,"type appearance soft softFadeDistance align blend emissive")?;
         }
         if flags & (1<<which)!=0{return Err("render: duplicate renderer".into())}
         flags|=1<<which;
         if selector(renderer,"blend","alpha add","alpha")?!=0{flags|=64}
         if flag(renderer,"emissive")?{flags|=128}
         if flag(renderer,"soft")?{flags|=512}
+        if let Some(raw_fade)=renderer.get("softFadeDistance"){
+            if renderer.get("soft")==Some(&Value::Bool(false)){
+                return Err("render.softFadeDistance requires soft: true (or omitted)".into())
+            }
+            let dist=float(raw_fade,"render.softFadeDistance",1e-4,1e5)?;
+            if soft_fade.is_some_and(|prev|prev!=dist){
+                return Err("render: conflicting softFadeDistance values on one emitter".into())
+            }
+            soft_fade=Some(dist);
+            flags|=512;
+        }
         flags|=match selector(renderer,"align","camera velocity axis","camera")?{1=>256,2=>1024,_=>0};
         let appearance=selector(renderer,"appearance","generic water flame leaf mist flipbook","generic")?;
         if appearance!=0&&flags&0xf000!=0{return Err("render: only one appearance per emitter".into())}
         flags|=appearance<<12;
         passes.push(renderer["type"].clone())
     }
-    Ok((flags,passes,light,filter))
+    Ok((flags,passes,light,filter,soft_fade.unwrap_or(0.)))
 }
 fn length(a:Vec3,b:Vec3)->f32{(0..3).map(|i|(a[i]-b[i]).powi(2)).sum::<f32>().sqrt()}
-fn shape(e:&mut Emitter,x:&Value,points:&mut [Vec4;32])->Check<()>{
-    fields(x,"type from to at radius points weights triangles")?;
+fn shape(s:&System,e:&mut Emitter,x:&Value,points:&mut [Vec4;32])->Check<()>{
+    fields(x,"type from to at radius scale points weights triangles")?;
     e.shape=selector(x,"type","point line box sphere disc cone spline mask mesh","point")?;
-    e.radius=num(x,"radius",0.,0.,1e5)?;
+    let (radius,radius_param)=multiplier(s,x,"radius",0.)?;
+    let (scale_val,scale_param)=multiplier(s,x,"scale",1.)?;
+    if radius_param!=0&&scale_param!=0{
+        return Err("specify a parameter binding on either radius or scale, not both".into())
+    }
+    if radius_param!=0&&!matches!(e.shape,3..=5){
+        return Err("radius parameter binding requires shape.type sphere, disc or cone".into())
+    }
+    e.radius=radius;
+    e.shape_scale_param=if radius_param!=0{radius_param}else{scale_param};
+    let collapse_static=scale_val==0.&&e.shape_scale_param==0;
+    e.shape_scale=if e.shape_scale_param==0&&(scale_val==1.||collapse_static){0.}else{scale_val};
     if matches!(e.shape,1|2|5){
         e.a=vector(&x["from"],"from")?;e.b=vector(&x["to"],"to")?;
     }else{e.a=xyz(x,"at",[0.;3])?}
@@ -387,6 +422,15 @@ fn shape(e:&mut Emitter,x:&Value,points:&mut [Vec4;32])->Check<()>{
     }
     if e.shape>=6&&!(total>0.&&total.is_finite()){return Err("expected positive length or total weight".into())}
     if e.shape>=7{for p in &mut points[..e.point_count as usize]{p[3]/=total}}
+    if collapse_static{
+        e.radius=0.;
+        if matches!(e.shape,1|2){
+            let mid:Vec3=std::array::from_fn(|k|0.5*(e.a[k]+e.b[k]));
+            e.a=mid;e.b=mid;
+        }else if e.shape>=6{
+            for p in &mut points[..e.point_count as usize]{p[0]=0.;p[1]=0.;p[2]=0.;}
+        }
+    }
     Ok(())
 }
 // Identify changes which affect spawn scheduling, particles already alive,
@@ -407,7 +451,7 @@ fn usage(s:&mut System,doc:&Value)->Check<()>{
                 live.push(format!("emitters.{id}.presentation.grid"))
             }
             if e.rate_param==slot{spawn.push(format!("emitters.{id}.spawn.rate"))}
-            if s.plan.choices.shapes[i]==slot{spawn.push(format!("emitters.{id}.shape"))}
+            if s.plan.choices.shapes[i]==slot || e.shape_scale_param==slot {spawn.push(format!("emitters.{id}.shape"))}
             for (path,bound) in [("width",e.width_param),("tint",e.tint_param),("scalePosition",(e.flags>>8)&255)]{
                 if bound==slot{live.push(format!("emitters.{id}.init.{path}"))}
             }

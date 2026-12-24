@@ -13,13 +13,16 @@ pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String
     world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
 
+/// Maximum static box proxies admitted in a scenery manifest.
+pub(crate) const MAX_MANIFEST_PROXIES:usize=32_768;
+
 pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
     let max_page_id=art::refinement::Limits::for_native(native).max_page_id;
     // The players search the list by ID, so it is in order.
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>max_page_id as usize
       ||manifest.pages.iter().any(|p|p.id>=max_page_id||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
       ||!manifest.pages.is_sorted_by(|a,b|a.id<b.id)
-      ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
+      ||manifest.proxies.len()>MAX_MANIFEST_PROXIES||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
 
@@ -45,10 +48,9 @@ pub struct Resources{
  pub released:Vec<u32>,
  pub vertex_count:usize,pub index_count:usize,bytes:usize,pub pending:usize,pub max_extent:f32,
  pub checks:u32,pub misses:u32,pub peak_error:f32,
- pub land:Option<crate::land::Land>,
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
+ pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
     let compact=budgets.tier.compact();
     let native=p.budgets().is_native();
     check_manifest(&manifest,native)?;
@@ -57,7 +59,7 @@ impl Resources{
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets)?;
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets,sims)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
     let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,budgets.cut_indices,native)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
@@ -111,11 +113,10 @@ impl Resources{
     let clusters=if g.clusters.is_empty(){empty(d,"empty cluster hierarchy",B::STORAGE,std::mem::size_of::<Cluster>())}else{upload(d,"cluster hierarchy",B::STORAGE|B::COPY_DST,&g.clusters)};
     let sorted=empty(d,"compact visible indices",B::STORAGE|B::INDEX|B::COPY_SRC,max_indices*4);
     let commands=empty(d,"indexed indirect commands and counters",B::STORAGE|B::INDIRECT|B::COPY_DST|B::COPY_SRC,48+16*g.clusters.len().max(1));
-    let land=crate::land::Land::new(d,q,p,compact);
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
-        +instances.cuts.as_ref().map_or(0,|v|v.bytes)+land.as_ref().map_or(0,|l|l.bytes);
+        +instances.cuts.as_ref().map_or(0,|v|v.bytes);
     Ok(Self{native,fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
-       ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.,land})
+       ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
  /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.
  pub fn gpu_bytes(&self)->usize{self.bytes+self.visuals.as_ref().map_or(0,|v|v.bytes)}
@@ -205,11 +206,6 @@ impl Resources{
     for k in 0..crate::cascades::CASCADES{
         if !frustums[k].active{continue}
         let wind=state.wind[k];
-        if let Some(l)=&self.land{
-            let (hash,patches)=l.cascade(k);
-            state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^hash;
-            state.static_counts[k]+=patches;
-        }
         if self.shadow_count>0{
             if wind{
                 let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15)^wind_mix;
@@ -329,7 +325,7 @@ impl Resources{
         if estimate>=c.fine[3]as f32*0.64&&!self.requests.contains(&page){self.requests.push(page)}
     }
     if let Some(visuals)=&mut self.visuals{
-        let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra);
+        let budget=(crate::lighting::TRACE_BASE as usize/2).saturating_sub(self.manifest.proxies.len()+extra);
         visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget,custom);
         self.requests.extend(visuals.requests());
     }
@@ -340,7 +336,7 @@ impl Resources{
  pub fn opaque_triangles(&self)->(usize,usize,usize){
      let visuals=self.visuals.as_ref().map_or(0,|v|v.opaque_triangles());
      let instanced=self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles());
-     let static_resident=self.index_count/3+self.land.as_ref().map_or(0,|l|l.triangles());
+     let static_resident=self.index_count/3;
      (visuals,instanced,static_resident)
  }
  pub fn transparent_triangles(&self)->usize{
@@ -370,7 +366,6 @@ impl Resources{
        "opaqueTriangles":visual_opaque+instanced_triangles+self.index_count/3,
        "transparentTriangles":transparent_triangles,
        "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.gpu_bytes(),
-       "landscape":self.land.as_ref().map(|l|l.report()),
        "parentCandidates":self.pending,"projectedDiameter":self.max_extent,"peakMissDiameter":self.peak_error,"missingCandidates":self.misses,"frames":self.checks})
  }
 }
@@ -402,6 +397,26 @@ mod tests {
         assert!(check_manifest(&manifest, true).is_ok());
 
         manifest.pages[1].id = art::refinement::NATIVE_MAX_PAGE_ID;
+        assert!(check_manifest(&manifest, true).is_err());
+    }
+
+    #[test]
+    fn check_manifest_accepts_up_to_32768_proxies() {
+        let mut manifest = Manifest {
+            version: 1,
+            pages: vec![Page { id: 0, name: "foundation".into(), ..Default::default() }],
+            proxies: vec![BoxProxy::default(); 2_049],
+            ..Default::default()
+        };
+        assert!(check_manifest(&manifest, false).is_ok());
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.proxies.resize(MAX_MANIFEST_PROXIES, BoxProxy::default());
+        assert!(check_manifest(&manifest, false).is_ok());
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.proxies.push(BoxProxy::default());
+        assert!(check_manifest(&manifest, false).is_err());
         assert!(check_manifest(&manifest, true).is_err());
     }
 }

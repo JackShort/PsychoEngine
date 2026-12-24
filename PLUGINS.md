@@ -39,7 +39,7 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 | Layer | Crate / Module | Key Traits & Types |
 | --- | --- | --- |
 | Simulation | `world::plugin` | `SimPlugin`, `PluginState`, `ServiceLookup`, `InitCtx`, `TickCtx`, `QueryCtx`, `PluginScriptSchema` |
-| Cross-domain services | `world::plugin::services` | `WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`, `NavProvider` |
+| Cross-domain services | `world::plugin::services`, `world::terrain_surface` | `WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`, `NavProvider`, `TerrainSurfaceHost` |
 | Derive macros | `pe_macros` (`pe-macros`) | `#[derive(PluginComponent)]` (generates component metadata and JSON Schema from struct fields, doc comments, and `#[pe(...)]` bounds); `#[derive(PluginState)]` (generates deterministic `PluginState` snapshot/restore) |
 | Rendering (`render` feature) | `render::plugin` | `RenderPlugin`, `RenderPluginInstance`, `RenderStage`, `RenderPassCtx`, `GpuCtx`, `FrameView` |
 | Authoring (`author` feature) | `engine::plugin` | `AuthorPlugin`, `CommandDef` (author commands registered in `CommandRegistry`), `AuthorCtx`, `SchemaDef`, `SchemaRegistry` |
@@ -50,7 +50,8 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 - **`PluginState`**: Deterministic, `Send + Sync` runtime state stored per plugin inside `world::State`. Implements canonical `snapshot(&self) -> Vec<u8>` and `restore(&mut self, bytes: &[u8]) -> Result<()>` for checkpoints, saves, rollback, and BLAKE3 replay digests. Use `#[derive(PluginState)]` for standard serializable state structs, or implement binary `snapshot`/`restore` directly for compact hot-path buffers.
 - **Places in a streamed world**: The origin of a [streamed world](docs/streaming.md#floating-frame) moves to the cell of its focus. The engine moves poses, bodies and cameras. It can't know which numbers in your state are places, so implement `shift_frame(&self, state, delta)` if your state keeps any in world coordinates, and add `delta` to each. Without it they lie elsewhere in the world after a `level.rebased` event. The call comes last in the tick and before the frame is drawn. Therefore also move the packets that the tick prepared for drawing, and earlier positions that you draw motion from. Leave out directions and points relative to an entity. `world::plugin::shift_place` moves one point. An error stops the run at that tick, as in the fixed-tick hooks.
   - Some places can't be moved, for example those in `pluginConfigs`, in a cooked plan or in a function of the position such as a wave. Keep the sum of all `delta` in the state and add it where you read such a place, or subtract it from the point you ask about. Put the sum into the snapshot, or a restored run lacks it. If you write it only when it isn't zero, worlds that never move keep their digests.
-  - Render plugins have no such call yet. Draw from the packets of the state, and don't keep places in the world on the graphics card from frame to frame.
+  - A render plugin gets the sum of all moves in every frame as `FrameView::origin`, and its shaders as `f.origin`. If it keeps places in the world from frame to frame, let it remember the `origin` it made them with and move them by the difference. A frame can come after several moves, or after a seek or a rollback, which take moves back. What it draws from the packets of the state is in place already. A move alone sets neither `reset` nor `camera_cut`.
+  - A pattern that a shader makes from a place, such as noise or a gust, slides when the origin moves. Take `f.origin` off the place. Far from the start the sum is large and would cost the pattern its fine steps, so wrap it to the period of the pattern first: `origin_phase` does that for waves and `anchored_noise` for noise. Take the phase off last, just before the sine. `opening_place` turns a place into one without the move, for a pattern without a known period. A world that never moves then keeps every bit of its pictures.
   - A place that a script hands over is in the frame of that tick. If you store it next to authored places, it needs a sum of its own that starts at zero.
 - **`ServiceLookup`**: Shared trait implemented by `TickCtx` and `QueryCtx` allowing core systems (such as physics buoyancy) and sibling plugins to query `water()`, `atmosphere()`, `pose()`, `nav()`, `collect_lights(...)`, or typed sibling `state::<T>(id)` without crate cycles.
 - **Component metadata (`#[derive(PluginComponent)]`)**: Annotate typed per-entity component structs with `#[derive(PluginComponent)]` (from `pe-macros`) to emit `COMPONENT_NAME`, `COMPONENT_SUMMARY`, and `component_schema() -> serde_json::Value` directly from Rust types, doc comments, `#[serde(...)]`, and `#[pe(min = ..., max = ...)]` attributes.
@@ -73,17 +74,19 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 
 ### Players with only the plugins a game uses
 
-`pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, a DSP node of the plugin in `play.audio` (`audio`), and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg` and `importers` serve only the authoring tool. No player needs them, and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
+`pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, a DSP node of the plugin in `play.audio` (`audio`), and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg`, `importers`, and `terrain` serve only the authoring tool. No player needs them (0 bytes in shipped web/desktop players), and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
 
 ### Static registration in engine targets
 
 Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register_render()`, `#[cfg(feature = "author")] register_author()`, and a convenience `register_all()` helper. Engine binaries register all compiled workspace plugins once at startup via their `register_plugins()` entry point:
 
-- **`crates/pe`** (`crates/pe/src/main.rs`): Enables `render` + `author` features (full CLI, daemon, MCP, cooking, and headless/preview rendering).
-- **`crates/desktop`** (`crates/desktop/src/main.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player).
+- **`crates/pe`** (`crates/pe/src/main.rs`): Enables `author` features (100% `wgpu`-free CLI, daemon, MCP, simulation, and offline cooking; headless GPU previews and `pe-terrain` WGSL compute erosion run on the warm `psychoengine-player --preview-worker` binary).
+- **`crates/desktop`** (`crates/desktop/src/main.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player and warm headless preview/compute worker).
 - **`crates/player`** (`crates/player/src/lib.rs`): Enables `render` feature (exported `wasm32-unknown-unknown` WebGPU browser player).
 
-### Shipped Group A plugin crates
+### Shipped compiled plugin crates
+
+#### Group A — Simulation, rendering & authoring plugins
 
 | Crate | Path | Plugin ID | Domain |
 | --- | --- | --- | --- |
@@ -98,6 +101,19 @@ Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register
 | `pe-vehicles` | `plugins/vehicles` | `vehicles` | Modular powertrains, suspension, tires, propulsion, aerofoils, hover, and detachable modules |
 | `pe-destruction` | `plugins/destruction` | `destruction` | Structural fracture graphs, support paths, rigid-body handoff, and cosmetic debris |
 | `pe-crowds` | `plugins/crowds` | `crowds` | Crowd steering, formations, flow fields, queues, pedestrian districts, and GPU crowd rendering |
+
+#### Group B — Core runtime & authoring-only plugins
+
+| Crate | Path | Plugin ID | Shipped in players? | Domain |
+| --- | --- | --- | --- | --- |
+| `pe-navigation` | `plugins/navigation` | `navigation` | Optional (`is_used`) | 3D walk-mesh baking, dynamic blocker rebaking, traversal links, and crowd avoidance |
+| `pe-npc` | `plugins/npc` | `npc` | Optional (`is_used`) | Vision/hearing perception, fact memory, declarative policies, and scored claimable spots |
+| `pe-ui` | `plugins/ui` | `ui` | Optional (`is_used`) | Portable Psychoscript JSX/CSS layout, typography, world billboards, and 3D diegetic panels |
+| `pe-terrain` | `plugins/terrain` | `terrain` | Author-only (0 B) | Partitioned 3D Mesh Terrain: landforms, GPU erosion, 3D SDF caves/arches/overhangs, pads/roads/rivers/lakes, triplanar PBR, and topographic inspection |
+| `pe-pcg` | `plugins/pcg` | `pcg` | Author-only (0 B) | Curves, sweeps, polygons, 3D terrain-aware scatter/PCG graphs, 2D→3D walkable interiors, and collision fitting |
+| `pe-importers` | `plugins/importers` | `importers` | Author-only (0 B) | Interchange model/texture/FBX/glTF/USD/KTX2/Draco importers, character assembly, and Fab provenance |
+| `pe-cinema` | `plugins/cinema` | `cinema` | Author-only (0 B) | Offline multi-shot timelines, focus solving, actor direction, and OpenEXR/MP4/WebM/WAV film delivery |
+| `pe-network` | `plugins/network` | `network` | Author-only (0 B) | Lockstep & server-projected multiplayer rooms, spatial sharding, relays, and dedicated `pe host` servers |
 
 ---
 

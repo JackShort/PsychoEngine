@@ -223,6 +223,19 @@ fn bad_addresses_schedules_and_track_ownership_are_rejected_before_packaging() {
         let p = scene("return {step(){return {}}}", cfg);
         assert!(p.validate().is_err(), "accepted {path}");
     }
+
+    // Prefetch maxBytes allows up to 512 MiB and rejects values past 512 MiB.
+    for ok_bytes in [128u32 << 20, 512u32 << 20] {
+        let mut cfg = base();
+        cfg["prefetch"]["maxBytes"] = json!(ok_bytes);
+        let p = scene("return {step(){return {}}}", cfg);
+        assert!(p.validate().is_ok(), "rejected maxBytes={ok_bytes}: {:?}", p.issues());
+    }
+    let mut cfg = base();
+    cfg["prefetch"]["maxBytes"] = json!((512u32 << 20) + 1);
+    let p = scene("return {step(){return {}}}", cfg);
+    let err = p.validate().unwrap_err();
+    assert!(err.contains("1 KiB–512 MiB"), "{err}");
 }
 
 #[path = "window_tests.rs"]

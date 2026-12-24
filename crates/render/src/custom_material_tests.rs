@@ -327,7 +327,7 @@ impl CustomGpuHarness {
         let mat_rgb = mk_mat_arr(false);
         let mat_orm = mk_mat_arr(true);
 
-        let mut surfaces_data = [[0.0f32; 4]; art::material::MAX_LAYERS];
+        let mut surfaces_data = vec![[0.0f32; 4]; art::material::MAX_LAYERS];
         for slot in 0..layers.len() {
             surfaces_data[slot] = [edge as f32, 0.0, 0.0, edge as f32];
         }
@@ -360,8 +360,8 @@ impl CustomGpuHarness {
             &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }],
         );
         let deltas_buf = upload(&d, "cm deltas", B::STORAGE, &[0u32; 4]);
-        let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-        let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+        let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
         let frame_buf = empty(
             &d,
             "cm frame",
@@ -1001,7 +1001,7 @@ fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame(
     assert_eq!(custom.master_ids.len(), 12);
 
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1177,7 +1177,7 @@ return o;"#
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1301,7 +1301,7 @@ fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1454,7 +1454,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1625,7 +1625,7 @@ return o;"#
     custom.begin_frame_with(&project, &state, 1.0, |id| match id {
         "tex_red" => 0,
         "tex_green" => 1,
-        _ => 248,
+        _ => crate::materials::custom::UNBOUND_SURFACE_SLOT,
     });
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
@@ -1789,7 +1789,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
     );
 
     let mut render_at = |state: &world::State, alpha: f32, actor_b_override: Option<Presentation>| {
-        custom.begin_frame_with(&project, state, alpha, |_| 248);
+        custom.begin_frame_with(&project, state, alpha, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
         plan.extract_with_custom(
             &manifest.visuals,
             &cam,
@@ -1967,7 +1967,7 @@ fn terrain_custom_material_header_and_materials_terrain_resolve_cleanly() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
     let hdr = custom.data()[0];
     let terrain_master_id = hdr[0].to_bits();
     let terrain_param_base = hdr[1].to_bits();
@@ -2136,7 +2136,7 @@ fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_anim
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     plan.shadow_keys = Some(Vec::new());
@@ -2553,7 +2553,7 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -2630,6 +2630,184 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
             rgb[0] > rgb[2] + 0.25,
             "full Renderer back-to-front translucent interleaving must keep Near Red dominating Blue: {rgb:?}"
         );
+    }
+}
+
+/// `oe_depth_fade` reads the opaque scene behind a transparent surface in the full renderer.
+/// Three cards stand 0.1, 0.5 and 1.4 m in front of a wall and fade over 1 m. A fourth has
+/// only the sky behind it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_fades_near_the_opaque_scene() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let black = plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.0); return o;");
+    let white = "var o = oe_surface(p); o.base = vec3f(1.0); o.opacity = ";
+    let draw = |opacity: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), black.clone());
+        mats.insert("smoke".into(), plain(BlendMode::Translucent, &format!("{white}{opacity}; return o;")));
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-3., -0.6, 3., 3.], 0., "wall"),
+                ("touching", [-1.2, 0.2, -0.6, 0.8], 0.1, "smoke"),
+                ("near", [-0.3, 0.2, 0.3, 0.8], 0.5, "smoke"),
+                ("clear", [0.4, 0.2, 0.9, 0.8], 1.4, "smoke"),
+                ("sky", [-0.3, -1.6, 0.3, -1.], 0.5, "smoke"),
+            ],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let mut r = crate::Renderer::open_headless(
+            &game,
+            &manifest_text,
+            false,
+            128,
+            128,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+            crate::Level { base, coarse: None },
+        )
+        .unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"shading":{"refraction":refraction}});
+        assert!(r.draw(&game, &camera.to_string()).unwrap());
+        // Where a point of the plane at `z` lands in the frame.
+        let read = |x: f32, y: f32, z: f32| {
+            let scale = 64. / ((4. - z) * 25f32.to_radians().tan());
+            let at = |v: f32| (64. + v * scale) as u32;
+            crate::render::native::wait(Some(&r.device), r.linear_pixels(at(x), at(-y), 1, 1)).unwrap()[1]
+        };
+        [read(-0.9, 0.5, 0.1), read(0., 0.5, 0.5), read(0.65, 0.5, 1.4), read(0., -1.3, 0.5)]
+    };
+    for refraction in [true, false] {
+        let lit = draw("oe_depth_fade(1.0)", refraction);
+        println!("fading {lit:?}");
+        assert!((lit[0] / lit[2] - 0.1).abs() < 0.03, "{lit:?}");
+        assert!((lit[1] / lit[2] - 0.5).abs() < 0.04, "{lit:?}");
+        assert!((lit[3] / lit[2] - 1.).abs() < 0.05, "{lit:?}");
+    }
+    let lit = draw("1.0", true);
+    println!("solid {lit:?}");
+    assert!(lit[..3].iter().all(|v| (v / lit[2] - 1.).abs() < 0.03), "{lit:?}");
+}
+
+/// A dense surface looks alike whatever stands behind it: the air, the clouds and the ambient
+/// occlusion of the opaque scene stop at it. A black card hangs 4 m from the eye in thick fog,
+/// before a wall with a deep notch on one side and nothing on the other. A clear card shows the
+/// same scene as no card.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_takes_the_air_before_itself() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let draw = |opacity: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.4); return o;"));
+        let smoke = format!("var o = oe_surface(p); o.base = vec3f(0.0); o.opacity = {opacity}; return o;");
+        mats.insert("smoke".into(), plain(BlendMode::Translucent, &smoke));
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-40., -40., 0., 40.], -20., "wall"),
+                ("step", [-3., -40., -1.6, 40.], -19., "wall"),
+                ("smoke", [-1., -1., 1., 1.], 0., "smoke"),
+            ],
+        );
+        let mut p = serde_json::to_value(&p).unwrap();
+        p["game"]["environment"]["atmosphere"]["volumes"] = json!([{
+            "id": "mist", "kind": "mist", "center": [0, 0, -6], "radii": [60, 60, 14], "density": 0.15,
+            "scale": 8, "erosion": 0, "seed": 1, "albedo": [0.8, 0.8, 0.8], "velocity": [0, 0, 0]
+        }]);
+        let game = crate::Game::new(&p.to_string(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"fog":0.05,"shading":{"refraction":refraction}});
+        for _ in 0..16 {
+            assert!(r.draw(&game, &camera.to_string()).unwrap());
+        }
+        // The mean of a patch, because the mist has some grain of its own.
+        let read = |x0: f32, x1: f32| {
+            let scale = 64. / (4. * 25f32.to_radians().tan());
+            let at = |v: f32| (64. + v * scale) as u32;
+            let (x, y, w, h) = (at(x0), at(-0.7), at(x1) - at(x0), at(0.7) - at(-0.7));
+            let lit = crate::render::native::wait(Some(&r.device), r.resolved_pixels(x, y, w, h)).unwrap();
+            lit.iter().skip(1).step_by(3).sum::<f32>() / (w * h) as f32
+        };
+        // Before the wall, before its step, before the sky, and the wall and sky beside the card.
+        [read(-0.9, -0.6), read(-0.5, -0.3), read(0.3, 0.9), read(-1.5, -1.1), read(1.1, 1.5)]
+    };
+    for refraction in [true, false] {
+        let lit = draw("1.0", refraction);
+        println!("dense {lit:?}");
+        assert!(lit[0] > 0. && lit[0] < lit[3] * 0.75, "the fog before the card is thinner than before the wall: {lit:?}");
+        assert!((lit[1] / lit[0] - 1.).abs() < 0.03 && (lit[2] / lit[0] - 1.).abs() < 0.03, "{lit:?}");
+        let clear = draw("0.0", refraction);
+        println!("clear {clear:?}");
+        assert!((clear[0] / clear[3] - 1.).abs() < 0.1 && (clear[2] / clear[4] - 1.).abs() < 0.1, "{clear:?}");
+    }
+}
+
+/// `oe_bend_scene` shifts the opaque scene seen through a clear surface, by metres at that surface.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_bends_the_opaque_scene() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let draw = |bend: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.0); return o;"));
+        mats.insert("stripe".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(1.0); return o;"));
+        mats.insert(
+            "wave".into(),
+            plain(BlendMode::Translucent, &format!("var o = oe_surface(p); {bend} o.opacity = 0.0; return o;")),
+        );
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-3., -3., 3., 3.], 0., "wall"),
+                ("stripe", [0.45, -1., 0.7, 1.], 0.01, "stripe"),
+                ("wave", [-0.4, -0.4, 0.4, 0.4], 0.5, "wave"),
+            ],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"shading":{"refraction":refraction}});
+        assert!(r.draw(&game, &camera.to_string()).unwrap());
+        let read = |x: f32, z: f32| {
+            let scale = 64. / ((4. - z) * 25f32.to_radians().tan());
+            crate::render::native::wait(Some(&r.device), r.linear_pixels((64. + x * scale) as u32, 64, 1, 1)).unwrap()[1]
+        };
+        [read(0., 0.5), read(-0.3, 0.5), read(0.57, 0.01)]
+    };
+    // Half a metre at the wave is 0.57 m at the wall, which is where the stripe stands.
+    let [middle, side, stripe] = draw("oe_bend_scene(vec2f(0.5, 0.0));", true);
+    println!("bent {middle} {side} {stripe}");
+    assert!((middle / stripe - 1.).abs() < 0.05 && side < stripe * 0.05, "{middle} {side} {stripe}");
+    for (bend, refraction) in [("oe_bend_scene(vec2f(0.0));", true), ("oe_bend_scene(vec2f(0.5, 0.0));", false)] {
+        let [middle, side, stripe] = draw(bend, refraction);
+        assert!(middle < stripe * 0.05 && side < stripe * 0.05, "{middle} {side} {stripe}");
     }
 }
 

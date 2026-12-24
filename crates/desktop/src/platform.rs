@@ -6,6 +6,7 @@ use crate::audio::{
     mixer::{Library, Mixer, Prefs, audio_config},
 };
 use crate::bundle::{Bundle, Res};
+use crate::closing::{self, Closing};
 use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::pacing::{Cadence, Memory, Resolution};
@@ -200,12 +201,20 @@ enum Op {
     Seek(u32),
     Rebind { reset: bool, remap: Option<Map<String, Value>>, reference: Option<String>, key: Option<Value>, loading: bool },
 }
+impl Op {
+    /// Whether it leaves something on the disk.
+    fn stored(&self) -> bool {
+        matches!(self, Op::Save(_) | Op::Rebind { .. })
+    }
+}
 struct Sent {
     phase: String,
     events: Vec<Value>,
     pulse: Option<Map<String, Value>>,
     values: Map<String, Value>,
     ms: f64,
+    /// The frame showed that somebody wants to close the game.
+    closing: bool,
 }
 
 pub struct View {
@@ -260,6 +269,7 @@ pub struct Platform {
     pub runtime: Runtime,
     window: Arc<Window>,
     pub display: Display,
+    closing: Closing,
     store: Store,
     data: PathBuf,
     build: String,
@@ -425,6 +435,7 @@ impl Platform {
         Ok(Self {
             runtime,
             display: Display::new(window.clone(), &store, options.window_mode.as_deref(), remember),
+            closing: Closing::default(),
             store,
             data,
             build,
@@ -747,6 +758,7 @@ impl Platform {
                 let seed = self.game["seed"].as_u64().unwrap_or(0) as u32;
                 self.ops.push(Op::Reset { id: "menu", seed, seat: 0 });
             }
+            "quit" => self.closing.command(d),
             "speed" => {
                 let rate = d["rate"].as_f64().filter(|r| *r != 0. && r.is_finite()).unwrap_or(1.);
                 self.speed = rate.clamp(0.1, 2.);
@@ -766,7 +778,7 @@ impl Platform {
                 if self.cadence.configure(&d["hz"], self.current_frame() as u32) {
                     let _ = self.store.set("game.renderer.cadence", &text(&d["hz"]));
                 } else {
-                    self.note("Expected frame limit auto, 30, 40, 60, 90 or 120");
+                    self.note("Expected frame limit auto or 20–1000 Hz");
                 }
             }
             "output" => {
@@ -1286,6 +1298,33 @@ impl Platform {
             }
             self.mixer.suspend();
             self.output.suspend();
+            self.closing.hidden();
+        }
+    }
+    /// The player wants to close the window. Without `ask` the game is not asked.
+    pub fn close_requested(&mut self, ask: bool) {
+        let answers = self.ready && !self.hidden && self.phase != "loading" && !self.runtime.reopening();
+        self.closing.request(std::time::Instant::now(), ask && answers);
+    }
+    pub fn closes(&self) -> bool {
+        self.closing.due(std::time::Instant::now())
+    }
+    /// The game ends in order. What was asked for before still happens as far as it reaches the disk.
+    pub fn finish(&mut self) {
+        self.cursor.release();
+        self.input.hub.stop();
+        let ops = std::mem::take(&mut self.ops);
+        let kept = ops.iter().rposition(Op::stored).map_or(0, |last| last + 1);
+        if kept > 0 {
+            closing::write(|| {
+                for op in ops.into_iter().take(kept) {
+                    // Another level waits for the renderer that is on its way. A save after it would hold this one.
+                    if self.runtime.reopening() && !op.stored() {
+                        break;
+                    }
+                    self.run(op);
+                }
+            });
         }
     }
     pub fn resized(&mut self) {
@@ -1467,7 +1506,7 @@ impl Platform {
     /// The time of the next frame on the clock given to [`Self::frame`].
     pub fn wake(&self) -> f64 {
         let active = self.phase == "playing" || self.phase == "replay";
-        if !self.ops.is_empty() || (!active && !self.events.is_empty()) {
+        if !self.ops.is_empty() || self.closing.waiting() || (!active && !self.events.is_empty()) {
             return 0.;
         }
         if self.ready { self.cadence.wake(active) } else { f64::INFINITY }
@@ -1531,7 +1570,7 @@ impl Platform {
         let shaders = self.runtime.compiling();
         let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
         let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
-        let sent = Sent { phase, events: ui, pulse, values, ms };
+        let sent = Sent { phase, events: ui, pulse, values, ms, closing: self.closing.requested() };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
@@ -1540,7 +1579,7 @@ impl Platform {
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
-            "persistence":self.persistence,"touch":false});
+            "persistence":self.persistence,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }
@@ -1642,7 +1681,11 @@ impl Platform {
             self.phase = "menu".into();
         }
         if sent.phase == self.phase {
+            let answered = sent.closing && interface.is_some();
             self.feedback_received(interface, &sent.events);
+            if answered {
+                self.closing.seen();
+            }
         }
         if truthy(&self.hud["outcome"]) && (self.phase == "playing" || self.phase == "replay") {
             self.change("result");

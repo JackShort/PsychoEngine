@@ -31,7 +31,7 @@ impl Outputs {
     }
 }
 
-pub(super) fn valid(p: &Plan, outputs: &mut [Outputs; 8], i: usize, j: usize) -> bool {
+pub(super) fn valid(p: &Plan, outputs: &mut [Outputs; plan::PROGRAMS], i: usize, j: usize) -> bool {
     let spec = &p.signals[i][j];
     let source = &p.emitters[i];
     if spec.key == 0
@@ -143,10 +143,7 @@ pub struct EventView {
 }
 impl State {
     pub fn event(&self, p: &Plan, i: usize) -> Option<EventView> {
-        if i >= self.count as usize {
-            return None;
-        }
-        let row = &self.pending[self.side as usize][i];
+        let row = self.pending[self.side as usize].get(i)?;
         let source = row.parent_emitter as usize;
         let name = if row.event >= MODULE_EVENT {
             p.signals[source][(row.event - MODULE_EVENT) as usize].key

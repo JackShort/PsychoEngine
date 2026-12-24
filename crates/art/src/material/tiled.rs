@@ -33,7 +33,7 @@ pub const SLOT: u32 = TILE + 2 * BORDER;
 /// Tiles along each side of a page file.
 pub const GROUP: u32 = 4;
 /// Source edges a virtual material may have.
-pub const VIRTUAL_EDGES: [u32; 3] = [1024, 2048, 4096];
+pub const VIRTUAL_EDGES: [u32; 4] = [1024, 2048, 4096, 8192];
 /// Edge of the resident array below the virtual levels.
 pub const BASE: u32 = EDGES[2];
 /// Planes per tile of a colour and response pair.
@@ -67,7 +67,7 @@ pub fn check_edge(edge: u32) -> Result<(), String> {
     if VIRTUAL_EDGES.contains(&edge) {
         Ok(())
     } else {
-        Err(format!("virtual material edge {edge} is not 1024, 2048 or 4096"))
+        Err(format!("virtual material edge {edge} is not 1024, 2048, 4096 or 8192"))
     }
 }
 /// Every page of a material as (level, x, y), finest level first.
@@ -390,8 +390,16 @@ mod tests {
 
     #[test]
     fn layout_counts_levels_tiles_and_pages() {
+        assert_eq!(levels(8192), 4);
         assert_eq!(levels(4096), 3);
         assert_eq!(levels(1024), 1);
+        assert_eq!([tiles(8192, 0), tiles(8192, 1), tiles(8192, 2), tiles(8192, 3)], [64, 32, 16, 8]);
+        assert_eq!(total_tiles(8192), 4096 + 1024 + 256 + 64);
+        assert_eq!(level_offset(8192, 3), 4096 + 1024 + 256);
+        assert_eq!(pages(8192).count(), 256 + 64 + 16 + 4);
+        assert!(check_edge(8192).is_ok());
+        let p8k = fake_page(8192, 0, 15, 15);
+        assert!(page(&p8k).is_ok());
         assert_eq!([tiles(4096, 0), tiles(4096, 1), tiles(4096, 2)], [32, 16, 8]);
         assert_eq!(total_tiles(4096), 1024 + 256 + 64);
         assert_eq!(level_offset(4096, 2), 1280);

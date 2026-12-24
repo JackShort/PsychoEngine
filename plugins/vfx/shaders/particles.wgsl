@@ -8,9 +8,15 @@ struct Sprite {pos:vec4f, color:vec4f, shape:vec4f}
 // The composed scene. Its alpha is negative on first-person meshes, which have no scene depth.
 @group(0) @binding(5) var composed:texture_2d<f32>;
 @group(0) @binding(4) var tile:sampler;
+// What transparent surfaces hide of the picture: their mean distance in metres
+// times their share of the pixel, and that share. Zero without any.
+@group(0) @binding(6) var veil:texture_2d<f32>;
 // Added to a sprite type whose emitter sets `sceneLight`. The sprite keeps its shape
 // and takes the response of lit dust, and lamps, in place of its own brightness.
 const SCENE_LIT:u32=8u;
+fn is_scene_lit(shape:f32)->bool{return (u32(shape)&SCENE_LIT)!=0u;}
+// A sprite type from 16 up plays a sheet.
+fn plays_sheet(shape:f32)->bool{return shape>=16.;}
 // Light a small matte body scatters to the eye: forward of the sun more than back.
 fn dust_response(p:vec3f,wi:vec3f)->f32{
     let scatter=sat(.35+dot((p-f.eye.xyz)/max(.01,length(p-f.eye.xyz)),wi)*.68);
@@ -21,12 +27,17 @@ fn dust_light(p:vec3f)->vec3f{
 }
 // shader_source::scene_lit_particles links particle_lamps.wgsl in place of this line.
 fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}
+// particle_shader links particle_sheets.wgsl in place of these two.
+fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{return blank;}
+fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}
 struct Billboard{
     @builtin(position) pos:vec4f,
     @location(0) local:vec2f,
     @location(1) @interpolate(flat) rgba:vec4f,
     @location(2) @interpolate(flat) origin:vec4f,
     @location(3) @interpolate(flat) form:vec4f,
+    // Sunlight on a sheet of gas.
+    @location(4) @interpolate(flat) key:vec3f,
 }
 @vertex fn particle(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Billboard{
     return billboard(v,i);
@@ -40,6 +51,10 @@ const LAYER_MIN:f32=.7;
     var out=billboard(v,i);
     let a=batch[i];let type_id=u32(a.shape.x)%SCENE_LIT;
     if a.pos.w<=0.||a.color.w<=0.{return out;}
+    if plays_sheet(a.shape.x){
+        out.pos-=vec4f(f.lens.yz*out.pos.w,0.,0.);
+        return out;
+    }
     let center=f.clip*vec4f(a.pos.xyz,1.);
     let radius=a.pos.w*f.lens.x/max(.001,center.w);
     if type_id==6u||type_id==7u{
@@ -62,15 +77,13 @@ const LAYER_MIN:f32=.7;
 fn billboard(v:u32,i:u32)->Billboard{
     let corners=array<vec2f,6>(vec2f(-1.,-1.),vec2f(1.,-1.),vec2f(-1.,1.),
                                vec2f(-1.,1.),vec2f(1.,-1.),vec2f(1.,1.));
-    let a=batch[i];let lit=u32(a.shape.x)>=SCENE_LIT;let type_id=u32(a.shape.x)%SCENE_LIT;
+    let a=batch[i];let lit=is_scene_lit(a.shape.x);let type_id=u32(a.shape.x)%SCENE_LIT;
     let t=corners[v];
     let radius=a.pos.w;
     var out:Billboard;
-    if radius<=0.||a.color.w<=0.{
-        out.pos=vec4f(0.,0.,-1.,1.);
-        out.local=vec2f(0.);out.origin=vec4f(0.);out.rgba=vec4f(0.);out.form=vec4f(0.);
-        return out;
-    }
+    out.pos=vec4f(0.,0.,-1.,1.);
+    if radius<=0.||a.color.w<=0.{return out;}
+    if plays_sheet(a.shape.x){return sheet_card(a,t,i,out);}
     var color=a.color.rgb;
     if type_id==1u||type_id==5u{
         let dir=vec2f(cos(a.shape.y),sin(a.shape.y));
@@ -125,6 +138,15 @@ fn billboard(v:u32,i:u32)->Billboard{
 // Distance from a sprite to the scene behind it, along the view axis, as a share of
 // the depth over which it fades. Zero or less puts the sprite behind the scene.
 fn clearance(space:f32,v:Billboard)->f32{return space/(.035+.55*v.origin.w);}
+// Share of a sprite that smoke and glass in front of it leave in view. They are drawn
+// before it. A sprite in the middle of them is half in front.
+fn unveiled(v:Billboard)->f32{
+    let front=textureLoad(veil,vec2i(v.pos.xy),0).xy;
+    if front.y<.004{return 1.;}
+    let gap=distance(v.origin.xyz,f.eye.xyz)-front.x/front.y;
+    let soft=.05+.5*v.origin.w;
+    return 1.-sat(front.y)*smoothstep(-soft,soft,gap);
+}
 @fragment fn dust(v:Billboard)->@location(0) vec4f{
     let depth=textureLoad(opaque,vec2i(v.pos.xy),0);
     let t=v.local;
@@ -142,13 +164,13 @@ fn clearance(space:f32,v:Billboard)->f32{return space/(.035+.55*v.origin.w);}
             let ring=abs(length(t)-.6);
             a*=(1.-smoothstep(.107,.34,ring))*smoothstep(-.645,-.344,t.y);
         }
-        return vec4f(v.rgba.rgb,sat(a));
+        return vec4f(v.rgba.rgb,sat(a)*unveiled(v));
     }
     if depth>=v.pos.z{discard;}
     // Convert Reverse-Z depth at a fixed screen point to distance along the view axis.
     let seen=sat(clearance(camera_axial(depth)-1./v.pos.w,v));
     let c=surface(v);
-    return vec4f(c.rgb,sat(c.a*seen));
+    return vec4f(c.rgb,sat(c.a*seen)*unveiled(v));
 }
 struct Layered{
     @location(0) light:vec4f,
@@ -172,7 +194,7 @@ struct Layered{
     let mesh=textureLoad(composed,here,0).w<0.;
     let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
     let c=surface(v);
-    let a=sat(c.a);
+    let a=sat(c.a)*unveiled(v);
     // Ground that a sprite sinks into fades it and is no outline. Only what stands
     // clear in front counts as hiding it.
     if mesh{return Layered(vec4f(0.),vec4f(a));}
@@ -181,9 +203,10 @@ struct Layered{
 }
 // Colour and opacity of an airborne sprite before the scene hides any of it.
 fn surface(v:Billboard)->vec4f{
+    if plays_sheet(v.form.x){return sheet_color(v);}
     let t=v.local;
     let q=dot(t,t);
-    let lit=u32(v.form.x)>=SCENE_LIT;
+    let lit=is_scene_lit(v.form.x);
     let kind=u32(v.form.x)%SCENE_LIT;
     let seed=v.form.z;
     var a=v.rgba.a;

@@ -2,6 +2,9 @@
 // that other kits fill and read back. Nothing here reads a host or a clock, so
 // every call replays identically from the input ledger.
 const FORMAT=1
+const DEFAULT_SLOTS=32,MAX_SLOTS=4096
+const DEFAULT_BYTES=1048576,MAX_BYTES=67108864
+const MAX_SECTIONS=256,MAX_LABEL=512
 const keys=o=>Object.keys(o||{}).sort()
 const yes=(data={})=>({ok:true,...data})
 const no=(reason,id="")=>({ok:false,reason,id})
@@ -19,9 +22,9 @@ const formats={}
 // the length does not depend on the order a host or VM listed the fields in.
 const measure=sections=>JSON.stringify(sections).length
 function initial(options={}){
-  const slots=options.slots??4,bytes=options.bytes??8192
-  if(!whole(slots)||slots<1||slots>16||!whole(bytes)||bytes<256||bytes>24576)
-    throw new Error("saves need 1..16 slots of 256..24576 bytes")
+  const slots=options.slots??DEFAULT_SLOTS,bytes=options.bytes??DEFAULT_BYTES
+  if(!whole(slots)||slots<1||slots>MAX_SLOTS||!whole(bytes)||bytes<256||bytes>MAX_BYTES)
+    throw new Error("saves need 1..4096 slots of 256..67108864 bytes")
   return {format:FORMAT,serial:0,limit:{slots,bytes},slots:[]}
 }
 function schema(sections,options={}){
@@ -29,10 +32,10 @@ function schema(sections,options={}){
   const record=properties=>({type:"object",properties,required:keys(properties)})
   const parts={}
   for(const id of keys(sections))parts[id]=record({version:{type:"integer",minimum:1},data:sections[id]})
-  const slot=record({name:str(64),label:str(96),tick:int,serial:int,bytes:int,
+  const slot=record({name:str(64),label:str(MAX_LABEL),tick:int,serial:int,bytes:int,
     sections:{type:"object",properties:parts}})
   return record({format:{type:"integer",enum:[FORMAT]},serial:int,limit:record({slots:int,bytes:int}),
-    slots:{type:"array",maxItems:options.slots??4,items:slot}})
+    slots:{type:"array",maxItems:options.slots??DEFAULT_SLOTS,items:slot}})
 }
 function usable(store){
   return plain(store)&&store.format===FORMAT&&whole(store.serial)&&Array.isArray(store.slots)&&
@@ -52,7 +55,7 @@ function adopt(store){
 }
 function parts(sections){
   const ids=keys(sections),copy={}
-  if(!plain(sections)||!ids.length||ids.length>16)return no("sections")
+  if(!plain(sections)||!ids.length||ids.length>MAX_SECTIONS)return no("sections")
   for(const id of ids){
     const part=sections[id]
     if(!named(id)||!plain(part)||!whole(part.version)||!part.version||!plain(part.data))return no("section",id)
@@ -64,7 +67,7 @@ function store_slot(store,name,copy,meta){
   if(!named(name))return no("name",String(name))
   const at=store.slots.findIndex(s=>s.name===name)
   const tick=meta.tick??0,label=meta.label??(at<0?"":store.slots[at].label)
-  if(!whole(tick)||typeof label!=="string"||label.length>96)return no("meta",name)
+  if(!whole(tick)||typeof label!=="string"||label.length>MAX_LABEL)return no("meta",name)
   if(at<0&&store.slots.length>=store.limit.slots)return no("full",name)
   const bytes=measure(copy)
   if(bytes>store.limit.bytes)return no("size",name)

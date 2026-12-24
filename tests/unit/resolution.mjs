@@ -5,7 +5,7 @@ import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget,qua
 test('scene output preserves automatic profile sizing and native canvas dimensions',()=>{
   for(const [w,h,dpr] of [[1536,960,2],[864,481,1.25],[412,930,3],[4096,3600,2],[1440,900,1]]){
     for(const profile of ['standard','compact','mobile']){
-      const ratio=Math.min(dpr,2,3840/w,2160/h),low=profile!=='standard'
+      const ratio=Math.min(dpr,2,8192/w,8192/h),low=profile!=='standard'
       const oldScale=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
       const auto=sceneSize(w,h,dpr,profile,'auto')
       const native=sceneSize(w,h,dpr,profile,'native')

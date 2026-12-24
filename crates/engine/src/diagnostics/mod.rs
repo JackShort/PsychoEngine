@@ -10,7 +10,12 @@ mod preview;
 mod request;
 mod sheet;
 
-const BUDGET: usize = 96 * 1024 * 1024;
+const BUDGET: usize = 1024 * 1024 * 1024;
+/// Matches `render::lighting::clusters::MAX_LAMPS` (`1024`), the renderer's
+/// active local light capacity.
+const MAX_LOCAL_LIGHTS: usize = 1024;
+/// Maximum diagnostic viewport width/height (matches WebGPU max 2D texture dimension).
+const MAX_DIM: u32 = 8192;
 const FLOATS: &[&str] = &[
     "color", "direct", "indirect", "specular", "shadow", "albedo", "bounce", "emission", "fog",
     "normals", "material", "velocity", "localRadiance", "airVisibility", "skin", "cloud",

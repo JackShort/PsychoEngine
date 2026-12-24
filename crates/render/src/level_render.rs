@@ -64,12 +64,12 @@ impl Renderer {
             return Err("missing level base materials".into());
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
-        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets)?;
+        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, self.sim_programs().as_deref())?;
         let mut transport = Transport::new_with_water(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, Some(world::plugin::services::static_water_field(project, None)), world.trace(crate::lighting::TRACE_BASE));
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }
-        let fx = crate::particles::Effects::new(d, project, self.compact);
+        let fx = crate::particles::Effects::new(d, project, self.compact, &materials);
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {
@@ -112,7 +112,7 @@ impl Renderer {
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
-        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
+        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
         Ok(PreparedLevel {
             native_plugins,
             id: project.scene.scene.clone(),
@@ -235,6 +235,7 @@ impl Renderer {
             return Err(err("staged level no longer matches the current frame"));
         }
         self.native_plugins = level.native_plugins;
+        self.program.sims = self.sim_programs();
         self.steady = level.steady;
         if self.program.rtt {
             // The program can have learned to read them since.

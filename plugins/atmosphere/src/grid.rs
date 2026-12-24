@@ -13,7 +13,7 @@ pub fn script_lanes(w: Row) -> [f32; 8] {
 }
 
 fn product(n: [u32; 3]) -> u32 {
-    n[0] * n[1] * n[2]
+    n[0].saturating_mul(n[1]).saturating_mul(n[2])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,13 +29,13 @@ pub struct FieldQueryReading {
 impl AtmosphereState {
     pub fn dynamic_grid(&self) -> bool {
         for i in 0..self.n[CLOUD] as usize {
-            if self.p[at(CLOUD, i) + 3][3] > 0.0 {
+            if self.p[at(&self.p, CLOUD, i) + 3][3] > 0.0 {
                 return true;
             }
         }
         if (self.mask & 4) != 0 {
             for i in 0..self.n[REGION] as usize {
-                if (self.p[at(REGION, i)][2] as u32 & (512 | 1024)) != 0 {
+                if (self.p[at(&self.p, REGION, i)][2] as u32 & (512 | 1024)) != 0 {
                     return true;
                 }
             }
@@ -52,31 +52,7 @@ impl AtmosphereState {
     }
 
     pub fn budget_cells(&self) -> [u32; 3] {
-        // Reserve tick headroom even with every oriented region overlapping and
-        // every cloud active. Only the projection coarsens; samples remain exact.
-        let per_cell = 1350
-            + 920 * self.n[0]
-            + 1200 * self.n[1]
-            + if (self.mask & 4) == 0 {
-                0
-            } else {
-                800 * self.n[0] + 700
-            };
-        let mut n = self.requested;
-        for _ in 0..21 {
-            if product(n) * per_cell <= 1_200_000 {
-                break;
-            }
-            let mut i = 0;
-            if n[2] > n[i] {
-                i = 2;
-            }
-            if n[1] > n[i] {
-                i = 1;
-            }
-            n[i] = n[i].saturating_sub(1).max(1);
-        }
-        n
+        self.requested
     }
 
     /// Recompute the projected climate field v1 grid without mutating tick counters.
@@ -88,6 +64,10 @@ impl AtmosphereState {
         let h = scale(xyz(self.p[1]), 0.5);
         let lo = sub(center, h);
         let hi = add(center, h);
+        let total_words = 12 + (product(n) as usize) * 8;
+        if self.grid.len() < total_words {
+            self.grid.resize(total_words, 0);
+        }
         self.grid[0] = 1;
         self.grid[1..4].copy_from_slice(&n);
         self.grid[4..7].copy_from_slice(&lo.map(f32::to_bits));
@@ -97,19 +77,21 @@ impl AtmosphereState {
         let fallback = script_lanes(self.p[4]);
         self.clipped = 0;
         let mut idx = 12;
-        let mut points = [[0.0; 8]; 3];
-        for a in 0..3 {
-            for j in 0..n[a] {
-                points[a][j as usize] = if n[a] == 1 {
+        let points: [Vec<f32>; 3] = std::array::from_fn(|a| {
+            let count = n[a] as usize;
+            let mut axis_pts = Vec::with_capacity(count);
+            for j in 0..count {
+                axis_pts.push(if count == 1 {
                     center[a]
                 } else {
-                    blend(lo[a], hi[a], j as f32 / (n[a] - 1) as f32)
-                };
+                    blend(lo[a], hi[a], j as f32 / (count - 1) as f32)
+                });
             }
-        }
-        for &z in &points[2][..n[2] as usize] {
-            for &y in &points[1][..n[1] as usize] {
-                for &x in &points[0][..n[0] as usize] {
+            axis_pts
+        });
+        for &z in &points[2] {
+            for &y in &points[1] {
+                for &x in &points[0] {
                     let v = self.evaluate([x, y, z], true);
                     self.clipped |= v.clipped;
                     let scalar = if v.vector == 0 {
@@ -155,7 +137,7 @@ impl AtmosphereState {
         let mut a = script_lanes(self.baseline());
         let mut t = 0.0;
         let mut inside = false;
-        if self.active && g[0] == 1 {
+        if self.active && g.len() >= 12 && g[0] == 1 {
             let mut d = f32::MAX;
             let mut i = [0u32; 3];
             let mut j = [0u32; 3];

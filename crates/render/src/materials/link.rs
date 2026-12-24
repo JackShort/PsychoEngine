@@ -44,7 +44,7 @@ pub fn link_virtual(source: String, tiles: bool) -> String {
         .replace("/*OE_VIRTUAL_GRAD*/", "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}")
 }
 
-/// Render-to-texture cameras write into a 4-layer 2D array that forward
+/// Render-to-texture cameras write into a 16-layer 2D array that forward
 /// surfaces sample when `glow_slot` selects one of the camera slots. Without RTT the source
 /// is returned unchanged, adding zero bindings to non-RTT scenes.
 #[allow(dead_code)]
@@ -67,9 +67,9 @@ pub fn link_rtt(source: String, rtt: bool) -> String {
                 let rtt_uv=clamp(v.uv,vec2f(0.),vec2f(1.));
                 let picture=textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt);
                 glow=v.dye.xyz*picture.rgb;
-                // Bits 4 to 7 say whose picture was drawn since the last frame.
+                // Bits 16 to 31 say whose picture was drawn since the last frame.
                 // One that waits for its next turn is still until then.
-                picture_change=select(0.,picture.a,(f.rtt.y&(16u<<rtt_idx))!=0u);
+                picture_change=select(0.,picture.a,(f.rtt.y&(65536u<<rtt_idx))!=0u);
             }
         }"#,
         )

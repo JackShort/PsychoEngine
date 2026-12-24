@@ -8,8 +8,8 @@ use glam::{Mat4, Quat, Vec3};
 use std::collections::BTreeMap;
 use world::Result;
 
-pub const MAX_SEQ_LEN: usize = 65_536;
-pub const MAX_STRING_LEN: usize = 16_384;
+pub const MAX_SEQ_LEN: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_STRING_LEN: usize = 1_048_576;
 
 pub struct BinWriter(Vec<u8>);
 
@@ -35,6 +35,10 @@ impl BinWriter {
     }
 
     pub fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -93,6 +97,11 @@ impl<'a> BinReader<'a> {
         Ok(u32::from_le_bytes(b))
     }
 
+    pub fn u64(&mut self) -> Result<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(u64::from_le_bytes(b))
+    }
+
     pub fn f32(&mut self) -> Result<f32> {
         let v = f32::from_bits(self.u32()?);
         if !v.is_finite() {
@@ -132,6 +141,17 @@ impl BinDecode for bool {
     }
 }
 
+impl BinEncode for u8 {
+    fn encode(&self, w: &mut BinWriter) {
+        w.u8(*self);
+    }
+}
+impl BinDecode for u8 {
+    fn decode(r: &mut BinReader<'_>) -> Result<Self> {
+        r.u8()
+    }
+}
+
 impl BinEncode for u32 {
     fn encode(&self, w: &mut BinWriter) {
         w.u32(*self);
@@ -140,6 +160,17 @@ impl BinEncode for u32 {
 impl BinDecode for u32 {
     fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         r.u32()
+    }
+}
+
+impl BinEncode for u64 {
+    fn encode(&self, w: &mut BinWriter) {
+        w.u64(*self);
+    }
+}
+impl BinDecode for u64 {
+    fn decode(r: &mut BinReader<'_>) -> Result<Self> {
+        r.u64()
     }
 }
 
@@ -248,10 +279,10 @@ impl<T: BinEncode> BinEncode for Vec<T> {
 impl<T: BinDecode> BinDecode for Vec<T> {
     fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         let len = r.u32()? as usize;
-        if len > MAX_SEQ_LEN {
+        if len > MAX_SEQ_LEN || (std::mem::size_of::<T>() > 0 && len > r.remaining()) {
             return Err("sequence exceeds limit in pe-animation snapshot".into());
         }
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(len.min(r.remaining()));
         for _ in 0..len {
             out.push(T::decode(r)?);
         }
@@ -271,7 +302,7 @@ impl<V: BinEncode> BinEncode for BTreeMap<String, V> {
 impl<V: BinDecode> BinDecode for BTreeMap<String, V> {
     fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         let len = r.u32()? as usize;
-        if len > MAX_SEQ_LEN {
+        if len > MAX_SEQ_LEN || len > r.remaining() / 4 {
             return Err("map exceeds limit in pe-animation snapshot".into());
         }
         let mut out = BTreeMap::new();

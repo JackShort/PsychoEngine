@@ -6,6 +6,10 @@ use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
 use timeline::{Shot, Track};
 
+/// Matches `render::lighting::clusters::MAX_LAMPS` (`1024`), the renderer's
+/// active local light capacity.
+pub(super) const MAX_LOCAL_LIGHTS: usize = 1024;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Fixture {
@@ -201,8 +205,8 @@ pub(super) fn sample(d: &Director<'_>, shot: &Shot, frame: f64, c: &mut Camera) 
         .filter(|lamp| lamp.source.is_none())
         .count();
     ensure!(
-        adds + scope.light_count <= 64,
-        "game and film exceed 64 local lights at tick {}",
+        adds + scope.light_count <= MAX_LOCAL_LIGHTS,
+        "game and film exceed {MAX_LOCAL_LIGHTS} local lights at tick {}",
         c.tick
     );
     let cues = shot

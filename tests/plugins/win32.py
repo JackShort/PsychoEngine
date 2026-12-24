@@ -28,7 +28,7 @@ for library, name, result, arguments in [
     (user, "DrawIconEx", w.BOOL, [w.HDC, c.c_int, c.c_int, w.HICON, c.c_int, c.c_int, w.UINT, P, w.UINT]), (user, "DestroyIcon", w.BOOL, [w.HICON]),
     (user, "CreateWindowStationW", P, [P, w.DWORD, w.DWORD, P]), (user, "SetProcessWindowStation", w.BOOL, [P]),
     (user, "CreateDesktopW", P, [w.LPCWSTR, P, P, w.DWORD, w.DWORD, P]),
-    (user, "GetUserObjectInformationW", w.BOOL, [P, c.c_int, P, w.DWORD, P]),
+    (user, "SetThreadDesktop", w.BOOL, [P]), (user, "GetUserObjectInformationW", w.BOOL, [P, c.c_int, P, w.DWORD, P]),
     (gdi, "CreateCompatibleDC", w.HDC, [w.HDC]), (gdi, "CreateDIBSection", P, [w.HDC, P, w.UINT, P, P, w.DWORD]),
     (gdi, "SelectObject", P, [w.HDC, P]), (gdi, "DeleteObject", w.BOOL, [P]), (gdi, "DeleteDC", w.BOOL, [w.HDC]),
     (shell, "ExtractIconExW", w.UINT, [w.LPCWSTR, c.c_int, P, P, w.UINT]), (shell, "ShellExecuteExW", w.BOOL, [P]),
@@ -212,6 +212,11 @@ def details(path):
     for key in ("FileDescription", "FileVersion", "OriginalFilename", "ProductName", "ProductVersion"):
         at, _ = query(f"\\StringFileInfo\\{language:04x}{page:04x}\\{key}")
         out[key] = c.wstring_at(at)
+    # A game does not have to name these.
+    for key in ("CompanyName", "LegalCopyright"):
+        at, length = P(), w.UINT()
+        if version.VerQueryValueW(data, f"\\StringFileInfo\\{language:04x}{page:04x}\\{key}", c.byref(at), c.byref(length)):
+            out[key] = c.wstring_at(at)
     return out
 
 
@@ -270,6 +275,17 @@ def unseen(command):
     return Handle(made[0])
 
 
+def behind(command):
+    """Start a program on a desktop of its own, where it opens windows that nobody sees. This process then sees only that desktop."""
+    name = f"checks-{kernel.GetCurrentProcessId()}"
+    desktop = check(user.CreateDesktopW(name, None, None, 0, 0x1FF, None), "CreateDesktop")
+    check(user.SetThreadDesktop(desktop), "SetThreadDesktop")
+    start, made = Startup(size=c.sizeof(Startup), desktop=name), (P * 3)()
+    line = c.create_unicode_buffer(subprocess.list2cmdline(command))
+    check(kernel.CreateProcessW(None, line, None, None, False, 8, None, None, c.byref(start), made), "CreateProcess")
+    return Handle(made[0])
+
+
 def screen():
     """The text on this process's console."""
     out = kernel.CreateFileW("CONOUT$", 0xC0000000, 3, None, 3, 0, None)
@@ -302,8 +318,36 @@ def apart(action, *arguments, timeout=60):
 
 def message(path, arguments=""):
     """Open a program that cannot start, read its message box and close it with OK."""
-    with opened(path, arguments) as run:
-        end = time.monotonic() + 30
+    return answered(opened(path, arguments), 30)
+
+
+def crash(seconds, *command):
+    """The message box of a game that fails while nobody sees its window."""
+    return answered(behind(command), float(seconds))
+
+
+def driven(seconds, plan, *command):
+    """Send messages to a game that nobody sees. A step of the plan waits until a file exists, asks the
+    game to close, or asks and tells it what happens to the session or the power. Returns the answers and
+    the exit code, or None where the game had to be stopped."""
+    out, end = [], time.monotonic() + float(seconds)
+    with behind(command) as run:
+        for step in json.loads(plan):
+            while not Path(step.get("until", ".")).exists():
+                assert run.wait(.05) is None and time.monotonic() < end, (step, run.wait(0), out)
+            game = next((x for x in windows(run.pid) if x.kind != "#32770"), None)
+            if "close" in step:
+                game.close()
+            for message, a, b in step.get("ask", []):
+                # The end of a session may take five seconds.
+                out.append(game.ask(message, a, b, 5000))
+            time.sleep(step.get("rest", 0))
+        return dict(answers=out, code=run.wait(max(0, end - time.monotonic())))
+
+
+def answered(started, seconds):
+    with started as run:
+        end = time.monotonic() + seconds
         while time.monotonic() < end and run.wait(.05) is None:
             box = next((x for x in windows(run.pid) if x.kind == "#32770"), None)
             if box:
@@ -329,4 +373,4 @@ if __name__ == "__main__":
         time.sleep(1)
         Path(out).write_text(json.dumps([code, screen()]), encoding="utf-8")
     else:
-        print(json.dumps({"message": message, "hidden": hidden}[action](*rest)))
+        print(json.dumps({"message": message, "hidden": hidden, "crash": crash, "driven": driven}[action](*rest)))

@@ -84,13 +84,14 @@ Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulatio
    The server also offers MCP resources (`psychoengine://…` for guides, the
    project summary, scripts, artifacts and runs) and prompts, under the same
    grants as the tools. See [MCP resources and prompts](docs/mcp-resources.md).
-4. Check it: run `pe doctor`, `pe version`, and `pe browser status`
-   (WebGPU previews and film provision a private browser runtime on demand, or
-   explicitly via `pe browser install`).
-5. Learn it from the tool: `pe guide psychoengine`, `pe guide`, `pe --help`,
-   `pe search "<query>"`, `pe describe <command>`. Over MCP, call `guide` with
-   a topic (e.g. `{"topic":"preview"}`, `{"topic":"gameplay"}`,
-   `{"topic":"directing"}`), `search`, or `describe`.
+4. Check it: run `pe doctor` and `pe version` (standard `render.capture`,
+   `render.sweep`, and `view.diagnose` run natively on the warm headless GPU
+   worker with zero browser download; run `pe browser status` / `pe browser install`
+   only when you need explicit browser parity, live browser sessions, or film).
+5. Learn it from the tool: `pe guide psychoengine`, `pe guide terrain`, `pe guide`,
+   `pe --help`, `pe search "<query>"`, `pe describe <command>`. Over MCP, call
+   `guide` with a topic (e.g. `{"topic":"preview"}`, `{"topic":"terrain"}`,
+   `{"topic":"gameplay"}`, `{"topic":"directing"}`), `search`, or `describe`.
 ```
 
 ## Authoring and rendering
@@ -114,7 +115,7 @@ await scene.undo()
 return {diff, revision: scene.snapshot()}
 ```
 
-The first capture seals a build and starts a private session renderer; subsequent captures reuse the warm browser worker and reload compatible script and environment changes in place. Idle preview workers expire after three minutes, or release early with `render.close`. CLI results list PNG paths in `previews`; MCP attaches up to four inline JPEG thumbnails.
+By default (`backend: "auto"`), captures run natively on a warm headless `psychoengine-player` GPU worker (Metal/Vulkan/D3D12) using lightweight revision staging (skipping full Wasm/Brotli sealing) and tiered in-place GPU hot-reloads across scripts, lighting, materials, models, and scenes—with zero Chromium download required. Pass `backend: "browser"` (or pin a `build` ID) when checking browser parity. Idle preview workers expire after three minutes, or release early with `render.close`. CLI results list PNG paths in `previews`; MCP attaches up to four inline JPEG thumbnails (plus inline PNGs for `terrain.inspect` topographic maps).
 
 Interactive `script.run` defaults to 10M steps and 64 MiB heap (up to 20M / 128 MiB). Use `script.submit` with `await checkpoint(pct, cursor)` for long generators (up to 500M steps / 512 MiB), then track or stop work with `job.status`, `job.wait`, and `job.cancel`. See [preview and authoring jobs](.agents/skills/psychoengine/references/preview.md).
 
@@ -180,13 +181,13 @@ Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ra
 
 `runtime.open` launches a sealed build in a local development browser with an in-memory observer (no inspection hooks enter static exports). Discover instances with `runtime.list`, attach read-only with `runtime.attach` (control input requires explicit `controls: true` and an `execute` grant), stream committed frames, events, and inputs with `runtime.subscribe` and `runtime.poll`, and sample scene-linear HDR buffers before tonemapping. See [live inspection](docs/live.md).
 
-Browser tooling (Node, Playwright Core, and Chrome for Testing) is provisioned on demand on the first preview, live session, or film render — project creation, headless routes, and static exports need no downloads. Inspect or pre-stage the runtime with `pe browser status`, `pe browser install`, and `pe browser verify`, or configure `PSYCHOENGINE_BROWSER_CACHE`, `PSYCHOENGINE_BROWSER_OFFLINE=1`, and `PSYCHOENGINE_BROWSER_ARCHIVES` for managed or offline hosts. See [browser runtime](docs/browser-runtime.md).
+Standard authoring captures (`render.capture`, `render.sweep`, and `view.diagnose`) run natively on the bundled headless `psychoengine-player` GPU worker with no browser downloads. Browser tooling (Node, Playwright Core, and Chrome for Testing) is provisioned on demand only for explicit browser parity checks (`backend: "browser"`), live browser development sessions, or browser film verification—project creation, headless routes, native captures, and static exports need no downloads. Inspect or pre-stage the browser runtime with `pe browser status`, `pe browser install`, and `pe browser verify`, or configure `PSYCHOENGINE_BROWSER_CACHE`, `PSYCHOENGINE_BROWSER_OFFLINE=1`, and `PSYCHOENGINE_BROWSER_ARCHIVES` for managed or offline hosts. See [browser runtime](docs/browser-runtime.md).
 
 The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. On Windows the address is a named pipe, `\\.\pipe\NAME`, limited to the current user. Toolset selection never grants access. See [local daemon](docs/daemon.md).
 
 ### Plugins and asset provenance
 
-First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content and interface. A project that doesn't use a plugin doesn't pay for it. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
+First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content, 3D mesh terrain (`pe-terrain`), and interface. A project that doesn't use a plugin doesn't pay for it, and `pe build --custom` builds stripped players linking only the plugins a game uses. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
@@ -254,7 +255,7 @@ Browse the [complete documentation index](docs/INDEX.md) for every guide in `doc
 | Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [Save slots](docs/saves.md) · [Inventory](docs/inventory.md) · [Quests](docs/quests.md) · [Dialogue](docs/dialogue.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
 | Presentation | [Portable JSX UI](docs/portable-ui.md) · [3D diegetic UI](docs/portable-ui.md#perspective-controls) · [Audio](docs/audio.md) · [Spatial audio & occlusion](docs/spatial-audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) · [Gameplay capture](docs/gameplay-recording.md) · [Offline review](docs/presentation-review.md) · [Contact comparisons](docs/locomotion.md#checking-two-movement-policies) |
 | Extensions | [Plugin guide](PLUGINS.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
-| Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Cells](docs/cells.md) · [Streamed worlds](docs/streaming.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
+| Worlds | [3D Mesh Terrain](docs/terrain.md) · [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Cells](docs/cells.md) · [Streamed worlds](docs/streaming.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
 | Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Animation graphs](docs/animation-graph.md) · [Characters](docs/characters.md) · [MetaHuman](docs/metahuman.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
-| Rendering | [WebGPU](docs/graphics.md) · [First-person viewmodels](docs/first-person.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Light profiles](docs/light-profiles.md) · [Lighting depth](docs/lighting-depth.md) · [Projected decals](docs/lighting-depth.md#decals) · [Sun detail](docs/sun-detail.md) · [Binding budget](docs/binding-budget.md) · [Color & focus](docs/grading.md) · [HDR output](docs/hdr-output.md) · [Mobile](docs/mobile.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
+| Rendering | [WebGPU](docs/graphics.md) · [First-person viewmodels](docs/first-person.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Light profiles](docs/light-profiles.md) · [Lighting depth](docs/lighting-depth.md) · [Projected decals](docs/lighting-depth.md#decals) · [Sun detail](docs/sun-detail.md) · [Film particles](docs/particle-sheets.md) · [Binding budget](docs/binding-budget.md) · [Color & focus](docs/grading.md) · [HDR output](docs/hdr-output.md) · [Mobile](docs/mobile.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
 | Production | [Film](docs/cinema.md) · [Audio](docs/audio.md) · [Spatial audio](docs/spatial-audio.md) · [VFX](plugins/vfx/README.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Delivery](docs/delivery.md) |

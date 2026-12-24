@@ -9,8 +9,9 @@
 use crate::VehiclesPlugin;
 use crate::principal;
 use crate::schema::{
-    DriveComponent, GroundComponent, MassComponent, PartsComponent, RoadComponent,
-    VehicleComponent, VehiclesConfig, read_entity_component_raw,
+    DEFAULT_SLOTS, DriveComponent, GroundComponent, MAX_AXLES, MAX_FLEET_BATCH, MAX_GEARS,
+    MAX_PARTS, MAX_WHEELS, MassComponent, PartsComponent, RoadComponent, VehicleComponent,
+    VehiclesConfig, read_entity_component_raw,
 };
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
@@ -307,7 +308,7 @@ type Poses = BTreeMap<String, Pose>;
 const ZERO: V64 = [0.0; 3];
 const IDENTITY: Q64 = [0.0, 0.0, 0.0, 1.0];
 const XYZ: [V64; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-const COOK_LIMIT: usize = 524_288;
+const COOK_LIMIT: usize = 16 * 1024 * 1024;
 const COUNTS: [&str; 5] = ["vehicles", "casts", "fuel", "bytesPerStage", "records"];
 
 #[derive(Copy, Clone)]
@@ -663,7 +664,7 @@ fn load_source(args: &Value, catalog: &Value, method: &str) -> R<Value> {
     shape(&doc, 0)?;
     object(&doc, "source")?;
     if serde_json::to_vec(&doc).map_err(|e| e.to_string())?.len() > COOK_LIMIT {
-        return Err("source exceeds 512 KiB".into());
+        return Err("source exceeds 16 MiB".into());
     }
     Ok(doc)
 }
@@ -736,7 +737,13 @@ fn check_header(r: &Value, s: &Value) -> R<()> {
             return Err("inertia violates the triangle inequalities".into());
         }
     }
-    vector::<6>(&r["antiRoll"], "antiRoll", 0.0, 100_000.0)?;
+    let anti_roll = r["antiRoll"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= MAX_AXLES)
+        .ok_or("antiRoll needs a non-empty array of stiffness values")?;
+    for (i, x) in anti_roll.iter().enumerate() {
+        number(x, &format!("antiRoll/{i}"), 0.0, 100_000.0)?;
+    }
     vector::<2>(&r["aero"], "aero", 0.0, 25.0)?;
     Ok(())
 }
@@ -898,8 +905,10 @@ fn expand_recipe(c: &Value, doc: &Value) -> R<Value> {
         if selected(t) {
             modules += 1;
         }
-        if wheels > 12 || modules > 12 {
-            return Err("parts permits up to 12 wheels and 12 active modules".into());
+        if wheels > MAX_WHEELS || modules > MAX_PARTS {
+            return Err(format!(
+                "parts permits up to {MAX_WHEELS} wheels and {MAX_PARTS} active modules"
+            ));
         }
         let mut part = s["mount"].clone();
         part["owner"] = result["owner"].clone();
@@ -1089,8 +1098,8 @@ fn walk_power_graph(parts: &Obj, source: &str, dist: &mut Distribution) -> R<()>
 fn compile_gearing(d: &mut Value, g: &Value, path: &str) -> R<()> {
     let mut ratios = g["ratios"]
         .as_array()
-        .filter(|a| !a.is_empty() && a.len() <= 8)
-        .ok_or_else(|| format!("{path}/ratios requires one to eight gears"))?
+        .filter(|a| !a.is_empty() && a.len() <= MAX_GEARS)
+        .ok_or_else(|| format!("{path}/ratios requires at least one gear"))?
         .clone();
     for (i, x) in ratios.iter().enumerate() {
         number(x, &format!("{path}/ratios/{i}"), 0.01, 100.0)?;
@@ -1110,7 +1119,8 @@ fn compile_gearing(d: &mut Value, g: &Value, path: &str) -> R<()> {
         ));
     }
     d["gearCount"] = json!(ratios.len());
-    ratios.resize(8, json!(1));
+    let pad = ratios.len().max(8);
+    ratios.resize(pad, json!(1));
     d["ratios"] = Value::Array(ratios);
     for k in [
         "automatic",
@@ -1188,8 +1198,8 @@ fn route_power(recipe: &Value, parts: &Obj) -> R<Distribution> {
         within(engine, &path, "inertia", 0.01, 500.0)?;
         let line = engine["curve"]
             .as_array()
-            .filter(|a| a.len() == 8)
-            .ok_or_else(|| format!("{path}/curve needs eight RPM and torque pairs"))?;
+            .filter(|a| a.len() >= 2 && a.len() <= MAX_GEARS)
+            .ok_or_else(|| format!("{path}/curve needs at least two RPM and torque pairs"))?;
         let mut prev = -1.0;
         for (i, pair) in line.iter().enumerate() {
             let [rpm, _] = vector(pair, &format!("{path}/curve/{i}"), 0.0, 50_000.0)?;
@@ -1294,6 +1304,7 @@ fn assemble_rigid(
     parts: &Obj,
     poses: &Poses,
     capacity: &Value,
+    module_count: usize,
     bindings: &mut Value,
     ext: &mut Value,
 ) -> R<Rigid> {
@@ -1369,8 +1380,9 @@ fn assemble_rigid(
         }
         link["release"] =
             json!({"target": target, "at": pose.at, "rotation": pose.q, "visual": p["visual"]["id"]});
+        let wheel_slot_offset = module_count.max(DEFAULT_SLOTS) as u64;
         let offset = if link["wheel"] == true {
-            capacity["modules"].as_u64().ok_or("Missing module limit")?
+            wheel_slot_offset
         } else {
             0
         };
@@ -1396,15 +1408,18 @@ fn assemble_rigid(
     }
     if !moving.is_empty() {
         let nom = Solid::aggregate(&fixed);
-        slots.resize(release_limit, json!(0));
-        ids.resize(release_limit, Value::Null);
-        solids.resize(release_limit, json!(vec![0; 4]));
-        moments.resize(release_limit, json!(ZERO));
-        products.resize(release_limit, json!(ZERO));
+        let pad_len = moving.len().max(DEFAULT_SLOTS);
+        let wheel_slot_offset = module_count.max(DEFAULT_SLOTS);
+        slots.resize(pad_len, json!(0));
+        ids.resize(pad_len, Value::Null);
+        solids.resize(pad_len, json!(vec![0; 4]));
+        moments.resize(pad_len, json!(ZERO));
+        products.resize(pad_len, json!(ZERO));
         ext["Mass"] = json!({
             "count": moving.len(),
             "base": [nom.kg, nom.at[0], nom.at[1], nom.at[2]],
             "inertia": nom.diag,
+            "wheelSlotOffset": wheel_slot_offset,
             "slots": slots,
             "free": ids,
             "solids": solids,
@@ -1495,7 +1510,7 @@ fn compile_wheel(p: &Value, path: &str, pose: Pose, frac: f64) -> R<Value> {
         within(p, path, k, lo, hi)?;
     }
     integer(&p["group"], &format!("{path}/group"), 0, 3)?;
-    integer(&p["axle"], &format!("{path}/axle"), 0, 6)?;
+    integer(&p["axle"], &format!("{path}/axle"), 0, MAX_AXLES as u32)?;
     let axis = rotate64(pose.q, unit(&p["axis"], path)?);
     if axis[1] >= -0.1 {
         return Err(format!("{path}/axis must face downward in body space"));
@@ -1667,7 +1682,7 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
     }
     if count > 0 {
         let mut rows = Vec::new();
-        let mut seen = [0u32; 7];
+        let mut seen: BTreeMap<usize, u32> = BTreeMap::new();
         for (i, &id) in wheels.iter().enumerate() {
             let path = format!("parts/{id}");
             let p = &parts[id];
@@ -1678,12 +1693,14 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
                 power.shares.get(id).copied().unwrap_or(0.0),
             )?);
             let axle = num_at(p, "axle") as usize;
-            seen[axle] += 1;
-            if axle > 0 && seen[axle] > 2 {
+            let entry = seen.entry(axle).or_insert(0);
+            *entry += 1;
+            if axle > 0 && *entry > 2 {
                 return Err(format!("{path}/axle may carry only two wheels"));
             }
             bindings[id] = json!({"id": p["id"], "wheel": true, "index": i, "owner": recipe["owner"]});
         }
+        let wheel_pad = rows.len().max(DEFAULT_SLOTS);
         pack_columns(
             &mut rig,
             &rows,
@@ -1693,7 +1710,7 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
                 "rubber": [1, 1, 10, 10],
                 "roles": [0, 0, 0, 0]
             }),
-            12,
+            wheel_pad,
         )?;
         ext["Ground"] = json!({});
         pack_columns(
@@ -1708,7 +1725,7 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
                 "curve": [0.11, 0.7, 0.9, 0.1],
                 "driveScale": 1
             }),
-            12,
+            wheel_pad,
         )?;
         for (k, mode) in [("steer", "signed"), ("brake", "pedal"), ("park", "pedal")] {
             register_channel(&mut channels, &recipe, k, mode)?;
@@ -1782,6 +1799,7 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
         }
         ext["Parts"] = shown(&recipe, &["hold", "owner", "wind"]);
         ext["Parts"]["count"] = json!(slots);
+        let part_pad = rows.len().max(DEFAULT_SLOTS);
         pack_columns(
             &mut ext["Parts"],
             &rows,
@@ -1796,10 +1814,10 @@ pub fn plan_recipe(c: &Value, doc: &Value) -> R<Value> {
                 "lift": [0, 0, 0, 0],
                 "drag": [0, 0, 0, 0]
             }),
-            12,
+            part_pad,
         )?;
     }
-    let props = assemble_rigid(&recipe, parts, &poses, cap, &mut bindings, &mut ext)?;
+    let props = assemble_rigid(&recipe, parts, &poses, cap, slots, &mut bindings, &mut ext)?;
     let keys = object(&ext, "components")?;
     let fuel = 22_500 + count * 12_500 + slots * 4_200;
     let bytes = keys
@@ -1910,8 +1928,8 @@ fn cook_fleet(c: &Value, args: &Value) -> R<Value> {
     fields(args, "args", &["entries"])?;
     let entries = args["entries"]
         .as_array()
-        .filter(|a| !a.is_empty() && a.len() <= 64)
-        .ok_or("entries needs 1–64 proposed assemblies")?;
+        .filter(|a| !a.is_empty() && a.len() <= MAX_FLEET_BATCH)
+        .ok_or("entries needs at least one proposed assembly")?;
     let mut totals = [0u64; 5];
     let mut rows = Vec::new();
     for (i, entry) in entries.iter().enumerate() {

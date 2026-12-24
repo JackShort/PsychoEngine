@@ -6,6 +6,12 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+/// Default live voice budgets when `play.audio.voiceLimits` is omitted.
+#[allow(dead_code)]
+pub const DEFAULT_TRACKED_VOICES: usize = 32;
+#[allow(dead_code)]
+pub const DEFAULT_ACTIVE_VOICES: usize = 44;
+
 const MAX_PENDING: usize = usize::MAX / 2;
 const MAX_RECENT: usize = 128;
 const WINDOW: u64 = RATE as u64 * 30;
@@ -67,12 +73,12 @@ pub struct EventBank {
 impl EventBank {
     pub fn compile(audio: &Value) -> Result<Self> {
         if let Some(limits) = audio.get("voiceLimits") {
+            let max = MAX_VOICES as u64;
             for (k, v) in limits.as_object().ok_or("voiceLimits must be an object")? {
-                let max = match k.as_str() {
-                    "tracked" => 32,
-                    "active" => 44,
+                match k.as_str() {
+                    "tracked" | "active" => {}
                     _ => return Err(format!("unknown voice limit {k}")),
-                };
+                }
                 if !v.as_u64().is_some_and(|n| (1..=max).contains(&n)) {
                     return Err(format!("voiceLimits.{k} requires 1..{max}"));
                 }

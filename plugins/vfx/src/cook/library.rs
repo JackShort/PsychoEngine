@@ -64,7 +64,7 @@ pub fn compile(doc:&Value)->Check<System>{
                 owners.insert(label,id);
             }
         }
-        for module in arr(src,"modules",0,8)?{
+        for module in arr(src,"modules",0,PROGRAMS)?{
             let mut m=module.clone();
             bind(&mut m,"id",alias);
             if let Some(inputs)=m.get_mut("inputs").and_then(Value::as_object_mut){
@@ -86,7 +86,7 @@ pub fn compile(doc:&Value)->Check<System>{
             for k in ["duration","period"]{
                 if let Some(d)=src.get(k){if e.get(k).is_none(){e[k]=d.clone()}}
             }
-            for path in ["/spawn/rate","/init/tint","/init/width","/init/scalePosition"]{
+            for path in ["/spawn/rate","/init/tint","/init/width","/init/scalePosition","/shape/scale","/shape/radius"]{
                 if let Some(node)=e.pointer_mut(path){bind(node,"param",alias)}
             }
             if let Some(rows)=e.get_mut("update").and_then(Value::as_array_mut){

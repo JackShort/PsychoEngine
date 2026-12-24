@@ -315,7 +315,7 @@ fn weather_keeps_its_place_when_the_frame_origin_moves() {
         use crate::schema::{CLOUD, EVENT, REGION, SURFACE};
         for (group, center) in [(REGION, 1), (CLOUD, 1), (SURFACE, 0), (EVENT, 0)] {
             for j in 0..state.n[group] as usize {
-                let row = state.p[crate::field::at(group, j) + center];
+                let row = state.p[crate::field::at(&state.p, group, j) + center];
                 places.push([row[0], row[1], row[2]]);
             }
         }
@@ -963,9 +963,17 @@ mod author_tests {
 
         // Field & curve constraint rejections
         let mtn = preset_deck("mountain").unwrap();
+        // Lifted grid resolution cap: [8, 8, 8] (512 cells) is now accepted.
+        let large_grid = cook_handle(
+            "edit",
+            &json!({"source": mtn, "patch": {"configure": {"resolution": [8, 8, 8]}}}),
+        )
+        .unwrap();
+        assert_eq!(large_grid["report"]["gridCells"], 512);
+
         for patch in [
             json!({"configure": {"windAxis": [0, 0, 0], "lanes": 255}}),
-            json!({"configure": {"resolution": [8, 8, 8]}}),
+            json!({"configure": {"resolution": [257, 1, 1]}}),
             json!({"configure": {"span": [9, 0.1, 20], "fade": 2}}),
             json!({"open": {"id": 3}}),
             json!({"region": {"fade": 700}}),
@@ -1270,10 +1278,183 @@ fn wgpu_all_10_pipelines_and_bind_groups_validate_against_core_group0() {
     assert_eq!(inst.report()["noiseReady"], true);
     assert_eq!(inst.report()["passesEncoded"], 10);
 
+    // Also exercise dynamic GPU buffer & 2-column cloud atlas growth with > 8
+    // regions, clouds, surfaces, and strikes on the live wgpu device.
+    let big_cfg = json!({
+        "resolution": [10, 8, 8],
+        "layers": 2,
+        "regions": (1..=12).map(|i| json!({
+            "id": i, "center": [i as f32 * 30.0, 10.0, 0.0], "radii": [20.0, 20.0, 20.0],
+            "rain": 0.6, "wind": [5.0, 0.0, 1.0],
+            "flow": {"axis": [0.0, 1.0, 0.0], "radius": 18.0, "swirl": 6.0, "falloff": 1.0}
+        })).collect::<Vec<_>>(),
+        "clouds": (1..=12).map(|i| json!({
+            "id": i, "center": [i as f32 * 30.0, 60.0, 0.0], "extent": [25.0, 15.0, 25.0],
+            "coverage": 0.8, "density": 0.6, "layer": if i <= 6 { 1 } else { 2 }
+        })).collect::<Vec<_>>(),
+        "surfaces": (1..=12).map(|i| json!({
+            "id": i, "center": [i as f32 * 30.0, 0.0, 0.0], "radii": [8.0, 2.0, 8.0],
+            "wetness": 0.7
+        })).collect::<Vec<_>>(),
+        "strikes": (1..=12).map(|i| json!({
+            "id": i, "startTick": 0, "point": [i as f32 * 30.0, 0.0, 0.0],
+            "height": 60.0, "intensity": 1.0, "attack": 1, "decay": 15,
+            "lightLumens": 50000.0, "lightRadius": 24.0
+        })).collect::<Vec<_>>(),
+    });
+    let big_proj = base_project(Some(big_cfg));
+    let mut big_state = init_state(&big_proj);
+    let big_stage = Stage::from_project(&big_proj);
+    let big_phys = Physics::new(Default::default()).unwrap();
+    let big_poses = BTreeMap::new();
+    big_state.step_tick(1, &big_stage.weather, &big_phys, &big_poses);
+    inst.prepare(&gpu, Some(&big_state), &FrameView::default());
+    assert_eq!(inst.report()["cloudAtlasSlots"], 16);
+    assert_eq!(inst.report()["spriteSlots"], 19_968);
+    assert!(inst.report()["stormBufferBytes"].as_u64().unwrap() > crate::schema::STORM_GPU_BYTES);
+
+    let mut big_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-pe-atmosphere-encode-big"),
+    });
+    inst.encode(render::plugin::RenderStage::PreCompute, &mut big_encoder, &pass_ctx);
+    inst.encode(render::plugin::RenderStage::SkyAndAtmosphere, &mut big_encoder, &pass_ctx);
+    inst.encode(render::plugin::RenderStage::Translucent, &mut big_encoder, &pass_ctx);
+    queue.submit(Some(big_encoder.finish()));
+
     let err = wait(scope.pop());
     assert!(
         err.is_none(),
         "pe-atmosphere wgpu pipeline/bind-group validation failed: {err:?}"
+    );
+}
+
+// ============================================================================
+// 9. Lifted Caps Verification (> 8 Regions/Clouds/Surfaces/Strikes, > 256 Grid Cells)
+// ============================================================================
+
+#[test]
+fn lifted_caps_many_regions_clouds_surfaces_strikes_and_large_grid() {
+    use crate::schema::{CLOUD, EVENT, REGION, STORM_ROWS, SURFACE, TRAVEL_STRIDE};
+
+    let mut cfg = AtmosphereConfig {
+        resolution: [10, 8, 8], // 640 cells > legacy 256
+        layers: 2,
+        ..Default::default()
+    };
+    for i in 1..=12u32 {
+        let x = i as f32 * 40.0;
+        cfg.regions.push(RegionConfig {
+            id: i,
+            center: [x, 10.0, 0.0],
+            radii: [15.0, 15.0, 15.0],
+            fade: 2.0,
+            rain: Some(0.1 + 0.05 * i as f32),
+            wind: Some([i as f32, 0.0, 0.0]),
+            flow: Some(FlowConfig {
+                axis: [0.0, 1.0, 0.0],
+                radius: 12.0,
+                radial: 0.0,
+                swirl: 4.0,
+                falloff: 1.0,
+            }),
+            ..Default::default()
+        });
+        cfg.clouds.push(CloudConfig {
+            id: i,
+            center: [x, 40.0, 0.0],
+            extent: [20.0, 15.0, 20.0],
+            coverage: 0.9,
+            density: 0.8,
+            shadow: 0.7,
+            layer: if i <= 6 { 1 } else { 2 },
+            ..Default::default()
+        });
+        cfg.surfaces.push(SurfaceConfig {
+            id: i,
+            center: [x, 0.0, 0.0],
+            radii: [8.0, 4.0, 8.0],
+            wetness: 0.05 * i as f32,
+            shelter: i == 12,
+            ..Default::default()
+        });
+        cfg.strikes.push(StrikeConfig {
+            id: i,
+            start_tick: 1,
+            point: [x, 0.0, 0.0],
+            height: 60.0,
+            intensity: 1.0,
+            attack: 1,
+            decay: 15,
+            seed: i,
+            listener: [0.0, 0.0, 0.0],
+            speed: 343.0,
+            cue: i,
+            light_lumens: 60_000.0,
+            light_radius: 25.0,
+        });
+    }
+    cfg.validate().expect("12-each atmosphere config must validate");
+
+    let proj = base_project(Some(serde_json::to_value(&cfg).unwrap()));
+    let stage = Stage::from_project(&proj);
+    let physics = Physics::new(Default::default()).unwrap();
+    let poses = BTreeMap::new();
+    let mut state = AtmosphereState::from_project(&proj, &cfg).unwrap();
+
+    assert_eq!(state.n[REGION], 13); // 1 global + 12 local
+    assert_eq!(state.n[CLOUD], 12);
+    assert_eq!(state.n[SURFACE], 12);
+    assert_eq!(state.n[EVENT], 12);
+    assert!(state.p.len() > STORM_ROWS);
+    assert_eq!(state.resolution, [10, 8, 8]);
+    assert!(state.grid_len > 12);
+    assert_eq!(
+        state.sprite_partition(),
+        [12_288, 12_288 + 12 * 256, 12_288 + 24 * 256, 12_288 + 24 * 256 + 12 * 128]
+    );
+
+    // Step tick 2 (strikes peak & travel cohorts populate for all 13 regions).
+    state.step_tick(2, &stage.weather, &physics, &poses);
+    assert!(state.travel.len() >= 13 * TRAVEL_STRIDE);
+
+    // All 12 lightning strikes emit active dynamic lights.
+    let mut lights = Vec::new();
+    state.collect_lights(&mut lights);
+    assert_eq!(lights.len(), 12);
+
+    // Sampling at the 11th region/cloud/surface (beyond old CAP=8) reflects authored values.
+    let s11 = state.sample(Vec3::new(11.0 * 40.0, 10.0, 0.0), 2.0 / 60.0);
+    assert!((s11.rain - 0.65).abs() < 1e-3);
+    assert!(s11.wind.x > 10.0);
+    let surf12 = state.sample(Vec3::new(12.0 * 40.0, 1.0, 0.0), 2.0 / 60.0);
+    assert_eq!(surf12.rain, 0.0, "12th surface shelter must occlude rain");
+    assert!((surf12.wetness - 0.6).abs() < 1e-3);
+
+    // Schedule 12 simultaneous transitions (> old CAP=8).
+    for i in 1..=12u32 {
+        let ack = state.execute_command(
+            "transition",
+            &json!({"id": i, "cloud": false, "field": 16, "value": [0.9, 0.0, 0.0], "duration": 20}),
+            2,
+            &physics,
+            &poses,
+        );
+        assert_eq!(ack["accepted"], true, "transition {i} must be accepted");
+    }
+    assert_eq!(state.transitions.len(), 12);
+    state.step_tick(12, &stage.weather, &physics, &poses);
+
+    // Snapshot & restore must round-trip dynamically grown state bit-for-bit.
+    let snap = state.snapshot();
+    let mut restored = AtmosphereState::default();
+    restored.restore(&snap).expect("restore grown atmosphere snapshot");
+    assert_eq!(restored.n, state.n);
+    assert_eq!(restored.p, state.p);
+    assert_eq!(restored.travel, state.travel);
+    assert_eq!(restored.transitions.len(), state.transitions.len());
+    assert_eq!(
+        restored.sample(Vec3::new(11.0 * 40.0, 10.0, 0.0), 12.0 / 60.0).rain,
+        state.sample(Vec3::new(11.0 * 40.0, 10.0, 0.0), 12.0 / 60.0).rain,
     );
 }
 

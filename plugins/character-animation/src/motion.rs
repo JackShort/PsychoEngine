@@ -30,9 +30,12 @@ pub fn extract_bank(bank: &MotionBankComponent) -> Option<Vec<Sample>> {
     if n == 0 || n > MAX_BANK_SAMPLES {
         return None;
     }
+    let single_slice = bank.middle.is_empty() && bank.last.is_empty() && bank.first.len() >= n * 8;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let (chunk, local) = if i < 32 {
+        let (chunk, local) = if single_slice {
+            (&bank.first, i)
+        } else if i < 32 {
             (&bank.first, i)
         } else if i < 64 {
             (&bank.middle, i - 32)
@@ -56,7 +59,9 @@ pub fn valid(bank: &[Sample]) -> bool {
     let mut period = 0.0f32;
     for s in bank {
         let [clip, t, duration, contact] = s[0];
-        if clip as u8 as f32 != clip
+        if clip < 0.0
+            || clip as u32 as f32 != clip
+            || contact < 0.0
             || contact as u32 as f32 != contact
             || contact > 3.0
             || duration < 0.04

@@ -1,13 +1,13 @@
 use super::{windows::*, *};
 use std::cell::Cell;
 
-struct Folder(PathBuf);
+pub(super) struct Folder(pub PathBuf);
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn folder() -> Folder {
+pub(super) fn folder() -> Folder {
     thread_local!(static NEXT: Cell<u32> = const { Cell::new(0) });
     let n = NEXT.replace(NEXT.get() + 1);
     let path = std::env::temp_dir().join(format!("engine-desktop-{}-{:?}-{n}", std::process::id(), std::thread::current().id()));
@@ -15,7 +15,7 @@ fn folder() -> Folder {
     Folder(path)
 }
 /// A small Windows program: one section, room for more, no resources.
-fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
+pub(super) fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
     let mut out = vec![0u8; 0x600];
     let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, b"MZ");
@@ -39,7 +39,7 @@ fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
     put(0x400, b"code");
     out
 }
-const X64: u16 = 0x8664;
+pub(super) const X64: u16 = 0x8664;
 const WIN: Target = Target { os: Os::Windows, arm: false };
 
 fn install(root: &Path, target: Target, bytes: &[u8]) -> PathBuf {
@@ -188,7 +188,7 @@ fn the_source_digest_matches_the_build_script() {
 fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {
     let plain = program(X64, 2, false);
     let image = icon();
-    let brand = |name| branded(&plain, &Brand { name, executable: "road.exe", version: "1.2.3-rc.4", icon: &image }).unwrap();
+    let brand = |name| branded(&plain, &Brand { name, executable: "road.exe", version: "1.2.3-rc.4", company: None, copyright: None, icon: &image }).unwrap();
     let out = brand("Lantern Road — 灯");
     assert_eq!(out, brand("Lantern Road — 灯"), "the same input gives the same bytes");
     assert_eq!(identify(&out), Some((WIN, false)));
@@ -211,7 +211,7 @@ fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {
     padded[optional + 240 + 8..][..4].copy_from_slice(&0xf80u32.to_le_bytes());
     padded[optional + 240 + 16..][..4].copy_from_slice(&0x1200u32.to_le_bytes());
     padded.resize(0x1600, 0);
-    let next = branded(&padded, &Brand { name: "a", executable: "a.exe", version: "1", icon: &image }).unwrap();
+    let next = branded(&padded, &Brand { name: "a", executable: "a.exe", version: "1", company: None, copyright: None, icon: &image }).unwrap();
     assert_eq!(u32_at(&next, row + 12), Some(0x2000));
 
     // Read it back as Windows does. Branding again replaces, and keeps the rest.
@@ -236,7 +236,14 @@ fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {
         let text = wide(text);
         assert!(info.windows(text.len()).any(|w| w == text));
     }
-    let again = branded(&out, &Brand { name: "Other", executable: "o.exe", version: "1", icon: &image }).unwrap();
+    let again = branded(&out, &Brand { name: "Other", executable: "o.exe", version: "1", company: Some("Two Lamps & Co."), copyright: Some("© 2026 Two Lamps"), icon: &image }).unwrap();
+    let said = find(&again, 16, 1).unwrap();
+    for (text, new) in [("CompanyName", true), ("Two Lamps & Co.", true), ("LegalCopyright", true), ("© 2026 Two Lamps", true), ("FileDescription", false)] {
+        let text = wide(text);
+        assert!(said.windows(text.len()).any(|w| w == text));
+        // Nothing stands for a detail the game does not give.
+        assert_ne!(info.windows(text.len()).any(|w| w == text), new);
+    }
     assert_eq!(find(&again, 14, 1).unwrap(), group);
     assert_ne!(find(&again, 16, 1).unwrap(), info);
 }
@@ -254,7 +261,7 @@ fn a_clear_margin_does_not_darken_the_edge_of_an_icon() {
 #[test]
 fn a_program_that_cannot_take_resources_is_refused() {
     let image = icon();
-    let brand = Brand { name: "a", executable: "a.exe", version: "1", icon: &image };
+    let brand = Brand { name: "a", executable: "a.exe", version: "1", company: None, copyright: None, icon: &image };
     let mut signed = program(X64, 2, false);
     signed[0x98 + 112 + 32] = 1;
     assert!(branded(&signed, &brand).unwrap_err().to_string().contains("signed"));

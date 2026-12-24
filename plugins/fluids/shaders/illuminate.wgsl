@@ -11,7 +11,7 @@ fn cs_main(@builtin(global_invocation_id) i: vec3u) {
     let layer = i.z / 64u;
     let b = 848u * layer;
     if (!enabled(b)) { return; }
-    let pixel = toPixel(i);
+    let pixel = toLayerPixel(i, textureDimensions(fields));
     var sample0 = textureLoad(fields, pixel, 0);
     if (flow[b].y < 3.0 && sample0.x > 0.00001) {
         let u = (vec3f(i % 64u) + 0.5) / 64.0;

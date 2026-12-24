@@ -50,12 +50,20 @@ struct Entry {
     levels: u32,
 }
 
-/// Tile key: slot, level, row, column. Feedback adds one to the slot.
+/// Tile key: 12-bit slot (`0..4096`), 4-bit level (`0..15`), 8-bit row (`0..255`),
+/// 8-bit column (`0..255`). Supports `MAX_LAYERS = 2016` and up to 32K virtual
+/// textures (`8192 / 128 = 64` tiles per axis). Feedback adds one to the slot.
 pub fn key(slot: u32, level: u32, x: u32, y: u32) -> u32 {
-    slot << 24 | level << 20 | y << 10 | x
+    slot << 20 | level << 16 | y << 8 | x
 }
 fn unkey(k: u32) -> (u32, u32, u32, u32) {
-    (k >> 24, (k >> 20) & 15, k & 1023, (k >> 10) & 1023)
+    (k >> 20, (k >> 16) & 15, k & 255, (k >> 8) & 255)
+}
+fn key_slot(k: u32) -> u32 {
+    k >> 20
+}
+fn key_level(k: u32) -> u32 {
+    (k >> 16) & 15
 }
 
 #[derive(Default)]
@@ -92,7 +100,7 @@ impl Entry {
 /// Which tile sits in which cache slot, what the latest feedback wants and
 /// the page table that follows from both. No GPU state, so tests drive it.
 pub(crate) struct Residency {
-    entries: [Option<Entry>; MAX_LAYERS],
+    entries: Vec<Option<Entry>>,
     side: u32,
     width: u32,
     rows: u32,
@@ -102,24 +110,27 @@ pub(crate) struct Residency {
     used: Vec<u64>,
     free: Vec<u32>,
     mirror: Vec<u32>,
-    dirty: [bool; MAX_LAYERS],
+    dirty: Vec<bool>,
     /// Missing tiles of the latest feedback, coarse first.
     wanted: Vec<u32>,
     /// Every tile of the latest feedback with its ancestors.
     needed: HashSet<u32>,
     /// Per colour slot, its virtual relief map's slot. Feedback names only
     /// the colour map; the relief map wants the tile under it.
-    companions: [Option<u32>; MAX_LAYERS],
+    companions: Vec<Option<u32>>,
     /// Per colour slot, its virtual secondary material layer slot (`layerMap`)
     /// when both layers stream virtual tiles, so the secondary layer stays
     /// resident beside the primary layer with zero extra bindings.
-    second_companions: [Option<u32>; MAX_LAYERS],
+    second_companions: Vec<Option<u32>>,
     /// Per virtual slot, its relief height in metres, so the coverage test
     /// can also ask for the far end of the parallax shift.
-    heights: [f32; MAX_LAYERS],
+    heights: Vec<f32>,
+    /// Per virtual slot, whether the material is alpha-blended (`ALPHA && !CUTOUT`),
+    /// which draws in the transparent pass without writing to opaque feedback.
+    blended: Vec<bool>,
     /// Per colour slot, how many levels coarser than the screen asks it
     /// draws, because the cache cannot hold what every layer asks for.
-    bias: [u8; MAX_LAYERS],
+    bias: Vec<u8>,
     /// Readbacks since the cache was last too small.
     calm: u32,
     /// Layers of the latest feedback that draw with a bias.
@@ -133,7 +144,8 @@ pub(crate) struct Residency {
 
 impl Residency {
     pub fn new(layers: &[Layer], side: u32) -> Result<Self, String> {
-        let mut entries = [None; MAX_LAYERS];
+        let mut entries = vec![None; MAX_LAYERS];
+        let mut blended = vec![false; MAX_LAYERS];
         let (mut rows, mut width, mut bit) = (0u32, 1u32, 0u32);
         if side > 0 {
             for layer in layers {
@@ -147,11 +159,13 @@ impl Residency {
                 width = width.max(e.region());
                 bit += tiled::total_tiles(edge);
                 entries[layer.slot as usize] = Some(e);
+                blended[layer.slot as usize] =
+                    layer.flags & art::material::ALPHA != 0 && layer.flags & art::material::CUTOUT == 0;
             }
         }
-        let mut companions = [None; MAX_LAYERS];
-        let mut second_companions = [None; MAX_LAYERS];
-        let mut heights = [0f32; MAX_LAYERS];
+        let mut companions = vec![None; MAX_LAYERS];
+        let mut second_companions = vec![None; MAX_LAYERS];
+        let mut heights = vec![0f32; MAX_LAYERS];
         for layer in layers {
             if let Some(colour) = layer.virtual_edge
                 && entries[layer.slot as usize].is_some()
@@ -182,13 +196,14 @@ impl Residency {
             used: vec![0; (side * side) as usize],
             free: (0..side * side).rev().collect(),
             mirror: vec![0; (width * rows.max(1)) as usize],
-            dirty: [false; MAX_LAYERS],
+            dirty: vec![false; MAX_LAYERS],
             wanted: vec![],
             needed: HashSet::new(),
             companions,
             second_companions,
             heights,
-            bias: [0; MAX_LAYERS],
+            blended,
+            bias: vec![0; MAX_LAYERS],
             calm: 0,
             blurred: 0,
             shown: None,
@@ -212,6 +227,41 @@ impl Residency {
         self.rows > 0
     }
 
+    /// Convert per-layer screen-coverage scores (`0.0..=1.0`) for visible
+    /// translucent/blended virtual surfaces into feedback bits so 1K..8K
+    /// alpha-blended virtual layers promote beyond the 512 base fallback
+    /// without writing into the opaque visibility feedback attachment.
+    pub fn translucent_bits(&self, scores: &[f32], blended_only: bool) -> (Vec<u32>, bool) {
+        let mut bits = vec![0u32; self.words as usize];
+        let mut any = false;
+        if !self.active() {
+            return (bits, false);
+        }
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let Some(e) = entry else { continue };
+            if blended_only && !self.blended[slot] {
+                continue;
+            }
+            let score = scores.get(slot).copied().unwrap_or(0.0);
+            if !score.is_finite() || score <= 0.0 {
+                continue;
+            }
+            let target_edge = (score.sqrt() * 8192.0).clamp(1024.0, e.edge as f32);
+            let level = ((e.edge as f32 / target_edge).log2().round().max(0.0) as u32)
+                .min(e.levels.saturating_sub(1));
+            let count = tiled::tiles(e.edge, level);
+            let first = e.bit + tiled::level_offset(e.edge, level);
+            for i in 0..count * count {
+                let b = first + i;
+                if let Some(word) = bits.get_mut((b >> 5) as usize) {
+                    *word |= 1u32 << (b & 31);
+                }
+            }
+            any = true;
+        }
+        (bits, any)
+    }
+
     /// Feedback bits to wanted tiles, ancestors included, residents refreshed.
     pub fn consume(&mut self, bits: &[u32]) {
         let mut seen: Vec<(usize, Vec<[u32; 3]>)> = vec![];
@@ -233,7 +283,7 @@ impl Residency {
             }
         }
         if self.shown.is_some() {
-            self.bias = [0; MAX_LAYERS];
+            self.bias.fill(0);
             self.calm = 0;
         }
         let needed = self.fit(&seen);
@@ -246,7 +296,7 @@ impl Residency {
             }
         }
         // Coarse first: a coarse tile also stands in for every finer one.
-        missing.sort_unstable_by_key(|&k| (std::cmp::Reverse((k >> 20) & 15), k));
+        missing.sort_unstable_by_key(|&k| (std::cmp::Reverse(key_level(k)), k));
         self.stats.requested = needed.len() as u32;
         self.stats.missing = missing.len() as u32;
         self.stats.misses += missing.len() as u64;
@@ -355,7 +405,7 @@ impl Residency {
             self.used[new] = age;
             self.resident.insert(*k, new as u32);
         }
-        self.dirty = self.entries.map(|e| e.is_some());
+        self.dirty = self.entries.iter().map(Option::is_some).collect();
         kept.iter().enumerate().map(|(new, (_, old))| (*old, new as u32)).collect()
     }
 
@@ -365,7 +415,7 @@ impl Residency {
         self.needed.clear();
         self.wanted.clear();
         self.blurred = 0;
-        self.dirty = self.entries.map(|e| e.is_some());
+        self.dirty = self.entries.iter().map(Option::is_some).collect();
     }
     /// Show the tiles the exposure wants, in slots that follow from the set
     /// alone, because a slot's place can round a filtered read differently.
@@ -394,7 +444,7 @@ impl Residency {
             }
         }
         self.shown = Some(self.needed.clone());
-        self.dirty = self.entries.map(|e| e.is_some());
+        self.dirty = self.entries.iter().map(Option::is_some).collect();
         let mut moves: Vec<_> = self.resident.iter().map(|(k, s)| (before[k], *s)).filter(|(a, b)| a != b).collect();
         moves.sort_unstable();
         moves
@@ -452,7 +502,7 @@ impl Residency {
         let (_, s) = best?;
         let old = self.owner[s as usize];
         self.resident.remove(&old);
-        self.dirty[(old >> 24) as usize] = true;
+        self.dirty[key_slot(old) as usize] = true;
         self.stats.evictions += 1;
         Some(s)
     }
@@ -470,7 +520,7 @@ impl Residency {
         self.owner[s as usize] = k;
         self.used[s as usize] = self.frame;
         self.resident.insert(k, s);
-        self.dirty[(k >> 24) as usize] = true;
+        self.dirty[key_slot(k) as usize] = true;
         self.wanted.retain(|w| *w != k);
         Some(s)
     }
@@ -542,6 +592,11 @@ pub(crate) struct Tiles {
     /// The latest readbacks, one per phase of the rotating sample, so a
     /// tile seen by any pixel over the last full rotation stays wanted.
     history: std::collections::VecDeque<Vec<u32>>,
+    /// CPU-computed virtual tile feedback bits for visible translucent /
+    /// alpha-blended surfaces, merged with GPU readback history.
+    translucent_bits: Vec<u32>,
+    translucent_active: bool,
+    translucent_dirty: bool,
 }
 
 fn texture(d: &w::Device, label: &str, size: w::Extent3d, format: w::TextureFormat) -> w::Texture {
@@ -632,6 +687,9 @@ impl Tiles {
             staged: vec![],
             seen: 0,
             history: Default::default(),
+            translucent_bits: vec![0u32; words],
+            translucent_active: false,
+            translucent_dirty: false,
             state,
         })
     }
@@ -705,6 +763,9 @@ impl Tiles {
     pub fn open(&mut self) {
         self.state.open();
         self.history.clear();
+        self.translucent_bits.fill(0);
+        self.translucent_active = false;
+        self.translucent_dirty = false;
         self.seen = self.state.frame + 1;
     }
     /// Show the tiles the exposure asked for, once they are all here.
@@ -786,6 +847,65 @@ impl Tiles {
         });
     }
 
+    fn merged_bits(&self) -> Vec<u32> {
+        let mut union = self.translucent_bits.clone();
+        union.resize(self.state.words as usize, 0);
+        for bits in &self.history {
+            for (u, b) in union.iter_mut().zip(bits) {
+                *u |= b;
+            }
+        }
+        union
+    }
+
+    fn apply_translucent_demand(&mut self, scores: &[f32], blended_only: bool) {
+        if !self.active() {
+            return;
+        }
+        let (bits, any) = self.state.translucent_bits(scores, blended_only);
+        if bits != self.translucent_bits || any != self.translucent_active {
+            self.translucent_bits = bits;
+            self.translucent_active = any;
+            self.translucent_dirty = true;
+        }
+        // When no GPU feedback history exists (e.g., feedback off or pure
+        // translucent scene), consume immediately so `requests()` stays fresh.
+        if self.history.is_empty() && (self.translucent_dirty || (self.translucent_active && self.state.needed.is_empty())) {
+            let union = self.merged_bits();
+            self.state.consume(&union);
+            self.translucent_dirty = false;
+        }
+    }
+
+    /// Feed CPU screen-coverage demand from visible translucent/transparent
+    /// surfaces so virtual 1K..8K alpha-blended layers stream sharp tiles.
+    pub(crate) fn note_translucent_demand(&mut self, scores: &[f32]) {
+        self.apply_translucent_demand(scores, false);
+    }
+
+    /// Feed all-layer demand scores, promoting only alpha-blended (`ALPHA && !CUTOUT`)
+    /// virtual layers.
+    pub(crate) fn note_blended_demand(&mut self, scores: &[f32]) {
+        self.apply_translucent_demand(scores, true);
+    }
+
+    /// True when any visible translucent/blended virtual layer has CPU tile demand.
+    pub(crate) fn has_translucent_demand(&self) -> bool {
+        self.active() && self.translucent_active
+    }
+
+    /// Merge translucent CPU demand with GPU feedback and return deduplicated
+    /// virtual page requests.
+    pub(crate) fn requests_with_translucent(&mut self, scores: &[f32]) -> Vec<u32> {
+        self.note_translucent_demand(scores);
+        if self.translucent_dirty {
+            let union = self.merged_bits();
+            self.state.consume(&union);
+            self.translucent_dirty = false;
+        }
+        self.requests()
+    }
+
     /// Once a frame: read the newest feedback, upload staged tiles and
     /// rewrite changed page tables. True when the cache was just allocated
     /// and bindings must follow.
@@ -806,13 +926,13 @@ impl Tiles {
                 self.history.pop_front();
             }
             self.history.push_back(bits);
-            let mut union = vec![0u32; self.state.words as usize];
-            for bits in &self.history {
-                for (u, b) in union.iter_mut().zip(bits) {
-                    *u |= b;
-                }
-            }
+            let union = self.merged_bits();
             self.state.consume(&union);
+            self.translucent_dirty = false;
+        } else if self.translucent_dirty {
+            let union = self.merged_bits();
+            self.state.consume(&union);
+            self.translucent_dirty = false;
         }
         let rebind = !self.staged.is_empty() && self.allocate(d);
         self.upload(q);
@@ -864,7 +984,7 @@ impl Tiles {
             count += 1;
         }
         // Coarse first, as requested.
-        self.staged.sort_by_key(|t| std::cmp::Reverse((t.0 >> 20) & 15));
+        self.staged.sort_by_key(|t| std::cmp::Reverse(key_level(t.0)));
         Ok(count)
     }
 
@@ -917,7 +1037,7 @@ impl Tiles {
         let st = &self.state;
         let layers: Vec<_> = st.entries.iter().enumerate().filter_map(|(slot, e)| {
             let e = (*e)?;
-            let resident = st.resident.keys().filter(|k| (*k >> 24) as usize == slot).count();
+            let resident = st.resident.keys().filter(|k| key_slot(**k) as usize == slot).count();
             Some(serde_json::json!({"slot":slot,"edge":e.edge,"levels":e.levels,"tiles":tiled::total_tiles(e.edge),"bias":st.bias[slot],"resident":resident,"residentLevels":st.resident_levels(slot as u32)}))
         }).collect();
         serde_json::json!({
@@ -937,7 +1057,7 @@ impl Tiles {
 impl Residency {
     /// Which levels of `slot` hold a resident tile, finest first.
     pub fn resident_levels(&self, slot: u32) -> Vec<u32> {
-        let mut levels: Vec<u32> = self.resident.keys().filter(|k| *k >> 24 == slot).map(|k| (k >> 20) & 15).collect();
+        let mut levels: Vec<u32> = self.resident.keys().filter(|k| key_slot(**k) == slot).map(|k| key_level(*k)).collect();
         levels.sort_unstable();
         levels.dedup();
         levels
@@ -967,9 +1087,9 @@ mod tests {
     #[test]
     fn keys_round_trip() {
         let slot = MAX_LAYERS as u32 - 1;
-        let k = key(slot, 2, 31, 17);
-        assert_eq!(unkey(k), (slot, 2, 31, 17));
-        assert_eq!((k + (1 << 24)) >> 24, slot + 1);
+        let k = key(slot, 3, 63, 47);
+        assert_eq!(unkey(k), (slot, 3, 63, 47));
+        assert_eq!((k + (1 << 20)) >> 20, slot + 1);
     }
 
     fn layer(slot: u32, edge: u32) -> Layer {
@@ -1139,7 +1259,7 @@ mod tests {
         let mut r = Residency::new(&[colour(0, 2048, 1), layer(1, 1024)], 8).unwrap();
         tick(&mut r, &[(0, 0, 3, 2), (0, 1, 6, 5)]);
         assert!(r.needed.contains(&key(1, 0, 1, 1)) && r.needed.contains(&key(1, 0, 6, 5)));
-        assert_eq!(r.needed.iter().filter(|k| *k >> 24 == 1).count(), 2);
+        assert_eq!(r.needed.iter().filter(|k| key_slot(**k) == 1).count(), 2);
         // A relief map larger than its colour map, or none streaming, is no companion.
         let r = Residency::new(&[colour(0, 1024, 1), layer(1, 2048)], 8).unwrap();
         assert_eq!(r.companions[0], None);
@@ -1186,7 +1306,7 @@ mod tests {
         assert!(!r.needed.contains(&key(2, 0, 0, 0)) && r.needed.contains(&key(2, 1, 0, 0)));
         assert!(r.needed.contains(&key(1, 0, 8, 8)));
         // Held steady, nothing changes, however long it lasts.
-        let before = r.bias;
+        let before = r.bias.clone();
         for _ in 0..500 {
             tick(&mut r, &view);
             assert_eq!(r.bias, before);
@@ -1206,14 +1326,14 @@ mod tests {
     fn a_view_at_the_edge_of_the_cache_never_flickers() {
         let mut r = Residency::new(&[layer(1, 4096), layer(2, 4096)], 12).unwrap();
         let mut changes = 0;
-        let mut last = r.bias;
+        let mut last = r.bias.clone();
         for k in 0..1200 {
             // The camera sways across the point where both layers just fit.
             let n = if k % 90 < 45 { 8 } else { 9 };
             tick(&mut r, &[square(1, n), square(2, 6)].concat());
             assert!(r.needed.len() <= 144);
             changes += usize::from(r.bias != last);
-            last = r.bias;
+            last.clone_from(&r.bias);
         }
         assert!(changes <= 1, "{changes}");
     }
@@ -1258,5 +1378,63 @@ mod tests {
         assert!(!r.active());
         assert!(r.requests(|_| false).is_empty());
         assert!(Residency::new(&[layer(3, 600)], 4).is_err());
+    }
+
+    #[test]
+    fn alpha_blended_4k_and_8k_virtual_layers_promote_via_cpu_demand_and_high_slots() {
+        let high_slot = 500u32;
+        let blended_8k = Layer {
+            slot: high_slot,
+            flags: art::material::ALPHA | art::material::MODEL,
+            virtual_edge: Some(8192),
+            ..Default::default()
+        };
+        let opaque_4k = Layer {
+            slot: 2015,
+            flags: art::material::MODEL,
+            virtual_edge: Some(4096),
+            ..Default::default()
+        };
+        // Cache of 32x32 = 1024 slots: fits 1024/2048 levels cleanly, auto-biases 8K down when needed.
+        let mut r = Residency::new(&[blended_8k, opaque_4k], 32).unwrap();
+        assert!(r.active());
+        assert!(r.blended[high_slot as usize]);
+        assert!(!r.blended[2015]);
+
+        // Screen-coverage demand on the blended 8K layer generates coarse-first page requests.
+        let mut scores = vec![0.0f32; MAX_LAYERS];
+        scores[high_slot as usize] = 0.08;
+        scores[2015] = 0.5;
+        let (bits, any) = r.translucent_bits(&scores, true);
+        assert!(any);
+        r.frame += 1;
+        r.consume(&bits);
+        // Only the alpha-blended slot (500) was promoted by blended_only=true; opaque slot 2015 stays untouched.
+        assert!(r.wanted.iter().any(|k| key_slot(*k) == high_slot));
+        assert!(r.wanted.iter().all(|k| key_slot(*k) == high_slot));
+        let pages = r.requests(|_| false);
+        assert!(!pages.is_empty());
+        assert_eq!(pages[0], high_slot);
+        // Coarsest virtual level (level 3 = 1024 for an 8192 source) is requested first.
+        assert_eq!(pages[1], 3);
+        // Placing the coarse tile updates the page table beyond the 512 fallback.
+        let first_tile = r.wanted[0];
+        assert!(r.place(first_tile).is_some());
+        r.rebuild_dirty();
+        let (_, lvl, tx, ty) = unkey(first_tile);
+        assert_ne!(r.lookup(high_slot, lvl, tx, ty), 0);
+
+        // Merging GPU feedback for slot 2015 with CPU demand for slot 500 deduplicates and keeps both.
+        let gpu_bits = feedback(&r, &[(2015, 0, 12, 7)]);
+        let mut merged = bits.clone();
+        for (m, g) in merged.iter_mut().zip(&gpu_bits) {
+            *m |= *g;
+        }
+        r.frame += 1;
+        r.consume(&merged);
+        assert!(r.needed.contains(&first_tile));
+        assert!(r.needed.contains(&key(2015, 0, 12, 7)));
+        // Already-resident tile is NOT duplicated in `wanted`.
+        assert!(!r.wanted.contains(&first_tile));
     }
 }

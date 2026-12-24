@@ -2,7 +2,7 @@
 
 use crate::collision::{Sheet, record};
 use crate::contact::{Contact, Obstacle};
-use crate::records::{EntityClothRecords, Surface, VERTS};
+use crate::records::{EntityClothRecords, Surface};
 use crate::schema::{rotate_xyzw, unrotate_xyzw, vec_len, vec_limit};
 use crate::surface::{Work, authorized};
 use glam::Vec3;
@@ -159,8 +159,8 @@ pub fn capsule(
     let count = p.n as usize;
     let radius = to.half.x;
     let axis = rotate_xyzw(Vec3::new(0.0, to.half.y, 0.0), to.q);
-    let mut prior = [Vec3::ZERO; VERTS];
-    let mut motion = [Vec3::ZERO; VERTS];
+    let mut prior = vec![Vec3::ZERO; count];
+    let mut motion = vec![Vec3::ZERO; count];
     let side = axis.cross(to.center - from.center);
     let side = if side.length_squared() > 1e-10 {
         side * (1.0 / vec_len(side))
@@ -168,7 +168,7 @@ pub fn capsule(
         Vec3::ZERO
     };
     let width = axis.dot(side).abs();
-    let mut cross_track = [0.0f32; VERTS];
+    let mut cross_track = vec![0.0f32; count];
     let mut peak = 0.0f32;
     let same = from.q == to.q;
     for i in 0..count {
@@ -190,7 +190,7 @@ pub fn capsule(
         && support_id.is_some_and(|id| authorized(&p.owner, id, records, physics));
     let mut reaction = Vec3::ZERO;
     let mut mass = 0.0f32;
-    let mut touched = [false; VERTS];
+    let mut touched = vec![false; count];
     for f in 0..s.triangles as usize {
         let ids = [0, 1, 2].map(|j| s.faces[f * 3 + j] as usize);
         let [a, b, c] = ids;

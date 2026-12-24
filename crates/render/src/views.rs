@@ -20,6 +20,9 @@ pub(super) struct Sub{
     stamp:BindGroup,
 }
 impl Sub{
+    pub(super) fn ensure_veil(&mut self,d:&Device,p:&Programs,r:&Persistent){
+        self.targets.ensure_veil(d,p,r);
+    }
     pub(super) fn ensure_glass(&mut self,d:&Device,p:&Programs){
         self.targets.ensure_glass(d,p);
     }
@@ -29,7 +32,6 @@ impl Sub{
     pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
         self.targets.ensure_visbuffer(d,p,r);
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
         self.targets.rebind_models(d,p,r,vm_uniform);
     }
@@ -102,7 +104,8 @@ impl Renderer{
         let rects=rects.iter().copied().chain(lenses.iter().map(|l|l.rect)).collect::<Vec<_>>();
         let ports=rects.iter().map(|r|place(*r,display)).collect::<Vec<_>>();
         if ports.iter().any(|p|p[2]<8||p[3]<8){return Err("a view covers at least 8 by 8 display pixels".into())}
-        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale)}).collect::<Vec<_>>();
+        let max_dim=self.device.limits().max_texture_dimension_2d;
+        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale,max_dim)}).collect::<Vec<_>>();
         if sizes[0]!=self.targets.dimensions(){
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.resize_native_plugins();
@@ -172,7 +175,7 @@ impl Renderer{
             self.presentation.submit(&self.queue,commands.finish());
             commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame view")});
             let size=sub.targets.dimensions();let (width,height)=(size[0]as f32,size[1]as f32);
-            let last=*sub.frame;
+            let last=crate::lens::settle(&sub.frame,shared.base.origin);
             let eye=Vec3::from_array(lens.eye);let focus=Vec3::from_array(lens.target);
             let delta=last.eye.truncate().distance(eye);
             let reset=shared.cut||lens.cut||sub.generation==0||delta>8.;
@@ -207,7 +210,6 @@ impl Renderer{
             if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
             r.world.rewind(&self.queue);
             self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
-            if let Some(l)=&mut r.world.land{l.view(&self.queue,&f)}
             let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
             let has_vm_draws=r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_draws());
             if vm_enabled && has_vm_draws && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
@@ -216,7 +218,7 @@ impl Renderer{
                     sub.ensure_custom_gbuf(&self.device,&self.program,r,Some(&vm_bind.uniform));
                 }
                 let (vm_proj,vm_px,vm_near,vm_far)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,width,height);
-                let (vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip);
+                let (vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip.map(|m|crate::lens::settle_clip(m,f.origin-sub.frame.origin)));
                 self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
                 sub.viewmodel_clip=Some(vm_clip);
                 sub.viewmodel_active=true;
@@ -226,7 +228,7 @@ impl Renderer{
             }
             let mut journal=Journal::default();
             self.enter(sub,&mut f);
-            self.prepare_native_plugins(game,camera.seconds,0.,game.run.state.tick,alpha,reset,shared.cut,false);
+            self.prepare_native_plugins(game,camera.seconds,0.,game.run.state.tick,alpha,reset,shared.cut,false,false);
             self.record(&mut commands,shared.history,Some(display),shared.cluster_depth,&mut journal,n+1);
             self.enter(sub,&mut f);
             *sub.frame=f;sub.generation+=1;

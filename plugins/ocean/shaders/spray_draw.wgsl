@@ -2,7 +2,7 @@
 // Linked with common.wgsl + render::link_shader(..., true).
 
 @group(1) @binding(0) var<uniform> ocean: OceanUniform;
-@group(1) @binding(1) var<storage, read> drops: array<SprayDrop, 12288>;
+@group(1) @binding(1) var<storage, read> drops: array<SprayDrop>;
 
 struct Plume {
     @builtin(position) clip: vec4f,

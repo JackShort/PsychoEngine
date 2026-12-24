@@ -41,7 +41,7 @@ pub fn include(doc:&mut Value,files:&Files)->Check<()>{
     // Existing embedded data takes precedence. Replacing a pinned input
     // requires an explicit source edit, even if an input name is reused.
     let mut imported=Object::new();
-    for item in arr(doc,"dependencies",0,32)?{
+    for item in arr(doc,"dependencies",0,CURVES)?{
         let (id,_)=check_decl(item)?;
         if doc["resources"].get(id).is_some(){continue}
         if let Some(file)=item["file"].as_str().filter(|f|files.contains_key(*f)){
@@ -66,7 +66,7 @@ impl Table{
         let mut optional=BTreeSet::new();
         if let Some(resources)=doc.get("resources"){
             let resources=obj(resources,"resources")?;
-            if resources.len()>32{return Err("resources: limit 32".into())}
+            if resources.len()>CURVES{return Err(format!("resources: limit {CURVES}"))}
             for (id,item) in resources{
                 name(id)?;
                 kind(item).map_err(|e|format!("resources.{id}.{e}"))?;
@@ -74,7 +74,7 @@ impl Table{
             }
         }
         let mut names=BTreeSet::new();
-        for d in arr(doc,"dependencies",0,32)?{
+        for d in arr(doc,"dependencies",0,CURVES)?{
             let (id,ty)=check_decl(d)?;
             if !names.insert(id){return Err(format!("dependencies.{id}: duplicate"))}
             if let Some(actual)=data.get(id){
@@ -88,7 +88,7 @@ impl Table{
                 data.insert(id.into(),d["fallback"].clone());
             }else{return Err(format!("dependencies.{id}: missing required {ty}"))}
         }
-        if data.len()>32{return Err("resources: limit 32 including fallbacks".into())}
+        if data.len()>CURVES{return Err(format!("resources: limit {CURVES} including fallbacks"))}
         Ok(Self{data,optional,paths:BTreeMap::new()})
     }
     fn apply(&mut self,node:&mut Value,path:String,shape:bool)->Check<()>{
@@ -190,7 +190,7 @@ pub fn validated(doc:&Value)->Check<(Value,System)>{
     let mut sys=lower::with_variants(&flat,variants)?;
     if let Some(table)=doc["resources"].as_object(){
         let mut backup=table.clone();
-        for dep in arr(doc,"dependencies",0,32)?{
+        for dep in arr(doc,"dependencies",0,CURVES)?{
             if flag(dep,"optional")?{backup.remove(string(dep,"id")?);}
         }
         if backup.len()<table.len(){

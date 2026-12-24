@@ -7,6 +7,7 @@ use crate::hydro::{
     BodyView, DiagSink, Hull, HullEntry, MIN_AREA, N, PieceEntry, StepFrame, V, Wrench, solve_body,
 };
 use crate::schema::{MAX_PIECES, PieceComponent, PieceDiagnostics, PiecePartsComponent};
+use crate::trail::DipoleSet;
 use crate::waves::{Sample, sqrt_f32};
 use std::collections::BTreeMap;
 use world::{BodyKind, Physics, Shape};
@@ -87,8 +88,8 @@ pub(crate) fn solve_pieces(
     pieces: &mut BTreeMap<String, PieceEntry>,
     piece_parts: &BTreeMap<String, PiecePartsComponent>,
     wrenches: &mut Vec<(String, Wrench)>,
-    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, V) -> Sample,
+    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> DipoleSet,
+    sample: &mut impl FnMut(&DipoleSet, V) -> Sample,
 ) -> Result<(), String> {
     if pieces.len() > MAX_PIECES {
         return Err(format!("ocean supports at most {MAX_PIECES} Piece entities"));

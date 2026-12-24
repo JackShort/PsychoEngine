@@ -7,14 +7,15 @@
 //! project validation, and all 5 `PluginComponent` schemas.
 
 use crate::FluidsPlugin;
-use crate::detail::{self, ATLAS as DETAIL_ATLAS, BRICKS as DETAIL_BRICKS, PARTICLES as DETAIL_PARTICLES};
+use crate::detail;
 use crate::edit::NATIVE_WORK_CEILING;
 use crate::math::fnv1a_24;
 use crate::schema::{
-    FluidColliderComponent, FluidDomainComponent, FluidEmitterComponent, FluidFieldComponent,
-    FluidWatcherComponent, FluidsConfig, MAX_CELLS, MAX_COLLIDERS, MAX_CUSTOM_MATERIALS,
-    MAX_FIELDS, MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS, MAX_SENSORS, MAX_SOURCES,
-    read_entity_component_raw, validate_project_issues,
+    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, FluidColliderComponent, FluidDomainComponent,
+    FluidEmitterComponent, FluidFieldComponent, FluidWatcherComponent, FluidsConfig, MAX_CELLS,
+    MAX_COLLIDERS, MAX_CUSTOM_MATERIALS, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES, MAX_FIELDS,
+    MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS, MAX_SENSORS, MAX_SOURCES, MIN_DETAIL_BRICKS,
+    MIN_DETAIL_PARTICLES, read_entity_component_raw, validate_project_issues,
 };
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
@@ -25,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use world::Project;
 
-const COOK_LIMIT: usize = 512 * 1024;
+const COOK_LIMIT: usize = 64 * 1024 * 1024;
 pub const PRESETS: [&str; 9] = [
     "fire", "flood", "fountain", "volcano", "vortex", "campfire", "blaze", "burst", "mud",
 ];
@@ -38,12 +39,12 @@ const INPUTS: [(&str, &str); 5] = [
     ("fields", "field"),
     ("watchers", "watch"),
 ];
-const WORK_LIMIT: u64 = NATIVE_WORK_CEILING as u64;
+const WORK_LIMIT: u64 = NATIVE_WORK_CEILING;
 const GPU_LIMITS: [(&str, u64); 4] = [
-    ("bytes", 192 * 1024 * 1024),
-    ("passes", 128),
-    ("invocations", 134_217_728),
-    ("vertices", 16_777_216),
+    ("bytes", 16 * 1024 * 1024 * 1024),
+    ("passes", 4096),
+    ("invocations", 1_073_741_824),
+    ("vertices", 1_073_741_824),
 ];
 
 type CookResult<T> = std::result::Result<T, String>;
@@ -359,7 +360,23 @@ fn stock_raw() -> Value {
 }
 
 fn field_schema() -> Value {
-    serde_json::from_str(include_str!("data/fields.json")).expect("embedded fields.json")
+    let mut fields: Value =
+        serde_json::from_str(include_str!("data/fields.json")).expect("embedded fields.json");
+    fields["create"]["resolution"]["max"] = json!(MAX_RESOLUTION_AXIS);
+    fields["create"]["particles"]["max"] = json!(MAX_PARCELS);
+    fields["detail"]["bricks"] = json!({
+        "default": DEFAULT_DETAIL_BRICKS,
+        "min": MIN_DETAIL_BRICKS,
+        "max": MAX_DETAIL_BRICKS,
+        "type": "u32"
+    });
+    fields["detail"]["particles"] = json!({
+        "default": DEFAULT_DETAIL_PARTICLES,
+        "min": MIN_DETAIL_PARTICLES,
+        "max": MAX_DETAIL_PARTICLES,
+        "type": "u32"
+    });
+    fields
 }
 
 fn object<'a>(v: &'a Value, path: &str) -> CookResult<&'a serde_json::Map<String, Value>> {
@@ -507,9 +524,9 @@ pub fn patch_document(mut source: Value, args: &Value) -> CookResult<Value> {
     normalize(&mut source);
     let mut canonical = args.clone();
     normalize(&mut canonical);
-    let ops = list(&canonical, "ops", "args", 32)?;
+    let ops = list(&canonical, "ops", "args", world::budgets::SAFE_MAX_COUNT)?;
     if ops.is_empty() {
-        return Err("edit expects 1 to 32 ops".into());
+        return Err("edit expects at least 1 op".into());
     }
     if let Some(expected) = args.get("expected")
         && expected.as_str() != Some(digest(&source).as_str())
@@ -603,7 +620,15 @@ fn doc_notes() -> Value {
 // Detailed Layer Planning (ported from cook/detail.rs)
 // ============================================================================
 
-fn detail_plan(size: [f64; 3], liquid: bool, share: u64, capacity: f64, initial: f64) -> Value {
+fn detail_plan(
+    size: [f64; 3],
+    liquid: bool,
+    share: u64,
+    capacity: f64,
+    initial: f64,
+    pool_bricks: u32,
+    pool_particles: u32,
+) -> Value {
     let size = size.map(|x| x as f32);
     let volume = if liquid {
         (capacity as f32).max(1.15 * initial as f32)
@@ -611,22 +636,28 @@ fn detail_plan(size: [f64; 3], liquid: bool, share: u64, capacity: f64, initial:
         0.0
     };
     let share = share as u32;
+    let bricks = detail::normalize_bricks(pool_bricks);
+    let particles_full = detail::normalize_particles(pool_particles);
+    let atlas_h = detail::atlas_height_for_bricks(bricks);
+    let bricks_pair = [bricks, (bricks / 4).max(32)];
+    let particles_pair = [particles_full, (particles_full / 4).max(256)];
     let rows = [0, 1].map(|q| {
         let n = detail::fit(
             size,
-            DETAIL_BRICKS[q] / share,
-            DETAIL_PARTICLES[q] / share,
+            bricks_pair[q] / share,
+            particles_pair[q] / share,
             volume,
-            DETAIL_ATLAS[1] / share,
+            atlas_h / share,
         )
         .map(|k| 8 * k);
         let spacing: [f64; 3] = std::array::from_fn(|k| size[k] as f64 / n[k] as f64);
         let particles = if liquid {
-            DETAIL_PARTICLES[q] / share
+            particles_pair[q] / share
         } else {
             0
         };
         json!({
+            "bricks": bricks_pair[q] / share,
             "cells": n,
             "cellSize": spacing,
             "particles": particles,
@@ -761,7 +792,10 @@ fn xyz(v: &Value, key: &str, default: [f64; 3]) -> [f64; 3] {
 
 fn name_set<'a>(args: &'a Value, key: &str) -> CookResult<BTreeSet<&'a str>> {
     let mut entries = BTreeSet::new();
-    for (i, v) in list(args, key, "args", 512)?.iter().enumerate() {
+    for (i, v) in list(args, key, "args", world::budgets::SAFE_MAX_COUNT)?
+        .iter()
+        .enumerate()
+    {
         let label = format!("args.{key}[{i}]");
         let s = check_id(v, &label)?;
         if !entries.insert(s) {
@@ -1101,15 +1135,39 @@ pub fn prepare(source: &Value, args: &Value) -> CookResult<(Value, Value)> {
     check_keys(
         source,
         "source",
-        &["schema", "name", "regions", "sharedFields", "materials"],
+        &[
+            "schema",
+            "name",
+            "regions",
+            "sharedFields",
+            "materials",
+            "detailBricks",
+            "detailParticles",
+        ],
     )?;
     if source["schema"] != 1 {
         return Err("Fluids expects schema 1".into());
     }
     check_id(&source["name"], "name")?;
-    let mut fields = field_schema();
-    // Allow native higher resolution axes in cooker field validation.
-    fields["create"]["resolution"]["max"] = json!(MAX_RESOLUTION_AXIS);
+    let base_detail_bricks = match source.get("detailBricks") {
+        Some(v) => uint(
+            v,
+            "detailBricks",
+            u64::from(MIN_DETAIL_BRICKS),
+            u64::from(MAX_DETAIL_BRICKS),
+        )? as u32,
+        None => DEFAULT_DETAIL_BRICKS,
+    };
+    let base_detail_particles = match source.get("detailParticles") {
+        Some(v) => uint(
+            v,
+            "detailParticles",
+            u64::from(MIN_DETAIL_PARTICLES),
+            u64::from(MAX_DETAIL_PARTICLES),
+        )? as u32,
+        None => DEFAULT_DETAIL_PARTICLES,
+    };
+    let fields = field_schema();
     let library = load_materials(source, &fields)?;
     let entities = name_set(args, "entities")?;
     let providers = name_set(args, "providers")?;
@@ -1256,7 +1314,25 @@ pub fn prepare(source: &Value, args: &Value) -> CookResult<(Value, Value)> {
             if config["enabled"] == true {
                 let share = detail_share(config, &mut shares, &label)?;
                 let capacity = real(config, "capacity", 0.0);
-                fine = detail_plan(d.size, solver >= 3, share, capacity, d.initial);
+                let bricks = config
+                    .get("bricks")
+                    .and_then(Value::as_u64)
+                    .map_or(base_detail_bricks, |b| (b as u32).max(base_detail_bricks));
+                let particles = config
+                    .get("particles")
+                    .and_then(Value::as_u64)
+                    .map_or(base_detail_particles, |p| {
+                        (p as u32).max(base_detail_particles)
+                    });
+                fine = detail_plan(
+                    d.size,
+                    solver >= 3,
+                    share,
+                    capacity,
+                    d.initial,
+                    bricks,
+                    particles,
+                );
                 fine["region"] = json!(region);
                 detailed.push(fine.clone());
             }
@@ -1517,7 +1593,7 @@ pub fn cook_handle(method: &str, args: &Value) -> CookResult<Value> {
             .clone();
         object(&s, "source")?;
         if serde_json::to_vec(&s).unwrap().len() > COOK_LIMIT {
-            return Err("source exceeds 512 KiB".into());
+            return Err("source exceeds document size limit".into());
         }
         s
     };

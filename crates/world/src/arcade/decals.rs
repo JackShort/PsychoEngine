@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 /// Maximum concurrent runtime decals retained in `Arcade`. Exceeding this
 /// evicts the oldest decal deterministically by `(born_tick, serial)`.
-pub const MAX_RUNTIME_DECALS: usize = 256;
+pub const MAX_RUNTIME_DECALS: usize = 2048;
 /// Maximum decal mutation operations (`clear`, `remove`, `spawn`, `set`) per tick.
 pub const MAX_DECAL_OPS_PER_TICK: usize = 64;
 

@@ -4,6 +4,7 @@ const keys=o=>Object.keys(o||{})
 const owned=(o,id)=>keys(o).includes(id)
 const series=(xs,fn)=>{const o={};for(const k of xs)o[k]=fn(k);return o}
 const whole=n=>Number.isInteger(n)&&n>=0&&n<=100000000
+const MAX_ENTRIES=4096,MAX_STEPS=1024,MAX_HOLDS=1024,MAX_HISTORY=1024
 const yes=(data={})=>({ok:true,...data})
 const no=(reason,id="")=>({ok:false,reason,id})
 function inspect(book){
@@ -16,7 +17,7 @@ function inspect(book){
       const alphabet="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-"
       if(!k||k.length>64||[...k].some(x=>!alphabet.includes(x))||k[0]==="_")fault("identifier",k)
     }
-    if(xs.length>96)fault("count",xs[96])
+    if(xs.length>MAX_ENTRIES)fault("count",xs[MAX_ENTRIES])
   }
   for(const list of [locales,items,acts,keys(book.flags),keys(book.quests),keys(book.dialogues)])names(list)
   if(!locales.length&&keys(book.dialogues).length)fault("locale","locales")
@@ -62,7 +63,7 @@ function inspect(book){
   }
   for(const id of keys(book.quests)){
     const quest=book.quests[id]
-    if(!quest.steps?.length||quest.steps.length>64)fault("quest",id)
+    if(!quest.steps?.length||quest.steps.length>MAX_STEPS)fault("quest",id)
     for(const step of quest.steps||[])condition(step,id)
     if(quest.reward&&!acts.includes(quest.reward))fault("reward",id)
   }
@@ -121,8 +122,8 @@ function schema(book){
     stock:record(series(keys(book.items),id=>({...int,maximum:book.items[id].limit}))),
     flags:table(book.flags,{type:"boolean"}),ready:table(book.actions,int),uses:table(book.actions,int),
     quests:table(book.quests,int),serial:int,talk:str,line:str,turn:int,
-    holds:{type:"array",maxItems:32,items:record({token:int,id:str,target:str,until:int})},
-    history:{type:"array",maxItems:64,items:record({tick:int,talk:str,line:str,choice:str,next:str})}})
+    holds:{type:"array",maxItems:MAX_HOLDS,items:record({token:int,id:str,target:str,until:int})},
+    history:{type:"array",maxItems:MAX_HISTORY,items:record({tick:int,talk:str,line:str,choice:str,next:str})}})
 }
 function condition(s,q){
   for(const k of q?.all||[])if(!s.flags[k])return no("requires",k)
@@ -192,7 +193,7 @@ function reserve(book,s,id,ctx){
   const review=available(book,s,id,ctx)
   if(!review.ok)return review
   s.holds=s.holds.filter(h=>h.until>ctx.tick)
-  if(s.holds.length>=32)return no("busy",id)
+  if(s.holds.length>=MAX_HOLDS)return no("busy",id)
   const h={id,token:++s.serial,until:ctx.tick+(book.actions[id].ttl||90),target:ctx.target?.id||""}
   s.holds.push(h)
   return yes(h)
@@ -256,7 +257,7 @@ function choose(book,s,id,turn,ctx){
   if(ch.action)apply(book,s,ch.action,ctx.tick)
   const transition={tick:ctx.tick,talk:s.talk,line:s.line,choice:id,next:ch.next||""}
   s.history.push(transition)
-  if(s.history.length>64)s.history.shift()
+  if(s.history.length>MAX_HISTORY)s.history.shift()
   s.line=transition.next
   if(!s.line)s.talk=""
   s.turn++

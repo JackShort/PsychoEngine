@@ -11,15 +11,16 @@
 //! 9. Native `AuthorPlugin` 16 commands, 9 component schemas, `patch_op`, and cooker (`feature = "author"`)
 
 use crate::events;
-use crate::graph::{Flags, Graph};
+use crate::graph::{Graph, Spec};
 use crate::partition;
 use crate::rank;
 use crate::schema::{
     CollectionComponent, DebrisComponent, DispatchComponent, FragmentPolicyComponent,
     LinksComponent, NodeComponent,
 };
+use crate::sets::Flags;
 use crate::sim::DestructionState;
-use crate::{B, BLOCKED, DestructionPlugin, H, N};
+use crate::{BLOCKED, DestructionPlugin, H, N};
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -115,7 +116,7 @@ fn build_panel_fixture() -> (Project, Physics) {
         radius: vec![[0.5, 0.5, 0.2], [0.5, 0.5, 0.2]],
         rest: [0.0, 1.2, 0.0],
         rotation: [0.0, 0.0, 0.0, 1.0],
-        original: 1,
+        original: 1.into(),
         active: 32,
         rate: 8,
         impulse_scale: 0.5,
@@ -129,7 +130,7 @@ fn build_panel_fixture() -> (Project, Physics) {
 
     let mut links = LinksComponent {
         id: vec![bond0],
-        edge: vec![0b11],
+        edge: vec![0b11.into()],
         centre: vec![[0.0, 0.0, 0.0]],
         material: vec![mat_stone],
         threshold: vec![1.0],
@@ -141,7 +142,7 @@ fn build_panel_fixture() -> (Project, Physics) {
     links.normalize();
 
     let mut disp = DispatchComponent {
-        members: vec![1, 2, 3],
+        members: vec![1.into(), 2.into(), 3.into()],
         bodies: vec![
             Some("panel.piece1".into()),
             Some("panel.piece2".into()),
@@ -151,9 +152,9 @@ fn build_panel_fixture() -> (Project, Physics) {
         orientation: vec![[0.0, 0.0, 0.0, 1.0]; 3],
         pool_size: 3,
         now: vec![Some("panel.pin0".into()), Some("panel.pin1".into())],
-        supported: 0b11,
-        pins: 0b01,
-        goal_pins: 0b01,
+        supported: 0b11.into(),
+        pins: 0b01.into(),
+        goal_pins: 0b01.into(),
         load: 0,
         ..Default::default()
     };
@@ -214,7 +215,7 @@ fn build_panel_fixture() -> (Project, Physics) {
         let mut ent = make_entity(id);
         let node = NodeComponent {
             owner: Some("panel".into()),
-            members,
+            members: members.into(),
         };
         ent.components
             .plugin_data
@@ -358,9 +359,11 @@ fn dormant_activation_and_legacy_extension_fallback() {
 
 #[test]
 fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
-    fn oracle(g: &Graph, start: Flags, goal: Flags, pins: u32) -> Vec<u32> {
-        let mut broken: Vec<_> = (0..g.b).map(|i| start.has(i)).collect();
-        let changes: Vec<_> = (0..g.b).filter(|&i| broken[i] != goal.has(i)).collect();
+    fn oracle(g: &Spec, start: &Flags, goal: &Flags, pins: u32) -> Vec<u32> {
+        let (n, b) = (g.part_ids.len(), g.bonds.len());
+        let mask_of = |e: usize| g.edge[e].ends().unwrap().iter().fold(0, |m, i| m | 1u32 << i);
+        let mut broken: Vec<_> = (0..b).map(|i| start.has(i)).collect();
+        let changes: Vec<_> = (0..b).filter(|&i| broken[i] != goal.has(i)).collect();
         let mut needs = vec![];
         for batch in changes.chunks(g.rate as usize) {
             for i in batch {
@@ -368,7 +371,7 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
             }
             let mut found = 0u32;
             let mut detached = 0;
-            for root in 0..g.n {
+            for root in 0..n {
                 if found & (1 << root) != 0 {
                     continue;
                 }
@@ -376,8 +379,8 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
                 loop {
                     let prior = mask;
                     for (e, x) in broken.iter().enumerate() {
-                        if !x && mask & g.edge[e] != 0 {
-                            mask |= g.edge[e];
+                        if !x && mask & mask_of(e) != 0 {
+                            mask |= mask_of(e);
                         }
                     }
                     if mask == prior {
@@ -390,7 +393,7 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
                     if !needs.contains(&mask) {
                         needs.push(mask);
                     }
-                } else if (0..g.n).any(|i| mask & (1 << i) != 0 && g.hold[i].is_none()) {
+                } else if (0..n).any(|i| mask & (1 << i) != 0 && g.hold[i].is_none()) {
                     return vec![0];
                 }
             }
@@ -414,22 +417,18 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
         let n = (next(&mut seed) % 31 + 2) as usize;
         let b = (next(&mut seed) % 96 + 1) as usize;
         let bits = u32::MAX >> (32 - n);
-        let mut g = Graph {
+        let mut g = Spec {
             revision: 1,
-            n,
-            b,
-            bits,
-            part_ids: std::array::from_fn(|i| (i + 1) as u32),
-            bonds: std::array::from_fn(|i| (i + 1) as u32),
-            edge: [0; B],
-            thresholds: [1.0; B],
-            hold: std::array::from_fn(|i| Some(format!("h{i}"))),
+            part_ids: (1..=n as u32).collect(),
+            bonds: (1..=b as u32).collect(),
+            edge: vec![0.into(); b],
+            hold: (0..n).map(|i| Some(format!("h{i}"))).collect(),
             free: false,
+            split: false,
             rate: next(&mut seed) % 8 + 1,
             limit: n as u32,
             masks: Vec::new(),
             pool: Vec::new(),
-            len: 0,
         };
         let mut pins = next(&mut seed) & bits;
         if trial % 4 == 0 {
@@ -445,29 +444,29 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
         for e in &mut g.edge[..b] {
             let i = next(&mut seed) as usize % n;
             let j = (i + 1 + next(&mut seed) as usize % (n - 1)) % n;
-            *e = (1u32 << i) | (1u32 << j);
+            *e = ((1u32 << i) | (1u32 << j)).into();
         }
-        let mut a = Flags(std::array::from_fn(|_| next(&mut seed)));
-        let mut z = Flags(std::array::from_fn(|_| next(&mut seed)));
+        let mut a: [u32; 3] = std::array::from_fn(|_| next(&mut seed));
+        let mut z: [u32; 3] = std::array::from_fn(|_| next(&mut seed));
         match trial % 4 {
-            0 => z = Flags([u32::MAX; 3]),
-            1 => a = Flags([u32::MAX; 3]),
+            0 => z = [u32::MAX; 3],
+            1 => a = [u32::MAX; 3],
             _ => {}
         }
-        if (0..b).all(|k| a.has(k) == z.has(k)) {
-            a.0[0] ^= 1;
+        if (0..b).all(|k| Flags::from(a).has(k) == Flags::from(z).has(k)) {
+            a[0] ^= 1;
         }
-        let needs = oracle(&g, a, z, pins);
+        let (a, z) = (Flags::from(a), Flags::from(z));
+        let needs = oracle(&g, &a, &z, pins);
         let mut granted = needs.clone();
         if trial % 3 == 0 && !granted.is_empty() {
             granted.swap_remove(next(&mut seed) as usize % granted.len());
         }
         granted.truncate(64);
-        g.len = granted.len();
-        g.masks = granted.clone();
-        g.pool = (0..g.len).map(|i| Some(format!("p{i}"))).collect();
+        g.masks = granted.iter().map(|mask| (*mask).into()).collect();
+        g.pool = (0..granted.len()).map(|i| Some(format!("p{i}"))).collect();
         let expected = needs.iter().all(|m| *m != 0 && granted.contains(m));
-        let got = partition::preflight(&g, a, z, pins).is_ok();
+        let got = partition::preflight(&Graph::new(g), &a, &z, &pins.into()).is_ok();
         assert_eq!(got, expected, "topology {trial}, seed {seed}");
         if got {
             passed += 1;
@@ -738,7 +737,7 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
     let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
     assert_eq!(st.collections["panel"].dispatch.topology, 1);
     assert_eq!(st.collections["panel"].dispatch.supported, 0b01);
-    assert!(st.collections["panel"].dispatch.landed & 0b10 != 0, "expected piece2 landing");
+    assert!(st.collections["panel"].dispatch.landed.has(1), "expected piece2 landing");
     assert!(!st.debris_packets.is_empty(), "expected GPU debris packets published");
 
     // Verify events pagination, bursts, landings, and field inspection queries

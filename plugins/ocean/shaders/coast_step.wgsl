@@ -2,7 +2,7 @@
 // Linked with common.wgsl. Dispatched 4 substeps per update: [32, 32, 1], workgroup_size(8, 8, 1).
 
 @group(0) @binding(0) var<uniform> ocean: OceanUniform;
-@group(0) @binding(1) var<storage, read> sea: array<vec4f, 46>;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
 @group(0) @binding(2) var coastDrive: texture_2d<f32>;
 @group(0) @binding(3) var coastPressure: texture_2d<f32>;
 @group(0) @binding(4) var oldSurf: texture_2d<f32>;
@@ -130,11 +130,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if ((u32(sea[4].y) & 8u) != 0u && sea[5].y > 0.0) {
         let span = max(1u, ocean.ids.y);
         let p = vec2f(cell) * 0.5 - 64.0;
-        let imp_count = min(8u, u32(sea[5].y));
+        let imp_count = u32(sea[5].y);
+        let imp_off = u32(sea[6].y);
+        let imp_tick_off = u32(sea[6].w);
         for (var i = 0u; i < imp_count; i++) {
-            let age = ocean.ids.x - u32(sea[38u + i].x);
+            let age = ocean.ids.x - u32(sea[imp_tick_off + i].x);
             if (age < span && age * steps / span == steps - 1u - ocean.params.x) {
-                let command = sea[22u + i];
+                let command = sea[imp_off + i];
                 let offset = (p - command.xy) / max(0.46, command.w);
                 let r2 = dot(offset, offset);
                 hit += command.z * (1.0 - r2) * exp(-r2);

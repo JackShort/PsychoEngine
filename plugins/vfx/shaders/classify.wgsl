@@ -35,7 +35,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let alpha = select(vfx.clock.w, 1.0, (flags & (1u << 28u)) != 0u);
     let center = mix(endpoints.xyz, p.positionAge.xyz, alpha);
     posed[i] = vec4f(center, endpoints.w);
-    let emitter = (flags >> 16u) & 255u;
+    let words = (vfx.params.x + 31u) / 32u;
+    let emitter = vfx_emitter(flags);
     atomicAdd(&stats[2u], 1u);
     if (emitter >= vfx.params.y) {
         atomicAdd(&stats[15u], 1u);
@@ -50,8 +51,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
     if ((flags & 4u) != 0u) {
-        let instance = (flags >> 24u) & 15u;
-        let word = instance * 64u + i / 32u;
+        let instance = vfx_instance(flags);
+        let word = instance * words + (i >> 5u);
         atomicOr(&chainBits[word], 1u << (i & 31u));
         atomicAdd(&stats[82u], 1u);
         if ((flags & 2048u) != 0u) {
@@ -126,13 +127,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let mask = 1u << (i & 31u);
     let bin = 63u - min(63u, u32(log2(1.0 + radius) * 8.0));
     atomicAdd(&populations[bin], 1u);
-    atomicOr(&members[bin * 64u + i / 32u], mask);
+    atomicOr(&members[bin * words + (i >> 5u)], mask);
     if ((flags & 16u) != 0u) {
         let power = max(0.0, dot(p.color.rgb, vec3f(0.2126, 0.7152, 0.0722))) * p.color.a;
         let priority = min(63u, u32(log2(1.0 + power * extent.x * extent.x) * 3.0));
         let lightBin = 127u - priority;
         atomicAdd(&stats[86u], 1u);
         atomicAdd(&populations[lightBin], 1u);
-        atomicOr(&members[lightBin * 64u + i / 32u], mask);
+        atomicOr(&members[lightBin * words + (i >> 5u)], mask);
     }
 }

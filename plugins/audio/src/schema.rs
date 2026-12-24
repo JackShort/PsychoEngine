@@ -14,19 +14,19 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use world::{Issue, Project, Result, valid_id};
 
-pub const MAX_STEMS: usize = 16;
-pub const MAX_SECTIONS: usize = 32;
-pub const MAX_ROOMS: usize = 16;
-pub const MAX_PORTALS: usize = 32;
-pub const MAX_BARRIERS: usize = 64;
-pub const MAX_EMITTERS: usize = 64;
-pub const MAX_ZONES: usize = 32;
-pub const MAX_SOUNDSCAPES: usize = 16;
-pub const MAX_PRESETS: usize = 64;
-pub const MAX_LISTENERS: usize = 4;
-pub const MAX_QUEUE_PER_EMITTER: usize = 32;
-pub const MAX_COMMAND_BUDGET: u32 = 512;
-pub const DEFAULT_COMMAND_BUDGET: u32 = 128;
+pub const MAX_STEMS: usize = 256;
+pub const MAX_SECTIONS: usize = 512;
+pub const MAX_ROOMS: usize = 1024;
+pub const MAX_PORTALS: usize = 2048;
+pub const MAX_BARRIERS: usize = 4096;
+pub const MAX_EMITTERS: usize = 4096;
+pub const MAX_ZONES: usize = 1024;
+pub const MAX_SOUNDSCAPES: usize = 256;
+pub const MAX_PRESETS: usize = 2048;
+pub const MAX_LISTENERS: usize = 64;
+pub const MAX_QUEUE_PER_EMITTER: usize = 512;
+pub const MAX_COMMAND_BUDGET: u32 = 65_536;
+pub const DEFAULT_COMMAND_BUDGET: u32 = 4096;
 
 pub const IR_PRESETS: &[&str] = &[
     "room",
@@ -1135,10 +1135,12 @@ impl AudioPluginConfig {
             }
         }
 
-        // Check `play.audio` ER-85 size diagnostics when present as an object.
+        // Check `play.audio` ER-85 size diagnostics when present as an object
+        // (enforced under constrained profiles such as `profile: "web"`, unconstrained by default).
         if let Some(play) = &project.game.play
             && play.audio.is_object()
-            && let Err(msg) = world::state_size::check_audio(&play.audio)
+            && let Err(msg) =
+                world::state_size::check_audio_for_budgets(&play.audio, &project.budgets())
         {
             issues.push(Issue {
                 rule: "audio.play_size".into(),
@@ -1359,7 +1361,7 @@ pub struct EmitterComponent {
     /// One-shot pulse mode (uses `trigger` instead of sustained `enabled`).
     pub pulse: bool,
     /// Pulse sample duration on the 48 kHz clock (0 = immediate tail).
-    #[pe(min = 0, max = 2880000)]
+    #[pe(min = 0)]
     pub pulse_frames: u32,
     /// Pulse reverb/release tail duration in ms.
     #[pe(min = 0.0, max = 10000.0)]
@@ -1422,8 +1424,11 @@ impl EmitterComponent {
         {
             return Err("audio.Emitter.room must be a valid room identifier".into());
         }
-        if self.pulse_frames > 2_880_000 {
-            return Err("audio.Emitter.pulseFrames must be <= 2880000".into());
+        if self.pulse_frames as usize > crate::MAX_FRAMES {
+            return Err(format!(
+                "audio.Emitter.pulseFrames must be <= {}",
+                crate::MAX_FRAMES
+            ));
         }
         check_f32(self.tail_ms, 0.0, 10_000.0, "audio.Emitter.tailMs")?;
         check_f32(self.gain, 0.0, 2.0, "audio.Emitter.gain")?;

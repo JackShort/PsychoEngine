@@ -99,7 +99,10 @@ def cross(target, binary, jobs):
 
 
 def native(binary, jobs):
-    command = ["cargo", "build", "--locked", "--release", "-p", "desktop", *(["--jobs", str(jobs)] if jobs else [])]
+    mac = sys.platform == "darwin"
+    command = ["cargo", "rustc" if mac else "build", "--locked", "--release", "-p", "desktop", *(["--jobs", str(jobs)] if jobs else [])]
+    # The names of functions stay in a copy, and the player goes without.
+    command += ["--bin", binary.name, "--", "-Cstrip=none"] if mac else []
     # Windows does not come with vcruntime140.dll. A player that asks for it
     # starts only where another program installed it, so it goes inside.
     extra = ("-Ctarget-feature=+crt-static",) if os.name == "nt" else ()
@@ -112,7 +115,16 @@ def native(binary, jobs):
         shader_compiler.make_way(binary)
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(built, fresh)
+    if mac:
+        # It keeps the file's ID and signs again, under this file's passing name.
+        subprocess.run(["strip", str(fresh)], check=True, stdout=sys.stderr)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", binary.name, str(fresh)], check=True, stdout=sys.stderr)
+        shutil.copy2(built, binary.with_name(binary.name + ".symbols"))
     os.replace(fresh, binary)
+    # What scripts/crash_symbols.py and debuggers need to read a crash report.
+    symbols = built.with_name(built.stem.replace("-", "_") + ".pdb")
+    if symbols.is_file():
+        shutil.copy2(symbols, binary.with_name(symbols.name))
 
 
 def build(target, jobs):

@@ -84,19 +84,25 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         gait = crowd.clock.x * 2.17 - seed * 2.5 - col_idx * 0.13 + row_idx * 0.07;
         marked = travel[4].x;
     } else {
+        let stream_count = u32(travel[0].w);
+        if (stream_count == 0u) {
+            out.p = vec4f(4.0, 4.0, 4.0, 1.0);
+            return out;
+        }
+        let record_base = 8u + 5u * stream_count;
         var slot = 8u;
-        for (var i = 0u; i < 8u; i++) {
+        for (var i = 0u; i < stream_count; i++) {
             let s = 8u + 5u * i;
             if (n >= travel[s].w && n < travel[s].w + travel[s + 1u].w) {
                 slot = s;
+                break;
             }
         }
-        let lane = (slot - 8u) / 5u;
-        marked = travel[5u + lane / 4u][lane % 4u];
+        marked = travel[slot + 4u].w;
         let base = travel[slot];
         let head = travel[slot + 1u].xyz;
         let lanes = travel[slot + 2u];
-        let record = travel[48u + j];
+        let record = travel[record_base + j];
         let col_count = max(lanes.y, 1.0);
         let stride_f = max(lanes.z, 1.0);
         let col = (n - base.w) % col_count;
@@ -140,7 +146,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         0.68 * phase_hash(11.0 * n),
     );
     out.info = vec3f(sin(gait) * select(min(1.0, speed * 0.64), 1.0, seats), seed, seated);
-    out.marker = select(0u, j + select(1u, 5001u, seats), marked > 0.5 && (crowd.flags.x & 2u) != 0u);
+    out.marker = select(0u, j + select(1u, max(total_travel, 5000u) + 1u, seats), marked > 0.5 && (crowd.flags.x & 2u) != 0u);
     out.view_dir = view;
     out.curr_clip = curr_clip;
     out.prev_clip = prev_clip;

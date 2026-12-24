@@ -2,7 +2,7 @@
 // Linked with common.wgsl. Dispatch: [32, 32, 1], workgroup_size(8, 8, 1).
 
 @group(0) @binding(0) var<uniform> ocean: OceanUniform;
-@group(0) @binding(1) var<storage, read> sea: array<vec4f, 46>;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
 @group(0) @binding(2) var coastDrive: texture_2d<f32>;
 @group(0) @binding(3) var coastPressure: texture_2d<f32>;
 @group(0) @binding(4) var coastMemory: texture_2d<f32>;

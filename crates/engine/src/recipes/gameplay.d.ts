@@ -104,8 +104,9 @@ type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,heigh
 /** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
 type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
-/** Only the rate (particles born per second, 0 to stop) and color of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch. */
-interface EmitterEdit { color?:string, rate?:number }
+/** The rate (particles born per second, 0 to stop), color, size and speed of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch.
+ * size (0.01 to 100, default 1) multiplies the radius and spawn volume, and speed (0 to 100, default 1) the launch velocity, spread and outward speed, of the particles born from then on. Both need a simulation. */
+interface EmitterEdit { color?:string, rate?:number, size?:number, speed?:number }
 interface EmitterCollision { floor?:number, restitution?:number, extinguishInWater?:boolean }
 /** 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles. */
 interface EmitterTurbulence { strength?:number, frequency?:number, scrollSpeed?:number }
@@ -116,6 +117,45 @@ interface EmitterAttractor { center?:Vec3, strength?:number, radial?:number, swi
 /** Velocity-stretched sparks (segments === 1) or connected multi-segment 3D ribbons (segments 2..16). */
 interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, stretch?:number }
 /** Secondary impact burst emitter triggered via GPU atomic sub-spawn on collision or water entry. */
+/** Frames of a film on one surface, in rows from the top left. At most 4,096 particles in a scene may play one. */
+interface EmitterSheet {
+  /** Asset ID of the surface. */
+  surface:string,
+  /** Cells across and down, default 8 by 8. */
+  columns?:number, rows?:number,
+  /** Cells in use, default all. */
+  frames?:number,
+  /** Seconds one run takes. Default 0, the particle's lifetime. */
+  seconds?:number,
+  /** How much the film slows toward its end, as an exponent: 1 (default) is even, 2 starts at twice the pace and comes to rest. Not with loop. */
+  ease?:number,
+  /** Start over at the end instead of holding the last frame. */
+  loop?:boolean,
+  /** Begin each particle at a random frame. */
+  randomStart?:boolean,
+  /** Blend each frame into the next. Default true. */
+  blend?:boolean,
+  /** Mirror a random half of the particles left to right. */
+  mirror?:boolean,
+  /** Greatest random turn at birth, either way, in radians. Default 0, upright. */
+  turn?:number,
+  /** Where on the frame the particle sits, from its lower edge (0) to its upper one (1). Default 0.5. */
+  foot?:number,
+  /** Metres over which it fades into geometry behind it. Default 0, by its size. */
+  soft?:number,
+  /** Shares of the lifetime spent fading in and out. Default [0,0.2]. */
+  fade?:Vec2,
+  /** For a film shot through a lens that pulls back: width of the first frame as a share of radius, and the exponent with which it grows. Default [1,1]. */
+  zoom?:Vec2,
+  /** Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, metallic its heat, alpha how much it hides. */
+  gas?:boolean,
+  /** With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun. */
+  sunRight?:boolean,
+  /** With gas: brightness of what is hot, default 5. */
+  fire?:number,
+  /** With gas: colour of what is hot, default "#ff7e23". */
+  fireColor?:string
+}
 interface EmitterSubEmitter { burstCount?:number, spread?:number, speed?:number, color?:string, lifetime?:number, radius?:number, onCollision?:boolean, onWater?:boolean }
 /** Authored Emitter.simulation schema (component.Emitter). Setting gpuSim, turbulence, collideScene, attractor, ribbon or subEmitter opts into the presentation-only stateful GPU compute path without affecting deterministic 60 Hz gameplay digests. */
 interface EmitterSimulation {
@@ -135,6 +175,8 @@ interface EmitterSimulation {
   spread?:Vec3,
   /** Half extents of the birth box in metres. */
   volume?:Vec3,
+  /** Speed at birth away from the emitter's upright axis, in m/s. Births then fill a disc of volume, not a box, so a burst leaves as a ring. Default 0. */
+  outward?:number,
   /** m/s² in world axes. Gravity is [0,-9.81,0], the default none. */
   acceleration?:Vec3,
   /** Horizontal damping per second. */
@@ -145,6 +187,8 @@ interface EmitterSimulation {
   rain?:number,
   /** Metres at birth and at the end of life. */
   radius?:Vec2,
+  /** How far a particle's size may lie from radius, either way, as a share of it. 0 to 0.95, default 0. */
+  sizeSpread?:number,
   opacity?:number,
   /** Radians per second. */
   spin?:number,
@@ -153,6 +197,8 @@ interface EmitterSimulation {
   collision?:EmitterCollision,
   /** Light every sprite, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps instead of its own brightness. Default false. */
   sceneLight?:boolean,
+  /** Play a film on every particle, from its own birth. Drawn from back to front. */
+  sheet?:EmitterSheet,
   gpuSim?:boolean, turbulence?:EmitterTurbulence, collideScene?:EmitterSceneCollision,
   attractor?:EmitterAttractor, ribbon?:EmitterRibbon, subEmitter?:EmitterSubEmitter
 }

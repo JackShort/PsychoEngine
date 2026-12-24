@@ -1,6 +1,6 @@
 # Visual and spatial diagnostics
 
-Use `view.diagnose` to inspect one committed tick of a sealed build in a private WebGPU player. Select an entity to see it alone and in its scene. The renderer holds one pose, camera, light field, shadow maps, material set and submitted geometry across both observations. The player leaves the authored camera, source run and project revision untouched.
+Use `view.diagnose` to inspect one committed tick in a private WebGPU player (defaulting to `backend: "auto"` on the warm native headless `psychoengine-player` worker directly from `revision`, or pass `build` / `backend: "browser"` for browser parity). Select an entity to see it alone and in its scene. The renderer holds one pose, camera, light field, shadow maps, material set and submitted geometry across both observations. The player leaves the authored camera, source run and project revision untouched.
 
 The CLI, Psychoscript and MCP use the same registry. Run `engine describe '{"name":"view.diagnose"}'` for current options, units and an example. Use `engine mcp --tools view` to expose names such as `view_diagnose` and `view_buffer`. The CLI and MCP take a session ID on project operations. Psychoscript binds the session. Captures and contact sheets require the execute grant and a stable `requestKey`. Buffer queries, report tables, image comparisons and artifact reads require read access.
 

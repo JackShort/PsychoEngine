@@ -43,12 +43,28 @@ impl Text {
         }
     }
 }
+/// A straight blend of two colors across a box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gradient {
+    pub degrees: f32,
+    /// The second color. The first is the background color.
+    pub end: Color,
+    /// Where each color sits, from 0 at the start of the box to 1 at its end.
+    pub stops: [f32; 2],
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub offset: [f32; 2],
+    /// Twice the standard deviation of the blur, as in CSS.
+    pub blur: f32,
+    pub color: Color,
+}
 #[derive(Clone, Debug)]
 pub struct Paint {
     pub text: Text,
     pub color: Color,
     pub bg: Color,
-    pub gradient: Option<(f32, Color)>,
+    pub gradient: Option<Gradient>,
     pub border: Color,
     pub border_width: f32,
     pub radius: f32,
@@ -57,7 +73,7 @@ pub struct Paint {
     pub visible: bool,
     pub interactive: bool,
     pub layer: i32,
-    pub shadow: Option<([f32; 2], Color)>,
+    pub shadow: Option<Shadow>,
     pub clip: bool,
     pub scrollable: bool,
 }
@@ -121,6 +137,19 @@ fn grid_line(v: &str) -> Result<Line<GridPlacement>> {
             .filter(|n| *n != 0 && n.unsigned_abs() <= 256)
             .ok_or("expected grid line -256..256")?,
     ))
+}
+/// A gradient color and its position along the box.
+fn stop(v: &str, place: f32) -> Result<(Color, f32)> {
+    let Some((tone, at)) = v.split_once(char::is_whitespace) else {
+        return Ok((color(v)?, place));
+    };
+    let at = at
+        .trim()
+        .strip_suffix('%')
+        .and_then(|n| number(n).ok())
+        .filter(|n| (0. ..=100.).contains(n))
+        .ok_or_else(|| format!("Place a gradient color from 0% to 100%, got {}", at.trim()))?;
+    Ok((color(tone)?, at / 100.))
 }
 struct Units {
     size: [f32; 2],
@@ -446,10 +475,17 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
         right: length(border_width),
     };
     let shadow = if let Some(x) = get("text-shadow").filter(|s| *s != "none") {
-        let mut args = x.split_whitespace();
-        let x = u.px(args.next().ok_or("shadow x")?)?;
-        let y = u.px(args.next().ok_or("shadow y")?)?;
-        Some(([x, y], color(args.next().ok_or("shadow color")?)?))
+        let args = x.split_whitespace().collect::<Vec<_>>();
+        let (x, y, blur, tone) = match args[..] {
+            [x, y, tone] => (x, y, "0", tone),
+            [x, y, blur, tone] => (x, y, blur, tone),
+            _ => return Err("Expected text-shadow: x y color, or x y blur color".into()),
+        };
+        let blur = u.px(blur)?;
+        if blur < 0. {
+            return Err("The blur of a text shadow cannot be negative".into());
+        }
+        Some(Shadow { offset: [u.px(x)?, u.px(y)?], blur, color: color(tone)? })
     } else {
         None
     };
@@ -474,12 +510,15 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
                 },
                 &fields[1..],
             ),
-            _ => return Err("Expected linear-gradient(direction, color, color)".into()),
+            _ => {
+                return Err("Expected linear-gradient(direction, color, color) with two colors, each with an optional position such as 40%".into());
+            }
         };
-        (
-            color(ends[0])?,
-            Some((degrees.rem_euclid(360.), color(ends[1])?)),
-        )
+        let (start, from) = stop(ends[0], 0.)?;
+        let (end, to) = stop(ends[1], 1.)?;
+        // As in CSS, a color never sits before the one ahead of it.
+        let stops = [from, to.max(from)];
+        (start, Some(Gradient { degrees: degrees.rem_euclid(360.), end, stops }))
     } else {
         (color(background)?, None)
     };

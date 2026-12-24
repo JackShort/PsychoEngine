@@ -3,7 +3,7 @@
 struct PatchNode {
   lower: vec4f,  // local minimum, accumulated error
   upper: vec4f,  // local maximum, base pixel limit
-  mesh: vec4u,   // page, first within page, index count, sibling page or 0
+  mesh: vec4u,   // page, first within page, index count or 0 for an empty place, sibling page or 0
   tree: vec4u,   // parent or UINT_MAX, placement, support start, support count<<8 | depth
 }
 struct Placement {
@@ -97,7 +97,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
   if f.bend.x==0u||(place.control.y&2u)==0u{return box;}
   var low=box.mid-box.extent;
   var high=box.mid+box.extent;
-  for(var i=0u;i<min(f.bend.x,8u);i++){
+  for(var i=0u;i<min(f.bend.x,64u);i++){
     let b=f.bends[i];
     // Each volume acts on what the ones before it left, as in the vertex shader.
     let gap=clamp(b.base.xyz,low,high)-b.base.xyz;
@@ -157,6 +157,7 @@ fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:
   let i=((wg.x+(wg.y*65535u))*64u)+lane;
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
+  if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
   var flags=0u;
   var error=0.;
@@ -232,6 +233,7 @@ fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) l
   let i=((wg.x+(wg.y*65535u))*64u)+lane;
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
+  if node.mesh.z==0u{return;}
   let placement=placements[node.tree.y];
   let flags=choices[i].flags;
   // The frustum cut's reason is still here. A node it left under a closed
@@ -450,6 +452,8 @@ fn count(field:u32,value:u32){atomicAdd(&tally[field],value);}
 // copies, if any.
 fn settle(i:u32,lane:u32){
   let node=nodes[i];
+  // Places between the copies hold what an earlier copy chose there.
+  if node.mesh.z==0u{return;}
   let flags=choices[i].flags;
   let reason=choices[i].reason;
   let error=choices[i].projected;

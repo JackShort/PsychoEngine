@@ -336,7 +336,7 @@ struct MaterialInput {
     base: vec3f,         // linear base albedo (baseSurface * tint/color)
     normal: vec3f,       // world-space shading normal
     geo_normal: vec3f,   // world-space geometric normal
-    position: vec3f,     // world-space position in metres
+    position: vec3f,     // world-space position in metres, see below for streamed worlds
     uv: vec2f,           // scaled texture coordinates
     view_dir: vec3f,     // unit vector from surface toward camera
     roughness: f32,      // incoming roughness
@@ -372,13 +372,15 @@ struct OETexSample {
 }
 ```
 
+A [streamed world](streaming.md) moves its origin with the player. `position` and `object_origin` leave that out, so a pattern made from them stays on its wall: they count from where the level opened. To keep their millimetres they start over every 16,384 m, so choose a period that divides it if a pattern must continue there. Don't compare them with a place that a script passes in a parameter, which is in the frame of its tick.
+
 ### World Position Offset (`vertex` & `maxDisplacementMeters`)
 
 Set `vertex` on a Master `Material` to displace mesh vertices in world space across thin G-buffer and forward rendering, depth prepass, and shadow passes. Every `vertex` body runs inside `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput`. Start every `vertex` body with `var o = oe_vertex(v);` (which initializes `offset = vec3f(0.0)` and `normal_world = vec3f(0.0)`). A Master Material can define `vertex` alone (keeping standard PBR fragment shading) or combine `vertex` with `surface` / `mask`.
 
 ```wgsl
 struct VertexInput {
-    position: vec3f,       // world-space position after skinning/morph/foliage sway (metres)
+    position: vec3f,       // world-space position after skinning/morph/foliage sway (metres, as in `MaterialInput`)
     local_position: vec3f, // model-space position after morph targets (metres)
     normal: vec3f,         // world-space vertex normal
     uv: vec2f,             // scaled/transformed texture coordinates
@@ -399,7 +401,7 @@ struct VertexOutput {
 - **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
-- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
+- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
 
 ```js
 // Author a swaying cloth banner with WPO + zero-compile instance override
@@ -473,7 +475,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 
 ### Built-in `oe_*` standard library reference
 
-All 25 helpers are predeclared with zero global state: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 3 helpers (`Fragment only`) require screen-space derivatives or texture sampling and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
+All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 4 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
 
 | Category | Signature | Stage | Behavior |
 | --- | --- | --- | --- |
@@ -500,10 +502,46 @@ All 25 helpers are predeclared with zero global state: 22 pure helpers (`Both`) 
 | **Utility** | `oe_fresnel(n: vec3f, v: vec3f, power: f32) -> f32` | `Both` | Grazing rim factor `pow(1 - clamp(dot(n, v), 0, 1), max(power, 0.01))`. |
 | | `oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f` | `Both` | Rotates `uv` counter-clockwise by `angle` radians. |
 | | `oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32` | `Both` | Clamped linear remap from `[in_lo, in_hi]` to `[out_lo, out_hi]`. |
+| **Scene** | `oe_depth_fade(metres: f32) -> f32` | `Fragment only` | `0` where a translucent surface touches the opaque scene behind it, rising to `1` once the scene lies `metres` farther away along the view axis. Always `1` in an opaque or masked material, in the first-person layer and in a bake. See [Soft edges](#soft-edges-near-the-scene). |
+| | `oe_bend_scene(metres: vec2f)` | `Fragment only` | Shows the opaque scene behind a translucent surface shifted by `metres`, measured at the surface to the right and up in the view. Does nothing in an opaque or masked material, in the first-person layer, in a bake or with `refraction: false`. See [Bending the scene](#bending-the-scene). |
 | **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | `Fragment only` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
 | | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | `Fragment only` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
 
 > **Forbidden in `vertex` hooks:** Screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, texture sampling (`oe_sample`, `oe_triplanar`, or direct texture intrinsics), `oe_bump_height`, and any `MaterialFunction` with `vertexSafe: false`.
+
+### Soft edges near the scene
+
+A card of smoke, dust or fire that cuts through the ground shows a hard line where they meet. Multiply its opacity by `oe_depth_fade` and it thins out over the last metres instead:
+
+```wgsl
+var o = oe_surface(p);
+let s = oe_sample(params.sheet, p.uv);
+o.emission = s.base * params.light;
+o.opacity = s.alpha * oe_depth_fade(1.5);
+return o;
+```
+
+The other way round, `1.0 - oe_depth_fade(0.3)` lights a shield or the shore of a pool where it meets the scene.
+
+Only opaque surfaces count as the scene: two translucent surfaces do not fade against each other. The setting `refraction: false` leaves the fade alone.
+
+Fog, clouds and the ambient occlusion of the scene stop at a translucent surface. It gets the air between itself and the lens, by its opacity, so a cloud of smoke keeps its colour when a distant field and a wall close by stand behind it. Where several such surfaces lie over one another, the pixel gets the air before their mean distance.
+
+### Bending the scene
+
+The pressure wave of an explosion and the air above a fire are seen only by how they distort what lies behind them. `oe_bend_scene` shifts that picture, and needs no opacity of its own:
+
+```wgsl
+var o = oe_surface(p);
+let d = p.uv - vec2f(0.5);
+let r = length(d);
+let rim = exp(-pow((r - params.radius) / 0.03, 2.0));
+oe_bend_scene(vec2f(d.x, -d.y) / max(r, 1e-3) * rim * params.strength);
+o.opacity = 0.0;
+return o;
+```
+
+The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. As with [glass](lighting-depth.md#refraction), the frame draws its transparent surfaces in a second pass over a copy of the opaque scene, so other transparent surfaces and particles are not shifted. `family: "glass"` bends the view by its own index of refraction and ignores the call.
 
 ### Bounded loops and `// oe:repeat`
 

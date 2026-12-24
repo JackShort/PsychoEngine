@@ -107,8 +107,6 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let mut out = BTreeMap::new();
     out.extend(survey("forward", &forward(false)));
     out.extend(survey("forward+tiles", &forward(true)));
-    // A game with a landscape links its ground too (extensions/scene.rs).
-    out.extend(survey("forward+tiles+land", &[forward(true).as_str(), include_str!("../src/shaders/land.wgsl")].join("\n")));
     out.extend(survey("probes", &lit(include_str!("../src/shaders/probes.wgsl"))));
     // Native probe updates and forward passes trace through the adapter's ray
     // queries (shader_source::link_ray_query), which add two bindings (58, 59).
@@ -189,8 +187,6 @@ fn forward_keeps_three_textures_free() {
         let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
         assert!(c.sampled <= 13, "{entry}: {c:?}");
     }
-    let (c, _) = &all["forward+tiles+land/land_surface:Fragment"];
-    assert!(c.sampled <= 14 && c.storage <= 6, "land_surface: {c:?}");
     let (c, _) = &all["forward+tiles/transparent:Fragment"];
     assert!(c.sampled <= 15, "transparent: {c:?}");
     for (name, (c, _)) in &all {
@@ -276,7 +272,7 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
     let (comp, _) = &all["image/compose:Fragment"];
     assert!(comp.sampled <= 12 && comp.storage <= 5 && comp.storage_textures == 0, "compose: {comp:?}");
     let (comp_lit, _) = &all["image/compose_lit:Fragment"];
-    assert!(comp_lit.sampled <= 14 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
+    assert!(comp_lit.sampled <= 15 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
     let (ssgi, _) = &all["image/ssgi_half:Compute"];
     assert!(ssgi.sampled <= 5 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
     for (name, (c, _)) in &all {

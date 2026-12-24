@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use world::Result;
 
+pub const MAX_STEPS: usize = 1024;
+pub const MAX_OP_INPUTS: usize = 256;
+
 fn yes() -> bool {
     true
 }
@@ -406,7 +409,10 @@ fn area(start: usize, end: usize, n: usize) -> Result<()> {
 }
 
 fn count(n: usize) -> Result<()> {
-    check((1..=32).contains(&n), "each operation needs 1 to 32 inputs")
+    check(
+        (1..=MAX_OP_INPUTS).contains(&n),
+        "each operation needs 1 to 256 inputs",
+    )
 }
 
 struct Shape {
@@ -427,7 +433,9 @@ impl Op {
             return Ok(Shape {
                 frames: *frames,
                 other: 0,
-                work: (active * 8 + *frames) as u64,
+                work: (active as u64)
+                    .saturating_mul(8)
+                    .saturating_add(*frames as u64),
                 scratch: 4097,
             });
         }
@@ -436,7 +444,7 @@ impl Op {
         let n = lens[ids[0]];
         let mut other = 0;
         let mut scratch = 0;
-        let mut weight = 1;
+        let mut weight: u64 = 1;
         let mut more = 0;
         let frames = match self {
             Synth { .. } => unreachable!(),
@@ -456,9 +464,11 @@ impl Op {
                     *start <= *end && *end <= n && (start < end || insert.is_some()),
                     "invalid splice range",
                 )?;
-                n - (end - start) + insert.as_ref().map_or(0, |id| lens[id])
+                (n - (end - start)).saturating_add(insert.as_ref().map_or(0, |id| lens[id]))
             }
-            Concat { inputs } => inputs.iter().map(|key| lens[key]).sum(),
+            Concat { inputs } => inputs
+                .iter()
+                .fold(0usize, |acc, key| acc.saturating_add(lens[key])),
             Crossfade { right, frames, .. } => {
                 let r = lens[right];
                 check(
@@ -564,7 +574,7 @@ impl Op {
                 check(*tail_frames <= MAX_FRAMES, "delay tail too long")?;
                 weight = 3;
                 scratch = (*delay_ms * 48.) as usize + 3;
-                n + tail_frames
+                n.saturating_add(*tail_frames)
             }
             Reverb {
                 decay_seconds,
@@ -581,16 +591,16 @@ impl Op {
                 check(*tail_frames <= MAX_FRAMES, "reverb tail too long")?;
                 weight = 12;
                 scratch = RATE;
-                n + tail_frames
+                n.saturating_add(*tail_frames)
             }
             Layer { layers, frames } => {
-                let mut min = 0;
+                let mut min = 0usize;
                 for l in layers {
                     range(l.gain_db, -120., 48., "gainDb")?;
                     range(l.pan, -1., 1., "pan")?;
                     check(l.at <= MAX_FRAMES, "layer offset too large")?;
-                    min = min.max(l.at + lens[&l.input]);
-                    more += lens[&l.input];
+                    min = min.max(l.at.saturating_add(lens[&l.input]));
+                    more = more.saturating_add(lens[&l.input]);
                 }
                 let out = frames.unwrap_or(min);
                 check(out >= min, "layer exceeds requested frame count")?;
@@ -620,7 +630,11 @@ impl Op {
             }
         };
         budget(frames)?;
-        let work = weight * (frames + other + more) as u64;
+        let work = weight.saturating_mul(
+            (frames as u64)
+                .saturating_add(other as u64)
+                .saturating_add(more as u64),
+        );
         Ok(Shape {
             frames,
             other,
@@ -701,7 +715,10 @@ impl Args {
             self.layout == "stereo" && self.sample_rate == RATE,
             "version 1 edit clock is stereo 48000 Hz",
         )?;
-        check(self.steps.len() <= 96, "recipe operation budget exceeded")?;
+        check(
+            self.steps.len() <= MAX_STEPS,
+            "recipe operation budget exceeded",
+        )?;
         check(
             self.sources.len() == inputs.len(),
             "missing recipe source file",

@@ -1,10 +1,11 @@
 //! Cosmetic LOD quality tier switching (`QualityRange`) with zero global mutable state.
 
 use crate::indexed::{DeformationPacket, Sheet};
-use crate::records::{Data, EntityClothRecords, VERTS};
+use crate::records::{Data, EntityClothRecords};
 use crate::schema::{QualityRangeComponent, pack_vec4, sqrt_f32, vec_len};
 use glam::Vec3;
 use world::Result;
+use world::budgets::SAFE_MAX_COUNT;
 
 pub fn select(qr: Option<&QualityRangeComponent>, resolving: bool) -> Result<u32> {
     let Some(qr) = qr else {
@@ -103,7 +104,7 @@ fn project(old: &Sheet, ids: u32, [b, c, h]: [f32; 3]) -> Result<(Vec3, Vec3, Op
     if i == k || k == l || l == i {
         return Err("cloth QualityRange degenerate projection triangle".into());
     }
-    let mix = |v: &[Vec3; VERTS]| v[i] * a + v[k] * b + v[l] * c;
+    let mix = |v: &[Vec3]| v[i] * a + v[k] * b + v[l] * c;
     let (mut x, mut v) = (mix(&old.x), mix(&old.v));
     if h != 0.0 && old.tick != 0 {
         let (u, w) = (old.x[k] - old.x[i], old.x[l] - old.x[i]);
@@ -190,11 +191,11 @@ pub fn restore(
         };
     }
     p.events = old.events;
-    p.history = old.history;
+    p.history = old.history.clone();
     p.broken = old.broken;
     p.previous = old.previous.clone();
     p.m = old.m;
-    p.edits = old.edits;
+    p.edits = old.edits.clone();
     p.origin = old.origin;
     p.rebase = old.rebase;
     p.active = old.active;
@@ -240,7 +241,7 @@ impl Trace {
         qr.selected = level != 0;
         let j = marker as usize;
         let mut pins = 0u32;
-        for (i, item) in p.bind[..p.mounts as usize].iter().enumerate() {
+        for (i, item) in p.bind[..p.mounts as usize].iter().enumerate().take(32) {
             pins |= u32::from(item.attached) << i;
         }
         let mut fingerprint = 0u32;
@@ -255,8 +256,8 @@ impl Trace {
             }
         }
         let mut opening = 0u32;
-        for i in 0..p.events as usize {
-            let event = p.weld[p.history[i] as usize];
+        for &idx in p.history.iter().take(p.events as usize) {
+            let event = p.weld[idx as usize];
             for k in [event.id, event.segment, event.at, event.cause] {
                 opening = (opening ^ k).wrapping_mul(16_777_619);
             }
@@ -338,8 +339,8 @@ pub fn valid_triangle(d: &Data, tri: f32) -> bool {
     a.max(b).max(c) < d.display && a != b && b != c && c != a
 }
 
-fn old_point(out: &DeformationPacket, i: usize) -> Vec3 {
-    let row = out[104 + i];
+fn old_point(out: &DeformationPacket, off_before: usize, i: usize) -> Vec3 {
+    let row = out[off_before + i];
     Vec3::new(
         f32::from_bits(row[0]),
         f32::from_bits(row[1]),
@@ -354,12 +355,12 @@ pub fn presentation(
     qr: Option<&QualityRangeComponent>,
     prior_topology: u32,
     out: &mut DeformationPacket,
-    normal: &[Vec3; VERTS],
+    normal: &[Vec3],
 ) -> Result<()> {
     if d.display == 0 {
         return Ok(());
     }
-    if p.n >= d.display || d.display > VERTS as u32 {
+    if p.n >= d.display || (d.display as usize) > SAFE_MAX_COUNT {
         return Err("cloth QualityRange invalid reconstruct display count".into());
     }
     let qr = qr.ok_or("cloth QualityRange missing for presentation reconstruct")?;
@@ -382,6 +383,9 @@ pub fn presentation(
     } else {
         None
     };
+    let off_now = out[8][0] as usize;
+    let off_before = out[8][1] as usize;
+    let off_normal = out[8][2] as usize;
     let reset = f32::from_bits(out[7][3]) < 0.0;
     let mut next = p.n as usize;
     for k in 0..d.display as usize {
@@ -405,7 +409,11 @@ pub fn presentation(
         } else if let Some(prev) = before {
             prev.x[k]
         } else {
-            let (u, v, w) = (old_point(out, i), old_point(out, j), old_point(out, l));
+            let (u, v, w) = (
+                old_point(out, off_before, i),
+                old_point(out, off_before, j),
+                old_point(out, off_before, l),
+            );
             let n = (v - u).cross(w - u);
             u * a + v * b + w * c + (n * (1.0 / vec_len(n).max(1e-8))) * h
         };
@@ -416,9 +424,9 @@ pub fn presentation(
         n *= 1.0 / vec_len(n).max(1e-8);
         let depth = (p.depth[i] * a + p.depth[j] * b + p.depth[l] * c).max(0.0);
         let strain = (p.strain[i] * a + p.strain[j] * b + p.strain[l] * c).max(0.0);
-        out[8 + next] = pack_vec4(now, 0.0).map(f32::to_bits);
-        out[104 + next] = pack_vec4(prior, depth).map(f32::to_bits);
-        out[200 + next] = pack_vec4(n, strain).map(f32::to_bits);
+        out[off_now + next] = pack_vec4(now, 0.0).map(f32::to_bits);
+        out[off_before + next] = pack_vec4(prior, depth).map(f32::to_bits);
+        out[off_normal + next] = pack_vec4(n, strain).map(f32::to_bits);
         next += 1;
     }
     if next != d.display as usize {

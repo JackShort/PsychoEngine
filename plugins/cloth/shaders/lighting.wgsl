@@ -7,6 +7,7 @@ struct ClothUniform {
     ids: vec4u,     // (panel_count, sheet_count, garment_count, flags: bit0=reset)
     params: vec4u,  // (scatter_slots, draw_range_count, emblem_count, curve_count)
     eye: vec4f,     // (eye.xyz, 0)
+    extra: vec4u,   // (scatter_slot_stride, 0, 0, 0)
 }
 
 struct ClothSurfaceOut {

@@ -113,7 +113,7 @@ Loading an earlier slot can return a completed quest to an earlier stage. Quests
 
 ## Cost
 
-Measured with `sdk.invoke` on the example catalog: `notify` about 730 steps, `expire` 260, `journal` 1,900 and `restore` 4,400. A world step has 250,000.
+Measured with `sdk.invoke` on the example catalog: `notify` about 730 steps, `expire` 260, `journal` 1,900 and `restore` 4,400. A world step has at least 250,000.
 
 ## Tests
 

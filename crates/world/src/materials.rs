@@ -13,7 +13,7 @@ pub mod bake;
 pub use shader::{
     CompiledMasterShader, MAX_CUSTOM_MATERIALS, MAX_MATERIAL_FUNCTIONS, MAX_MATERIAL_PARAMS_VEC4,
     MAX_REPEAT_ITERATIONS, MasterBindingUsage, ParamLayout, ParamSlot, apply_custom_materials,
-    apply_single_custom_material, bake_shader_wgsl, compile_master_shader,
+    apply_single_custom_material, bake_shader_wgsl, compile_master_shader, surface_bends_scene,
     has_programmable_materials, layout_params, master_indices, master_shader_fingerprint,
     master_shader_fingerprint_parts, pack_instance_params,
 };

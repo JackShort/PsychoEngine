@@ -32,6 +32,8 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe cook [project] --output dist/core
   pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]
     [--profile portable|static-10mib|static-25mib] [--debug-draw]
+    --target native writes a desktop game [--icon PNG] [--app]
+  pe zip [folder] [--output FILE.zip]   Put an exported desktop game into one zip and check it
   pe verify [folder]                 Verify a web player or collection
   pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
@@ -167,6 +169,21 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             }
             pack::serve(&dir,data.int("port",4178)?.try_into()?)?;Ok(None)
         }
+        "zip"=>{
+            ensure!(client.socket.is_none()&&data.get("session").is_none(),"use export.zip for a session");
+            ensure!(client.service.allowed.iter().any(|g|g=="execute"),"writing a zip needs execute");
+            let folder=project::canonical(data.opt("path").unwrap_or("dist/native")).context("choose the folder of an exported desktop game")?;
+            let mut output=data.opt("output").map(std::path::absolute).transpose()?;
+            if let Some(root)=&client.service.scope{
+                // The zip lies beside the folder unless it is told where to go.
+                ensure!(folder.starts_with(root)&&folder!=*root,"folder outside service root");
+                if let Some(to)=&mut output{
+                    let inside=to.strip_prefix(root).ok().and_then(Path::to_str).context("output outside service root")?;
+                    *to=project::local(root,inside)?;
+                }
+            }
+            Ok(Some(desktop::archive::write(&folder,output.as_deref())?))
+        }
         "fab.accept"=>{
             ensure!(client.socket.is_none(),"record agreement with the local CLI");
             let (db,s)=client.service.connect(data.text("session")?)?;
@@ -250,6 +267,13 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
             }else if !web{
+                let options=pack::NativeOptions{
+                    root:root.clone(),
+                    icon:data.opt("icon").map(str::to_string),
+                    app:data["app"]==true||data["app"]=="true",
+                };
+                // Before the build, which can take minutes.
+                options.picture(p.game.release.as_ref())?;
                 // The same sealed build as the web export, staged beside the
                 // destination and packed with the desktop player.
                 let player=desktop::find(desktop::Target::parse(Some(target))?)?;
@@ -258,10 +282,6 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
                 let web=pack::export_for_with_options(&p,&root,&staged,pack::ExportOptions::default())?;
                 fs::create_dir_all(&folder)?;
-                let options=pack::NativeOptions{
-                    icon:data.opt("icon").map(|icon|fs::read(project::local(&root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
-                    app:data["app"]==true||data["app"]=="true",
-                };
                 let made=pack::export_native(&staged,&folder,&player,&options);
                 fs::remove_dir_all(&staged)?;
                 let mut out=made.inspect_err(|_|{let _=fs::remove_dir_all(&folder);})?;
@@ -321,6 +341,7 @@ fn register_plugins(){
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_terrain::register_all();
 }
 
 fn main(){

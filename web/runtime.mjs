@@ -254,7 +254,7 @@ function transferFor(world) {
   return loadTransfer()
 }
 async function packedBytes(name, response, size, nearingEnd) {
-  if (!Number.isSafeInteger(size) || size<=0 || size>64*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
+  if (!Number.isSafeInteger(size) || size<=0 || size>512*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
   const bytes = new Uint8Array(size)
   const reader = response.body.getReader()
   let written = 0
@@ -744,9 +744,8 @@ function loadMaterial({slot,edge,extra,file=edge}) {
 // most. One upload a frame, the rule during play, left most of each frame idle
 // and made the wait a count of frames. Upload for this long instead.
 const startupUploadMs=12
-// Reads at once, and the decoded bytes they may hold. That is several 1K
-// pairs, but still one 2K pair at a time.
-const startupReads=4,startupBytes=64*1024*1024
+// Reads at once, and the decoded bytes they may hold while loading early maps.
+const startupReads=4,startupBytes=256*1024*1024
 // How long a frame during play may go on uploading geometry pages and maps
 // whose blocks are ready, how many maps are read at once, and how many pages
 // may be on their way or wait for their upload. A page holds some 20 KB.

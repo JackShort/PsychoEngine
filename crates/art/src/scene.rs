@@ -119,7 +119,7 @@ impl Radiance{
  /// spot's: sources.wgsl trades the cone's normalization for the
  /// profile's gain from the local shadow book.
  pub fn profile(&mut self,m:Mat4,layer:u32,projected:bool,roll:f32){
-    if self.cone[0]<=0.||layer>=64{return}
+    if self.cone[0]<=0.||layer>=world::light_profile::MAX_PROFILES as u32{return}
     let axis=Vec3::from_slice(&self.direction[..3]);
     let (b1,b2)=basis(axis);
     let x=m.transform_vector3(Vec3::X).normalize_or(b1);
@@ -323,6 +323,10 @@ mod tests{
     lamp.profile(m,63,false,0.);
     assert_eq!((lamp.profile_code().unwrap().0,lamp.profile_code().unwrap().1,lamp.shape_kind()),(63,false,SHAPE_SPHERE));
     assert_eq!(lamp.color_watts,plain);
+    let mut high=Radiance::local(&light,m);
+    let max_layer=world::light_profile::MAX_PROFILES as u32 - 1;
+    high.profile(m,max_layer,true,45.);
+    assert_eq!((high.profile_code().unwrap().0,high.profile_code().unwrap().1,high.shape_kind()),(max_layer,true,SHAPE_SPHERE));
     // A point light takes no profile.
     let point:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100})).unwrap();
     let mut lamp=Radiance::local(&point,Mat4::IDENTITY);

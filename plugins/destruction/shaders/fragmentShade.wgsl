@@ -2,8 +2,8 @@
 // test in world metres keeps the decal off sky, slopes, and taller geometry.
 // Linked with shapes.wgsl + render::link_shader(..., true) against core @group(0).
 
-@group(1) @binding(0) var<storage, read> emitters: array<vec4f, 512>;
-@group(1) @binding(1) var<storage, read> pieces: array<vec4f, 10240>;
+@group(1) @binding(0) var<storage, read> emitters: array<vec4f>;
+@group(1) @binding(1) var<storage, read> pieces: array<vec4f>;
 @group(1) @binding(2) var sceneZ: texture_depth_2d;
 
 struct Shade {

@@ -18,6 +18,7 @@ fn vs_main(
         veg.wind_curr.w,
         veg.tuning.y,
         veg.tuning.z,
+        veg.lag.z,
     );
     return f.sun_near * vec4f(pt.pos, 1.0);
 }

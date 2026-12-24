@@ -24,8 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 use world::Project;
+use world::budgets::{SAFE_MAX_COUNT, SAFE_MAX_U32};
 
-const MAX_SOURCE: usize = 512 * 1024;
+const MAX_SOURCE: usize = 64 * 1024 * 1024;
 const PRESETS_JSON: &str = include_str!("presets.json");
 const CONTROLS_JSON: &str = include_str!("controls.json");
 const TOOLS_JSON: &str = include_str!("tools.json");
@@ -297,6 +298,10 @@ pub fn inspect_project(project: &Project, revision: &str) -> Value {
         "config": config,
         "entities": entities,
         "limits": {
+            "maxPanels": SAFE_MAX_COUNT,
+            "maxSheets": SAFE_MAX_COUNT,
+            "maxGarments": SAFE_MAX_COUNT,
+            "workBudget": SAFE_MAX_U32,
             "defaultMaxPanels": DEFAULT_MAX_PANELS,
             "defaultMaxSheets": DEFAULT_MAX_SHEETS,
             "defaultMaxGarments": DEFAULT_MAX_GARMENTS,
@@ -415,11 +420,6 @@ fn rotate(v: Point, [x, y, z, w]: [f64; 4]) -> Point {
     let c = mul(cross(u, v), 2.0);
     add(v, add(mul(c, w), cross(u, c)))
 }
-fn pad<T: Clone>(mut data: Vec<T>, n: usize, default: T) -> Vec<T> {
-    debug_assert!(data.len() <= n);
-    data.resize(n, default);
-    data
-}
 pub fn stable_token(label: &str) -> ResultOf<u32> {
     let id = crate::schema::fnv1a_32(label);
     if id == 0 {
@@ -450,7 +450,7 @@ fn product(id: &str, value: &Value) -> ResultOf<CookProduct> {
 }
 fn parse_json(s: &[u8], field: &str) -> ResultOf<Value> {
     if s.len() > MAX_SOURCE {
-        return problem(field, "document exceeds 512 KiB");
+        return problem(field, "document exceeds maximum size");
     }
     serde_json::from_slice(s).map_err(|e| format!("{field}: {e}"))
 }
@@ -640,8 +640,8 @@ fn build_pattern(doc: &Value, contract: &Value) -> ResultOf<Pattern> {
         if doc.get("mesh").is_some() {
             return problem("mesh", "use preset mesh for an indexed source");
         }
-        let u = integer(&shape, "columns", columns, 1, 47)?;
-        let v = integer(&shape, "rows", rows, 1, 47)?;
+        let u = integer(&shape, "columns", columns, 1, SAFE_MAX_COUNT)?;
+        let v = integer(&shape, "rows", rows, 1, SAFE_MAX_COUNT)?;
         let w = numeric(&shape, "width", width, 0.08, 10.0)?;
         let h = numeric(&shape, "height", height, 0.08, 10.0)?;
         fabric["width"] = json!(w);
@@ -687,12 +687,18 @@ fn generate_pattern(
     height: f64,
 ) -> ResultOf<(Value, Value)> {
     let halves = if kind == "sail" { 2 } else { 1 };
-    let n = (u + 1) * (v + 1) * halves;
-    let tris = 2 * u * v * halves - usize::from(kind == "net") * 8;
-    if n > 96 || tris > 160 {
+    let n = (u.saturating_add(1))
+        .saturating_mul(v.saturating_add(1))
+        .saturating_mul(halves);
+    let tris = 2usize
+        .saturating_mul(u)
+        .saturating_mul(v)
+        .saturating_mul(halves)
+        .saturating_sub(usize::from(kind == "net") * 8);
+    if n > SAFE_MAX_COUNT || tris > SAFE_MAX_COUNT {
         return problem(
             "shape",
-            format!("requested {n} vertices and {tris} triangles, limits are 96 and 160"),
+            format!("requested {n} vertices and {tris} triangles exceed safe integer capacity"),
         );
     }
     let folds = integer(shape, "folds", 3, 1, 24)?;
@@ -909,8 +915,8 @@ fn parse_groups(
     for key in ["groups", "edgeGroups"] {
         let mut tokens = BTreeMap::new();
         let source = object(raw.get(key).unwrap_or(&empty), key)?;
-        if source.len() > 96 {
-            return problem(key, "maximum 96 named selections per domain");
+        if source.len() > SAFE_MAX_COUNT {
+            return problem(key, "selection count exceeds safe capacity");
         }
         for (id, items) in source {
             name(&json!(id), key)?;
@@ -954,7 +960,7 @@ fn parse_stitches(
         Vec::new(),
     );
     let list = json!([]);
-    for seam in array(raw.get("seams").unwrap_or(&list), "seams", 0, 32)? {
+    for seam in array(raw.get("seams").unwrap_or(&list), "seams", 0, SAFE_MAX_COUNT)? {
         fields(
             seam,
             "seam",
@@ -975,8 +981,8 @@ fn parse_stitches(
         {
             return problem(id, "use equal, disjoint chains with at least two stitches");
         }
-        if keys.len() + left.len() > 64 {
-            return problem("stitches", "maximum 64 active segments");
+        if keys.len().saturating_add(left.len()) > SAFE_MAX_COUNT {
+            return problem("stitches", "stitch segment count exceeds safe capacity");
         }
         for chain in [&left, &right] {
             for edge in chain.windows(2) {
@@ -1004,8 +1010,8 @@ fn parse_stitches(
         }
     }
     names["seams"] = json!(ids);
-    let result = json!({"count":keys.len(),"seam":pad(keys,64,0),"segment":pad(segments,64,0),
-        "pairs":pad(pairs,128,0),"compliance":pad(compliance,64,0.0),"load":pad(load,64,0.0),"duration":pad(duration,64,0)});
+    let result = json!({"count":keys.len(),"seam":keys,"segment":segments,
+        "pairs":pairs,"compliance":compliance,"load":load,"duration":duration});
     Ok((result, twins))
 }
 
@@ -1082,12 +1088,12 @@ fn cook_mesh(raw: &Value) -> ResultOf<CookedMesh> {
             "panels",
         ],
     )?;
-    let xyz = array(&raw["positions"], "mesh.positions", 3, 96)?
+    let xyz = array(&raw["positions"], "mesh.positions", 3, SAFE_MAX_COUNT)?
         .iter()
         .map(|v| point(v, "mesh.positions"))
         .collect::<ResultOf<Vec<_>>>()?;
     let n = xyz.len();
-    let triangles = array(&raw["triangles"], "mesh.triangles", 1, 160)?;
+    let triangles = array(&raw["triangles"], "mesh.triangles", 1, SAFE_MAX_COUNT)?;
     let labels = parse_ids(raw, "ids", n, true)?;
     let index: BTreeMap<_, _> = labels
         .iter()
@@ -1127,6 +1133,7 @@ fn cook_mesh(raw: &Value) -> ResultOf<CookedMesh> {
     let mut texcoords = Vec::new();
     let mut render_sources = Vec::new();
     let mut render_faces = Vec::new();
+    let mut render_indices = Vec::new();
     let mut all_uv = Vec::new();
     for (i, data) in triangles.iter().enumerate() {
         let path = format!("mesh.triangles[{i}]");
@@ -1201,16 +1208,17 @@ fn cook_mesh(raw: &Value) -> ResultOf<CookedMesh> {
                 render_sources.push(labels[v].clone());
                 mapping.len() - 1
             });
-            packed_face |= (id as u32) << (10 * k);
+            render_indices.push(id as u32);
+            packed_face |= ((id as u32) & 1023) << (10 * k);
         }
         all_uv.push(corner);
         render_faces.push(packed_face);
     }
-    if sides.len() > 256 {
-        return problem("mesh.links", "more than 256 physical edges");
+    if sides.len() > SAFE_MAX_COUNT {
+        return problem("mesh.links", "physical edge count exceeds safe capacity");
     }
-    if mapping.len() > 512 {
-        return problem("mesh.render", "more than 512 render vertices");
+    if mapping.len() > SAFE_MAX_COUNT {
+        return problem("mesh.render", "render vertex count exceeds safe capacity");
     }
     let mut links = Vec::new();
     let mut hinges = Vec::new();
@@ -1253,8 +1261,8 @@ fn cook_mesh(raw: &Value) -> ResultOf<CookedMesh> {
         directions.push(direction);
         links.push([a, b]);
     }
-    if hinges.len() > 224 {
-        return problem("mesh.hinges", "more than 224 bending hinges");
+    if hinges.len() > SAFE_MAX_COUNT {
+        return problem("mesh.hinges", "bending hinge count exceeds safe capacity");
     }
     check_fans(&faces, &incident, &sides, &labels)?;
     names["boundaryLoops"] = json!(boundary_loops(&rim, &labels)?);
@@ -1276,14 +1284,24 @@ fn cook_mesh(raw: &Value) -> ResultOf<CookedMesh> {
     }
     let packed = |v: &[Face]| v.iter().flatten().copied().collect::<Vec<_>>();
     let surface = json!({"version":1,"vertices":n,"triangles":faces.len(),"edges":links.len(),"bends":hinges.len(),
-        "rest":pad(xyz.clone(),96,[0.0;3]),"uv":pad(uv,96,[0.0;2]),"faces":pad(packed(&faces),480,0),
-        "links":pad(links.iter().flatten().copied().collect(),512,0),
-        "hinges":pad(hinges.iter().flatten().copied().collect(),896,0),
-        "directions":pad(directions,256,[1.0,0.0])});
+        "rest":xyz.clone(),"uv":uv,"faces":packed(&faces),
+        "links":links.iter().flatten().copied().collect::<Vec<_>>(),
+        "hinges":hinges.iter().flatten().copied().collect::<Vec<_>>(),
+        "directions":directions});
     let r = mapping.len();
-    let secondary = mapping.split_off(r.min(256));
-    let render = json!({"vertices":r,"triangles":faces.len(),"uv":pad(texcoords,512,[0.0;2]),
-        "mapA":pad(mapping,256,[0.0;4]),"mapB":pad(secondary,256,[0.0;4]),"faces":pad(render_faces,768,0)});
+    let mut render = if r <= 1024 {
+        json!({"vertices":r,"triangles":faces.len(),"uv":texcoords,
+            "mapA":mapping,"faces":render_faces})
+    } else {
+        json!({"vertices":r,"triangles":faces.len(),"uv":texcoords,
+            "mapA":mapping,"indices":render_indices})
+    };
+    if r > 256 && r <= 512 {
+        let mut ma = render["mapA"].as_array().unwrap().clone();
+        let mb = ma.split_off(256);
+        render["mapA"] = Value::Array(ma);
+        render["mapB"] = Value::Array(mb);
+    }
     let diagnostics = json!({"boundaryLoops":names["boundaryLoops"].as_array().unwrap().len(),
         "boundaryEdges":rim.len(),"uvSplitVertices":split.len(),"missingUvVertices":missing.len(),
         "uvFallbackLinks":fallback,"mapping":{"vertices":r,"unmapped":0,"signedOffsetM":0,"maxRestErrorM":0}});
@@ -1358,7 +1376,7 @@ fn cook_material(p: &Pattern, m: &CookedMesh, doc: &Value) -> ResultOf<(Value, V
     let mut written = BTreeSet::new();
     let mut maps = Vec::new();
     let empty = json!([]);
-    for entry in array(doc.get("maps").unwrap_or(&empty), "maps", 0, 64)? {
+    for entry in array(doc.get("maps").unwrap_or(&empty), "maps", 0, SAFE_MAX_COUNT)? {
         fields(
             entry,
             "maps",
@@ -1446,7 +1464,7 @@ fn cook_material(p: &Pattern, m: &CookedMesh, doc: &Value) -> ResultOf<(Value, V
         .iter()
         .zip(&mass)
         .fold([0.0; 3], |c, (&v, &kg)| add(c, mul(v, kg / total)));
-    let fabric = (0..n)
+    let fabric: Vec<[f64; 4]> = (0..n)
         .map(|i| {
             [
                 data["density"][i],
@@ -1456,16 +1474,16 @@ fn cook_material(p: &Pattern, m: &CookedMesh, doc: &Value) -> ResultOf<(Value, V
             ]
         })
         .collect();
-    let coefficients = (0..e)
+    let coefficients: Vec<[f64; 4]> = (0..e)
         .map(|i| [data["weft"][i], data["warp"][i], data["shear"][i], 0.0])
         .collect();
-    let grain = data["grain"]
+    let grain: Vec<[f64; 2]> = data["grain"]
         .iter()
         .map(|d| [d.to_radians().cos(), d.to_radians().sin()])
         .collect();
-    let record = json!({"fabric":pad(fabric,96,[0.0;4]),"mass":pad(mass,96,0.0),
-        "compliance":pad(coefficients,256,[0.0;4]),"bend":pad(data.remove("bend").unwrap(),224,0.0),
-        "grain":pad(grain,256,[1.0,0.0]),"region":pad(regions,96,0),"edgeGroup":pad(group,256,0)});
+    let record = json!({"fabric":fabric,"mass":mass,
+        "compliance":coefficients,"bend":data.remove("bend").unwrap(),
+        "grain":grain,"region":regions,"edgeGroup":group});
     let facts = json!({"preset":preset,"properties":chosen,"massKg":total,"centreLocalM":center,
                     "maps":maps,"overlappingRegionSelections":overlap});
     Ok((record, facts))
@@ -1491,23 +1509,25 @@ fn fingerprint_mesh_id(raw: &Value) -> ResultOf<Vec<u32>> {
 }
 
 fn cook_anchors(p: &Pattern, m: &mut CookedMesh, doc: &Value) -> ResultOf<Value> {
+    let entries = array(&p.attachments, "attachments", 0, SAFE_MAX_COUNT)?;
+    let n = m.xyz.len();
+    let count = entries.len();
     let mut ids = BTreeMap::new();
-    let mut slots = vec![0usize; 96];
-    let mut targets = vec![Value::Null; 16];
-    let mut numbers = vec![0u32; 16];
-    let mut spaces = vec![0usize; 16];
-    let mut nodes = vec![0usize; 16];
-    let mut modes = vec![0usize; 16];
-    let mut automatic = vec![false; 16];
-    let mut params = vec![[0.0; 4]; 16];
-    let mut normal = vec![[0.0, 0.0, 1.0]; 96];
-    let mut local = vec![[0.0; 3]; 96];
-    let mut weights = vec![0.0; 96];
-    let mut parts = vec![0; 16];
-    let mut assets = vec![0; 16];
-    let mut words = vec![0u32; 128];
+    let mut slots = vec![0usize; n];
+    let mut targets = vec![Value::Null; count];
+    let mut numbers = vec![0u32; count];
+    let mut spaces = vec![0usize; count];
+    let mut nodes = vec![0usize; count];
+    let mut modes = vec![0usize; count];
+    let mut automatic = vec![false; count];
+    let mut params = vec![[0.0; 4]; count];
+    let mut normal = vec![[0.0, 0.0, 1.0]; n];
+    let mut local = vec![[0.0; 3]; n];
+    let mut weights = vec![0.0; n];
+    let mut parts = vec![0; count];
+    let mut assets = vec![0; count];
+    let mut words = vec![0u32; count.saturating_mul(8)];
     let mut animated = false;
-    let entries = array(&p.attachments, "attachments", 0, 16)?;
     let rig = &doc["rig"];
     if doc.get("rig").is_some() {
         object(rig, "rig")?;
@@ -1729,46 +1749,64 @@ fn cook_budget(m: &CookedMesh, p: &Pattern, anchors: &Value) -> ResultOf<Value> 
     let steps = if reduced {
         1
     } else {
-        integer(s, "substeps", 2, 1, 4)?
+        integer(s, "substeps", 2, 1, 64)?
     };
     let iterations = if reduced {
         1
     } else {
-        integer(s, "iterations", 2, 1, 6)?
+        integer(s, "iterations", 2, 1, 64)?
     };
-    let n = m.xyz.len();
-    let triangles = m.faces.len();
-    let seams = m.stitches["count"].as_u64().unwrap() as usize;
-    let obstacles = usize::from(f["collideOwner"] == true)
+    let n = m.xyz.len() as u64;
+    let triangles = m.faces.len() as u64;
+    let seams = m.stitches["count"].as_u64().unwrap();
+    let obstacles = (usize::from(f["collideOwner"] == true)
         + f["supports"]
             .as_array()
-            .map_or(0, |list| list.iter().filter(|x| !x.is_null()).count());
-    let scene = usize::from(s["sceneContact"] == true);
-    let continuous = usize::from(s["continuous"] == true);
-    let paired = usize::from(s["selfContact"] == true);
-    let contacts = integer(s, "contactBudget", 64, 1, 256)?;
-    let work = 68_000
-        + contacts.saturating_sub(128) * 3200
-        + n * 4800
-        + triangles * 1950
-        + steps * iterations * (m.links.len() * 520 + m.hinges.len() * 770 + seams * 500)
-        + steps
-            * (n * (1300 + obstacles * (640 + continuous * 1400) + scene * 850)
-                + continuous * obstacles * (n * 170 + triangles * 1380)
-                + paired * n * triangles * 780);
-    let casts = steps * n * scene;
-    if work > 3_850_000 {
-        return problem(
-            "solver",
-            format!(
-                "work {work} exceeds 3850000. Reduce resolution, selfContact, iterations or substeps"
+            .map_or(0, |list| list.iter().filter(|x| !x.is_null()).count())) as u64;
+    let scene = u64::from(s["sceneContact"] == true);
+    let continuous = u64::from(s["continuous"] == true);
+    let paired = u64::from(s["selfContact"] == true);
+    let contacts = integer(s, "contactBudget", 64, 1, SAFE_MAX_COUNT)? as u64;
+    let steps_u = steps as u64;
+    let iterations_u = iterations as u64;
+    let work = 68_000u64
+        .saturating_add(contacts.saturating_sub(128).saturating_mul(3200))
+        .saturating_add(n.saturating_mul(4800))
+        .saturating_add(triangles.saturating_mul(1950))
+        .saturating_add(
+            steps_u.saturating_mul(iterations_u).saturating_mul(
+                (m.links.len() as u64)
+                    .saturating_mul(520)
+                    .saturating_add((m.hinges.len() as u64).saturating_mul(770))
+                    .saturating_add(seams.saturating_mul(500)),
+            ),
+        )
+        .saturating_add(
+            steps_u.saturating_mul(
+                n.saturating_mul(
+                    1300u64
+                        .saturating_add(obstacles.saturating_mul(640 + continuous * 1400))
+                        .saturating_add(scene * 850),
+                )
+                .saturating_add(
+                    continuous
+                        .saturating_mul(obstacles)
+                        .saturating_mul(n * 170 + triangles * 1380),
+                )
+                .saturating_add(paired.saturating_mul(n).saturating_mul(triangles).saturating_mul(780)),
             ),
         );
+    let casts = steps_u.saturating_mul(n).saturating_mul(scene);
+    if work > SAFE_MAX_U32 as u64 {
+        return problem(
+            "solver",
+            format!("work {work} exceeds safe integer budget {SAFE_MAX_U32}"),
+        );
     }
-    if casts > 128 {
+    if casts > SAFE_MAX_U32 as u64 {
         return problem(
             "solver.sceneContact",
-            format!("{casts} scene casts exceed 128. Reduce substeps or resolution"),
+            format!("{casts} scene casts exceed safe integer budget {SAFE_MAX_U32}"),
         );
     }
     let active = s["active"] != false;
@@ -1821,10 +1859,30 @@ fn cook_records(
             let map = value.as_object_mut().unwrap();
             if id == "Render" {
                 map.remove("mapB");
+                map.remove("indices");
             }
             for (field, limit) in object(&controls[&key], &key)? {
+                let target_len = limit.as_u64().unwrap() as usize;
                 if let Some(list) = map.get_mut(field).and_then(Value::as_array_mut) {
-                    list.truncate(limit.as_u64().unwrap() as usize);
+                    let filler = match (id, field.as_str()) {
+                        ("Surface", "rest") | ("Anchors", "local") => json!([0.0, 0.0, 0.0]),
+                        ("Anchors", "normal") => json!([0.0, 0.0, 1.0]),
+                        ("Surface", "uv") | ("Render", "uv") => json!([0.0, 0.0]),
+                        ("Surface", "directions") | ("Textile", "grain") => json!([1.0, 0.0]),
+                        ("Textile", "fabric")
+                        | ("Textile", "compliance")
+                        | ("Render", "mapA")
+                        | ("Anchors", "params") => json!([0.0, 0.0, 0.0, 0.0]),
+                        ("Anchors", "targets") => Value::Null,
+                        ("Anchors", "auto") => json!(false),
+                        ("Textile", "mass")
+                        | ("Textile", "bend")
+                        | ("Anchors", "weight")
+                        | ("Stitches", "compliance")
+                        | ("Stitches", "load") => json!(0.0),
+                        _ => json!(0),
+                    };
+                    list.resize(target_len, filler);
                 }
             }
             records[key] = value;
@@ -2002,7 +2060,7 @@ pub fn describe_cloth() -> ResultOf<Value> {
         "patternDefaults":patterns,
         "shapeControls":{
             "size":{"width":[0.08,10],"height":[0.08,10]},
-            "grid":{"columns":[1,47],"rows":[1,47],"note":"The net keeps a fixed topology. The sail uses columns per side. Capacity checks apply after generation."},
+            "grid":{"columns":[1,SAFE_MAX_COUNT],"rows":[1,SAFE_MAX_COUNT],"note":"The net keeps a fixed topology. The sail uses columns per side."},
             "sail":{"camber":[-2,2],"tension":[0,1],"breakLoad":[0,50000],"duration":[1,65535]},
             "curtain":{"folds":[1,24],"depth":[0,2]},
             "cape":{"flare":[0,6],"trail":[-2,2]}
@@ -2013,8 +2071,8 @@ pub fn describe_cloth() -> ResultOf<Value> {
              "ids":["port","hem","starboard"],"groups":{"rail":["port","starboard"]}},
         "materialRanges":limits,"materials":parse_json(PRESETS_JSON.as_bytes(),"materials")?,
         "units":{"distance":"m","density":"kg/m²","loads":"N","speed":"m/s","grain":"degrees","compliance":"m/N","tick":"1/60 s"},
-        "limits":{"vertices":96,"triangles":160,"edges":256,"bends":224,"seamChains":32,"stitches":64,"attachments":16,"maps":64,
-            "renderVertices":512,"renderTriangles":768,"work":3850000,"contactsPerPanel":256,"sceneCasts":128,"documentBytes":MAX_SOURCE,
+        "limits":{"vertices":SAFE_MAX_COUNT,"triangles":SAFE_MAX_COUNT,"edges":SAFE_MAX_COUNT,"bends":SAFE_MAX_COUNT,"seamChains":SAFE_MAX_COUNT,"stitches":SAFE_MAX_COUNT,"attachments":SAFE_MAX_COUNT,"maps":SAFE_MAX_COUNT,
+            "renderVertices":SAFE_MAX_COUNT,"renderTriangles":SAFE_MAX_COUNT,"work":SAFE_MAX_U32,"contactsPerPanel":SAFE_MAX_COUNT,"sceneCasts":SAFE_MAX_U32,"documentBytes":MAX_SOURCE,
             "mini":{"vertices":16,"triangles":24,"edges":40,"bends":36,"stitches":8,
               "attachments":4,"renderVertices":64,"renderTriangles":64}},
         "workflow":["Call cloth.create with a preset. Keep the source product as a project document.",
@@ -2037,7 +2095,7 @@ pub fn cook_tool(method: &str, args: &Value) -> ResultOf<(Value, Vec<CookProduct
     }
     let doc = cook_document(method, args)?;
     if encoded(&doc)?.len() > MAX_SOURCE {
-        return problem("source", "document exceeds 512 KiB");
+        return problem("source", "document exceeds maximum size");
     }
     let controls = parse_json(CONTROLS_JSON.as_bytes(), "controls")?;
     let p = build_pattern(&doc, &controls)?;

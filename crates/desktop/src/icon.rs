@@ -45,7 +45,7 @@ pub fn choose(bundle: &Bundle) -> Chosen {
     if bundle.has(FILE) {
         match bundle.read(FILE).and_then(|png| decode(&png).map(|d| (png, d))) {
             Ok((png, (width, height, rgba))) => return Chosen { png, source: "game", width, height, rgba },
-            Err(reason) => eprintln!("icon: {reason}. Using the default icon."),
+            Err(reason) => render::journal::say(&format!("icon: {reason}. Using the default icon.")),
         }
     }
     let (width, height, rgba) = decode(SEAL).expect("built-in icon");

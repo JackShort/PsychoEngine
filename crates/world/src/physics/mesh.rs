@@ -9,6 +9,8 @@ pub(super) use tree::{MeshTree, slab};
 
 #[derive(Clone, Debug)]
 pub(super) struct SharedBody(Arc<Definition>);
+#[allow(dead_code)]
+pub(super) struct Identity(std::sync::Weak<Definition>);
 #[derive(Debug)]
 struct Definition {
     body: Body,
@@ -41,6 +43,16 @@ impl SharedBody {
             moments,
             orientation,
         })))
+    }
+    /// Names this definition for as long as the name is held, without keeping
+    /// its geometry. Definitions never change, so one name means one shape.
+    #[allow(dead_code)]
+    pub fn identity(&self) -> Identity {
+        Identity(Arc::downgrade(&self.0))
+    }
+    #[allow(dead_code)]
+    pub fn is(&self, known: &Identity) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), known.0.as_ptr())
     }
     pub fn hull(&self) -> Option<&convex::Hull> {
         self.0.hull.as_deref()

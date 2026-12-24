@@ -15,7 +15,8 @@ fn edges_are_opt_in_and_addressable_per_named_material() {
     assert_eq!(maps::edge(&settings, "strap").unwrap(), 1024);
     assert_eq!(maps::edge(&settings, "other").unwrap(), 1024);
     assert_eq!(maps::edge(&json!({"textureEdge":4096}), "stone").unwrap(), 4096);
-    for n in [256, 500, 960, 1536, 8192] {
+    assert_eq!(maps::edge(&json!({"textureEdge":8192}), "stone").unwrap(), 8192);
+    for n in [256, 500, 960, 1536, 16384] {
         assert!(maps::edge(&json!({"textureEdge":n}), "stone").is_err());
     }
     assert!(maps::edge(&json!({"materials":{"skin":{"textureEdge":"1K"}}}), "skin").is_err());
@@ -169,8 +170,9 @@ fn virtual_pair_keeps_legacy_packets_and_cuts_bordered_tiles() {
     assert_eq!(report["virtualTexture"]["layers"][0]["edge"], 1024);
     assert_eq!(report["textureDetail"]["layers"][0]["virtual"], true);
     assert_eq!(report["textureDetail"]["gpuBytes"], 0);
-    // A cutout keeps the whole-pyramid path.
-    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    // Alpha-blended materials also stream through the virtual tile cache at 4096/8192.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), Some(4096));
+    assert_eq!(surfaces::virtual_edge(&json!({}), 8192, 8192, material::ALPHA | material::MODEL), Some(8192));
     assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 3000, 0), Some(2048));
     assert_eq!(surfaces::virtual_edge(&json!({}), 2048, 4096, 0), None);
     assert_eq!(surfaces::virtual_edge(&json!({"virtual":true}), 2048, 4096, 0), Some(2048));
@@ -333,7 +335,8 @@ fn virtual_cutouts_keep_their_covered_area_and_emissive_maps_follow_their_colour
     let emissive = material::tiled::stream_pages(&source.maps[1]).unwrap();
     let flags = material::parse(&source.maps[1]).unwrap()[0].flags;
     assert_eq!(material::tiled::check_pages(&emissive, flags).unwrap(), Some(2048));
-    // A blended material keeps the whole-pyramid path.
-    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    // Both alpha-blended and cutout materials stream virtual tiles at 4096 and 8192.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), Some(4096));
+    assert_eq!(surfaces::virtual_edge(&json!({}), 8192, 8192, material::ALPHA | material::MODEL), Some(8192));
     assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::CUTOUT | material::MODEL), Some(4096));
 }

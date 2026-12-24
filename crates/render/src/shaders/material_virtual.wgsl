@@ -129,11 +129,11 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
     }
     let g=f.decal_grid[level];
-    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
-    let first=f.decal.y+(cell>>8u);
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     var code=0u;
-    for(var k=0u;k<(cell&255u);k++){
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
         let form=decal_row(row+16u);
         if form.w<=0.{continue;}
@@ -152,7 +152,7 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         let at=u32(max(lod,0.));
         let count=(info.y/128u)>>at;
         let tile=min(vec2u(sat2(q.xz*.5+.5)*f32(count)),vec2u(count-1u));
-        code=((slot+1u)<<24u)|(at<<20u)|(tile.y<<10u)|tile.x;
+        code=((slot+1u)<<20u)|(at<<16u)|(tile.y<<8u)|tile.x;
     }
     return code;
 }
@@ -168,7 +168,7 @@ fn virtual_tile(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f)->u32{
     let level=u32(max(lod,0.));
     let count=(info.y/128u)>>level;
     let tile=min(vec2u(fract(uv)*f32(count)),vec2u(count-1u));
-    return ((slot+1u)<<24u)|(level<<20u)|(tile.y<<10u)|tile.x;
+    return ((slot+1u)<<20u)|(level<<16u)|(tile.y<<8u)|tile.x;
 }
 // An isotropic footprint, as `baked` reads with one.
 fn virtual_round(slot:u32,uv:vec2f,span:f32)->u32{ return virtual_tile(slot,uv,vec2f(span,0.),vec2f(0.,span)); }
@@ -183,7 +183,6 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
     let p=v.p.xz;
     let footprint=max(length(dx.xz),length(dy.xz));
     var code=0u;
-    /*OE_LAND_TILE*/
     if role==1u&&layer.z>0u{ code=virtual_round(layer.z-1u,vec2f(p.y,-p.x)*scale.z,footprint*scale.z); }
     if role==2u&&layer.y>0u{ code=virtual_round(layer.y-1u,p*scale.y,footprint*scale.y); }
     if role==3u{
@@ -220,14 +219,15 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     let far=role==1u||role==2u;
     let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
     if role==3u{
-        let glow=virtual_round(v.props.w&255u,v.uv,span);
+        let glow=virtual_round(varying_glow_slot(v.props),v.uv,span);
         if glow!=0u{ return glow; }
     }
     // Virtual-tiled secondary layers: when the slot has a layered second
-    // material (`relief_link(slot) >> 16`) with 4K virtual tiles, emit tile
+    // material (`relief_link(slot).x >> 16`) with 4K/8K virtual tiles, emit tile
     // feedback on alternating pixels (`role == 2` parallax-shifted, `role == 3`
     // unshifted) so secondary layers stream seamlessly alongside the primary.
-    let second=(relief_link(slot)>>16u)&255u;
+    let rlink=relief_link(slot);
+    let second=select(rlink.x>>16u,0u,(rlink.y&0x80000000u)!=0u);
     if second>0u&&(role==2u||role==3u){
         let sec_tile=virtual_tile(second-1u,uv,ds,dt);
         if sec_tile!=0u{ return sec_tile; }

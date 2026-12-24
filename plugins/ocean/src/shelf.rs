@@ -2,7 +2,7 @@
 //! Evaluates 8-step optical-path shoaling and parabolic rock caps directly
 //! against `world::Terrain` without GPU readback.
 
-use crate::waves::{self, Modes, Sample, Sea, bearing, sqrt_f32};
+use crate::waves::{self, Modes, Row, Sample, bearing, sqrt_f32};
 use world::Terrain;
 
 #[inline]
@@ -15,11 +15,17 @@ fn terrain_bed(terrain: &Terrain, level: f32, x: f32, z: f32) -> f32 {
     terrain.ground(x, z).unwrap_or(level - 10_000.0)
 }
 
-fn floor(packet: &Sea, terrain: &Terrain, p: [f32; 2]) -> f32 {
+fn floor(packet: &[Row], terrain: &Terrain, p: [f32; 2]) -> f32 {
     let level = packet[0][0];
     let mut y = terrain_bed(terrain, level, p[0], p[1]);
-    let rock_count = (packet[5][2] as usize).min(8);
-    for rock in &packet[30..30 + rock_count] {
+    let rock_count = packet[5][2] as usize;
+    let rock_off = if packet.len() > 6 {
+        packet[6][2] as usize
+    } else {
+        30
+    };
+    let end = rock_off.saturating_add(rock_count).min(packet.len());
+    for rock in &packet[rock_off..end] {
         let dx = p[0] - rock[0];
         let dz = p[1] - rock[1];
         let radius = rock[2].max(0.12);
@@ -32,7 +38,7 @@ fn floor(packet: &Sea, terrain: &Terrain, p: [f32; 2]) -> f32 {
     y
 }
 
-pub fn contact(sea: &Sea, basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (Sample, f32, bool) {
+pub fn contact(sea: &[Row], basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (Sample, f32, bool) {
     let level = sea[0][0];
     let shelf = sea[4][1] as u32 & 256 != 0;
     let outside = (x + 0.25).abs().max((z + 0.25).abs());
@@ -99,7 +105,7 @@ pub fn contact(sea: &Sea, basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (
 /// `contact` for a point of known height. Below a landscape with holes the open
 /// sea goes on under land that is more than a beach, where surface_draw.wgsl
 /// draws it as well.
-pub fn contact_at(sea: &Sea, basis: &Modes, terrain: &Terrain, p: [f32; 3]) -> (Sample, f32, bool) {
+pub fn contact_at(sea: &[Row], basis: &Modes, terrain: &Terrain, p: [f32; 3]) -> (Sample, f32, bool) {
     let found = contact(sea, basis, terrain, p[0], p[2]);
     let level = sea[0][0];
     if found.2 || level - found.1 >= -0.5 || !terrain.under(p.into(), 0.0) {

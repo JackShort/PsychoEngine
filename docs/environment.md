@@ -11,7 +11,7 @@ const sky = {
 
 Set this object as `environment.sky` in a project edit. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/programs/witchlight.psy). Its second level rotates the same imported environment, shifts its color and reduces its energy.
 
-The ground itself is described in [Terrain with levels of detail](terrain.md).
+Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`).
 
 ## Cooking and inspection
 

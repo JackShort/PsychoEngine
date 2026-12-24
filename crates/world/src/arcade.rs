@@ -180,6 +180,9 @@ pub struct Play{
 }
 impl Play {
     pub fn validate(&self)->Result<()>{
+        self.validate_with_budgets(&crate::ResolvedBudgets::default())
+    }
+    pub fn validate_with_budgets(&self,budgets:&crate::ResolvedBudgets)->Result<()>{
         self.physics.validate()?;
         if let Some(cfg)=&self.navigation{cfg.validate()?}
         crate::audio::validate_play(self)?;
@@ -188,11 +191,18 @@ impl Play {
         if let Some(npc)=&self.npc{npc.validate()?}
         if let Some(net)=&self.network{net.validate()?}
         crate::params::validate_specs(&self.params,&self.triggers)?;
-        if !self.state.is_null(){crate::state_size::check("play.state",&self.state,32)?}
+        let unconstrained=budgets.simulation.is_unconstrained();
+        if !self.state.is_null(){crate::state_size::check_for_budgets("play.state",&self.state,32,budgets)?}
         for (k,v) in [("ui",&self.ui),("controls",&self.controls)]{
-            if !v.is_null()&&(!v.is_object()||v.to_string().len()>32*1024){return Err(format!("play.{k} must be an object up to 32 KiB"))}
+            if !v.is_null(){
+                if !v.is_object(){return Err(format!("play.{k} must be an object"))}
+                if !unconstrained{
+                    let kib=32usize.saturating_mul(budgets.simulation.vm_scale() as usize);
+                    if v.to_string().len()>kib.saturating_mul(1024){return Err(format!("play.{k} must be an object up to {kib} KiB"))}
+                }
+            }
         }
-        if !self.audio.is_null(){crate::state_size::check_audio(&self.audio)?}
+        if !self.audio.is_null(){crate::state_size::check_audio_for_budgets(&self.audio,budgets)?}
         Ok(())
     }
 }
@@ -620,8 +630,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub seat_controls:BTreeMap<u8,BTreeMap<String,i16>>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
-    pub poses:BTreeMap<String,Presentation>,
-    pub previous:BTreeMap<String,Presentation>,
+    pub poses:crate::Shared<Presentation>,
+    pub previous:crate::Shared<Presentation>,
     /// Parent-relative local transforms for Scene Graph child entities (empty in v1).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub locals:BTreeMap<String,Transform>,
@@ -987,6 +997,7 @@ impl Arcade{
             }
         }
         let previous_render_targets=render_targets.clone();
+        let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
@@ -1114,6 +1125,7 @@ impl Arcade{
         });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
+        use crate::particles::Scale;
         for spec in &stage.emitters{
             let local=spec.config.space==crate::particles::Space::Local;
             let member=spec.mount_actor.as_ref().is_none_or(|id|{
@@ -1121,11 +1133,12 @@ impl Arcade{
             });
             if local{
                 let pose=spec.mount_actor.as_ref().filter(|_|spec.direct).and_then(|id|self.poses.get(id));
-                let rate=pose.and_then(|p|p.emitter.as_ref()).map_or(spec.base_rate,|e|e.rate);
-                self.emission.local(&spec.id,tick,member.then_some(rate),spec.base_rate,&spec.config);
+                let (rate,scale)=pose.and_then(|p|p.emitter.as_ref())
+                    .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
+                self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config);
                 continue
             }
-            let (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
+            let (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
                 if member && let Some(pose)=self.poses.get(actor_id){
                     let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
                     let prev=self.previous.get(actor_id).unwrap_or(pose);
@@ -1146,10 +1159,10 @@ impl Arcade{
                         let (pp,pr)=decompose_pos_rot(prev_m);
                         (cp,cr,pp,pr)
                     };
-                    let (rate,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
-                        (em.rate,hex_to_linear(&em.color))
+                    let (rate,scale,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
+                        (em.rate,Scale{size:em.size,speed:em.speed},hex_to_linear(&em.color))
                     }else{
-                        (spec.base_rate,spec.base_linear_color)
+                        (spec.base_rate,Scale::default(),spec.base_linear_color)
                     };
                     let color=[
                         base_lin[0]*pose.tint[0]*pose.emission,
@@ -1157,15 +1170,15 @@ impl Arcade{
                         base_lin[2]*pose.tint[2]*pose.emission,
                     ];
                     let opacity=(spec.config.opacity*pose.opacity).clamp(0.,1.);
-                    (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)
+                    (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)
                 }else{
                     let (last_pos,last_rot)=self.emitter_trails.get(&spec.id)
                         .and_then(|t|t.samples.last())
                         .map_or((spec.static_pos,spec.static_rot),|s|(s.position,s.rotation));
-                    (last_pos,last_rot,last_pos,last_rot,0.,spec.base_linear_color,spec.config.opacity,false)
+                    (last_pos,last_rot,last_pos,last_rot,0.,Scale::default(),spec.base_linear_color,spec.config.opacity,false)
                 }
             }else{
-                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,spec.base_linear_color,spec.config.opacity,true)
+                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,Scale::default(),spec.base_linear_color,spec.config.opacity,true)
             };
             // The trail is gameplay state and stops while its actor is hidden. A hidden emitter
             // keeps emitting, and a destroyed one takes its particles along, so the renderer
@@ -1173,9 +1186,9 @@ impl Arcade{
             let trail=self.emitter_trails.entry(spec.id.clone()).or_default();
             let emitting=trail.samples.first().is_some_and(|s|s.births<trail.total_births);
             if member&&!visible&&rate>0.||!member&&emitting{self.emission.split(&spec.id,trail)}
-            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,visible,&spec.config);
+            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible,&spec.config);
             self.emission.world(&spec.id,member.then_some(|trail:&mut crate::particles::EmitterTrail|{
-                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,true,&spec.config)
+                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,true,&spec.config)
             }));
         }
         self.emission.recorded(tick);
@@ -1242,10 +1255,16 @@ impl Arcade{
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
         let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
+        let mut poses=crate::shared::Along::new(&self.poses);
+        let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
+        let mut bodies=self.physics.bodies().peekable();
         for (key,spec) in &stage.actors{
-            if !self.poses.contains_key(key){continue}
-            if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
-            if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
+            if spec.receive==Some(false)||poses.get(key).is_none(){continue}
+            if members.as_mut().is_some_and(|m|m.get(key).is_none()){continue}
+            if spec.receive.is_none(){
+                while bodies.next_if(|(id,..)|*id<key.as_str()).is_some(){}
+                if bodies.peek().is_some_and(|(id,b,_)|id==key&&b.kind==BodyKind::Static){continue}
+            }
             receiving+=1;
             if sdk_managed{continue}
             if projection.is_some_and(|v|!v.includes(key)){continue}
@@ -1271,16 +1290,15 @@ impl Arcade{
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
         let recv_limit=stage.budgets.simulation.receiving_actors;
-        if contacts.len()>1024{
-            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit 1024 (filter layers)",contacts.len()))
-        }
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
         }
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
-            "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
+            "contacts":contacts,"hits":null,"state":null,"input":held,"pressed":pressed,"released":released});
         if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
+        frame["hits"]=self.hits.clone();
+        frame["state"]=self.state.clone();
         frame["actors"]=Value::Object(actors);
         let joints=self.physics.named_joints();
         if !joints.is_empty(){frame["joints"]=json!(joints)}
@@ -1819,11 +1837,13 @@ impl Arcade{
     }
     /// Interpolated render-to-texture cameras for a display frame `alpha` of the
     /// way from the previous tick.
-    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{
+    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{self.render_targets_across(alpha,false)}
+    /// With `moved` as in `seat_views_across`.
+    pub fn render_targets_across(&self,alpha:f32,moved:bool)->BTreeMap<String,RenderTargetState>{
         let alpha=alpha.clamp(0.,1.);
         self.render_targets.iter().map(|(id,cur)|{
             let state=match self.previous_render_targets.get(id){
-                Some(prev)=>cur.interpolated(prev,alpha),
+                Some(prev)=>RenderTargetState{cut:cur.cut&&(!moved||seats::leaped([prev.eye,prev.target],[cur.eye,cur.target])),..cur.clone()}.interpolated(prev,alpha),
                 None=>RenderTargetState{cut:true,..cur.clone()},
             };
             (id.clone(),state)
@@ -1911,14 +1931,17 @@ impl State{
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
-        let data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
+        let mut data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
             crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
         }else{rules.frame_with_scale(&view,vm_scale)?};
         temp.measure(2);
         if locks.has("physics")&&!locks.has("scripts"){
             game.physics.consume_paused_contacts();
         }
+        // Reading a value from a value builds all of it again, so these two move.
+        let [state,ui]=["state","ui"].map(|k|data.get_mut(k).map(Value::take).filter(|v|!v.is_null()));
         let mut changes:Changes=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        (changes.state,changes.ui)=(state,ui);
         for (k,v) in std::mem::take(&mut changes.params){
             game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
         }
@@ -1931,11 +1954,15 @@ impl State{
             step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
         }
         if let Some(state)=changes.state.take(){
-            crate::state_size::check("state",&state,64)?;
+            crate::state_size::check_for_budgets("state",&state,64,&stage.budgets)?;
             game.state=state;
         }
         if let Some(ui)=changes.ui.take(){
-            if !ui.is_object()||ui.to_string().len()>32768{return Err("ui must be an object up to 32 KiB".into())}
+            if !ui.is_object(){return Err("ui must be an object".into())}
+            if !stage.budgets.simulation.is_unconstrained(){
+                let kib=32usize.saturating_mul(stage.budgets.simulation.vm_scale() as usize);
+                if ui.to_string().len()>kib.saturating_mul(1024){return Err(format!("ui must be an object up to {kib} KiB"))}
+            }
             game.ui=ui;
         }
         // Immediate mode: each step replaces the set. Stored as returned and never read here.
@@ -1983,15 +2010,20 @@ impl State{
                 entry.snap|=batch.snap;
             }
         }
+        let unconstrained=stage.budgets.simulation.is_unconstrained();
+        let scale=stage.budgets.simulation.vm_scale() as usize;
+        let query_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{64usize.saturating_mul(scale)};
         let change_limit=stage.budgets.simulation.actor_changes;
-        if changes.queries.len()>64{
-            return Err(format!("simulation.queries budget exceeded: observed {}, limit 64",changes.queries.len()))
+        if changes.queries.len()>query_limit{
+            return Err(format!("simulation.queries budget exceeded: observed {}, limit {query_limit}",changes.queries.len()))
         }
         if changes.actors.len()>change_limit{
             return Err(format!("simulation.actorChanges budget exceeded: observed {} distinct actors, limit {change_limit} (raise game.budgets.simulation.actorChanges)",changes.actors.len()))
         }
         game.telemetry.record_changes(changes.actors.len());
-        if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
+        let joint_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{256usize.saturating_mul(scale)};
+        if changes.joints.len()>joint_limit{return Err(format!("tick budget is {joint_limit} joint changes"))}
+        let hit_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{512usize.saturating_mul(scale)};
         let mut hits=serde_json::Map::new();
         let mut results=0;
         let cache=crate::physics::FrameQueries::default();
@@ -2038,7 +2070,7 @@ impl State{
                     .map_err(|e|format!("queries.{key}: {e}"))?;
                 results+=list.len();json!(list)
             };
-            if results>512{return Err("more than 512 hits in a single tick".into())}
+            if results>hit_limit{return Err(format!("more than {hit_limit} hits in a single tick"))}
             hits.insert(key,value);
         }
         game.hits=Value::Object(hits);
@@ -2087,8 +2119,10 @@ impl State{
         }
         if !game.physics.is_empty()&&!locks.has("physics"){
             game.step_bodies(stage,tick,&locks)?;
+            let mut targets=game.poses.iter_mut().peekable();
             for(id,body)in game.physics.poses(){
-                let Some(target)=game.poses.get_mut(id)else{
+                while targets.next_if(|(key,_)|key.as_str()<id).is_some(){}
+                let Some((_,target))=targets.next_if(|(key,_)|*key==id)else{
                     if game.physics.cell_owner(id).is_some(){continue}
                     return Err("missing actor in physics step".into())
                 };
@@ -2144,6 +2178,8 @@ impl State{
 #[cfg(test)]
 mod freeze_tests;
 #[cfg(test)]
+mod contact_tests;
+#[cfg(test)]
 mod tests{
  use super::*;
  fn start(src:&str)->Run{
@@ -2170,6 +2206,18 @@ mod tests{
     let half=moved.sample(&rest,0.5);
     assert!((half.translation[0]-13.2).abs()<1e-5);
     assert_eq!(half.rotation,q);
+ }
+ #[test]fn a_tick_shares_the_poses_it_came_from(){
+    let mut r=start("return {step(f){return {actors:{mover:{translation:[f.tick,0,0]}}}}}");
+    r.advance(3).unwrap();
+    let before=r.state.clone();
+    r.advance(1).unwrap();
+    let (old,new)=(before.play.as_ref().unwrap(),r.state.play.as_ref().unwrap());
+    // The last tick's poses are the previous ones now, without a copy of either.
+    assert!(std::ptr::eq(&*new.previous,&*old.poses));
+    assert_eq!((old.poses["mover"].translation[0],new.poses["mover"].translation[0]),(3.,4.));
+    let text=serde_json::to_string(new).unwrap();
+    assert_eq!(serde_json::from_str::<Arcade>(&text).unwrap(),*new);
  }
  #[test]fn scripted_movement_and_replay(){
     let mut r=start(r#"
@@ -2227,6 +2275,12 @@ mod tests{
     // The fingerprint still finds a changed value.
     let mut damaged=rewritten(&written);damaged.inputs[0].input["right"]=json!(0.9999);
     assert_eq!(desktop.restore(&damaged),Err("recording_mismatch".into()));
+    // A recording of an older engine says so, whichever removed field comes first.
+    for field in ["groups","target","append"]{
+        let mut v=json!(written);v["inputs"][0][field]=Value::Null;
+        let error=serde_json::from_value::<Recording>(v).unwrap_err().to_string();
+        assert!(error.starts_with("incompatible_recording")&&error.contains("Record it again"),"{error}");
+    }
     // Sending the same command again is not a conflict because of its spelling.
     assert_eq!(old.issue(Command{input:json!({"right":1,"uiEvents":[{"kind":"set","at":2.0}]}),..input(1,"axes-1",1.)}),Ok(1));
  }
@@ -2733,22 +2787,22 @@ mod tests{
     r.seek(0).unwrap();r.advance(8).unwrap();assert_eq!(r.state.digest(),end);
     r.restore(&saved).unwrap();r.advance(2).unwrap();assert_eq!(r.state.digest(),end);
 
-    // Ring eviction past MAX_RUNTIME_DECALS (256) evicts oldest deterministically.
+    // Ring eviction past MAX_RUNTIME_DECALS (2048) evicts oldest deterministically.
     let mut ring=start(r#"return {step(f){
         const batch=[]
-        for(let i=0;i<30;i++){batch.push({translation:[f.tick,0,i],size:[1,1,1]})}
+        for(let i=0;i<64;i++){batch.push({translation:[f.tick,0,i],size:[1,1,1]})}
         return {decals:{spawn:batch}}
     }}"#);
-    ring.advance(9).unwrap(); // 270 spawned -> 256 retained, oldest 14 (_d0.._d13) evicted!
+    ring.advance(33).unwrap(); // 2112 spawned -> 2048 retained, oldest 64 (_d0.._d63) evicted!
     let dec=&ring.state.play.as_ref().unwrap().decals;
     assert_eq!(dec.items.len(),MAX_RUNTIME_DECALS);
-    assert_eq!(dec.serial,270);
+    assert_eq!(dec.serial,2112);
     assert!(!dec.items.contains_key("_d0"));
-    assert!(!dec.items.contains_key("_d13"));
-    assert!(dec.items.contains_key("_d14"));
-    assert!(dec.items.contains_key("_d269"));
+    assert!(!dec.items.contains_key("_d63"));
+    assert!(dec.items.contains_key("_d64"));
+    assert!(dec.items.contains_key("_d2111"));
     let ring_digest=ring.state.digest();
-    ring.seek(0).unwrap();ring.advance(9).unwrap();
+    ring.seek(0).unwrap();ring.advance(33).unwrap();
     assert_eq!(ring.state.digest(),ring_digest);
 
     // Atomic validation errors.
@@ -2834,5 +2888,122 @@ mod tests{
         let mut bad_r=Run::new(&bad_p,&cook_rules(bad_src).unwrap(),42,0).unwrap();
         assert!(bad_r.advance(1).is_err(),"expected error for {bad_src}");
     }
+ }
+ #[test]fn unconstrained_lifts_arcade_caps_while_web_profile_enforces_guardrails(){
+    // 1. Play::validate accepts >32 KiB play.state/ui/controls/audio by default; web profile enforces them.
+    let big_play=Play{
+        state:json!({"blob":"a".repeat(40*1024)}),
+        ui:json!({"blob":"b".repeat(40*1024)}),
+        controls:json!({"blob":"c".repeat(40*1024)}),
+        audio:json!({"music":{"preset":"d".repeat(40*1024)}}),
+        ..Default::default()
+    };
+    big_play.validate().unwrap();
+    let web_budgets=crate::ResolvedBudgets::web();
+    assert!(big_play.validate_with_budgets(&web_budgets).unwrap_err().contains("up to 32 KiB"));
+    let non_obj_play=Play{state:json!([]),..Default::default()};
+    assert!(non_obj_play.validate().is_err());
+
+    let web_cfg=||Some(crate::Budgets{profile:Some("web".into()),..Default::default()});
+
+    // 2. Runtime state (>64 KiB) and ui (>32 KiB) succeed when unconstrained and fail on web profile.
+    let state_ui_src=r#"return {step(){return {state:{blob:"x".repeat(80000)},ui:{blob:"y".repeat(40000)}}}}"#;
+    let mut r_unconstrained=start(state_ui_src);
+    r_unconstrained.step().unwrap();
+    assert_eq!(r_unconstrained.state.play.as_ref().unwrap().state["blob"].as_str().unwrap().len(),80000);
+    assert_eq!(r_unconstrained.state.play.as_ref().unwrap().ui["blob"].as_str().unwrap().len(),40000);
+
+    for (src,expect) in [
+        (r#"return {step(){return {state:{blob:"x".repeat(80000)}}}}"#,"up to 64 KiB"),
+        (r#"return {step(){return {ui:{blob:"y".repeat(40000)}}}}"#,"ui must be an object up to 32 KiB"),
+    ]{
+        let mut p=fixtures::example();
+        p.game.budgets=web_cfg();
+        p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"mover","name":"Actor","components":{"Driver":{}}}
+        ]})).unwrap();
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        let mut r=Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap();
+        let err=r.step().unwrap_err();
+        assert!(err.contains(expect),"{err}");
+    }
+
+    // 3. >1024 contacts in a tick (47 coincident dynamic sensors = 1,081 pairs).
+    let contact_project=|budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let mut entities=vec![json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}})];
+        for i in 0..47{
+            entities.push(json!({"id":format!("s{i}"),"name":"Sensor","components":{
+                "Transform":{"translation":[0,2,0]},
+                "Body":{"kind":"dynamic","sensor":true,"terrain":false,"shape":{"type":"sphere","radius":1}}
+            }}));
+        }
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        let src="return {step(f){return {state:{count:f.contacts.length}}}}";
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+    };
+    let mut rc_ok=contact_project(None);
+    rc_ok.advance(2).unwrap();
+    assert_eq!(rc_ok.state.play.as_ref().unwrap().state["count"],1081);
+    let mut rc_web=contact_project(web_cfg());
+    rc_web.advance(2).unwrap();
+    assert_eq!(rc_web.state.play.as_ref().unwrap().state["count"],1081);
+
+    // 4. >256 joint changes in a tick (270 named rope joints).
+    let joint_project=|budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        let joints=(0..270).map(|i|json!({"id":format!("j{i}"),"a":"mover","b":"anchor","kind":{"type":"rope","length":5}})).collect::<Vec<_>>();
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1,"joints":joints}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let body=|kind:&str|json!({"kind":kind,"terrain":false,"shape":{"type":"sphere","radius":0.25}});
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"mover","name":"Mover","components":{"Transform":{"translation":[1,2,0]},"Driver":{},"Body":body("dynamic")}},
+            {"id":"anchor","name":"Anchor","components":{"Transform":{"translation":[0,2,0]},"Body":body("static")}}
+        ]})).unwrap();
+        let src=r#"return {step(){const joints={};for(let i=0;i<270;i++)joints["j"+i]={length:6};return {joints}}}"#;
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+    };
+    joint_project(None).step().unwrap();
+    let jerr=joint_project(web_cfg()).step().unwrap_err();
+    assert!(jerr.contains("256 joint changes"),"{jerr}");
+
+    // 5. >64 queries and >512 hits in a tick (10 static sensors x 70 queries = 700 hits).
+    let query_project=|count:usize,budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let mut entities=vec![json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}})];
+        for i in 0..10{
+            entities.push(json!({"id":format!("t{i}"),"name":"Target","components":{
+                "Transform":{"translation":[0,1,0]},
+                "Body":{"kind":"static","sensor":true,"terrain":false,"shape":{"type":"sphere","radius":1}}
+            }}));
+        }
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        let src=format!(r#"return {{step(f){{const queries={{}};for(let i=0;i<{count};i++)queries["q"+i]={{type:"overlap",translation:[0,1,0],shape:{{type:"sphere",radius:1}},filter:{{sensors:true,terrain:false,limit:16}}}};return {{queries,state:{{prev:f.hits?Object.keys(f.hits).length:0}}}}}}}}"#);
+        p.scripts.insert(p.game.rules.clone(),src.clone());
+        Run::new(&p,&cook_rules(&src).unwrap(),119,0).unwrap()
+    };
+    let mut rq_ok=query_project(70,None);
+    rq_ok.advance(2).unwrap();
+    assert_eq!(rq_ok.state.play.as_ref().unwrap().state["prev"],70);
+    let qerr=query_project(65,web_cfg()).step().unwrap_err();
+    assert!(qerr.contains("simulation.queries")&&qerr.contains("limit 64"),"{qerr}");
+    let herr=query_project(60,web_cfg()).step().unwrap_err();
+    assert!(herr.contains("512 hits"),"{herr}");
  }
 }

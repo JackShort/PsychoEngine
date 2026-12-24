@@ -1004,9 +1004,9 @@ impl Agents {
                 .collect::<BTreeSet<_>>();
             // A round body under way is steered around like a peer. Once it
             // rests, it blocks cells and the planner routes around it.
-            for (id, _) in physics.poses() {
-                if !goals.contains_key(id)
-                    && let Some(other) = Mover::other(mesh, physics, id)
+            for (id, body, pose) in physics.bodies() {
+                if let Some(other) = Mover::other(mesh, id, body, pose)
+                    && !goals.contains_key(id)
                 {
                     if other.velocity.length_squared() > 0.0025 {
                         mobile.insert(other.id.clone());

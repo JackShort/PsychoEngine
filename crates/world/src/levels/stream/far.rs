@@ -172,7 +172,8 @@ fn collect_visual_tree(
     out: &mut Vec<VisualRef>,
     assets: &mut Map<String, AssetRef>,
 ) {
-    if !v.visible {
+    // Far cells cast no shadows, so a piece that is only a caster has nothing to draw.
+    if !v.visible || v.shadow_only {
         return;
     }
     let v_rot = safe_quat(v.rotation);
@@ -423,7 +424,7 @@ fn proxies_of(content: &Content, shown: impl Fn(usize) -> bool) -> (Vec<f32>, Ve
                 }
             };
             frames.push((at, rot));
-            let Some(v) = e.components.visual.as_ref().filter(|v| v.visible) else { continue };
+            let Some(v) = e.components.visual.as_ref().filter(|v| v.visible && !v.shadow_only) else { continue };
             let scale = Vec3::from_array(t.scale) * Vec3::from_array(v.scale);
             let centre = at + rot * Vec3::from_array(v.translation);
             let r = rot * Quat::from_array(v.rotation).normalize();
@@ -516,7 +517,9 @@ pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {
             let gz = base[1] * n - n / 2 + j * stride;
             heights.push(w.lattice(gx, gz, y));
             let c = [(gx + n / 2).div_euclid(n) as i32, y, (gz + n / 2).div_euclid(n) as i32];
-            let (turf, beach) = w.source(c).map_or((0x6a7f4a, 0xc8b48a), |(_, t)| (rgb(&t.turf), rgb(&t.beach)));
+            // Past the last cell the ground goes on as the game's own, as its height does.
+            let t = w.source(c).map_or_else(|| w.project.game.terrain(), |(_, t)| t);
+            let (turf, beach) = (rgb(&t.turf), rgb(&t.beach));
             let k = noise(gx, gz, 8, w.tiles.seed ^ 151);
             colors.push(if k > 0.82 { beach } else { turf });
         }

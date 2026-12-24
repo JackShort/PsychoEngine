@@ -280,6 +280,8 @@ impl Bridge {
                     | "script_run"
                     | "job.wait"
                     | "job_wait"
+                    | "terrain.inspect"
+                    | "terrain_inspect"
             ) {
                 let source = if matches!(op, "job.wait" | "job_wait") {
                     &value["result"]
@@ -298,6 +300,20 @@ impl Bridge {
                             }
                         }
                     }
+                }
+                if matches!(op, "terrain.inspect" | "terrain_inspect")
+                    && let Some(topo_path) = source.opt("topoPath")
+                    && topo_path.ends_with(".png")
+                    && let Ok(bytes) = std::fs::read(topo_path)
+                    && bytes.len() <= 2 * 1024 * 1024
+                {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    response["content"].as_array_mut().unwrap().push(json!({
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": b64
+                    }));
                 }
                 if self.supports_resource_links() {
                     let links = media_links(source);

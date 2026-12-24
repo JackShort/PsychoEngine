@@ -4,12 +4,12 @@
 //! and mirrors the GPU packet layout (`[Row; 256]`) so CPU gameplay/services and
 //! WebGPU presentation stay bit-consistent.
 
-use crate::schema::{BEGIN, CLOUD, REGION, STORM_ROWS, STRIDE, SURFACE};
+use crate::schema::{BEGIN, CLOUD, REGION, STRIDE, SURFACE};
 use glam::Vec3 as GVec3;
 
 pub type Row = [f32; 4];
 pub type Vec3 = [f32; 3];
-pub type Packet = [Row; STORM_ROWS];
+pub type Packet = Vec<Row>;
 
 #[inline]
 pub const fn key(s: &str) -> u32 {
@@ -25,8 +25,17 @@ pub const fn key(s: &str) -> u32 {
 }
 
 #[inline]
-pub const fn at(g: usize, j: usize) -> usize {
-    BEGIN[g] + STRIDE[g] * j
+pub fn group_begin(p: &[Row], g: usize) -> usize {
+    if p.len() > 6 && p[6][g] >= 12.0 {
+        p[6][g] as usize
+    } else {
+        BEGIN[g]
+    }
+}
+
+#[inline]
+pub fn at(p: &[Row], g: usize, j: usize) -> usize {
+    group_begin(p, g) + STRIDE[g] * j
 }
 
 #[inline]
@@ -35,8 +44,8 @@ pub const fn id_at(g: usize) -> usize {
 }
 
 #[inline]
-pub fn id(p: &Packet, g: usize, j: usize) -> u32 {
-    p[at(g, j)][id_at(g)] as u32
+pub fn id(p: &[Row], g: usize, j: usize) -> u32 {
+    p[at(p, g, j)][id_at(g)] as u32
 }
 
 #[inline]
@@ -162,8 +171,8 @@ pub fn box_distance(p: Vec3, r: Vec3) -> f32 {
     shortest(sub(r, p.map(f32::abs)))
 }
 
-pub fn weight(p: &Packet, b: usize, x: Vec3) -> f32 {
-    if b == BEGIN[REGION] {
+pub fn weight(p: &[Row], b: usize, x: Vec3) -> f32 {
+    if b == group_begin(p, REGION) {
         return 1.0;
     }
     let shape = p[b][1] as u32;
@@ -182,7 +191,7 @@ pub fn weight(p: &Packet, b: usize, x: Vec3) -> f32 {
     inward(d, p[b + 1][3])
 }
 
-pub fn flow(p: &Packet, b: usize, x: Vec3) -> Vec3 {
+pub fn flow(p: &[Row], b: usize, x: Vec3) -> Vec3 {
     let [_, radial, swirl, radius] = p[b + 6];
     if radial == 0.0 && swirl == 0.0 {
         return [0.0; 3];
@@ -223,7 +232,7 @@ pub fn gust(v: Vec3, turb: f32, scale_m: f32, period: f32, x: Vec3, time: f32, s
 
 /// Shape primitive shared by traversal and the projected field. Erosion depends
 /// on the feature seed, never its slot in the sorted cloud list.
-pub fn bank(p: &Packet, b: usize, x: Vec3, time: f32) -> (f32, f32) {
+pub fn bank(p: &[Row], b: usize, x: Vec3, time: f32) -> (f32, f32) {
     let c = p[b + 1];
     let e = p[b + 2];
     let d = sub(x, xyz(c));
@@ -327,7 +336,7 @@ impl crate::sim::AtmosphereState {
         let mut feature = self.seed() as f32;
         let vectors = !grid || (self.mask & 4) != 0;
         for j in 0..self.n[REGION] as usize {
-            let b = at(REGION, j);
+            let b = at(p, REGION, j);
             let t = weight(p, b, x);
             if t <= 0.0 {
                 continue;
@@ -373,7 +382,7 @@ impl crate::sim::AtmosphereState {
             a.wind = add(add(a.mean, a.gust), a.flow);
         }
         for j in 0..self.n[CLOUD] as usize {
-            let b = at(CLOUD, j);
+            let b = at(p, CLOUD, j);
             if p[b][3] > p[3][3] {
                 continue;
             }
@@ -395,7 +404,7 @@ impl crate::sim::AtmosphereState {
         a.direct *= 1.0 - a.shadow;
         if !grid {
             for j in 0..self.n[SURFACE] as usize {
-                let b = at(SURFACE, j);
+                let b = at(p, SURFACE, j);
                 let d = local(sub(x, xyz(p[b])), p[b + 2]);
                 if box_distance(d, xyz(p[b + 1])) >= 0.0 {
                     a.surface = 1;

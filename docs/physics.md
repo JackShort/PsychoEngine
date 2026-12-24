@@ -96,7 +96,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `lockRotation` | false | Suppress spin and torque response. Explicit orientation edits still work. |
 | `ccd` | false | Sweep fast motion, including relative motion against other bodies. Enabling it on either body covers the pair. |
 | `canSleep` | true | A connected group of quiet dynamic bodies can sleep together after 36 ticks. |
-| `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100 |
+| `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100. A sleeping body wakes when the water around it lifts it noticeably more or less than when it fell asleep |
 | `surface` | None | Optional physical surface identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.` characters, e.g. `"wood"`, `"stone"`, `"metal"`). Applies to all shapes on the body unless overridden per part or per triangle. |
 | `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
 | `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
@@ -366,13 +366,64 @@ Ray, sweep, overlap, `moveAndSlide`, and `wheel` hits report optional surface an
 
 ## Replays and limits
 
-The current Rust backend uses double-precision intermediate calculations with `glam` scalar math and portable `libm` trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 4,096 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. `world::physics::set_threads` sets the count for the process and zero, the default, uses up to eight cores. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
+The current Rust backend uses double-precision intermediate calculations with `glam` scalar math and portable `libm` trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. It searches once a tick with padded bounds, and every solve filters that list with the exact ones. A body that leaves its padding starts another search. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 128 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. For the same reason, pairs that did not move keep their patch from tick to tick. Bodies connected by contacts and joints form an island, and islands are solved independently on all threads. One island is solved in order on one thread. `world::physics::set_threads` sets the count for the process and zero, the default, uses up to sixteen threads. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
 
 A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pending actions and contacts used to initialize the next solve. The fixed-step API publishes only after every substep succeeds. A bad action leaves its target unchanged. A failed gameplay tick discards the staged script, physics and event changes together.
 
 - Positions are bounded to ±100 km, velocity components to ±10,000 m/s and spin components to ±1,000 rad/s. Terrain is sampled at shape support points. Nonplanar casts bracket crossings at roughly 10 cm horizontal intervals up to 16,384 samples. Use a simplified mesh for sharp ledges or overhangs.
 - Continuous collision detection uses bounded conservative advancement, with up to 48 iterations per 3D convex cast, 128 when a solid polyhedron is present and a body rotates, or 96 per planar cast. Compound shapes apply the cap separately to each candidate part pair. Angular motion is estimated over each free-flight interval. Increase substeps for thin, rapidly tumbling objects. The solver allows 32 impact barriers per substep, 65,536 broad-phase candidates per pass, 16,384 touched pairs per tick and 4,096 joints. Exceeding these scene budgets rejects the tick.
-- The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. Joint-heavy scenes gain little from threads because joints are solved in one place: 4,096 chained links take 15 ms and 128 ragdolls 35 ms. Every scene produced the same digest before and after the change and at one and eight threads. Run `cargo run --release -p world --example physics_bench` for the full table and set `PHYSICS_THREADS` to fix the thread count.
+- The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. 4,096 chained links took 15 ms and 128 ragdolls 35 ms, when joints were still solved in one place. Every scene produced the same digest before and after the change and at one and eight threads. Run `cargo run --release -p world --example physics_bench` for the full table and set `PHYSICS_THREADS` to fix the thread count. A list such as `1,8,16` with `PHYSICS_RUNS=4` alternates the counts and reports the quickest run of every tick, which helps on a busy computer.
+- The table shows a later change on Windows, on a laptop with an i9-13950HX (8 fast and 16 slow cores), in milliseconds a tick, before → after. Old and new build took turns while other work kept the processor at 12 to 55%, and its clock was limited to 2.3 GHz, so compare the columns and not the absolute times with other computers. The figures are the median of two runs, four for 1,024 boxes, from the start of the scene: falling and first contact cost most.
+
+  | Scene | Ticks | 1 thread | 8 threads | 16 threads |
+  | --- | --- | --- | --- | --- |
+  | 1,024 boxes | 110 | 11.0 → 5.1 | 9.3 → 2.2 | 8.5 → 2.0 |
+  | 4,096 boxes | 110 | 41.9 → 27.8 | 36.6 → 9.3 | 38.4 → 8.4 |
+  | 4,096 boxes, last 60 ticks, mostly at rest | 60 | 18.4 → 8.0 | 12.9 → 5.6 | 16.5 → 5.7 |
+  | 8,192 boxes, falling | 40 | 293 → 200 | 284 → 45 | 276 → 35 |
+  | 2,048 spheres in a pit | 60 | 17.2 → 12.5 | 21.4 → 9.0 | 20.3 → 8.6 |
+  | 64 ragdolls | 40 | 25.6 → 20.8 | 20.7 → 5.9 | 17.8 → 5.5 |
+  | 4,096 chained links | 30 | 30.0 → 23.2 | 34.6 → 9.2 | 33.1 → 8.0 |
+  | 1,000 machines of five bodies | 20 | 102 → 71 | 79 → 21 | 73 → 17 |
+
+  With the processor at about 90% load, 60 ticks of 4,096 boxes took 175 → 113 ms on one thread and 140 → 23 ms on 16. All digests are the same before and after, at every thread count and in WebAssembly.
+
+  The same change and the ones after it, up to 23 December 2026, on a 16-core Apple M3 Max (12 fast and 4 slow cores). It was fully loaded with other builds, so these times are too high as well. Milliseconds a tick over 240 ticks, the better of two rounds:
+
+  | Scene | 1 thread | 8 threads | 16 threads |
+  | --- | --- | --- | --- |
+  | 1,024 boxes | 3.3 → 1.7 | 5.4 → 1.7 | 5.0 → 1.7 |
+  | 4,096 boxes | 14.5 → 7.2 | 12.2 → 4.8 | 12.0 → 6.0 |
+  | 2,048 spheres in a pit | 22.4 → 16.8 | 22.4 → 16.4 | 28.7 → 12.8 |
+  | 4,096 spheres in a pit | 58.8 → 45.6 | 49.9 → 41.1 | 56.8 → 36.6 |
+  | 4,352 chained links | 16.8 → 17.4 | 12.8 → 8.8 | 13.2 → 10.0 |
+  | Ragdolls of 1,028 bodies | 21.2 → 20.3 | 11.6 → 7.5 | 12.5 → 9.2 |
+  | Machines of 5,000 bodies | 42.4 → 30.2 | 42.6 → 10.5 | 61.9 → 11.8 |
+
+  Digests match here too. Between 8 and 16 threads a second run found no clear winner.
+- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. Skipping changes nothing about when bodies fall asleep or wake. A body with `buoyancy` allows no such rest in a world with a water field, because waves and tides can lift a body that sleeps. A plain water level allows it until it changes.
+- While some bodies move, a tick leaves the others out. Bodies that touch, nearly touch, share a joint or ride on one another form a group. A group that a tick leaves unchanged rests by itself, so later ticks visit only the other groups and the static bodies near them. When a moving body reaches a group that was left out, the tick starts over with that group in it. An action of a script on one body brings in the group of that body. Everything else that changes a world, such as adding or removing a body, setting a frame, enabling a static body or changing the ground, makes the next tick visit everything. The engine looks for groups again once enough idle bodies have been visited to pay for the search. Poses, contacts and queries show the bodies left out as before, and no result depends on which ones they are. A group with a rider, a body that has a `frame`, is left out only when the whole world rests.
+- Awake and sleeping ticks differ so much that a mean or a median over both says little. The medians in the first point above come from ticks in which nearly all boxes slept. The next table keeps them apart, in milliseconds a tick, before → after resting worlds were skipped, on the Windows laptop. Old and new build took turns, four runs each, with the processor's performance limit at 86% and other work on it. Two copies of the same program differed by up to 10% in the awake ticks there, so those differences mean nothing. A scene falls and settles in its first 44 ticks. The mean of the sleeping ticks still contains the two or three full ones that find the world at rest. Every later one takes less than a microsecond, or about 30 µs on the largest height field, which is compared in every tick.
+
+  | Scene | Threads | 44 awake ticks | Sleeping ticks |
+  | --- | --- | --- | --- |
+  | 1,024 boxes | 1 | 9.3 → 9.7 | 0.95 → 0.02 |
+  | 1,024 boxes | 16 | 2.6 → 2.9 | 1.00 → 0.02 |
+  | 4,096 boxes | 1 | 37.0 → 37.3 | 6.31 → 0.06 |
+  | 4,096 boxes | 8 | 14.9 → 10.8 | 5.59 → 0.06 |
+  | 4,096 boxes | 16 | 12.8 → 10.3 | 5.68 → 0.07 |
+  | 8,192 boxes | 16 | 22.7 → 24.2 | 10.9 → 0.24 |
+
+  `physics_bench` prints both means as `awake` and `asleep`.
+
+  The next table shows ticks in which a few balls roll while most boxes sleep, before → after sleeping groups were left out. It holds the median of four alternating runs over the last 60 of 400 ticks, on the same laptop with the same limit and other work on it. `roller` is one ball that rolls past stacks of boxes. In `skittles`, 32 balls roll among separate boxes and knock against some. Ticks in which every body is awake take as long as before.
+
+  | Scene | 1 thread | 16 threads |
+  | --- | --- | --- |
+  | One ball alone | 0.009 → 0.010 | 0.009 → 0.011 |
+  | One ball and 1,024 sleeping boxes | 1.38 → 0.011 | 1.78 → 0.007 |
+  | One ball and 4,096 sleeping boxes | 7.90 → 0.006 | 6.82 → 0.007 |
+  | 32 balls among 4,096 boxes | 7.44 → 0.25 | 6.65 → 0.26 |
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 
@@ -385,3 +436,4 @@ Attach dynamic or kinematic bodies to a moving, spinning, or tilted vehicle/ship
 - **Frame-local gravity & sleep**: Dynamic bodies inside a frame integrate gravity in the frame's local basis (`frame.rotation * gravity`), damp velocities relative to the frame, and enter sleep cleanly while resting on a moving or banked deck.
 - **Character controller flags**: Set `localSpace: true` on `moveAndSlide` to interpret `displacement` in the frame's local axes (with deck up `frame.rotation * Y` used for walkability, stepping, and snapping), and `carryRotation: true` to rotate character facing alongside the frame (also applied automatically while inside a `frame`).
 - **Validation**: Static bodies cannot join a frame, self-references and chained frames (`A -> B -> C`) are rejected, and removing a frame body cleanly releases its passengers back to world space.
+- **Thread count**: Riders get the same result on every number of threads and in the browser. Before December 2026, a world with 1,024 bodies or more that was stepped on several threads accelerated riders as if they had no frame, so a recording of such a world made then plays back differently now.

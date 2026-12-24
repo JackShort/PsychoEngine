@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use world::{Entity, Project, Visual};
 
 /// Rows the standard profile may spend on legacy scenery.
-pub const SCENERY_ROWS: usize = 65_536;
+pub const SCENERY_ROWS: usize = 262_144;
 /// A coarse model with more triangles keeps its box proxies.
 pub const MODEL_TRIANGLES: usize = Plan::MAX_TRIANGLES;
 /// Rows an instance adds to the instance tree: a node above it, its leaf
@@ -244,5 +244,7 @@ mod tests {
         let back: Manifest = serde_json::from_str(&text).unwrap();
         assert_eq!(back.traced, new.traced);
         assert!(back.traced.model(0, false, &[true]).is_none());
+        assert_eq!(SCENERY_ROWS, 262_144);
+        assert_eq!(MODEL_TRIANGLES, 524_288);
     }
 }

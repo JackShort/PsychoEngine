@@ -85,9 +85,10 @@ impl Environment for Moving {
     }
 }
 
-fn snapshot(state: &State) -> Vec<u8> {
-    // The guest checkpoint has an explicitly numeric layout.
-    unsafe { std::slice::from_raw_parts((state as *const State).cast(), STATE_BYTES).to_vec() }
+fn snapshot(state: &State, p: &Plan) -> Vec<u8> {
+    let mut out = Vec::new();
+    state.encode_canonical(p, &mut out);
+    out
 }
 
 fn pool(replace:bool,child:bool)->Plan{
@@ -172,7 +173,7 @@ fn default_compatibility_invalid_retry_and_reconfigure(){
             state.burst(&p,h,t+1,10,3);
             state.step(&p,t,&mut Empty);
         }
-        assert_eq!(snapshot(&s),snapshot(&old));
+        assert_eq!(snapshot(&s, &p),snapshot(&old, &p));
     }
     assert_eq!(s.priority(h,245).status,ACCEPTED);
     s.comfort(h,true);
@@ -185,12 +186,10 @@ fn default_compatibility_invalid_retry_and_reconfigure(){
     assert!(s.inspect(h).unwrap().quality.reduced());
     assert_eq!(s.reconfigure(&fixed,&p).status,ACCEPTED);
     assert_eq!(s.inspect(h).unwrap().quality.priority(),245);
-    assert_eq!(STATE_BYTES,403764);
 }
 
 #[test]
 fn topology_restarts_with_same_instance_controls_and_attachment() {
-    assert_eq!(STATE_BYTES, 403764);
     let old = original();
     let next = replacement(&old);
     let mut s = Box::new(State::EMPTY);
@@ -254,9 +253,9 @@ fn topology_restarts_with_same_instance_controls_and_attachment() {
     assert_eq!(v.params[2], before.params[1]);
     assert_eq!(v.params[3], before.params[0]);
     assert_eq!(v.targets[3], before.targets[0]);
-    let saved = snapshot(&s);
+    let saved = snapshot(&s, &next);
     s.step(&next, 1, &mut Moving);
-    assert_eq!(snapshot(&s), saved);
+    assert_eq!(snapshot(&s, &next), saved);
     s.step(&next, 2, &mut Moving);
     assert_eq!(s.stats(0).live, 0);
     s.resume(h);
@@ -301,7 +300,7 @@ fn rejects_the_entire_change_before_modifying_any_instance() {
     s.burst(&p, a, 33, 10, 1);
     s.step(&p, 1, &mut Empty);
     s.burst(&p, b, 44, 10, 2);
-    let before = snapshot(&s);
+    let before = snapshot(&s, &p);
     for (expected, edit) in [
         (
             OUT_OF_RANGE,
@@ -320,7 +319,7 @@ fn rejects_the_entire_change_before_modifying_any_instance() {
         if expected == OUT_OF_RANGE {
             assert_eq!((report.failed_handle, report.failed_key), (b, 101))
         }
-        assert!(snapshot(&s) == before);
+        assert!(snapshot(&s, &p) == before);
     }
 }
 

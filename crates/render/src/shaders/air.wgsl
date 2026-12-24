@@ -70,12 +70,14 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
 }
 fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     // Sort entry and exit planes to integrate overlaps once. Each interval
-    // has a fixed set of active media, including when the eye is inside.
+    // has a fixed set of active media (64-bit mask across two u32 lanes),
+    // including when the eye is inside.
     let first=near_along(ray);
-    var knots:array<f32,16>;
-    var masks:array<u32,16>;
+    let vol_count=min(f.air_counts.x,64u);
+    var knots:array<f32,128>;
+    var event_vol:array<u32,128>;
     var count=0u;
-    for(var i=0u;i<f.air_counts.x;i++){
+    for(var i=0u;i<vol_count;i++){
         let c=f.air[i];
         let o=(f.eye.xyz-c.center.xyz)/c.radius.xyz;
         let u=ray/c.radius.xyz;
@@ -89,9 +91,9 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
             let t=select(t0,t1,j==1u);
             var k=count;
             while k>0u && knots[k-1u]>t{
-                knots[k]=knots[k-1u];masks[k]=masks[k-1u];k--;
+                knots[k]=knots[k-1u];event_vol[k]=event_vol[k-1u];k--;
             }
-            knots[k]=t;masks[k]=1u<<i;count++;
+            knots[k]=t;event_vol[k]=i;count++;
         }
     }
     if count==0u{return base;}
@@ -103,10 +105,11 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
         +vec3f(.66,.81,1.29)*f.storm.y;
     var throughput=1.;
     var radiance=vec3f(0.);
-    var media=0u;
+    var media=vec2u(0u,0u);
     for(var edge=1u;edge<count;edge++){
-        media^=masks[edge-1u];
-        if media==0u{continue;}
+        let vol=event_vol[edge-1u];
+        if vol<32u{media.x^=1u<<vol;}else{media.y^=1u<<(vol-32u);}
+        if (media.x|media.y)==0u{continue;}
         let width=knots[edge]-knots[edge-1u];
         if width<.001{continue;}
         let ceiling=select(select(13u,7u,f.settings.x==1u),22u,f.aux.x<0.);
@@ -119,21 +122,24 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
             var extinction=0.;
             var scatter=vec3f(0.);
             var weight=vec3f(0.);
-            var active_media=media;
-            while active_media!=0u {
-                let index=firstTrailingBit(active_media);
-                active_media&=active_media-1u;
-                let volume=f.air[index];
-                let sigma=air_density(volume,p);
-                if sigma<=0.00001{continue;}
-                let reach=volume.center.w*.57;
-                let sun_point=p+f.sun.xyz*reach;
-                let shade=exp(-reach*(.54*air_density(volume,sun_point)+sigma*.25));
-                let powder=1.-exp(-sigma*reach*2.);
-                let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
-                scatter+=sigma*lighting*volume.albedo.xyz;
-                weight+=sigma*volume.albedo.xyz;
-                extinction+=sigma;
+            for(var word=0u;word<2u;word++){
+                var active_media=select(media.y,media.x,word==0u);
+                let base_idx=word*32u;
+                while active_media!=0u {
+                    let index=base_idx+firstTrailingBit(active_media);
+                    active_media&=active_media-1u;
+                    let volume=f.air[index];
+                    let sigma=air_density(volume,p);
+                    if sigma<=0.00001{continue;}
+                    let reach=volume.center.w*.57;
+                    let sun_point=p+f.sun.xyz*reach;
+                    let shade=exp(-reach*(.54*air_density(volume,sun_point)+sigma*.25));
+                    let powder=1.-exp(-sigma*reach*2.);
+                    let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
+                    scatter+=sigma*lighting*volume.albedo.xyz;
+                    weight+=sigma*volume.albedo.xyz;
+                    extinction+=sigma;
+                }
             }
             if extinction>0.&&f.air_counts.y>0u{
                 scatter+=weight*air_lamps(p,ray,extinction);

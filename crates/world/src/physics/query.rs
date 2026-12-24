@@ -3,7 +3,7 @@ use super::*;
 mod index;
 pub use index::QueryIndex;
 pub(crate) use index::{FrameQueries, ScanStats};
-pub(super) use index::FrameTree;
+pub(super) use index::{FixedCache, FrameTree, Numbered};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
@@ -241,11 +241,6 @@ fn terrain_surface(
             && terrain.road(x, z) < 1.0
         {
             return Some(trail.material.clone());
-        }
-        if let Some(l) = &terrain.landscape
-            && let Some(layer) = l.layer(x, z)
-        {
-            return Some(layer.material.clone());
         }
         return Some(s.ground.material.clone());
     }
@@ -545,7 +540,9 @@ impl Physics {
         match time {
             ScanTime::Indexed(index) => index.visit(bounds, &mut candidate),
             ScanTime::Frame(index, _) => index.visit(self, bounds, &mut candidate),
-            ScanTime::SharedTree(tree, _) => tree.visit(self, bounds, &mut candidate),
+            ScanTime::SharedTree(tree, _) => {
+                tree.visit(self, bounds, &mut candidate);
+            }
             _ => {
                 for (id, e) in &self.0.bodies {
                     candidate(id, e)

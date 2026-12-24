@@ -232,7 +232,7 @@ impl Service{
                     _=>author::patch(p,op,&a)
                 })
             },
-            _ if op.starts_with("job.")||op.starts_with("build.")||op=="export.web"||op=="export.native"||op=="publish.plan"=>crate::jobs::dispatch(&db,&s,op,&a),
+            _ if op.starts_with("job.")||op.starts_with("build.")||op=="export.web"||op=="export.native"||op=="export.zip"||op=="publish.plan"=>crate::jobs::dispatch(&db,&s,op,&a),
             _ if cmd.effect=="test"||matches!(op,"artifact.list"|"artifact.read"|"evidence.pin"|"view.compare"|"view.records"|"view.buffer"|"material.measure"|"profile.compare")=>crate::evidence::dispatch(&db,&s,op,&a),
             _=>{
                 let rev=a.opt("revision").unwrap_or(&s.head);

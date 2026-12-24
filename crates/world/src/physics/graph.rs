@@ -449,6 +449,16 @@ impl ColorGraph {
         self.joints.clear();
     }
 
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        fn part(p: &ColorPartition) -> usize {
+            p.body_colors.capacity() * size_of::<u32>()
+                + p.assigned.capacity() * size_of::<u8>()
+                + p.order.capacity() * size_of::<u32>()
+        }
+        part(&self.contacts) + part(&self.joints)
+    }
+
     /// Deterministically color both `contact_pairs` and `joint_pairs` using
     /// separate occupancy masks.
     pub(super) fn build(

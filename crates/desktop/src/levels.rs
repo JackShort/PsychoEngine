@@ -48,12 +48,18 @@ struct Job {
 
 /// A level waits at most this long, in ms, for the pipelines that it opens with.
 const PIPELINES: f64 = 60_000.;
+/// Maximum verified prefetch cell package budget (512 MiB, matching `pack_wire::MAX_DIRECT`).
+const MAX_PREFETCH_BYTES: u64 = 512 * 1024 * 1024;
 const FOUNDATION: [&str; 4] = [
     "scenery.json",
     "scenery/foundation.mesh",
     "materials/coarse.mat",
     "world.sky",
 ];
+
+fn prefetch_budget_allows(cap: Option<u64>, total: u64) -> bool {
+    cap.is_some_and(|c| (1024..=MAX_PREFETCH_BYTES).contains(&c) && total <= c)
+}
 
 fn folder(prefix: &str) -> bool {
     prefix.len() == 28
@@ -309,7 +315,7 @@ impl Levels {
         let total: u64 = lengths.iter().flatten().sum();
         hint.bytes = Some(if measured { total } else { 0 });
         let listed = pkg["foundation"].as_array();
-        let priced = cap.is_some_and(|c| (1024..=64 * 1024 * 1024).contains(&c) && total <= c)
+        let priced = prefetch_budget_allows(cap, total)
             && listed.is_some_and(|l| {
                 l.len() == required.len() && required.iter().all(|r| l.iter().any(|v| v == r))
             })
@@ -567,5 +573,17 @@ mod tests {
         let levels = Levels::new(plain, &bundle).unwrap();
         assert!(!levels.streamed() && levels.store.fetch("c12_0_-3").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prefetch_budget_accepts_packages_up_to_512_mib() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(prefetch_budget_allows(Some(64 * MIB), 64 * MIB));
+        assert!(prefetch_budget_allows(Some(256 * MIB), 200 * MIB));
+        assert!(prefetch_budget_allows(Some(512 * MIB), 512 * MIB));
+        assert!(!prefetch_budget_allows(Some(512 * MIB), 512 * MIB + 1));
+        assert!(!prefetch_budget_allows(Some(512 * MIB + 1), 64 * MIB));
+        assert!(!prefetch_budget_allows(Some(1023), 512));
+        assert!(!prefetch_budget_allows(None, 1024));
     }
 }

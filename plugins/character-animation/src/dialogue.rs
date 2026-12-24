@@ -63,11 +63,19 @@ fn read_frame_pair(
     if last >= MAX_UTTERANCE_FRAMES || !(first..=first + 1).contains(&last) {
         return None;
     }
+    let single_large_page = utterance.pages.len() == 1
+        && utterance.pages[0]
+            .as_deref()
+            .and_then(|id| pages.get(id))
+            .is_some_and(|p| p.frames.len() > 256);
     let fetch_one = |idx: usize| -> Option<Rows> {
-        let page_idx = idx / 64;
+        let (page_idx, off) = if single_large_page {
+            (0, 4 * idx)
+        } else {
+            (idx / 64, 4 * (idx % 64))
+        };
         let page_id = utterance.pages.get(page_idx)?.as_deref()?;
         let page = pages.get(page_id)?;
-        let off = 4 * (idx % 64);
         if off + 4 > page.frames.len() {
             return None;
         }

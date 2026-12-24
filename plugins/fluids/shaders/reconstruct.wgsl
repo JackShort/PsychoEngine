@@ -113,5 +113,5 @@ fn cs_main(@builtin(global_invocation_id) i: vec3u) {
     if (flow[b].y < 3.0) { result = vapor(b, u, size, p, t); }
     else if (flow[b].y == 3.0) { result = front(b, u, p, t); }
     else { result = liquid(b, i, u, p, t); }
-    textureStore(fields, toPixel(i), result);
+    textureStore(fields, toLayerPixel(i, textureDimensions(fields)), result);
 }

@@ -61,7 +61,7 @@ pub(super) fn perimeter(b: Bounds) -> f64 {
 
 #[inline]
 fn bounds_contains(outer: Bounds, inner: Bounds) -> bool {
-    outer.min.cmple(inner.min).all() && outer.max.cmpge(inner.max).all()
+    outer.contains(inner)
 }
 
 #[inline]
@@ -1349,6 +1349,7 @@ pub(super) struct BroadPhaseCache {
     static_version: Option<u64>,
     static_rebuilds: u64,
     last_mobile_moves: usize,
+    tick_swept_spec: Option<u64>,
 }
 
 impl BroadPhaseCache {
@@ -1393,6 +1394,17 @@ impl BroadPhaseCache {
         self.topology_fingerprint = 0;
         self.static_version = None;
         self.last_mobile_moves = 0;
+        self.tick_swept_spec = None;
+    }
+
+    #[inline]
+    pub(super) fn tick_swept_spec(&self) -> Option<u64> {
+        self.tick_swept_spec
+    }
+
+    #[inline]
+    pub(super) fn set_tick_swept_spec(&mut self, spec: Option<u64>) {
+        self.tick_swept_spec = spec;
     }
 
     /// Mark cached static version dirty so the next versioned sync refreshes
@@ -2100,6 +2112,14 @@ impl DerivedBroadPhase {
     pub(super) fn mark_static_dirty(&mut self) {
         if let Some(cache) = &mut self.cache {
             cache.mark_static_dirty();
+        }
+    }
+
+    /// Clear cached mobile broadphase mode without discarding tree buffers.
+    #[inline]
+    pub(super) fn clear_mobile_mode(&mut self) {
+        if let Some(cache) = &mut self.cache {
+            cache.set_tick_swept_spec(None);
         }
     }
 

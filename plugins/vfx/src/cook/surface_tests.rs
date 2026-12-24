@@ -27,13 +27,14 @@ fn require_explicit_receiver_policies_before_cooking() {
             "{msg}"
         );
     }
+    let too_many: Vec<u32> = (1..=33).collect();
     for list in [
         json!([]),
         json!([1, 1]),
         json!([1, 1.0]),
         json!([4294967294.5]),
         json!([0]),
-        json!([1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        json!(too_many),
         json!([-1]),
         json!([1.5]),
         json!([true]),
@@ -43,6 +44,8 @@ fn require_explicit_receiver_policies_before_cooking() {
     ] {
         assert!(lower::compile(&chalk("deny", list)).is_err())
     }
+    let twelve: Vec<u32> = (1..=12).collect();
+    assert!(lower::compile(&chalk("deny", json!(twelve))).is_ok());
     let mut doc = chalk("allow", json!([2]));
     let direct =
         surfaces::parse(&json!({"version":1,"mode":"allow","ids":[4294967295.0,16777217.0,2.0]}))
@@ -71,7 +74,7 @@ fn variant_eligibility_follows_cooked_products_even_before_birth() -> Check<()> 
         assert_eq!(graph["selection"]["bound"],bound);
         assert_eq!(graph["selection"]["materialIdBytesPerPixelIfSpecialized"],if bound {4} else {0});
         assert_eq!(graph["resources"]["surfaces"]["bytes"],surfaces::BYTES);
-        assert_eq!(graph["reservations"]["bytes"],1_684_544);
+        assert_eq!(graph["reservations"]["bytes"],1_686_080);
         assert_eq!(graph["productVariant"]["version"],1);
         assert_eq!(graph["productVariant"]["product"],"surfaces");
         assert_eq!(graph["productVariant"]["absent"]["sprite"]["shader"],"sheets");
@@ -116,15 +119,16 @@ fn projection_leaves_the_simulation_alone() -> Check<()> {
         report["budget"]["graph"]["sharedScene"]["materialIds"]["bytesPerInternalPixel"],
         4
     );
-    assert_eq!(report["emitters"][15]["materialFilter"]["idsOffset"], 544);
+    assert_eq!(report["emitters"][15]["materialFilter"]["idsOffset"], 1984);
     let bytes = &files.iter().find(|p| p.id == "surfaces").unwrap().data;
-    assert_eq!(bytes.len(), 576);
+    assert_eq!(bytes.len(), 2112);
     let vals: Vec<u32> = bytes
         .chunks_exact(4)
         .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
         .collect();
     assert_eq!(&vals[0..4], &[1, 2, 1, 2]);
-    assert_eq!(&vals[136..144], &[1, 2, 3, 4, 5, 6, 7, u32::MAX]);
+    assert_eq!(&vals[496..504], &[1, 2, 3, 4, 5, 6, 7, u32::MAX]);
+    assert!(vals[504..528].iter().all(|&v| v == 0));
     let enabled = lower::compile(&effect)?;
     for row in &mut emitters {
         row["render"][0]

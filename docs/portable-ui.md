@@ -40,6 +40,8 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 
 - `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. The same block accepts `(prefers-contrast: more)` and `(prefers-reduced-motion: reduce)`, each also with `no-preference`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
 - Use `transition` for changed properties and `@keyframes` with `animation` for timed motion. Supply deterministic `timeMs` and `atMs` in inspections. Test `reducedMotion` independently. The viewport supports `size` in CSS pixels, `scale`, `pixelRatio`, `textScale`, `safeArea` in top/right/bottom/left order, `theme`, `locale`, `variables` and `contrast`.
+- `background` takes a color or a gradient of two colors, such as `linear-gradient(to top, #000c 20%, #0000 70%)`. Give a side or an angle in degrees first, or leave it out to go down. Each color can have a position from 0% to 100%. Without one they sit at the two ends.
+- `text-shadow` takes `x y color` or `x y blur color`, such as `0 1px 4px #000c`. The blur is a length as in CSS, and a shadow lies under all letters of its text. A blurred shadow keeps its own copy of every glyph in the atlas. Wide blurs use smaller copies.
 - Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. Each image can be up to 2048 × 2048 pixels. The portable package allows 32 MiB including image pixels, code and fonts. The interface supports 16,384 total quads. Inspect `draw.dropCount`, and see [text lost to a full atlas](#text-lost-to-a-full-atlas).
 - Localize with `strings` keyed by locale, `t(key,fallback)` and `stringKey` for inspection. Use `themes` for maps of CSS custom properties. Check right-to-left text with a font that covers the chosen script.
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. World-anchored nodes and `surface={...}` panels project cleanly into every stereo eye and split-screen view using each view's own camera projection and depth texture. Pointer handlers receive `event.detail.world` and `event.detail.ray` (plus `event.detail.hand` when triggered by a 3D WebXR ray).
@@ -48,7 +50,7 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 
 ## Agent authoring and inspection
 
-Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../crates/interface/src/ui.d.ts). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` can hold 48 KiB, counted in bytes of UTF-8. Keep item lists, texts and other fixed data in `initial` in `ui/config.json`, where the screen reads them from `state`.
+Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../crates/interface/src/ui.d.ts). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` has no size limit of its own. Its compiled code counts towards the size of the interface package. Elements can nest 32 levels deep.
 
 Use `virtualize(id,items,rowHeight,visibleCount,renderRow,overscan,keyOf)` inside a scroll container with fixed-height rows. The final two arguments are optional. Keep selection in interface state by stable key. The engine mounts the visible window and overscan, representing the remaining rows with spacers. Keys for up to 4,096 items come from `keyOf(item,index)`, an object's `key` or `id`, a primitive string or integer, or the object's index. Require unique keys after conversion to strings. Larger collections use positional indices and reject an explicit key function.
 
@@ -148,6 +150,35 @@ Both `anchor` and `caret` are zero-based offsets in the committed value, measure
 A contact owns its capture by pointer `id` until release or cancellation. Up to 16 contacts can interact concurrently. A new modal scope cancels captures outside the scope. Use `onCancel` and `onPointerUp` to release any held action. A controller Back uses an authored Back binding or falls back to the Escape shortcut. Text entry suppresses game hotkeys while editing.
 
 With `runtime.ui({attachment,details:true})`, compare `ui.readingOrder`, the active scope and the actual platform `ui.mirror`. The canvas is the only page tab stop. While editing, the browser hands text composition to one labeled, programmatically focused field and hides the other copy from accessibility tools. Outside composition, compare `ui.mirror.entry.utf16` with the focused row's `selection.utf16`. A physical screen reader or gamepad requires separate hardware testing.
+
+### Quitting and the close button
+
+`u.game.quit.supported` says whether the game can close itself. It is true in the desktop player and false on a page, where a menu leaves the entry out. `command("quit")` then ends the game. A page that is asked anyway only notes an error.
+
+The window's close button and Alt+F4 set `u.game.quit.requested`. A game that does nothing about it closes at once. To ask first, say `hold` while the question is on screen:
+
+```jsx
+function handle(e){
+  if(e.action==="stay")command("quit",{cancel:true})
+  if(e.action==="save")command("save")
+  if(e.action==="save"||e.action==="leave")command("quit")
+}
+function view(u){
+  if(u.game.quit?.requested && u.game.phase!=="menu"){
+    command("quit",{hold:true})
+    return <screen><dialog id="ask" aria-label="Save first?" onDismiss="stay">
+      <button id="save" autofocus onPress="save">Save and quit</button>
+      <button id="leave" onPress="leave">Quit</button>
+      <button id="stay" onPress="stay">Keep playing</button>
+    </dialog></screen>
+  }
+  // ...
+}
+```
+
+The answer has to come with the first frame that shows the request, so call it from `view`. A second request closes the window whatever the game says, and so does one while the window is minimized or the game loads. Nobody is asked when the player signs out or shuts the computer down, nor on Command+Q. The game keeps running behind the question unless the interface also sends `command("pause")`.
+
+A `save` sent before the end is always written first. That holds for each way to close, also when both commands come from one press.
 
 ### Window modes
 

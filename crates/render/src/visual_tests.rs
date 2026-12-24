@@ -86,7 +86,7 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         assert_eq!(plan.stats.morph_controls, 1);
         assert_eq!(plan.instances.len(), 2);
         assert_eq!(plan.instances[0].meta, plan.instances[1].meta);
-        assert_eq!(plan.instances[0].meta[3] & 255, NO_LAYER);
+        assert_eq!(unpack_glow_slot(plan.instances[0].meta[3], plan.instances[0].custom_mat[2]), NO_LAYER);
         assert!((plan.proxies[0].min[1] - 2. * now).abs() < 0.03);
         let active = now != 0. || old != 0.;
         assert_eq!(plan.instances[0].meta[3] >> 8, active as u32);
@@ -161,11 +161,12 @@ fn child_follows_driver_through_static_ancestors_and_resets_motion_after_hide() 
 fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell() {
     use art::visual::CellModel;
     use world::levels::stream::{Looks, region};
-    let source = "return {step(f){return {}}}";
+    let source = "return {step(f){const [x]=f.actors.hero.translation,view={eye:[x,6,9],target:[x,0,0],fov:55}
+        return {camera:view,views:[view],renderTargets:{cctv:view}}}}";
     let mut p = world::fixtures::example();
     p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
     p.game.play = Some(serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
-        "version":1,"initial":"start","shared":["camera","hero","sign"],"references":["hero"],"scenes":{"start":{}},
+        "version":1,"initial":"start","shared":["camera","hero","sign","cctv"],"references":["hero"],"scenes":{"start":{}},
         "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
             "terrain":{"segments":16,"seed":9,"relief":0.6,"ridges":6},
             "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,
@@ -182,7 +183,8 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
         {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
             "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}},
-        {"id":"sign","name":"Sign","components":{"Transform":{"translation":[6,2,-5]},"Visual":{"kind":"box"}}}
+        {"id":"sign","name":"Sign","components":{"Transform":{"translation":[6,2,-5]},"Visual":{"kind":"box"}}},
+        {"id":"cctv","name":"Monitor","components":{"Transform":{"translation":[2,5,3]},"RenderTarget":{"target":[8,2,-6]}}}
     ]))
     .unwrap();
     p.scripts = BTreeMap::from([(p.game.rules.clone(), source.to_string())]);
@@ -213,6 +215,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let shifted = live.rebases != rebases;
         rebases = live.rebases;
         planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        planner.set_origin(run.frame_shift().into());
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
@@ -232,8 +235,8 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let wanted = Vec3::from_array(sign) + Vec3::from_array(run.frame_shift());
         let shared = |i: &&Object| vec3(i.current[0].w, i.current[1].w, i.current[2].w).abs_diff_eq(wanted, 1e-3);
         assert!(planner.instances.iter().any(|i| shared(&i)), "tick {tick}: {wanted}");
-        // A change of the frame origin is not motion. The camera cut that comes with it resets the shared scene.
-        for i in planner.instances.iter().filter(|i| !shared(i)) {
+        // A change of the frame origin is not motion.
+        for i in &planner.instances {
             for (a, b) in i.current.iter().zip(&i.previous) {
                 assert!(a.abs_diff_eq(*b, 0.01), "tick {tick} shifted {shifted}: {a} {b}");
             }
@@ -270,6 +273,83 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     assert!(!planner.cells.beyond(far, tree.0) && planner.roots.iter().all(|r| r.id != *id));
     let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
     assert_eq!(room(&planner) + parts - 1, whole);
+
+    // Clustered copies borrow rows. In a full room the nearest have them, whichever
+    // cell came first, and the others draw their coarsest mesh.
+    use crate::refinement::{Jobs, rows::{Ledger, Room}};
+    use art::refinement::{Group, Limits, Node};
+    let slots = manifest.visuals.cells.values().map(|c| c.slot).collect::<std::collections::BTreeSet<_>>();
+    let node = Node { min: [-1.; 3], max: [1.; 3], geometry: [0, 0, 3], children: [0; 2], error: 0. };
+    let groups = slots.iter().map(|&slot| Group { slot, roots: 1, nodes: vec![node; 100], ..Default::default() }).collect::<Vec<_>>();
+    for (nodes, all) in [(1 << 20, true), (1_500, false)] {
+        for c in manifest.visuals.cells.values_mut() {
+            c.places = 99;
+        }
+        let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+        planner.cells.limit_pieces(1 << 20);
+        planner.cells.rows = Ledger::new(&groups, (0..groups.len()).collect(), &Jobs::default());
+        let limits = Limits { placed_nodes: nodes, ..Limits::PORTABLE };
+        planner.cells.rows.open(Room::default(), (limits, 1 << 30, 1 << 20));
+        planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        for focus in [vec3(60., 0., 0.), vec3(-60., 0., 0.)] {
+            planner.focus = focus;
+            // As when a border was crossed.
+            planner.cells.unsettled = true;
+            for _ in 0..4 {
+                planner.lend(true);
+                if let Some(plan) = planner.cells.rows.plan() {
+                    planner.cells.rows.moved(&plan);
+                }
+            }
+            assert!(!planner.cells.unsettled);
+            let away = |r: &&Root| r.fallback.w_axis.truncate().distance(focus);
+            let (with, without): (Vec<&Root>, Vec<_>) = planner.roots[planner.cells.shared..].iter()
+                .partition(|r| r.parts.iter().all(|p| p.cluster_jobs.iter().any(Option::is_some)));
+            let rows = with.iter().flat_map(|r| &r.parts).flat_map(|p| p.cluster_jobs.iter().flatten()).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(rows.len(), with.iter().map(|r| r.parts.len()).sum::<usize>(), "two copies share rows");
+            assert_eq!(without.is_empty(), all, "{} {}", with.len(), without.len());
+            assert_eq!(planner.jobs.rows.len(), planner.cells.rows.len());
+            if !all {
+                // One of two parts can hold the last of the fifteen.
+                assert!(rows.len() >= 14 && planner.cells.rows.held().whole == 15 * 300, "{}", rows.len());
+                let far = with.iter().map(away).fold(0., f32::max);
+                assert!(without.iter().all(|r| away(r) >= far));
+            }
+        }
+        // Rows go back with their cell.
+        let held = planner.cells.rows.held();
+        assert!(held.whole > 0);
+        let roots = planner.roots.split_off(planner.cells.shared);
+        roots.into_iter().for_each(|r| planner.cells.release(&manifest.visuals, r));
+        assert_eq!(planner.cells.rows.held().whole, 0);
+    }
+
+    // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
+    drop(region);
+    while run.active_level().unwrap().stream.as_ref().unwrap().rebases == rebases {
+        run.step().unwrap();
+    }
+    let game = crate::Game {
+        renderer_epoch: 1,
+        base_revision: String::new(),
+        shell_source: Default::default(),
+        project: p,
+        run,
+        metrics: vec![],
+        monitoring: false,
+        spans: vec![],
+        preview_params: Default::default(),
+        sequence: None,
+    };
+    let play = game.run.state.play.as_ref().unwrap();
+    assert!(play.camera.cut && play.views[0].cut && play.render_targets["cctv"].cut);
+    let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    // Half a tick ago the cameras were between where the hero was one and two ticks ago.
+    let hero = play.poses["hero"].translation[0] - 1.5 * 40. / 60.;
+    for camera in [parse(game.game_camera(0.5)), parse(game.game_views(0.5, 640, 360))[0].take(), parse(game.game_render_targets(0.5))["cctv"].take()] {
+        assert_eq!(camera["cut"], false, "{camera}");
+        assert!((camera["eye"][0].as_f64().unwrap() as f32 - hero).abs() < 1e-3, "{camera} {hero}");
+    }
 }
 
 #[test]
@@ -648,7 +728,9 @@ fn coating_and_pane_keep_layer_references_and_gi_visibility() {
     assert!(
         plan.instances
             .iter()
-            .all(|v| v.meta[2] & 255 == NO_LAYER && v.meta[3] == NO_LAYER)
+            .all(|v| unpack_primary_slot(v.meta[2], v.custom_mat[2]) == NO_LAYER
+                && unpack_glow_slot(v.meta[3], v.custom_mat[2]) == NO_LAYER
+                && v.meta[3] >> 8 == 0)
     );
     assert_eq!(
         plan.instances[plan.transparent.draws[0].instances.start as usize].meta[2] >> 8 & 7,
@@ -1037,14 +1119,14 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 #[test]
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let make = |start, x: f32| Pending {
-        start, count: 3, distance: x, object: Object::zeroed(), program: Program::Plain, masked: false,
+        start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
         custom_master: 0, deferred: false, reach: vec4(x, 0., 0., 0.5),
     };
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
     // The face looks along +x and ends 6 m away. Two copies stand behind it or beyond it.
     batch.pending.extend([make(10, -3.), make(10, 2.), make(10, 4.), make(10, 9.), make(20, 5.), make(30, 40.)]);
     let mut instances = vec![Object::zeroed(); 7];
-    batch.compile(&mut instances, false);
+    batch.compile(&[Object::zeroed()], &mut instances, false);
     let clip = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1., 0.01, 6.) * Mat4::look_to_rh(Vec3::ZERO, Vec3::X, Vec3::Y);
     let volume = crate::shadows::Volume::new(&clip, Vec3::ZERO, 6., std::f32::consts::FRAC_PI_4);
     let runs: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, batch.near(d, &volume).map(|r| r.len()).collect::<Vec<_>>())).collect();
@@ -1054,9 +1136,10 @@ fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
 
 #[test]
 fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
-    let make = |start, program, masked, distance, tag: u32| {
-        let mut object = Object::zeroed();
-        object.meta[0] = tag;
+    let mut objects = vec![];
+    let mut make = |start, program, masked, distance, tag: u32| {
+        let object = objects.len() as u32;
+        objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
         Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO }
     };
     let mut batch = Batch::default();
@@ -1073,7 +1156,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
         make(30, Program::Deep, false, 5., 16),
     ]);
     let mut instances = vec![];
-    batch.compile(&mut instances, false);
+    batch.compile(&objects, &mut instances, false);
     let summary = |draws: &[Draw]| {
         draws.iter().map(|d| {
             let tags: Vec<u32> = instances[d.instances.start as usize..d.instances.end as usize]
@@ -1480,15 +1563,16 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         | cfg.pack();
     let make_inst = |tx: f32| {
         let m = Mat4::from_translation(Vec3::new(tx, 0., 0.));
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading_bits, 0, 0);
         Object {
             current: rows(m),
             previous: rows(m),
             tint: Vec4::ONE,
             glow: Vec4::ZERO,
             response: vec4(0.5, 0., 1., 0.),
-            meta: [1, 0, NO_LAYER | shading_bits, NO_LAYER],
+            meta: [1, 0, meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         }
     };
     let instances_buf = upload(&d, "wind test instances", B::STORAGE, &[make_inst(0.0), make_inst(10.0)]);
@@ -2061,8 +2145,8 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     // Quad in XY plane facing +Z, covering the viewport cleanly.
@@ -2139,6 +2223,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
 
         let shading_bits = shading.map_or(0, |s| s.packed() << 8);
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading_bits, 0, 0);
         let inst = Object {
             current: rows(Mat4::IDENTITY),
             previous: rows(Mat4::IDENTITY),
@@ -2146,9 +2231,9 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             glow: Vec4::ZERO,
             // High-roughness nonmetal (like porous bark or matte cloth).
             response: vec4(0.92, 0.0, 1.0, 0.0),
-            meta: [pack_tag_wetness(tag, mat_wetness), 0, NO_LAYER | shading_bits, NO_LAYER],
+            meta: [pack_tag_wetness(tag, mat_wetness), 0, meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         };
         q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 
@@ -2575,22 +2660,23 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
     let probes_buf = storage_zero(256);
     let lights_buf = storage_zero(256);
     let nodes_buf = storage_zero(256);
-    // Cluster buffer holding relief link table for slot 0 -> relief slot 1, second layer slot 2.
+    // Cluster buffer holding 2-word relief link table for slot 0 -> relief slot 1, second layer slot 2.
     let mut cluster_words = vec![0u32; crate::lighting::clusters::WORDS + crate::decals::WORDS];
     let link_base = crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS + crate::decals::MAX * crate::decals::ROW_WORDS;
-    // relief=slot1(+1=2), height=0, second=slot2(+1=3), follow=15, sharpness=0.
-    cluster_words[link_base] = 2u32 | (3u32 << 16) | (15u32 << 24);
+    // relief=slot1(+1=2), second=slot2(+1=3); word 1: height=0, follow=15, sharpness=0.
+    cluster_words[link_base] = 2u32 | (3u32 << 16);
+    cluster_words[link_base + 1] = 15u32 << 8;
     let clusters_buf = upload(&d, "clusters", B::STORAGE, &cluster_words);
 
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let mut surfaces_data = [[0f32; 4]; art::material::MAX_LAYERS];
+    let mut surfaces_data = vec![[0f32; 4]; art::material::MAX_LAYERS];
     for slot in 0..3 {
         surfaces_data[slot] = [1.0, 0.0, 0.0, 1.0];
     }
     let surfaces_buf = upload(&d, "surfaces", B::UNIFORM, &surfaces_data);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     let verts = [
@@ -2733,15 +2819,18 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
         px
     };
 
-    let make_inst = |tag: u32, rough: f32, metal: f32, wet: f32, mat_flags: u32, layer: u32| Object {
-        current: rows(Mat4::IDENTITY),
-        previous: rows(Mat4::IDENTITY),
-        tint: vec4(1.0, 1.0, 1.0, 1.0),
-        glow: Vec4::ZERO,
-        response: vec4(rough, metal, 1.0, 0.0),
-        meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), layer, NO_LAYER],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let make_inst = |tag: u32, rough: f32, metal: f32, wet: f32, mat_flags: u32, layer: u32| {
+        let (meta2, meta3, cm2) = pack_material_slots(layer, NO_LAYER, 0, 0, 0);
+        Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: vec4(1.0, 1.0, 1.0, 1.0),
+            glow: Vec4::ZERO,
+            response: vec4(rough, metal, 1.0, 0.0),
+            meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     // 1. Roughness & metallic override replace ORM map (0.8 rough, 0.2 metal) instead of multiplying.
@@ -2958,8 +3047,8 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     // Floor quad in XZ plane facing +Y so decals projecting along local -Y hit dead-on.
@@ -2973,15 +3062,16 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     ];
     let vbuf = upload(&d, "floor verts", B::VERTEX, &verts);
     let id_buf = upload(&d, "floor inst ids", B::VERTEX, &[0u32]);
+    let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
     let inst = Object {
         current: rows(Mat4::IDENTITY),
         previous: rows(Mat4::IDENTITY),
         tint: vec4(1.0, 1.0, 1.0, 1.0),
         glow: Vec4::ZERO,
         response: vec4(0.9, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2000, 0.0), 0, NO_LAYER, NO_LAYER],
+        meta: [pack_tag_wetness(2000, 0.0), 0, meta2, meta3],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+        custom_mat: [0, 0, cm2, 0],
     };
     let ibuf = upload(&d, "inst", B::STORAGE, &[inst]);
 
@@ -3330,16 +3420,16 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
         .find(|o| (o.meta[0] & TAG_MASK) == tag_emissive)
         .expect("emissive_prop instance extracted");
 
-    // cam_b is slot 1 => low byte of meta[3] must be RTT_SLOT_BASE + 1.
-    assert_eq!(screen_obj.meta[3] & 0xff, RTT_SLOT_BASE + 1);
+    // cam_b is slot 1 => 12-bit glow slot must be RTT_SLOT_BASE + 1.
+    assert_eq!(unpack_glow_slot(screen_obj.meta[3], screen_obj.custom_mat[2]), RTT_SLOT_BASE + 1);
     // Morph row occupies upper 24 bits without touching low byte!
     assert_ne!(screen_obj.meta[3] >> 8, 0, "morph row must be preserved in upper 24 bits");
     // Default emission on RTT part is 1.0 * tint * state.emission.
     assert!((screen_obj.glow.x - 0.15).abs() < 1e-5);
     assert!((screen_obj.glow.y - 0.75).abs() < 1e-5);
     assert!((screen_obj.glow.z - 0.30).abs() < 1e-5);
-    // Even the last emissive slot stays clear of the camera IDs.
-    assert_eq!(emissive_obj.meta[3] & 0xff, last);
+    // Even the last emissive slot (2015) stays clear of the camera IDs.
+    assert_eq!(unpack_glow_slot(emissive_obj.meta[3], emissive_obj.custom_mat[2]), last);
 }
 
 #[test]
@@ -3395,9 +3485,11 @@ fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision(
 
     let body = plan.instances[0];
     let lens = plan.instances[1];
-    // Body has NO_LAYER in meta[3]; lens has RTT_SLOT_BASE + 0 in meta[3].
-    assert_eq!(body.meta[3] & 0xff, NO_LAYER);
-    assert_eq!(lens.meta[3] & 0xff, RTT_SLOT_BASE);
+    // Body has NO_LAYER; lens has RTT_SLOT_BASE + 0.
+    assert_eq!(unpack_glow_slot(body.meta[3], body.custom_mat[2]), NO_LAYER);
+    assert_eq!(unpack_glow_slot(lens.meta[3], lens.custom_mat[2]), RTT_SLOT_BASE);
+    assert_eq!(unpack_primary_slot(body.meta[2], body.custom_mat[2]), NO_LAYER);
+    assert_eq!(unpack_primary_slot(lens.meta[2], lens.custom_mat[2]), NO_LAYER);
     // Both carry runtime material override bits in meta[1] upper 12 bits AND wetness in meta[0] upper byte.
     for inst in [body, lens] {
         let flags = inst.meta[1] >> 20;
@@ -3409,6 +3501,87 @@ fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision(
         assert!((inst.response.x - 0.3).abs() < 1e-6);
         assert!((inst.response.y - 0.9).abs() < 1e-6);
     }
+}
+
+#[test]
+fn twelve_bit_slot_packing_round_trips_high_materials_and_sixteen_rtt_slots() {
+    let last_mat = material::MAX_LAYERS as u32 - 1;
+    let last_rtt = RTT_SLOT_BASE + (world::MAX_RENDER_TARGETS as u32 - 1);
+    let shading_and_wind = 0xabcd_ef00u32;
+    let morph_meta = 0x1234_5600u32;
+    let custom_flags = 0x003fu32;
+    for (primary, glow) in [(0, NO_LAYER), (500, 2015), (last_mat, last_rtt), (NO_LAYER, RTT_SLOT_BASE)] {
+        let (meta2, meta3, cm2) = pack_material_slots(primary, glow, shading_and_wind, morph_meta, custom_flags);
+        assert_eq!(unpack_primary_slot(meta2, cm2), primary);
+        assert_eq!(unpack_glow_slot(meta3, cm2), glow);
+        assert_eq!(meta2 & !0xff, shading_and_wind);
+        assert_eq!(meta3 & !0xff, morph_meta);
+        assert_eq!(cm2 & 0xffff, custom_flags);
+    }
+
+    // Verify Planner::extract preserves high primary/emissive slots (500, 2015) and
+    // records translucent demand separately for alpha-blended virtual layers.
+    let mut p = world::fixtures::example();
+    p.scene.entities = vec![serde_json::from_value(json!({
+        "id": "glass_high",
+        "name": "Glass High",
+        "components": {
+            "Transform": { "translation": [0., 0., 0.] },
+            "Visual": { "kind": "model", "asset": "panel_hi" }
+        }
+    }))
+    .unwrap()];
+    let mut g = Stream {
+        vertices: vec![
+            ModelVertex::new(vec3(-1., -1., 0.), Vec3::Z, vec2(0., 0.)),
+            ModelVertex::new(vec3(1., -1., 0.), Vec3::Z, vec2(1., 0.)),
+            ModelVertex::new(vec3(0., 1., 0.), Vec3::Z, vec2(0.5, 1.)),
+        ],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let mut m = Manifest::default();
+    m.materials.push(material::Layer {
+        id: "blended_hi".into(),
+        slot: 500,
+        flags: material::ALPHA | material::MODEL,
+        virtual_edge: Some(4096),
+        ..Default::default()
+    });
+    m.materials.push(material::Layer {
+        id: "emissive_hi".into(),
+        slot: last_mat,
+        flags: material::MODEL,
+        ..Default::default()
+    });
+    m.visuals.models.push(Model {
+        source: "panel_hi".into(),
+        pieces: vec![Piece {
+            first: 0,
+            count: 3,
+            min: [-1., -1., -0.1],
+            max: [1., 1., 0.1],
+            material: Finish {
+                texture: Some(500),
+                emissive_map: Some(last_mat),
+                glow: [1., 1., 1.],
+                blend: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    m.visuals.slots = vec![0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |_| None);
+    assert_eq!(plan.transparent.draws.len(), 1);
+    let inst = plan.instances[plan.transparent.draws[0].instances.start as usize];
+    assert_eq!(unpack_primary_slot(inst.meta[2], inst.custom_mat[2]), 500);
+    assert_eq!(unpack_glow_slot(inst.meta[3], inst.custom_mat[2]), last_mat);
+    assert!(plan.demand.scores[500] > 0.0);
+    assert!(plan.demand.translucent_scores[500] > 0.0);
+    assert!(plan.demand.translucent_scores[last_mat as usize] > 0.0);
 }
 
 #[test]

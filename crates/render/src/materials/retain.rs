@@ -1,6 +1,8 @@
 //! Transfer complete pyramids across level-local material indices.
-use super::{Layer, MAX_LAYERS, Materials, w};
-type Slots = [[f32; 4]; MAX_LAYERS];
+use super::{Layer, Materials, w};
+#[cfg(test)]
+use super::MAX_LAYERS;
+type Slots = [[f32; 4]];
 
 // Match a full cooked stack. Neither the name, the array index nor the
 // coarse pixels can distinguish a replacement with different fine detail.
@@ -144,9 +146,9 @@ mod tests {
         let mut b = tile(4, "a");
         a.detail_edge = Some(1024);
         b.detail_edge = a.detail_edge;
-        let mut old = [[0.; 4]; MAX_LAYERS];
+        let mut old = vec![[0.; 4]; MAX_LAYERS];
         old[3] = [1024., 0., (32 + 256 * 3) as f32, 1024.];
-        let base = [[64., 3., 32., 512.]; MAX_LAYERS];
+        let base = vec![[64., 3., 32., 512.]; MAX_LAYERS];
         assert_eq!(
             transfers(&[a.clone()], &old, &[b.clone()], &base),
             vec![[3, 4, 1024]]
@@ -154,18 +156,18 @@ mod tests {
         b.detail_edge = Some(2048);
         assert!(transfers(&[a.clone()], &old, &[b.clone()], &base).is_empty());
         b.detail_edge = Some(1024);
-        let compact = [[64., 2., 32., 256.]; MAX_LAYERS];
+        let compact = vec![[64., 2., 32., 256.]; MAX_LAYERS];
         assert!(transfers(&[a], &old, &[b], &compact).is_empty());
     }
     #[test]
     fn remapping_keeps_the_best_pyramid() {
         let old = [tile(5, "a"), tile(6, "a"), tile(1, "b")];
         let new = [tile(1, "a"), tile(3, "b"), tile(2, "d")];
-        let mut current = [[0.; 4]; MAX_LAYERS];
+        let mut current = vec![[0.; 4]; MAX_LAYERS];
         current[5] = [256., 1., 32., 512.];
         current[6] = [512., 0., 32., 512.];
         current[1] = [64., 3., 32., 512.];
-        let base = [[64., 3., 32., 512.]; MAX_LAYERS];
+        let base = vec![[64., 3., 32., 512.]; MAX_LAYERS];
         assert_eq!(transfers(&old, &current, &new, &base), vec![[6, 1, 512]]);
     }
     #[test]
@@ -173,9 +175,9 @@ mod tests {
         let mut wrong = tile(0, "a");
         wrong.flags = 8;
         let old = [tile(0, "a")];
-        let mut current = [[0.; 4]; MAX_LAYERS];
+        let mut current = vec![[0.; 4]; MAX_LAYERS];
         current[0] = [512., 0., 32., 512.];
-        let base = [[64., 3., 32., 512.]; MAX_LAYERS];
+        let base = vec![[64., 3., 32., 512.]; MAX_LAYERS];
         let mut legacy = tile(1, "a");
         legacy.digest = None;
         let candidates = [
@@ -186,7 +188,7 @@ mod tests {
             tile(MAX_LAYERS as u32, "a"),
         ];
         assert!(transfers(&old, &current, &candidates, &base).is_empty());
-        let compact = [[64., 2., 32., 256.]; MAX_LAYERS];
+        let compact = vec![[64., 2., 32., 256.]; MAX_LAYERS];
         assert!(transfers(&old, &current, &[tile(0, "a")], &compact).is_empty());
     }
 }

@@ -10,7 +10,7 @@
 //! `render` compiles zero cloth/groom simulation code or shaders and keeps
 //! `Visuals::deltas` untouched at zero overhead.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -84,6 +84,12 @@ pub struct FilmMotion {
     pub advance: bool,
 }
 
+/// The compiled pipelines of a host. They belong to a device and to no level, so the renderer can
+/// have them made behind a running game, and keeps them for the levels that follow.
+pub trait SimPrograms: w::WasmNotSendSync + 'static {
+    fn as_any(&self) -> &dyn Any;
+}
+
 /// Live presentation-only cloth & hair-strand groom simulation instance owned by `pe-cloth`.
 pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn is_empty(&self) -> bool;
@@ -94,6 +100,10 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
         descriptor_rows: usize,
         rows_capacity: &mut usize,
     ) -> Result<(), String>;
+    /// Use these pipelines. Without any, `attach_gpu` makes its own once something needs them.
+    fn share_programs(&mut self, programs: &dyn SimPrograms);
+    /// The pipelines in use, for another level.
+    fn programs(&self) -> Option<Arc<dyn SimPrograms>>;
     fn attach_gpu(&mut self, device: &Device, deltas: &Buffer);
     fn rebind_deltas(&mut self, device: &Device, deltas: &Buffer);
     fn on_detail_installed(
@@ -112,6 +122,9 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn piece_travel(&self, key: SimPieceKey) -> f32;
     fn begin_frame(&mut self);
     fn set_film(&mut self, film: Option<FilmMotion>);
+    /// Before the pieces of every draw: how far the origin of a streamed world has moved since the
+    /// level opened. What the pieces keep in the world moves along.
+    fn set_origin(&mut self, origin: Vec3);
     fn advancing(&self) -> bool;
     fn moves_root(&self, root_index: usize) -> bool;
     fn hold(&self) -> Held;
@@ -159,6 +172,8 @@ pub trait PresentationSimHost: Send + Sync + 'static {
         parts: &[PartDiscovery],
         stream: &art::visual::Stream,
     ) -> Box<dyn PresentationSimHandle>;
+    /// Compile every pipeline that a level with cloth or hair needs.
+    fn compile(&self, device: &Device) -> Arc<dyn SimPrograms>;
 }
 
 fn sim_host_store() -> &'static RwLock<Option<Arc<dyn PresentationSimHost>>> {
@@ -241,6 +256,21 @@ impl PresentationSim {
         }
     }
 
+    /// The pipelines for a level that is on its way.
+    pub fn compile(d: &Device) -> Option<Arc<dyn SimPrograms>> {
+        sim_host().map(|h| h.compile(d))
+    }
+
+    pub fn share_programs(&mut self, programs: &dyn SimPrograms) {
+        if let Some(s) = &mut self.inner {
+            s.share_programs(programs);
+        }
+    }
+
+    pub fn programs(&self) -> Option<Arc<dyn SimPrograms>> {
+        self.inner.as_ref()?.programs()
+    }
+
     pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {
         if let Some(s) = &mut self.inner {
             s.attach_gpu(d, deltas);
@@ -298,6 +328,12 @@ impl PresentationSim {
     pub fn set_film(&mut self, film: Option<FilmMotion>) {
         if let Some(s) = &mut self.inner {
             s.set_film(film);
+        }
+    }
+
+    pub fn set_origin(&mut self, origin: Vec3) {
+        if let Some(s) = &mut self.inner {
+            s.set_origin(origin);
         }
     }
 

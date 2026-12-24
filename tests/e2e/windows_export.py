@@ -15,12 +15,15 @@ import shutil
 import struct
 import subprocess
 import sys
+import zipfile
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
 from desktop_player import PLAYER as HOST, author, icon_png
 from engine_fixture import ROOT, bell_yard, fixture, link_folder
+if sys.platform == "win32":
+    import win32
 
 
 
@@ -199,6 +202,10 @@ def session(p):
 
     name = json.loads((win_dir / "content/world.json").read_text())["game"]["name"]
     program = check_program(exe, name)
+    first = p.call("export.zip", path="dist/win", requestKey="zip")
+    assert first == p.call("export.zip", path="dist/win", requestKey="zip") and Path(first["path"]).parent == p.root / "dist"
+    assert p.call("export.zip", path="dist/win-again", output="dist/other/game.zip", requestKey="zip-2")["sha256"] == first["sha256"]
+    p.call("export.zip", path="dist/win", output="game.zip", requestKey="zip-3", reject="dist")
     branded = export("win-icon", target="windows-x64", icon="assets/icon.png")
     assert branded["icon"] == "game" and branded["manifestSha256"] == export("mac-icon", icon="assets/icon.png")["manifestSha256"]
     assert check_program(Path(branded["executable"]), name)["icon"] != program["icon"]
@@ -224,8 +231,18 @@ def session(p):
 
 
 def example(p):
-    """The documented command, on a project folder."""
+    """The documented command, on a project folder whose game has details of its own."""
     project = bell_yard(p.temp / "bell-yard")
+    game = json.loads((project / "game.json").read_text(encoding="utf-8"))
+    game["release"] = dict(version="2.7.1-beta.3", company="Two Lamps", copyright="© 2026 Two Lamps", icon="own.png")
+    (project / "game.json").write_text(json.dumps(game), encoding="utf-8")
+    (project / "own.png").write_bytes(b"GIF89a")
+    shipped = lambda *a: subprocess.run([str(p.binary), "zip", *map(str, a)], capture_output=True, text=True, encoding="utf-8", env=p.env, cwd=ROOT, timeout=600)
+    refused = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/refused"],
+                             capture_output=True, text=True, encoding="utf-8", env=p.env, cwd=ROOT, timeout=60)
+    assert refused.returncode and "own.png from game.release.icon: the icon must be a PNG" in refused.stdout + refused.stderr, refused
+    assert not list((project / "dist").glob("refused*"))
+    (project / "own.png").write_bytes(icon_png(300, 200))
     proc = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/windows"],
                           capture_output=True, text=True, env=p.env, cwd=ROOT, timeout=600)
     assert not proc.returncode, proc.stdout + proc.stderr
@@ -234,9 +251,51 @@ def example(p):
     assert out["target"] == "windows-x64" and exe == folder / "bell-yard.exe", out
     files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
     program = check_program(exe, "Bell Yard")
+    assert (out["version"], out["icon"]) == ("2.7.1-beta.3", "game"), out
+    if not MAC:
+        # As Explorer reads them.
+        said = win32.details(exe)
+        assert said["CompanyName"] == "Two Lamps" and said["LegalCopyright"] == "© 2026 Two Lamps", said
+        assert said["FileVersion"] == said["ProductVersion"] == "2.7.1-beta.3" and said["fixed"][2:4] == (2 << 16 | 7, 1 << 16), said
+    archive = zipped(shipped, folder, p.temp, out.get("warnings", []))
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
-    return dict(files=files, program=program)
+    return dict(files=files, program=program, archive=archive)
+
+
+def zipped(command, folder, temp, warned):
+    """One zip of the export, read by two programs that know nothing of the engine."""
+    def made(*a):
+        proc = command(folder, *a)
+        assert not proc.returncode, proc.stdout + proc.stderr
+        return json.loads(proc.stdout)
+    out = made()
+    # The compiler of the computer that runs this can be one or the other.
+    assert ("warnings" in out) == any("not cleared" in w for w in warned), (out, warned)
+    path = Path(out["path"])
+    assert path == folder.parent / "bell-yard-2.7.1-beta.3-windows-x64.zip" and out["signed"] is False, out
+    raw = path.read_bytes()
+    assert (out["bytes"], out["sha256"], out["files"]) == (len(raw), sha(raw), len(tree(folder)))
+    want = {"bell-yard/" + name: data for name, data in tree(folder).items()}
+    with zipfile.ZipFile(path) as z:
+        assert z.testzip() is None and [i.filename for i in z.infolist()] == sorted(want)
+        assert all(z.read(i) == want[i.filename] and i.date_time == (1980, 1, 1, 0, 0, 0) for i in z.infolist())
+    # Windows and macOS come with this one.
+    tar = Path(os.environ["SystemRoot"], "System32/tar.exe") if os.name == "nt" else "tar"
+    (temp / "unpacked").mkdir()
+    subprocess.run([str(tar), "-xf", str(path), "-C", str(temp / "unpacked")], check=True, timeout=120)
+    assert tree(temp / "unpacked") == want
+    again = made("--output", temp / "again.zip")
+    assert again["sha256"] == out["sha256"]
+    # A damaged game is not shipped, and the zip that is there stays.
+    orders = folder / "content/orders.psbc"
+    data = orders.read_bytes()
+    orders.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    proc = command(folder)
+    assert proc.returncode and "orders.psbc differs from the exported game" in proc.stdout + proc.stderr, proc
+    orders.write_bytes(data)
+    assert path.read_bytes() == raw and [f.name for f in folder.parent.iterdir() if f.is_file()] == [path.name]
+    return dict(bytes=len(raw), of=sum(map(len, want.values())))
 
 
 if __name__ == "__main__":

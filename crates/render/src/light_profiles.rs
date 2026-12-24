@@ -64,14 +64,19 @@ pub struct Profiles {
     pub view: w::TextureView,
     pending: Option<Vec<u8>>,
     edge: u32,
+    capacity: usize,
     names: Vec<(String, &'static str, usize)>,
     gains: Vec<f32>,
 }
 impl Profiles {
     /// A project without profiles keeps one dark texel, so the binding is
-    /// always whole.
+    /// always whole. Runtime layer count clamps to the device's
+    /// `max_texture_array_layers` so 256-layer WebGPU and 2048-layer native
+    /// adapters both work cleanly.
     pub fn new(d: &w::Device, p: &Project, world: Option<&World>, tier: crate::tier::Tier) -> Self {
-        let list = used(p, world);
+        let capacity = MAX_PROFILES.min(d.limits().max_texture_array_layers as usize).max(1);
+        let mut list = used(p, world);
+        list.truncate(capacity);
         let edge = if list.is_empty() { 1 } else { edge(tier) };
         let layers = list.len().max(1) as u32;
         let texture = d.create_texture(&w::TextureDescriptor {
@@ -89,7 +94,7 @@ impl Profiles {
         let pending = if list.is_empty() { vec![0, 0, 0, 255] } else { list.iter().flat_map(|(_, r)| r.rgba(edge as usize)).collect() };
         let names = list.iter().map(|(id, r)| (id.clone(), r.mapping.name(), r.channels)).collect();
         let gains = list.iter().map(|(_, r)| gain(r)).collect();
-        Self { texture, view, pending: Some(pending), edge, names, gains }
+        Self { texture, view, pending: Some(pending), edge, capacity, names, gains }
     }
     /// Write the layers once, on the first frame that has a queue.
     pub fn upload(&mut self, q: &w::Queue) {
@@ -117,6 +122,63 @@ impl Profiles {
     }
     pub fn report(&self) -> Value {
         json!({"layers":self.names.iter().zip(&self.gains).enumerate().map(|(i,((id,mapping,channels),gain))|json!({"asset":id,"layer":i,"mapping":mapping,"channels":channels,"gain":gain})).collect::<Vec<_>>(),
-            "texels":self.edge,"bytes":self.bytes(),"capacity":MAX_PROFILES,"format":"rgba8unorm-srgb"})
+            "texels":self.edge,"bytes":self.bytes(),"capacity":self.capacity,"maxProfiles":MAX_PROFILES,"format":"rgba8unorm-srgb"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_up_to_256_profiles() {
+        assert_eq!(MAX_PROFILES, 256);
+        let mut p = world::fixtures::example();
+        let raster = Raster {
+            mapping: Mapping::Projected,
+            channels: 1,
+            texels: vec![255; world::light_profile::SIZE * world::light_profile::SIZE],
+            solid_angle: 0.,
+            peak_candela: 0.,
+            lumens: 0.,
+        };
+        let settings = json!({"profile": raster.settings()});
+        p.scene.entities.clear();
+        for i in 0..MAX_PROFILES + 10 {
+            let id = format!("prof_{i:03}");
+            p.assets.insert(
+                id.clone(),
+                world::Asset {
+                    digest: "0".repeat(64),
+                    format: "profile".into(),
+                    source: String::new(),
+                    license: "test".into(),
+                    author: "test".into(),
+                    distribute: false,
+                    bytes: 1,
+                    settings: settings.clone(),
+                },
+            );
+            let entity = json!({
+                "id": format!("spot_{i:03}"),
+                "name": format!("Spot {i}"),
+                "components": {
+                    "Transform": {"translation": [0, 3, 0]},
+                    "Light": {
+                        "color": "#ffffff",
+                        "lumens": 400,
+                        "radius": 6,
+                        "spot": {"inner": 10, "outer": 35, "direction": [0, -1, 0]},
+                        "profile": {"asset": id}
+                    }
+                }
+            });
+            p.scene.entities.push(serde_json::from_value(entity).unwrap());
+        }
+        let found = used(&p, None);
+        assert_eq!(found.len(), MAX_PROFILES);
+        let mapped = slots(&p, None);
+        assert_eq!(mapped.len(), MAX_PROFILES);
+        assert_eq!(mapped["prof_255"].layer, 255);
     }
 }

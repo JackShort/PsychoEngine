@@ -422,6 +422,7 @@ fn push_particle(out: &mut Vec<u8>, p: &Particle) {
     push_f32(out, p.stretch);
     push_u32(out, p.handle);
     push_u32(out, p.flags);
+    push_u32(out, p.light_status);
     push_u32(out, p.ticks);
     push_u32(out, p.born);
     push_u32(out, p.ordinal);
@@ -449,6 +450,7 @@ fn read_particle(bytes: &[u8], off: &mut usize) -> Result<Particle, String> {
         stretch: read_f32(bytes, off)?,
         handle: read_u32(bytes, off)?,
         flags: read_u32(bytes, off)?,
+        light_status: read_u32(bytes, off)?,
         ticks: read_u32(bytes, off)?,
         born: read_u32(bytes, off)?,
         ordinal: read_u32(bytes, off)?,
@@ -459,12 +461,9 @@ fn read_particle(bytes: &[u8], off: &mut usize) -> Result<Particle, String> {
 }
 
 impl State {
-    /// Allocate a zeroed `State` directly on the heap without blowing the stack.
+    /// Allocate an empty `State` on the heap.
     pub fn boxed_empty() -> Box<Self> {
-        // State is ~404 KiB; copy-initializing on stack can overflow small threads.
-        let mut v = Vec::<Self>::with_capacity(1);
-        v.push(Self::EMPTY);
-        v.into_boxed_slice().into_vec().into_iter().next().map(Box::new).unwrap()
+        Box::new(Self::EMPTY)
     }
 
     pub fn clone_boxed(&self) -> Box<Self> {
@@ -487,7 +486,8 @@ impl State {
         push_u32(out, self.lookup_budget);
         push_u32(out, self.next_receipt);
 
-        // Non-empty receipts indexed sparsely
+        // Receipt ring length + non-empty receipts indexed sparsely
+        push_u32(out, self.receipts.len() as u32);
         let receipt_count = self.receipts.iter().filter(|r| r.status != 0 || r.id != 0).count() as u32;
         push_u32(out, receipt_count);
         for (idx, r) in self.receipts.iter().enumerate() {
@@ -518,11 +518,11 @@ impl State {
 
         // Active event queue side + live pending items
         let side = (self.side & 1) as usize;
-        let qcount = (self.count as usize).min(EVENT_GROUPS);
+        let qcount = self.pending[side].len();
         push_u32(out, side as u32);
         push_u32(out, qcount as u32);
-        for i in 0..qcount {
-            push_pending(out, &self.pending[side][i]);
+        for item in &self.pending[side] {
+            push_pending(out, item);
         }
 
         // Live particles per emitter ring
@@ -543,6 +543,7 @@ impl State {
 
     pub fn decode_canonical(plan: &Plan, bytes: &[u8], off: &mut usize) -> Result<Box<Self>, String> {
         let mut s = Box::new(Self::EMPTY);
+        s.ensure_slots(plan.total_slots() as usize);
         s.tick = read_u32(bytes, off)?;
         s.fault = read_u32(bytes, off)?;
         s.started = read_u32(bytes, off)?;
@@ -551,17 +552,22 @@ impl State {
         s.budget = read_u32(bytes, off)?;
         s.lookup_budget = read_u32(bytes, off)?;
         s.next_receipt = read_u32(bytes, off)?;
-        if s.next_receipt as usize >= REQUESTS {
+
+        let receipt_len = read_u32(bytes, off)? as usize;
+        if receipt_len > MAX_REQUESTS {
+            return Err("VFX snapshot receipt_len exceeds MAX_REQUESTS".into());
+        }
+        if s.next_receipt as usize > receipt_len.max(REQUESTS) {
             return Err("VFX snapshot next_receipt out of range".into());
         }
-
+        s.receipts.resize(receipt_len, Receipt::default());
         let receipt_count = read_u32(bytes, off)? as usize;
-        if receipt_count > REQUESTS {
-            return Err("VFX snapshot receipt_count exceeds REQUESTS".into());
+        if receipt_count > receipt_len {
+            return Err("VFX snapshot receipt_count exceeds receipt_len".into());
         }
         for _ in 0..receipt_count {
             let idx = read_u32(bytes, off)? as usize;
-            if idx >= REQUESTS {
+            if idx >= receipt_len {
                 return Err("VFX snapshot receipt index out of range".into());
             }
             s.receipts[idx] = read_receipt(bytes, off)?;
@@ -575,6 +581,9 @@ impl State {
             let idx = read_u32(bytes, off)? as usize;
             if idx >= INSTANCES {
                 return Err("VFX snapshot instance index out of range".into());
+            }
+            if idx >= s.instances.len() {
+                s.instances.resize(idx + 1, Instance::default());
             }
             s.instances[idx] = read_instance(bytes, off)?;
         }
@@ -591,13 +600,14 @@ impl State {
 
         let side = read_u32(bytes, off)? as usize;
         let qcount = read_u32(bytes, off)? as usize;
-        if side > 1 || qcount > EVENT_GROUPS {
+        if side > 1 || qcount > MAX_EVENT_GROUPS {
             return Err("VFX snapshot event queue header out of range".into());
         }
         s.side = side as u32;
         s.count = qcount as u32;
-        for i in 0..qcount {
-            s.pending[side][i] = read_pending(bytes, off)?;
+        s.pending[side].reserve(qcount.min(1024));
+        for _ in 0..qcount {
+            s.pending[side].push(read_pending(bytes, off)?);
         }
 
         for ei in 0..ec {
@@ -605,6 +615,9 @@ impl State {
             let live = read_u32(bytes, off)?;
             if live > e.capacity || live != s.emitters[ei].live {
                 return Err("VFX snapshot particle live count mismatch".into());
+            }
+            if e.capacity > 0 && s.heads[ei] >= e.capacity {
+                return Err("VFX snapshot emitter ring head out of range".into());
             }
             for j in 0..live {
                 let idx = slot(e, s.heads[ei], j);

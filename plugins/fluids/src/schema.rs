@@ -16,23 +16,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use world::{Issue, Project, Result, valid_id};
 
 // ============================================================================
-// Native Bounded Capacities (replaces legacy 40 KiB Wasm cap & 320/96 limits)
+// Native Unconstrained Capacities (replaces legacy Wasmi caps)
 // ============================================================================
 
-pub const MAX_REGIONS: usize = 8;
-pub const MAX_RESOLUTION_AXIS: usize = 64;
-pub const MAX_CELLS: usize = 4096;
-pub const MAX_PARCELS: usize = 2048;
-pub const MAX_SOURCES: usize = 16;
-pub const MAX_COLLIDERS: usize = 16;
-pub const MAX_FIELDS: usize = 16;
-pub const MAX_SENSORS: usize = 16;
-pub const MAX_NOZZLES: usize = 16;
-pub const MAX_TRANSFERS: usize = 64;
-pub const MAX_CUSTOM_MATERIALS: usize = 64;
+pub const MAX_REGIONS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_RESOLUTION_AXIS: usize = 512;
+pub const MAX_CELLS: usize = 1_048_576;
+pub const MAX_PARCELS: usize = 1_048_576;
+pub const MAX_SOURCES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_COLLIDERS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_FIELDS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_SENSORS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_NOZZLES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_TRANSFERS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_CUSTOM_MATERIALS: usize = world::budgets::SAFE_MAX_COUNT;
 
-/// GPU presentation slots supported simultaneously by the WebGPU shaders.
+/// Default/minimum GPU presentation slots; coarse presentation grows dynamically beyond 2.
 pub const GPU_SLOTS: usize = 2;
+/// Default detailed 3D GPU brick pool capacity (configurable via `FluidsConfig::detail_bricks`).
+pub const DEFAULT_DETAIL_BRICKS: u32 = 512;
+pub const MIN_DETAIL_BRICKS: u32 = 128;
+pub const MAX_DETAIL_BRICKS: u32 = 2_048;
+/// Default detailed 3D GPU liquid particle pool capacity (configurable via `FluidsConfig::detail_particles`).
+pub const DEFAULT_DETAIL_PARTICLES: u32 = 131_072;
+pub const MIN_DETAIL_PARTICLES: u32 = 2_048;
+pub const MAX_DETAIL_PARTICLES: u32 = 4_194_304;
 /// Coarse presentation cell slots per GPU region (`flow` channel layout).
 pub const GPU_CELLS: usize = 320;
 /// Coarse presentation parcel slots per GPU region (`flow` channel layout).
@@ -311,6 +319,12 @@ pub struct FluidsConfig {
     pub schema: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional detailed 3D GPU brick pool size (defaults to 512 when omitted; valid 128..=2048).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_bricks: Option<u32>,
+    /// Optional detailed 3D GPU liquid particle pool size (defaults to 131_072 when omitted; valid 2_048..=4_194_304).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_particles: Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub materials: BTreeMap<String, MaterialOverride>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -603,6 +617,12 @@ pub struct DetailConfig {
     pub splash: f32,
     pub foam: f32,
     pub capacity: f32,
+    /// Optional override for the shared detailed GPU brick pool size (defaults to 512).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bricks: Option<u32>,
+    /// Optional override for the shared detailed GPU liquid particle pool size (defaults to 131_072).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub particles: Option<u32>,
 }
 
 impl Default for DetailConfig {
@@ -627,12 +647,28 @@ impl Default for DetailConfig {
             splash: 0.95,
             foam: 0.6,
             capacity: 0.0,
+            bricks: None,
+            particles: None,
         }
     }
 }
 
 impl DetailConfig {
     pub fn validate(&self) -> Result<()> {
+        if let Some(b) = self.bricks
+            && !(MIN_DETAIL_BRICKS..=MAX_DETAIL_BRICKS).contains(&b)
+        {
+            return Err(format!(
+                "fluids detail.bricks must be within {MIN_DETAIL_BRICKS}..={MAX_DETAIL_BRICKS}"
+            ));
+        }
+        if let Some(p) = self.particles
+            && !(MIN_DETAIL_PARTICLES..=MAX_DETAIL_PARTICLES).contains(&p)
+        {
+            return Err(format!(
+                "fluids detail.particles must be within {MIN_DETAIL_PARTICLES}..={MAX_DETAIL_PARTICLES}"
+            ));
+        }
         if !(1..=2).contains(&self.share)
             || !self.follow.is_finite()
             || !(0.0..=20.0).contains(&self.follow)
@@ -899,7 +935,47 @@ impl FluidsConfig {
             .any(|r| r.detail.is_some_and(|d| d.enabled))
     }
 
+    pub fn resolved_detail_bricks(&self) -> u32 {
+        let mut raw = self.detail_bricks.unwrap_or(DEFAULT_DETAIL_BRICKS);
+        for r in &self.regions {
+            if let Some(d) = r.detail
+                && d.enabled
+                && let Some(b) = d.bricks
+            {
+                raw = raw.max(b);
+            }
+        }
+        crate::detail::normalize_bricks(raw)
+    }
+
+    pub fn resolved_detail_particles(&self) -> u32 {
+        let mut raw = self.detail_particles.unwrap_or(DEFAULT_DETAIL_PARTICLES);
+        for r in &self.regions {
+            if let Some(d) = r.detail
+                && d.enabled
+                && let Some(p) = d.particles
+            {
+                raw = raw.max(p);
+            }
+        }
+        crate::detail::normalize_particles(raw)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(b) = self.detail_bricks
+            && !(MIN_DETAIL_BRICKS..=MAX_DETAIL_BRICKS).contains(&b)
+        {
+            return Err(format!(
+                "fluids.detailBricks must be within {MIN_DETAIL_BRICKS}..={MAX_DETAIL_BRICKS}"
+            ));
+        }
+        if let Some(p) = self.detail_particles
+            && !(MIN_DETAIL_PARTICLES..=MAX_DETAIL_PARTICLES).contains(&p)
+        {
+            return Err(format!(
+                "fluids.detailParticles must be within {MIN_DETAIL_PARTICLES}..={MAX_DETAIL_PARTICLES}"
+            ));
+        }
         if self.materials.len() > MAX_CUSTOM_MATERIALS {
             return Err(format!(
                 "fluids.materials supports at most {MAX_CUSTOM_MATERIALS} custom entries"
@@ -1368,10 +1444,10 @@ pub struct FluidDomainComponent {
     #[pe(min = 0.01, max = 1000.0)]
     pub size: [f32; 3],
     /// Grid cells `[nx, ny, nz]` (collapsed axis must be 1).
-    #[pe(min = 1, max = 64)]
+    #[pe(min = 1, max = 512)]
     pub resolution: [u32; 3],
-    /// FLIP parcel capacity (1..=2048 for FLIP, 0 otherwise).
-    #[pe(min = 0, max = 2048)]
+    /// FLIP parcel capacity (1..=1048576 for FLIP, 0 otherwise).
+    #[pe(min = 0, max = 1048576)]
     pub particles: u32,
     /// Pressure iterations per substep.
     #[pe(min = 1, max = 16)]

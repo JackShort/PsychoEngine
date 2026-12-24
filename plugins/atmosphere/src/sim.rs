@@ -9,11 +9,11 @@
 use crate::AtmospherePlugin;
 use crate::attach::Link;
 use crate::edit::Tween;
-use crate::field::{Packet, Row, Vec3, at, hash, id};
+use crate::field::{Packet, Row, Vec3, at, group_begin, hash, id};
 use crate::schema::{
-    AtmosphereConfig, BEGIN, CAP, CLIMATE_GRID_WORDS, CLOUD, CloudVolumeComponent, EVENT,
-    LightningAnchorComponent, REGION, STORM_ROWS, SURFACE, SurfaceReceiverComponent, TRAVEL_ROWS,
-    TRAVEL_STRIDE, U24, WeatherRegionComponent,
+    AtmosphereConfig, BEGIN, CAP, CLOUD, CloudVolumeComponent, EVENT, LightningAnchorComponent,
+    REGION, STORM_ROWS, STRIDE, SURFACE, SurfaceReceiverComponent, TRAVEL_ROWS, TRAVEL_STRIDE, U24,
+    WeatherRegionComponent,
 };
 use glam::Vec3 as GVec3;
 use serde_json::{Value, json};
@@ -28,15 +28,16 @@ use world::plugin::{
 use world::{Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEAT";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Complete deterministic runtime state for `pe-atmosphere`.
 #[derive(Clone, Debug)]
 pub struct AtmosphereState {
     // --- Authoritative state (serialized in deterministic binary snapshot) ---
     pub p: Packet,
-    pub transitions: [Tween; CAP],
-    pub links: [[Link; CAP]; 3],
+    pub group_cap: [usize; 4],
+    pub transitions: Vec<Tween>,
+    pub links: [Vec<Link>; 3],
     pub n: [u32; 4],
     pub axis: Vec3,
     pub requested: [u32; 3],
@@ -55,7 +56,7 @@ pub struct AtmosphereState {
     pub clipped: u32,
     pub rebuilds: u32,
     pub travel_len: u32,
-    pub travel: [Row; TRAVEL_ROWS],
+    pub travel: Vec<Row>,
     pub light_count: u32,
     pub baseline_weather: Weather,
     pub optics: Option<world::climate::light::Optics>,
@@ -65,17 +66,21 @@ pub struct AtmosphereState {
     pub frame: Vec3,
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
-    pub grid: [u32; CLIMATE_GRID_WORDS],
+    pub grid: Vec<u32>,
     pub grid_len: usize,
     pub lights: Vec<PluginLight>,
 }
 
 impl Default for AtmosphereState {
     fn default() -> Self {
+        let mut p = vec![[0.0; 4]; STORM_ROWS];
+        p[6] = BEGIN.map(|o| o as f32);
+        p[7] = [12_288.0, 14_336.0, 16_384.0, 17_408.0];
         Self {
-            p: [[0.0; 4]; STORM_ROWS],
-            transitions: [Tween::default(); CAP],
-            links: std::array::from_fn(|_| std::array::from_fn(|_| Link::default())),
+            p,
+            group_cap: [9, 8, 8, 8],
+            transitions: Vec::new(),
+            links: [Vec::new(), Vec::new(), Vec::new()],
             n: [0; 4],
             axis: [0.0; 3],
             requested: [7, 5, 7],
@@ -94,13 +99,13 @@ impl Default for AtmosphereState {
             clipped: 0,
             rebuilds: 0,
             travel_len: 0,
-            travel: [[0.0; 4]; TRAVEL_ROWS],
+            travel: vec![[0.0; 4]; TRAVEL_ROWS],
             light_count: 0,
             baseline_weather: Weather::from(&world::Environment::default()),
             optics: None,
             sky_clouds: None,
             frame: [0.0; 3],
-            grid: [0; CLIMATE_GRID_WORDS],
+            grid: Vec::new(),
             grid_len: 0,
             lights: Vec::new(),
         }
@@ -108,6 +113,57 @@ impl Default for AtmosphereState {
 }
 
 impl AtmosphereState {
+    /// Grow the packet backing `Vec` when group `g` needs more than `self.group_cap[g]` slots,
+    /// repacking all groups contiguously and updating the dynamic offset header in `p[6]`.
+    pub fn ensure_group_capacity(&mut self, g: usize, needed: usize) {
+        if needed <= self.group_cap[g] {
+            return;
+        }
+        let mut cap = self.group_cap[g].max(8);
+        while cap < needed {
+            cap = cap.saturating_mul(2);
+        }
+        let mut new_caps = self.group_cap;
+        new_caps[g] = cap;
+        let old_off = [
+            group_begin(&self.p, REGION),
+            group_begin(&self.p, CLOUD),
+            group_begin(&self.p, SURFACE),
+            group_begin(&self.p, EVENT),
+        ];
+        let off0 = BEGIN[REGION];
+        let off1 = off0 + new_caps[REGION] * STRIDE[REGION];
+        let off2 = off1 + new_caps[CLOUD] * STRIDE[CLOUD];
+        let off3 = off2 + new_caps[SURFACE] * STRIDE[SURFACE];
+        let new_off = [off0, off1, off2, off3];
+        let new_len = (off3 + new_caps[EVENT] * STRIDE[EVENT]).max(STORM_ROWS);
+        let mut next = vec![[0.0; 4]; new_len];
+        next[..BEGIN[REGION]].copy_from_slice(&self.p[..BEGIN[REGION]]);
+        for grp in 0..4 {
+            let rows = (self.n[grp] as usize) * STRIDE[grp];
+            if rows > 0 {
+                let src = old_off[grp];
+                let dst = new_off[grp];
+                next[dst..dst + rows].copy_from_slice(&self.p[src..src + rows]);
+            }
+        }
+        next[6] = new_off.map(|o| o as f32);
+        self.p = next;
+        self.group_cap = new_caps;
+    }
+
+    /// Compute the dynamic sprite slot partition `[precip_end, impact_end, tracer_end, total]`.
+    pub fn sprite_partition(&self) -> [u32; 4] {
+        let precip = 12_288u32;
+        let impacts = self.n[SURFACE].max(8).saturating_mul(256);
+        let local_regions = self.n[REGION].saturating_sub(1);
+        let tracers = local_regions.max(8).saturating_mul(256);
+        let bolts = self.n[EVENT].max(8).saturating_mul(128);
+        let impact_end = precip.saturating_add(impacts);
+        let tracer_end = impact_end.saturating_add(tracers);
+        let total = tracer_end.saturating_add(bolts);
+        [precip, impact_end, tracer_end, total]
+    }
     #[inline]
     pub fn seed(&self) -> u32 {
         self.p[1][3] as u32
@@ -160,7 +216,7 @@ impl AtmosphereState {
         Ok(state)
     }
 
-    /// Update header rows (`p[0..5]` and global fallback lanes) for `tick`.
+    /// Update header rows (`p[0..8]` and global fallback lanes) for `tick`.
     pub fn sync_packet_header(&mut self, tick: u32) {
         let w = self.weather_row();
         self.p[4] = w;
@@ -170,8 +226,9 @@ impl AtmosphereState {
         if self.n[REGION] > 0 {
             self.p[2][0] = (self.n[REGION] - 1) as f32;
         }
+        self.p[7] = self.sprite_partition().map(|v| v as f32);
         if self.n[REGION] > 0 {
-            let g = BEGIN[REGION];
+            let g = group_begin(&self.p, REGION);
             let m = self.p[g][2] as u32;
             if (m & 8) == 0 {
                 self.p[g + 8][3] = w[3];
@@ -212,7 +269,9 @@ impl AtmosphereState {
         if !self.active {
             if self.dirty {
                 self.grid_len = 0;
-                self.grid[0] = 0;
+                if !self.grid.is_empty() {
+                    self.grid[0] = 0;
+                }
                 self.calls = self.calls.saturating_add(2);
                 self.dirty = false;
             }
@@ -234,7 +293,8 @@ impl AtmosphereState {
         shift_place(&mut self.p[0], delta);
         for (g, center) in [(REGION, 1), (CLOUD, 1), (SURFACE, 0), (EVENT, 0)] {
             for j in 0..self.n[g] as usize {
-                shift_place(&mut self.p[at(g, j) + center], delta);
+                let row_idx = at(&self.p, g, j) + center;
+                shift_place(&mut self.p[row_idx], delta);
             }
         }
         for tween in self.transitions.iter_mut().filter(|t| t.id != 0) {
@@ -470,9 +530,14 @@ impl PluginState for AtmosphereState {
         for v in self.resolution {
             push_u32(&mut out, v);
         }
+        for v in self.group_cap {
+            push_u32(&mut out, v as u32);
+        }
+        push_u32(&mut out, self.p.len() as u32);
         for row in &self.p {
             push_row(&mut out, *row);
         }
+        push_u32(&mut out, self.transitions.len() as u32);
         for t in &self.transitions {
             push_u32(&mut out, t.field);
             push_u32(&mut out, t.g);
@@ -485,6 +550,7 @@ impl PluginState for AtmosphereState {
             push_vec3(&mut out, t.to);
         }
         for group in &self.links {
+            push_u32(&mut out, group.len() as u32);
             for link in group {
                 push_u32(&mut out, link.id);
                 push_opt_str(&mut out, link.target.as_deref());
@@ -494,6 +560,7 @@ impl PluginState for AtmosphereState {
             }
         }
         push_u32(&mut out, self.travel_len);
+        push_u32(&mut out, self.travel.len() as u32);
         for row in &self.travel {
             push_row(&mut out, *row);
         }
@@ -562,7 +629,7 @@ impl PluginState for AtmosphereState {
         for v in &mut next.n {
             *v = r.u32()?;
         }
-        if next.n[0] as usize > CAP + 1
+        if next.n[0] as usize > CAP.saturating_add(1)
             || next.n[1] as usize > CAP
             || next.n[2] as usize > CAP
             || next.n[3] as usize > CAP
@@ -576,10 +643,31 @@ impl PluginState for AtmosphereState {
         for v in &mut next.resolution {
             *v = r.u32()?;
         }
-        for row in &mut next.p {
-            *row = r.row()?;
+        for v in &mut next.group_cap {
+            *v = r.u32()? as usize;
         }
-        for t in &mut next.transitions {
+        let p_len = r.u32()? as usize;
+        if p_len < STORM_ROWS || p_len > world::budgets::SAFE_MAX_COUNT {
+            return Err("atmosphere snapshot packet length out of range".into());
+        }
+        next.p = Vec::with_capacity(p_len);
+        for _ in 0..p_len {
+            next.p.push(r.row()?);
+        }
+        for grp in 0..4 {
+            let end = group_begin(&next.p, grp)
+                .saturating_add((next.n[grp] as usize).saturating_mul(STRIDE[grp]));
+            if end > next.p.len() {
+                return Err("atmosphere snapshot group layout exceeds packet length".into());
+            }
+        }
+        let transitions_len = r.u32()? as usize;
+        if transitions_len > world::budgets::SAFE_MAX_COUNT {
+            return Err("atmosphere snapshot transition count exceeds safe limit".into());
+        }
+        next.transitions = Vec::with_capacity(transitions_len);
+        for _ in 0..transitions_len {
+            let mut t = Tween::default();
             t.field = r.u32()?;
             t.g = r.u32()?;
             t.id = r.u32()?;
@@ -589,22 +677,36 @@ impl PluginState for AtmosphereState {
             t.ease = r.u32()?;
             t.from = r.vec3()?;
             t.to = r.vec3()?;
+            next.transitions.push(t);
         }
         for group in &mut next.links {
-            for link in group {
+            let links_len = r.u32()? as usize;
+            if links_len > world::budgets::SAFE_MAX_COUNT {
+                return Err("atmosphere snapshot link count exceeds safe limit".into());
+            }
+            group.clear();
+            group.reserve(links_len);
+            for _ in 0..links_len {
+                let mut link = Link::default();
                 link.id = r.u32()?;
                 link.target = r.opt_str()?;
                 link.offset = r.vec3()?;
                 link.orient = r.bool()?;
                 link.available = r.bool()?;
+                group.push(link);
             }
         }
         next.travel_len = r.u32()?;
-        if next.travel_len as usize > TRAVEL_ROWS {
+        let travel_cap = r.u32()? as usize;
+        if travel_cap < TRAVEL_ROWS
+            || travel_cap > world::budgets::SAFE_MAX_COUNT
+            || next.travel_len as usize > travel_cap
+        {
             return Err("atmosphere snapshot travel_len exceeds capacity".into());
         }
-        for row in &mut next.travel {
-            *row = r.row()?;
+        next.travel = Vec::with_capacity(travel_cap);
+        for _ in 0..travel_cap {
+            next.travel.push(r.row()?);
         }
         next.light_count = r.u32()?;
 
@@ -920,7 +1022,7 @@ fn build_script_schema() -> PluginScriptSchema {
             ),
             ScriptMethodDesc::command(
                 "setCloud",
-                "Create or patch a seeded volumetric storm cloud bank (up to 8).",
+                "Create or patch a seeded volumetric storm cloud bank.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -940,7 +1042,7 @@ fn build_script_schema() -> PluginScriptSchema {
             ),
             ScriptMethodDesc::command(
                 "setSurface",
-                "Create or patch a surface wetness, puddle, snow-cover, or shelter volume (up to 8).",
+                "Create or patch a surface wetness, puddle, snow-cover, or shelter volume.",
                 json!({
                     "type": "object",
                     "properties": {

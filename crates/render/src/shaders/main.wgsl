@@ -4,10 +4,10 @@
 @group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
 @group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
 // Match material::MAX_LAYERS, visual::RTT_SLOT_BASE and MAX_RENDER_TARGETS.
-const MATERIAL_COUNT=248u;
+const MATERIAL_COUNT=2016u;
 const MODEL_LAYER_END=64u+MATERIAL_COUNT;
 const RTT_FIRST=MATERIAL_COUNT+1u;
-const RTT_END=RTT_FIRST+4u;
+const RTT_END=RTT_FIRST+16u;
 const RTT_REACTIVE:vec2f=vec2f(.64,1.);
 struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
@@ -454,14 +454,18 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let cross_dir=vec2f(-.3611576,.9325048);
     let root_phase=root.x*.27+root.z*.19;
     let front=dot(root.xz,gust_dir)*.09;
+    // What the origin adds comes off last, which changes no bit in a world that never moved.
+    let root_lag=origin_phase(vec3f(.27,0.,.19),10.);
+    let front_lag=origin_phase(vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
     let tau_t=t*freq;
-    let primary=sin(tau_t*1.45-front+root_phase)+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7);
-    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25);
+    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
+    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase(vec3f(0.,.25,0.),1.)));
     let lean=.35+.65*primary;
     let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
     let droop=-.18*length(xz);
     let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
-    let flutter=vec3f(sin(tau_t*4.6+f_phase),.55*cos(tau_t*5.3+f_phase*1.3),cos(tau_t*4.1-f_phase*.8))*(flut*w*w_mag);
+    let f_lag=origin_phase(vec3f(2.31,1.77,-1.93),10.)+root_lag;
+    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
     return vec3f(xz.x,droop,xz.y)+flutter;
 }
 // Where wind and the bend volumes leave a vertex of an imported plant, now or
@@ -485,11 +489,22 @@ fn bend_local(d:vec3f,turn:vec4f)->vec3f{
 // volume that presses, rises or moves this frame, 0 elsewhere. See bends.rs.
 fn bend_stir(p:vec3f)->f32{
     if (f.bend.z|f.bend.w)==0u{return 0.;}
+    let n_now=min(f.bend.x,64u);
+    let n_old=min(f.bend.y,64u);
+    if (n_now|n_old)==0u{return 0.;}
     var most=0.;
-    for(var i=0u;i<16u;i++){
-        let heat=f32((select(f.bend.w,f.bend.z,i<8u)>>((i&7u)*4u))&15u)*(1./15.);
-        if heat<=most{continue;}
+    for(var i=0u;i<n_now;i++){
         let b=f.bends[i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
+        let q=bend_local(p-b.base.xyz,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    for(var i=0u;i<n_old;i++){
+        let b=f.bends[64u+i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
         let q=bend_local(p-b.base.xyz,b.turn);
         let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
         most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
@@ -506,9 +521,20 @@ fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
     // Only pieces that carry wind settings hold bend weights in this byte.
     let fam=(refs_z>>8u)&7u;
     if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
-    let first=select(0u,8u,old);
-    for(var i=0u;i<min(count,8u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
+    let first=select(0u,64u,old);
+    for(var i=0u;i<min(count,64u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
     return p;
+}
+// 12-bit material and glow/RTT slot packing across ModelInstance.refs / custom_mat.z
+// and Varying.props. Matches visual::pack_material_slots.
+fn instance_primary_slot(instance:ModelInstance)->u32{
+    return (instance.refs.z&255u)|(((instance.custom_mat.z>>16u)&15u)<<8u);
+}
+fn instance_glow_slot(instance:ModelInstance)->u32{
+    return (instance.refs.w&255u)|(((instance.custom_mat.z>>20u)&15u)<<8u);
+}
+fn varying_glow_slot(props:vec4u)->u32{
+    return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
 }
 // Metallic in the low byte. Bit 8 marks a glowing piece that is changing,
 // which the CPU stores as an offset of two: see GlowWatch in visual.rs.
@@ -557,7 +583,9 @@ fn metal_and_glow(y:f32)->u32{
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
@@ -622,7 +650,7 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
-    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),
+    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
         instance.custom_mat,swayed);
 }
@@ -1083,7 +1111,11 @@ fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
 // Words per row and rows kept. Match ROW_WORDS and MAX in decals.rs.
 const DECAL_ROW_WORDS=24u;
-const DECAL_ROWS=512u;
+const DECAL_ROWS=4096u;
+// Columns along a side of the grid, and the low bits of a header that hold
+// the length of its list. Match SIDE and COUNT_BITS in decals.rs.
+const DECAL_SIDE=64u;
+const DECAL_COUNT_BITS=12u;
 // `metal` adds to the surface's metalness after `cover` takes its share,
 // so flat decals leave it as they always did. `glow` is light they emit.
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
@@ -1096,11 +1128,11 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
     }
     let g=f.decal_grid[level];
-    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
-    let first=f.decal.y+(cell>>8u);
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     // Scene order: a later decal paints over an earlier one.
-    for(var k=0u;k<(cell&255u);k++){
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
         let across=decal_row(row);
         let along=decal_row(row+4u);
@@ -1166,12 +1198,15 @@ const SHADE_VIEWMODEL=2u;
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
 const PARALLAX_PIXELS=.5;
-// A slot's relief map and its height range, in words after the decal rows:
-// the relief slot plus one, then quarter millimetres, then a second layer's
-// slot plus one and its edge's height and sharpness in fifteenths. See
-// decals.rs and art::material::relief::link.
+// A slot's 2-word relief/layer/wrinkle link after the decal rows:
+// word 0 = (relief+1) | ((second_or_compressed+1) << 16);
+// word 1 = non-skin: height_steps | (edge_height<<8) | (edge_sharpness<<12),
+//          skin: (stretched+1) | 0x80000000. See decals.rs and art::material::relief::link.
 const HEIGHT_STEP_M=.00025;
-fn relief_link(slot:u32)->u32{return clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot];}
+fn relief_link(slot:u32)->vec2u{
+    let base=f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+2u*slot;
+    return vec2u(clusters[base],clusters[base+1u]);
+}
 // What a detailed surface changes before it is shaded.
 struct Detail{
     uv:vec2f,       // where the surface's maps are read
@@ -1270,8 +1305,9 @@ fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec
         return sat((raw-.5)/edge+.5);
     }
     let np=world_p*.75;
-    let n0=noise(np.xz+vec2f(np.y*.37,-np.y*.29));
-    let n1=noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63));
+    let no=f.origin.xyz*.75;
+    let n0=anchored_noise(np.xz+vec2f(np.y*.37,-np.y*.29),no.xz+vec2f(no.y*.37,-no.y*.29));
+    let n1=anchored_noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63),no.xz*2.13+vec2f(no.y*.81,-no.y*.63));
     let mn=sat(n0*.65+n1*.35);
     let drive=select(sat(mn+ov_offset),sat(mn+(ov_weight-.5)*2.),has_ov&&blend_weight_mode);
     let raw=drive+height_bias*.5+(drive-h)*(.35*contrast);
@@ -1326,12 +1362,14 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         out.limbus=smoothstep(radius*.72,radius,r0)*(1.-smoothstep(radius,radius*1.16,r0));
     }
     let link=relief_link(slot);
-    if (link&255u)==0u{return out;}
-    let relief=(link&255u)-1u;
+    let relief_1=link.x&0xffffu;
+    if relief_1==0u{return out;}
+    let relief=relief_1-1u;
     let config=surfaces.layer[relief];
     if config.x<=0.{return out;}
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
-    let height=f32((link>>8u)&255u)*HEIGHT_STEP_M;
+    let is_skin=(link.y&0x80000000u)!=0u;
+    let height=select(f32(link.y&255u)*HEIGHT_STEP_M,0.,is_skin);
     let nv=dot(V,gn);
     if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
         // Grazing-angle horizon fade prevents stretching/swimming near silhouettes.
@@ -1381,7 +1419,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
         out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
     }
-    let second=(link>>16u)&255u;
+    let second=select(link.x>>16u,0u,is_skin);
     if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
         if (slab_z&SLAB_FLAG)!=0u{
             out.blend=eval_blend_mask(slab_z,held.base.g,held.alpha,gn.y,vertex_r,world_p,blend_byte,blend_weight_mode);
@@ -1389,8 +1427,8 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
             out.blend=f32(blend_byte-1u)/254.;
         }else{
             // Legacy mask path: reaches into hollows before ridges as far as `follow` says.
-            let follow=f32((link>>24u)&15u)/15.;
-            let edge=1.-.98*f32(link>>28u)/15.;
+            let follow=f32((link.y>>8u)&15u)/15.;
+            let edge=1.-.98*f32((link.y>>12u)&15u)/15.;
             var mask=held.base.g;
             if blend_byte!=0u{
                 mask=sat(mask+(f32(blend_byte)-128.)/127.);
@@ -1403,19 +1441,21 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     return out;
 }
 // Skin's wrinkle maps are its normal map with the face stretched and with it
-// compressed, at the slots bytes 1 and 2 of its link word name. Four regions
+// compressed, at the 16-bit slots its 2-word link entry names. Four regions
 // in its relief map lay them over the face, each as far as its signed weight
 // asks: stretched above zero, compressed below. See relief::regions.
 fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
     let weights=unpack4x8snorm(u32(round(packed.x))|(u32(round(packed.y))<<16u));
     let link=relief_link(slot);
-    if (link&255u)==0u||all(weights==vec4f(0.)){return bump;}
-    let held=baked((link&255u)-1u,uv,max(length(ds),length(dt)));
+    let relief_1=link.x&0xffffu;
+    if relief_1==0u||all(weights==vec4f(0.)){return bump;}
+    let held=baked(relief_1-1u,uv,max(length(ds),length(dt)));
     let regions=vec4f(held.base.rg,held.alpha,held.roughness);
     let stretch=sat(dot(regions,max(weights,vec4f(0.))));
     let squeeze=sat(dot(regions,max(-weights,vec4f(0.))));
-    let stretched=(link>>8u)&255u;
-    let compressed=(link>>16u)&255u;
+    let is_skin=(link.y&0x80000000u)!=0u;
+    let stretched=select(0u,link.y&0xffffu,is_skin);
+    let compressed=select(0u,link.x>>16u,is_skin);
     var out=bump;
     if stretch>0.&&stretched>0u&&surfaces.layer[stretched-1u].x>0.{out=mix(out,baked_grad(stretched-1u,uv,ds,dt).detail,stretch);}
     if squeeze>0.&&compressed>0u&&surfaces.layer[compressed-1u].x>0.{out=mix(out,baked_grad(compressed-1u,uv,ds,dt).detail,squeeze);}
@@ -1550,7 +1590,6 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
            ground=mix_ground(ground,variant_tile,amount);
        }
-       /*OE_LAND_PAINT*/
        if layer.y>0u{
            let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
            let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);
@@ -1742,7 +1781,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        base*=select(.65+.58*textile.base,clamp(1.+(textile.base-.708)*3.2,vec3f(.62),vec3f(1.3)),panel);
    }
    if organic{
-       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087,lod+.9);
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
        base*=.72+.36*fleck.b+.22*fleck.a;
        if canopy&&!model_slot{
            let warmth=smoothstep(.35,.894,.61*fleck.r+.31*fleck.a+.291*v.albedo.r);
@@ -1768,7 +1807,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // authored surface evaluation
    /*OE_CUSTOM_MATERIAL_SURFACE*/
    if !custom_unlit&&f.storm.w>.0001{
-       let grain=noise(v.p.xz*4.2+v.p.y*.92);
+       let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
        let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
        base=mix(base,vec3f(.66,.75,.81)*(.89+.19*grain),coverage);
@@ -1834,10 +1873,11 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        // creases, which dims the highlight further.
        // Only a textured piece has a link: select() would read past the
        // table for an untextured one.
-       var link=0u;
+       var link=vec2u(0u);
        if model_slot&&kind<MODEL_LAYER_END&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
-       if (link&255u)>0u{
-           let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
+       let relief_1=link.x&0xffffu;
+       if relief_1>0u{
+           let held=baked(relief_1-1u,v.uv,max(length(ds),length(dt)));
            skin_reach=held.base.b;
            cavity*=held.metal;
        }
@@ -2308,7 +2348,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
-   let glow_slot=v.props.w&255u;
+   let glow_slot=varying_glow_slot(v.props);
    let lightmapped=model_slot&&glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
@@ -2547,7 +2587,9 @@ struct VisPixel{
    v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
    v.uv=uv;
    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+   let primary_slot=instance_primary_slot(instance);
+   let glow_slot=instance_glow_slot(instance);
+   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
    v.dye=instance.glow;
    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
    v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
@@ -2568,8 +2610,8 @@ struct VisPixel{
    return out;
 }
 // The opaque scene behind the transparent pass. Only the transparent
-// pipeline has this group. A frame without refraction binds a single
-// depth texel here and never reads it.
+// pipelines have this group. Without glass in view its colour is one texel,
+// and held equipment gets one texel of depth.
 @group(1) @binding(0) var scene_color:texture_2d<f32>;
 @group(1) @binding(1) var scene_depth:texture_depth_2d;
 @group(1) @binding(2) var scene_filter:sampler;
@@ -2585,15 +2627,21 @@ fn bent_uv(v:Varying,inside:vec3f,eye:vec3f,thickness:f32,here:vec2f)->vec2f{
    let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
    return mix(here,uv,smoothstep(0.,.03,border));
 }
-// What refraction adds to a glass pixel beyond straight alpha blending:
-// the opaque scene along the bent ray, less what the glass absorbs on the
-// way, minus the same scene straight behind. As a difference it leaves
-// blended surfaces farther back in place.
-// `extent` is the thinnest size of the piece in metres. Behind a flat
-// face it is a sheet that deep, which shifts the image sideways. Behind a
-// curved face it is the width of a solid, crossed fully at its middle and
-// not at all at its rim.
-fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
+// What a glass pixel lets through of the light behind it.
+struct Through{
+   // The opaque scene along the bent ray, less what the glass absorbs on the
+   // way, minus the share of the same scene that the blend keeps.
+   light:vec3f,
+   // That share: the least of what the three channels keep. The blend scales
+   // all channels alike, so blended surfaces farther back stay in place and
+   // panes behind each other darken without a channel falling below zero.
+   share:f32,
+}
+// `extent` is how deep the glass is in metres. Behind a flat face it is a
+// sheet that deep, which shifts the image sideways. Behind a curved face it
+// is the width of a solid, crossed fully at its middle and not at all at its
+// rim.
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through{
    let size=vec2f(textureDimensions(scene_color));
    let at=vec2i(v.pos.xy);
    let straight=textureLoad(scene_color,at,0).rgb;
@@ -2612,6 +2660,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
    // and absorbs more; the rim of a curved piece is thinner and absorbs less.
    let path=select(1.,crossing/max(extent,.0001),extent>.0001);
    let kept=pow(clamp(tint,vec3f(.05),vec3f(.995)),vec3f(mix(.18,.43,layer.weight)*min(path,3.)));
+   let share=min(kept.r,min(kept.g,kept.b));
    // Rough glass spreads the ray, and the spread covers more of the frame
    // the farther the scene lies behind the surface.
    let behind=point(here,textureLoad(scene_depth,at,0));
@@ -2633,7 +2682,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
            textureSampleLevel(scene_color,scene_filter,uv,level).g,
            textureSampleLevel(scene_color,scene_filter,blue,level).b);
-       return select(found,straight,near)*kept-straight;
+       return Through(select(found,straight,near)*kept-straight*share,share);
    }
    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
@@ -2647,49 +2696,73 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
        sum+=select(found,straight,scene_z(tap)>v.pos.z);
    }
-   return sum/f32(taps)*kept-straight;
+   return Through(sum/f32(taps)*kept-straight*share,share);
 }
 // The opaque scene reflected in smooth glass: a march along the
 // reflected ray through the scene depth, refined by bisection at the
-// first crossing. Alpha is the confidence of the hit.
-fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
+// first crossing. A ray that only passes behind something thin goes on.
+// Alpha is the confidence of the hit. `scale` shortens the
+// steps and the depth given to what they meet, so that a lantern close by is
+// searched as finely as a window across the room.
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     let film=f.aux.x<0.;
-    let steps=select(select(12,6,f.settings.x!=0u),24,film);
-    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+    let steps=select(select(24,12,f.settings.x!=0u),40,film);
+    // Glass keeps next to no history, so noise from pixel to pixel would stay
+    // as a screen of dots. A film averages many of these for each frame.
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),film);
     var prev_off=0.;
     var offset=select(.10,.05,film)*(.45+.55*jitter);
     let near_z=camera_near();let far_z=camera_far();
     for(var i=0;i<steps;i++){
-        let pos=origin+dir*offset;
+        let pos=origin+dir*offset*scale;
         let u=f.clip*vec4f(pos,1.);
         let v=uv_for(u);
         if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
         let z=scene_z(v);
         if z>0.{
             let gap=u.w-camera_axial(z);
-            let thick=.14+offset*.22;
+            let thick=(.14+offset*.22)*scale;
             if gap>=.0&&gap<thick{
-                // 3-step binary search refines the exact screen-space hit.
+                // Where the ray went behind it: right at its surface, or far
+                // behind its edge.
                 var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-                for(var b=0;b<3;b++){
+                for(var b=0;b<4;b++){
                     let mid=.5*(lo+hi);
-                    let mu=f.clip*vec4f(origin+dir*mid,1.);
+                    let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
                     if mu.w<=max(.12,near_z){lo=mid;continue;}
                     let mv=uv_for(mu);
                     let mz=scene_z(mv);
                     let mg=mu.w-camera_axial(mz);
                     if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
                 }
-                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));
-                return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*.92);
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.);
+                let solid=1.-smoothstep(.4,1.,best_gap/((.04+offset*.05)*scale));
+                if solid>0.{return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*solid*.92);}
             }
         }
         prev_off=offset;
-        offset=select(offset*1.32+.12,offset*1.12+.055,film);
+        offset=select(offset*1.16+.045,offset*1.09+.03,film);
     }
     return vec4f(0.);
 }
-@fragment fn transparent(v:Varying)->Pixel{
+// What a surface that lets light through writes.
+struct Veiled{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   // Its distance in metres, and one. The blend over what lies behind leaves
+   // the mean distance times the share of the pixel that all such surfaces
+   // hide, and that share. `compose` gives the pixel the air in front of them.
+   @location(2) veil:vec4f,
+}
+// Held equipment draws over the finished picture, which needs no veil.
+struct Held{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+}
+@fragment fn transparent(v:Varying)->Veiled{return see_through(v);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v);return Held(o.color,o.motion);}
+fn see_through(v:Varying)->Veiled{
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
    // Whether the interpolated surface curves, for refraction through
@@ -2699,7 +2772,14 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+   /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
+   on_glass=coating(v.props.w).family==2u;
    let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
+   // How far a programmable surface shifts the scene behind it, in metres
+   // to the right and up in the view.
+   var bend=vec2f(0.);
+   /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
@@ -2713,11 +2793,22 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
        pane=pane_alpha(layer,abs(dot(facing,eye)));
        alpha*=pane;
    }
-   if coverage<v.dye.w||alpha<.005{discard;}
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
    // Only the face toward the eye bends the view. The far side of a solid
    // would add the same difference a second time. Debug views show the
    // surface alone.
    let toward=f.eye.xyz-v.p;
+   var blend=alpha;
+   // How deep the glass is in metres.
+   let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
+   if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)<=0.{
+       // The near side of a solid takes the scene straight behind it away in
+       // full. What the far side has hidden of it by then would be missing, a
+       // dark ghost of anything bright. So the far side adds its light and
+       // hides next to nothing.
+       blend=alpha*mix(1.,.01,smoothstep(.01,.05,extent));
+       out.color=vec4f(out.color.rgb*(alpha/blend),out.color.a);
+   }
    if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)>0.{
        // Smooth glass reflects the opaque scene where a march along the
        // reflected ray finds it, in place of part of its lit surface.
@@ -2730,7 +2821,11 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
            let mirrored=reflect(-V,facing);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
-               let hit=glass_ssr(v.p+facing*.035,mirrored,v.pos.xy);
+               // Steps follow the height of what the lens shows at that
+               // distance: a long lens sees a lantern far away as large as a
+               // wide one sees it close by.
+               let scale=clamp(.27*dist*f.screen.y/f.lens.x,.02,1.);
+               let hit=glass_ssr(v.p+facing*.035*scale,mirrored,v.pos.xy,scale);
                if hit.a>0.{
                    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
                    let share=hit.a*ahead*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist))*.85;
@@ -2738,17 +2833,32 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
                }
            }
        }
-       // The blend multiplies by alpha and adds the destination's share,
-       // so divide the transmitted difference by alpha first.
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
-       let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
-       let bent=refraction(v,layer,extent,curved,tint)*(1.-alpha)/max(alpha,.02);
-       out.color=vec4f(clamp(out.color.rgb+bent,vec3f(-65504.),vec3f(65504.)),out.color.a);
+       let through=refraction(v,layer,extent,curved,tint);
+       // The blend multiplies by its alpha and adds the rest of what is
+       // behind, so divide by it first.
+       blend=1.-(1.-alpha)*through.share;
+       let light=(out.color.rgb*alpha+through.light*(1.-alpha))/max(blend,.02);
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
-   out.color.a=alpha;
-   out.motion=vec4f(out.motion.xy,.93,alpha);
-   return out;
+   if bends&&layer.family!=2u{
+       let size=vec2f(textureDimensions(scene_color));
+       let here=v.pos.xy/size;
+       let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
+       let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+       let bent=mix(here,uv,smoothstep(0.,.03,border));
+       let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
+       // A surface in front of this one is not behind it.
+       let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+       // The difference between the two views is added, as for glass, so what
+       // is drawn in between stays. The blend needs some alpha to add it with.
+       let share=.98;
+       blend=1.-(1.-alpha)*share;
+       let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
+   }
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,alpha),vec4f(length(toward),1.,0.,alpha));
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{

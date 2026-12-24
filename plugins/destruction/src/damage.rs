@@ -1,12 +1,13 @@
 //! Separation requests, damage accumulation modes, restoration clearance via
 //! `world::Physics::query` (`PhysicsQuery::Overlap`), and bounded material response.
 
-use crate::graph::{Flags, Graph, Poses, low, quat_from_arr, take, transform};
-use crate::requests::{arg_bool, arg_f32, arg_u32, arg_vec3};
+use crate::graph::{Graph, Poses, quat_from_arr, transform};
+use crate::requests::{arg_bool, arg_f32, arg_set, arg_u32, arg_vec3};
+use crate::sets::{Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
 use crate::timeline;
 use crate::{
-    AUTHORITY, B, BLOCKED, BUSY, CONFLICT, MALFORMED, MISSING, N, NO_MATCH, RANGE, Reply,
+    AUTHORITY, B, BLOCKED, BUSY, CONFLICT, MALFORMED, MAX_PARTS, MISSING, NO_MATCH, RANGE, Reply,
 };
 use glam::Vec3;
 use serde_json::{Value, json};
@@ -21,13 +22,9 @@ pub fn sqrt_f32(x: f32) -> f32 {
 pub fn connection(rt: Option<&CollectionRuntime>, bond_key: u32) -> Value {
     let found = rt
         .filter(|r| r.has_collection())
-        .and_then(|r| {
-            let g = Graph::from_runtime(r);
-            g.index(bond_key).map(|i| (r, i))
-        });
+        .and_then(|r| r.graph().index(bond_key).map(|i| (r, i)));
     if let Some((rt, i)) = found {
-        let failed = Flags(rt.links.failed);
-        let goal = Flags(rt.links.goal);
+        let (failed, goal) = (&rt.links.failed, &rt.links.goal);
         json!({
             "available": true,
             "failed": failed.has(i),
@@ -39,7 +36,7 @@ pub fn connection(rt: Option<&CollectionRuntime>, bond_key: u32) -> Value {
             "cause": rt.links.cause.get(i).copied().unwrap_or(0),
             "at": rt.links.at.get(i).copied().unwrap_or(0),
             "material": rt.links.material.get(i).copied().unwrap_or(0),
-            "edge": rt.links.edge.get(i).copied().unwrap_or(0),
+            "edge": rt.links.edge.get(i).copied().unwrap_or_default().to_json(),
             "point": rt.links.centre.get(i).copied().unwrap_or([0.0; 3]),
         })
     } else {
@@ -60,28 +57,25 @@ pub fn connection(rt: Option<&CollectionRuntime>, bond_key: u32) -> Value {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Bonds that a pulse loads, each with its share.
+#[derive(Clone, Debug)]
 pub struct Selection {
     pub bits: Flags,
-    pub weights: [f32; B],
-}
-
-impl Default for Selection {
-    fn default() -> Self {
-        Self::new()
-    }
+    pub weights: Vec<f32>,
 }
 
 impl Selection {
-    pub fn new() -> Self {
+    /// Nothing selected out of `bonds`. The rows are never fewer than those of a small assembly.
+    pub fn new(bonds: usize) -> Self {
+        let rows = bonds.max(B);
         Self {
-            bits: Flags::default(),
-            weights: [0.0; B],
+            bits: Flags::sized(rows),
+            weights: vec![0.0; rows],
         }
     }
 
     pub fn mark(&mut self, i: usize, w: f32) {
-        if i < B && w > 0.0 {
+        if i < self.weights.len() && w > 0.0 {
             self.bits.mark(i, true);
             self.weights[i] = w;
         }
@@ -117,7 +111,7 @@ pub fn select(
         return Err(crate::ABSENT);
     }
     let material = arg_u32(args, "material");
-    let group = arg_u32(args, "group");
+    let group = arg_set(args, "group")?;
     let bond = arg_u32(args, "bond");
     let shape = arg_u32(args, "shape");
     let p = arg_vec3(args, "point");
@@ -125,30 +119,30 @@ pub fn select(
     let falloff = arg_f32(args, "falloff");
     let world_space = arg_bool(args, "world");
 
-    if group & !g.bits != 0 || !(0.0..=1.0).contains(&falloff) || shape > 4 {
+    if !group.within(&g.bits) || !(0.0..=1.0).contains(&falloff) || shape > 4 {
         return Err(RANGE);
     }
     let poses = if world_space {
-        let owners = rt.now_owners();
-        Some(Poses::read(rt, &owners, physics))
+        Some(Poses::read(rt, g, &g.owners(&rt.dispatch.now), physics))
     } else {
         None
     };
-    let mut selected = Selection::new();
-    let failed = Flags(rt.links.goal);
+    let mut selected = Selection::new(g.b);
+    let failed = &rt.links.goal;
+    let anywhere = group.is_empty();
     for i in 0..g.b {
         let mat_i = rt.links.material.get(i).copied().unwrap_or(0);
         if failed.has(i)
             || (material != 0 && material != mat_i)
-            || (group != 0 && group & g.edge[i] == 0)
             || (bond != 0 && g.bonds[i] != bond)
         {
             continue;
         }
-        let member = g.edge[i].trailing_zeros() as usize;
-        if member >= N {
-            return Err(MALFORMED);
+        let ends = g.edge[i].ok_or(MALFORMED)?.map(|part| part as usize);
+        if !anywhere && !ends.iter().any(|part| group.has(*part)) {
+            continue;
         }
+        let member = ends[0];
         let loc = rt.links.centre.get(i).copied().unwrap_or([0.0; 3]);
         let point = poses
             .as_ref()
@@ -169,17 +163,20 @@ pub fn select(
 pub fn preview(rt: Option<&CollectionRuntime>, args: &Value, physics: &Physics) -> Value {
     let (picked, code) = match rt {
         Some(r) if r.has_collection() => {
-            let g = Graph::from_runtime(r);
+            let g = r.graph();
             match select(r, &g, args, physics) {
                 Ok(s) => (s, 0),
-                Err(code) => (Selection::new(), code),
+                Err(code) => (Selection::new(g.b), code),
             }
         }
-        _ => (Selection::new(), crate::ABSENT),
+        _ => (
+            Selection::new(rt.map_or(B, |rt| Size::of(&rt.collection).bonds)),
+            crate::ABSENT,
+        ),
     };
     json!({
-        "affected": picked.bits.0.to_vec(),
-        "weights": picked.weights.to_vec(),
+        "affected": picked.bits,
+        "weights": picked.weights,
         "selected": picked.bits.count(),
         "code": code,
     })
@@ -205,74 +202,81 @@ pub fn accumulate(
     g: &Graph,
     selection: &Selection,
     uniform: f32,
-    loads: Option<&[f32; B]>,
+    loads: Option<&[f32]>,
     mode: u32,
     cause: u32,
     tick: u32,
 ) -> Reply {
-    rt.links.normalize();
-    let mut goal = Flags(rt.links.goal);
-    let previous = goal;
-
-    let mut cause_buf = rt.links.cause.clone();
-    let mut input_buf = rt.links.input.clone();
-    let mut weight_buf = rt.links.weight.clone();
-    let mut retained_buf = rt.links.retained.clone();
-    let mut at_buf = rt.links.at.clone();
-    let mut threshold_buf = rt.links.threshold.clone();
-
-    let mut count = 0u32;
-    for i in 0..g.b {
-        if !selection.bits.has(i) || goal.has(i) {
+    /// What one bond gets if no body is missing for what then breaks.
+    struct Hit {
+        bond: usize,
+        amount: f32,
+        retained: f32,
+        threshold: f32,
+    }
+    let links = &rt.links;
+    let mut goal = links.goal.clone();
+    let mut hits = Vec::with_capacity(selection.bits.count() as usize);
+    let mut breaks = false;
+    for i in selection.bits.iter().take_while(|i| *i < g.b) {
+        if goal.has(i) {
             continue;
         }
-        let w = selection.weights[i];
-        at_buf[i] = tick;
         let amount = loads.map_or(uniform, |all| all[i]);
-        input_buf[i] = amount;
-        weight_buf[i] = w;
-        cause_buf[i] = cause;
-        let applied = amount * w;
-        let threshold = threshold_buf[i];
+        let applied = amount * selection.weights[i];
+        let (mut retained, mut threshold) = (links.retained[i], links.threshold[i]);
         let broken = match mode {
             0 => {
-                let damage = (retained_buf[i] * rt.links.retention[i] + applied).min(1.0e8);
-                retained_buf[i] = damage;
-                damage >= threshold
+                retained = (retained * links.retention[i] + applied).min(1.0e8);
+                retained >= threshold
             }
-            1 => applied * (0.5 + 0.5 * rt.links.brittle[i]) >= threshold,
+            1 => applied * (0.5 + 0.5 * links.brittle[i]) >= threshold,
             2 => {
-                threshold_buf[i] = (threshold - applied).max(0.00001);
-                applied >= threshold || retained_buf[i] >= threshold_buf[i]
+                let whole = applied >= threshold;
+                threshold = (threshold - applied).max(0.00001);
+                whole || retained >= threshold
             }
             3 => true,
             4 => {
-                retained_buf[i] = (retained_buf[i] - applied).max(0.0);
+                retained = (retained - applied).max(0.0);
                 false
             }
             _ => return Reply::fail(RANGE),
         };
-        if broken {
-            goal.mark(i, true);
-        }
-        count += 1;
+        goal.mark(i, broken);
+        breaks |= broken;
+        hits.push(Hit {
+            bond: i,
+            amount,
+            retained,
+            threshold,
+        });
     }
-    if count == 0 {
+    if hits.is_empty() {
         return Reply::fail(NO_MATCH);
     }
-    if previous != goal {
-        if let Err(code) = g.preflight(rt, goal, rt.dispatch.goal_pins, false) {
+    if breaks {
+        if let Err(code) = g.preflight(rt, &goal, &rt.dispatch.goal_pins, false) {
             return Reply::fail(code);
         }
-        rt.links.goal = goal.0;
+        rt.links.goal = goal;
     }
-    rt.links.cause = cause_buf;
-    rt.links.input = input_buf;
-    rt.links.weight = weight_buf;
-    rt.links.retained = retained_buf;
-    rt.links.at = at_buf;
-    rt.links.threshold = threshold_buf;
-    Reply::ok(count, tick + u32::from(goal != previous))
+    let links = &mut rt.links;
+    for Hit {
+        bond,
+        amount,
+        retained,
+        threshold,
+    } in &hits
+    {
+        links.at[*bond] = tick;
+        links.input[*bond] = *amount;
+        links.weight[*bond] = selection.weights[*bond];
+        links.cause[*bond] = cause;
+        links.retained[*bond] = *retained;
+        links.threshold[*bond] = *threshold;
+    }
+    Reply::ok(hits.len() as u32, tick + u32::from(breaks))
 }
 
 fn field_cmd(
@@ -308,7 +312,7 @@ fn field_cmd(
 pub fn clearance(
     rt: &CollectionRuntime,
     g: &Graph,
-    group: u32,
+    group: &PartSet,
     physics: &Physics,
     terrain: &Terrain,
 ) -> Result<(), u32> {
@@ -318,7 +322,7 @@ pub fn clearance(
 pub fn shifted(
     rt: &CollectionRuntime,
     g: &Graph,
-    group: u32,
+    group: &PartSet,
     shift: [f32; 3],
     physics: &Physics,
     terrain: &Terrain,
@@ -331,16 +335,14 @@ pub fn shifted(
     {
         return Err(MISSING);
     }
-    let owners = rt.now_owners();
+    let owners = g.owners(&rt.dispatch.now);
     let (p0, q) = transform(rt, physics);
     let p = p0 + Vec3::from(shift);
     let mask = rt.collection.mask;
     let layer = rt.collection.layer;
     let q_arr = q.to_array();
 
-    let mut selection = group;
-    while selection != 0 {
-        let i = take(&mut selection);
+    for i in group.iter() {
         let half = rt.collection.radius.get(i).copied().unwrap_or([0.0; 3]);
         if half.iter().any(|v| *v < 0.001) {
             return Err(RANGE);
@@ -370,9 +372,8 @@ pub fn shifted(
             if hit.penetration <= 0.0001 {
                 continue;
             }
-            let own = (0..g.n).any(|j| {
-                g.hold[j].as_deref() == Some(hit.id.as_str())
-                    || (owners[j].as_deref() == Some(hit.id.as_str()) && ((group >> j) & 1) != 0)
+            let own = g.slot(&hit.id).is_some_and(|slot| {
+                g.row(slot).is_none() || owners.parts(slot).any(|part| group.has(part))
             });
             if !own {
                 return Err(BLOCKED);
@@ -391,21 +392,21 @@ fn reconfigure(
     physics: &Physics,
     terrain: &Terrain,
 ) -> Reply {
-    rt.links.normalize();
-    rt.dispatch.normalize();
-    let mut goal = Flags(rt.links.goal);
-    let mut pins = rt.dispatch.goal_pins;
-    let before = goal;
-    let original = pins;
-    let mut mask = 0u32;
+    let mut goal = rt.links.goal.clone();
+    let mut pins = rt.dispatch.goal_pins.clone();
+    let mut mask = PartSet::sized(g.n);
     let mut cause = 0u32;
     let mut restore = false;
+    let mut group = match arg_set(args, "group") {
+        Ok(group) => group,
+        Err(code) => return Reply::fail(code),
+    };
+    group.fit(g.n);
 
     match method {
         "detach" => {
-            let group = arg_u32(args, "group");
             let bond = arg_u32(args, "bond");
-            if (group == 0) == (bond == 0) || group & !g.bits != 0 {
+            if group.is_empty() == (bond == 0) || !group.within(&g.bits) {
                 return Reply::fail(RANGE);
             }
             cause = arg_u32(args, "cause");
@@ -415,65 +416,71 @@ fn reconfigure(
                 };
                 goal.mark(i, true);
             } else {
-                pins &= !group;
-                for i in 0..g.b {
-                    if (g.edge[i] & group).count_ones() == 1 {
-                        goal.mark(i, true);
+                pins.remove(&group);
+                for part in group.iter() {
+                    for [bond, _] in g
+                        .links(part)
+                        .iter()
+                        .filter(|[_, other]| !group.has(*other as usize))
+                    {
+                        goal.mark(*bond as usize, true);
                     }
                 }
             }
         }
         "anchor" => {
-            let group = arg_u32(args, "group");
-            if !g.valid(group) || g.free {
+            if !g.valid(&group) || g.free {
                 return Reply::fail(RANGE);
             }
             if arg_bool(args, "release") {
-                pins &= !group;
+                pins.remove(&group);
             } else {
-                let supported = rt.dispatch.supported;
-                if group & supported != group {
+                if !group.within(&rt.dispatch.supported) {
                     return Reply::fail(CONFLICT);
                 }
-                pins |= group;
+                pins.add(&group);
             }
         }
         "connect" => {
             let Some(i) = g.index(arg_u32(args, "bond")) else {
                 return Reply::fail(NO_MATCH);
             };
-            if g.edge[i] & rt.dispatch.supported != g.edge[i] {
+            let supported = |part: u32| rt.dispatch.supported.has(part as usize);
+            if !g.edge[i].is_some_and(|ends| ends.into_iter().all(supported)) {
                 return Reply::fail(CONFLICT);
             }
             goal.mark(i, false);
         }
         "restore" => {
-            mask = arg_u32(args, "group");
-            if mask == 0 {
-                mask = g.bits;
-            }
-            if !g.valid(mask) || g.free {
+            mask = if group.is_empty() {
+                g.bits.clone()
+            } else {
+                group
+            };
+            if !g.valid(&mask) || g.free {
                 return Reply::fail(RANGE);
             }
             if rt.dispatch.effective != 0
-                || goal != Flags(rt.links.failed)
+                || goal != rt.links.failed
                 || pins != rt.dispatch.pins
-                || rt.dispatch.impulse_part != 0
+                || !rt.dispatch.impulse_part.is_empty()
             {
                 return Reply::fail(BUSY);
             }
-            let kept = g.bits & !mask;
-            let outside = kept & !rt.dispatch.supported;
-            for i in 0..g.b {
-                if g.edge[i] & mask != 0 {
-                    if g.edge[i] & outside != 0 {
+            for part in mask.iter() {
+                for [bond, other] in g.links(part) {
+                    let other = *other as usize;
+                    if !mask.has(other) && !rt.dispatch.supported.has(other) {
                         return Reply::fail(CONFLICT);
                     }
-                    goal.mark(i, false);
+                    goal.mark(*bond as usize, false);
                 }
             }
-            pins = (pins & !mask) | (mask & rt.collection.original);
-            if let Err(code) = clearance(rt, g, mask, physics, terrain) {
+            pins.remove(&mask);
+            let mut anchors = rt.collection.original.clone();
+            anchors.keep(&mask);
+            pins.add(&anchors);
+            if let Err(code) = clearance(rt, g, &mask, physics, terrain) {
                 return Reply::fail(code);
             }
             restore = true;
@@ -481,48 +488,44 @@ fn reconfigure(
         _ => return Reply::fail(RANGE),
     }
 
+    let bonds = goal.changed(&rt.links.goal);
+    let anchors = pins.changed(&rt.dispatch.goal_pins);
     let count = if restore {
-        mask.count_ones()
+        mask.count()
     } else {
-        goal.changed(before).count() + (pins ^ original).count_ones()
+        bonds.count() + anchors.count()
     };
     if count == 0 {
         return Reply::fail(NO_MATCH);
     }
-    if let Err(code) = g.preflight(rt, goal, pins, restore) {
+    if let Err(code) = g.preflight(rt, &goal, &pins, restore) {
         return Reply::fail(code);
     }
     if restore {
         if !g
-            .solve(goal, pins)
-            .is_ok_and(|next| next.supported & mask == mask)
+            .solve(&goal, &pins)
+            .is_ok_and(|next| mask.within(&next.supported))
         {
             return Reply::fail(CONFLICT);
         }
-        rt.links.goal = goal.0;
+        rt.links.goal = goal;
         rt.dispatch.goal_pins = pins;
         rt.dispatch.restoring = mask;
         return Reply::ok(count, tick + 1);
     }
-    for i in 0..g.b {
-        if before.has(i) != goal.has(i) {
-            rt.links.at[i] = tick;
-            rt.links.input[i] = 0.0;
-            rt.links.weight[i] = 1.0;
-            rt.links.cause[i] = cause;
-            if !goal.has(i) {
-                rt.links.retained[i] = 0.0;
-                rt.links.threshold[i] = rt.links.original[i];
-            }
+    for i in bonds.iter().take_while(|i| *i < g.b) {
+        rt.links.at[i] = tick;
+        rt.links.input[i] = 0.0;
+        rt.links.weight[i] = 1.0;
+        rt.links.cause[i] = cause;
+        if !goal.has(i) {
+            rt.links.retained[i] = 0.0;
+            rt.links.threshold[i] = rt.links.original[i];
         }
     }
-    rt.links.goal = goal.0;
-    if pins != original {
-        for i in 0..g.n {
-            if (pins ^ original) & (1u32 << i) != 0 {
-                rt.dispatch.pin_cause[i] = cause;
-            }
-        }
+    rt.links.goal = goal;
+    for i in anchors.iter().take_while(|i| *i < g.n) {
+        rt.dispatch.pin_cause[i] = cause;
     }
     rt.dispatch.goal_pins = pins;
     Reply::ok(count, tick + 1)
@@ -537,39 +540,46 @@ pub fn command(
     physics: &Physics,
     terrain: &Terrain,
 ) -> Reply {
-    if rt.dispatch.restoring != 0 {
+    if !rt.dispatch.restoring.is_empty() {
         return Reply::fail(BUSY);
     }
     if method == "cancel" {
         return timeline::cancel(rt, arg_u32(args, "field"), tick);
     }
     if method == "impulse" {
-        let group = arg_u32(args, "group");
-        if group.count_ones() != 1 || group & !low(rt.collection.count) != 0 {
+        let Ok(group) = arg_set(args, "group") else {
+            return Reply::fail(RANGE);
+        };
+        let part = group.first().unwrap_or(MAX_PARTS);
+        if group.count() != 1 || part >= rt.collection.count as usize {
             return Reply::fail(RANGE);
         }
-        if rt.dispatch.impulse_part != 0 {
+        if !rt.dispatch.impulse_part.is_empty() {
             return Reply::fail(BUSY);
         }
         let vec = arg_vec3(args, "vector");
-        if !vec.iter().all(|v| v.is_finite() && (-1.0e6..=1.0e6).contains(v)) {
+        if !vec
+            .iter()
+            .all(|v| v.is_finite() && (-1.0e6..=1.0e6).contains(v))
+        {
             return Reply::fail(RANGE);
         }
         let future = rt.dispatch.effective == tick;
         let support = if future {
-            rt.dispatch.next_supported
+            &rt.dispatch.next_supported
         } else {
-            rt.dispatch.supported
+            &rt.dispatch.supported
         };
-        if group & support != 0 {
+        if support.has(part) {
             return Reply::fail(AUTHORITY);
         }
-        rt.dispatch.impulse_part = group;
+        rt.dispatch.impulse_part.clear();
+        rt.dispatch.impulse_part.mark(part, true);
         rt.dispatch.impulse_point = arg_vec3(args, "point");
         rt.dispatch.impulse = vec;
         return Reply::ok(1, tick);
     }
-    let g = Graph::from_runtime(rt);
+    let g = rt.graph();
     if method == "apply" {
         field_cmd(rt, &g, args, request_id, tick, physics)
     } else {
@@ -581,15 +591,14 @@ pub fn command(
 pub fn finish_restore(
     rt: &mut CollectionRuntime,
     g: &Graph,
-    group: u32,
+    group: &PartSet,
     tick: u32,
     physics: &Physics,
     terrain: &Terrain,
 ) -> Result<(), u32> {
     clearance(rt, g, group, physics, terrain)?;
-    rt.links.normalize();
     for i in 0..g.b {
-        if g.edge[i] & group == 0 {
+        if !g.touches(i, group) {
             continue;
         }
         rt.links.at[i] = tick;
@@ -604,7 +613,11 @@ pub fn finish_restore(
 }
 
 /// Helper for computing world-space center of mass of a physics body.
-pub fn world_center_of_mass(translation: [f32; 3], rotation: [f32; 4], local_com: [f32; 3]) -> [f32; 3] {
+pub fn world_center_of_mass(
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    local_com: [f32; 3],
+) -> [f32; 3] {
     let p = Vec3::from(translation);
     let q = quat_from_arr(rotation);
     (p + q * Vec3::from(local_com)).to_array()

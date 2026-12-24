@@ -23,16 +23,28 @@ pub struct Receipt {
 
 impl State {
     /// Never overwrite the status of a pending burst, including on pause.
+    /// Grows dynamically beyond the baseline ring capacity when all slots hold queued bursts.
     pub(super) fn remember(&mut self, r: Receipt) -> bool {
-        for _ in 0..REQUESTS {
-            let at = self.next_receipt as usize;
-            self.next_receipt = (self.next_receipt + 1) % REQUESTS as u32;
+        if self.receipts.len() < REQUESTS {
+            self.receipts.push(r);
+            self.next_receipt = (self.receipts.len() % REQUESTS) as u32;
+            return true;
+        }
+        let cap = self.receipts.len();
+        for _ in 0..cap {
+            let at = (self.next_receipt as usize) % cap;
+            self.next_receipt = ((at + 1) % cap) as u32;
             if self.receipts[at].status != QUEUED {
                 self.receipts[at] = r;
                 return true;
             }
         }
-        false
+        if cap >= MAX_REQUESTS {
+            return false;
+        }
+        self.receipts.push(r);
+        self.next_receipt = 0;
+        true
     }
     pub fn receipt(&self, id: u32) -> Receipt {
         if id != 0 {

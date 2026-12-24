@@ -9,11 +9,11 @@ use crate::contact::Obstacle;
 use crate::controls;
 use crate::flow::Flow;
 use crate::indexed::{
-    Attachment, Edit, IndexedFrameOutputs, Measured, Sheet, Stitch, Tracked,
+    Attachment, Edit, IndexedFrameOutputs, Measured, Sheet, SheetLayout, Stitch, Tracked,
     zero_deformation_packet,
 };
 use crate::pattern::{EDGES, N};
-use crate::records::{EntityClothRecords, VERTS};
+use crate::records::EntityClothRecords;
 use crate::rig::BoneHistory;
 use crate::schema::{
     ClothConfig, EntityPose, Metrics, PanelFabric, norm_zero, pack_vec4,
@@ -24,6 +24,7 @@ use glam::Vec3;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::BTreeMap;
+use world::budgets::SAFE_MAX_COUNT;
 use world::plugin::{
     InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx, SimPlugin, TickCtx,
     shift_place,
@@ -31,7 +32,7 @@ use world::plugin::{
 use world::{Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PECL";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Complete deterministic runtime state for `pe-cloth`.
 #[derive(Clone, Debug)]
@@ -195,8 +196,15 @@ impl ClothState {
             let fab_comp = rec.fabric.clone().unwrap_or_default();
             let mut c = PanelFabric::from(&fab_comp);
             c.apply_global_config(&self.config);
-            let mut pkt = zero_deformation_packet();
-            let mut normal = [Vec3::ZERO; VERTS];
+            let n = sheet.n as usize;
+            let layout = SheetLayout::for_counts(
+                sheet.n.max(d.display),
+                sheet.triangles,
+                sheet.rv,
+                sheet.rf,
+            );
+            let mut pkt = zero_deformation_packet(layout);
+            let mut normal = vec![Vec3::ZERO; n];
             for j in 0..d.surface.triangles as usize {
                 let a = d.surface.faces[j * 3] as usize;
                 let b = d.surface.faces[j * 3 + 1] as usize;
@@ -206,12 +214,15 @@ impl ClothState {
                 normal[b] += area;
                 normal[e] += area;
             }
-            for i in 0..sheet.n as usize {
+            for i in 0..n {
                 normal[i] = crate::schema::vec_unit(normal[i]);
-                pkt[104 + i] = pack_vec4(sheet.x[i], sheet.depth[i]).map(f32::to_bits);
+                pkt[layout.off_before + i] = pack_vec4(sheet.x[i], sheet.depth[i]).map(f32::to_bits);
             }
-            let slot = self.indexed.packets.len();
-            sheet.pack_packet(&c, &d, &mut pkt, &normal, sheet.origin);
+            let slot = self.indexed.sheet_bases.len();
+            sheet.pack_packet(&c, &d, slot, layout, &mut pkt, &normal, sheet.origin);
+            let base = self.indexed.gpu_words.len() as u32;
+            self.indexed.sheet_bases.push(base);
+            self.indexed.gpu_words.extend_from_slice(&pkt);
             if d.scatter.count == 0 || d.surface.overlay != 0 {
                 let faces = if matches!(d.surface.overlay, 2 | 5) {
                     sheet.triangles
@@ -219,7 +230,7 @@ impl ClothState {
                     sheet.rf
                 };
                 for group in 0..faces.div_ceil(32) {
-                    self.indexed.draw_ranges.push(((slot as u32) << 8) | group);
+                    self.indexed.draw_ranges.push([base, group * 32]);
                 }
             }
             if let Some(rows) = d.emblem {
@@ -235,8 +246,8 @@ impl ClothState {
                 self.indexed.emblems[slot][4..].copy_from_slice(&rows);
             }
             let _ = self.indexed.edge_curves.panel(slot, sheet, &d);
-            self.indexed.packets.push(pkt);
         }
+        self.indexed.edge_curves.finalize();
     }
 
     fn resolve_pose(&self, ctx: &TickCtx<'_>, id: &str) -> Option<EntityPose> {
@@ -285,11 +296,14 @@ impl ClothState {
         for packet in &mut self.panel_packets {
             packet[4..].iter_mut().for_each(|x| shift_place(x, by));
         }
-        for packet in &mut self.indexed.packets {
-            for row in &mut packet[6..8] {
-                let mut place = row.map(f32::from_bits);
-                shift_place(&mut place, by);
-                *row = place.map(f32::to_bits);
+        for &base in &self.indexed.sheet_bases {
+            let b = base as usize;
+            if b + 8 <= self.indexed.gpu_words.len() {
+                for row in &mut self.indexed.gpu_words[b + 6..b + 8] {
+                    let mut place = row.map(f32::from_bits);
+                    shift_place(&mut place, by);
+                    *row = place.map(f32::to_bits);
+                }
             }
         }
         for packet in self.garment_packets.iter_mut().filter(|p| p[0][3] != 0.0) {
@@ -392,6 +406,9 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
@@ -582,7 +599,8 @@ impl PluginState for ClothState {
             w.bool(s.restart);
             w.vec3(s.origin);
             w.vec3(s.rebase);
-            let n = (s.n as usize).min(VERTS);
+            w.u32(s.packet_bytes);
+            let n = (s.n as usize).min(s.x.len());
             for i in 0..n {
                 w.vec3(s.x[i]);
                 w.vec3(s.v[i]);
@@ -592,7 +610,7 @@ impl PluginState for ClothState {
                 w.f32(s.masses[i]);
                 w.f32(s.depth[i]);
             }
-            let mounts = (s.mounts as usize).min(16);
+            let mounts = (s.mounts as usize).min(s.bind.len());
             for k in 0..mounts {
                 let a = &s.bind[k];
                 w.u32(a.id);
@@ -615,7 +633,7 @@ impl PluginState for ClothState {
                 w.bool(a.queued);
                 w.f32(a.scale);
             }
-            let seams = (s.seams as usize).min(64);
+            let seams = (s.seams as usize).min(s.weld.len());
             for k in 0..seams {
                 let st = &s.weld[k];
                 w.u32(st.id);
@@ -629,13 +647,14 @@ impl PluginState for ClothState {
                 w.u32(st.a);
                 w.u32(st.b);
             }
-            let ev = (s.events as usize).min(64);
+            let ev = (s.events as usize).min(s.history.len());
             for k in 0..ev {
                 w.u32(s.history[k]);
             }
             for tr in &s.previous {
                 w.tracked(tr);
             }
+            w.u32(s.edits.len() as u32);
             for ed in &s.edits {
                 w.u32(ed.region);
                 w.u32(ed.property);
@@ -720,7 +739,7 @@ impl PluginState for ClothState {
         let seed = r.u32()?;
 
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 2 * 1024 * 1024 {
+        if cfg_len > 64 * 1024 * 1024 || cfg_len > r.remaining() {
             return Err("cloth snapshot config exceeds limit".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
@@ -729,7 +748,7 @@ impl PluginState for ClothState {
         config.validate()?;
 
         let panel_count = r.u32()? as usize;
-        if panel_count > config.max_panels.max(512) {
+        if panel_count > SAFE_MAX_COUNT || panel_count > r.remaining() {
             return Err("cloth snapshot panel count exceeds limit".into());
         }
         let mut panels = BTreeMap::new();
@@ -754,7 +773,7 @@ impl PluginState for ClothState {
         }
 
         let sheet_count = r.u32()? as usize;
-        if sheet_count > config.max_sheets.max(256) {
+        if sheet_count > SAFE_MAX_COUNT || sheet_count > r.remaining() {
             return Err("cloth snapshot sheet count exceeds limit".into());
         }
         let mut sheets = BTreeMap::new();
@@ -782,21 +801,41 @@ impl PluginState for ClothState {
             s.restart = r.bool()?;
             s.origin = r.vec3()?;
             s.rebase = r.vec3()?;
+            s.packet_bytes = r.u32()?;
             let n = s.n as usize;
-            if n > VERTS || s.mounts > 16 || s.seams > 64 || s.events > 64 {
+            let mounts = s.mounts as usize;
+            let seams = s.seams as usize;
+            let events = s.events as usize;
+            if n > SAFE_MAX_COUNT
+                || mounts > SAFE_MAX_COUNT
+                || seams > SAFE_MAX_COUNT
+                || events > SAFE_MAX_COUNT
+                || n > r.remaining() / 52
+                || mounts > r.remaining() / 64
+                || seams > r.remaining() / 40
+                || events > r.remaining() / 4
+            {
                 return Err("cloth snapshot sheet array bounds exceeded".into());
             }
-            for i in 0..n {
-                s.x[i] = r.vec3()?;
-                s.v[i] = r.vec3()?;
-                s.target[i] = r.vec3()?;
-                s.pinned[i] = r.u32()?;
-                s.strain[i] = r.f32()?;
-                s.masses[i] = r.f32()?;
-                s.depth[i] = r.f32()?;
+            s.x = Vec::with_capacity(n);
+            s.v = Vec::with_capacity(n);
+            s.target = Vec::with_capacity(n);
+            s.pinned = Vec::with_capacity(n);
+            s.strain = Vec::with_capacity(n);
+            s.masses = Vec::with_capacity(n);
+            s.depth = Vec::with_capacity(n);
+            for _ in 0..n {
+                s.x.push(r.vec3()?);
+                s.v.push(r.vec3()?);
+                s.target.push(r.vec3()?);
+                s.pinned.push(r.u32()?);
+                s.strain.push(r.f32()?);
+                s.masses.push(r.f32()?);
+                s.depth.push(r.f32()?);
             }
-            for k in 0..s.mounts as usize {
-                s.bind[k] = Attachment {
+            s.bind = Vec::with_capacity(mounts);
+            for _ in 0..mounts {
+                s.bind.push(Attachment {
                     id: r.u32()?,
                     attached: r.bool()?,
                     automatic: r.bool()?,
@@ -816,10 +855,11 @@ impl PluginState for ClothState {
                     submitted: r.bool()?,
                     queued: r.bool()?,
                     scale: r.f32()?,
-                };
+                });
             }
-            for k in 0..s.seams as usize {
-                s.weld[k] = Stitch {
+            s.weld = Vec::with_capacity(seams);
+            for _ in 0..seams {
+                s.weld.push(Stitch {
                     id: r.u32()?,
                     segment: r.u32()?,
                     at: r.u32()?,
@@ -830,20 +870,26 @@ impl PluginState for ClothState {
                     gap: r.f32()?,
                     a: r.u32()?,
                     b: r.u32()?,
-                };
+                });
             }
-            for k in 0..s.events as usize {
-                s.history[k] = r.u32()?;
+            s.history = Vec::with_capacity(events);
+            for _ in 0..events {
+                s.history.push(r.u32()?);
             }
             for slot in &mut s.previous {
                 *slot = r.tracked()?;
             }
-            for ed in &mut s.edits {
-                *ed = Edit {
+            let edit_count = r.u32()? as usize;
+            if edit_count > SAFE_MAX_COUNT || edit_count > r.remaining() / 12 {
+                return Err("cloth snapshot sheet edits count exceeds limit".into());
+            }
+            s.edits = Vec::with_capacity(edit_count);
+            for _ in 0..edit_count {
+                s.edits.push(Edit {
                     region: r.u32()?,
                     property: r.u32()?,
                     value: r.f32()?,
-                };
+                });
             }
             s.m = r.metrics()?;
             s.flow = r.flow()?;
@@ -873,7 +919,7 @@ impl PluginState for ClothState {
         }
 
         let gh_count = r.u32()? as usize;
-        if gh_count > config.max_garments.max(4096) {
+        if gh_count > SAFE_MAX_COUNT || gh_count > r.remaining() / 4 {
             return Err("cloth snapshot garment history count exceeds limit".into());
         }
         let mut garment_history = BTreeMap::new();
@@ -884,7 +930,7 @@ impl PluginState for ClothState {
         }
 
         let bh_count = r.u32()? as usize;
-        if bh_count > 16_384 {
+        if bh_count > SAFE_MAX_COUNT || bh_count > r.remaining() / 64 {
             return Err("cloth snapshot bone history count exceeds limit".into());
         }
         let mut bone_history = BoneHistory::default();
@@ -898,7 +944,7 @@ impl PluginState for ClothState {
 
         let mut entity_flags = Vec::new();
         let rec_count = r.u32()? as usize;
-        if rec_count > 16_384 {
+        if rec_count > SAFE_MAX_COUNT || rec_count > r.remaining() / 4 {
             return Err("cloth snapshot entity records count exceeds limit".into());
         }
         for _ in 0..rec_count {
@@ -1007,11 +1053,16 @@ impl SimPlugin for ClothPlugin {
         for (id, rec) in &cloth.entity_records {
             if let Some(anchors) = &rec.anchors {
                 for k in 0..anchors.count as usize {
-                    if anchors.spaces[k] >= 2 {
-                        let target = anchors.targets[k].as_deref().unwrap_or(id.as_str());
+                    if anchors.spaces.get(k).copied().unwrap_or(0) >= 2 {
+                        let target = anchors
+                            .targets
+                            .get(k)
+                            .and_then(|t| t.as_deref())
+                            .unwrap_or(id.as_str());
+                        let node = anchors.nodes.get(k).copied().unwrap_or(0);
                         let _ = cloth
                             .bone_history
-                            .sample_joint(Some(provider), target, anchors.nodes[k], tick);
+                            .sample_joint(Some(provider), target, node, tick);
                     }
                 }
             }

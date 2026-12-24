@@ -17,7 +17,7 @@ pub struct Materials{
     pub maps:[w::TextureView;2],
     pub settings:w::Buffer,
     detail_known:bool,
-    pub parameters:[[f32;4];MAX_LAYERS],
+    pub parameters:Vec<[f32;4]>,
     pub bytes:usize,
     /// The base arrays and tables, which every profile always holds.
     fixed:usize,
@@ -26,8 +26,8 @@ pub struct Materials{
     /// A material fell back to smaller maps since the last look.
     changed:bool,
     pub inherited:Vec<[u32;3]>,
-    /// Per slot, its relief map and height. See art::material::relief::link.
-    pub links:[u32;MAX_LAYERS],
+    /// Per slot, its 2-word relief/layer/wrinkle link. See art::material::relief::link.
+    pub links:Vec<[u32;2]>,
     textures:[w::Texture;2],
     format:Format,
     dim:u32,
@@ -148,16 +148,16 @@ impl Materials{
             dimension:w::TextureDimension::D2,format:texture_format(format),usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST|w::TextureUsages::COPY_SRC,
             view_formats:&[],texture_binding_view_dimension:None}));
         let maps=std::array::from_fn(|i|textures[i].create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),..Default::default()}));
-        let parameters=[[0f32;4];MAX_LAYERS];
+        let parameters=vec![[0f32;4];MAX_LAYERS];
         let settings=crate::gpu::upload(device,"surface residency",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,&parameters);
         let bytes=(0..levels).map(|m|{
             let s=(dim>>m).max(1);
             2*format.bytes(s,s)*count as usize
-        }).sum::<usize>()+std::mem::size_of_val(&parameters);
+        }).sum::<usize>()+parameters.len()*std::mem::size_of::<[f32;4]>();
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
         let tiles=tiles::Tiles::new(device,layers,format,virtual_budget)?;
         let bytes=bytes+tiles.table_bytes();
-        let mut links=[0;MAX_LAYERS];
+        let mut links=vec![[0u32;2];MAX_LAYERS];
         for layer in layers{
             // A second layer that is not loaded leaves the first uncovered.
             let loaded=|s:Option<u32>|s.filter(|s|*s<count);
@@ -168,8 +168,6 @@ impl Materials{
     }
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
-    /// The slot and the mean colour of a level surface.
-    pub fn surface(&self,id:&str)->Option<(u32,[f32;3])>{self.names.get(id).copied()}
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..=MAX_LAYERS are the one-based slot numbers.
     /// Terrain entries that name a `MaterialAsset` or `MaterialInstance`
@@ -266,8 +264,8 @@ impl Materials{
         if std::mem::replace(&mut self.detail_known,known)!=known{self.publish(q);}
     }
     /// The rows as those shaders may read them.
-    pub(crate) fn shown(&self)->[[f32;4];MAX_LAYERS]{
-        std::array::from_fn(|i|if !self.detail_known&&self.parameters[i][0]>512.{self.detail.base[i]}else{self.parameters[i]})
+    pub(crate) fn shown(&self)->Vec<[f32;4]>{
+        (0..MAX_LAYERS).map(|i|if !self.detail_known&&self.parameters[i][0]>512.{self.detail.base[i]}else{self.parameters[i]}).collect()
     }
     /// Edge and first level of the 512 map that a layer has loaded, and its
     /// flags. `None` until it has one.
@@ -302,6 +300,29 @@ impl Materials{
         let allocated=self.tiles.update(d,q);
         if allocated{self.count_bytes()}
         allocated
+    }
+    /// Feed per-layer CPU screen-coverage demand from visible translucent/blended
+    /// surfaces so virtual 1K..8K alpha-blended textures stream sharp tiles even
+    /// though transparent draws do not write to the opaque feedback attachment.
+    pub(crate) fn note_translucent_demand(&mut self,scores:&[f32]){
+        self.tiles.note_translucent_demand(scores);
+    }
+    /// Convenience variant taking all-layer demand scores and filtering to
+    /// alpha-blended (`ALPHA && !CUTOUT`) virtual layers.
+    #[allow(dead_code)]
+    pub(crate) fn note_blended_demand(&mut self,scores:&[f32]){
+        self.tiles.note_blended_demand(scores);
+    }
+    /// True when any visible translucent/alpha-blended virtual layer has CPU tile demand.
+    #[allow(dead_code)]
+    pub(crate) fn has_translucent_virtual_demand(&self)->bool{
+        self.tiles.has_translucent_demand()
+    }
+    /// Merge translucent CPU demand with GPU feedback and return deduplicated
+    /// virtual page requests.
+    #[allow(dead_code)]
+    pub(crate) fn virtual_requests_with_translucent(&mut self,scores:&[f32])->Vec<u32>{
+        self.tiles.requests_with_translucent(scores)
     }
     /// Pages the camera needs: slot, level, column, row and tile mask each.
     pub fn virtual_requests(&self)->Vec<u32>{self.tiles.requests()}

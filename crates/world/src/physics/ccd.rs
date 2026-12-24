@@ -36,7 +36,7 @@ fn pairs_collide(scene: &Scene, a: &Body, b: &Body, pair: Pair) -> bool {
     a.layer & b.mask != 0
         && b.layer & a.mask != 0
         && (a.group == 0 || a.group != b.group)
-        && !scene.excluded.contains(&pair)
+        && scene.excluded.binary_search(&pair).is_err()
 }
 
 #[inline]
@@ -630,8 +630,8 @@ fn solve_local_impact<'a>(
         ));
     }
     if !joint_states.is_empty() {
-        joint_ws.build_substep(
-            &scene.config.joints,
+        joint_ws.build_substep_with(
+            |idx| scene.links[idx as usize].joint,
             &mut joint_states,
             &moving,
             0.0,
@@ -1008,7 +1008,7 @@ pub(super) fn travel_islands(
     _memory: &mut Memory,
 ) -> Result<()> {
     let dt = scene.h;
-    if !bodies.iter().any(|r| r.enabled && r.body.ccd) {
+    if !bodies.iter().any(|r| r.enabled && r.body.ccd) && !scene.part.is_some_and(Groups::ccd) {
         return scene.drift_all(bodies, dt);
     }
 
@@ -1353,8 +1353,13 @@ pub(super) fn travel_islands(
         }
     }
 
-    // Phase D: deterministic canonical merge of global passthroughs, sub-island
-    // observations, supports, and body poses; drift uninvolved bodies cleanly.
+    // Phase D: verify post-rebound paths did not reach any left-out group, then
+    // merge global passthroughs, sub-island observations, supports, and poses.
+    scene.alone(
+        final_done
+            .iter()
+            .flat_map(|d| d.member_swept.iter().map(|&b| (b, 0.0))),
+    )?;
     for h in passthrough_hits {
         let (i, j) = h.pair;
         if final_body_island[i] == u32::MAX && final_body_island[j] == u32::MAX {

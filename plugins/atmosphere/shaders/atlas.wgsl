@@ -2,13 +2,18 @@ fn voxel(g: vec3u) -> vec3f {
     return (vec3f(vec3u(g.x % 64u, g.y % 40u, g.x / 64u + 8u * (g.y / 40u))) + 0.5) / vec3f(64.0, 40.0, 64.0);
 }
 
-fn texel(g: vec3u) -> vec2u {
-    return g.xy + vec2u(0u, g.z * 320u);
+fn cloudTileOrigin(i: u32) -> vec2u {
+    return vec2u((i / 8u) * 512u, (i % 8u) * 320u);
 }
 
-fn packedUV(i: u32, slice: u32, xy: vec2f) -> vec2f {
-    let offset = vec2f(vec2u(64u * (slice % 8u), 40u * (slice / 8u) + i * 320u));
-    return (offset + xy) / vec2f(512.0, 2560.0);
+fn texel(g: vec3u) -> vec2u {
+    return g.xy + cloudTileOrigin(g.z);
+}
+
+fn packedUV(i: u32, slice: u32, xy: vec2f, atlas_dims: vec2f) -> vec2f {
+    let origin = cloudTileOrigin(i);
+    let offset = vec2f(origin + vec2u(64u * (slice % 8u), 40u * (slice / 8u)));
+    return (offset + xy) / atlas_dims;
 }
 
 // Trilinear lookup without a custom texture format or filtering across atlas tiles.
@@ -20,9 +25,10 @@ fn volume(t: texture_2d<f32>, i: u32, uvw: vec3f) -> vec4f {
     let z = q.z - 0.5;
     let a = u32(z);
     let b = min(63u, a + 1u);
+    let dims = vec2f(textureDimensions(t));
     return mix(
-        textureSampleLevel(t, linearClamp, packedUV(i, a, q.xy), 0.0),
-        textureSampleLevel(t, linearClamp, packedUV(i, b, q.xy), 0.0),
+        textureSampleLevel(t, linearClamp, packedUV(i, a, q.xy, dims), 0.0),
+        textureSampleLevel(t, linearClamp, packedUV(i, b, q.xy, dims), 0.0),
         fract(z),
     );
 }

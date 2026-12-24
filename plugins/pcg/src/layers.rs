@@ -196,8 +196,8 @@ pub(super) fn edit(p: &mut Project, a: &Value) -> Result<Value> {
 }
 
 /// Capture only terrain edits in a project with dependent sources. This hook
-/// keeps terrain.configure, terrain.brush, terrain.path and game.set composable
-/// with geometry.generate in one ordinary scene.patch batch.
+/// keeps terrain.configure and game.set composable with geometry.generate in
+/// one ordinary scene.patch batch.
 pub fn before(p: &Project, op: &str, a: &Value) -> Option<Value> {
     let field = a.opt("field").unwrap_or("");
     let affects = op.starts_with("terrain.")

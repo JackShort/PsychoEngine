@@ -23,7 +23,7 @@ struct FoliageBend {
     base:vec4f,   // centre of the underside, eased strength
     turn:vec4f,   // rotation
     size:vec4f,   // half width, height, half length, soft edge outside them
-    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, reserved
+    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, motion stir heat in [0, 1]
 }
 struct Frame {
     clip: mat4x4f,
@@ -56,15 +56,15 @@ struct Frame {
     zenith: vec4f,    // linear tint multiplied by sky brightness
     storm: vec4f,     // snowfall, flash, surface moisture, snow accumulation
     air_counts:vec4u,
-    air:array<AirCell,8>,
+    air:array<AirCell,64>,
     material_ids:array<vec4u,64>,
     ground_layers:array<vec4u,2>, // +1 encoded. ground trail variation rock / shore and 3 cover species
     ground_rates:array<vec4f,2>,
     ground_albedo:array<vec4f,5>,
     sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
     reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, first layer offset
-    reflections:array<ReflectionBox,64>,
-    shadow_slots:array<vec4u,64>, // 256 lamps. 6 4-bit face slots + mode per lamp
+    reflections:array<ReflectionBox,341>,
+    shadow_slots:array<vec4u,256>, // 1024 lamps. 6 4-bit face slots + mode per lamp
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
     display:array<vec4f,5>, // world::grading::Transform
@@ -104,13 +104,15 @@ struct Frame {
     pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then how much each moved, 4 bits a row
-    bends:array<FoliageBend,16>, // 8 for this frame, then 8 for the last one
+    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then legacy 4-bit stir nibbles / nonzero stir flags
+    bends:array<FoliageBend,128>, // 64 for this frame, then 64 for the last one
     dims2:vec4u,                 // wide probe grid: dimensions, cell count
     grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
     grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
     grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
     terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
+    origin:vec4f,        // how far the origin of a streamed world has moved since the level opened, in metres
+    shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -192,13 +194,31 @@ fn hash2(v:vec2f) -> f32 {
     return fract((a.x+a.y)*a.z);
 }
 fn hash1(x:f32) -> f32 {return hash2(vec2f(x,x*.9123));}
-fn noise(p:vec2f)->f32{
-   let cell=floor(p);
-   let t=fract(p);
+// The origin of a streamed world moves. A pattern made from a place stays where it was if it leaves
+// out what the origin adds, wrapped to the pattern's own period: far from the start the whole sum
+// would cost a place its fraction. For a wave along `k` that is a phase, and `turns` full turns
+// have to be a whole number of turns for every multiple of the phase that the wave uses.
+fn origin_phase(k:vec3f,turns:f32)->f32{
+    let phase=dot(f.origin.xyz,k);
+    let period=turns*6.28318531;
+    return phase-period*round(phase/period);
+}
+// A place for patterns without a known period, such as those of custom materials. It counts from where
+// the level opened, but starts over every 16 km: otherwise its steps would grow to millimetres and
+// more. The choice keeps every bit in a world that never moved, whatever a compiler does with the sum.
+fn opening_place(p:vec3f)->vec3f{
+    return select(p,p-(f.origin.xyz-16384.*round(f.origin.xyz/16384.)),any(f.origin.xyz!=vec3f(0.)));
+}
+// `o` is what the origin adds to `p`.
+fn anchored_noise(p:vec2f,o:vec2f)->f32{
+   let q=p-fract(o);
+   let cell=floor(q)-floor(o);
+   let t=fract(q);
    let u=t*t*(3.-2.*t);
    return mix(mix(hash2(cell),hash2(cell+vec2f(1.,0.)),u.x),
        mix(hash2(cell+vec2f(0.,1.)),hash2(cell+1.),u.x),u.y);
 }
+fn noise(p:vec2f)->f32{return anchored_noise(p,vec2f(0.));}
 fn fbm(p:vec2f)->f32 {
     let w=mat2x2f(1.6,1.2,-1.2,1.6);
     let b=w*p+3.11;
@@ -290,12 +310,18 @@ fn cloud_sky_panorama(v:vec3f)->vec3f{
     let uv=vec2f(.5+atan2(d.z,d.x+1e-6)*.159154943,clamp(acos(clamp(d.y,-1.,1.))*.318309886,edge,1.-edge));
     return textureSampleLevel(sky_image,sky_sampler,uv,0.).rgb;
 }
+// The nine terms of the sky's light on a surface. Keep the loop: Apple's compiler holds every
+// frame value that a shader spells out in registers. With these 27 written out, the forward pass
+// was 8 to 16 values short of a fault that stops the compiler ("Failed to encode", macOS 27).
+fn sky_harmonics(n:vec3f)->vec3f{
+    var terms=array<f32,9>(1.,n.x,n.y,n.z,n.x*n.y,n.y*n.z,n.z*n.x,3.*n.y*n.y-1.,n.x*n.x-n.z*n.z);
+    var sum=vec3f(0.);
+    for(var i=0u;i<9u;i++){sum+=f.sky_diffuse[i].rgb*terms[i];}
+    return max(vec3f(0.),sum);
+}
 fn environment_diffuse(n:vec3f)->vec3f{
     if cloud_sky_coupled(){
-        let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*n.x+f.sky_diffuse[2].rgb*n.y+f.sky_diffuse[3].rgb*n.z;
-        let b=f.sky_diffuse[4].rgb*(n.x*n.y)+f.sky_diffuse[5].rgb*(n.y*n.z)+f.sky_diffuse[6].rgb*(n.z*n.x);
-        let c=f.sky_diffuse[7].rgb*(3.*n.y*n.y-1.)+f.sky_diffuse[8].rgb*(n.x*n.x-n.z*n.z);
-        return max(vec3f(0.),a+b+c)*f.sky.z;
+        return sky_harmonics(n)*f.sky.z;
     }
     if (!oe_has(oe_sky_image)||f.sky.w<.5){
         // Hemispherical approximation outside the diffuse probe grids.
@@ -304,13 +330,8 @@ fn environment_diffuse(n:vec3f)->vec3f{
         return sky_ambient()*mix(.22,1.,sat(openness));
     }
     let yaw=f.sky.y*TAU;
-    let x=cos(yaw)*n.x-sin(yaw)*n.z;
-    let y=n.y;
-    let z=sin(yaw)*n.x+cos(yaw)*n.z;
-    let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*x+f.sky_diffuse[2].rgb*y+f.sky_diffuse[3].rgb*z;
-    let b=f.sky_diffuse[4].rgb*(x*y)+f.sky_diffuse[5].rgb*(y*z)+f.sky_diffuse[6].rgb*(z*x);
-    let c=f.sky_diffuse[7].rgb*(3.*y*y-1.)+f.sky_diffuse[8].rgb*(x*x-z*z);
-    return max(vec3f(0.),a+b+c)*f.zenith.rgb*f.sky.z;
+    let turned=vec3f(cos(yaw)*n.x-sin(yaw)*n.z,n.y,sin(yaw)*n.x+cos(yaw)*n.z);
+    return sky_harmonics(turned)*f.zenith.rgb*f.sky.z;
 }
 fn environment_brdf(nv:f32,r:f32,f0:vec3f)->vec3f{
     // The 128×64 radiance level holds two 64-square integrals in alpha.

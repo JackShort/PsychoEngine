@@ -3,7 +3,7 @@
 //! Only the horizontal mean feeds spectral sea-state forcing; gusts and vertical
 //! components are retained for diagnostics without altering wave energy.
 
-use crate::waves::{Sea, bearing};
+use crate::waves::{Row, bearing};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,7 +42,7 @@ impl AirState {
     pub fn bind(
         &mut self,
         tick: u32,
-        sea: &Sea,
+        sea: &[Row],
         enabled: bool,
         source_tick: u32,
         mean: [f32; 3],
@@ -66,7 +66,7 @@ impl AirState {
         ok
     }
 
-    pub fn update(&mut self, sea: &mut Sea) {
+    pub fn update(&mut self, sea: &mut [Row]) {
         self.clipped = false;
         if !self.active {
             self.applied = [sea[0][2] * sea[1][0], sea[0][2] * sea[1][1]];
@@ -96,7 +96,7 @@ impl AirState {
         sea[1][1] = w;
     }
 
-    pub fn inspect(&self, tick: u32, sea: &Sea) -> Value {
+    pub fn inspect(&self, tick: u32, sea: &[Row]) -> Value {
         json!({
             "active": self.active,
             "tick": tick,

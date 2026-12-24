@@ -477,51 +477,47 @@ fn shoreline_static_navigation_and_authored_samples_agree() {
 }
 
 #[test]
-fn a_lake_below_a_hole_answers_queries() {
-    let terrain: Terrain = serde_json::from_value(json!({
+fn a_lake_in_void_3d_terrain_answers_queries_and_solid_ground_blocks_underground() {
+    let void_land: Terrain = serde_json::from_value(json!({
+        "form": "void", "water": "dry",
+    }))
+    .unwrap();
+    let solid: Terrain = serde_json::from_value(json!({
         "form": "flat", "elevation": 3, "water": "dry",
-        "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
     }))
     .unwrap();
     let cfg = parse_ocean_config(json!({"bodies":[
         {"id":"pool","kind":"lake","height":0,"center":[0,0],"radius":[30,30]}]}));
     let water = CompiledHydrology::from_physics(&cfg.bodies, &cfg.dry, 0.0, None);
-    let pool = water.sample(&terrain, [0., -1., 0.], 0.).expect("water below the hole");
+    let pool = water.sample(&void_land, [0., -1., 0.], 0.).expect("water in void 3D basin");
     close(pool.depth, 1.);
     assert!(pool.submerged && pool.water_depth.is_none());
-    // The room reaches past the hole. On the ground above it there is no water.
-    let beside = water.sample(&terrain, [20., -1., 0.], 0.).expect("water beside the hole");
+    let beside = water.sample(&void_land, [20., -1., 0.], 0.).expect("water across basin");
     assert!(beside.submerged && beside.water_depth.is_none());
-    assert!(water.sample(&terrain, [20., 3.5, 0.], 0.).is_none(), "bank");
-    let whole = Terrain { landscape: None, ..terrain };
-    assert!(water.sample(&whole, [20., -1., 0.], 0.).is_none(), "soil");
+    assert!(water.sample(&solid, [20., 3.5, 0.], 0.).is_none(), "bank");
+    assert!(water.sample(&solid, [20., -1., 0.], 0.).is_none(), "soil");
 }
 
 #[test]
-fn the_open_sea_goes_on_below_a_hole_and_beside_it() {
-    let land = |holes: Value| -> Terrain {
-        serde_json::from_value(json!({"form": "flat", "elevation": 3, "water": "sea",
-            "landscape": {"cells": 64, "spacing": 1., "holes": holes}}))
-        .unwrap()
-    };
+fn the_open_sea_spans_void_3d_terrain_and_stops_at_solid_ground() {
     let cfg = parse_ocean_config(json!({"spectral": {"wind": [6, 0]}}));
     let state = |terrain: &Terrain| {
         let project = make_project_with(terrain.clone(), Some(cfg.clone()), 0.0);
         OceanState::from_project(&project, cfg.clone(), 7, None).unwrap()
     };
-    let (cut, whole) = (land(json!([{"center": [0, 0], "size": [8, 8]}])), land(json!([])));
-    let open = state(&Terrain { form: Landform::Void, landscape: None, ..cut.clone() });
-    let (cut, whole) = (state(&cut), state(&whole));
-    // In the coast's window and outside it.
+    let open_land: Terrain =
+        serde_json::from_value(json!({"form": "void", "water": "sea"})).unwrap();
+    let solid_land: Terrain =
+        serde_json::from_value(json!({"form": "flat", "elevation": 3, "water": "sea"})).unwrap();
+    let (open, whole) = (state(&open_land), state(&solid_land));
     for x in [0., 20., 90.] {
         let p = Vec3::new(x, -1., 0.);
-        let sea = open.sample(p, 0.).unwrap().height;
-        let room = cut.sample(p, 0.).unwrap_or_else(|| panic!("no sea at {x}"));
-        assert!((room.height - sea).abs() < 1e-5, "{x}: {} {sea}", room.height);
+        let sea = open.sample(p, 0.).unwrap_or_else(|| panic!("no sea at {x}"));
+        assert!(sea.height.is_finite() && sea.height > p.y, "expected sea above {p:?} at {x}, got {}", sea.height);
         assert!(whole.sample(p, 0.).is_none(), "soil at {x}");
     }
-    assert!(cut.sample(Vec3::new(20., 3.5, 0.), 0.).is_none(), "bank");
-    assert!(cut.rest_height(0., 0.).is_some() && cut.rest_height(20., 0.).is_none());
+    assert!(whole.sample(Vec3::new(20., 3.5, 0.), 0.).is_none(), "bank");
+    assert!(open.rest_height(0., 0.).is_some() && whole.rest_height(20., 0.).is_none());
 }
 
 #[test]
@@ -717,7 +713,8 @@ fn deterministic_snapshot_restore_and_negative_zero_canonicalization() {
     // A rock's height counts from the ground below it, before the first tick as well.
     proj.game.terrain = Some(Terrain { form: Landform::Flat, elevation: 3.0, ..void_terrain() });
     let high = OceanState::from_project(&proj, state_b.config.clone(), 42, None).unwrap();
-    assert_eq!(high.sea_packet[30], [-8.0, 2.0, 2.0, 4.5]);
+    let rock_off = high.sea_packet[6][2] as usize;
+    assert_eq!(high.sea_packet[rock_off], [-8.0, 2.0, 2.0, 4.5]);
 
     // Derived wave evaluation must match bit-for-bit after restore.
     let s_a = state_a.sample(Vec3::new(3.0, 0.0, -4.0), 17.0 / 60.0).unwrap();
@@ -970,8 +967,8 @@ fn hull_piece_and_compound_buoyancy_and_psychoscript_api() {
             .unwrap();
         assert_eq!(r["accepted"], true);
 
-        // 4. ripple (verify 8-per-20-tick admission cap!)
-        for i in 0..8 {
+        // 4. ripple (no artificial 8-per-20-tick ceiling)
+        for i in 0..9 {
             let r = OceanPlugin
                 .script_command(
                     boxed.as_mut(),
@@ -982,15 +979,6 @@ fn hull_piece_and_compound_buoyancy_and_psychoscript_api() {
                 .unwrap();
             assert_eq!(r["accepted"], true, "ripple {i} rejected");
         }
-        let r9 = OceanPlugin
-            .script_command(
-                boxed.as_mut(),
-                "ripple",
-                &json!({"point": [9.0, 0.0], "amplitude": 0.3, "radius": 0.6}),
-                &mut tctx,
-            )
-            .unwrap();
-        assert_eq!(r9["accepted"], false, "9th ripple within 20 ticks must be rejected");
     }
 
     // Queries: flow, status, surface, sample
@@ -1012,7 +1000,7 @@ fn hull_piece_and_compound_buoyancy_and_psychoscript_api() {
         .script_query(boxed.as_ref(), "status", &json!({}), &qctx)
         .unwrap();
     assert_eq!(status["sources"], 255);
-    assert_eq!(status["impulses"], 8);
+    assert_eq!(status["impulses"], 9);
     assert_eq!(status["hulls"], 1);
 
     let surf = OceanPlugin
@@ -1188,16 +1176,16 @@ mod author_tests {
         .unwrap();
         assert_eq!(p["a"], json!([5]));
 
-        // 6. validate ripple 20-tick admission cap (8 ok, 9 fails, 9th at tick 22 ok)
+        // 6. validate accepts > 8 simultaneous ripples and still rejects unsorted ticks
         let mut shore = preset_document("shore").unwrap();
-        shore["ripples"] = json!(vec![shore["ripples"][0].clone(); 9]);
-        let bad = cook_handle("validate", &json!({"source": shore})).unwrap();
-        assert_eq!(bad["ok"], false);
-        assert!(!bad["issues"].as_array().unwrap().is_empty());
+        shore["ripples"] = json!(vec![shore["ripples"][0].clone(); 12]);
+        let many = cook_handle("validate", &json!({"source": shore})).unwrap();
+        assert_eq!(many["ok"], true);
 
-        shore["ripples"][8]["tick"] = json!(22);
-        let good = cook_handle("validate", &json!({"source": shore})).unwrap();
-        assert_eq!(good["ok"], true);
+        shore["ripples"][11]["tick"] = json!(1);
+        let unsorted = cook_handle("validate", &json!({"source": shore})).unwrap();
+        assert_eq!(unsorted["ok"], false);
+        assert!(!unsorted["issues"].as_array().unwrap().is_empty());
 
         // 7. compile emits valid OceanConfig pluginConfig + patchOps + native pluginData
         let compiled = cook_handle("compile", &json!({"preset": "passage"})).unwrap();
@@ -1445,4 +1433,331 @@ fn without_gpu(why: impl std::fmt::Display) {
     let thread = std::thread::current();
     let test = thread.name().unwrap_or("test");
     let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{test}: skipped without a graphics card: {why}\n").as_bytes());
+}
+
+#[test]
+fn lifted_caps_many_hulls_rocks_pieces_compound_and_ripples() {
+    let cfg = OceanConfig {
+        spectral: Some(SpectralConfig {
+            level: 0.0,
+            wind: [-8.0, 1.0],
+            fetch: 90_000.0,
+            sources: source_bits::ALL,
+            spray_capacity: 24_576,
+            ..Default::default()
+        }),
+        ripples: (0..16u32)
+            .map(|i| crate::schema::ScheduledRipple {
+                tick: 1,
+                point: [i as f32 * 2.0 - 16.0, 3.0],
+                amplitude: 0.25,
+                radius: 0.8,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    cfg.validate().unwrap();
+    let mut proj = make_project_with(void_terrain(), Some(cfg.clone()), 0.0);
+
+    // 6 Hull entities (> old cap of 4)
+    for i in 0..6usize {
+        proj.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": format!("hull_{i}"),
+                "name": format!("Hull {i}"),
+                "components": {
+                    "Transform": {"translation": [-20.0 + i as f32 * 8.0, -1.0, -10.0]},
+                    "Body": {
+                        "kind": "dynamic",
+                        "mass": 50000.0,
+                        "canSleep": false,
+                        "buoyancy": 0.0,
+                        "velocity": [4.0, 0.0, 0.0],
+                        "shape": {"type": "box", "halfExtents": [4.0, 2.0, 1.8]}
+                    },
+                    "PluginData": {"ocean.Hull": {}}
+                }
+            }))
+            .unwrap(),
+        );
+    }
+
+    // 12 Rock entities (> old cap of 8)
+    for i in 0..12usize {
+        proj.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": format!("rock_{i}"),
+                "name": format!("Rock {i}"),
+                "components": {
+                    "Transform": {"translation": [-30.0 + i as f32 * 5.0, 0.0, 20.0]},
+                    "PluginData": {"ocean.Rock": {"radius": 1.5, "top": 1.2}}
+                }
+            }))
+            .unwrap(),
+        );
+    }
+
+    // 48 buoyant Piece entities (> old cap of 40)
+    for i in 0..48usize {
+        let x = -24.0 + (i % 12) as f32 * 4.0;
+        let z = 4.0 + (i / 12) as f32 * 3.0;
+        proj.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": format!("piece_{i}"),
+                "name": format!("Piece {i}"),
+                "components": {
+                    "Transform": {"translation": [x, -0.6, z]},
+                    "Body": {
+                        "kind": "dynamic",
+                        "mass": 150.0,
+                        "canSleep": false,
+                        "buoyancy": 0.0,
+                        "shape": {"type": "box", "halfExtents": [0.5, 0.5, 0.5]}
+                    },
+                    "PluginData": {
+                        "ocean.Piece": {
+                            "model": 1,
+                            "column": [0.0, 0.0, 0.0, 1.0],
+                            "halfExtents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+    }
+
+    // Compound Piece with 20 parts (> old cap of 16)
+    let cube_verts: Vec<[f32; 3]> = vec![
+        [-0.25, -0.25, -0.25],
+        [0.25, -0.25, -0.25],
+        [0.25, 0.25, -0.25],
+        [-0.25, 0.25, -0.25],
+        [-0.25, -0.25, 0.25],
+        [0.25, -0.25, 0.25],
+        [0.25, 0.25, 0.25],
+        [-0.25, 0.25, 0.25],
+    ];
+    let cube_tris: Vec<[u32; 3]> = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [1, 2, 6],
+        [1, 6, 5],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    let compound_parts: Vec<Value> = (0..20usize)
+        .map(|k| {
+            let offset = (k as f32 - 9.5) * 0.6;
+            let shifted: Vec<[f32; 3]> = cube_verts
+                .iter()
+                .map(|&[x, y, z]| [x + offset, y, z])
+                .collect();
+            json!({"type": "convex", "vertices": shifted, "triangles": cube_tris})
+        })
+        .collect();
+    proj.scene.entities.push(
+        serde_json::from_value(json!({
+            "id": "pontoon_20",
+            "name": "Pontoon 20",
+            "components": {
+                "Transform": {"translation": [0.0, -0.3, -24.0]},
+                "Body": {
+                    "kind": "dynamic",
+                    "mass": 600.0,
+                    "canSleep": false,
+                    "buoyancy": 0.0,
+                    "shape": {"type": "compound", "parts": compound_parts}
+                },
+                "PluginData": {
+                    "ocean.Piece": {"model": 0},
+                    "ocean.PieceParts": {"count": 20}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    // Project validation must report zero issues.
+    let issues = OceanPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "unexpected validation issues: {issues:?}");
+
+    let reg = PluginRegistry::new();
+    let cfg_val = proj.game.plugin_configs["ocean"].clone();
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &cfg_val,
+        seed: 13,
+    };
+    let mut boxed = OceanPlugin.init(&init_ctx).unwrap();
+
+    let mut physics = Physics::new(Default::default()).unwrap();
+    for e in &proj.scene.entities {
+        if let Some(body) = e.components.body.as_ref() {
+            let pos = proj.position(e);
+            physics
+                .insert(&e.id, body, pos, Quat::IDENTITY.to_array())
+                .unwrap();
+        }
+    }
+    let stage = world::Stage::from_project(&proj);
+    let other_states: BTreeMap<&'static str, Box<dyn PluginState>> = BTreeMap::new();
+    let mut poses: BTreeMap<String, world::arcade::Presentation> = BTreeMap::new();
+
+    for tick in 1..=3u32 {
+        {
+            let mut tctx = TickCtx {
+                tick,
+                dt: 1.0 / 60.0,
+                seed: 13,
+                stage: &stage,
+                physics: &mut physics,
+                poses: &mut poses,
+                other_states: &other_states,
+                registry: &reg,
+            };
+            OceanPlugin.pre_physics(boxed.as_mut(), &mut tctx).unwrap();
+        }
+        physics.step_at(&stage.terrain, 0.0, tick).unwrap();
+        {
+            let mut tctx = TickCtx {
+                tick,
+                dt: 1.0 / 60.0,
+                seed: 13,
+                stage: &stage,
+                physics: &mut physics,
+                poses: &mut poses,
+                other_states: &other_states,
+                registry: &reg,
+            };
+            OceanPlugin.post_physics(boxed.as_mut(), &mut tctx).unwrap();
+        }
+    }
+
+    let state = boxed.as_any().downcast_ref::<OceanState>().unwrap();
+    assert_eq!(state.hulls.len(), 6);
+    assert_eq!(state.rocks.len(), 12);
+    assert_eq!(state.pieces.len(), 49);
+    assert_eq!(state.impulses.len(), 16);
+    assert_eq!(state.sea_packet[5][0] as usize, 6);
+    assert_eq!(state.sea_packet[5][1] as usize, 16);
+    assert_eq!(state.sea_packet[5][2] as usize, 12);
+    assert!(
+        state.sea_packet.len() > 48,
+        "sea_packet must grow past 48 words for 6 hulls + 16 impulses + 12 rocks, got {}",
+        state.sea_packet.len()
+    );
+    for i in 0..6 {
+        assert!(
+            state.hulls[&format!("hull_{i}")].diag.buoyancy[1] > 0.0,
+            "hull_{i} should experience buoyancy"
+        );
+    }
+    assert!(state.pieces["pontoon_20"].diag.buoyancy[1] > 0.0);
+    assert_eq!(state.trail.active_count, 6);
+
+    // Deterministic snapshot / restore round-trip with dynamic trail & piece_parts.
+    let snap = state.snapshot();
+    let mut restored = OceanState::from_project(&proj, cfg, 13, None).unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+    assert_eq!(restored.digest(), state.digest());
+}
+
+#[test]
+fn lifted_caps_bounded_hydrology_many_bodies_waves_dry_and_wakes() {
+    let t = void_terrain();
+    let mut bodies = Vec::new();
+    // 36 lakes (> old cap of 24 and > 31 to verify extended 14-bit body tag)
+    for i in 0..36usize {
+        let waves: Vec<Value> = if i == 0 {
+            // 6 waves on a single body (> old per-body cap of 4)
+            (0..6usize)
+                .map(|w| {
+                    json!({
+                        "amplitude": 0.05,
+                        "direction": [1.0, (w as f32) * 0.2],
+                        "wavelength": 6.0 + w as f32 * 2.0,
+                        "speed": 1.5
+                    })
+                })
+                .collect()
+        } else {
+            vec![json!({
+                "amplitude": 0.04,
+                "direction": [1.0, 0.0],
+                "wavelength": 8.0,
+                "speed": 1.0
+            })]
+        };
+        bodies.push(json!({
+            "id": format!("lake_{i}"),
+            "kind": "lake",
+            "center": [(i % 6) as f32 * 20.0, (i / 6) as f32 * 20.0],
+            "radius": [6.0, 6.0],
+            "height": 1.0,
+            "shoreFoam": if i == 35 { 0.5 } else { 1.0 },
+            "waves": waves
+        }));
+    }
+    // 16 dry decks (> old cap of 12)
+    let dry: Vec<Value> = (0..16usize)
+        .map(|i| {
+            json!({
+                "center": [200.0 + i as f32 * 5.0, 1.0, 0.0],
+                "size": [2.0, 2.0, 2.0]
+            })
+        })
+        .collect();
+
+    let cfg = parse_ocean_config(json!({"bodies": bodies, "dry": dry}));
+    let mut physics = Physics::new(Default::default()).unwrap();
+    // 20 wake-emitting bodies (> old cap of 16)
+    for i in 0..20usize {
+        let ship = Rigid {
+            kind: BodyKind::Kinematic,
+            velocity: [5.0, 0.0, 0.0],
+            ..vessel(Collider::Box {
+                half_extents: [1.0, 0.5, 0.6],
+            })
+        };
+        let cx = (i % 6) as f32 * 20.0;
+        let cz = (i / 6) as f32 * 20.0;
+        physics
+            .insert(&format!("wake_boat_{i}"), &ship, [cx, 1.0, cz], Quat::IDENTITY.to_array())
+            .unwrap();
+    }
+
+    let mut hydro = CompiledHydrology::from_physics(&cfg.bodies, &cfg.dry, 0.0, Some(&physics));
+    hydro.update_wakes(&t, Some(&physics), 0.0);
+    assert_eq!(hydro.patches.len(), 36);
+    assert_eq!(hydro.waves.len(), 41);
+    assert_eq!(hydro.dry.len(), 16);
+    assert_eq!(hydro.wakes.len(), 20);
+
+    let packed = hydro.pack_gpu(&t, 0.0, [0.0, 0.5, 0.0]);
+    assert!(packed.len() > 256, "expected dynamic GPU buffer > 256 words, got {}", packed.len());
+    assert_eq!(packed[0], [36.0, 41.0, 16.0, 20.0]);
+    let patch_off = packed[2][0] as usize;
+    let wave_off = packed[2][1] as usize;
+    let dry_off = packed[2][2] as usize;
+    let wake_off = packed[2][3] as usize;
+    assert_eq!(patch_off, 4);
+    assert_eq!(wave_off, 4 + 36 * 5);
+    assert_eq!(dry_off, wave_off + 41 * 2);
+    assert_eq!(wake_off, dry_off + 16 * 3);
+    assert_eq!(packed.len(), wake_off + 20 * 2);
+
+    // Verify extended body index (>= 32) and shore_foam round-trip in Patch::tag()!
+    let tag35 = packed[patch_off + 35 * 5][3] as u32;
+    let decoded_body = (tag35 & 31) | ((tag35 >> 15) << 5);
+    let decoded_lacking = (tag35 >> 7) & 255;
+    assert_eq!(decoded_body, 35);
+    assert_eq!(decoded_lacking, 128);
 }

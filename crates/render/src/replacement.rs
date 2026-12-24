@@ -329,6 +329,7 @@ impl Renderer {
             geometry.visuals,
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
             &self.render_budgets,
+            self.sim_programs().as_deref(),
         )?;
         let materials = if keep_materials {
             None
@@ -662,7 +663,7 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
-            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets)?;
+            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets, self.sim_programs().as_deref())?;
             let mut transport = Transport::new_with_water(
                 d,
                 &world.manifest,
@@ -676,7 +677,7 @@ impl Renderer {
                 transport.ingest_material_albedo(q, coarse);
             }
             world.model_generation = next_gen;
-            let fx = crate::particles::Effects::new(d, &game.project, self.compact);
+            let fx = crate::particles::Effects::new(d, &game.project, self.compact, &materials);
             let custom_materials = crate::materials::CustomMaterials::new(d, &game.project);
             let steady = Box::new(Persistent {
                 local: local_shadow::Atlas::new_with_edge(d, &game.project, game.run.stream_world().as_deref(), self.tier, self.render_budgets.local_shadow_atlas, &p.blits),
@@ -718,7 +719,7 @@ impl Renderer {
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
-            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
+            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
             Ok((steady, bind, select, dust, native_plugins))
         })();
         let validation_error = validation.pop().await;

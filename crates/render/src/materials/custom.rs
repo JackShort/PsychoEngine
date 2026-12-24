@@ -14,9 +14,8 @@ use world::materials::{
     has_programmable_materials, layout_params, master_indices, pack_instance_params, resolve,
 };
 
-/// Unbound surface slot sentinel matching `world::materials::shader::UNBOUND_SURFACE_SLOT`
-/// and `art::material::MAX_LAYERS`.
-pub(crate) const UNBOUND_SURFACE_SLOT: u32 = 248;
+/// Unbound surface slot sentinel matching `art::material::MAX_LAYERS`.
+pub(crate) const UNBOUND_SURFACE_SLOT: u32 = art::material::MAX_LAYERS as u32;
 
 /// Byte size of the GPU `OEMaterialParamTable` uniform buffer (`2048 * 16 = 32,768 B < 49,152 B`).
 pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
@@ -27,6 +26,7 @@ pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
 /// - bit 2 (`4`): `unlit`
 /// - bit 3 (`8`): `translucent` (`BlendMode::Translucent`)
 /// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
+/// - bits 5 and 6 (`32`, `64`): [`scene_flags`], which the caller adds
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -43,6 +43,18 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     }
     if resolved.has_vertex() {
         flags |= 16;
+    }
+    flags
+}
+
+/// The surface shifts the opaque scene behind it, so its transparent pass binds a copy of the scene.
+pub(crate) const BENDS_SCENE: u32 = 64;
+
+/// What the `surface` hook of a master takes from the opaque scene behind it.
+pub(crate) fn scene_flags(project: &world::Project, master: &world::materials::MaterialAsset) -> u32 {
+    let mut flags = 0;
+    if world::materials::surface_bends_scene(project, master) {
+        flags |= BENDS_SCENE;
     }
     flags
 }
@@ -95,6 +107,8 @@ pub(crate) struct CustomMaterials {
     data: Vec<[f32; 4]>,
     cursor: u32,
     static_slots: BTreeMap<String, StaticSlot>,
+    /// [`scene_flags`] of the masters that have any.
+    scene_readers: BTreeMap<u32, u32>,
 }
 
 impl CustomMaterials {
@@ -117,6 +131,7 @@ impl CustomMaterials {
             data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
             cursor: 1,
             static_slots: BTreeMap::new(),
+            scene_readers: Default::default(),
         };
         out.refresh(project);
         out
@@ -133,10 +148,15 @@ impl CustomMaterials {
         self.master_ids = master_indices(project);
         self.layouts.clear();
         self.master_row_counts.clear();
+        self.scene_readers.clear();
         for (id, &master_id) in &self.master_ids {
             if let Some(mat) = project.materials.get(id) {
                 let layout = layout_params(&mat.params);
                 self.master_row_counts.insert(master_id, layout.vec4_count);
+                let reads = scene_flags(project, mat);
+                if reads != 0 {
+                    self.scene_readers.insert(master_id, reads);
+                }
                 self.layouts.insert(id.clone(), layout);
             }
         }
@@ -220,7 +240,7 @@ impl CustomMaterials {
             } else {
                 0
             };
-            let flags = material_flags(&resolved);
+            let flags = material_flags(&resolved) | self.scene_readers.get(&master_id).copied().unwrap_or(0);
             let max_displacement_m = resolved.max_displacement_m.unwrap_or(0.0).max(0.0);
             self.static_slots.insert(
                 id.to_owned(),

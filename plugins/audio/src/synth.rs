@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use world::Result;
 
+pub const MAX_VOICES: usize = 256;
+pub const MAX_CONTROL_POINTS: usize = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Wave {
@@ -49,12 +52,14 @@ impl Param {
         match self {
             Self::Fixed(v) => add(*v)?,
             Self::Linear { keys } => {
-                if !(1..=64).contains(&keys.len())
+                if !(1..=MAX_CONTROL_POINTS).contains(&keys.len())
                     || keys[0].0 != 0
                     || keys.last().unwrap().0 >= n
                     || keys.windows(2).any(|ab| ab[1].0 <= ab[0].0)
                 {
-                    return Err("need 1–64 increasing key frames from 0 inside voice".into());
+                    return Err(format!(
+                        "need 1–{MAX_CONTROL_POINTS} increasing key frames from 0 inside voice"
+                    ));
                 }
                 for &(_, v) in keys {
                     add(v)?;
@@ -156,8 +161,8 @@ pub struct Voice {
 }
 
 pub fn validate(frames: usize, voices: &[Voice]) -> Result<usize> {
-    if !(1..=32).contains(&voices.len()) {
-        return Err("synth needs 1 to 32 voices".into());
+    if !(1..=MAX_VOICES).contains(&voices.len()) {
+        return Err(format!("synth needs 1 to {MAX_VOICES} voices"));
     }
     let mut active = 0;
     for voice in voices {

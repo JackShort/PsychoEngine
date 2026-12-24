@@ -118,7 +118,7 @@ impl<T: Send + 'static> Connecting<T> {
         let age = crate::timestamp() - self.begun;
         if self.begun + age >= self.report {
             self.report = self.begun + age * 2.;
-            eprintln!("Still opening the graphics device after {:.0} s.", age / 1e3);
+            crate::journal::say(&format!("Still opening the graphics device after {:.0} s.", age / 1e3));
         }
         age >= SLOW
     }
@@ -146,7 +146,8 @@ impl Connecting {
         let mut prepared = self.work.join().map_err(|failure| failure.reason)?;
         let Plan { context, scale: old, resolve: asked, .. } = &mut prepared.plan;
         (*old, *asked) = (scale, resolve);
-        [context.config.width, context.config.height] = display_dims(width, height);
+        [context.config.width, context.config.height] =
+            display_dims(width, height, context.device.limits().max_texture_dimension_2d);
         let picture = self.before.and_then(|before| before.retire());
         prepared.plan.context.present();
         let mut opening = prepared.begin()?;
@@ -160,7 +161,7 @@ impl Connecting {
 impl Connecting<planar::Flat> {
     pub fn adopt(self, width: u32, height: u32) -> JsResult<planar::PlanarRenderer> {
         let flat = self.work.join().map_err(|failure| failure.reason)?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
 }
 
@@ -192,7 +193,8 @@ impl Screen {
     pub(super) fn resize(&mut self, width: u32, height: u32, scale: f32) {
         self.plan.scale = scale;
         let context = &mut self.plan.context;
-        let [width, height] = display_dims(width, height);
+        let [width, height] =
+            display_dims(width, height, context.device.limits().max_texture_dimension_2d);
         if [width, height] != [context.config.width, context.config.height] {
             (context.config.width, context.config.height) = (width, height);
             context.present();
@@ -241,7 +243,6 @@ pub(super) struct Order {
     project: world::Project,
     switching: bool,
     rtt: bool,
-    land: bool,
     lamps: bool,
     manifest: String,
     compact: bool,
@@ -265,14 +266,14 @@ impl Order {
         loading: crate::Loading,
         level: Level,
     ) -> Self {
-        let Basis { project, switching, rtt, land, lamps } = Basis::new(game);
-        Self { project: project.clone(), switching, rtt, land, lamps, manifest: manifest.into(), compact, size, scale, resolve, options, loading, level }
+        let Basis { project, switching, rtt, lamps } = Basis::new(game);
+        Self { project: project.clone(), switching, rtt, lamps, manifest: manifest.into(), compact, size, scale, resolve, options, loading, level }
     }
     /// Open the device, trying one backend after the other. `canvas` gives the
     /// window, once for each try.
     pub fn open(self, canvas: Option<&dyn Fn() -> Canvas>) -> JsResult<Prepared> {
         let attempt = |attempt: &crate::backend::Attempt| {
-            let basis = Basis { project: &self.project, switching: self.switching, rtt: self.rtt, land: self.land, lamps: self.lamps };
+            let basis = Basis { project: &self.project, switching: self.switching, rtt: self.rtt, lamps: self.lamps };
             let [width, height] = self.size;
             wait(
                 None,

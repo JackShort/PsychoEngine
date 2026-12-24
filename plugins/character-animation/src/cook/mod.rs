@@ -38,8 +38,8 @@ pub type Reply = Result<(Value, Vec<Product>), String>;
 type R<T> = Result<T, String>;
 type Obj = Map<String, Value>;
 
-pub const MAX_DOC: usize = 512 * 1024;
-pub const MAX_SAMPLES: usize = 2 * 1024 * 1024;
+pub const MAX_DOC: usize = 16 * 1024 * 1024;
+pub const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 const JSON: &str = "application/json";
 const ZERO: [f64; 4] = [0.0; 4];
 const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -349,7 +349,7 @@ fn edit(src: &mut Value, args: &Value) -> R<()> {
     if let Some(p) = args.get("patch") {
         merge(src, p, 0)?;
     }
-    for item in rows(args, "replace", 64)? {
+    for item in rows(args, "replace", 4096)? {
         keys(item, "replace", "path value")?;
         let mut at = &mut *src;
         for part in array(&item["path"], "replace.path", 1, 16)? {
@@ -453,7 +453,7 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
     need(
         doc.data.len() <= MAX_DOC,
         "source",
-        "document exceeds 512 KiB",
+        "document exceeds byte limit",
     )?;
     let sha = format!("{:x}", Sha256::digest(&doc.data));
     let probe = (method == "probe").then_some(args);

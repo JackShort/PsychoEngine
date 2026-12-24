@@ -27,7 +27,7 @@ pub struct Config {
     pub state_schema:Option<Schema>,
     /// Preserve binary32 payloads across the VM and typed extension boundary.
     #[serde(skip_serializing_if="std::ops::Not::not")]pub preserve_f32:bool,
-    /// Opt into UE6-style Scene Graph traversal, hierarchy-scoped events and uniform subtree simulation.
+    /// Opt into Scene Graph traversal, hierarchy-scoped events and uniform subtree simulation.
     #[serde(skip_serializing_if="std::ops::Not::not")]pub scene_graph:bool,
     #[serde(skip_serializing_if="Option::is_none")]pub actor_view:Option<ActorView>,
     pub components:Map<String,Schema>,
@@ -98,7 +98,7 @@ pub struct Envelope{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Storage{
-    pub version:u32,pub members:Map<String,Member>,pub generations:Map<String,u32>,
+    pub version:u32,pub members:crate::Shared<Member>,pub generations:crate::Shared<u32>,
     pub timers:Map<String,Timer>,pub queue:Vec<Envelope>,pub streams:Map<String,u32>,
     pub results:Map<String,Value>,pub serial:u32,pub reload:Option<u32>,
 }
@@ -428,7 +428,7 @@ impl Plan{
             }
         }
         game.previous=game.poses.clone();
-        game.sdk=Some(Storage{version:self.config.version,members,generations,timers:Map::new(),queue:vec![],streams:Map::new(),results:Map::new(),serial:0,reload:None});
+        game.sdk=Some(Storage{version:self.config.version,members:members.into(),generations:generations.into(),timers:Map::new(),queue:vec![],streams:Map::new(),results:Map::new(),serial:0,reload:None});
         Ok(())
     }
 }

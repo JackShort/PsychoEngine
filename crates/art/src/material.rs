@@ -1,8 +1,10 @@
 //! Portable material stream. Base color/coverage and tangent XY/roughness/metallic.
 use serde::{Serialize,Deserialize};
-/// Model slots occupy a byte. Leave space for no layer and four camera
-/// targets. Virtual heights are packed in groups of four.
-pub const MAX_LAYERS:usize=248;
+/// Model slots occupy 12 bits (`0..4096`). Leave space for no layer (`2016`)
+/// and up to 16 camera targets (`2017..=2032`), fitting inside native 2048
+/// texture array layers and WebGPU's 64 KiB uniform buffer limit (`LayerTable`
+/// = 32,256 B, `VirtualTable` = 40,320 B). Virtual heights pack in groups of four.
+pub const MAX_LAYERS:usize=2016;
 pub const EDGES:[u32;3]=[64,256,512];
 pub const ALPHA:u32=1;
 pub const LEAVES:u32=2;
@@ -113,7 +115,7 @@ pub fn initial_edge(slot:u32,flags:u32)->u32{
 
 /// Validate the complete base array before publishing any live replacement.
 pub fn check_initial(layers:&[Layer],bytes:&[u8])->Result<(),String>{
-    let mut seen=[false;MAX_LAYERS];
+    let mut seen=vec![false;MAX_LAYERS];
     let tiles=parse(bytes)?;
     if tiles.len()!=layers.len(){return Err("Missing base material tile".into())}
     for tile in tiles{

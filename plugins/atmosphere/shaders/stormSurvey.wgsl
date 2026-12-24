@@ -1,5 +1,5 @@
 // Bounds for the view integral are clipped to real, already rendered depth.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
 @group(1) @binding(1) var stormLight3D: texture_2d<f32>;
 @group(1) @binding(2) var linearClamp: sampler;
 @group(1) @binding(3) var background: texture_2d<f32>;
@@ -25,14 +25,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var exit = 0.0;
     var low = vec2f(far, 0.0);
     var high = vec2f(far, 0.0);
-    for (var i = 0u; i < 8u; i++) {
+    let clouds = cloudCount();
+    let c_base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
         if (cloudEnabled(i)) {
-            let pair = interval(f.eye.xyz, direction, 132u + i * 6u);
+            let k = c_base + i * 6u;
+            let pair = interval(f.eye.xyz, direction, k);
             let limit = min(far, pair.y);
             if (pair.x < limit) {
                 entry = min(entry, pair.x);
                 exit = max(exit, limit);
-                if (storm[132u + i * 6u].w == 1.0) {
+                if (storm[k].w == 1.0) {
                     low = vec2f(min(low.x, pair.x), max(low.y, limit));
                 } else {
                     high = vec2f(min(high.x, pair.x), max(high.y, limit));

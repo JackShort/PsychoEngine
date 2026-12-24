@@ -2,7 +2,7 @@
 //! It becomes an optional immutable GPU table.
 use super::*;
 
-const LIMIT: usize = 8;
+pub(crate) const LIMIT: usize = 32;
 const WORDS: usize = EMITTERS * (1 + LIMIT);
 pub(super) const BYTES: usize = WORDS * 4;
 
@@ -48,7 +48,7 @@ impl Filter {
 }
 
 fn table(s: &System) -> [u32; WORDS] {
-    // Four vec4u markers followed by two vec4u ID vectors per emitter.
+    // Four vec4u markers followed by eight vec4u ID vectors per emitter.
     let mut values = [0u32; WORDS];
     for (&i, f) in &s.surfaces {
         values[i] = f.marker;

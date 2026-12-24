@@ -156,7 +156,7 @@ The older [actions library](libraries.md) keeps a small inventory, quest steps a
 
 ## Cost
 
-Measured with `sdk.invoke` on the example catalogs: `view` about 4,100 steps for a node with two choices, `choose` 4,300 for a purchase with four effects, `restore` 5,400 and `inspect` 31,000. A world step has 250,000. `view` costs about as much as trying every listed choice, so build it once a tick.
+Measured with `sdk.invoke` on the example catalogs: `view` about 4,100 steps for a node with two choices, `choose` 4,300 for a purchase with four effects, `restore` 5,400 and `inspect` 31,000. A world step has at least 250,000. `view` costs about as much as trying every listed choice, so build it once a tick.
 
 ## Tests
 

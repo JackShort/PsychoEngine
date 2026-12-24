@@ -246,8 +246,8 @@ impl Model {
         let (nodes, order) = hierarchy(&items, LEAF_TRIANGLES);
         Self::emit(triangles, &nodes, &order)
     }
-    /// The shape `build` chooses, to ship in a package. None past 65,536
-    /// triangles or for a leaf of more than 255.
+    /// The shape `build` chooses, to ship in a package. None past
+    /// `Plan::MAX_TRIANGLES` (524,288) triangles or for a leaf of more than 255.
     pub fn plan(triangles: &[Triangle]) -> Option<Plan> {
         if triangles.is_empty() || triangles.len() > Plan::MAX_TRIANGLES {
             return None;
@@ -255,7 +255,7 @@ impl Model {
         let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
         let (nodes, order) = hierarchy(&items, LEAF_TRIANGLES);
         let shape = nodes.iter().map(|n| u8::try_from(n.count).ok()).collect::<Option<Vec<u8>>>()?;
-        Some(Plan { shape, order: order.into_iter().map(|i| i as u16).collect() })
+        Some(Plan { shape, order })
     }
     /// The tree of a cooked shape over these triangles, in linear time.
     /// Bounds come from the triangles, so it equals `build`'s tree for the
@@ -273,11 +273,10 @@ impl Model {
             }
         }
         let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
-        let order: Vec<u32> = plan.order.iter().map(|&i| i as u32).collect();
         let mut nodes = Vec::with_capacity(plan.shape.len());
         let (mut at, mut first) = (0, 0);
-        refit(&plan.shape, &order, &items, &mut nodes, &mut at, &mut first, 0)?;
-        (at == plan.shape.len() && first as usize == n).then(|| Self::emit(triangles, &nodes, &order))
+        refit(&plan.shape, &plan.order, &items, &mut nodes, &mut at, &mut first, 0)?;
+        (at == plan.shape.len() && first as usize == n).then(|| Self::emit(triangles, &nodes, &plan.order))
     }
     fn emit(triangles: &[Triangle], nodes: &[Node], order: &[u32]) -> Self {
         let (start, total) = rows_of(nodes, 1);
@@ -322,16 +321,18 @@ fn refit(shape: &[u8], order: &[u32], items: &[Bounds], nodes: &mut Vec<Node>, a
 
 /// The cooked shape of a model tree without its bounds: for each node depth
 /// first, zero for an interior node or the count of a leaf, and the
-/// triangles in leaf order. About 2.7 bytes a triangle against 80 for the
-/// rows. A package carries it as base64 in its manifest.
+/// triangles in leaf order. Up to 65,536 triangles pack indices as `u16`
+/// (~2.7 bytes/triangle, backwards-compatible with older manifests); larger
+/// models up to `Plan::MAX_TRIANGLES` (524,288) pack `u32` indices losslessly.
+/// A package carries it as base64 in its manifest.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PlanText", into = "PlanText")]
 pub struct Plan {
     pub shape: Vec<u8>,
-    pub order: Vec<u16>,
+    pub order: Vec<u32>,
 }
 impl Plan {
-    pub const MAX_TRIANGLES: usize = 1 << 16;
+    pub const MAX_TRIANGLES: usize = 1 << 19;
 }
 #[derive(Serialize, Deserialize)]
 struct PlanText {
@@ -341,8 +342,14 @@ struct PlanText {
 }
 impl From<Plan> for PlanText {
     fn from(p: Plan) -> Self {
-        let mut bytes = p.shape.clone();
-        bytes.extend(p.order.iter().flat_map(|i| i.to_le_bytes()));
+        let wide = p.order.len() > (1 << 16) || p.order.iter().any(|&i| i > u16::MAX as u32);
+        let mut bytes = Vec::with_capacity(p.shape.len() + p.order.len() * if wide { 4 } else { 2 });
+        bytes.extend_from_slice(&p.shape);
+        if wide {
+            bytes.extend(p.order.iter().flat_map(|i| i.to_le_bytes()));
+        } else {
+            bytes.extend(p.order.iter().flat_map(|&i| (i as u16).to_le_bytes()));
+        }
         Self { nodes: p.shape.len(), triangles: p.order.len(), tree: base64::encode(&bytes) }
     }
 }
@@ -355,11 +362,21 @@ impl TryFrom<PlanText> for Plan {
             return Err("invalid traced tree size".into());
         }
         let bytes = base64::decode(&t.tree).ok_or("invalid traced tree text")?;
-        if bytes.len() != t.nodes + 2 * t.triangles {
-            return Err("invalid traced tree length".into());
+        if t.triangles <= (1 << 16) && bytes.len() == t.nodes + 2 * t.triangles {
+            let (shape, order) = bytes.split_at(t.nodes);
+            return Ok(Self {
+                shape: shape.to_vec(),
+                order: order.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            });
         }
-        let (shape, order) = bytes.split_at(t.nodes);
-        Ok(Self { shape: shape.to_vec(), order: order.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() })
+        if bytes.len() == t.nodes + 4 * t.triangles {
+            let (shape, order) = bytes.split_at(t.nodes);
+            return Ok(Self {
+                shape: shape.to_vec(),
+                order: order.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            });
+        }
+        Err("invalid traced tree length".into())
     }
 }
 mod base64 {
@@ -822,5 +839,63 @@ mod tests {
         }
         assert_eq!(base64::encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64::encode(b"fo"), "Zm8=");
+    }
+
+    #[test]
+    fn model_with_over_65536_triangles_builds_plans_round_trips_and_traces_cleanly() {
+        assert_eq!(Plan::MAX_TRIANGLES, 1 << 19);
+        let count = 70_000usize;
+        // Arrange triangles on a 280 x 250 grid in XZ at y = 0 so every triangle is distinct
+        // and indices past u16::MAX (65,535) occupy known world coordinates.
+        let mut soup = Vec::with_capacity(count);
+        for idx in 0..count {
+            let x = (idx % 280) as f32 * 0.5;
+            let z = (idx / 280) as f32 * 0.5;
+            let a = vec3(x, 0., z);
+            let albedo = if idx >= 65_536 { vec3(0.1, 0.85, 0.2) } else { vec3(0.8, 0.2, 0.1) };
+            soup.push(Triangle {
+                points: [a, a + vec3(0.4, 0., 0.), a + vec3(0., 0., 0.4)],
+                albedo,
+                emission: 0.,
+                two_sided: true,
+            });
+        }
+
+        let built = Model::build(&soup);
+        assert_eq!(built.triangles, count);
+        // Every escape index must fit strictly inside IEEE-754 f32 exact integer range (2^24).
+        let mut i = 0usize;
+        let mut visited_tris = 0usize;
+        while i < built.rows.len() {
+            let esc = built.rows[i][3] as usize;
+            let leaf_count = built.rows[i][7] as usize;
+            assert!(esc > i && esc <= built.rows.len() && esc < (1 << 24));
+            visited_tris += leaf_count;
+            i += 1 + leaf_count;
+        }
+        assert_eq!(i, built.rows.len());
+        assert_eq!(visited_tris, count);
+
+        // Plan must accept > 65,536 triangles without u16 truncation and survive JSON round-trip.
+        let plan = Model::plan(&soup).expect("70,000-triangle model must produce a valid Plan");
+        assert_eq!(plan.order.len(), count);
+        assert_eq!(plan.order.iter().copied().max(), Some((count - 1) as u32));
+        let encoded = serde_json::to_value(&plan).unwrap();
+        let decoded: Plan = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, plan);
+
+        let fitted = Model::with_plan(&soup, &decoded).expect("decoded wide Plan must refit cleanly");
+        assert_eq!(fitted.rows, built.rows);
+
+        // Trace both a low-index triangle (< 65,536) and a high-index triangle (>= 65,536).
+        let (rows, top) = place(&[(fitted, Mat4::IDENTITY, Vec3::ONE)]);
+        let low_hit = trace(&rows, 0, top, vec3(0.1, 5., 0.1), -Vec3::Y, 1e-3, 20.).unwrap();
+        assert!((low_hit.t - 5.).abs() < 1e-4 && low_hit.albedo.x > 0.7);
+
+        let hi_idx = 69_000usize;
+        let hx = (hi_idx % 280) as f32 * 0.5 + 0.1;
+        let hz = (hi_idx / 280) as f32 * 0.5 + 0.1;
+        let hi_hit = trace(&rows, 0, top, vec3(hx, 5., hz), -Vec3::Y, 1e-3, 20.).unwrap();
+        assert!((hi_hit.t - 5.).abs() < 1e-4 && hi_hit.albedo.y > 0.7 && hi_hit.albedo.x < 0.2);
     }
 }

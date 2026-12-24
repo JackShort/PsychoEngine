@@ -47,6 +47,8 @@ pub struct Brand<'a> {
     pub name: &'a str,
     pub executable: &'a str,
     pub version: &'a str,
+    pub company: Option<&'a str>,
+    pub copyright: Option<&'a str>,
     pub icon: &'a RgbaImage,
 }
 /// The player with a game's icon and name in it. The same input gives the same bytes.
@@ -62,6 +64,10 @@ pub fn branded(player: &[u8], brand: &Brand) -> Result<Vec<u8>> {
     tree.insert(ICON_GROUP, BTreeMap::from([(Id::Number(1), leaf(group))]));
     tree.insert(VERSION_INFO, BTreeMap::from([(Id::Number(1), leaf(version(brand)))]));
     header.append(player, &tree)
+}
+/// Whether a program carries a signature. Not whether Windows trusts it.
+pub fn signed(program: &[u8]) -> bool {
+    Header::read(program).is_ok_and(|h| h.directory(program, CERTIFICATES) != (0, 0))
 }
 pub fn subsystem(program: &[u8]) -> Option<u16> {
     u16_at(program, u32_at(program, 60)? as usize + 24 + 68)
@@ -339,9 +345,18 @@ fn version(brand: &Brand) -> Vec<u8> {
         fixed.extend_from_slice(&value.to_le_bytes());
     }
     let name: String = brand.name.chars().take(200).collect();
-    let strings: Vec<_> = [("FileDescription", name.as_str()), ("FileVersion", brand.version), ("OriginalFilename", brand.executable), ("ProductName", &name), ("ProductVersion", brand.version)]
+    let strings = [
+        ("CompanyName", brand.company),
+        ("FileDescription", Some(name.as_str())),
+        ("FileVersion", Some(brand.version)),
+        ("LegalCopyright", brand.copyright),
+        ("OriginalFilename", Some(brand.executable)),
+        ("ProductName", Some(&name)),
+        ("ProductVersion", Some(brand.version)),
+    ];
+    let strings: Vec<_> = strings
         .into_iter()
-        .map(|(key, value)| block(key, &wide(value), true, &[]))
+        .filter_map(|(key, value)| Some(block(key, &wide(value?), true, &[])))
         .collect();
     // English, in Unicode.
     let table = block("040904B0", &[], true, &strings);

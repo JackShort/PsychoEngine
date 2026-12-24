@@ -8,6 +8,14 @@ Walls, arches and vehicles that break into prepared pieces. A piece carries its 
 - Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("destruction").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
 
+## Large buildings
+
+An assembly can have thousands of parts, for example a building of 300 sections. Its arrays and its work per tick grow with its own parts and joins, so a small wall costs no more than before.
+
+Above 32 parts, `destruction.compile` prepares one body for each part. Name the groups that should fall in one piece in `clusters`. Set `split: true` in the source, so that a loose group without a body of its own is divided between smaller bodies. Without `split` the plugin refuses such a break.
+
+[RUNTIME.md](RUNTIME.md#more-than-32-parts) has the form of the data and the limits.
+
 ## Examples
 
 - [use.psy](examples/use.psy) binds a small wall and strikes it.

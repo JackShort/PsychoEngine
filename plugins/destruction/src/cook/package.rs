@@ -1,11 +1,11 @@
 use super::*;
 use geometry::{Proxy, add, cross, inverse, proxy, scale, sub, turn};
 use graph::Layout;
-use recipe::{Assembly, bit, multiple, names};
+use recipe::{Assembly, names};
 
 fn padded(items: impl Iterator<Item = Value>, count: usize, empty: Value) -> Value {
     let mut rows: Vec<_> = items.collect();
-    rows.resize(count, empty);
+    rows.resize(count.max(rows.len()), empty);
     Value::Array(rows)
 }
 
@@ -62,8 +62,14 @@ fn holder(a: &Assembly, i: usize) -> Value {
         json!(format!("{}.pin{i}", a.name))
     }
 }
-fn body(a: &Assembly, m: u32) -> String {
-    format!("{}.piece{m:x}", a.name)
+/// The ID of the body for a set of parts. It names them by mask, or in a wide assembly by a hash of
+/// their names, which stays the same when parts are added elsewhere.
+fn body(a: &Assembly, m: &PartSet) -> String {
+    if let [mask] = m.words() {
+        return format!("{}.piece{mask:x}", a.name);
+    }
+    let hash = digest(&json!([a.name, "body", names(&a.parts, m)]));
+    format!("{}.piece-{}", a.name, &hash[..16])
 }
 
 pub fn recipe(a: &Assembly, doc: &Value) -> Value {
@@ -102,12 +108,9 @@ pub fn recipe(a: &Assembly, doc: &Value) -> Value {
     }
     recipe
 }
-fn visual(a: &Assembly, m: u32, p: &Proxy) -> Value {
+fn visual(a: &Assembly, m: &PartSet, p: &Proxy) -> Value {
     let mut parts = vec![];
-    for (i, piece) in a.parts.iter().enumerate() {
-        if m & bit(i) == 0 {
-            continue;
-        }
+    for piece in m.iter().map(|i| &a.parts[i]) {
         let orientation = inverse(p.q);
         let relative = turn(orientation, sub(piece.centre, p.pivot));
         let edge = piece.size.into_iter().fold(0.5f64, f64::min) * 0.018;
@@ -128,13 +131,13 @@ struct Bodies {
 }
 impl Bodies {
     fn new(a: &Assembly, l: &Layout) -> Self {
+        let loose: Vec<_> = l.loose.iter().map(|m| (m, body(a, m))).collect();
         let owners = (0..a.parts.len())
             .map(|i| {
-                if l.static_mask & bit(i) != 0 {
+                if l.static_mask.has(i) {
                     holder(a, i)
                 } else {
-                    let set = l.loose.iter().find(|m| **m & bit(i) != 0).unwrap();
-                    json!(body(a, *set))
+                    json!(loose.iter().find(|(m, _)| m.has(i)).unwrap().1)
                 }
             })
             .collect();
@@ -152,7 +155,7 @@ impl Bodies {
         &mut self,
         a: &Assembly,
         name: &str,
-        m: u32,
+        m: &PartSet,
         origin: V,
         dynamic: bool,
         plan: Option<&hull::Plan>,
@@ -176,12 +179,17 @@ impl Bodies {
         };
         let at = add(a.rest, p.pivot);
         let active = self.owners.iter().any(|v| v == name);
-        let material = &a.parts[m.trailing_zeros() as usize].physics;
+        let material = &a.parts[m.first().unwrap()].physics;
         let mut config = json!({"kind":if dynamic{"dynamic"}else{"kinematic"},
               "shape":{"type":"box","halfExtents":p.half},"layer":16,"mask":u32::MAX,
               "friction":material["friction"],"restitution":material["restitution"],"enabled":active});
         if let Some(h) = exact {
             config["shape"] = h.shape(p.pivot, p.q);
+        }
+        if !dynamic && a.parts.len() > N {
+            // Parts that are held in place touch their neighbours in every tick. In a large
+            // building that is a thousand contacts and more that nobody needs.
+            config["group"] = json!(tag(&json!([a.name, "held"])));
         }
         if dynamic {
             let velocity = add(a.velocity, cross(a.spin, sub(p.centre, origin)));
@@ -228,7 +236,7 @@ impl Bodies {
                     .push(json!({"code":"proxy.reduced","body":name,"coverage":coverage}));
             }
         }
-        self.parts += m.count_ones() as usize;
+        self.parts += m.count() as usize;
         if p.excess > 0.1 {
             self.warnings
                 .push(json!({"code":"proxy.excess","body":name,"excessRatio":p.excess}));
@@ -253,22 +261,28 @@ pub fn compile_with_plan(
     source: &str,
     plan: Option<&hull::Plan>,
 ) -> Result<Outcome> {
-    let intact = proxy(&a.parts, multiple(a.parts.len()), false)?;
+    let intact = proxy(&a.parts, &PartSet::first_n(a.parts.len()), false)?;
     let revision = u32::from_str_radix(&source[..8], 16).unwrap().max(1);
     let mut b = Bodies::new(a, l);
     let n = a.parts.len();
     let hold = (0..n).map(|i| holder(a, i)).collect::<Vec<_>>();
     for (i, v) in hold.iter().enumerate() {
         if let Some(k) = v.as_str() {
-            b.insert(a, k, bit(i), intact.centre, false, plan)?;
+            b.insert(a, k, &PartSet::one(n, i), intact.centre, false, plan)?;
         }
     }
-    for m in &l.slots {
-        b.insert(a, &body(a, *m), *m, intact.centre, true, plan)?;
+    let bodies: Vec<String> = l.slots.iter().map(|m| body(a, m)).collect();
+    for (m, name) in l.slots.iter().zip(&bodies) {
+        require(
+            b.declared.get(name).is_none(),
+            "Two bodies share an ID. Rename the assembly",
+        )?;
+        b.insert(a, name, m, intact.centre, true, plan)?;
     }
-    if !l.complete {
+    if !l.complete && !a.split {
+        let slots = if a.search { a.limit } else { l.slots.len() };
         b.warnings
-            .push(json!({"code":"pool.incomplete","slots":a.limit}))
+            .push(json!({"code":"pool.incomplete","slots":slots}))
     }
     if !a.free && !l.loose.is_empty() {
         b.warnings.push(json!({"code":"unanchored","sets":l.loose}))
@@ -289,6 +303,7 @@ pub fn compile_with_plan(
             p.centre
         }
     });
+    let frame = |name: &String, label: &str| b.declared[name][label].clone();
     let mut collection = json!({
        "count":n,"bonds":a.joins.len(),"revision":revision,"free":a.free,
        "part":padded(a.parts.iter().map(|p|json!(p.key)),N,json!(0)),
@@ -300,6 +315,9 @@ pub fn compile_with_plan(
        "active":a.active,"rate":a.rate,"impulseScale":a.impulse,
        "impactRadius":a.radius,"impactFloor":a.floor,"layer":16,"mask":u32::MAX
     });
+    if a.split {
+        collection["split"] = json!(true);
+    }
     if plan.is_some() && !a.free {
         let field = |label: &str, empty: Value| {
             padded(
@@ -314,9 +332,12 @@ pub fn compile_with_plan(
         collection["holderRotation"] = field("rotation", json!(UNIT));
     }
     let thresholds = padded(a.joins.iter().map(|j| json!(j.strength)), B, json!(0));
+    // Rows without a bond have the form of the others.
+    let mut blank = Edge::default();
+    blank.fit(n);
     let links = json!({
        "id":padded(a.joins.iter().map(|j|json!(j.key)),B,json!(0)),
-       "edge":padded(a.joins.iter().map(|j|json!(j.edge)),B,json!(0)),
+       "edge":padded(a.joins.iter().map(|j|j.written(n)),B,blank.to_json()),
        "centre":padded(a.joins.iter().map(|j|json!(j.centre)),B,json!(ZERO)),
        "material":padded(a.joins.iter().map(|j|json!(tag(&json!(j.material)))),B,json!(0)),
        "threshold":thresholds,"original":thresholds,
@@ -327,10 +348,10 @@ pub fn compile_with_plan(
        "now":padded(b.owners.iter().cloned(),N,Value::Null),
        "supported":l.static_mask,"pins":a.pins,"goalPins":a.pins,
        "poolSize":l.slots.len(),"load":l.loose.len(),
-       "members":padded(l.slots.iter().map(|m|json!(m)),P,json!(0)),
-       "bodies":padded(l.slots.iter().map(|m|json!(body(a,*m))),P,Value::Null),
-       "centre":padded(l.slots.iter().map(|m|b.declared[body(a,*m)]["pivot"].clone()),P,json!(ZERO)),
-       "orientation":padded(l.slots.iter().map(|m|b.declared[body(a,*m)]["rotation"].clone()),P,json!(UNIT))
+       "members":padded(l.slots.iter().map(|m|json!(m)),P,json!(PartSet::sized(n))),
+       "bodies":padded(bodies.iter().map(|id|json!(id)),P,Value::Null),
+       "centre":padded(bodies.iter().map(|id|frame(id,"pivot")),P,json!(ZERO)),
+       "orientation":padded(bodies.iter().map(|id|frame(id,"rotation")),P,json!(UNIT))
     });
     let mut controller = json!({"target":a.name,"revision":revision,"rest":a.rest,"rotation":UNIT,
         "support":a.support,"bodies":b.declared,"groups":a.groups,"n":n,"bonds":bonds});

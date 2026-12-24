@@ -1,5 +1,5 @@
 //! The registry supplies the same field descriptions to CLI, MCP and Psy.
-use super::{FLOATS, OVERLAYS, SIGHT};
+use super::{FLOATS, MAX_DIM, MAX_LOCAL_LIGHTS, OVERLAYS, SIGHT};
 use serde_json::{Value, json};
 
 pub(crate) fn schema(name: &str, root: &mut Value) {
@@ -77,7 +77,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "clusterError":{"type":"number","minimum":0,"maximum":1000000,"description":"Override the static geometry error target in pixels. Zero requests leaves."},
                 "clusterDepth":{"type":"boolean","description":"Use conservative depth rejection for static clusters. Defaults off for object isolation."},
                 "shadowCacheMiB":{"type":"integer","minimum":0,"maximum":2048,"description":"Override sun shadow static cache budget in MiB. Zero forces full redraws."},
-                "lights":{"type":"array","maxItems":64,"items":{"type":"object","required":["pos_radius","color_watts"],
+                "lights":{"type":"array","maxItems":MAX_LOCAL_LIGHTS,"items":{"type":"object","required":["pos_radius","color_watts"],
                     "properties":{"pos_radius":vector(4),"color_watts":vector(4)}}}
             });
             p["camera"]["additionalProperties"] = json!(false);
@@ -105,7 +105,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 }
             });
             for (key, default) in [("width", 640), ("height", 360)] {
-                p[key] = json!({"type":"integer","minimum":64,"maximum":2048,"default":default})
+                p[key] = json!({"type":"integer","minimum":64,"maximum":MAX_DIM,"default":default})
             }
             p["warmup"] = json!({"type":"integer","minimum":1,"maximum":120,"default":8});
         }

@@ -45,6 +45,12 @@ struct Uniform {
     sky: [f32; 4],
     zenith: [f32; 4],
     sky_diffuse: [[f32; 4]; 9],
+    gust: [f32; 4],
+    clock: [f32; 4],
+    grid: [f32; 4],
+    grid_mid: [f32; 4],
+    grid_size: [u32; 4],
+    grid_slot: [u32; 4],
 }
 
 /// Depth of the sun cascades drawn before the scene, and their filter.
@@ -56,6 +62,8 @@ pub(crate) struct SunMaps<'a> {
     /// The sky that ground and distant models fade into, and its sampler.
     pub sky: &'a w::TextureView,
     pub wrap: &'a w::Sampler,
+    /// The bounce light of this frame, for boxes and distant models.
+    pub probes: &'a w::Buffer,
 }
 
 /// What draws the field: near the camera, and at the horizon.
@@ -103,6 +111,30 @@ pub(crate) struct Field {
     /// A lamp has shone in this world.
     lamps: bool,
     stands: stands::Stands,
+    /// Pages and packages that the last `cell_wants` asked for.
+    wanting: Option<usize>,
+    pub(crate) arrivals: Arrivals,
+}
+/// What has arrived of the part of a streamed world around the camera.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Arrivals {
+    /// Changes with everything that arrives or is forgotten.
+    pub what: u64,
+    /// Whether more is on its way.
+    pub more: bool,
+    /// When `what` changed last, in milliseconds.
+    pub changed: f64,
+}
+impl Arrivals {
+    /// Milliseconds without a change after which nothing more is expected.
+    const REST: f64 = 250.;
+
+    pub fn note(&mut self, what: u64, wanting: bool, now: f64) {
+        if self.what != what {
+            (self.what, self.changed) = (what, now);
+        }
+        self.more = wanting || now - self.changed < Self::REST;
+    }
 }
 
 
@@ -295,6 +327,16 @@ fn layout(d: &Device) -> w::BindGroupLayout {
             },
             stands::texture_entry(4, w::TextureViewDimension::D2),
             stands::sampler_entry(5),
+            w::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: w::ShaderStages::VERTEX,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -639,6 +681,15 @@ impl Field {
             ],
             zenith: f.zenith.to_array(),
             sky_diffuse: f.sky_diffuse.map(|v| v.to_array()),
+            gust: f.origin.truncate().extend(stands::effective_wind(f.weather.x)).to_array(),
+            clock: [f.eye.w, f.view.w, 0., 0.],
+            grid: f.grid2.to_array(),
+            grid_mid: f.grid_reach[2].truncate().extend(f.grid_params.z).to_array(),
+            grid_size: [f.dims2[0], f.dims2[1], f.dims2[2], f.dims0[3] + f.dims1[3]],
+            grid_slot: {
+                let [x, y, z, _] = f.grid_shift[2].map(|v| v & 0xffff);
+                [x, y, z, u32::from(f.dims2[3] > 0 && f.settings[3] != 3)]
+            },
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // The maps change with quality settings, so bind the current ones.
@@ -652,6 +703,7 @@ impl Field {
                 w::BindGroupEntry { binding: 3, resource: w::BindingResource::Sampler(sun.filter) },
                 tex(4, sun.sky),
                 sample(5, sun.wrap),
+                buf(6, sun.probes),
             ],
         });
         // Only the default projection uses the compressed horizon band.
@@ -891,6 +943,9 @@ impl Renderer {
             .collect();
         ordered_live.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        let max_gpu_instances = ((max_buffer_size / INSTANCE_BYTES).min(u32::MAX as u64)) as usize;
+        let veg_budget = vegetation_budget(max_buffer_size);
         let veg_max_dist = (s * 1.85).clamp(48.0, 96.0);
         let mut veg_instances: Vec<GpuInstance> = Vec::new();
 
@@ -965,7 +1020,7 @@ impl Renderer {
                 off,
                 eye,
                 veg_max_dist,
-                MAX_VEGETATION_INSTANCES,
+                veg_budget,
                 &mut veg_instances,
             );
         }
@@ -1099,6 +1154,13 @@ impl Renderer {
             batched.push((key, inst));
         }
 
+        if batched.len() > max_gpu_instances {
+            batched.truncate(max_gpu_instances);
+        }
+        let veg_room = max_gpu_instances.saturating_sub(batched.len());
+        if veg_instances.len() > veg_room {
+            veg_instances.truncate(veg_room);
+        }
         let vegetation_count = veg_instances.len();
         for inst in veg_instances {
             batched.push((MeshBatchKey::Builtin(ShapeKind::GrassTuft as u32), inst));
@@ -1156,7 +1218,13 @@ impl Renderer {
         let g = field.gpu.as_mut().unwrap();
         if !rows.is_empty() {
             if g.instances.as_ref().is_none_or(|(_, cap)| *cap < rows.len()) {
-                let cap = rows.len().next_power_of_two().max(256);
+                let min_cap = 256usize.min(max_gpu_instances).max(rows.len());
+                let cap = rows
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_gpu_instances)
+                    .max(min_cap)
+                    .min(max_gpu_instances);
                 let b = self.device.create_buffer(&w::BufferDescriptor {
                     label: Some("far proxies"),
                     size: cap as u64 * INSTANCE_BYTES,
@@ -1172,6 +1240,10 @@ impl Renderer {
             field.asset_ranges.clear();
         }
         field.reach = ((far.cells + 16) * size) as f32;
+        let (stands, whole) = field.stands.progress();
+        let what = hash(&(field.signature, field.asset_cache.len(), stands));
+        field.arrivals.note(what, field.wanting != Some(0) || !whole, crate::timestamp());
+        self.rtt_settle();
     }
 }
 
@@ -1258,6 +1330,7 @@ impl Renderer {
             .into_iter()
             .filter(|c| w.exists(*c) && !self.cells.packs.contains_key(c))
             .collect();
+        self.cells.wanting = Some(page_paths.len() + missing_cells.len());
         let cell_paths = missing_cells
             .iter()
             .map(|&c| format!("stream/cells/{}.json", cell_key(c)))
@@ -1715,6 +1788,89 @@ mod tests {
     }
 
     #[test]
+    fn lifted_vegetation_and_asset_cache_budgets_admit_over_4096_tufts_and_respect_gpu_limits() {
+        assert_eq!(MAX_VEGETATION_INSTANCES, 262_144);
+        assert_eq!(DEFAULT_ASSET_CACHE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(AssetMeshCache::default().max_bytes(), 128 * 1024 * 1024);
+
+        // Runtime budget scales down to the adapter's max_buffer_size when tight,
+        // and admits the full 262,144 ceiling on standard 256 MiB+ WebGPU adapters.
+        assert_eq!(vegetation_budget(256 << 20), MAX_VEGETATION_INSTANCES);
+        assert_eq!(vegetation_budget(1024 * INSTANCE_BYTES), 1024);
+        assert_eq!(vegetation_budget(8192 * INSTANCE_BYTES), 8192);
+
+        // Generating across a 12x12 live grid admits > 8,192 tufts without clipping at 4,096.
+        let budget = vegetation_budget(256 << 20);
+        let mut tufts = Vec::new();
+        for cz in -6..6 {
+            for cx in -6..6 {
+                let pack = Pack {
+                    cell: [cx, 0, cz],
+                    segments: 4,
+                    heights: vec![0i16; 25],
+                    proxies: vec![],
+                    actors: vec![],
+                    roots: BTreeMap::new(),
+                    visuals: vec![],
+                    assets: BTreeMap::new(),
+                    hlod: None,
+                    asset_meshes: BTreeMap::new(),
+                };
+                let offset = Vec3::new(cx as f32 * 32.0, 0.0, cz as f32 * 32.0);
+                generate_cell_vegetation(
+                    &pack,
+                    None,
+                    32.0,
+                    offset,
+                    Vec3::new(0.0, 2.0, 0.0),
+                    600.0,
+                    budget,
+                    &mut tufts,
+                );
+            }
+        }
+        assert!(
+            tufts.len() > 8_192,
+            "expected > 8,192 admitted vegetation tufts past old 4,096 ceiling, got {}",
+            tufts.len()
+        );
+        assert!(tufts.len() <= budget);
+        assert!(tufts.iter().all(|t| t.centre_mode[3] == MODE_VEGETATION));
+
+        // Clamped to an 8,192-instance GPU buffer limit, admission caps cleanly at exact 8,192.
+        let tight_budget = vegetation_budget(8_192 * INSTANCE_BYTES);
+        let mut clamped = Vec::new();
+        for cz in -6..6 {
+            for cx in -6..6 {
+                let pack = Pack {
+                    cell: [cx, 0, cz],
+                    segments: 4,
+                    heights: vec![0i16; 25],
+                    proxies: vec![],
+                    actors: vec![],
+                    roots: BTreeMap::new(),
+                    visuals: vec![],
+                    assets: BTreeMap::new(),
+                    hlod: None,
+                    asset_meshes: BTreeMap::new(),
+                };
+                let offset = Vec3::new(cx as f32 * 32.0, 0.0, cz as f32 * 32.0);
+                generate_cell_vegetation(
+                    &pack,
+                    None,
+                    32.0,
+                    offset,
+                    Vec3::new(0.0, 2.0, 0.0),
+                    600.0,
+                    tight_budget,
+                    &mut clamped,
+                );
+            }
+        }
+        assert_eq!(clamped.len(), 8_192);
+    }
+
+    #[test]
     fn asset_mesh_cache_insert_lru_eviction_and_cell_release_lifecycle() {
         let tri_verts = vec![
             [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -1849,5 +2005,27 @@ mod tests {
         let trees = |n: usize| stands::shelter(vec![([2., 6.], Vec3::ONE); n].into_iter(), 32.);
         assert_eq!(trees(0)[0], 0.);
         assert!((trees(4)[1] - 12.).abs() < 1e-3 && (trees(8)[0] - 2. * trees(4)[0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_far_tree_sways_as_its_largest_part_that_bends() {
+        use art::visual::wind::Wind;
+        let piece = |count: u32, x: f32, wind: Option<(f32, f32)>| crate::visual::cells::ViewPiece {
+            indices: 0..count,
+            place: Mat4::from_translation(Vec3::X * x),
+            min: Vec3::splat(-1.),
+            max: Vec3::ONE,
+            color: Vec3::ONE,
+            texture: None,
+            first: 0.,
+            cutoff: 0.,
+            roughness: 1.,
+            repeat: 1.,
+            wind: wind.map(|(amplitude, frequency)| Wind { amplitude, flutter: 0., frequency }),
+        };
+        assert_eq!(stands::sway(&[piece(900, 0., None)]), None);
+        // The trunk does not count, and the strongest of the rest sets the reach.
+        let tree = [piece(900, 0., None), piece(60, 2., Some((0.1, 1.5))), piece(6, 3., Some((0.4, 1.)))];
+        assert_eq!(stands::sway(&tree), Some((Wind { amplitude: 0.4, flutter: 0., frequency: 1.5 }, Vec3::X * 2.)));
     }
 }

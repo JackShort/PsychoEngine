@@ -197,17 +197,223 @@ fn schema_validation_and_er85_play_audio_size_diagnostics() {
         let _ = bad;
     }
 
-    // ER-85: Oversize play.audio surfaces structured validation issue.
+    // ER-85: Default unconstrained budgets allow >32 KiB play.audio;
+    // opt-in `profile: "web"` enforces the 32 KiB / 128 KiB ceiling.
     let mut big_proj = blank_project();
     big_proj.game.plugin_configs.insert("audio".into(), json!({}));
     if let Some(play) = big_proj.game.play.as_mut() {
         play.audio = json!({"music": {"preset": "x".repeat(33_000)}});
+        assert!(
+            AudioPlugin.validate_project(&big_proj).is_empty(),
+            "default unconstrained project should not enforce 32 KiB play.audio cap"
+        );
+        big_proj.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
         let issues = AudioPlugin.validate_project(&big_proj);
         assert!(
             issues.iter().any(|i| i.rule == "audio.play_size" && i.message.contains("32 KiB")),
-            "expected ER-85 play.audio size issue, got {issues:?}"
+            "expected ER-85 play.audio size issue under web profile, got {issues:?}"
         );
     }
+}
+
+#[test]
+fn lifted_caps_support_over_16_rooms_over_64_emitters_and_over_16_stems() {
+    let mut stems = serde_json::Map::new();
+    let mut sec_a = serde_json::Map::new();
+    let mut sec_b = serde_json::Map::new();
+    for i in 0..24 {
+        let name = format!("stem_{i}");
+        stems.insert(name.clone(), json!({"voice": format!("v_{i}")}));
+        sec_a.insert(name.clone(), json!(0.5));
+        sec_b.insert(name, json!(if i % 2 == 0 { 0.8 } else { 0.2 }));
+    }
+    let mut sections = serde_json::Map::new();
+    sections.insert("intro".into(), Value::Object(sec_a));
+    for i in 0..47 {
+        sections.insert(format!("sec_{i}"), Value::Object(sec_b.clone()));
+    }
+
+    let mut rooms = serde_json::Map::new();
+    for i in 0..28 {
+        rooms.insert(
+            format!("room_{i}"),
+            json!({
+                "size": 0.4,
+                "send": 0.25,
+                "center": [i as f32 * 20.0, 0.0, 0.0],
+                "halfExtents": [8.0, 4.0, 8.0]
+            }),
+        );
+    }
+    // 14 disjoint room pairs with 3 parallel portals each = 42 portals (> old 32 cap)
+    // while keeping <= 3 alternative routes between every room pair.
+    let mut portals = serde_json::Map::new();
+    for pair in 0..14 {
+        let a = pair * 2;
+        let b = a + 1;
+        for k in 0..3 {
+            portals.insert(
+                format!("door_{pair}_{k}"),
+                json!({
+                    "from": format!("room_{a}"),
+                    "to": format!("room_{b}"),
+                    "at": [a as f32 * 20.0 + 10.0, 1.0 + k as f32, 0.0],
+                    "open": true
+                }),
+            );
+        }
+    }
+    let mut barriers = serde_json::Map::new();
+    for i in 0..80 {
+        barriers.insert(format!("wall_{i}"), json!({"lossDb": 18.0, "cutoffHz": 1200.0}));
+    }
+    let mut emitters = serde_json::Map::new();
+    for i in 0..80 {
+        let r = i % 28;
+        emitters.insert(
+            format!("em_{i}"),
+            json!({
+                "voice": format!("em_voice_{i}"),
+                "at": [r as f32 * 20.0, 1.0, (i / 28) as f32 * 2.0],
+                "room": format!("room_{r}"),
+                "gain": 0.5
+            }),
+        );
+    }
+    let mut zones = Vec::new();
+    for i in 0..40 {
+        zones.push(json!({
+            "id": format!("zone_{i}"),
+            "center": [i as f32 * 15.0, 0.0, 0.0],
+            "halfExtents": [5.0, 5.0, 5.0],
+            "send": 0.3
+        }));
+    }
+    let mut soundscapes = Vec::new();
+    for i in 0..24 {
+        soundscapes.push(json!({
+            "id": format!("sc_{i}"),
+            "cue": format!("amb_{i}"),
+            "baseGain": 0.1
+        }));
+    }
+    let mut presets = serde_json::Map::new();
+    for i in 0..80 {
+        presets.insert(
+            format!("preset_{i}"),
+            json!({"node": "glass", "controls": {"hz": 220.0 + i as f32 * 10.0}}),
+        );
+    }
+
+    let mut proj = blank_project();
+    proj.game.plugin_configs.insert(
+        "audio".into(),
+        json!({
+            "mix": {"commandBudget": 4096},
+            "music": {
+                "bpm": 120.0,
+                "initial": "intro",
+                "stems": stems,
+                "sections": sections
+            },
+            "acoustics": {
+                "rooms": rooms,
+                "portals": portals,
+                "barriers": barriers,
+                "emitters": emitters,
+                "rays": 1,
+                "terrain": false
+            },
+            "zones": zones,
+            "soundscapes": soundscapes,
+            "presets": presets
+        }),
+    );
+
+    // Also attach >4 Listener entities and a pulse Emitter with >60s (90s) pulseFrames.
+    for i in 0..8 {
+        let mut l = make_entity(&format!("listener_{i}"));
+        l.components
+            .plugin_data
+            .insert("audio.Listener".into(), json!({"active": i == 0}));
+        proj.scene.entities.push(l);
+    }
+    let mut long_pulse = make_entity("long_pulse_emitter");
+    long_pulse.components.plugin_data.insert(
+        "audio.Emitter".into(),
+        json!({
+            "cue": "horn",
+            "pulse": true,
+            "pulseFrames": crate::RATE * 90,
+            "room": "room_0"
+        }),
+    );
+    proj.scene.entities.push(long_pulse);
+
+    let issues = AudioPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "unexpected validation issues: {issues:?}");
+
+    let reg = PluginRegistry::new();
+    let mut state = AudioPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &proj.game.plugin_configs["audio"],
+            seed: 77,
+        })
+        .unwrap();
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(Default::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other = BTreeMap::new();
+
+    for tick in 1..=2u32 {
+        let mut ctx = TickCtx {
+            tick,
+            dt: 1.0 / 60.0,
+            seed: 77,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other,
+            registry: &reg,
+        };
+        AudioPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+        AudioPlugin
+            .script_command(
+                state.as_mut(),
+                "step",
+                &json!({"listener": {"at": [0.0, 1.0, 0.0], "room": "room_0"}}),
+                &mut ctx,
+            )
+            .unwrap();
+        AudioPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+        if tick == 1 {
+            let audio = state.as_any().downcast_ref::<AudioState>().unwrap();
+            assert!(audio.last_commands.len() > 128);
+        }
+    }
+
+    let audio = state.as_any().downcast_ref::<AudioState>().unwrap();
+    assert_eq!(audio.rooms.len(), 28);
+    assert_eq!(audio.portals.len(), 42);
+    assert_eq!(audio.barriers.len(), 80);
+    assert_eq!(audio.emitters.len(), 81);
+    assert_eq!(audio.zones.len(), 40);
+    assert_eq!(audio.score.as_ref().unwrap().active_voices, 24);
+    assert!(audio.total_commands > 128);
+
+    // Snapshot / restore round-trip must preserve the full large state bit-exactly.
+    let snap = state.snapshot();
+    let mut restored = AudioPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &json!({}),
+            seed: 0,
+        })
+        .unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+    assert_eq!(restored.digest(), state.digest());
 }
 
 #[test]
@@ -1533,8 +1739,8 @@ mod author_and_cooker_tests {
             json!([{"op": "filter", "id": "v", "input": "take", "kind": "highpass", "hz": 25100}]),
             json!([{"op": "synth", "id": "v", "frames": 5000, "voices": [{"wave": "sine", "hz": {"keys": [[1, 220]]}}]}]),
             json!([{"op": "markers", "id": "v", "input": "take", "markers": [{"frame": 1000, "name": "past"}]}]),
-            json!([{"op": "layer", "id": "v", "layers": [{"input": "take", "at": 2880000}]}]),
-            json!([{"op": "synth", "id": "v", "frames": 2880000, "voices": vec![json!({"wave": "sine", "hz": 200}); 5]}]),
+            json!([{"op": "layer", "id": "v", "layers": [{"input": "take", "at": crate::MAX_FRAMES}]}]),
+            json!([{"op": "synth", "id": "v", "frames": crate::MAX_FRAMES, "voices": vec![json!({"wave": "sine", "hz": 200}); 8]}]),
         ] {
             assert!(
                 handler("edit", &test_args(steps.clone()), &files).is_err(),
@@ -1741,15 +1947,15 @@ mod author_and_cooker_tests {
             bad["acoustics"]["portals"][format!("gate{i}")] = hall["acoustics"]["portals"]["gate"].clone();
         }
         deny(bad, "alternative paths");
-        let mut bad = hall.clone();
+        let mut larger = hall.clone();
         for i in 0..14 {
-            bad["music"]["stems"][format!("s{i}")] = hall["music"]["stems"]["drone"].clone();
+            larger["music"]["stems"][format!("s{i}")] = hall["music"]["stems"]["drone"].clone();
         }
         for i in 0..15 {
-            bad["acoustics"]["emitters"][format!("e{i}")] = hall["acoustics"]["emitters"]["organ"].clone();
+            larger["acoustics"]["emitters"][format!("e{i}")] = hall["acoustics"]["emitters"]["organ"].clone();
         }
-        deny(bad, "processor units");
-        let files = Files::from_iter((0..33).map(|i| (format!("clip{i}"), &[] as &[u8])));
+        assert!(handler("arrange", &larger, &Files::new()).is_ok());
+        let files = Files::from_iter((0..=crate::cook::MAX_FILES).map(|i| (format!("clip{i}"), &[] as &[u8])));
         assert!(handler("arrange", &hall, &files).err().unwrap().contains("too many inputs"));
     }
 
@@ -1843,20 +2049,108 @@ mod author_and_cooker_tests {
         bad_ir["acoustics"]["rooms"]["nave"]["ir"] = json!("moon");
         assert!(handler("arrange", &bad_ir, &Files::new()).err().unwrap().contains("room ir"));
 
-        let mut too_many_emitters = doc.clone();
-        too_many_emitters["acoustics"]["emitters"]["e16"] = doc["acoustics"]["emitters"]["e0"].clone();
-        assert!(handler("arrange", &too_many_emitters, &Files::new()).err().unwrap().contains("emitters requires 1..16"));
+        let mut more_emitters = doc.clone();
+        more_emitters["acoustics"]["emitters"]["e16"] = doc["acoustics"]["emitters"]["e0"].clone();
+        assert!(handler("arrange", &more_emitters, &Files::new()).is_ok());
+
+        let mut more_stems = doc.clone();
+        more_stems["music"]["stems"]["stem16"] = doc["music"]["stems"]["stem0"].clone();
+        assert!(handler("arrange", &more_stems, &Files::new()).is_ok());
 
         let mut too_many_stems = doc.clone();
-        too_many_stems["music"]["stems"]["stem16"] = doc["music"]["stems"]["stem0"].clone();
-        assert!(handler("arrange", &too_many_stems, &Files::new()).err().unwrap().contains("stems requires 1..16"));
+        for i in 16..=crate::schema::MAX_STEMS {
+            too_many_stems["music"]["stems"][format!("stem{i}")] = doc["music"]["stems"]["stem0"].clone();
+        }
+        assert!(handler("arrange", &too_many_stems, &Files::new())
+            .err()
+            .unwrap()
+            .contains(&format!("stems requires 1..{}", crate::schema::MAX_STEMS)));
 
         let mut too_many_portals = doc.clone();
-        for i in 0..33 {
+        for i in 0..=crate::schema::MAX_PORTALS {
             too_many_portals["acoustics"]["portals"][format!("extra{i}")] =
                 json!({"from": "r0", "to": "r1", "at": [0, 1, 0]});
         }
-        assert!(handler("arrange", &too_many_portals, &Files::new()).err().unwrap().contains("portals requires 0..32"));
+        assert!(handler("arrange", &too_many_portals, &Files::new())
+            .err()
+            .unwrap()
+            .contains(&format!("portals requires 0..{}", crate::schema::MAX_PORTALS)));
+    }
+
+    #[test]
+    fn lifted_cooker_caps_support_over_60s_clip_over_96_steps_and_large_arrangement() {
+        // 1. >60s clip (90 seconds = 4,320,000 frames) validates cleanly without allocating PCM.
+        let ninety_sec = RATE * 90;
+        let (val_rep, _) = handler(
+            "validate",
+            &test_args(json!([
+                {"id": "long_pad", "op": "synth", "frames": ninety_sec, "voices": [{"wave": "sine", "hz": 110.0}]}
+            ])),
+            &Files::new(),
+        )
+        .unwrap();
+        assert_eq!(val_rep["plan"]["frames"]["long_pad"], ninety_sec);
+        assert_eq!(val_rep["plan"]["clipFrameLimit"], crate::MAX_FRAMES);
+
+        // 2. >96 steps (120 chained steps) validates cleanly.
+        let mut steps = vec![json!({"id": "s0", "op": "synth", "frames": 512, "voices": [{"wave": "sine", "hz": 220.0}]})];
+        for i in 1..120 {
+            steps.push(json!({"id": format!("s{i}"), "op": "gain", "input": format!("s{}", i - 1), "db": 0.0}));
+        }
+        let (steps_rep, _) = handler("validate", &test_args(Value::Array(steps)), &Files::new()).unwrap();
+        assert_eq!(steps_rep["plan"]["processed"].as_array().unwrap().len(), 120);
+
+        // 3. Arrangement with >16 stems (24), >16 rooms (28), >32 portals (42), >64 emitters (80).
+        let mut stems = serde_json::Map::new();
+        for i in 0..24 {
+            stems.insert(
+                format!("stem{i}"),
+                json!({"source": {"type": "oscillator", "hz": 110.0 + i as f32 * 10.0}}),
+            );
+        }
+        let mut rooms = serde_json::Map::new();
+        for i in 0..28 {
+            rooms.insert(format!("r{i}"), json!({"send": 0.35, "ir": "hall"}));
+        }
+        let mut portals = serde_json::Map::new();
+        for pair in 0..14 {
+            let a = pair * 2;
+            let b = a + 1;
+            for k in 0..3 {
+                portals.insert(
+                    format!("p{pair}_{k}"),
+                    json!({"from": format!("r{a}"), "to": format!("r{b}"), "at": [a as f64 * 4.0, 1.5 + k as f64, 0.0]}),
+                );
+            }
+        }
+        let mut emitters = serde_json::Map::new();
+        for i in 0..80 {
+            emitters.insert(
+                format!("e{i}"),
+                json!({
+                    "source": {"type": "oscillator", "hz": 200.0 + i as f32 * 5.0},
+                    "at": [i as f64, 1.5, 0.0],
+                    "room": format!("r{}", i % 28)
+                }),
+            );
+        }
+        let big_arr = json!({
+            "name": "orchestra",
+            "revision": "v1",
+            "music": {"bpm": 120, "initial": "main", "stems": stems, "sections": {"main": {"stem0": 0.8}}},
+            "acoustics": {"rooms": rooms, "portals": portals, "emitters": emitters}
+        });
+        let (arr_rep, _) = handler("arrange", &big_arr, &Files::new()).unwrap();
+        assert_eq!(arr_rep["budget"]["voices"], 104);
+
+        // 4. describe reports lifted limits.
+        let (desc, _) = handler("describe", &json!({}), &Files::new()).unwrap();
+        assert_eq!(desc["limits"]["files"], crate::cook::MAX_FILES);
+        assert_eq!(desc["limits"]["steps"], crate::recipe::MAX_STEPS);
+        assert_eq!(desc["limits"]["clipFrames"], crate::MAX_FRAMES);
+        assert_eq!(desc["limits"]["liveFrames"], crate::MAX_LIVE);
+        assert_eq!(desc["limits"]["workUnits"], crate::MAX_WORK);
+        assert_eq!(desc["limits"]["documentBytes"], crate::cook::MAX_DOCUMENT_BYTES);
     }
 
     #[test]
@@ -1936,7 +2230,7 @@ mod author_and_cooker_tests {
             json!([left, left]),
             json!([left, row(71, 74, "both")]),
             json!([row(33, 39, "left"), left]),
-            json!(vec![left.clone(); 65]),
+            json!(vec![left.clone(); clicks::LIMIT + 1]),
         ] {
             assert!(!check(bad));
         }
@@ -1962,8 +2256,18 @@ mod author_and_cooker_tests {
         }
         let hits = clicks::scan(&x);
         assert_eq!(hits["total"], 90);
-        assert_eq!(hits["candidates"].as_array().unwrap().len(), 64);
-        assert_eq!(hits["omitted"], 26);
+        assert_eq!(hits["candidates"].as_array().unwrap().len(), 90);
+        assert_eq!(hits["omitted"], 0);
+
+        let over = clicks::LIMIT + 24;
+        let mut big = vec![[0., 0.]; 80 * (over + 2)];
+        for i in 1..=over {
+            big[80 * i][0] = 0.1;
+        }
+        let big_hits = clicks::scan(&big);
+        assert_eq!(big_hits["total"], over);
+        assert_eq!(big_hits["candidates"].as_array().unwrap().len(), clicks::LIMIT);
+        assert_eq!(big_hits["omitted"], 24);
     }
 
     #[test]

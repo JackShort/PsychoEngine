@@ -82,8 +82,12 @@ pub struct FlowField {
 }
 
 impl FlowField {
-    pub fn new(max_nodes: usize) -> Self {
-        let len = max_nodes + 1;
+    pub fn empty() -> Self {
+        Self::new(0)
+    }
+
+    pub fn new(node_count: usize) -> Self {
+        let len = node_count + 1;
         Self {
             goal: 0,
             profile: 0,
@@ -112,7 +116,19 @@ impl FlowField {
         }
     }
 
-    pub fn reset(&mut self, tick: u32, revision: u32, stale: bool) {
+    pub fn ensure_nodes(&mut self, node_count: usize) {
+        let len = node_count + 1;
+        if self.dist.len() < len {
+            self.dist.resize(len, INF);
+            self.link.resize(len, 0);
+            self.done.resize(len, 0);
+            self.density.resize(len, 0.0);
+            self.prior.resize(len, 0);
+        }
+    }
+
+    pub fn reset(&mut self, tick: u32, revision: u32, stale: bool, node_count: usize) {
+        self.ensure_nodes(node_count);
         self.dist.fill(INF);
         if (self.goal as usize) < self.dist.len() {
             self.dist[self.goal as usize] = 0.0;
@@ -188,23 +204,24 @@ impl Planner {
             available: 0,
             blocked: 0,
             accepted: 0,
-            nodes: vec![NavNode::default(); max_nodes + 1],
-            edges: vec![NavEdge::default(); max_edges + 1],
-            fields: (0..=max_fields).map(|_| FlowField::new(max_nodes)).collect(),
-            alias: vec![0; max_fields + 1],
+            nodes: vec![NavNode::default(); 1],
+            edges: vec![NavEdge::default(); 1],
+            fields: vec![FlowField::empty(); 1],
+            alias: vec![0; 1],
         }
     }
 
     pub fn compatible(&self, id: usize, profile: u32) -> bool {
-        if id == 0 || id > self.max_fields {
+        if id == 0 || id >= self.alias.len() {
             return false;
         }
         let k = self.alias[id] as usize;
-        k > 0 && k <= self.max_fields && self.fields[k].profile == profile
+        k > 0 && k < self.fields.len() && self.fields[k].profile == profile
     }
 
     pub fn invalidate(&mut self, tick: u32, link: u32, reopen: bool) {
         self.revision += 1;
+        let node_count = self.n as usize;
         for field in &mut self.fields[1..] {
             if field.goal == 0 {
                 continue;
@@ -214,7 +231,7 @@ impl Planner {
                 || field.status != STATUS_MOVING
                 || field.link.contains(&link)
             {
-                field.reset(tick, self.revision, true);
+                field.reset(tick, self.revision, true, node_count);
             } else {
                 field.revision = self.revision;
             }
@@ -233,11 +250,16 @@ impl Planner {
         if self.nav.profile != 0 {
             return Err((18, self.nav.profile));
         }
-        if first == 0 || count == 0 || first + count > self.max_nodes + 1 {
+        if first == 0 || count == 0 || first.saturating_add(count) > self.max_nodes.saturating_add(1)
+        {
             return Err((6, self.max_nodes as u32));
         }
         if points.len() < count {
             return Err((4, count as u32));
+        }
+        let needed = first + count;
+        if self.nodes.len() < needed {
+            self.nodes.resize(needed, NavNode::default());
         }
         for j in 0..count {
             let floor = floors.get(j).copied().unwrap_or(0);
@@ -265,7 +287,8 @@ impl Planner {
         if self.nav.profile != 0 {
             return Err((18, self.nav.profile));
         }
-        if first == 0 || count == 0 || first + count > self.max_edges + 1 {
+        if first == 0 || count == 0 || first.saturating_add(count) > self.max_edges.saturating_add(1)
+        {
             return Err((6, self.max_edges as u32));
         }
         if rows.len() < count {
@@ -277,6 +300,7 @@ impl Planner {
                 v > 0.0
                     && v <= self.max_nodes as f32
                     && (v as usize) as f32 == v
+                    && (v as usize) < self.nodes.len()
                     && self.nodes[v as usize].valid != 0
             };
             if !valid(a)
@@ -290,6 +314,10 @@ impl Planner {
             {
                 return Err((7, (first + j) as u32));
             }
+        }
+        let needed = first + count;
+        if self.edges.len() < needed {
+            self.edges.resize(needed, NavEdge::default());
         }
         for j in 0..count {
             let [a, b, cost, width] = rows[j];
@@ -306,7 +334,8 @@ impl Planner {
             };
         }
         self.e = self.e.max((first + count - 1) as u32);
-        for node in &mut self.nodes[..=self.n as usize] {
+        let node_hi = (self.n as usize).min(self.nodes.len().saturating_sub(1));
+        for node in &mut self.nodes[..=node_hi] {
             node.head = 0;
         }
         for i in (1..=self.e as usize).rev() {
@@ -328,7 +357,7 @@ impl Planner {
         if self.nav.profile != 0 {
             return Err((18, self.nav.profile));
         }
-        if id == 0 || id > self.max_edges || self.edges[id].from == 0 {
+        if id == 0 || id >= self.edges.len() || self.edges[id].from == 0 {
             return Err((7, id as u32));
         }
         let open_u = u32::from(open);
@@ -360,7 +389,7 @@ impl Planner {
         if id == 0 || id > self.max_fields {
             return Err((6, self.max_fields as u32));
         }
-        if goal == 0 || goal > self.max_nodes || self.nodes[goal].valid == 0 {
+        if goal == 0 || goal >= self.nodes.len() || self.nodes[goal].valid == 0 {
             return Err((7, goal as u32));
         }
         if self.nav.profile != 0
@@ -368,7 +397,10 @@ impl Planner {
         {
             return Err((5, self.nav.profile));
         }
-        for k in 1..=self.max_fields {
+        if id >= self.alias.len() {
+            self.alias.resize(id + 1, 0);
+        }
+        for k in 1..self.fields.len() {
             let field = &mut self.fields[k];
             if field.goal == goal as u32
                 && field.profile == profile
@@ -386,14 +418,22 @@ impl Planner {
                 return Ok(k as u32);
             }
         }
-        // Reuse a cache row only when there are no remaining public aliases to it.
-        let Some(k) = (1..=self.max_fields).find(|&k| {
-            !(1..=self.max_fields).any(|i| i != id && self.alias[i] == k as u32)
-        }) else {
+        // Reuse a cache row only when there are no remaining public aliases to it,
+        // or allocate a new row lazily up to `max_fields`.
+        let k = if let Some(free) = (1..self.fields.len()).find(|&k| {
+            !(1..self.alias.len()).any(|i| i != id && self.alias[i] == k as u32)
+        }) {
+            free
+        } else if self.fields.len() <= self.max_fields {
+            self.fields.push(FlowField::new(self.n as usize));
+            self.fields.len() - 1
+        } else {
             return Err((6, self.max_fields as u32));
         };
         self.alias[id] = k as u32;
+        let node_count = self.n as usize;
         let p = &mut self.fields[k];
+        p.ensure_nodes(node_count);
         p.goal = goal as u32;
         p.profile = profile;
         p.region = region;
@@ -410,7 +450,7 @@ impl Planner {
         p.expansions = 0;
         p.prior.fill(0);
         p.density.fill(0.0);
-        p.reset(tick, self.revision, false);
+        p.reset(tick, self.revision, false, node_count);
         Ok(k as u32)
     }
 
@@ -459,9 +499,6 @@ impl Planner {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if link_list.len() > 32 {
-            return Err((6, link_list.len() as u32));
-        }
 
         // First page to discover total cell count and check capacity before replacing.
         let first_page = mesh
@@ -581,8 +618,10 @@ impl Planner {
         self.n = total_cells as u32;
         self.e = total_edges as u32;
         self.nav = new_nav;
-        self.nodes.fill(NavNode::default());
-        self.edges.fill(NavEdge::default());
+        self.nodes.clear();
+        self.nodes.resize(total_cells + 1, NavNode::default());
+        self.edges.clear();
+        self.edges.resize(total_edges + 1, NavEdge::default());
         self.available = 0;
         self.blocked = 0;
         self.accepted = 0;
@@ -655,7 +694,7 @@ impl Planner {
                 self.accepted += u32::from(free);
                 self.blocked += u32::from(!free);
 
-                let to_usize = (to as usize).min(self.max_nodes);
+                let to_usize = (to as usize).min(self.nodes.len().saturating_sub(1));
                 self.edges[edge_idx] = NavEdge {
                     from,
                     to,
@@ -678,10 +717,12 @@ impl Planner {
     }
 
     fn expand(&mut self, k: usize) {
+        let node_count = self.n as usize;
         let p = &mut self.fields[k];
+        p.ensure_nodes(node_count);
         let mut best = INF;
         let mut v = 0usize;
-        for j in 1..=self.n as usize {
+        for j in 1..=node_count {
             if p.done[j] == 0 && p.dist[j] < best {
                 best = p.dist[j];
                 v = j;
@@ -722,21 +763,28 @@ impl Planner {
 
     pub fn advance(&mut self, tick: u32, members: &[Member], ids: &[u32]) {
         let mut pending = 0usize;
-        for k in 1..=self.max_fields {
+        let node_count = self.n as usize;
+        for k in 1..self.fields.len() {
             let p = &mut self.fields[k];
             p.work = 0;
             if p.goal == 0 {
                 continue;
             }
-            if self.nodes[p.goal as usize].valid == 0 && tick > p.start {
+            if ((p.goal as usize) >= self.nodes.len() || self.nodes[p.goal as usize].valid == 0)
+                && tick > p.start
+            {
                 p.status = STATUS_UNREACHABLE;
                 continue;
             }
             if p.status == STATUS_INVALIDATED && tick > p.start {
                 p.status = STATUS_PLANNING;
             }
-            if p.status == STATUS_MOVING && p.interval != 0 && tick.saturating_sub(p.start) >= p.interval {
-                let mut qty = vec![0u32; self.n as usize + 1];
+            if p.status == STATUS_MOVING
+                && p.interval != 0
+                && tick.saturating_sub(p.start) >= p.interval
+            {
+                p.ensure_nodes(node_count);
+                let mut qty = vec![0u32; node_count + 1];
                 for &i in ids {
                     let m = &members[i as usize];
                     if m.enabled != 0
@@ -751,16 +799,16 @@ impl Planner {
                     p.density[j] += p.smoothing * (count as f32 / 4.0 - p.density[j]);
                 }
                 p.prior.copy_from_slice(&p.link);
-                p.reset(tick, self.revision, false);
+                p.reset(tick, self.revision, false, node_count);
             }
             if p.status == STATUS_PLANNING {
                 pending += 1;
             }
         }
         let mut remaining = self.expansions_per_tick;
-        let max_f = self.max_fields as u32;
-        while remaining > 0 && pending > 0 {
-            self.cursor = self.cursor % max_f + 1;
+        let active_f = self.fields.len().saturating_sub(1) as u32;
+        while remaining > 0 && pending > 0 && active_f > 0 {
+            self.cursor = self.cursor % active_f + 1;
             let k = self.cursor as usize;
             let p = &self.fields[k];
             if p.status != STATUS_PLANNING || p.work >= p.budget {
@@ -776,14 +824,14 @@ impl Planner {
     }
 
     pub fn route(&self, m: &mut Member, g: &Group, dest: V) -> (V, u32) {
-        let field_slot = if (g.field as usize) < self.alias.len() {
-            self.alias[g.field as usize] as usize
-        } else {
-            0
-        };
-        let p = &self.fields[field_slot];
+        let field_slot = self.alias.get(g.field as usize).copied().unwrap_or(0) as usize;
         m.field = g.field;
-        if field_slot == 0 || p.status == STATUS_INVALIDATED || p.goal == 0 {
+        if field_slot == 0 || field_slot >= self.fields.len() {
+            m.next = 0;
+            return (m.pos, STATUS_INVALIDATED);
+        }
+        let p = &self.fields[field_slot];
+        if p.status == STATUS_INVALIDATED || p.goal == 0 {
             m.next = 0;
             return (m.pos, STATUS_INVALIDATED);
         }
@@ -791,8 +839,10 @@ impl Planner {
             m.next = 0;
             return (m.pos, STATUS_OVERSIZE);
         }
-        if self.nodes[p.goal as usize].valid == 0
-            || (m.cell != 0 && self.nodes[m.cell as usize].valid == 0)
+        if (p.goal as usize) >= self.nodes.len()
+            || self.nodes[p.goal as usize].valid == 0
+            || (m.cell != 0
+                && ((m.cell as usize) >= self.nodes.len() || self.nodes[m.cell as usize].valid == 0))
         {
             m.next = 0;
             return (m.pos, STATUS_UNREACHABLE);
@@ -882,7 +932,7 @@ impl Planner {
 
     pub fn query_flow_cell(&self, field_handle: usize, id: usize) -> Value {
         let k = self.alias.get(field_handle).copied().unwrap_or(0) as usize;
-        let p = &self.fields[k.min(self.max_fields)];
+        let p = self.fields.get(k).unwrap_or(&self.fields[0]);
         let done = id < p.done.len() && p.done[id] != 0;
         let status = if done {
             if id as u32 == p.goal {
@@ -923,7 +973,7 @@ impl Planner {
 
     pub fn query_planner(&self, field_handle: usize, groups: &[Group], tick: u32) -> Value {
         let k = self.alias.get(field_handle).copied().unwrap_or(0) as usize;
-        let p = &self.fields[k.min(self.max_fields)];
+        let p = self.fields.get(k).unwrap_or(&self.fields[0]);
         let waiting = self
             .fields
             .iter()

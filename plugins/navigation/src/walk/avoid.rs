@@ -78,9 +78,7 @@ impl Mover {
     }
     /// A capsule or sphere that moves under some other owner: a player, a
     /// crowd member or a dynamic prop. Boxes and decks stay with the planner.
-    pub fn other(mesh: &Mesh, physics: &Physics, id: &str) -> Option<Self> {
-        let body = physics.body(id)?;
-        let pose = physics.pose(id)?;
+    pub fn other(mesh: &Mesh, id: &str, body: &world::Body, pose: &world::physics::Pose) -> Option<Self> {
         if !pose.enabled || body.sensor || body.kind == BodyKind::Static || mesh.fixed.contains_key(id)
         {
             return None;

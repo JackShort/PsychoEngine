@@ -21,7 +21,7 @@ For a project on disk, export in one step:
 ./game/dist/native/<project-id>
 ```
 
-Add `--icon assets/icon.png` to give the program the game's own icon, and `--app` on macOS to wrap it in an application bundle. See [Icon and application bundle](#icon-and-application-bundle).
+Give the program the game's own icon, version and company in [`game.release`](#icon-version-and-company). `--icon assets/other.png` takes another icon for one export, and `--app` on macOS wraps the program in an [application bundle](#application-bundle).
 
 In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `target`, `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
@@ -32,10 +32,11 @@ In an agent session, build as for the web and call `export.native` with the buil
 | `target` | Operating system and architecture of the packed player, such as `macos-arm64` or `windows-x64`. |
 | `manifestSha256` | SHA-256 of `content/manifest.json`. |
 | `playerSha256` | SHA-256 of the executable in the export. |
+| `version` | The game's own version, when `game.release` has one. |
 | `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
 | `app` | The application bundle, with `app`. The executable is then inside it. |
 | `shaderCompiler` | On Windows, the [shader compiler](#direct3d-12-and-its-shader-compiler) files in the export, by name, with their SHA-256. |
-| `warnings` | Things to know before shipping: a player older than its source, or a shader compiler that is missing or may not be given to others. |
+| `warnings` | Things to know before shipping: a player older than its source, a shader compiler that is missing or may not be given to others, or a small icon. |
 
 ## Export for Windows from a Mac
 
@@ -84,11 +85,11 @@ In a checkout, `warnings` also says when the player's source has changed since i
 
 ### What is different on Windows
 
-- **Icon and details.** The export writes the game's icon and name into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
+- **Icon and details.** The export writes the game's icon, name, version, company and copyright into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
-- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
+- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
 - **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
-- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
+- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export. [Ship it](#ship-it-sign-then-zip) shows where.
 
 ### Read the player's output on Windows
 
@@ -117,7 +118,7 @@ dist/native/
 
 The icon is the only file not taken from the web build. It is listed in the native manifest with its digest like the others.
 
-Keep the whole folder together when you distribute it, including the notices. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
+Keep the whole folder together when you distribute it, including the notices. [`pe zip`](#ship-it-sign-then-zip) makes one file of it. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
 
 The player looks for `content/` beside itself, then in `../Resources/content` so it also works inside a macOS application bundle. It can open another export directly, including a web export, which is useful while developing:
 
@@ -159,9 +160,60 @@ From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil
 
 **Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
 
-## Icon and application bundle
+## Ship it: sign, then zip
 
-Without `icon` the player shows the PsychoEngine seal, which is built into it. With `icon` the export squares the PNG on a transparent background, scales it to at most 1024 pixels and stores it as `content/desktop/icon.png`. The icon must be a PNG in the project, at least 16 pixels on a side. Give it a 1024 pixel square that fills the square, as Windows and Linux icons do. On macOS, where icon artwork sits in 824 of 1024 pixels with a clear margin, the player and the application bundle place an icon on that grid unless its outer edge is already transparent, so it matches the size of the other icons in the Dock. The seal is treated the same way.
+An exported folder becomes one file for players in up to three steps:
+
+```sh
+./pe export ./game --target native --output dist/release
+# Your own signing command goes here, on dist/release/<project-id>.exe
+./pe zip ./game/dist/release
+```
+
+`pe zip` writes `dist/<project-id>-<version>-<platform>.zip`, or the file named with `--output`. In a session, `export.zip` does the same with a `path` and an optional `output` beneath `dist/`.
+
+- **The folder is checked first.** Every file in `content/` has to be the one its manifest names, and there may be no other. A missing, changed or extra file stops it. Files beside `content/`, such as a readme of yours, go in as they are. What a system leaves in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`) stays out and is listed as `skipped`. Links are refused.
+- **Equal folders give equal bytes,** on every system. Names are in a fixed order with `/` between folders, every date is 1 January 1980, and only the player is marked as a program, so it starts after unpacking on macOS and Linux. An update of the engine can change how the zip is compressed.
+- **The zip is checked after writing.** The engine reads every file back from it and compares the SHA-256 with what it read from the folder. Only then does the new zip take its name. Until that moment a zip that is already there stays as it was, also when something fails.
+- **Large games.** Files and zips over 4 GB work, with the zip format's fields for them. Python, .NET and the `tar` of Windows unpacked a game with files of 4.5 and 5.3 GB. FAT32 drives hold no file over 4 GB. Names beyond ASCII are stored as UTF-8.
+
+It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it. `warnings` says once more when the folder holds a shader compiler that is [not cleared for giving to others](#direct3d-12-and-its-shader-compiler).
+
+**Signing.** The engine holds no certificate, and nothing it exports carries your name. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
+
+```powershell
+signtool sign /fd SHA256 /tr <your timestamp server> /td SHA256 /a dist\release\<project-id>.exe
+```
+
+On macOS, sign, notarize and staple the `.app` in the same place. Only the program may change: `content/` has to stay as exported. A signature with a timestamp differs each time, so sign once and keep that folder if you need the same zip again.
+
+**No installer.** The zip needs no rights, no setup and no uninstaller, and the game runs from any folder, so the engine makes no installer. Saves live [outside the folder](#saves-and-preferences), so a new version can replace the old one. An installer would add a Start menu entry, an entry for removing the game and updates in place. It would need a tool that writes `.msi`, `.msix` or `setup.exe` files, which Windows does not bring, and in practice a certificate: Windows installs an `.msix` only when it is signed, and warns about an unsigned installer as it does about the game. Stores bring their own installer and take the folder or the zip.
+
+## Icon, version and company
+
+`game.release` in `game.json` holds what an exported program says about itself. Every field is optional:
+
+```json
+"release": {
+  "version": "1.2.0",
+  "company": "Two Lamps",
+  "copyright": "© 2026 Two Lamps",
+  "icon": "assets/icon.png"
+}
+```
+
+In a session, set the object as a whole: `{"op":"game.set","field":"release","value":{…}}`. A single field such as `release.version` can be set once the object is there.
+
+| Field | Accepted | Where it shows |
+| --- | --- | --- |
+| `version` | One to four numbers up to 65535 with dots between, and optionally a label: `1.2.0`, `1.2.0-beta.1` | On Windows, the file and product version in Properties, Details. On macOS, the bundle's version, without the label. The [crash report](#crash-reports) and the export's receipt. |
+| `company` | One line of up to 200 characters | On Windows, the company of the running program in Task Manager and in the file's details. |
+| `copyright` | One line of up to 200 characters | On Windows, Properties, Details. On macOS, Get Info of the bundle. |
+| `icon` | A PNG in the project folder | See below. |
+
+A game without a `version` shows the engine's version, as before. The details never reach the simulation, so saves and recordings stay valid when they change. `project.validate` names a wrong field. They are part of the game's settings, so a change needs a new build. The picture itself is read from the project folder on export, so changing only the picture does not.
+
+**The icon.** Without one the player shows the PsychoEngine seal, which is built into it. The `icon` option of an export wins over the project's. The export squares the PNG on a transparent background, scales it to at most 1024 pixels and stores it as `content/desktop/icon.png`. The icon must be a PNG in the project, at least 16 pixels on a side and not fully transparent. Anything else stops the export with the reason, which `pe export` gives before it builds. One picture makes all sizes: 16 to 256 pixels in an `.exe`, 16 to 1024 in a macOS bundle. Below 256 pixels the export warns that it will look blurred. Give it a 1024 pixel square that fills the square, as Windows and Linux icons do. On macOS, where icon artwork sits in 824 of 1024 pixels with a clear margin, the player and the application bundle place an icon on that grid unless its outer edge is already transparent, so it matches the size of the other icons in the Dock. The seal is treated the same way.
 
 | System | Where the icon appears |
 | --- | --- |
@@ -169,6 +221,8 @@ Without `icon` the player shows the PsychoEngine seal, which is built into it. W
 | Windows | The `.exe` file in Explorer, the window's title bar and the taskbar. |
 | Linux on X11 | The window icon. |
 | Linux on Wayland | Nothing. Wayland compositors take icons from a desktop entry, which the export does not write. |
+
+## Application bundle
 
 `app` is for a macOS target and is refused for others. It writes:
 
@@ -183,7 +237,9 @@ dist/native/
     Resources/THIRD-PARTY-NOTICES.txt
 ```
 
-The bundle is not signed or notarized. It opens on the Mac that exported it. Downloaded on another Mac it is quarantined, and Gatekeeper blocks it until that Mac's owner allows it in System Settings. To distribute it, sign and notarize it with your own Apple developer identity.
+An export on a Mac seals the bundle with a signature that names nobody. macOS can then see that no file is missing or changed. Without the seal it takes the bundle for damaged, so an export elsewhere warns that you have to sign it yourself. The seal needs no certificate, and equal exports get the same one.
+
+It isn't notarized. It opens on the Mac that exported it. Downloaded on another Mac it is quarantined, and Gatekeeper blocks it until that Mac's owner allows it in System Settings. To distribute it, sign and notarize it with your own Apple developer identity, which replaces the seal.
 
 ## Which games run
 
@@ -260,7 +316,71 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 
 `--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so a save from another build of the simulation is not offered. Saves are not shared with the browser player, whose storage belongs to the browser.
 
-An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing.
+An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing. A recording replays only in the build that made it, or in one with the same simulation. Any other is refused with `incompatible_recording`, also when it comes from an older engine whose commands had more fields.
+
+**Closing.** Saves and key bindings that were asked for before the end are written before the program goes. That holds for the window's close button, for the game's [`quit` command](portable-ui.md#quitting-and-the-close-button), and for signing out or shutting down on Windows and macOS. A drive that does not answer gets ten seconds. Then the window has long gone, and the program ends without the last save. The one before it stays readable. A graphics driver that still compiles shaders gets four seconds more.
+
+## Crash reports
+
+A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
+
+```text
+Bell Yard stopped because of an error.
+This file was written on this computer and has not been sent to anyone.
+
+What happened: access violation writing address 0x8 (code 0xc0000005) in bell-yard.exe+0x29f9a7
+Time:          2026-12-23 14:15:30 UTC, 12.3 s after the start
+Game:          bell-yard, build 3f0c...
+Version:       1.2.0
+Engine:        PsychoEngine 0.2.2
+System:        Windows 10.0.26300, x86_64
+Symbols:       5B0E...1
+Graphics card: NVIDIA GeForce RTX 4090 Laptop GPU, Vulkan, driver NVIDIA 621.47
+
+Last messages, in seconds after the start
+  1.204  Direct3D 12 could not start: ...
+
+Stack of the main thread, innermost call first
+    0  bell-yard.exe+0x29f9a7
+```
+
+| What fails | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| A panic in the engine or a plugin | Report | Report | Report |
+| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack | Report without a stack |
+| A native fault: an access violation, a stack overflow, an exception in a driver | Report | Report and a memory dump, `.dmp` | Only what the system itself keeps |
+| A call to `abort`, mostly in a library that found an error | Report | Nothing | Only what the system itself keeps |
+
+**What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
+
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
+
+```sh
+./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
+```
+
+A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
+
+**A lost graphics device.** A driver that restarts, a card that is unplugged or a command that never ends takes the graphics device away. The game opens a new one and goes on from the same tick. A third loss, each within a minute of the one before, ends it with a report. On Direct3D 12 the report and the player's messages give Windows' reason for each loss:
+
+| Reason | What it means |
+| --- | --- |
+| removed (`0x887a0005`) | The graphics card was taken out or switched off, or its driver was replaced. |
+| hung (`0x887a0006`) | The card did not finish the game's work in time, or got a command it could not run. |
+| reset (`0x887a0007`) | The driver restarted the card. |
+| driver error (`0x887a0020`) | The driver stopped on an error of its own. |
+| invalid call (`0x887a0001`) | The game used Direct3D 12 in a way it does not allow. |
+| out of memory (`0x8007000e`) | There was no memory left. |
+
+Vulkan and Metal say only that the device is lost.
+
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `--crash-test device` needs one: it takes the graphics device away each time the game has one, on Direct3D 12 with `ID3D12Device5::RemoveDevice`. That call ends the devices of this program only and does not restart the driver. `tests/e2e/desktop_crash.py` does the first three on an exported game. On Windows, `CRASH_WINDOW=vulkan,dx12` adds a fault and a lost device on each of these backends, in a window on a desktop nobody sees, where it reads the message box.
+
+**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
+
+**On macOS** the system goes on as usual after the report. It keeps its own crash log of all threads, which the Console app lists under Crash Reports, and shows its own message, which offers to send that log to Apple. A signal that another program sends with `kill` is reported like a fault.
+
+**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some faults end a program before it can react, and leave no report: a heap that Windows itself finds damaged, a call to `abort` in a library, and an allocation the system refuses. A fault while the heap is locked leaves the text but no dump.
 
 ## Command line
 
@@ -280,6 +400,8 @@ psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
+  --crash-test KIND    Fail on purpose once the game runs: panic, fault,
+                       overflow or device. See Crash reports.
   --version            Print the engine version.
 ```
 
@@ -352,6 +474,8 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
+`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
+
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
 `tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays. Both preview workers also draw the walk, complete from their first picture on.
@@ -373,7 +497,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 | Step | Effect |
 | --- | --- |
-| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. A step may take two minutes. `"within": 400` beside `wait` gives it that many seconds. |
 | `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers for one step. To hold a side across steps, press `AltRight`, for example, then release it with `{"key":"AltRight","down":false}`. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
@@ -390,6 +514,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
 
 File names are relative to the script's folder.
@@ -423,7 +548,7 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#checking-parity) during the compile, when Windows could call the window unresponsive. Later starts took one to three seconds. The loading screen, the windowed program, its message box and the `.exe` icon [were checked there later](platform-checks.md#exported-games). No game [exported on a Mac](#export-for-windows-from-a-mac) has run on Windows yet.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
-- An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
+- An export is for one platform. A Mac exports for itself and Windows. The engine signs nothing in your name and makes no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play is not part of this target.

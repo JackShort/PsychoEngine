@@ -4,27 +4,36 @@
 use crate::ground::StepReport;
 use crate::math::{Axes, BodySnapshot, Q, StepFrame, norm_f32, norm_q, norm_v, sqrt_f32};
 use crate::schema::{
-    MAX_EVENTS, MAX_FLEET_BATCH, N, VehicleEntry, VehiclesConfig, event_kind, part_kind,
+    MAX_EVENTS, MAX_FLEET_BATCH, VehicleEntry, VehiclesConfig, event_kind, part_kind,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Append one event into the vehicle's 16-entry ring buffer.
+/// Append one event into the vehicle's dynamic ring buffer (retaining up to `MAX_EVENTS`).
 pub fn push_event(entry: &mut VehicleEntry, kind: u32, part: u32, tick: u32) {
     let seq = entry.runtime.sequence.wrapping_add(1);
-    entry.runtime.events[(seq as usize - 1) & (MAX_EVENTS - 1)] =
-        [seq as f32, kind as f32, part as f32, tick as f32];
+    let row = [seq as f32, kind as f32, part as f32, tick as f32];
+    if entry.runtime.events.len() >= MAX_EVENTS {
+        entry.runtime.events.remove(0);
+    }
+    entry.runtime.events.push(row);
     entry.runtime.sequence = seq;
 }
 
-/// Page one event after `after` cursor from the 16-entry ring buffer.
+/// Page one event after `after` cursor from the vehicle's event ring buffer.
 pub fn events_query_json(entry: &VehicleEntry, after: u32) -> Value {
     let top = entry.runtime.sequence;
-    let floor = top.saturating_sub(MAX_EVENTS as u32);
+    let retained = entry.runtime.events.len() as u32;
+    let floor = top.saturating_sub(retained);
     let next = after.max(floor);
     let found = next < top;
     let [seq, kind, part, tick] = if found {
-        entry.runtime.events[next as usize & (MAX_EVENTS - 1)]
+        entry
+            .runtime
+            .events
+            .get((next - floor) as usize)
+            .copied()
+            .unwrap_or([0.0; 4])
     } else {
         [0.0; 4]
     };
@@ -76,7 +85,7 @@ pub fn budget_query_json(
 }
 
 /// Record pre-physics airtime/touchdown/contact-loss events and baseline velocity.
-pub fn pre(entry: &mut VehicleEntry, b: &BodySnapshot, frame: &StepFrame, out: &StepReport, ids: &[u32; N]) {
+pub fn pre(entry: &mut VehicleEntry, b: &BodySnapshot, frame: &StepFrame, out: &StepReport, ids: &[u32]) {
     let ready = entry.runtime.ready;
     let old_contacts = entry.runtime.contacts;
     let mut air = if !ready {
@@ -97,14 +106,19 @@ pub fn pre(entry: &mut VehicleEntry, b: &BodySnapshot, frame: &StepFrame, out: &
         air[0] = 0.0;
     }
     if ready && old_contacts != 0 {
-        let last_support = entry.runtime.support;
-        for i in 0..N {
+        let count = (entry.vehicle.count as usize)
+            .min(entry.runtime.support.len())
+            .min(out.support.len())
+            .min(ids.len());
+        let last_support = entry.runtime.support[..count].to_vec();
+        for i in 0..count {
             if last_support[i] != 0 && out.support[i] == 0 && (out.contact_limit[i] & 1 == 0) {
                 push_event(entry, event_kind::CONTACT_LOST, ids[i], frame.tick);
             }
         }
     }
-    entry.runtime.previous = norm_q([b.velocity.x, b.velocity.y, b.velocity.z, out.wet[0]]);
+    let wet0 = out.wet.first().copied().unwrap_or(0.0);
+    entry.runtime.previous = norm_q([b.velocity.x, b.velocity.y, b.velocity.z, wet0]);
     entry.runtime.tick = frame.tick;
     entry.runtime.assisted = norm_q(out.assisted);
     entry.runtime.landing = norm_q(air);
@@ -137,7 +151,7 @@ pub fn telemetry_query_json(entry: &VehicleEntry) -> Value {
     let motion = rt.kinematics;
     let landing = rt.landing;
     let rates = rt.rates;
-    let count = (entry.vehicle.count as usize).min(N);
+    let count = (entry.vehicle.count as usize).min(entry.vehicle.roles.len());
     let has_motor = entry.vehicle.roles[..count].iter().any(|r| r[1] > 0.0);
 
     let (
@@ -225,8 +239,8 @@ pub fn advance_owner(entry: &mut VehicleEntry, tick: u32) {
         entry.runtime.handover_tick = 0;
         if let Some(p) = &mut entry.parts {
             p.config.owner = new_owner;
-            p.config.controls = [[0.0; 2]; N];
-            p.runtime.applied = [[0.0; 2]; N];
+            p.config.controls.fill([0.0; 2]);
+            p.runtime.applied.fill([0.0; 2]);
         }
         push_event(entry, event_kind::OWNER_CHANGED, new_owner, tick);
     }
@@ -291,22 +305,25 @@ pub fn cmd_toggle_part(
         return 1;
     }
     if wheel {
-        let count = (entry.vehicle.count as usize).min(N);
+        let count = entry.vehicle.count as usize;
         let Some(g) = &mut entry.ground else {
             return 1;
         };
+        g.config.ensure_len(count);
+        g.runtime.ensure_len(count);
         let Some(i) = g.config.ids[..count]
             .iter()
             .position(|&k| k == part_id && k != 0)
         else {
             return 1;
         };
-        let currently_active = (g.config.active & (1 << i)) != 0;
+        let currently_active = g.is_slot_active(i);
         if detach != currently_active {
             return 3;
         }
-        g.config.active ^= 1 << i;
+        g.set_slot_active(i, !detach, count);
         g.runtime.detached[i] = if detach { tick } else { 0 };
+        entry.runtime.ensure_len(count);
         entry.runtime.wheels[i] = [0.0; 4];
         push_event(
             entry,
@@ -323,18 +340,20 @@ pub fn cmd_toggle_part(
         let Some(p) = &mut entry.parts else {
             return 1;
         };
-        let count = (p.config.count as usize).min(N);
+        let count = p.config.count as usize;
+        p.config.ensure_len();
+        p.runtime.ensure_len(count);
         let Some(i) = p.config.ids[..count]
             .iter()
             .position(|&k| k == part_id && k != 0)
         else {
             return 1;
         };
-        let currently_active = (p.config.active & (1 << i)) != 0;
+        let currently_active = p.is_slot_active(i);
         if detach != currently_active {
             return 3;
         }
-        p.config.active ^= 1 << i;
+        p.set_slot_active(i, !detach, count);
         p.runtime.detached[i] = if detach { tick } else { 0 };
         p.config.controls[i] = [0.0; 2];
         p.runtime.applied[i] = [0.0; 2];
@@ -364,17 +383,19 @@ pub fn cmd_tune(
         return if part_id == 0 { 1 } else { 6 };
     }
     if wheel {
-        let count = (entry.vehicle.count as usize).min(N);
-        let Some(g) = &entry.ground else {
+        let count = entry.vehicle.count as usize;
+        entry.vehicle.ensure_len();
+        let Some(g) = &mut entry.ground else {
             return 1;
         };
+        g.config.ensure_len(count);
         let Some(i) = g.config.ids[..count]
             .iter()
             .position(|&k| k == part_id && k != 0)
         else {
             return 1;
         };
-        if (g.config.active & (1 << i)) == 0 {
+        if !g.is_slot_active(i) {
             return 3;
         }
         let valid = match field {
@@ -406,14 +427,15 @@ pub fn cmd_tune(
         let Some(p) = &mut entry.parts else {
             return 1;
         };
-        let count = (p.config.count as usize).min(N);
+        let count = p.config.count as usize;
+        p.config.ensure_len();
         let Some(i) = p.config.ids[..count]
             .iter()
             .position(|&k| k == part_id && k != 0)
         else {
             return 1;
         };
-        if (p.config.active & (1 << i)) == 0 {
+        if !p.is_slot_active(i) {
             return 3;
         }
         let kind = p.config.kind[i];
@@ -469,11 +491,12 @@ pub fn cmd_fleet(
         return 6;
     }
     // Preflight every target before mutating any vehicle.
+    let mut seen_targets = BTreeSet::new();
     for i in 0..count {
         let Some(id) = targets[i].as_deref() else {
             return 1;
         };
-        if id.is_empty() || targets[..i].iter().any(|prev| prev.as_deref() == Some(id)) {
+        if id.is_empty() || !seen_targets.insert(id) {
             return 1;
         }
         let Some(entry) = vehicles.get(id) else {

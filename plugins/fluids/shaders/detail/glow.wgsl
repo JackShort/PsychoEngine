@@ -20,15 +20,13 @@ fn cs_main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) la
         let soft = 0.12 * dot(size, size);
         let thickness = 0.5 * spec[80u * g.r + 13u].w;
         let own = bricks[4u * brick + 3u].y;
-        for (var j = 0u; j < 2u; j++) {
-            let i = lane + 256u * j;
-            if (i < m.x * m.y * m.z) {
-                let o = vec3f(vec3u(i % m.x, (i / m.x) % m.y, i / (m.x * m.y)));
-                let d = (o - k) * size;
-                let from0 = bricks[4u * (g.base + i) + 3u];
-                let r = length(d);
-                sum += from0.x * volume / (dot(d, d) + soft) * exp(-0.5 * thickness * r * (from0.y + own));
-            }
+        let total_bricks = m.x * m.y * m.z;
+        for (var i = lane; i < total_bricks; i += 256u) {
+            let o = vec3f(vec3u(i % m.x, (i / m.x) % m.y, i / (m.x * m.y)));
+            let d = (o - k) * size;
+            let from0 = bricks[4u * (g.base + i) + 3u];
+            let r = length(d);
+            sum += from0.x * volume / (dot(d, d) + soft) * exp(-0.5 * thickness * r * (from0.y + own));
         }
     }
     gathered[lane] = sum;
@@ -44,9 +42,10 @@ fn cs_main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) la
     let m = g.n / 8u;
     let columns = 256u / m.x;
     let own = bricks[4u * brick + 3u];
+    let glow_half = textureDimensions(glowOut).y / 2u;
     textureStore(
         glowOut,
-        vec2u((k.z % columns) * m.x + k.x, 16u * g.r + (k.z / columns) * m.y + k.y),
+        vec2u((k.z % columns) * m.x + k.x, glow_half * g.r + (k.z / columns) * m.y + k.y),
         vec4f(gathered[0], own.y, own.z, own.w),
     );
 }

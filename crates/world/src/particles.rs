@@ -8,6 +8,13 @@ pub const MAX_EMITTERS: usize = 128;
 pub const MAX_CAPACITY: u32 = 32768;
 pub const MAX_SOURCE: u32 = 8192;
 pub const MAX_TRAIL_SAMPLES: usize = 256;
+/// Particles in a scene that play a sheet. They are drawn sorted, in one GPU pass over all.
+pub const MAX_SHEET_PARTICLES: u32 = 4096;
+/// Metres. A sheet of a large explosion or a dust storm fills most of a view.
+pub const MAX_RADIUS: f32 = 200.;
+/// Births per second. A one-tick pulse at this rate throws 333 particles, and an emitter that
+/// never rests counts its births in 32 bits for over two days.
+pub const MAX_RATE: f32 = 20_000.;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +30,10 @@ fn is_local(space: &Space) -> bool {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
 }
 
 fn is_false(v: &bool) -> bool {
@@ -168,6 +179,125 @@ impl Default for SubEmitter {
     }
 }
 
+/// Frames of a film on one surface, played by every particle from its own birth.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Sheet {
+    /// Asset ID of the surface with the frames, in rows from the top left.
+    pub surface: String,
+    /// Frames across and down (1..=32).
+    pub columns: u32,
+    pub rows: u32,
+    /// Frames in use (0 = every cell).
+    pub frames: u32,
+    /// Seconds one run takes (0 = the particle's lifetime; 0..600).
+    pub seconds: f32,
+    /// How much the film slows down toward its end, as an exponent: 1 is even, 2 starts at twice
+    /// the pace and comes to rest (1..8). Not with `loop`.
+    pub ease: f32,
+    /// Start over at the end instead of holding the last frame.
+    #[serde(rename = "loop")]
+    pub looped: bool,
+    /// Begin each particle at a random frame.
+    pub random_start: bool,
+    /// Blend each frame into the next.
+    pub blend: bool,
+    /// Mirror a random half of the particles left to right.
+    pub mirror: bool,
+    /// Greatest random turn at birth, either way, in radians (0..π).
+    pub turn: f32,
+    /// Where on the frame the particle sits, from its lower edge (0) to its upper one (1).
+    pub foot: f32,
+    /// Metres over which the picture fades into geometry behind it (0 = by its size; 0..100).
+    pub soft: f32,
+    /// Shares of the lifetime spent fading in and out.
+    pub fade: [f32; 2],
+    /// Width of the first frame as a share of `radius`, and the exponent with which it grows to
+    /// all of it, for a film shot through a lens that pulls back. `[1, 1]` for any other.
+    pub zoom: [f32; 2],
+    /// Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from
+    /// the sky, metallic its heat and alpha how much it hides.
+    pub gas: bool,
+    /// With `gas`: the sun of the film stood to its right. The picture is mirrored to agree with
+    /// the scene's sun, so `mirror` has no effect.
+    pub sun_right: bool,
+    /// With `gas`: brightness of what is hot (0..1000).
+    pub fire: f32,
+    /// With `gas`: colour of what is hot, "#RRGGBB". The hottest parts turn white.
+    pub fire_color: String,
+}
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            surface: String::new(),
+            columns: 8,
+            rows: 8,
+            frames: 0,
+            seconds: 0.,
+            ease: 1.,
+            looped: false,
+            random_start: false,
+            blend: true,
+            mirror: false,
+            turn: 0.,
+            foot: 0.5,
+            soft: 0.,
+            fade: [0., 0.2],
+            zoom: [1., 1.],
+            gas: false,
+            sun_right: false,
+            fire: 5.,
+            fire_color: "#ff7e23".into(),
+        }
+    }
+}
+impl Sheet {
+    /// Frames in use, at least one.
+    pub fn frame_count(&self) -> u32 {
+        let cells = self.columns * self.rows;
+        if self.frames == 0 { cells } else { self.frames }
+    }
+    fn validate(&self) -> Result<()> {
+        let range = |v: f32, a: f32, b: f32| (a..=b).contains(&v);
+        if self.surface.is_empty() {
+            return Err("sheet.surface must name a surface asset that holds the frames".into());
+        }
+        if !(1..=32).contains(&self.columns)
+            || !(1..=32).contains(&self.rows)
+            || self.frames > self.columns * self.rows
+        {
+            return Err(format!(
+                "sheet requires columns and rows 1..32 and frames 0..columns × rows (got {} × {} and {})",
+                self.columns, self.rows, self.frames
+            ));
+        }
+        if !range(self.seconds, 0., 600.)
+            || !range(self.ease, 1., 8.)
+            || !range(self.turn, 0., std::f32::consts::PI)
+            || !range(self.foot, 0., 1.)
+            || !range(self.soft, 0., 100.)
+            || !self.fade.iter().all(|v| range(*v, 0., 1.))
+            || self.fade[0] + self.fade[1] > 1.
+        {
+            return Err(
+                "sheet requires seconds 0..600, ease 1..8, turn 0..π, foot 0..1, soft 0..100 and two fade shares that add up to 1 at most"
+                    .into(),
+            );
+        }
+        if !range(self.zoom[0], 0.01, 1.)
+            || !range(self.zoom[1], 0.05, 8.)
+            || !range(self.fire, 0., 1000.)
+            || !crate::valid_color(&self.fire_color)
+        {
+            return Err(
+                "sheet requires zoom [0.01..1, 0.05..8], fire 0..1000 and a #RRGGBB fireColor"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -183,11 +313,18 @@ pub struct Config {
     pub velocity: [f32; 3],
     pub spread: [f32; 3],
     pub volume: [f32; 3],
+    /// Speed at birth away from the emitter's upright axis, in m/s. Births then fill a disc of
+    /// `volume` evenly by direction, not a box, so that a burst leaves as a ring.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outward: f32,
     pub acceleration: [f32; 3],
     pub drag: f32,
     pub wind: f32,
     pub rain: f32,
     pub radius: [f32; 2],
+    /// How far a particle's size may lie from `radius`, either way, as a share of it (0..=0.95).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size_spread: f32,
     pub opacity: f32,
     pub spin: f32,
     pub aspect: f32,
@@ -196,6 +333,9 @@ pub struct Config {
     /// scene's sun, sky and lamps instead of its kind's own brightness.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scene_light: bool,
+    /// Play a film on every particle instead of the look of the emitter's kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Sheet>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub gpu_sim: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,16 +368,19 @@ impl Default for Config {
             velocity: [0., 2., 0.],
             spread: [0.6, 0.5, 0.6],
             volume: [0.; 3],
+            outward: 0.,
             acceleration: [0.; 3],
             drag: 0.,
             wind: 0.5,
             rain: 0.,
             radius: [0.04, 0.01],
+            size_spread: 0.,
             opacity: 0.9,
             spin: 0.3,
             aspect: 1.,
             collision: None,
             scene_light: false,
+            sheet: None,
             gpu_sim: false,
             turbulence: None,
             collide_scene: None,
@@ -288,20 +431,24 @@ impl Config {
         if !vec(self.velocity, -100., 100.)
             || !vec(self.spread, 0., 100.)
             || !vec(self.volume, 0., 200.)
+            || !range(self.outward, -200., 200.)
             || !vec(self.acceleration, -100., 100.)
             || !range(self.drag, 0., 20.)
             || !range(self.wind, -10., 10.)
             || !range(self.rain, 0., 1.)
         {
-            return Err("Check emitter volume, force or environmental response".into());
+            return Err("Check emitter volume, outward speed, force or environmental response".into());
         }
-        if !self.radius.iter().all(|n| range(*n, 0., 12.))
+        if !self.radius.iter().all(|n| range(*n, 0., MAX_RADIUS))
             || self.radius == [0., 0.]
+            || !range(self.size_spread, 0., 0.95)
             || !range(self.opacity, 0., 1.)
             || !range(self.spin, -100., 100.)
             || !range(self.aspect, 0.02, 4.)
         {
-            return Err("Check start/end radius, opacity, spin or aspect".into());
+            return Err(format!(
+                "Emitter requires a start or end radius above 0 and up to {MAX_RADIUS} m, sizeSpread 0..0.95, opacity 0..1, spin -100..100 and aspect 0.02..4"
+            ));
         }
         if let Some(c) = &self.collision {
             if !range(c.restitution, 0., 1.)
@@ -355,6 +502,12 @@ impl Config {
                 );
             }
         }
+        if let Some(sheet) = &self.sheet {
+            sheet.validate()?;
+            if self.ribbon.as_ref().is_some_and(|r| r.enabled) {
+                return Err("An emitter draws a sheet or a ribbon, not both".into());
+            }
+        }
         if let Some(r) = &self.ribbon
             && (!range(r.width, 0., 4.)
                 || !(1..=16).contains(&r.segments)
@@ -397,7 +550,7 @@ impl Config {
                 (s * rate).floor() as u32 + 1
             }
         };
-        let admitted = |n: u32| n / period * slots + ((n % period) * slots).div_ceil(period);
+        let admitted = |n: u32| admitted(n, slots, period);
         let births = ticks(age);
         let expired = ticks(age - f64::from(self.lifetime));
         let first = admitted(expired);
@@ -427,6 +580,11 @@ pub struct Window {
     pub dropped: u32,
     pub phase: f32,
 }
+/// How many of the first `n` births get one of the `slots` that `period` births share.
+fn admitted(n: u32, slots: u32, period: u32) -> u32 {
+    let rest = u64::from(n % period) * u64::from(slots);
+    n / period * slots + rest.div_ceil(u64::from(period)) as u32
+}
 impl Window {
     /// Live births `first..end`, thinned evenly over `period` once they exceed `capacity`.
     /// `period` is the one held since demand last did.
@@ -438,7 +596,7 @@ impl Window {
             period.max(requested).max(1)
         };
         let slots = capacity.min(period).max(1);
-        let admitted = |n: u32| n / period * slots + ((n % period) * slots).div_ceil(period);
+        let admitted = |n: u32| admitted(n, slots, period);
         let (first, admitted) = (admitted(first), admitted(end));
         Self {
             period,
@@ -492,6 +650,25 @@ pub fn trail_seconds(tick: u32, alpha: f32) -> f64 {
     }
 }
 
+/// How much larger and faster than authored an emitter's particles are, fixed at their birth.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Scale {
+    /// Multiplies the radius and the spawn volume.
+    pub size: f32,
+    /// Multiplies the launch velocity and its spread.
+    pub speed: f32,
+}
+impl Default for Scale {
+    fn default() -> Self {
+        Self { size: 1., speed: 1. }
+    }
+}
+impl Scale {
+    fn is_authored(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One deterministic fixed-tick sample of a world-space emitter's transform,
 /// cumulative birth count and appearance.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -503,6 +680,9 @@ pub struct TrailSample {
     pub births: u32,
     pub color: [f32; 3],
     pub opacity: f32,
+    /// Of the births since the sample before.
+    #[serde(default, skip_serializing_if = "Scale::is_authored")]
+    pub scale: Scale,
 }
 
 /// Bounded deterministic emission history stored per `space: "world"` emitter
@@ -516,6 +696,8 @@ pub struct EmitterTrail {
     pub last_tick: u32,
     pub last_rate: f32,
     pub last_visible: bool,
+    #[serde(default, skip_serializing_if = "Scale::is_authored")]
+    pub last_scale: Scale,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub admit_period: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -534,6 +716,7 @@ pub struct BirthSample {
     pub rotation: [f32; 4],
     pub color: [f32; 3],
     pub opacity: f32,
+    pub scale: Scale,
 }
 
 impl EmitterTrail {
@@ -546,13 +729,14 @@ impl EmitterTrail {
         prev_position: [f32; 3],
         prev_rotation: [f32; 4],
         rate: f32,
+        scale: Scale,
         color: [f32; 3],
         opacity: f32,
         visible: bool,
         config: &Config,
     ) {
         let effective_rate = if visible && rate.is_finite() {
-            rate.clamp(0., 500.)
+            rate.clamp(0., MAX_RATE)
         } else {
             0.
         };
@@ -593,6 +777,7 @@ impl EmitterTrail {
                     births: 0,
                     color,
                     opacity,
+                    scale,
                 });
                 return;
             }
@@ -608,6 +793,7 @@ impl EmitterTrail {
                 births: self.total_births,
                 color,
                 opacity,
+                scale,
             });
         }
 
@@ -629,6 +815,7 @@ impl EmitterTrail {
                     births: prev_births,
                     color,
                     opacity,
+                    scale,
                 });
             }
         }
@@ -648,6 +835,7 @@ impl EmitterTrail {
                     births,
                     color,
                     opacity,
+                    scale,
                 });
                 self.total_births = births;
             }
@@ -687,6 +875,7 @@ impl EmitterTrail {
             births: self.total_births,
             color,
             opacity,
+            scale,
         };
 
         let lifetime_ticks = (f64::from(config.lifetime) * f64::from(crate::HZ)).ceil() as u32;
@@ -694,7 +883,9 @@ impl EmitterTrail {
             .div_ceil((MAX_TRAIL_SAMPLES - 4) as u32)
             .max(1);
         let rate_changed = pulse
-            || (effective_rate - self.last_rate).abs() > 1e-3 || visible != self.last_visible;
+            || (effective_rate - self.last_rate).abs() > 1e-3
+            || visible != self.last_visible
+            || scale != self.last_scale;
 
         let len = self.samples.len();
         let zero_birth_tail = len >= 2
@@ -732,10 +923,11 @@ impl EmitterTrail {
         }
 
         // Losslessly prune samples whose successor is strictly older than `lifetime + 2 ticks`.
-        let cutoff_tick = tick.saturating_sub(lifetime_ticks.saturating_add(2));
+        // Until then all of them count, a burst on the first tick included.
+        let cutoff_tick = tick.checked_sub(lifetime_ticks.saturating_add(2));
         let mut drop_prefix = 0usize;
         while drop_prefix + 1 < self.samples.len()
-            && self.samples[drop_prefix + 1].tick <= cutoff_tick
+            && cutoff_tick.is_some_and(|cutoff| self.samples[drop_prefix + 1].tick <= cutoff)
         {
             drop_prefix += 1;
         }
@@ -794,6 +986,7 @@ impl EmitterTrail {
         self.last_tick = tick;
         self.last_rate = effective_rate;
         self.last_visible = visible;
+        self.last_scale = scale;
         self.held = config.burst > 0 && !visible && rate > 0.;
     }
 
@@ -912,6 +1105,7 @@ impl EmitterTrail {
             rotation,
             color,
             opacity,
+            scale: s1.scale,
         })
     }
 }
@@ -928,6 +1122,8 @@ struct RateStep {
     rate: f64,
     /// Births at `from` itself, already part of `births`.
     burst: u32,
+    #[serde(default, skip_serializing_if = "Scale::is_authored")]
+    scale: Scale,
 }
 
 /// Evenly spaced births `first..first + count`, the first one at tick `at`.
@@ -938,6 +1134,7 @@ pub struct BirthRun {
     pub at: f64,
     /// Ticks between births, 0 for a burst.
     pub every: f64,
+    pub scale: Scale,
 }
 
 /// Births of one local emitter whose rate has changed. A steady emitter needs none, because
@@ -982,6 +1179,7 @@ impl RateLog {
                 births: 1. + f64::from(c.burst),
                 rate: f64::from(rate) / f64::from(crate::HZ),
                 burst: c.burst,
+                scale: Scale::default(),
             });
             if demand > c.capacity {
                 log.period = demand;
@@ -994,21 +1192,22 @@ impl RateLog {
                 births: 0.5,
                 rate: 0.,
                 burst: 0,
+                scale: Scale::default(),
             });
         }
         log
     }
-    /// The emitter ran at `rate` during `tick`.
-    fn record(&mut self, tick: u32, rate: f32, c: &Config) {
+    /// The emitter ran at `rate` and `scale` during `tick`.
+    fn record(&mut self, tick: u32, rate: f32, scale: Scale, c: &Config) {
         let hz = f64::from(crate::HZ);
         let rate = f64::from(rate) / hz;
         let now = f64::from(tick);
-        if let Some(last) = self.steps.last_mut().filter(|s| s.rate != rate) {
+        if let Some(last) = (self.steps.last_mut()).filter(|s| s.rate != rate || rate > 0. && s.scale != scale) {
             // The first step waits for `start`, so it can lie ahead of this tick.
             if last.from >= now - 1. {
                 let burst = if rate > 0. { c.burst } else { 0 };
                 last.births += f64::from(burst) - f64::from(last.burst);
-                (last.rate, last.burst) = (rate, burst);
+                (last.rate, last.burst, last.scale) = (rate, burst, scale);
             } else {
                 let burst = if last.rate == 0. { c.burst } else { 0 };
                 let births = last.births + (now - 1. - last.from) * last.rate + f64::from(burst);
@@ -1017,6 +1216,7 @@ impl RateLog {
                     births,
                     rate,
                     burst,
+                    scale,
                 });
             }
         }
@@ -1073,6 +1273,7 @@ impl RateLog {
             births: f64::from(self.base) + 0.5,
             rate: 0.,
             burst: 0,
+            scale: Scale::default(),
         });
     }
     /// Births up to and including tick `at`.
@@ -1097,6 +1298,7 @@ impl RateLog {
                 count: at_once.1 - at_once.0,
                 at: s.from,
                 every: 0.,
+                scale: s.scale,
             });
             let (from, to) = ((start + s.burst).max(first), to.min(end));
             let steady = (from < to && s.rate > 0.).then(|| BirthRun {
@@ -1104,6 +1306,7 @@ impl RateLog {
                 count: to - from,
                 at: s.from + (f64::from(from) + 1. - s.births) / s.rate,
                 every: s.rate.recip(),
+                scale: s.scale,
             });
             burst.into_iter().chain(steady)
         })
@@ -1153,6 +1356,7 @@ impl Ledger {
         id: &str,
         tick: u32,
         rate: Option<f32>,
+        scale: Scale,
         authored: f32,
         c: &Config,
     ) {
@@ -1162,7 +1366,7 @@ impl Ledger {
             self.entries.remove(id);
         }
         if !self.entries.contains_key(id) {
-            if rate == Some(authored) && c.burst == 0 {
+            if rate == Some(authored) && scale.is_authored() && c.burst == 0 {
                 return;
             }
             // An actor waiting in its pool has not started.
@@ -1191,7 +1395,7 @@ impl Ledger {
         };
         match rate {
             Some(rate) => {
-                log.record(tick, rate, c);
+                log.record(tick, rate, scale, c);
                 entry.gone = false;
             }
             None if !entry.gone => {
@@ -1294,8 +1498,8 @@ mod tests {
     use super::*;
     #[test]
     fn admission_is_bounded_and_reversible() {
-        for rate in [0., 0.3, 1., 6.78, 43., 100., 499.99, 500.] {
-            for capacity in [1, 7, 43, 64, 213, 8192] {
+        for rate in [0., 0.3, 1., 6.78, 43., 100., 499.99, 500., 7919., MAX_RATE] {
+            for capacity in [1, 7, 43, 64, 213, 8192, MAX_CAPACITY] {
                 for lifetime in [0.01, 0.3, 1., 3., 30.] {
                     let c = Config {
                         lifetime,
@@ -1310,8 +1514,11 @@ mod tests {
                             "{c:?} {w:?} {t}"
                         );
                         assert_eq!(w.dropped + w.admitted, w.births);
-                        let ord =
-                            |n: u32| n / w.slots * w.period + (n % w.slots) * w.period / w.slots;
+                        // As `emit_particles` in `emission.wgsl` finds it, in 32 bits.
+                        let ord = |n: u32| {
+                            let (k, whole, rest) = (n % w.slots, w.period / w.slots, w.period % w.slots);
+                            n / w.slots * w.period + k * whole + k * rest / w.slots
+                        };
                         if w.active > 0 {
                             assert!(ord(w.first) >= w.births - w.requested);
                             assert!(ord(w.admitted - 1) < w.births);
@@ -1525,7 +1732,7 @@ mod tests {
             ..Default::default()
         };
         let mut trail = EmitterTrail::default();
-        trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &long_cfg);
+        trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., Scale::default(), [1., 1., 1.], 1., true, &long_cfg);
         for t in 1..=3000u32 {
             let rate = match t % 3 {
                 0 => 0.0,
@@ -1534,7 +1741,7 @@ mod tests {
             };
             let prev_x = (t - 1) as f32 * 0.1;
             let x = t as f32 * 0.1;
-            trail.record(t, [x, 0., 0.], [0., 0., 0., 1.], [prev_x, 0., 0.], [0., 0., 0., 1.], rate, [1., 1., 1.], 1., true, &long_cfg);
+            trail.record(t, [x, 0., 0.], [0., 0., 0., 1.], [prev_x, 0., 0.], [0., 0., 0., 1.], rate, Scale::default(), [1., 1., 1.], 1., true, &long_cfg);
             assert!(trail.samples.len() <= MAX_TRAIL_SAMPLES, "tick {t} exceeded MAX_TRAIL_SAMPLES: {}", trail.samples.len());
             let w = trail.window(trail_seconds(t, 1.0), &long_cfg);
             assert!(w.active <= long_cfg.capacity, "tick {t} exceeded capacity: {} > {}", w.active, long_cfg.capacity);
@@ -1548,12 +1755,12 @@ mod tests {
             ..Default::default()
         };
         let mut snap_trail = EmitterTrail::default();
-        snap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+        snap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 60., Scale::default(), [1., 1., 1.], 1., true, &snap_cfg);
         for t in 1..=5u32 {
-            snap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+            snap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 60., Scale::default(), [1., 1., 1.], 1., true, &snap_cfg);
         }
         // Tick 6 snaps directly to x = 500 (prev_position is also 500 because Arcade updates `previous` on snap).
-        snap_trail.record(6, [500., 0., 0.], [0., 0., 0., 1.], [500., 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+        snap_trail.record(6, [500., 0., 0.], [0., 0., 0., 1.], [500., 0., 0.], [0., 0., 0., 1.], 60., Scale::default(), [1., 1., 1.], 1., true, &snap_cfg);
         let live_snap = collect_live(&snap_trail, trail_seconds(6, 1.0), &snap_cfg);
         assert_eq!(live_snap.len(), 6);
         for &(b, s) in &live_snap {
@@ -1568,9 +1775,9 @@ mod tests {
             ..Default::default()
         };
         let mut cap_trail = EmitterTrail::default();
-        cap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &cap_cfg);
+        cap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., Scale::default(), [1., 1., 1.], 1., true, &cap_cfg);
         for t in 1..=120u32 {
-            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &cap_cfg);
+            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 100., Scale::default(), [1., 1., 1.], 1., true, &cap_cfg);
         }
         let pre_cut: std::collections::BTreeSet<u32> = collect_live(&cap_trail, trail_seconds(120, 1.0), &cap_cfg)
             .into_iter()
@@ -1578,7 +1785,7 @@ mod tests {
             .collect();
         assert_eq!(pre_cut.len(), 64);
         for t in 121..=200u32 {
-            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 0., [1., 1., 1.], 1., true, &cap_cfg);
+            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 0., Scale::default(), [1., 1., 1.], 1., true, &cap_cfg);
             let cur: std::collections::BTreeSet<u32> = collect_live(&cap_trail, trail_seconds(t, 1.0), &cap_cfg)
                 .into_iter()
                 .map(|(b, _)| b)
@@ -1750,7 +1957,7 @@ mod tests {
         for (rate, start) in [(7.3f32, 0.), (60., 0.4), (490., 0.)] {
             let c = Config { start, lifetime: 1.3, capacity: 100, ..Default::default() };
             let mut log = RateLog::steady(rate, 90, &c);
-            log.record(90, 0., &c);
+            log.record(90, 0., Scale::default(), &c);
             for tick in [40., 63.25, 89.] {
                 let (steady, logged) = (c.window(rate, (tick + 1.) / 60.), log.window(tick, &c));
                 assert_eq!((logged.births, logged.requested), (steady.births, steady.requested), "{rate} {tick}");
@@ -1764,7 +1971,7 @@ mod tests {
         let mut total = 0.5;
         for tick in 1..=3000u32 {
             let rate = (tick % 7) as f32 * 60.;
-            log.record(tick, rate, &c);
+            log.record(tick, rate, Scale::default(), &c);
             total += f64::from(tick % 7);
             assert!(log.steps.len() <= MAX_RATE_STEPS);
             assert_eq!(log.count(f64::from(tick)), total as u32, "tick {tick}");
@@ -1845,10 +2052,10 @@ mod tests {
         let o = [0.; 3];
         for tick in 0..=3000u32 {
             let rate = if tick % 2 == 1 { 60. } else { 0. };
-            trail.record(tick, o, [0., 0., 0., 1.], o, [0., 0., 0., 1.], rate, o, 1., true, &c);
+            trail.record(tick, o, [0., 0., 0., 1.], o, [0., 0., 0., 1.], rate, Scale::default(), o, 1., true, &c);
             assert!(trail.samples.len() <= MAX_TRAIL_SAMPLES);
             if tick > 0 {
-                log.record(tick, rate, &c);
+                log.record(tick, rate, Scale::default(), &c);
                 let all: Vec<_> = log.runs(0, u32::MAX >> 1).collect();
                 assert!(all.len() <= MAX_RATE_STEPS && all.windows(2).all(|r| r[0].first + r[0].count == r[1].first));
             }
@@ -1861,5 +2068,101 @@ mod tests {
         assert_eq!(c.window(0., 1.).births, 0);
         assert!(Config { burst: 41, ..c.clone() }.validate().unwrap_err().contains("burst must be 0..capacity"));
         assert!(!json!(Config::default()).to_string().contains("burst"));
+
+        // 10. Size and speed belong to the births after a change. When and how many are born, and
+        // the state of a game that leaves them alone, stay as they were.
+        let big = Scale { size: 4., speed: 2. };
+        for space in [Space::World, Space::Local] {
+            let c = Config { space, burst: 8, lifetime: 1., capacity: 200, ..Default::default() };
+            let emitter = json!({"kind":"dust","rate":0.0,"color":"#ff8844","simulation":c});
+            let rules = "return {step(f){const t=f.tick;return {actors:{mover:{emitter:{rate:t<10?0:60 EDIT}}}}}}";
+            let play = |edit: &str| {
+                let mut run = world_trail_run(&rules.replace("EDIT", edit), emitter.clone(), vec![]);
+                run.advance(40).unwrap();
+                run
+            };
+            let (plain, scaled) = (play(""), play(",size:t<30?1:4,speed:t<30?1:2"));
+            assert_eq!(births(&plain, 40. / 60., &c), births(&scaled, 40. / 60., &c));
+            let of = |run: &crate::Run| -> Vec<Scale> {
+                let game = run.state.play.as_ref().unwrap();
+                let end = births(run, 40. / 60., &c);
+                match space {
+                    Space::Local => (game.emission.rates("mover").unwrap().runs(0, end))
+                        .flat_map(|r| vec![r.scale; r.count as usize])
+                        .collect(),
+                    Space::World => (0..end)
+                        .map(|n| game.emitter_trail("mover").unwrap().evaluate_birth(n, 40. / 60., &c).unwrap().scale)
+                        .collect(),
+                }
+            };
+            let (all, late) = (of(&scaled), of(&scaled).iter().filter(|s| **s == big).count());
+            assert!(late == 11 && all[all.len() - 11..].iter().all(|s| *s == big), "{space:?} {all:?}");
+            assert!(of(&plain).iter().all(Scale::is_authored));
+            assert_eq!(plain.state.digest(), play(",size:1,speed:1").state.digest());
+            assert!(!json!(plain.state).to_string().contains("\"speed\":1"));
+            // A pulse and its size may start in one tick.
+            let pulse = play(",size:t<10?1:4,speed:t<10?1:2");
+            assert!(of(&pulse).iter().all(|s| *s == big), "{space:?}");
+        }
+        let mut e = crate::illumination::Emission { color: "#ffffff".into(), rate: 1., size: 1., speed: 1. };
+        for bad in [json!({"size":0}), json!({"size":101}), json!({"speed":-1})] {
+            assert!(e.edit(serde_json::from_value(bad).unwrap()).is_err());
+        }
+    }
+
+    /// An emitter in the world that starts a pulse with the scene keeps its burst for a lifetime.
+    #[test]
+    fn a_burst_on_the_first_tick_lives_its_lifetime() {
+        let c = Config { space: Space::World, capacity: 64, burst: 40, lifetime: 1., ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let still = ([0.; 3], [0., 0., 0., 1.]);
+        for tick in 0..=70 {
+            trail.record(
+                tick, still.0, still.1, still.0, still.1, 0.5, Scale::default(), [1.; 3], 1., true, &c,
+            );
+            let live = trail.window(f64::from(tick) / f64::from(crate::HZ), &c).active;
+            let expected = if (1..60).contains(&tick) { 40..=41 } else { 0..=1 };
+            assert!(tick == 60 || expected.contains(&live), "{live} live at tick {tick}");
+        }
+    }
+
+    #[test]
+    fn a_sheet_is_checked_and_left_out_when_absent() {
+        let sheet = Sheet { surface: "film".into(), ..Default::default() };
+        let with = |edit: &dyn Fn(&mut Sheet)| {
+            let mut s = sheet.clone();
+            edit(&mut s);
+            Config { sheet: Some(s), radius: [20., 34.], ..Default::default() }.validate()
+        };
+        with(&|_| ()).unwrap();
+        with(&|s| s.frames = 64).unwrap();
+        with(&|s| s.zoom = [0.36, 0.42]).unwrap();
+        assert_eq!((sheet.frame_count(), Sheet { frames: 9, ..sheet.clone() }.frame_count()), (64, 9));
+        let wrong: [&dyn Fn(&mut Sheet); 11] = [
+            &|s| s.surface.clear(),
+            &|s| s.columns = 0,
+            &|s| s.rows = 33,
+            &|s| s.frames = 65,
+            &|s| s.seconds = -1.,
+            &|s| s.ease = 0.5,
+            &|s| s.turn = 4.,
+            &|s| s.foot = f32::NAN,
+            &|s| s.fade = [0.6, 0.5],
+            &|s| s.zoom = [0., 1.],
+            &|s| s.fire_color = "orange".into(),
+        ];
+        for (i, edit) in wrong.iter().enumerate() {
+            assert!(with(edit).is_err(), "case {i}");
+        }
+        let both = Config { sheet: Some(sheet), ribbon: Some(Ribbon::default()), ..Default::default() };
+        assert!(both.validate().is_err());
+        assert!(Config { size_spread: 1., ..Default::default() }.validate().is_err());
+        assert!(Config { outward: 60., ..Default::default() }.validate().is_ok());
+        assert!(Config { outward: 201., ..Default::default() }.validate().is_err());
+        // Emitters without the new settings are stored as before.
+        let text = serde_json::to_string(&Config::default()).unwrap();
+        assert!(["sheet", "sizeSpread", "outward"].iter().all(|k| !text.contains(k)), "{text}");
+        let read: Config = serde_json::from_str(r#"{"sheet":{"surface":"film","loop":true,"sunRight":true}}"#).unwrap();
+        assert!(read.sheet.is_some_and(|s| s.looped && s.sun_right && s.columns == 8));
     }
 }

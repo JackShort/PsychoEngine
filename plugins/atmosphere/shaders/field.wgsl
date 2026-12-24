@@ -55,20 +55,21 @@ fn wave3(x: vec3f) -> vec3f {
 }
 
 fn fieldAt(p: vec3f) -> WeatherCell {
+    let reg_base = regionOffset();
     var cell: WeatherCell;
-    cell.precip = storm[20].xyz;
-    cell.sizes = storm[22];
-    cell.speed = storm[23];
-    cell.response = storm[24].xyz;
-    cell.extinction = storm[21].y;
-    var mean = storm[16];
-    var gust = storm[17];
-    var span = storm[18].x;
-    var seed = select(storm[1].w, storm[14].w, (u32(storm[12].z) & 1536u) != 0u);
-    var flow = velocityField(12u, p);
-    let count = min(8u, u32(storm[2].x));
+    cell.precip = storm[reg_base + 8u].xyz;
+    cell.sizes = storm[reg_base + 10u];
+    cell.speed = storm[reg_base + 11u];
+    cell.response = storm[reg_base + 12u].xyz;
+    cell.extinction = storm[reg_base + 9u].y;
+    var mean = storm[reg_base + 4u];
+    var gust = storm[reg_base + 5u];
+    var span = storm[reg_base + 6u].x;
+    var seed = select(storm[1].w, storm[reg_base + 2u].w, (u32(storm[reg_base].z) & 1536u) != 0u);
+    var flow = velocityField(reg_base, p);
+    let count = u32(storm[2].x);
     for (var i = 0u; i < count; i++) {
-        let k = 25u + i * 13u;
+        let k = reg_base + 13u + i * 13u;
         let a = inward(k, p);
         if (a > 0.0) {
             let m = u32(storm[k].z);

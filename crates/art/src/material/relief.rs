@@ -44,14 +44,13 @@ pub fn texel(occlusion: f32, mask: f32, height: f32, direction: [f32; 2], streng
     )
 }
 
-/// Steps of a second layer's edge settings in the link word.
+/// Steps of a second layer's edge settings in the link entry.
 pub const EDGE_STEPS: f32 = 15.;
+/// `u32` words packed per material layer in the GPU relief link table.
+pub const LINK_WORDS_PER_LAYER: usize = 2;
+/// Bit 31 of word 1 marks a skin wrinkle-map link entry (stretched/compressed).
+const SKIN_LINK_FLAG: u32 = 1 << 31;
 
-/// The word the player keeps for a material slot: the relief slot plus one
-/// in the low byte, zero for none, the height range in quarter millimetres
-/// in the next byte, the second layer's slot plus one in the third, and its
-/// edge's height and sharpness in the top two nibbles. Match `relief_link`
-/// in main.wgsl.
 /// Skin's own pair, in the colour's third channel and the response's
 /// fourth: how far light scatters under the texel as a share of the
 /// family's distance, stored as its square root like occlusion, and the
@@ -70,38 +69,71 @@ pub fn regions(color: &mut [u8; 4], response: &mut [u8; 4], r: [f32; 4]) {
     (color[3], response[2]) = (byte(r[2]), byte(r[3]));
 }
 
-/// Skin draws with neither height nor a second layer, so its wrinkle maps,
-/// stretched and compressed, take those two bytes of its word, each a slot
-/// plus one, zero for none.
-pub fn link(layer: &Layer) -> u32 {
-    let Some(slot) = layer.relief else { return 0 };
+/// Two `u32` link words the player keeps for a material slot. Match
+/// `relief_link` in `main.wgsl`, `custom_gbuf.wgsl`, and `material_virtual.wgsl`:
+///
+/// - Word 0: low 16 bits = `(relief_slot + 1)` (`0` if none), high 16 bits =
+///   `(second_layer_or_compressed + 1)` (`0` if none), supporting up to 65,534
+///   material slots without 8-bit truncation.
+/// - Word 1 (non-skin): low 8 bits = `height_steps (0..=255)`, bits `8..11` =
+///   `edge_height (0..=15)`, bits `12..15` = `edge_sharpness (0..=15)`.
+/// - Word 1 (skin, `stretched.is_some() || compressed.is_some()`): low 16 bits
+///   = `(stretched + 1)` (`0` if none), bit 31 = `1`.
+pub fn link(layer: &Layer) -> [u32; 2] {
+    let Some(slot) = layer.relief else { return [0, 0] };
+    let one = |s: Option<u32>| s.map_or(0, |s| (s + 1).min(0xffff));
+    let relief = (slot + 1).min(0xffff);
     if layer.stretched.is_some() || layer.compressed.is_some() {
-        let one = |s: Option<u32>| s.map_or(0, |s| (s + 1).min(255));
-        return (slot + 1).min(255) | one(layer.stretched) << 8 | one(layer.compressed) << 16;
+        return [
+            relief | (one(layer.compressed) << 16),
+            one(layer.stretched) | SKIN_LINK_FLAG,
+        ];
     }
     let steps = layer.height.map_or(0, |h| (h / HEIGHT_STEP_M).round().clamp(0., 255.) as u32);
     let nibble = |v: f32| (v.clamp(0., 1.) * EDGE_STEPS).round() as u32;
-    let second = layer.layer.map_or(0, |l| {
+    let (second_hi, edge_bits) = layer.layer.map_or((0, 0), |l| {
         let [height, sharpness] = layer.layer_edge.unwrap_or([0., 0.5]);
-        (l + 1).min(255) << 16 | nibble(height) << 24 | nibble(sharpness) << 28
+        ((l + 1).min(0xffff) << 16, (nibble(height) << 8) | (nibble(sharpness) << 12))
     });
-    (slot + 1).min(255) | steps << 8 | second
+    [relief | second_hi, steps | edge_bits]
 }
 
-/// Decodes the relief map slot from a packed link word (inverse of [`link`]).
-pub fn relief_slot(word: u32) -> Option<u32> {
-    (word & 255).checked_sub(1)
+/// Decodes the relief map slot from a packed link entry (inverse of [`link`]).
+pub fn relief_slot(words: [u32; 2]) -> Option<u32> {
+    (words[0] & 0xffff).checked_sub(1)
 }
 
-/// Decodes the secondary material layer slot from a non-skin packed link word.
-/// Matches `(relief_link(slot) >> 16u) & 255u` in `main.wgsl` and `material_virtual.wgsl`.
-pub fn second_layer(word: u32) -> Option<u32> {
-    ((word >> 16) & 255).checked_sub(1)
+/// Decodes the secondary material layer slot from a non-skin packed link entry.
+/// Matches `relief_link(slot)` decoding in `main.wgsl` and `material_virtual.wgsl`.
+pub fn second_layer(words: [u32; 2]) -> Option<u32> {
+    if words[1] & SKIN_LINK_FLAG != 0 {
+        return None;
+    }
+    (words[0] >> 16).checked_sub(1)
 }
 
-/// Decodes the relief height range in metres from a non-skin packed link word.
-pub fn height_meters(word: u32) -> f32 {
-    ((word >> 8) & 255) as f32 * HEIGHT_STEP_M
+/// Decodes the relief height range in metres from a non-skin packed link entry.
+pub fn height_meters(words: [u32; 2]) -> f32 {
+    if words[1] & SKIN_LINK_FLAG != 0 {
+        return 0.0;
+    }
+    (words[1] & 255) as f32 * HEIGHT_STEP_M
+}
+
+/// Decodes the stretched skin wrinkle map slot from a skin packed link entry.
+pub fn stretched_slot(words: [u32; 2]) -> Option<u32> {
+    if words[1] & SKIN_LINK_FLAG == 0 {
+        return None;
+    }
+    (words[1] & 0xffff).checked_sub(1)
+}
+
+/// Decodes the compressed skin wrinkle map slot from a skin packed link entry.
+pub fn compressed_slot(words: [u32; 2]) -> Option<u32> {
+    if words[1] & SKIN_LINK_FLAG == 0 {
+        return None;
+    }
+    (words[0] >> 16).checked_sub(1)
 }
 
 /// Height-contrast blend weight matching `BlendMaskMode::Height` in `main.wgsl`:
@@ -133,10 +165,10 @@ mod tests {
     #[test]
     fn the_link_word_holds_the_slot_and_height_in_quarter_millimetres() {
         let layer = |relief, height| Layer { relief, height, ..Default::default() };
-        assert_eq!(link(&layer(None, Some(0.01))), 0);
-        assert_eq!(link(&layer(Some(4), None)), 5);
-        assert_eq!(link(&layer(Some(4), Some(0.012))), 5 | 48 << 8);
-        assert_eq!(link(&layer(Some(127), Some(1.))) >> 8, 255);
+        assert_eq!(link(&layer(None, Some(0.01))), [0, 0]);
+        assert_eq!(link(&layer(Some(4), None)), [5, 0]);
+        assert_eq!(link(&layer(Some(4), Some(0.012))), [5, 48]);
+        assert_eq!(link(&layer(Some(127), Some(1.)))[1] & 255, 255);
         // Skin's pair: scattering as a square root, like occlusion.
         assert_eq!(skin(0.25, 0.5), (128, 128));
         assert_eq!(skin(2., -1.), (255, 0));
@@ -145,20 +177,20 @@ mod tests {
     fn the_link_word_holds_a_second_layer_and_its_edge() {
         let base = Layer { relief: Some(4), height: Some(0.012), ..Default::default() };
         let second = Layer { layer: Some(9), layer_edge: Some([0.6, 1.]), ..base.clone() };
-        assert_eq!(link(&second), 5 | 48 << 8 | 10 << 16 | 9 << 24 | 15 << 28);
+        assert_eq!(link(&second), [5 | (10 << 16), 48 | (9 << 8) | (15 << 12)]);
         // No relief map, no mask, so no second layer.
-        assert_eq!(link(&Layer { relief: None, ..second.clone() }), 0);
+        assert_eq!(link(&Layer { relief: None, ..second.clone() }), [0, 0]);
         // Without its edge the layer follows the mask alone, half sharp.
-        assert_eq!(link(&Layer { layer_edge: None, ..second }) >> 24, 8 << 4);
+        assert_eq!(link(&Layer { layer_edge: None, ..second })[1] >> 8, 8 << 4);
     }
     #[test]
     fn skin_holds_wrinkle_maps_in_its_word_and_regions_in_free_channels() {
         let skin = Layer { relief: Some(4), stretched: Some(6), ..Default::default() };
-        assert_eq!(link(&skin), 5 | 7 << 8);
-        assert_eq!(link(&Layer { compressed: Some(9), ..skin.clone() }), 5 | 7 << 8 | 10 << 16);
-        assert_eq!(link(&Layer { stretched: None, compressed: Some(9), ..skin.clone() }), 5 | 10 << 16);
+        assert_eq!(link(&skin), [5, 7 | SKIN_LINK_FLAG]);
+        assert_eq!(link(&Layer { compressed: Some(9), ..skin.clone() }), [5 | (10 << 16), 7 | SKIN_LINK_FLAG]);
+        assert_eq!(link(&Layer { stretched: None, compressed: Some(9), ..skin.clone() }), [5 | (10 << 16), SKIN_LINK_FLAG]);
         // Without a relief map there are no regions to lay them in.
-        assert_eq!(link(&Layer { relief: None, ..skin }), 0);
+        assert_eq!(link(&Layer { relief: None, ..skin }), [0, 0]);
         let (mut color, mut response) = texel(1., 0., 1., [0., 0.], 0.);
         regions(&mut color, &mut response, [0.25, 1., 0.5, 2.]);
         assert_eq!((color, response), ([128, 255, 255, 128], [255, 128, 255, 255]));
@@ -172,13 +204,41 @@ mod tests {
             layer_edge: Some([0.5, 0.75]),
             ..Default::default()
         };
-        let word = link(&l);
-        assert_eq!(relief_slot(word), Some(4));
-        assert_eq!(second_layer(word), Some(11));
-        assert!((height_meters(word) - 0.015).abs() < 1e-6);
-        assert_eq!(relief_slot(0), None);
-        assert_eq!(second_layer(0), None);
-        assert_eq!(height_meters(0), 0.0);
+        let words = link(&l);
+        assert_eq!(relief_slot(words), Some(4));
+        assert_eq!(second_layer(words), Some(11));
+        assert!((height_meters(words) - 0.015).abs() < 1e-6);
+        assert_eq!(stretched_slot(words), None);
+        assert_eq!(compressed_slot(words), None);
+        assert_eq!(relief_slot([0, 0]), None);
+        assert_eq!(second_layer([0, 0]), None);
+        assert_eq!(height_meters([0, 0]), 0.0);
+
+        // 16-bit slot indices above 255 round-trip without 8-bit truncation.
+        let high = Layer {
+            relief: Some(500),
+            height: Some(0.02),
+            layer: Some(2015),
+            layer_edge: Some([0.25, 0.8]),
+            ..Default::default()
+        };
+        let high_words = link(&high);
+        assert_eq!(relief_slot(high_words), Some(500));
+        assert_eq!(second_layer(high_words), Some(2015));
+        assert!((height_meters(high_words) - 0.02).abs() < 1e-6);
+
+        let high_skin = Layer {
+            relief: Some(600),
+            stretched: Some(1024),
+            compressed: Some(2015),
+            ..Default::default()
+        };
+        let skin_words = link(&high_skin);
+        assert_eq!(relief_slot(skin_words), Some(600));
+        assert_eq!(stretched_slot(skin_words), Some(1024));
+        assert_eq!(compressed_slot(skin_words), Some(2015));
+        assert_eq!(second_layer(skin_words), None);
+        assert_eq!(height_meters(skin_words), 0.0);
 
         // Height-contrast favors hollows over peaks.
         assert!(height_contrast_blend(0.5, 0.1, 0.8, 0.0) > 0.85);

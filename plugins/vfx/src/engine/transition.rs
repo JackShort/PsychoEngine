@@ -209,8 +209,9 @@ impl State {
         }
         if self.fault != 0
             || self.side > 1
-            || self.count as usize > EVENT_GROUPS
-            || self.next_receipt as usize >= REQUESTS
+            || self.count as usize != self.pending[self.side as usize].len()
+            || self.count as usize > MAX_EVENT_GROUPS
+            || self.next_receipt as usize > self.receipts.len().max(REQUESTS)
             || self.generation > 0x00ff_ffff
         {
             return Report::rejected(self.tick, BAD_STATE, 0, 0);
@@ -224,7 +225,7 @@ impl State {
         if next.magic == plan::CHOICE_MAGIC {
             labels.fill(next);
         }
-        let mut controls = [Controls::default(); INSTANCES];
+        let mut controls = vec![Controls::default(); self.instances.len()];
         for (ix, v) in self.instances.iter().enumerate() {
             if !v.active() {
                 continue;
@@ -278,11 +279,12 @@ impl State {
         self.heads.fill(0);
         self.scene_casts.fill([0; 2]);
         for queue in &mut self.pending {
-            queue.fill(Pending::default())
+            queue.clear()
         }
         // An unused slot's ID is its generation token. Keep just that token
         // so restarting a seed cannot immediately reuse a retired particle
         // or native lamp ID. No live rows remain after this operation.
+        self.ensure_slots(next.total_slots() as usize);
         for slot in &mut self.particles {
             *slot = Particle {
                 id: slot.id,

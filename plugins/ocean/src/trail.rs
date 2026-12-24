@@ -5,16 +5,27 @@
 
 use crate::propagator::{MEAN, MOMENTUM};
 use crate::shelf::smooth;
-use crate::waves::{Sample, Sea, bearing, exp_f32, sqrt_f32};
+use crate::waves::{Row, Sample, bearing, exp_f32, sqrt_f32};
 
 const GROUP: u32 = 15;
 const HISTORY_TICKS: u8 = 225;
 const CENTROID_ALLOWANCE: f32 = 6.0 * DT;
 const END_AGE: f32 = HISTORY_TICKS as f32 * DT - CENTROID_ALLOWANCE;
 const FADE_SECONDS: f32 = 0.52;
-pub const COUNT: usize = 16;
 const C: f32 = 2.657668; // sqrt(9.81 * 0.72)
 const DT: f32 = 1.0 / 60.0;
+
+/// Set of dipole indices intersecting a receiving hull or buoyant piece.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DipoleSet {
+    pub indices: Vec<usize>,
+}
+
+impl DipoleSet {
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+}
 
 /// Deterministic non-zero 64-bit owner key derived from an entity ID string.
 pub fn owner_key(id: &str) -> u64 {
@@ -170,49 +181,44 @@ pub struct Factors {
     ends: [[f32; 4]; 2],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrailState {
-    pub packets: [Dipole; COUNT],
-    pub oldest: [u8; COUNT],
-}
-
-impl Default for TrailState {
-    fn default() -> Self {
-        Self::EMPTY
-    }
+    pub packets: Vec<Dipole>,
+    pub oldest: Vec<u8>,
+    pub active_count: usize,
 }
 
 impl TrailState {
-    pub const EMPTY: Self = Self {
-        packets: [Dipole::EMPTY; COUNT],
-        oldest: [0; COUNT],
-    };
+    pub fn empty() -> Self {
+        Self::default()
+    }
 
-    fn record(&mut self, current: Dipole, age: u8, owners: &[u64; 4]) {
-        let mut preceding = [COUNT; 4];
+    fn record(&mut self, current: Dipole, age: u8, owners: &[u64]) {
+        let hist_start = self.active_count;
+        let max_history = owners.len().max(4) * 3;
+        let hist_len = self.packets.len().saturating_sub(hist_start);
+        if hist_len < max_history {
+            self.packets.insert(hist_start, current);
+            self.oldest.insert(hist_start, age);
+            return;
+        }
+        let total = self.packets.len();
+        let mut preceding = vec![usize::MAX; owners.len()];
         let mut best = f32::MAX;
-        let mut index = COUNT - 1;
-        let mut into = COUNT;
-        for i in 4..COUNT {
+        let mut index = total - 1;
+        let mut into = usize::MAX;
+        for i in hist_start..total {
             let p = self.packets[i];
             if p.impulse == 0.0 {
                 index = i;
-                into = COUNT;
+                into = usize::MAX;
                 break;
             }
-            let lane = if p.owner == owners[0] {
-                0
-            } else if p.owner == owners[1] {
-                1
-            } else if p.owner == owners[2] {
-                2
-            } else if p.owner == owners[3] {
-                3
-            } else {
+            let Some(lane) = owners.iter().position(|&o| o == p.owner) else {
                 continue;
             };
             let j = preceding[lane];
-            if j != COUNT {
+            if j != usize::MAX {
                 let q = self.packets[j];
                 let distance = (p.x - q.x).abs() + (p.z - q.z).abs();
                 let cost = ((p.age - q.age).abs() + 0.04 * distance) / (0.6 + p.age);
@@ -224,18 +230,18 @@ impl TrailState {
             }
             preceding[lane] = i;
         }
-        if into != COUNT {
+        if into != usize::MAX {
             let old = self.packets[index];
             self.packets[into].merge(old);
             self.oldest[into] = self.oldest[into].max(self.oldest[index]);
         }
-        self.packets.copy_within(4..index, 5);
-        self.packets[4] = current;
-        self.oldest.copy_within(4..index, 5);
-        self.oldest[4] = age;
+        self.packets.copy_within(hist_start..index, hist_start + 1);
+        self.packets[hist_start] = current;
+        self.oldest.copy_within(hist_start..index, hist_start + 1);
+        self.oldest[hist_start] = age;
     }
 
-    pub fn step(&mut self, sea: &Sea, tick: u32, owners: &[u64; 4]) {
+    pub fn step(&mut self, sea: &[Row], tick: u32, owners: &[u64]) {
         let [_, _, cx, cz] = sea[1];
         for (i, p) in self.packets.iter_mut().enumerate() {
             if p.impulse > 0.0 {
@@ -249,22 +255,65 @@ impl TrailState {
                 }
             }
         }
-        for i in 0..4 {
-            let p = self.packets[i];
-            if tick.saturating_sub(1) % GROUP == 0 || p.owner != owners[i] {
-                if p.impulse > 0.0 {
-                    self.record(p, self.oldest[i], owners);
+        // Compact expired history slots after active_count.
+        let mut write = self.active_count;
+        for read in self.active_count..self.packets.len() {
+            if self.packets[read].impulse > 0.0 {
+                if write != read {
+                    self.packets[write] = self.packets[read];
+                    self.oldest[write] = self.oldest[read];
                 }
-                self.packets[i] = Dipole::EMPTY;
-                self.oldest[i] = 0;
+                write += 1;
             }
         }
+        self.packets.truncate(write);
+        self.oldest.truncate(write);
+
+        for i in 0..self.active_count {
+            let p = self.packets[i];
+            let owner_matches = i < owners.len() && p.owner == owners[i];
+            if tick.saturating_sub(1) % GROUP == 0 || !owner_matches {
+                let age = self.oldest[i];
+                self.packets[i] = Dipole::EMPTY;
+                self.oldest[i] = 0;
+                if p.impulse > 0.0 {
+                    self.record(p, age, owners);
+                }
+            }
+        }
+
+        if owners.len() > self.active_count {
+            let add = owners.len() - self.active_count;
+            self.packets.splice(
+                self.active_count..self.active_count,
+                std::iter::repeat_n(Dipole::EMPTY, add),
+            );
+            self.oldest.splice(
+                self.active_count..self.active_count,
+                std::iter::repeat_n(0u8, add),
+            );
+            self.active_count = owners.len();
+        } else if owners.len() < self.active_count {
+            self.packets.drain(owners.len()..self.active_count);
+            self.oldest.drain(owners.len()..self.active_count);
+            self.active_count = owners.len();
+        }
+
         if sea[4][1] as u32 & 4 == 0 {
             return;
         }
-        let active_hulls = (sea[5][0] as usize).min(4);
-        for (i, p) in self.packets[..active_hulls].iter_mut().enumerate() {
-            let base = 6 + 4 * i;
+        let hull_off = if sea.len() > 6 {
+            sea[6][0] as usize
+        } else {
+            6
+        };
+        let active_hulls = (sea[5][0] as usize).min(owners.len());
+        for i in 0..active_hulls {
+            let base = hull_off + 4 * i;
+            if base + 3 >= sea.len() {
+                break;
+            }
+            let p = &mut self.packets[i];
             let [x, _, z, l] = sea[base];
             let [velx, _, velz, b] = sea[base + 1];
             let [fx, _, fz, _] = sea[base + 2];
@@ -303,7 +352,7 @@ impl TrailState {
         }
     }
 
-    pub fn sample(&self, sea: &Sea, x: f32, z: f32, s: &mut Sample, bottom: f32) {
+    pub fn sample(&self, sea: &[Row], x: f32, z: f32, s: &mut Sample, bottom: f32) {
         let depth = sea[0][0] - bottom;
         let edge = (x + 0.25).abs().max((z + 0.25).abs());
         if depth <= 1.65 || edge >= 63.75 {
@@ -328,10 +377,13 @@ impl TrailState {
         Self::apply(s, release, sum);
     }
 
-    pub fn prepare(&self) -> [Factors; COUNT] {
-        let mut fade = [Factors {
-            ends: [[0.0; 4]; 2],
-        }; COUNT];
+    pub fn prepare(&self) -> Vec<Factors> {
+        let mut fade = vec![
+            Factors {
+                ends: [[0.0; 4]; 2],
+            };
+            self.packets.len()
+        ];
         for (i, p) in self.packets.iter().enumerate() {
             if p.impulse > 0.0 {
                 let t = p.age;
@@ -350,11 +402,11 @@ impl TrailState {
         owner: u64,
         center: [f32; 3],
         radius: [f32; 2],
-        fade: &[Factors; COUNT],
-    ) -> u32 {
-        let mut mask = 0u32;
+        fade: &[Factors],
+    ) -> DipoleSet {
+        let mut indices = Vec::new();
         for (i, p) in self.packets.iter().enumerate() {
-            if p.owner == owner || fade[i].ends[0][1] <= 0.0 {
+            if p.owner == owner || i >= fade.len() || fade[i].ends[0][1] <= 0.0 {
                 continue;
             }
             let dx = center[0] - p.x;
@@ -368,21 +420,21 @@ impl TrailState {
             {
                 continue;
             }
-            mask |= 1 << i;
+            indices.push(i);
         }
-        mask
+        DipoleSet { indices }
     }
 
     /// Read under a receiving hull before its own surface mask (self-excluded by `incident`).
     pub fn incoming(
         &self,
-        sea: &Sea,
-        mut mask: u32,
+        sea: &[Row],
+        mask: &DipoleSet,
         x: f32,
         z: f32,
         s: &mut Sample,
         bottom: f32,
-        fade: &[Factors; COUNT],
+        fade: &[Factors],
     ) {
         let depth = sea[0][0] - bottom;
         let edge = (x + 0.25).abs().max((z + 0.25).abs());
@@ -391,10 +443,10 @@ impl TrailState {
         }
         let release = smooth(1.65, 5.0, depth) * (1.0 - smooth(57.5, 63.75, edge));
         let mut sum = [0.0; 6];
-        while mask != 0 {
-            let i = mask.trailing_zeros() as usize;
-            self.packets[i].add(x, z, &fade[i], &mut sum);
-            mask &= mask - 1;
+        for &i in &mask.indices {
+            if i < self.packets.len() && i < fade.len() {
+                self.packets[i].add(x, z, &fade[i], &mut sum);
+            }
         }
         Self::apply(s, release, sum);
     }
@@ -415,11 +467,19 @@ impl TrailState {
     }
 }
 
-fn exposed(sea: &Sea, x: f32, z: f32, h: f32) -> f32 {
+fn exposed(sea: &[Row], x: f32, z: f32, h: f32) -> f32 {
     let mut fraction = 1.0f32;
-    let active_hulls = (sea[5][0] as usize).min(4);
+    let hull_off = if sea.len() > 6 {
+        sea[6][0] as usize
+    } else {
+        6
+    };
+    let active_hulls = sea[5][0] as usize;
     for i in 0..active_hulls {
-        let j = 6 + 4 * i;
+        let j = hull_off + 4 * i;
+        if j + 3 >= sea.len() {
+            break;
+        }
         if sea[j + 3][3] <= 0.001 {
             continue;
         }

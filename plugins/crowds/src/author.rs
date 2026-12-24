@@ -11,8 +11,10 @@ use crate::inspect;
 use crate::schema::{
     CrowdsConfig, DEFAULT_MAX_AMBIENT, DEFAULT_MAX_EDGES, DEFAULT_MAX_FIELDS, DEFAULT_MAX_GROUPS,
     DEFAULT_MAX_LOGICAL, DEFAULT_MAX_MEMBERS, DEFAULT_MAX_NODES, DEFAULT_MAX_OBSTACLES,
-    DEFAULT_MAX_POINTS, DEFAULT_MAX_STREAMS, MemberComponent, ObstacleComponent,
-    read_entity_component_raw,
+    DEFAULT_MAX_POINTS, DEFAULT_MAX_STREAMS, MAX_CONFIGURABLE_AMBIENT, MAX_CONFIGURABLE_FIELDS,
+    MAX_CONFIGURABLE_GROUPS, MAX_CONFIGURABLE_LOGICAL, MAX_CONFIGURABLE_MEMBERS,
+    MAX_CONFIGURABLE_OBSTACLES, MAX_CONFIGURABLE_POINTS, MAX_CONFIGURABLE_STREAMS, MemberComponent,
+    ObstacleComponent, read_entity_component_raw,
 };
 use crate::sim::CrowdsState;
 use anyhow::{Context, Result, bail, ensure};
@@ -28,7 +30,7 @@ use world::{Project, Run};
 
 pub const CATALOG_JSON: &str = include_str!("catalog.json");
 
-const DOC_LIMIT: usize = 512 * 1024;
+const DOC_LIMIT: usize = 16 * 1024 * 1024;
 type CookResult<T> = std::result::Result<T, String>;
 type Obj = Map<String, Value>;
 type V64 = [f64; 3];
@@ -338,15 +340,15 @@ fn catalog() -> Value {
 
 fn limits() -> Value {
     json!({
-        "members": 256,
-        "groups": 16,
-        "fields": 8,
-        "points": 32,
-        "obstacles": 32,
-        "perTick": 64,
-        "logical": 5000,
-        "ambient": 10000,
-        "streams": 8
+        "members": MAX_CONFIGURABLE_MEMBERS,
+        "groups": MAX_CONFIGURABLE_GROUPS,
+        "fields": MAX_CONFIGURABLE_FIELDS,
+        "points": MAX_CONFIGURABLE_POINTS,
+        "obstacles": MAX_CONFIGURABLE_OBSTACLES,
+        "perTick": MAX_CONFIGURABLE_MEMBERS,
+        "logical": MAX_CONFIGURABLE_LOGICAL,
+        "ambient": MAX_CONFIGURABLE_AMBIENT,
+        "streams": MAX_CONFIGURABLE_STREAMS
     })
 }
 
@@ -629,8 +631,8 @@ fn resolve_source(args: &Value, cat: &Value, method: &str) -> CookResult<Value> 
         }
         let steps = args["changes"]
             .as_array()
-            .filter(|ops| !ops.is_empty() && ops.len() <= 128)
-            .ok_or("args/changes needs 1–128 ordered edits")?;
+            .filter(|ops| !ops.is_empty() && ops.len() <= 4096)
+            .ok_or("args/changes needs 1–4096 ordered edits")?;
         for (i, op) in steps.iter().enumerate() {
             let mut norm_op = op.clone();
             normalize_document(&mut norm_op);
@@ -641,7 +643,7 @@ fn resolve_source(args: &Value, cat: &Value, method: &str) -> CookResult<Value> 
     shape(&doc, 0)?;
     object(&doc, "source")?;
     if serde_json::to_vec(&doc).map_err(|e| e.to_string())?.len() > DOC_LIMIT {
-        return Err("source exceeds 512 KiB".into());
+        return Err(format!("source exceeds {DOC_LIMIT} bytes"));
     }
     Ok(doc)
 }
@@ -766,10 +768,13 @@ impl Schedule {
                 if speed[0] > speed[1] {
                     return Err(format!("{path}/args/speed needs increasing limits"));
                 }
-                self.logical += count;
-                if self.logical > 5000 {
-                    return Err("Streams exceed 5,000 logical members".into());
+                let next_logical = u64::from(self.logical) + u64::from(count);
+                if next_logical > MAX_CONFIGURABLE_LOGICAL as u64 {
+                    return Err(format!(
+                        "Streams exceed {MAX_CONFIGURABLE_LOGICAL} logical members"
+                    ));
                 }
+                self.logical = next_logical as u32;
                 self.streams.insert(
                     stream,
                     json!({"count": count, "stride": num("stride") as u32}),
@@ -786,16 +791,8 @@ impl Schedule {
         }
         let m = self.calls.entry(tick).or_default();
         *m += 1;
-        if *m > 64 {
-            return Err(format!("Tick {tick} exceeds 64 commands"));
-        }
         let f = self.fuel.entry(tick).or_default();
-        *f += c["fuel"][method].as_u64().ok_or("Missing method budget")?;
-        if *f > 16_000_000 {
-            return Err(format!(
-                "Tick {tick} exceeds the shared 16,000,000 method fuel reservation"
-            ));
-        }
+        *f = f.saturating_add(c["fuel"][method].as_u64().ok_or("Missing method budget")?);
         let row = json!({"tick": tick, "method": method, "args": args});
         if generated {
             self.commands.push(row.clone());
@@ -805,7 +802,7 @@ impl Schedule {
     }
 
     fn extra(&mut self, c: &Value, d: &Value, label: &str) -> CookResult<()> {
-        for (i, row) in array(d, label, 1024)?.iter().enumerate() {
+        for (i, row) in array(d, label, MAX_CONFIGURABLE_MEMBERS)?.iter().enumerate() {
             let p = format!("{label}/{i}");
             fields(row, &p, &["tick", "method", "args"])?;
             self.push(
@@ -916,7 +913,7 @@ fn check_crossings(
 ) -> CookResult<()> {
     let mut lanes = BTreeMap::<u32, Strip>::new();
     let mut zones = Vec::new();
-    let mut first_id = 257u32;
+    let mut first_id = (count.max(DEFAULT_MAX_MEMBERS) + 1) as u32;
     let mut point = false;
     for row in rows {
         let method = row["method"].as_str().unwrap_or_default();
@@ -1018,7 +1015,7 @@ fn check_crossings(
         if integer(&counter["dwell"], "counter/dwell", 6, 36_000)? % 6 != 0 {
             return Err("counter/dwell must be a multiple of six ticks".into());
         }
-        let goals = array(counter, "exit", 256)?;
+        let goals = array(counter, "exit", MAX_CONFIGURABLE_MEMBERS)?;
         if goals.len() != count {
             return Err("counter/exit needs a destination per physical member".into());
         }
@@ -1142,7 +1139,7 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
     let mut custom = 0usize;
     let mut group_configs = Vec::new();
 
-    let definitions = array(d, "groups", 16)?;
+    let definitions = array(d, "groups", MAX_CONFIGURABLE_GROUPS)?;
     for (n, p) in definitions.iter().enumerate() {
         let group = (n + 1) as u32;
         let path = format!("groups/{n}");
@@ -1172,17 +1169,19 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
         if groups.insert(name.into(), json!(group)).is_some() {
             return Err(format!("{path}/name repeats group {name}"));
         }
-        let members = array(p, "members", 256)?;
+        let members = array(p, "members", MAX_CONFIGURABLE_MEMBERS)?;
         let count = if let Some(v) = p.get("count") {
-            integer(v, &format!("{path}/count"), 0, 256)? as usize
+            integer(v, &format!("{path}/count"), 0, MAX_CONFIGURABLE_MEMBERS as u32)? as usize
         } else {
             members.len()
         };
         if members.len() > count {
             return Err(format!("{path}/members has more entries than count"));
         }
-        if actors.len() + count > 256 {
-            return Err(format!("{path}/count exceeds 256 members across groups"));
+        if actors.len() + count > MAX_CONFIGURABLE_MEMBERS {
+            return Err(format!(
+                "{path}/count exceeds {MAX_CONFIGURABLE_MEMBERS} members across groups"
+            ));
         }
         let controller = match p.get("controller") {
             None | Some(Value::Bool(false)) => false,
@@ -1198,7 +1197,12 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
         let half = scalar_value(p, "halfHeight", 0.0, 0.0, 100.0, &path)?;
         let formation = &p["formation"];
         let columns = if let Some(v) = formation.get("columns") {
-            integer(v, &format!("{path}/formation/columns"), 1, 256)? as usize
+            integer(
+                v,
+                &format!("{path}/formation/columns"),
+                1,
+                MAX_CONFIGURABLE_MEMBERS as u32,
+            )? as usize
         } else {
             1
         };
@@ -1234,10 +1238,12 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
                 true,
             )?;
         }
-        let offsets = array(p, "offsets", 256)?;
+        let offsets = array(p, "offsets", MAX_CONFIGURABLE_MEMBERS)?;
         custom += offsets.len();
-        if custom > 256 {
-            return Err(format!("{path}/offsets exceeds the shared 256-slot table"));
+        if custom > MAX_CONFIGURABLE_MEMBERS {
+            return Err(format!(
+                "{path}/offsets exceeds the shared {MAX_CONFIGURABLE_MEMBERS}-slot table"
+            ));
         }
         if !offsets.is_empty() && offsets.len() < count {
             return Err(format!("{path}/offsets leaves unassigned slots"));
@@ -1280,7 +1286,7 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
             1
         };
         let field = if let Some(x) = p.get("field") {
-            integer(x, &format!("{path}/field"), 0, 8)?
+            integer(x, &format!("{path}/field"), 0, MAX_CONFIGURABLE_FIELDS as u32)?
         } else {
             0
         };
@@ -1372,7 +1378,7 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
                 return Err(format!("{member_path} requires a project controller"));
             }
             if let Some(other) = binding.get("partner") {
-                let other = integer(other, "partner", 0, 256)? as usize;
+                let other = integer(other, "partner", 0, MAX_CONFIGURABLE_MEMBERS as u32)? as usize;
                 if other != 0 {
                     links.insert(serial, other);
                 }
@@ -1459,7 +1465,7 @@ fn build_plan(c: &Value, d: &Value) -> CookResult<Value> {
     schedule.extra(c, d, "events")?;
     for (k, v) in [("logical", schedule.logical), ("ambient", schedule.ambient)] {
         if let Some(x) = d.get(k) {
-            if integer(x, k, 0, 10_000)? != v {
+            if integer(x, k, 0, MAX_CONFIGURABLE_AMBIENT as u32)? != v {
                 return Err(format!("{k} must agree with scheduled count {v}"));
             }
         }

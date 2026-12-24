@@ -49,17 +49,24 @@ fn direct_terrain_actions_update_bound_outputs_and_preserve_manual_sources() -> 
     assert_eq!(world::fingerprint(p.by_id("deck").unwrap()), raised);
     let report = patch(
         &mut p,
-        "terrain.brush",
-        &json!({"value":{"center":[18,0],"radius":3,"add":1}}),
+        "scene.patch",
+        &json!({"ops":[{"op":"game.set","field":"terrain.brushes","value":[
+            {"center":[0,0],"radius":3,"add":1},
+            {"center":[18,0],"radius":3,"add":1}
+        ]}]}),
     )?;
-    assert_eq!(report["retainedOutputs"], 1);
+    assert_eq!(report["results"][0]["retainedOutputs"], 1);
     assert_eq!(world::fingerprint(p.by_id("deck").unwrap()), raised);
     let report = patch(
         &mut p,
-        "terrain.brush",
-        &json!({"value":{"center":[0,0],"radius":3,"add":1}}),
+        "scene.patch",
+        &json!({"ops":[{"op":"game.set","field":"terrain.brushes","value":[
+            {"center":[0,0],"radius":3,"add":1},
+            {"center":[18,0],"radius":3,"add":1},
+            {"center":[0,0],"radius":3,"add":1}
+        ]}]}),
     )?;
-    assert_eq!(report["affectedOutputs"], 1);
+    assert_eq!(report["results"][0]["affectedOutputs"], 1);
     assert_ne!(world::fingerprint(p.by_id("deck").unwrap()), raised);
     patch(
         &mut p,
@@ -903,98 +910,6 @@ fn mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries() -> Resul
 }
 
 #[test]
-fn landscape_operations_paint_cut_and_report_what_they_need() -> Result<()> {
-    ensure_registered();
-    let mut p = engine::project::template("blank")?;
-    let error = |r: Result<Value>| r.unwrap_err().to_string();
-    patch(
-        &mut p,
-        "terrain.configure",
-        &json!({"value":{"form":"flat","water":"dry"}}),
-    )?;
-    let hole = json!({"value":{"center":[8,0],"size":[4,4]}});
-    assert!(error(patch(&mut p.clone(), "terrain.hole", &hole)).contains("terrain.landscape"));
-    patch(
-        &mut p,
-        "terrain.landscape",
-        &json!({"value":{"spacing":1,"cells":64}}),
-    )?;
-    // Sampled between the edits, as a preview does: nothing old may remain.
-    assert!(!p.game.terrain().hole(8., 0.));
-    patch(&mut p, "terrain.hole", &hole)?;
-    assert!(p.game.terrain().hole(8., 0.) && !p.game.terrain().hole(12., 0.));
-    // No way of placing points puts one over the hole.
-    let mut placed = p.clone();
-    patch(
-        &mut placed,
-        "scene.patch",
-        &json!({"ops":[{"op":"prefab.define","prefab":"post","tree":{"children":{
-            "pole":{"at":[0,0.5,0],"components":{
-                "Visual":{"kind":"box","size":[0.2,1,0.2],"color":"#444444"}}}}}}]}),
-    )?;
-    let area = json!([2.5, -5.5, 13.5, 5.5]);
-    let line = json!({"kind":"linear","points":[[2,0,0],[14,0,0]]});
-    for (id, sample, snap) in [
-        ("grid", json!({"mode":"grid","bounds":area,"spacing":1}), false),
-        ("random", json!({"mode":"random","bounds":area,"count":80}), false),
-        ("spline", json!({"mode":"spline","spline":line,"count":25}), false),
-        ("snapped", json!({"mode":"grid","bounds":area,"spacing":1,"conformTerrain":false}), true),
-    ] {
-        let mut sample = sample;
-        sample["type"] = json!("sample");
-        sample["id"] = json!("s");
-        let recipe = json!({"seed":7,"nodes":[sample,
-            {"type":"transform","id":"t","input":"s","snapTerrain":snap},
-            {"type":"spawnPrefab","id":"o","input":"t","prefab":"post"}]});
-        let out = patch(&mut placed, "geometry.pcg", &json!({"id":id,"recipe":recipe}))?;
-        let own = format!("{id}--");
-        let posts = placed.scene.entities.iter();
-        let posts: Vec<_> = posts.filter(|e| e.parent.is_none() && e.id.starts_with(&own)).collect();
-        assert!(posts.len() > 10, "{id} {out}");
-        for e in posts {
-            let [x, _, z] = e.components.transform.translation;
-            assert!(!p.game.terrain().hole(x, z), "{id} {x} {z}");
-        }
-    }
-    patch(
-        &mut p,
-        "terrain.brush",
-        &json!({"value":{"center":[-8,0],"radius":4,"core":0.5,"add":3}}),
-    )?;
-    assert!(p.game.terrain().height(-8., 0.) > 2.9);
-    checked(p.validate())?;
-    let layers =
-        json!({"value":{"spacing":1,"cells":64,"layers":[{"id":"rock","material":"rock","meters":4}]}});
-    assert!(error(patch(&mut p.clone(), "terrain.landscape", &layers)).contains("terrain.surfaces"));
-    assert!(
-        error(patch(&mut p.clone(), "terrain.landscape", &json!({"value":{"cells":48}})))
-            .contains("cells per side")
-    );
-    p.game.terrain.as_mut().unwrap().surfaces =
-        Some(serde_json::from_value(json!({"ground":{"material":"soil","meters":2}}))?);
-    patch(&mut p, "terrain.landscape", &layers)?;
-    let stroke = |layer: &str| {
-        json!({"value":{"layer":layer,"points":[[0,0],[10,0]],"radius":3,"core":0.5}})
-    };
-    assert!(error(patch(&mut p.clone(), "terrain.paint", &stroke("ice"))).contains("missing layer ice"));
-    patch(&mut p, "terrain.paint", &stroke("rock"))?;
-    assert_eq!(
-        p.game.terrain().landscape.as_ref().unwrap().weights(5., 1.)[0],
-        1.
-    );
-    // The named surfaces have to exist before the project can be used.
-    assert!(
-        checked(p.validate())
-            .unwrap_err()
-            .to_string()
-            .contains("terrain surface")
-    );
-    patch(&mut p, "terrain.landscape", &json!({"value":null}))?;
-    assert!(p.game.terrain().landscape.is_none());
-    Ok(())
-}
-
-#[test]
 fn interior_surface_style_wires_shading_opacity_and_emission() {
     // Interior SurfaceStyle wires shading, opacity, and emission into styled_box().
     let blueprint: crate::geometry::InteriorBlueprint = serde_json::from_value(json!({
@@ -1031,4 +946,55 @@ fn interior_surface_style_wires_shading_opacity_and_emission() {
         floor_vis.shading.unwrap().family,
         world::shading::Family::Clearcoat
     );
+}
+
+#[test]
+fn generated_mesh_recipe_respects_world_entity_and_body_budgets() -> Result<()> {
+    let mut p = engine::project::template("blank")?;
+    let initial = p.scene.entities.len();
+    for i in initial..16_384 {
+        p.scene.entities.push(world::Entity {
+            id: format!("pad_{i}"),
+            name: format!("pad_{i}"),
+            parent: None,
+            tags: vec![],
+            components: world::Components::default(),
+        });
+    }
+    assert_eq!(p.scene.entities.len(), 16_384);
+
+    // Unconstrained default allows generating past the legacy 16,384 entity ceiling.
+    recipes::generate(&mut p, &json!({"id":"deck_unconstrained","recipe":deck()}))?;
+    assert_eq!(p.scene.entities.len(), 16_385);
+
+    // Explicit web guardrail enforces 16,384 entities.
+    p.game.budgets = Some(world::Budgets {
+        profile: Some("web".into()),
+        ..Default::default()
+    });
+    let err = recipes::generate(&mut p, &json!({"id":"deck_web_blocked","recipe":deck()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Entity capacity exceeded"), "{err}");
+
+    // Raising game.budgets.world.entities lifts the explicit ceiling cleanly.
+    p.game.budgets = Some(world::Budgets {
+        world: Some(world::WorldBudgets {
+            entities: Some(16_386),
+            bodies: Some(1),
+        }),
+        ..Default::default()
+    });
+    // One collision body already exists from deck_unconstrained; another colliding mesh hits wb.bodies.
+    let body_err = recipes::generate(&mut p, &json!({"id":"deck_body_blocked","recipe":deck()}))
+        .unwrap_err()
+        .to_string();
+    assert!(body_err.contains("Body capacity exceeded"), "{body_err}");
+
+    // Non-colliding recipe succeeds within the raised entity budget.
+    let mut no_collision = deck();
+    no_collision["collision"] = json!(false);
+    recipes::generate(&mut p, &json!({"id":"deck_raised","recipe":no_collision}))?;
+    assert_eq!(p.scene.entities.len(), 16_386);
+    Ok(())
 }

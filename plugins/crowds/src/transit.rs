@@ -13,8 +13,8 @@ use crate::sim::Ack;
 use serde_json::{Value, json};
 use world::plugin::shift_place;
 
-pub const GPU_STREAMS: usize = 8;
-pub const DISTRICT_HEAD: usize = 8 + 5 * GPU_STREAMS; // 48 vec4f header rows
+pub const DISTRICT_HEADER_ROWS: usize = 8;
+pub const STREAM_HEADER_ROWS: usize = 5;
 pub const DRAW_LAYERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,8 +54,10 @@ pub struct District {
     pub max_ambient: usize,
     pub max_streams: usize,
     pub base_id: u32,
+    /// Fixed 8-row audience/summary header packed ahead of dynamic stream descriptors on GPU.
+    pub header: [Row; DISTRICT_HEADER_ROWS],
     pub balance: Vec<Vec<[u16; 2]>>,
-    /// Header rows `[0..DISTRICT_HEAD]` + logical traveller rows `[DISTRICT_HEAD..]`.
+    /// Logical traveller records `[0..n]`.
     pub records: Vec<Row>,
     pub lanes: Vec<Lane>,
     pub n: u32,
@@ -96,36 +98,37 @@ impl District {
         max_streams: usize,
         base_id: u32,
     ) -> Self {
-        let max_streams = max_streams.max(1);
-        let max_zones = (max_streams / 2).max(1);
         Self {
             max_logical,
             max_ambient,
-            max_streams,
+            max_streams: max_streams.max(1),
             base_id,
-            balance: vec![vec![[0u16; 2]; 256]; max_streams],
-            records: vec![[0.0; 4]; DISTRICT_HEAD],
-            lanes: vec![Lane::default(); max_streams],
+            header: [[0.0; 4]; DISTRICT_HEADER_ROWS],
+            balance: Vec::new(),
+            records: Vec::new(),
+            lanes: Vec::new(),
             n: 0,
             ambient: 0,
             paused: 0,
-            arms: vec![Arm::default(); max_streams],
-            zones: vec![Zone::default(); max_zones],
+            arms: Vec::new(),
+            zones: Vec::new(),
             integrated: 0,
             had_gpu_data: false,
         }
     }
 
+    /// Number of currently populated logical pedestrian streams.
+    pub fn active_stream_count(&self) -> usize {
+        self.lanes.iter().filter(|l| l.n != 0).count()
+    }
+
     /// Move the seats, the lanes and the crossings, and the rows made from them.
     pub fn shift(&mut self, delta: V) {
         if self.ambient != 0 {
-            shift_place(&mut self.records[1], delta);
+            shift_place(&mut self.header[1], delta);
         }
-        for (index, lane) in self.lanes.iter_mut().enumerate().filter(|(_, l)| l.n != 0) {
+        for lane in self.lanes.iter_mut().filter(|l| l.n != 0) {
             shift_place(&mut lane.origin, delta);
-            if index < GPU_STREAMS {
-                shift_place(&mut self.records[8 + index * 5], delta);
-            }
         }
         for zone in self.zones.iter_mut().filter(|z| z.pair != [0; 2]) {
             shift_place(&mut zone.center, delta);
@@ -149,17 +152,17 @@ impl District {
         if count as usize > self.max_ambient {
             return Err((6, self.max_ambient as u32));
         }
-        if columns == 0 || columns > 1000 {
+        if columns == 0 || columns > world::budgets::SAFE_MAX_U32 {
             return Err((4, columns));
         }
         if step[0].abs() < 0.48 || step[2].abs() < 0.52 {
             return Err((8, columns));
         }
-        self.records[1] = row(origin, count as f32);
-        self.records[2] = row(step, columns as f32);
-        self.records[3] = row(tint, if seated { 1.0 } else { 0.0 });
+        self.header[1] = row(origin, count as f32);
+        self.header[2] = row(step, columns as f32);
+        self.header[3] = row(tint, if seated { 1.0 } else { 0.0 });
         self.ambient = count;
-        self.records[4][0] = if film_ids { 1.0 } else { 0.0 };
+        self.header[4][0] = if film_ids { 1.0 } else { 0.0 };
         Ok(count)
     }
 
@@ -187,16 +190,15 @@ impl District {
         }
         let index = stream - 1;
         let heading = unit(flat(direction));
-        if self.lanes[index].n != 0 {
+        if index < self.lanes.len() && self.lanes[index].n != 0 {
             return Err((15, stream as u32));
         }
-        if (self.n as usize) + (count as usize) > self.max_logical {
+        if (self.n as u64) + (count as u64) > self.max_logical as u64 {
             return Err((6, self.max_logical as u32));
         }
         if spacing[0] < radius * 2.0 + 0.04
             || spacing[1] < radius * 2.0 + 0.04
             || columns == 0
-            || columns > 256
             || columns > count
         {
             return Err((8, columns));
@@ -204,6 +206,14 @@ impl District {
         if speed[0] > speed[1] || length(heading) < 0.99 {
             return Err((4, columns));
         }
+
+        if index >= self.lanes.len() {
+            self.lanes.resize(index + 1, Lane::default());
+            self.arms.resize(index + 1, Arm::default());
+            self.balance.resize(index + 1, Vec::new());
+        }
+        self.balance[index].clear();
+        self.balance[index].resize(columns as usize, [0u16; 2]);
 
         let first = self.n + self.base_id;
         self.lanes[index] = Lane {
@@ -228,7 +238,7 @@ impl District {
             ..Default::default()
         };
         let variability = (spacing[1] - 2.0 * radius - 0.04) * 0.62;
-        let start_row = DISTRICT_HEAD + self.n as usize;
+        let start_row = self.n as usize;
         let needed = start_row + count as usize;
         if self.records.len() < needed {
             self.records.resize(needed, [0.0; 4]);
@@ -237,9 +247,6 @@ impl District {
             let home = -((i / columns) as f32) * spacing[1];
             let jitter = noise((first + i) ^ seed) * variability;
             self.records[start_row + i as usize] = [home, 0.0, home + distance + jitter, 0.0];
-        }
-        if index < GPU_STREAMS {
-            self.records[5 + index / 4][index % 4] = if film_ids { 1.0 } else { 0.0 };
         }
         self.n += count;
         Ok(first)
@@ -267,15 +274,14 @@ impl District {
             return Err((4, pair[0]));
         }
         for k in [i, j] {
-            let l = &self.lanes[k];
             let id = k as u32 + 1;
-            if l.n == 0 {
+            if k >= self.lanes.len() || self.lanes[k].n == 0 {
                 return Err((1, id));
             }
             if self.arms[k].zone != 0 {
                 return Err((15, id));
             }
-            if l.stride != 1 {
+            if self.lanes[k].stride != 1 {
                 return Err((21, id));
             }
         }
@@ -292,8 +298,14 @@ impl District {
         ];
         let center = add(a.origin, mul(a.heading, distance[0]));
         let cosine = dot(a.heading, b.heading).abs();
-        let Some(slot) = self.zones.iter().position(|z| z.pair[0] == 0) else {
-            return Err((6, self.zones.len() as u32));
+        let max_zones = (self.max_streams / 2).max(1);
+        let slot = if let Some(s) = self.zones.iter().position(|z| z.pair[0] == 0) {
+            s
+        } else if self.zones.len() < max_zones {
+            self.zones.push(Zone::default());
+            self.zones.len() - 1
+        } else {
+            return Err((6, max_zones as u32));
         };
         let margin = clearance + a.radius + b.radius + 0.05;
         let half_w = |lane: &Lane| 0.5 * (lane.columns - 1) as f32 * lane.step[0];
@@ -309,7 +321,7 @@ impl District {
                 return Err((22, id));
             }
             let trigger = (lo - 0.6 * l.speed[1]).max(lo * 0.2);
-            let base = DISTRICT_HEAD + (l.first - self.base_id) as usize;
+            let base = (l.first - self.base_id) as usize;
             for c in 0..l.columns {
                 let back = c + ((l.n - 1 - c) / l.columns) * l.columns;
                 if self.records[base + c as usize][0] >= trigger
@@ -345,7 +357,7 @@ impl District {
     }
 
     pub fn set_admission(&mut self, stream: usize, open: bool, tick: u32) -> Ack {
-        if stream == 0 || stream > self.max_streams {
+        if stream == 0 || stream > self.lanes.len() {
             return Err((1, stream as u32));
         }
         let index = stream - 1;
@@ -365,7 +377,7 @@ impl District {
     }
 
     pub fn set_barrier(&mut self, stream: usize, distance: f32, closed: bool, tick: u32) -> Ack {
-        if stream == 0 || stream > self.max_streams {
+        if stream == 0 || stream > self.lanes.len() {
             return Err((1, stream as u32));
         }
         let index = stream - 1;
@@ -391,7 +403,7 @@ impl District {
     }
 
     pub fn redirect(&mut self, stream: usize, id: u32, goal: f32) -> Ack {
-        if stream == 0 || stream > self.max_streams {
+        if stream == 0 || stream > self.lanes.len() {
             return Err((1, id));
         }
         let index = stream - 1;
@@ -403,7 +415,7 @@ impl District {
             return Err((22, id));
         }
         let local = id - l.first;
-        let k = (id - self.base_id) as usize + DISTRICT_HEAD;
+        let k = (id - self.base_id) as usize;
         let gap = l.radius * 2.0 + 0.04;
         if goal < self.records[k][0]
             || (local >= l.columns && goal > self.records[k - l.columns as usize][2] - gap)
@@ -419,10 +431,10 @@ impl District {
     }
 
     pub fn advance(&mut self, tick: u32) {
-        let active = (self.n + self.ambient) as usize;
+        let active = (self.n as usize) + (self.ambient as usize);
         if active == 0 {
-            if self.had_gpu_data || self.records[0][1] > 0.0 {
-                self.records[0] = [0.0; 4];
+            if self.had_gpu_data || self.header[0][1] > 0.0 {
+                self.header[0] = [0.0; 4];
                 self.had_gpu_data = false;
             }
             return;
@@ -436,10 +448,19 @@ impl District {
                 }
             }
         }
-        self.records[0] = [self.n as f32, self.ambient as f32, tick as f32, 0.0];
+        let active_streams = self.active_stream_count();
+        self.header[0] = [
+            self.n as f32,
+            self.ambient as f32,
+            tick as f32,
+            active_streams as f32,
+        ];
         for (index, l) in self.lanes.iter_mut().enumerate() {
             if l.n == 0 {
                 continue;
+            }
+            if self.balance[index].len() < l.columns as usize {
+                self.balance[index].resize(l.columns as usize, [0u16; 2]);
             }
             let arm = &mut self.arms[index];
             let controlled = arm.zone != 0 && self.paused == 0;
@@ -471,7 +492,7 @@ impl District {
                 let mut backlog = 0u32;
                 while i < l.n {
                     let id = l.first + i;
-                    let sample = &mut self.records[DISTRICT_HEAD + (id - self.base_id) as usize];
+                    let sample = &mut self.records[(id - self.base_id) as usize];
                     if sample[3] <= 0.0 {
                         l.updated += 1;
                         let desired = sample[2];
@@ -523,33 +544,53 @@ impl District {
                 ];
                 l.busiest = l.busiest.max(backlog);
             }
-            if index < GPU_STREAMS {
-                let h = 8 + index * 5;
-                self.records[h] = row(l.origin, (l.first - self.base_id) as f32);
-                self.records[h + 1] = row(l.heading, l.n as f32);
-                self.records[h + 2] =
-                    [l.step[0], l.columns as f32, l.stride as f32, age as f32];
-                self.records[h + 3] = row(l.tint, l.radius);
-                self.records[h + 4] = [
-                    l.closed as f32,
-                    l.stop,
-                    l.revision as f32,
-                    l.checked as f32,
-                ];
-            }
         }
     }
 
-    /// Build dense GPU district buffer slice & dense `drawRows` index table.
+    /// Build dense GPU district buffer slice (dynamic stream headers + traveller rows)
+    /// & dense `drawRows` index table.
     pub fn build_gpu_packets(&self, out_district: &mut Vec<Row>, out_draw_rows: &mut Vec<u32>) {
-        let active = (self.n + self.ambient) as usize;
+        let active = (self.n as usize) + (self.ambient as usize);
         out_district.clear();
         out_draw_rows.clear();
         if active == 0 {
             return;
         }
-        let end = (DISTRICT_HEAD + self.n as usize).min(self.records.len());
-        out_district.extend_from_slice(&self.records[..end]);
+        let active_streams = self.active_stream_count();
+        let record_offset = DISTRICT_HEADER_ROWS + active_streams * STREAM_HEADER_ROWS;
+        let rec_count = (self.n as usize).min(self.records.len());
+        out_district.reserve(record_offset + rec_count);
+
+        out_district.push([
+            self.n as f32,
+            self.ambient as f32,
+            self.integrated as f32,
+            active_streams as f32,
+        ]);
+        out_district.push(self.header[1]);
+        out_district.push(self.header[2]);
+        out_district.push(self.header[3]);
+        out_district.push([self.header[4][0], record_offset as f32, 0.0, 0.0]);
+        out_district.push([0.0; 4]);
+        out_district.push([0.0; 4]);
+        out_district.push([0.0; 4]);
+
+        for l in self.lanes.iter().filter(|l| l.n != 0) {
+            let age = self.integrated.saturating_sub(l.created);
+            out_district.push(row(l.origin, (l.first - self.base_id) as f32));
+            out_district.push(row(l.heading, l.n as f32));
+            out_district.push([l.step[0], l.columns as f32, l.stride as f32, age as f32]);
+            out_district.push(row(l.tint, l.radius));
+            out_district.push([
+                l.closed as f32,
+                l.stop,
+                l.revision as f32,
+                if l.film_ids { 1.0 } else { 0.0 },
+            ]);
+        }
+
+        out_district.extend_from_slice(&self.records[..rec_count]);
+
         let used = active.div_ceil(DRAW_LAYERS);
         out_draw_rows.reserve(used);
         for i in 0..used {
@@ -639,7 +680,7 @@ impl District {
                 break;
             }
             let id = l.first + local;
-            let rec_idx = DISTRICT_HEAD + (id - self.base_id) as usize;
+            let rec_idx = (id - self.base_id) as usize;
             let q = self.records.get(rec_idx).copied().unwrap_or([0.0; 4]);
             let age = self.integrated.saturating_sub(l.created);
             ids[j] = id;

@@ -8,7 +8,7 @@ struct VegUniform {
     tuning: vec4f,      // x = stiffness, y = flutter, z = frequency, w = max_distance_m
     tip_albedo: vec4f,  // xyz = linear tip tint, w = wind_bend
     counts: vec4u,      // x = source_count, y = bend_count, z = visible_cap, w = blade_vertices
-    prev_eye: vec4f,    // xyz = previous camera eye, w = day_of_year
+    lag: vec4f,         // phases to take off as the origin of a streamed world has moved: x = root, y = gust front, z = tip; w = day_of_year
     flags: vec4u,       // x = self_shadow_enabled, y = tick, z = gpu_frame, w = reset
 }
 
@@ -57,6 +57,7 @@ fn veg_wind_offset(
     freq: f32,
     variation: f32,
     wind_bend: f32,
+    lag: vec2f,
 ) -> vec2f {
     let w_xz = wind_xyz.xz;
     let speed = length(w_xz);
@@ -67,13 +68,14 @@ fn veg_wind_offset(
     let phase = root.x * 0.27 + root.z * 0.19 + variation * 6.2831853;
     let front = dot(root.xz, dir) * 0.09;
     let tau_t = time_s * max(freq, 0.25);
-    let gust = sin(tau_t * 1.45 - front + phase)
-        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + phase * 1.7);
+    // What the origin adds comes off last, which changes no bit in a world that never moved.
+    let gust = sin(tau_t * 1.45 - front + phase - (lag.x - lag.y))
+        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + phase * 1.7 - (lag.x * 1.7 - lag.y * 1.6));
     let sway = 0.35 + 0.65 * gust;
-    let lateral = 0.35 * sin(tau_t * 1.91 + phase * 2.3);
+    let lateral = 0.35 * sin(tau_t * 1.91 + phase * 2.3 - lag.x * 2.3);
     let flut = flutter * 0.12 * vec2f(
-        sin(tau_t * 4.6 + phase * 3.1),
-        cos(tau_t * 4.1 - phase * 2.4),
+        sin(tau_t * 4.6 + phase * 3.1 - lag.x * 3.1),
+        cos(tau_t * 4.1 - phase * 2.4 + lag.x * 2.4),
     );
     return (dir * sway + cross_dir * lateral) * (w_eff * compliance * 0.55) + flut * w_eff;
 }
@@ -112,6 +114,7 @@ fn veg_blade_vertex(
     time_s: f32,
     flutter: f32,
     freq: f32,
+    lag: f32,
 ) -> VegBladePoint {
     let blade_idx = vid / 9u;
     let local_v = vid % 9u;
@@ -170,7 +173,7 @@ fn veg_blade_vertex(
 
     // Subtle tip flutter.
     let tip_phase = inst.pos_height.x * 2.1 + inst.pos_height.z * 1.7 + f32(blade_idx) * 1.9;
-    let tip_flut = front * (sin(time_s * freq * 5.2 + tip_phase) * flutter * 0.03 * height_m * h2);
+    let tip_flut = front * (sin(time_s * freq * 5.2 + tip_phase - lag) * flutter * 0.03 * height_m * h2);
 
     let offset = up * (height_m * h + droop_y)
         + right * (side * half_w)

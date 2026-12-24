@@ -9,13 +9,13 @@ use crate::air::AirState;
 use crate::hydro::{self, HullEntry, PieceEntry, StepFrame};
 use crate::hydrology::{CompiledHydrology, validate_point};
 use crate::schema::{
-    HullComponent, MAX_DRY, MAX_HULLS, MAX_IMPULSES, MAX_PIECES, MAX_ROCKS, OceanConfig,
-    PieceComponent, PiecePartsComponent, RockComponent, SpectralConfig, WaterKind,
-    read_entity_component_raw, source_bits,
+    HullComponent, MAX_COMPOUND_PARTS, MAX_DRY, MAX_HULLS, MAX_IMPULSES, MAX_PIECES, MAX_ROCKS,
+    MAX_SPRAY_CAPACITY, OceanConfig, PieceComponent, PiecePartsComponent, RockComponent,
+    SpectralConfig, WaterKind, read_entity_component_raw, source_bits,
 };
 use crate::shelf;
-use crate::trail::{COUNT as TRAIL_COUNT, Dipole, TrailState};
-use crate::waves::{self, Modes, ModesPacket, Sea, bearing, sqrt_f32, swell};
+use crate::trail::{Dipole, TrailState};
+use crate::waves::{self, Modes, ModesPacket, Row, Sea, bearing, sqrt_f32, swell};
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
 use serde_json::{Value, json};
 use std::any::Any;
@@ -29,7 +29,8 @@ use world::plugin::{
 use world::{Issue, Physics, Project, Result, Terrain, Water};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEOC";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_CONFIG_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RippleImpulse {
@@ -95,7 +96,7 @@ impl SpectralRuntime {
         }
     }
 
-    pub fn pack_header(&self, tick: u32, sea: &mut Sea) {
+    pub fn pack_header(&self, tick: u32, sea: &mut [Row]) {
         sea[0] = [self.level, tick as f32 / world::HZ as f32, self.wind_speed, self.fetch];
         sea[1] = [self.wind_dir[0], self.wind_dir[1], self.current[0], self.current[1]];
         sea[2] = self.swell_a;
@@ -134,7 +135,8 @@ pub struct OceanState {
     pub basis: Modes,
     pub sea_packet: Sea,
     pub modes_packet: ModesPacket,
-    pub hull_owners: [Option<String>; MAX_HULLS],
+    pub hull_packet: hydro::Packet,
+    pub hull_owners: Vec<String>,
     pub compiled_hydrology: CompiledHydrology,
     pub terrain_snapshot: Terrain,
     pub terrain_digest: String,
@@ -225,7 +227,7 @@ impl OceanState {
             spectral,
             air: AirState::EMPTY,
             impulses: Vec::new(),
-            trail: TrailState::EMPTY,
+            trail: TrailState::empty(),
             hulls,
             pieces,
             piece_parts,
@@ -234,9 +236,10 @@ impl OceanState {
             bodies_frame: [0.0; 3],
             dry_frame: [0.0; 3],
             basis: Modes::EMPTY,
-            sea_packet: [[0.0; 4]; 46],
+            sea_packet: waves::empty_sea(),
             modes_packet: [[0.0; 4]; 823],
-            hull_owners: Default::default(),
+            hull_packet: Vec::new(),
+            hull_owners: Vec::new(),
             compiled_hydrology,
             terrain_snapshot,
             terrain_digest,
@@ -255,17 +258,57 @@ impl OceanState {
         .moved(self.bodies_frame.into(), self.dry_frame.into());
     }
 
+    pub fn rebuild_sea_packet(&mut self) {
+        if !self.spectral_active {
+            self.sea_packet = waves::empty_sea();
+            return;
+        }
+        let hull_count = self.hull_packet.len() / 4;
+        let imp_count = self.impulses.len();
+        let rock_count = self.rocks.len();
+
+        let hull_off = waves::SEA_HEADER_WORDS;
+        let imp_off = hull_off + hull_count * 4;
+        let rock_off = imp_off + imp_count;
+        let imp_tick_off = rock_off + rock_count;
+        let total_words = (imp_tick_off + imp_count).max(waves::SEA_MIN_WORDS);
+
+        self.sea_packet.clear();
+        self.sea_packet.resize(total_words, [0.0; 4]);
+        self.spectral.pack_header(self.tick, &mut self.sea_packet);
+        self.sea_packet[5] = [
+            hull_count as f32,
+            imp_count as f32,
+            rock_count as f32,
+            self.spectral.rain.clamp(0.0, 1.0),
+        ];
+        self.sea_packet[6] = [
+            hull_off as f32,
+            imp_off as f32,
+            rock_off as f32,
+            imp_tick_off as f32,
+        ];
+        self.sea_packet[hull_off..hull_off + hull_count * 4]
+            .copy_from_slice(&self.hull_packet[..hull_count * 4]);
+        for (i, imp) in self.impulses.iter().enumerate() {
+            self.sea_packet[imp_off + i] = [imp.point[0], imp.point[1], imp.amplitude, imp.radius];
+            self.sea_packet[imp_tick_off + i] = [imp.born_tick as f32, 0.0, 0.0, 0.0];
+        }
+        for (i, entry) in self.rocks.values().enumerate() {
+            let [x, y, z] = entry.position;
+            self.sea_packet[rock_off + i] = [x, z, entry.config.radius, y + entry.config.top];
+        }
+    }
+
     pub fn rebuild_derived(&mut self, physics: Option<&Physics>) {
         self.compile_hydrology(physics);
         if self.spectral_active {
-            self.spectral.pack_header(self.tick, &mut self.sea_packet);
-            self.pack_impulses();
-            self.pack_rocks();
+            self.rebuild_sea_packet();
             self.basis = waves::prepare(&self.sea_packet, self.frame_xz());
             self.modes_packet = waves::pack_modes(&self.basis);
         } else {
             self.basis = Modes::EMPTY;
-            self.sea_packet = [[0.0; 4]; 46];
+            self.sea_packet = waves::empty_sea();
             self.modes_packet = [[0.0; 4]; 823];
         }
     }
@@ -294,6 +337,9 @@ impl OceanState {
         for rock in self.rocks.values_mut() {
             shift_place(&mut rock.position, delta);
         }
+        for i in 0..(self.hull_packet.len() / 4) {
+            shift_place(&mut self.hull_packet[4 * i], delta);
+        }
         let hulls = self.hulls.values_mut().map(|h| &mut h.diag.center);
         for center in hulls.chain(self.pieces.values_mut().map(|p| &mut p.diag.center)) {
             // Zero until the first step.
@@ -308,40 +354,14 @@ impl OceanState {
         self.rebuild_derived(None);
         self.compiled_hydrology.dry = dry;
         self.compiled_hydrology.wakes = wakes;
-        for i in 0..self.sea_packet[5][0] as usize {
-            shift_place(&mut self.sea_packet[6 + 4 * i], delta);
-        }
     }
 
     fn pack_impulses(&mut self) {
-        let count = self.impulses.len().min(MAX_IMPULSES);
-        for i in 0..MAX_IMPULSES {
-            if i < count {
-                let imp = self.impulses[i];
-                self.sea_packet[22 + i] = [imp.point[0], imp.point[1], imp.amplitude, imp.radius];
-                self.sea_packet[38 + i] = [imp.born_tick as f32, 0.0, 0.0, 0.0];
-            } else {
-                self.sea_packet[22 + i] = [0.0; 4];
-                self.sea_packet[38 + i] = [0.0; 4];
-            }
-        }
-        self.sea_packet[5][1] = count as f32;
+        self.rebuild_sea_packet();
     }
 
     fn pack_rocks(&mut self) {
-        let mut n = 0usize;
-        for entry in self.rocks.values() {
-            if n >= MAX_ROCKS {
-                break;
-            }
-            let [x, y, z] = entry.position;
-            self.sea_packet[30 + n] = [x, z, entry.config.radius, y + entry.config.top];
-            n += 1;
-        }
-        for i in n..MAX_ROCKS {
-            self.sea_packet[30 + i] = [0.0; 4];
-        }
-        self.sea_packet[5][2] = n as f32;
+        self.rebuild_sea_packet();
     }
 
     fn prune_impulses(&mut self, tick: u32) {
@@ -402,9 +422,9 @@ impl OceanState {
         (water, bottom, wet, foam)
     }
 
-    pub fn update_hulls_packet(&mut self, packet: &hydro::Packet) {
-        self.sea_packet[5][0] = packet[0][0];
-        self.sea_packet[6..22].copy_from_slice(&packet[1..17]);
+    pub fn update_hulls_packet(&mut self, packet: hydro::Packet) {
+        self.hull_packet = packet;
+        self.rebuild_sea_packet();
     }
 }
 
@@ -799,7 +819,9 @@ impl PluginState for OceanState {
             w.u32(imp.born_tick);
         }
 
-        // Trail
+        // Trail (dynamic)
+        w.u32(self.trail.active_count as u32);
+        w.u32(self.trail.packets.len() as u32);
         for p in &self.trail.packets {
             w.f32(p.x);
             w.f32(p.z);
@@ -870,17 +892,20 @@ impl PluginState for OceanState {
             w.f32s(&entry.diag.moment);
         }
 
-        // PieceParts (BTreeMap order)
+        // PieceParts (BTreeMap order, dynamic Vecs)
         w.u32(self.piece_parts.len() as u32);
         for (id, parts) in &self.piece_parts {
             w.str(id);
             w.u32(parts.count);
+            w.u32(parts.orientations.len() as u32);
             for q in &parts.orientations {
                 w.f32s(q);
             }
+            w.u32(parts.columns.len() as u32);
             for c in &parts.columns {
                 w.f32s(c);
             }
+            w.u32(parts.half_extents.len() as u32);
             for e in &parts.half_extents {
                 w.f32s(e);
             }
@@ -918,8 +943,8 @@ impl PluginState for OceanState {
         let water_y = r.f32()?;
 
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 512 * 1024 {
-            return Err("pe-ocean snapshot config exceeds 512 KiB".into());
+        if cfg_len > SNAPSHOT_CONFIG_MAX_BYTES {
+            return Err("pe-ocean snapshot config exceeds limit".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
         let config: OceanConfig = world::parse_json_slice(cfg_bytes)?;
@@ -969,9 +994,14 @@ impl PluginState for OceanState {
             });
         }
 
-        let mut packets = [Dipole::EMPTY; TRAIL_COUNT];
-        for p in &mut packets {
-            *p = Dipole {
+        let active_count = r.u32()? as usize;
+        let pkt_len = r.u32()? as usize;
+        if active_count > pkt_len || pkt_len > world::budgets::SAFE_MAX_COUNT {
+            return Err("pe-ocean snapshot trail count out of bounds".into());
+        }
+        let mut packets = Vec::with_capacity(pkt_len);
+        for _ in 0..pkt_len {
+            packets.push(Dipole {
                 x: r.f32()?,
                 z: r.f32()?,
                 fx: r.f32()?,
@@ -982,11 +1012,14 @@ impl PluginState for OceanState {
                 age: r.f32()?,
                 variance: r.f32()?,
                 owner: r.u64()?,
-            };
+            });
         }
-        let mut oldest = [0u8; TRAIL_COUNT];
-        oldest.copy_from_slice(r.take(TRAIL_COUNT)?);
-        let trail = TrailState { packets, oldest };
+        let oldest = r.take(pkt_len)?.to_vec();
+        let trail = TrailState {
+            packets,
+            oldest,
+            active_count,
+        };
 
         let hull_len = r.u32()? as usize;
         if hull_len > MAX_HULLS {
@@ -1069,17 +1102,29 @@ impl PluginState for OceanState {
         for _ in 0..parts_len {
             let id = r.string(128)?;
             let count = r.u32()?;
-            let mut orientations = [[0.0, 0.0, 0.0, 1.0]; 16];
-            for q in &mut orientations {
-                *q = r.f32_array()?;
+            let orient_len = r.u32()? as usize;
+            if orient_len > MAX_COMPOUND_PARTS {
+                return Err("pe-ocean snapshot piece_parts orientations out of bounds".into());
             }
-            let mut columns = [[0.0; 4]; 16];
-            for c in &mut columns {
-                *c = r.f32_array()?;
+            let mut orientations = Vec::with_capacity(orient_len);
+            for _ in 0..orient_len {
+                orientations.push(r.f32_array()?);
             }
-            let mut half_extents = [[0.0; 3]; 16];
-            for e in &mut half_extents {
-                *e = r.f32_array()?;
+            let col_len = r.u32()? as usize;
+            if col_len > MAX_COMPOUND_PARTS {
+                return Err("pe-ocean snapshot piece_parts columns out of bounds".into());
+            }
+            let mut columns = Vec::with_capacity(col_len);
+            for _ in 0..col_len {
+                columns.push(r.f32_array()?);
+            }
+            let ext_len = r.u32()? as usize;
+            if ext_len > MAX_COMPOUND_PARTS {
+                return Err("pe-ocean snapshot piece_parts extents out of bounds".into());
+            }
+            let mut half_extents = Vec::with_capacity(ext_len);
+            for _ in 0..ext_len {
+                half_extents.push(r.f32_array()?);
             }
             piece_parts.insert(
                 id,
@@ -1276,9 +1321,9 @@ impl SimPlugin for OceanPlugin {
             dt: ctx.dt,
             gravity: ctx.physics.config().gravity,
         };
-        let sea_copy = ocean.sea_packet;
+        let sea_copy = ocean.sea_packet.clone();
         let basis_copy = ocean.basis;
-        let trail_copy = ocean.trail;
+        let trail_copy = ocean.trail.clone();
         let terrain_ref = &ctx.stage.terrain;
         let hydrology_ref = &ocean.compiled_hydrology;
 
@@ -1294,7 +1339,7 @@ impl SimPlugin for OceanPlugin {
                 let (mut surface, bottom, wet) =
                     shelf::contact_at(&sea_copy, &basis_copy, terrain_ref, p);
                 if wet && !hydrology_ref.clipped(Vec3::new(x, surface.0, z), None) {
-                    if mask != 0 {
+                    if !mask.is_empty() {
                         trail_copy.incoming(
                             &sea_copy,
                             mask,
@@ -1311,7 +1356,7 @@ impl SimPlugin for OceanPlugin {
                 }
             },
         )?;
-        ocean.update_hulls_packet(&hulls_packet);
+        ocean.update_hulls_packet(hulls_packet);
         ocean.hull_owners = owners;
         Ok(())
     }
@@ -1339,9 +1384,9 @@ impl SimPlugin for OceanPlugin {
             return Ok(());
         }
 
-        let mut hulls_packet = [[0.0; 4]; 1 + MAX_HULLS * 4];
+        let mut hulls_packet = Vec::new();
         let (owner_keys, owners) = hydro::refresh(&mut hulls_packet, ctx.physics, &ocean.hulls);
-        ocean.update_hulls_packet(&hulls_packet);
+        ocean.hull_packet = hulls_packet;
         ocean.hull_owners = owners;
 
         for (id, rock) in ocean.rocks.iter_mut() {
@@ -1351,7 +1396,7 @@ impl SimPlugin for OceanPlugin {
                 rock.position = pres.translation;
             }
         }
-        ocean.pack_rocks();
+        ocean.rebuild_sea_packet();
 
         ocean.trail.step(&ocean.sea_packet, ocean.tick, &owner_keys);
         Ok(())
@@ -1411,8 +1456,10 @@ impl SimPlugin for OceanPlugin {
             }
         }
         // Reset transient wake/ripple histories on level handoff.
-        new.trail = TrailState::EMPTY;
+        new.trail = TrailState::empty();
         new.impulses.clear();
+        new.hull_packet.clear();
+        new.hull_owners.clear();
         new.rebuild_derived(None);
         Ok(())
     }
@@ -1465,6 +1512,7 @@ impl SimPlugin for OceanPlugin {
                             "weather": {"type": "number", "minimum": 0, "maximum": 1},
                             "foamLife": {"type": "number", "minimum": 0.05, "maximum": 10},
                             "density": {"type": "number", "minimum": 1, "maximum": 2000},
+                            "sprayCapacity": {"type": "integer", "minimum": 64, "maximum": MAX_SPRAY_CAPACITY},
                             "bodies": {"type": "array"},
                             "dry": {"type": "array"}
                         }
@@ -1520,7 +1568,7 @@ impl SimPlugin for OceanPlugin {
                 ),
                 ScriptMethodDesc::command(
                     "ripple",
-                    "Emit a transient interactive ripple impulse (max 8 active per 20-tick window).",
+                    "Emit a transient interactive ripple impulse.",
                     json!({
                         "type": "object",
                         "required": ["point", "amplitude", "radius"],
@@ -1817,6 +1865,10 @@ impl SimPlugin for OceanPlugin {
                 if let Some(v) = args.get("density").and_then(Value::as_f64) {
                     spec.density = v as f32;
                 }
+                if let Some(v) = args.get("sprayCapacity").and_then(Value::as_u64) {
+                    spec.spray_capacity = u32::try_from(v)
+                        .map_err(|_| "ocean.configure.sprayCapacity out of u32")?;
+                }
                 spec.validate()?;
 
                 if let Some(bodies_val) = args.get("bodies") {
@@ -1838,6 +1890,7 @@ impl SimPlugin for OceanPlugin {
                 ocean.config.validate()?;
                 ocean.spectral_active = true;
                 ocean.spectral = SpectralRuntime::from_config(&spec, ocean.world_seed);
+                ocean.rebuild_sea_packet();
                 ocean.resolve_weather(ctx);
                 ocean.air.update(&mut ocean.sea_packet);
                 ocean.basis = waves::prepare(&ocean.sea_packet, ocean.frame_xz());

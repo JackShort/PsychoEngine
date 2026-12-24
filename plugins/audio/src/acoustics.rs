@@ -24,8 +24,18 @@ pub fn compile_routes(
     rooms: &BTreeMap<String, RoomConfig>,
     portals: &BTreeMap<String, PortalConfig>,
 ) -> Result<Routes> {
+    let mut adj: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for (key, link) in portals {
+        adj.entry(link.from.as_str())
+            .or_default()
+            .push((key.as_str(), link.to.as_str()));
+        adj.entry(link.to.as_str())
+            .or_default()
+            .push((key.as_str(), link.from.as_str()));
+    }
+
     fn dfs(
-        portals: &BTreeMap<String, PortalConfig>,
+        adj: &BTreeMap<&str, Vec<(&str, &str)>>,
         src: &str,
         room: &str,
         visited: &mut BTreeSet<String>,
@@ -46,21 +56,16 @@ pub fn compile_routes(
         if path.len() >= 4 {
             return Ok(());
         }
-        for (key, link) in portals {
-            let other = if link.from == room {
-                &link.to
-            } else if link.to == room {
-                &link.from
-            } else {
-                continue;
-            };
-            if !visited.insert(other.clone()) {
-                continue;
+        if let Some(edges) = adj.get(room) {
+            for &(key, other) in edges {
+                if !visited.insert(other.to_owned()) {
+                    continue;
+                }
+                path.push(key.to_owned());
+                dfs(adj, src, other, visited, path, out)?;
+                path.pop();
+                visited.remove(other);
             }
-            path.push(key.clone());
-            dfs(portals, src, other, visited, path, out)?;
-            path.pop();
-            visited.remove(other);
         }
         Ok(())
     }
@@ -68,7 +73,7 @@ pub fn compile_routes(
     let mut routes = Routes::new();
     for key in rooms.keys() {
         let mut seen = BTreeSet::from([key.clone()]);
-        dfs(portals, key, key, &mut seen, &mut Vec::new(), &mut routes)?;
+        dfs(&adj, key, key, &mut seen, &mut Vec::new(), &mut routes)?;
     }
     Ok(routes)
 }

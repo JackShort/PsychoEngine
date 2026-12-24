@@ -1,0 +1,335 @@
+//! A tick leaves out the groups that rest. No result may show that: a world
+//! must equal its twin that visits every body in every tick.
+use super::memory_tests::restless;
+use super::*;
+use crate::plugin::services::{WaterField, WaterSurfaceSample};
+use std::collections::BTreeMap;
+
+/// Step a world and a copy that leaves nothing out.
+fn step_twin(w: &mut Physics, t: &Terrain, level: f32, tick: u32, field: Option<&dyn WaterField>, what: &str) {
+    let mut twin = restless(w);
+    let divided = w.0.groups().is_some();
+    let expected = twin.step_at_with_water(t, level, tick, field);
+    let done = w.step_at_with_water(t, level, tick, field);
+    assert_eq!((&done, &expected), (&Ok(()), &Ok(())), "{what}, tick {tick}");
+    // An error in a tick with groups left out leads to a full one. That must
+    // not hide a mistake here.
+    let kept = w.0.groups().is_some() || !divided;
+    assert!(kept || !what.starts_with("touch"), "{what}, tick {tick}: gave up the groups");
+    if *w != twin {
+        for ((id, a), b) in w.poses().zip(twin.poses().map(|(_, b)| b)) {
+            assert_eq!(a, b, "{what}, tick {tick}, body {id}");
+        }
+        assert_eq!(w.events(), twin.events(), "{what}, tick {tick}");
+    }
+    assert_eq!(crate::fingerprint(w), crate::fingerprint(&twin), "{what}, tick {tick}");
+}
+
+fn left_out(w: &Physics, id: &str) -> bool {
+    w.0.groups().is_some_and(|g| g.leaves_out(id))
+}
+fn count_left_out(w: &Physics) -> usize {
+    w.poses().filter(|(id, _)| left_out(w, id)).count()
+}
+fn link(a: &str, b: &str, kind: JointKind) -> Joint {
+    Joint { id: Some(format!("{a}.{b}")), a: a.into(), b: b.into(), anchor_a: [0.; 3], anchor_b: [0.; 3], kind, contacts: false }
+}
+
+/// Many separate groups of every kind around a ball that never stops. The IDs
+/// mix static, resting and moving bodies, so that every index moves when some
+/// of them are left out.
+fn yard() -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for k in 0..8u8 {
+        let x = f32::from(k) * 2. - 7.;
+        for level in 0..=k % 3 {
+            put(&mut w, &format!("{level}stack{k}"), body(cube(0.25, 0.25, 0.25)), [x, 0.26 + f32::from(level) * 0.51, -4.]);
+        }
+    }
+    put(&mut w, "table", solid(cube(1., 0.1, 1.)), [-6., 1., 0.]);
+    put(&mut w, "cup", body(sphere(0.15)), [-6., 1.26, 0.]);
+    put(&mut w, "tray", body(cube(0.3, 0.1, 0.3)), [-5.4, 1.21, 0.5]);
+    put(&mut w, "lift", Body { kind: BodyKind::Kinematic, ..body(cube(1., 0.1, 1.)) }, [-2., 1., 0.]);
+    put(&mut w, "cargo", body(cube(0.2, 0.2, 0.2)), [-2., 1.31, 0.4]);
+    put(&mut w, "rider", Body { frame: Some("lift".into()), ..body(cube(0.2, 0.2, 0.2)) }, [-2., 1.31, -0.4]);
+    put(&mut w, "pallet", Body { kind: BodyKind::Kinematic, ..body(cube(1., 0.1, 1.)) }, [10., 1., 0.]);
+    put(&mut w, "sack", body(cube(0.2, 0.2, 0.2)), [10., 1.31, 0.4]);
+    put(&mut w, "broom", Body { kind: BodyKind::Kinematic, ..body(cube(0.1, 0.1, 0.5)) }, [-9., 0.2, -4.]);
+    put(&mut w, "hook", solid(cube(0.1, 0.1, 0.1)), [2., 3., 0.]);
+    for (k, id) in ["bell", "Bell", "clapper"].into_iter().enumerate() {
+        put(&mut w, id, body(sphere(0.15)), [2., 2.5 - k as f32 * 0.5, 0.]);
+    }
+    for (a, b) in [("bell", "hook"), ("Bell", "bell"), ("clapper", "Bell")] {
+        w.add_joint(link(a, b, JointKind::Rope { length: 0.5 })).unwrap();
+    }
+    put(&mut w, "zone", Body { sensor: true, ..solid(cube(1.5, 1., 1.5)) }, [6., 0.5, 0.]);
+    put(&mut w, "caller", body(cube(0.3, 0.3, 0.3)), [6., 0.31, 0.]);
+    put(&mut w, "cork", Body { buoyancy: 0.6, ..body(cube(0.2, 0.2, 0.2)) }, [6., 0.21, 4.]);
+    put(&mut w, "post", solid(cube(0.2, 1., 0.2)), [3., 1., 4.]);
+    put(&mut w, "a_ball", Body { can_sleep: false, velocity: [1.2, 0., 0.9], linear_damping: 0., ..body(sphere(0.3)) }, [-8., 0.3, 2.5]);
+    w
+}
+
+struct Swell;
+impl WaterField for Swell {
+    fn sample(&self, at: glam::Vec3, seconds: f32) -> Option<WaterSurfaceSample> {
+        let height = 0.6 * (seconds * 0.7 + at.x * 0.2).sin();
+        Some(WaterSurfaceSample { height, normal: glam::Vec3::Y, density: 1., drag: 2.5, kind: 1, ..Default::default() })
+    }
+}
+
+/// Everything that may wake a group, at random and on several thread counts.
+#[test]
+fn no_result_shows_which_groups_are_left_out() {
+    let _turn = thread_turn();
+    let mut woken = BTreeMap::<&str, usize>::new();
+    let mut idle = 0;
+    for (threads, seed) in [(1, 1u32), (3, 2), (8, 3), (16, 4), (1, 5), (8, 6)] {
+        crate::physics::set_threads(threads);
+        let (mut w, mut t, mut level) = (yard(), Terrain { water: crate::Water::Sea, ..Default::default() }, -2f32);
+        let mut state = seed;
+        let mut roll = |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % n
+        };
+        let mut past = vec![];
+        for tick in 1..=600u32 {
+            let far = w.poses().filter(|(_, p)| p.translation.iter().any(|x| x.abs() > 60.)).map(|(id, _)| id.to_owned());
+            for id in far.collect::<Vec<_>>() {
+                w.remove(&id).unwrap();
+            }
+            let ids = w.poses().map(|(id, _)| id.to_owned()).collect::<Vec<_>>();
+            // Rather a body that is left out, as those are what this is about.
+            let out = ids.iter().filter(|id| left_out(&w, id)).cloned().collect::<Vec<_>>();
+            let from = if out.is_empty() || roll(4) == 0 { &ids } else { &out };
+            let id = &from[roll(from.len())];
+            let (kind, pose) = (w.body(id).unwrap().kind, w.pose(id).unwrap().clone());
+            let [x, y, z] = pose.translation;
+            let plate = ["lift", "pallet"][roll(2)];
+            let small = |r: usize| r as f32 * 0.4 - 0.8;
+            let mut field: Option<&dyn WaterField> = None;
+            // A broom goes back and forth through the stacks.
+            if tick % 200 == 60 {
+                let there = w.pose("broom").unwrap().translation[0] > 0.;
+                w.apply("broom", BodyAction::Velocity([if there { -5. } else { 5. }, 0., 0.])).unwrap();
+            }
+            let what = if tick < 60 || tick % 12 != 0 { "touch" } else {
+                match (roll(17), kind) {
+                    (0, BodyKind::Dynamic) => {
+                        w.apply(id, BodyAction::Force([small(roll(5)) * 30., 40., 0.])).unwrap();
+                        "force"
+                    }
+                    (1, BodyKind::Dynamic) => {
+                        w.apply(id, BodyAction::Impulse([small(roll(5)), 1., small(roll(5))])).unwrap();
+                        "impulse"
+                    }
+                    (2 | 3, BodyKind::Dynamic) => {
+                        w.apply(id, BodyAction::Teleport { translation: [small(roll(5)) * 8., y + 0.6, z], rotation: pose.rotation }).unwrap();
+                        "teleport"
+                    }
+                    (4, _) => {
+                        w.apply(id, BodyAction::Enabled(!pose.enabled)).unwrap();
+                        "enable or disable"
+                    }
+                    (5, _) => {
+                        // Drop what lies on something, or cut a rope.
+                        let id = ["table", "lift", "0stack2", "0stack5", "post"][roll(5)];
+                        if w.pose(id).is_some() && w.remove(id).is_ok() { "remove a support" } else { "touch" }
+                    }
+                    (6, _) if w.pose(plate).is_some_and(|p| p.enabled) => {
+                        let [x, y, z] = w.pose(plate).unwrap().translation;
+                        let translation = [x + small(roll(5)) * 0.1, y + 0.05, z];
+                        w.apply(plate, BodyAction::KinematicTarget { translation, rotation: IDENTITY }).unwrap();
+                        "move a platform"
+                    }
+                    (7, _) if w.pose(plate).is_some_and(|p| p.enabled) => {
+                        let request = CharacterMove { displacement: [0.05, 0., 0.02], ..Default::default() };
+                        w.apply(plate, BodyAction::MoveAndSlide(request)).unwrap();
+                        "walk"
+                    }
+                    (8, BodyKind::Dynamic) if pose.enabled => {
+                        w.apply(id, BodyAction::Wheel(Wheel { stiffness: 900., damping: 60., ..Default::default() })).unwrap();
+                        "wheel"
+                    }
+                    (9, _) => {
+                        w.retune(roll(3), JointKind::Rope { length: 0.3 + roll(3) as f32 * 0.15 }).unwrap();
+                        "joint"
+                    }
+                    (10, _) => {
+                        t.elevation = [0., 0.05, -0.1][roll(3)];
+                        "ground"
+                    }
+                    (11, _) => {
+                        level = [-2., 0.3, 0.8][roll(3)];
+                        "water level"
+                    }
+                    (12, _) => {
+                        let bullet = Body { velocity: [(x + 9.) * 6., 0.5, z * 6.], ccd: roll(2) == 0, ..body(sphere(0.06)) };
+                        let _ = w.insert(&format!("{}bullet{tick}", roll(3)), &bullet, [-9., y, 0.], IDENTITY);
+                        "shoot"
+                    }
+                    (13, _) => {
+                        w.set_gravity([0., [-9.81, -7.][roll(2)], 0.]).unwrap();
+                        "gravity"
+                    }
+                    (14, _) if !past.is_empty() => {
+                        w = Physics::clone(&past[roll(past.len())]);
+                        "jump back"
+                    }
+                    (15, _) if kind != BodyKind::Static && w.pose("lift").is_some() && id != "lift" => {
+                        let to = pose.frame.is_none().then(|| "lift".to_owned());
+                        w.apply(id, BodyAction::Frame(to)).unwrap();
+                        "frame"
+                    }
+                    _ => {
+                        field = Some(&Swell);
+                        "water field"
+                    }
+                }
+            };
+            if tick % 97 == 0 {
+                past.push(w.clone());
+            }
+            let slept = out.iter().filter(|id| w.pose(id).is_some_and(|p| p.sleeping)).cloned().collect::<Vec<_>>();
+            step_twin(&mut w, &t, level, tick, field, &format!("{what} {id}, seed {seed}, {threads} threads"));
+            if slept.iter().any(|id| !w.pose(id).unwrap().sleeping) {
+                *woken.entry(what).or_default() += 1;
+            }
+            idle += count_left_out(&w);
+        }
+    }
+    crate::physics::set_threads(0);
+    println!("{woken:?}, {idle} left out");
+    assert!(idle > 20_000, "only {idle} bodies left out");
+    let causes = ["touch", "joint", "force", "impulse", "teleport", "enable or disable", "remove a support", "ground", "water level", "move a platform", "wheel"];
+    assert!(causes.iter().all(|cause| woken.get(cause).is_some_and(|&n| n >= 1)), "{woken:?}");
+    assert!(woken["touch"] >= 10, "{woken:?}");
+}
+
+/// Boxes in a row that rest, and one that never sleeps far away from them.
+fn row(count: u8) -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for k in 0..count {
+        put(&mut w, &format!("box{k:02}"), body(cube(0.25, 0.25, 0.25)), [f32::from(k), 0.26, 0.]);
+    }
+    put(&mut w, "restless", Body { can_sleep: false, ..body(sphere(0.2)) }, [0., 0.2, 40.]);
+    w
+}
+fn run(w: &mut Physics, ticks: u32, what: &str) {
+    for _ in 0..ticks {
+        let tick = w.0.water_tick.unwrap_or(0) + 1;
+        step_twin(w, &Terrain::default(), 0., tick, None, what);
+    }
+}
+
+#[test]
+fn a_tick_visits_only_what_moves_and_what_is_near() {
+    let _turn = thread_turn();
+    let mut w = row(20);
+    run(&mut w, 120, "touch");
+    assert_eq!(count_left_out(&w), 20);
+    // They are part of the world as before.
+    assert!(w.events().iter().filter(|e| e.phase == ContactPhase::Stay && e.b == GROUND_ID).count() == 21);
+    let down = PhysicsQuery::Ray { origin: [7., 3., 0.], direction: [0., -1., 0.], distance: 5., filter: QueryFilter::default() };
+    assert_eq!(w.query(&Terrain::default(), &down).unwrap()[0].id, "box07");
+    // An action wakes one group, and later that rests again.
+    w.apply("box07", BodyAction::Impulse([0., 1., 0.])).unwrap();
+    assert_eq!(count_left_out(&w), 19);
+    run(&mut w, 5, "touch");
+    assert!(count_left_out(&w) == 19 && !w.pose("box07").unwrap().sleeping);
+    run(&mut w, 300, "touch");
+    assert_eq!(count_left_out(&w), 20);
+    // A copy leaves out the same. A saved world finds the groups anew.
+    assert_eq!(count_left_out(&w.clone()), 20);
+    let mut loaded: Physics = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    assert_eq!((count_left_out(&loaded), &loaded), (0, &w));
+    run(&mut loaded, 30, "touch");
+    assert_eq!(count_left_out(&loaded), 20);
+}
+
+/// A body so fast that it leaves the padding of its bounds, with every choice
+/// of which side asks for swept tests.
+#[test]
+fn a_fast_body_hits_what_was_left_out() {
+    let _turn = thread_turn();
+    for (ccd, target_ccd) in [(true, false), (false, true), (true, true), (false, false)] {
+        for wall in [false, true] {
+            let what = format!("touch, bullet {ccd}, target {target_ccd}, wall {wall}");
+            let mut w = row(3);
+            let plate = Body { ccd: target_ccd, ..body(cube(0.1, 0.3, 0.3)) };
+            let kind = if wall { BodyKind::Static } else { BodyKind::Dynamic };
+            put(&mut w, "plate", Body { kind, ..plate }, [20., 0.31, 0.]);
+            put(&mut w, "bullet", Body { ccd, can_sleep: false, ..body(sphere(0.1)) }, [0., 0.1, 30.]);
+            run(&mut w, 200, &what);
+            assert_eq!(count_left_out(&w), 4, "{what}");
+            // 120 m/s are 2 m a tick.
+            let plate_x = w.pose("plate").unwrap().translation[0];
+            w.apply("bullet", BodyAction::Teleport { translation: [14.4, 0.4, 0.], rotation: IDENTITY }).unwrap();
+            w.apply("bullet", BodyAction::Velocity([120., 0., 0.])).unwrap();
+            run(&mut w, 6, &what);
+            let through = w.pose("bullet").unwrap().translation[0] > 22. && w.pose("plate").unwrap().translation[0] == plate_x;
+            assert_eq!(through, !ccd && !target_ccd, "{what}");
+        }
+    }
+}
+
+/// A wheel stands on a body without touching it as a collider does.
+#[test]
+fn a_wheel_wakes_the_raft_it_stands_on() {
+    let _turn = thread_turn();
+    let mut w = row(3);
+    put(&mut w, "raft", body(cube(1., 0.2, 1.)), [10., 0.21, 0.]);
+    put(&mut w, "cart", Body { can_sleep: false, ..body(cube(0.3, 0.1, 0.3)) }, [10., 5., 6.]);
+    run(&mut w, 150, "touch");
+    assert!(left_out(&w, "raft"));
+    w.apply("cart", BodyAction::Teleport { translation: [10.8, 1., 0.], rotation: IDENTITY }).unwrap();
+    let wheel = Wheel { stiffness: 3000., ..Default::default() };
+    w.apply("cart", BodyAction::Wheel(wheel)).unwrap();
+    run(&mut w, 1, "touch");
+    assert_eq!(w.pose("cart").unwrap().wheels[0].hit.as_ref().unwrap().id, "raft");
+    assert!(!left_out(&w, "raft") && !w.pose("raft").unwrap().sleeping);
+}
+
+/// Water in the hold of a ship, one metre above its middle.
+struct Hold;
+impl WaterField for Hold {
+    fn sample(&self, _: glam::Vec3, _: f32) -> Option<WaterSurfaceSample> {
+        None
+    }
+    fn sample_for_body(&self, _: glam::Vec3, _: f32, _: Option<&str>, deck: Option<&dyn Fn(&str) -> Option<(glam::Vec3, glam::Quat)>>) -> Option<WaterSurfaceSample> {
+        let (at, _) = deck?("ship")?;
+        Some(WaterSurfaceSample { height: at.y + 1., normal: glam::Vec3::Y, density: 1., drag: 2.5, kind: 1, ..Default::default() })
+    }
+}
+
+/// A water field may ask for the pose of any body, also of one left out.
+#[test]
+fn water_finds_the_deck_of_a_ship_at_rest() {
+    let _turn = thread_turn();
+    let mut w = row(3);
+    put(&mut w, "ship", Body { center_of_mass: [0.1, 0.2, 0.], ..body(cube(1., 0.2, 1.)) }, [10., 0.21, 0.]);
+    put(&mut w, "duck", Body { buoyancy: 3., can_sleep: false, ..body(sphere(0.2)) }, [10., 1.2, 9.]);
+    for tick in 1..=200 {
+        step_twin(&mut w, &Terrain::default(), 0., tick, Some(&Hold), "touch");
+    }
+    assert!(left_out(&w, "ship"));
+    assert!(w.pose("duck").unwrap().translation[1] > 1.);
+}
+
+/// A rope pulls in the bodies at both its ends, and a platform what lies on it.
+/// A rider keeps its platform in, as its place is computed anew at every impact.
+#[test]
+fn groups_hold_together_by_joints_frames_and_touch() {
+    let _turn = thread_turn();
+    let mut w = yard();
+    run(&mut w, 200, "touch");
+    assert!(["bell", "hook", "sack", "caller"].iter().all(|id| left_out(&w, id)));
+    assert!(["rider", "lift", "cargo"].iter().all(|id| !left_out(&w, id)));
+    w.apply("clapper", BodyAction::Impulse([0.3, 0., 0.])).unwrap();
+    assert!(!left_out(&w, "bell") && left_out(&w, "caller"));
+    run(&mut w, 100, "touch");
+    w.apply("pallet", BodyAction::Velocity([0., 0.3, 0.])).unwrap();
+    assert!(!left_out(&w, "sack") && left_out(&w, "caller"));
+    run(&mut w, 60, "touch");
+    assert!(w.pose("sack").unwrap().translation[1] > 1.5);
+}

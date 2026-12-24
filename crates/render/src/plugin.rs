@@ -204,10 +204,23 @@ pub struct FrameView<'a> {
     pub tick: u32,
     pub alpha: f32,
     pub gpu_frame: u32,
+    /// The picture starts over: a camera cut, another size or anything `restart` stands for.
+    /// What a plugin gathers per pixel over several frames is no longer valid.
     pub reset: bool,
     pub camera_cut: bool,
+    /// The game on screen is at another moment than it would be by playing on: after a rewind, a
+    /// jump of more than a second or a change of level. What a plugin moves on from tick to tick in
+    /// the world, such as fire or foam, starts over. It goes on through a camera cut. Films and
+    /// stills set it with `reset`.
+    pub restart: bool,
     pub compact_profile: bool,
     pub offline: bool,
+    /// How far the origin of a streamed world has moved since the level opened, in metres. A place
+    /// that the plugin keeps from frame to frame, on the graphics card or beside it, moves by the
+    /// difference to the `origin` it was made with. Several moves, a seek or a rollback can lie
+    /// between two frames. A place in the opening frame, like one in the settings, is this far off.
+    /// Shaders read the same from `f.origin`.
+    pub origin: Vec3,
     /// Optional borrowed reference to the active project metadata (terrain, environment, configs).
     pub project: Option<&'a world::Project>,
 }
@@ -231,8 +244,10 @@ impl Default for FrameView<'_> {
             gpu_frame: 0,
             reset: false,
             camera_cut: false,
+            restart: false,
             compact_profile: false,
             offline: false,
+            origin: Vec3::ZERO,
             project: None,
         }
     }

@@ -2,7 +2,7 @@
 // engine's bounded RFC 7932 streams (22-bit window, no shared dictionary or
 // metadata). The worker checks the encoded SHA-256 before entering this code
 // and the complete original SHA-256 before using any output.
-const maximum = 64 * 1024 * 1024
+const maximum = 512 * 1024 * 1024
 const bad = () => { throw Error('Unsupported game transfer') }
 function ranges(start, bits) {
   const base = bits.map(width => {
@@ -58,9 +58,9 @@ export function unpack(bytes, size) {
   if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > maximum ||
       !Number.isSafeInteger(size) || size <= 0 || size > maximum) bad()
   const limit = bytes.length * 8
-  let bit = 0, budget = 16 * 1024 * 1024, blocks = 0
+  let bit = 0, budget = 128 * 1024 * 1024, blocks = 0
   function peek() {
-    const i = bit >>> 3
+    const i = Math.floor(bit / 8)
     return (bytes[i] | bytes[i+1]<<8 | bytes[i+2]<<16 | bytes[i+3]<<24) >>> (bit & 7)
   }
   function read(width) {
@@ -212,7 +212,7 @@ export function unpack(bytes, size) {
   const history = [4,11,15,16]
   let last = false
   while (!last) {
-    if (++blocks > 4096) bad()
+    if (++blocks > 32768) bad()
     last = !!read(1)
     if (last && read(1)) break
     const digits = read(2)+4
@@ -221,10 +221,10 @@ export function unpack(bytes, size) {
     if (end > size) bad()
     if (!last && read(1)) {
       align()
-      const from = bit >>> 3
+      const from = Math.floor(bit / 8)
       bit += (end-pos)*8
       if (bit > limit) bad()
-      out.set(bytes.subarray(from,bit>>>3),pos)
+      out.set(bytes.subarray(from,Math.floor(bit / 8)),pos)
       pos = end
       continue
     }

@@ -7,7 +7,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [install.md](install.md) | Install `pe`, pin or roll back versions, and configure offline or sandboxed environments. |
-| [browser-runtime.md](browser-runtime.md) | On-demand and offline provisioning of Node, Playwright, and Chrome for WebGPU previews and film. |
+| [browser-runtime.md](browser-runtime.md) | On-demand and offline provisioning of Node, Playwright, and Chrome for explicit browser parity, live dev browser, and film checks (native headless previews need no browser download). |
 | [daemon.md](daemon.md) | Share one local `pe daemon` over a user-scoped socket or named pipe with grant and root limits. |
 | [mcp-resources.md](mcp-resources.md) | Read guides, project summaries, scripts, artifacts, runs, and prompts via `pe mcp` resources. |
 | [delivery.md](delivery.md) | Check the asset and texture budget, then package, verify, and serve self-contained static web exports (`index.html`, `manifest.json`, Brotli chunks). |
@@ -122,10 +122,11 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [forward-lighting.md](forward-lighting.md) | WebGPU forward shading architecture, WGSL specialization overrides, and lighting pipeline stages. |
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |
-| [terrain.md](terrain.md) | Kilometres of ground drawn from a quadtree (`terrain.landscape`), painted layers, holes, and how collision, navigation and shadows read them. |
+| [terrain.md](terrain.md) | Partitioned 3D Mesh Terrain (`pe-terrain`): landforms, GPU hydraulic/thermal erosion, 3D SDF caves/arches/overhangs, self-solving pads/switchback roads/rivers/lakes, triplanar PBR, 3D PCG coupling, and topographic inspection. |
 | [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
 | [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, 256-light clusters, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |
+| [particle-sheets.md](particle-sheets.md) | Particles that play a film from one surface (flipbook, SubUV), lit by the scene and drawn from back to front. |
 | [light-profiles.md](light-profiles.md) | Photometric IES (`.ies`) distributions and projected image gobos on spot lights. |
 | [sun-detail.md](sun-detail.md) | High-resolution near sun detail shadow cascade and cache budgeting. |
 | [mesh-tracing.md](mesh-tracing.md) | Baseline WebGPU compute triangle ray tracing for GI probes, glossy reflections, proxy shadows, and path-traced reference. |
@@ -142,7 +143,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [live.md](live.md) | Launch/attach live dev sessions (`runtime.open`, `pe play --edit`), live hot-swaps (`runtime.apply`), F1 GPU debugger, Sun cache, HDR sampling, and Studio Activity Feed. |
-| [visual-diagnostics.md](visual-diagnostics.md) | Offline paired `view.diagnose`, lossless numeric `view.buffer` channels, overlays, `view.records`, and `view.compare`. |
+| [visual-diagnostics.md](visual-diagnostics.md) | Native headless (and browser parity) `view.diagnose`, lossless numeric `view.buffer` channels, overlays, `view.records`, and `view.compare`. |
 | [debug-draw.md](debug-draw.md) | Presentation-only 3D world debug lines, boxes, spheres, points, and labels returned from gameplay `step`. |
 | [profiling.md](profiling.md) | WebGPU frame timing, startup/transfer metrics, sun cache budgeting, `profile.measure`, `profile.forward`, and `profile.triage`. |
 | [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `c.span`/`c.gauge`/`c.counter` marks, spike isolation, and Perfetto traces. |

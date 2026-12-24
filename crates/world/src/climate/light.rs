@@ -451,13 +451,16 @@ impl Lookup {
         let [width, height] = q.size();
         let c = Spectrum::new(o);
         let n = (height - 1) as f32;
-        let mut rows = Vec::with_capacity(height as usize);
+        // Each row follows the air along one elevation, which is nearly all of
+        // the work. A moving sun asks for them again in every frame.
+        let rows = crate::parallel::par_map_indexed(&(0..height).collect::<Vec<_>>(), 8, |_, &k| {
+            let u = k as f32 / n;
+            (Row::integrate(o, c, s, u * u, q), u * u)
+        });
         let mut average = Vec3::ZERO;
         let mut feedback = Vec3::ZERO;
-        for k in 0..height {
+        for (k, &(row, y)) in rows.iter().enumerate() {
             let u = k as f32 / n;
-            let y = u * u;
-            let row = Row::integrate(o, c, s, y, q);
             // Analytic solid-angle weights for rings spaced in sqrt(elevation).
             let a = (u - 0.5 / n).max(0.);
             let b = (u + 0.5 / n).min(1.);
@@ -478,7 +481,6 @@ impl Lookup {
             }
             average += integral * (weight / 8.);
             feedback += row.incoming * weight;
-            rows.push((row, y));
         }
         // Isotropic multiple-scattering closure. After the first directional
         // integral, return the incident mean through each row's integrated

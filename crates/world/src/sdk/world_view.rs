@@ -6,16 +6,10 @@ use super::*;
 use crate::physics::Pose;
 use psychoscript::{Args, HostCtx, HostFunction, Val};
 
-const MAX_VISITS: u32 = u32::MAX / 2;
+pub(crate) const MAX_VISITS: u32 = u32::MAX / 2;
 const MAX_QUERY_INPUT: usize = usize::MAX / 2;
 const MAX_AGGREGATES: usize = usize::MAX / 2;
 const MAX_COLUMNS: usize = usize::MAX / 2;
-
-#[derive(Clone)]
-pub(super) struct MemberMeta {
-    pub handle: Handle,
-    pub components: Map<String, Value>,
-}
 
 #[derive(Clone)]
 pub(super) enum ActorMode {

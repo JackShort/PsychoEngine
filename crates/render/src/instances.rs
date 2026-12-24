@@ -39,18 +39,32 @@ pub struct Instances{
     pending_attr:[Vec<crate::shadow_attribution::RawCasterSubmission>;CASCADES],
     committed_attr:Vec<crate::shadow_attribution::RawCasterSubmission>,
 }
+pub(crate) const WEB_MAX_INSTANCES:usize=500_000;
+pub(crate) const WEB_MAX_GROUPS:usize=8_192;
+pub(crate) const NATIVE_MAX_INSTANCES:usize=2_000_000;
+pub(crate) const NATIVE_MAX_GROUPS:usize=65_536;
+
+pub(crate) fn instance_limits(native:bool)->(usize,usize){
+    if native{(NATIVE_MAX_INSTANCES,NATIVE_MAX_GROUPS)}else{(WEB_MAX_INSTANCES,WEB_MAX_GROUPS)}
+}
+
+fn validate_groups(groups:&[Prototype],native:bool,max_buffer_size:u64)->Result<(usize,u64),String>{
+    let n=groups.iter().map(|g|g.instances.len()).sum::<usize>();
+    let (max_instances,max_groups)=instance_limits(native);
+    if n>max_instances||groups.len()>max_groups||groups.iter().any(|g|g.instances.iter().any(|v|{
+        let m=Mat4::from_cols_array(&v.matrix);
+        !m.is_finite()||m.determinant().abs()<1e-10||v.color.iter().any(|x|!x.is_finite())
+    })){return Err("invalid prototype placements".into())}
+    let buf_bytes=(n as u64).saturating_mul(2).saturating_add(1).saturating_mul(std::mem::size_of::<Object>() as u64);
+    if buf_bytes>max_buffer_size{
+        return Err("prototype instance buffer exceeds adapter limit".into());
+    }
+    Ok((n,buf_bytes))
+}
+
 impl Instances{
     pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group],output:usize,native:bool)->Result<Self,String>{
-        let n=groups.iter().map(|g|g.instances.len()).sum::<usize>();
-        let (max_instances,max_groups)=if native{(200_000,2_048)}else{(50_000,512)};
-        if n>max_instances||groups.len()>max_groups||groups.iter().any(|g|g.instances.iter().any(|v|{
-           let m=Mat4::from_cols_array(&v.matrix);
-           !m.is_finite()||m.determinant().abs()<1e-10||v.color.iter().any(|x|!x.is_finite())
-        })){return Err("invalid prototype placements".into())}
-        let buf_bytes=((n*2+1) as u64).saturating_mul(std::mem::size_of::<Object>() as u64);
-        if buf_bytes>d.limits().max_buffer_size{
-            return Err("prototype instance buffer exceeds adapter limit".into());
-        }
+        let (n,buf_bytes)=validate_groups(groups,native,d.limits().max_buffer_size)?;
         let buffer=empty(d,"prop instances",B::VERTEX|B::COPY_DST,buf_bytes as usize);
         let mut jobs=Jobs::default();
         let cluster_base=groups.iter().map(|g|{
@@ -59,7 +73,7 @@ impl Instances{
             for v in &g.instances{jobs.add(group,v.tag);}
             Some(base)
         }).collect();
-        let cuts=Cuts::new(d,forest,&jobs,true,output,native)?;
+        let cuts=Cuts::new(d,forest,&jobs,&[],true,output,native)?;
         Ok(Self{
             device:d.clone(),buffer,cuts,jobs,cluster_base,items:Vec::with_capacity(n*2+1),
             batches:vec![],shadows:vec![],
@@ -264,10 +278,28 @@ impl Instances{
         self.upload(q);
     }
     fn upload(&mut self,q:&Queue){
-        let bytes=self.items.len()*std::mem::size_of::<Object>();
-        if bytes as u64>self.buffer.size(){
-            let cap=(self.items.len().next_power_of_two()).max(1)*std::mem::size_of::<Object>();
-            self.buffer=empty(&self.device,"prop instances",B::VERTEX|B::COPY_DST,cap);
+        let stride=std::mem::size_of::<Object>();
+        let max_bytes=self.device.limits().max_buffer_size;
+        let max_items=((max_bytes/stride as u64).min(u32::MAX as u64))as usize;
+        if self.items.len()>max_items{
+            let limit=max_items as u32;
+            self.items.truncate(max_items);
+            let clamp_draws=|list:&mut Vec<Draw>|{
+                list.retain_mut(|d|{
+                    if d.placements.start>=limit{return false}
+                    d.placements.end=d.placements.end.min(limit);
+                    !d.placements.is_empty()
+                });
+            };
+            clamp_draws(&mut self.batches);
+            clamp_draws(&mut self.shadows);
+            for list in &mut self.cascades{clamp_draws(list);}
+        }
+        let bytes=(self.items.len()as u64).saturating_mul(stride as u64);
+        if bytes>self.buffer.size(){
+            let grown=self.items.len().checked_next_power_of_two().unwrap_or(self.items.len()).max(1);
+            let cap_bytes=(grown as u64).saturating_mul(stride as u64).min(max_bytes).max(bytes);
+            self.buffer=empty(&self.device,"prop instances",B::VERTEX|B::COPY_DST,cap_bytes as usize);
         }
         q.write_buffer(&self.buffer,0,bytemuck::cast_slice(&self.items));
     }
@@ -299,5 +331,77 @@ impl Instances{
         let batch=if shadow{&self.shadows}else{&self.batches};
         for item in batch{p.draw_indexed(item.indices.clone(),0,item.placements.clone())}
         if !shadow&&let Some(c)=&self.cuts{c.draw(p,&self.buffer,std::mem::size_of::<Object>()as u64,None)}
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    fn sample_groups(group_count:usize,per_group:usize)->Vec<Prototype>{
+        let placement=art::scene::Placement::place(Mat4::IDENTITY,Vec3::ONE,1,true);
+        (0..group_count)
+            .map(|i|Prototype{
+                id:i as u32,
+                name:format!("proto_{i}"),
+                role:"prop".into(),
+                scatter:false,
+                instances:vec![placement;per_group],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lifted_limits_accept_over_50k_instances_and_512_groups(){
+        assert_eq!(instance_limits(false),(500_000,8_192));
+        assert_eq!(instance_limits(true),(2_000_000,65_536));
+
+        // Exceeds both old web limits (50,000 instances and 512 groups).
+        let web_groups=sample_groups(600,100);
+        let (count,bytes)=validate_groups(&web_groups,false,256<<20).unwrap();
+        assert_eq!(count,60_000);
+        assert_eq!(bytes,(60_000*2+1)*std::mem::size_of::<Object>() as u64);
+
+        // Adapter max_buffer_size still guards allocations cleanly.
+        let err=validate_groups(&web_groups,false,1<<20).unwrap_err();
+        assert!(err.contains("exceeds adapter limit"),"{err}");
+
+        // Exceeds old native group limit (2,048), accepted on both web (<= 8,192) and native.
+        let many_groups=sample_groups(2_500,1);
+        assert!(validate_groups(&many_groups,false,256<<20).is_ok());
+        assert!(validate_groups(&many_groups,true,256<<20).is_ok());
+
+        // Above web group ceiling (8,192) rejects web but passes native (<= 65,536).
+        let native_only_groups=sample_groups(WEB_MAX_GROUPS+1,1);
+        assert!(validate_groups(&native_only_groups,false,256<<20).is_err());
+        assert!(validate_groups(&native_only_groups,true,256<<20).is_ok());
+
+        // Singular / non-finite placement matrices remain rejected.
+        let mut bad=sample_groups(1,1);
+        bad[0].instances[0].matrix=[0.;16];
+        assert!(validate_groups(&bad,true,256<<20).is_err());
+    }
+
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn instances_new_accepts_over_50k_instances_and_512_groups_on_device(){
+        use std::task::{Context,Poll,Waker};
+        fn block_on<T>(future:impl std::future::Future<Output=T>)->T{
+            let mut future=std::pin::pin!(future);
+            loop{
+                if let Poll::Ready(v)=future.as_mut().poll(&mut Context::from_waker(Waker::noop())){
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance=wgpu::Instance::default();
+        let Ok(adapter)=block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {return};
+        let Ok((device,_queue))=block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {return};
+
+        let groups=sample_groups(600,100);
+        let inst=Instances::new(&device,&groups,&[],0,false).expect("60,000 instances across 600 groups must be accepted");
+        assert_eq!(inst.count,60_000);
+        assert!(inst.buffer.size()>=(60_000*2+1)*std::mem::size_of::<Object>() as u64);
     }
 }

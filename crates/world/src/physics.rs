@@ -29,6 +29,7 @@ mod motion;
 mod planar;
 pub use planar::Plane;
 mod query;
+mod rest;
 mod solver_types;
 mod contact_solver;
 mod joint_solver;
@@ -49,8 +50,8 @@ pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 
 pub const GROUND_ID: &str = "@terrain";
 pub const MAX_BODIES: usize = 8192;
-pub const MAX_CONTACTS: usize = 16384;
-pub const MAX_JOINTS: usize = 4096;
+pub const MAX_CONTACTS: usize = crate::budgets::SAFE_MAX_COUNT;
+pub const MAX_JOINTS: usize = crate::budgets::SAFE_MAX_COUNT;
 /// Every index of a mesh triangle is a u16.
 pub const MAX_MESH_VERTICES: usize = 65_536;
 pub const MAX_MESH_TRIANGLES: usize = 131_072;
@@ -939,6 +940,10 @@ struct Entry {
     /// framed dynamic bodies preserve frame-relative momentum across frame accelerations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frame_motion: Option<([f32; 3], [f32; 3])>,
+    /// How much water lifted a sleeping body with `buoyancy`, as a multiple of
+    /// its weight. A change wakes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lift: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -973,10 +978,8 @@ struct Snapshot {
     /// and `PartialEq`, and reset to empty on `Clone`.
     #[serde(skip)]
     broad: broad_tree::DerivedBroadPhase,
-    /// Derived non-serialized sleeping & broadphase synchronization metadata.
-    /// Ignored by serde and `PartialEq`, and reset to empty on `Clone`.
     #[serde(skip)]
-    step_cache: solver::StepCache,
+    fixed: query::FixedCache,
 }
 
 impl Snapshot {
@@ -1002,7 +1005,7 @@ impl Snapshot {
 /// including after checkpoint restore, so equality is reflexive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Snapshot")]
-pub struct Physics(Snapshot);
+pub struct Physics(rest::State);
 
 impl Eq for Physics {}
 
@@ -1012,10 +1015,7 @@ impl Physics {
     pub fn new(mut config: PhysicsConfig) -> Result<Self> {
         config.validate()?;
         checkpoint::config(&mut config);
-        Ok(Self(Snapshot {
-            config,
-            ..Default::default()
-        }))
+        Ok(Self(Snapshot { config, ..Default::default() }.into()))
     }
     /// Construct a physics world with an explicit project-configured body cap.
     pub fn with_body_limit(mut config: PhysicsConfig, max_bodies: usize) -> Result<Self> {
@@ -1024,11 +1024,12 @@ impl Physics {
         }
         config.validate()?;
         checkpoint::config(&mut config);
-        Ok(Self(Snapshot {
+        let state = Snapshot {
             config,
             body_limit: (max_bodies < crate::budgets::UNLIMITED_COUNT).then_some(max_bodies),
             ..Default::default()
-        }))
+        };
+        Ok(Self(state.into()))
     }
     pub fn max_bodies(&self) -> usize {
         self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)
@@ -1053,6 +1054,13 @@ impl Physics {
             .bodies
             .iter()
             .map(|(id, entry)| (id.as_str(), &entry.pose))
+    }
+    /// Every body with its pose, in the order of the IDs.
+    pub fn bodies(&self) -> impl ExactSizeIterator<Item = (&str, &Body, &Pose)> {
+        self.0
+            .bodies
+            .iter()
+            .map(|(id, entry)| (id.as_str(), &*entry.body, &entry.pose))
     }
     /// World-space axis-aligned bounding box `(min, max)` of a body in metres.
     pub fn bounds(&self, id: &str) -> Option<([f32; 3], [f32; 3])> {
@@ -1148,7 +1156,6 @@ impl Physics {
         pose.velocity = if stop { [0.; 3] } else { old.velocity };
         pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
         self.0.broad.invalidate();
-        self.0.step_cache.invalidate_all();
         Ok(())
     }
     pub fn events(&self) -> &[ContactEvent] {
@@ -1224,10 +1231,10 @@ impl Physics {
                 controller: None,
                 wheels: vec![],
                 frame_motion: None,
+                lift: None,
             },
         );
         self.0.broad.invalidate();
-        self.0.step_cache.invalidate_all();
         Ok(())
     }
     fn check_links(&self) -> Result<()> {
@@ -1291,29 +1298,25 @@ impl Physics {
             action,
             BodyAction::Teleport { .. } | BodyAction::Rotation(_)
         );
-        let entry = self
-            .0
-            .bodies
-            .get_mut(id)
-            .ok_or_else(|| format!("Unknown body {id}"))?;
+        if matches!(action, BodyAction::Frame(_)) {
+            // The body may join another group.
+            self.0.forget();
+        }
+        let (entry, config) = self.0.touch(id).ok_or_else(|| format!("Unknown body {id}"))?;
         let is_static = entry.body.kind == BodyKind::Static;
         let was_frame = entry.pose.frame.clone();
-        motion::apply(entry, action, self.0.config.plane)?;
+        motion::apply(entry, action, config.plane)?;
         if entry.pose.frame != was_frame {
             entry.frame_motion = seed_motion;
         }
         if is_enabled_action {
-            self.0.broad.invalidate();
-            self.0.step_cache.invalidate_all();
+            self.0.invalidate_broad();
         } else if is_teleport_or_rot {
             if is_static {
-                self.0.broad.mark_static_dirty();
-                self.0.step_cache.on_static_mutated();
+                self.0.mark_static_broad_dirty();
             } else {
-                self.0.step_cache.on_mobile_teleported();
+                self.0.clear_broad_mobile_mode();
             }
-        } else {
-            self.0.step_cache.clear_sleep();
         }
         Ok(())
     }
@@ -1351,10 +1354,17 @@ impl Physics {
     ) -> Result<()> {
         if tick > 0
             && water_y.is_finite()
-            && !self.is_empty()
-            && solver::try_fast_sleep_step(&mut self.0, terrain, tick, water)?
+            && let Some(need) = self.0.skip(terrain, water_y, water.map(|_| tick))
         {
+            solver::rest(need);
             return Ok(());
+        }
+        if self.0.groups().is_some() {
+            if tick > 0 && water_y.is_finite() && self.step_groups(terrain, water_y, tick, water).is_ok() {
+                return Ok(());
+            }
+            // An error is rare. A full tick finds the one to report.
+            self.0.forget();
         }
         self.check_links()?;
         if tick == 0 {
@@ -1364,11 +1374,52 @@ impl Physics {
             return Err("Invalid water level".into());
         }
         if self.is_empty() {
+            solver::rest(0);
             return Ok(());
         }
-        let moves = self.moves(terrain)?;
-        let wheels = self.wheels(terrain)?;
-        solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)
+        let entries = self.0.bodies.iter().collect::<Vec<_>>();
+        let moves = self.moves(terrain, &entries)?;
+        let wheels = self.wheels(terrain, &entries)?;
+        let (state, groups, watch) = self.0.parts();
+        if let solver::Done::Tick(found) =
+            solver::step(state, None, Some(watch), terrain, water_y, tick, &moves, &wheels, water)?
+        {
+            *groups = found;
+        }
+        Ok(())
+    }
+    /// A tick that leaves out the groups that rest.
+    fn step_groups(
+        &mut self,
+        terrain: &Terrain,
+        water_y: f32,
+        tick: u32,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<()> {
+        if let (_, Some(groups), _) = self.0.parts() {
+            groups.refresh();
+        }
+        let (mut moves, mut wheels) = Default::default();
+        // Only an action asks a body to walk or to drive.
+        if let Some(groups) = self.0.groups().filter(|g| g.asked) {
+            let entries = groups.entries(&self.0.bodies);
+            (moves, wheels) = (self.moves(terrain, &entries)?, self.wheels(terrain, &entries)?);
+        }
+        for id in wheels.forces.keys() {
+            self.0.touch(id);
+        }
+        while let (state, Some(groups), watch) = self.0.parts() {
+            groups.asked = false;
+            groups.refresh();
+            let done = solver::step(state, Some(groups), Some(watch), terrain, water_y, tick, &moves, &wheels, water)?;
+            if let solver::Done::Tick(found) = done {
+                if let Some(found) = found {
+                    *self.0.parts().1 = Some(found);
+                }
+                return Ok(());
+            }
+        }
+        Err("A body without a group was pushed".into())
     }
 }
 
@@ -1480,9 +1531,9 @@ impl Physics {
             .filter(|e| e.body.kind == BodyKind::Dynamic)
         {
             entry.quiet = 0;
+            entry.lift = None;
             entry.pose.sleeping = false;
         }
-        self.0.step_cache.clear_sleep();
         Ok(())
     }
     pub(crate) fn step_locked(
@@ -1524,14 +1575,14 @@ impl Physics {
             entry.force = [0.; 3];
             entry.torque = [0.; 3];
         }
-        let moves = scratch.moves(terrain)?;
-        let wheels = scratch.wheels(terrain)?;
-        solver::step(&mut scratch.0, terrain, water_y, tick, &moves, &wheels, water)?;
+        let entries = scratch.0.bodies.iter().collect::<Vec<_>>();
+        let moves = scratch.moves(terrain, &entries)?;
+        let wheels = scratch.wheels(terrain, &entries)?;
+        solver::step(&mut scratch.0, None, None, terrain, water_y, tick, &moves, &wheels, water)?;
         for (key, entry) in keep {
             scratch.0.bodies.insert(key, entry);
         }
         scratch.0.broad.invalidate();
-        scratch.0.step_cache.invalidate_all();
         *self = scratch;
         Ok(())
     }

@@ -4,8 +4,8 @@
 
 use crate::contact::Wheel;
 use crate::ground::{GroundView, StepReport};
-use crate::math::{norm_f32, norm_q};
-use crate::schema::{MAX_AXLES, MAX_GEARS, N, VehicleEntry, event_kind};
+use crate::math::{Q, norm_f32, norm_q};
+use crate::schema::{DEFAULT_AXLES, VehicleEntry, event_kind};
 use crate::signals;
 
 const RPM: f32 = 30.0 / std::f32::consts::PI;
@@ -22,12 +22,17 @@ pub fn valid(entry: &VehicleEntry) -> bool {
         return false;
     }
     if d.config.model == 1 {
-        if !d.config.curve.windows(2).all(|pair| pair[1][0] > pair[0][0]) {
+        if d.config.curve.len() < 2
+            || !d.config.curve.windows(2).all(|pair| pair[1][0] > pair[0][0])
+        {
             return false;
         }
         if d.config.idle_rpm >= d.config.redline {
             return false;
         }
+    }
+    if d.config.ratios.len() < d.config.gear_count as usize {
+        return false;
     }
     true
 }
@@ -68,7 +73,10 @@ pub fn shift(entry: &mut VehicleEntry, tick: u32, gear: i32) -> u32 {
     0
 }
 
-fn combustion_torque(rpm: f32, curve: [[f32; 2]; MAX_GEARS]) -> f32 {
+fn combustion_torque(rpm: f32, curve: &[[f32; 2]]) -> f32 {
+    if curve.is_empty() {
+        return 0.0;
+    }
     if rpm <= curve[0][0] {
         return curve[0][1];
     }
@@ -78,7 +86,7 @@ fn combustion_torque(rpm: f32, curve: [[f32; 2]; MAX_GEARS]) -> f32 {
             return va + (rpm - a) / (b - a) * (vb - va);
         }
     }
-    curve[MAX_GEARS - 1][1]
+    curve[curve.len() - 1][1]
 }
 
 fn electric(entry: &VehicleEntry, shaft: f32, ratio: f32, out: &mut StepReport) -> f32 {
@@ -152,7 +160,12 @@ pub fn run(
             * match gear {
                 -1 => -d.config.reverse,
                 0 => 0.0,
-                g => d.config.ratios[(g as usize - 1).min(MAX_GEARS - 1)],
+                g => d
+                    .config
+                    .ratios
+                    .get(g as usize - 1)
+                    .copied()
+                    .unwrap_or(1.0),
             };
         if gear == 0 {
             clutch = 0.0;
@@ -168,7 +181,7 @@ pub fn run(
             let limit = d.config.redline / RPM;
             let inertia = d.config.inertia;
             let crank = d.runtime.crank.max(idle);
-            let mapped = combustion_torque(crank * RPM, d.config.curve);
+            let mapped = combustion_torque(crank * RPM, &d.config.curve);
             let braking =
                 d.config.engine_brake * (1.0 - throttle) * ((crank - idle) / idle).clamp(0.0, 1.0);
             motor = mapped * throttle * (10.0 * (1.0 - crank / limit)).clamp(0.0, 1.0) - braking;
@@ -250,21 +263,22 @@ pub fn run(
 pub fn transfer(
     entry: &VehicleEntry,
     ground: &GroundView,
-    roles: &[[f32; 4]; N],
+    roles: &[Q],
     axle: &Axle,
-    ws: &[Wheel; N],
+    ws: &[Wheel],
     total: f32,
     dt: f32,
-) -> [f32; N] {
-    let count = (entry.vehicle.count as usize).min(N);
-    let mut torques = [0.0; N];
+) -> Vec<f32> {
+    let count = (entry.vehicle.count as usize).min(ws.len());
+    let mut torques = vec![0.0; count];
     for i in 0..count {
         torques[i] = axle.torque * roles[i][1].max(0.0) / total.max(1e-6) * ground.drive[i];
     }
     if axle.model == 0 || axle.differential == 0 {
         return torques;
     }
-    for group in 1..=MAX_AXLES {
+    let max_axle = ground.axle[..count].iter().copied().max().unwrap_or(0) as usize;
+    for group in 1..=max_axle {
         let mut slots = (0..count).filter(|&i| ground.axle[i] as usize == group && roles[i][1] > 0.0);
         let (Some(a), Some(b)) = (slots.next(), slots.next()) else {
             continue;
@@ -286,9 +300,11 @@ pub fn transfer(
     torques
 }
 
-pub fn record(entry: &mut VehicleEntry, ground: &GroundView, ws: &[Wheel; N]) {
-    let count = (entry.vehicle.count as usize).min(N);
-    let mut pairs = [[0.0; 4]; MAX_AXLES];
+pub fn record(entry: &mut VehicleEntry, ground: &GroundView, ws: &[Wheel]) {
+    let count = (entry.vehicle.count as usize).min(ws.len());
+    let max_axle = ground.axle[..count].iter().copied().max().unwrap_or(0) as usize;
+    let axle_slots = max_axle.max(DEFAULT_AXLES);
+    let mut pairs = vec![[0.0; 4]; axle_slots];
     let mut torque = 0.0f32;
     for (i, w) in ws[..count].iter().enumerate() {
         let group = ground.axle[i];
@@ -296,7 +312,7 @@ pub fn record(entry: &mut VehicleEntry, ground: &GroundView, ws: &[Wheel; N]) {
         if group == 0 {
             continue;
         }
-        let row = &mut pairs[(group as usize - 1).min(MAX_AXLES - 1)];
+        let row = &mut pairs[group as usize - 1];
         let k = if entry.vehicle.mounts[i][0] < 0.0 {
             0
         } else {
@@ -307,6 +323,6 @@ pub fn record(entry: &mut VehicleEntry, ground: &GroundView, ws: &[Wheel; N]) {
     }
     if let Some(d) = &mut entry.drive {
         d.runtime.axle_torque = norm_f32(torque);
-        d.runtime.axles = pairs.map(norm_q);
+        d.runtime.axles = pairs.into_iter().map(norm_q).collect();
     }
 }

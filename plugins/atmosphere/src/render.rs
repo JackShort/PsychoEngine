@@ -11,7 +11,7 @@
 //! never instantiate this plugin (0 B GPU).
 
 use crate::AtmospherePlugin;
-use crate::schema::{AtmosphereConfig, STORM_GPU_BYTES, TRAVEL_GPU_BYTES};
+use crate::schema::{AtmosphereConfig, CLOUD, STORM_GPU_BYTES, SURFACE, TRAVEL_GPU_BYTES};
 use crate::sim::AtmosphereState;
 use render::plugin::{
     FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
@@ -21,15 +21,19 @@ use world::Project;
 use world::plugin::{PluginId, PluginState};
 
 const NOISE_EXTENT: [u32; 2] = [512, 512];
-const ATLAS_EXTENT: [u32; 2] = [512, 2560];
+const ATLAS_TILE_WIDTH: u32 = 512;
+const ATLAS_TILE_HEIGHT: u32 = 2560; // 8 clouds * 320 px per column
+const ATLAS_EXTENT: [u32; 2] = [ATLAS_TILE_WIDTH, ATLAS_TILE_HEIGHT];
 const VIEW_EXTENT: [u32; 2] = [384, 216];
 const DOME_EXTENT: [u32; 2] = [128, 64];
 
-const SPRITE_COUNT: u32 = 12_288 + 2_048 + 2_048 + 1_024; // 17_408
-const SPRITE_BYTES: u64 = (SPRITE_COUNT as u64) * 48; // 835_584 B
-const CACHE_BYTES: u64 = 8 * 5 * 16; // 640 B
+const DEFAULT_SPRITE_COUNT: u32 = 12_288 + 2_048 + 2_048 + 1_024; // 17_408
+const DEFAULT_CLOUD_SLOTS: u32 = 8;
+const DEFAULT_RECEIVER_SLOTS: u32 = 8;
+const SPRITE_STRIDE_BYTES: u64 = 48; // 3 * vec4f
+const CACHE_STRIDE_BYTES: u64 = 5 * 16; // 5 * vec4f
+const RECEIVER_STRIDE_BYTES: u64 = 4 * 16; // 4 * vec4f
 const STATS_BYTES: u64 = 32 * 4; // 128 B
-const RECEIVERS_BYTES: u64 = 8 * 4 * 16; // 512 B
 
 /// Embedded native WGSL sources and linked shader builders for all 10 storm passes.
 pub mod shaders {
@@ -307,19 +311,26 @@ pub struct AtmosphereRenderInstance {
     scene_copy_view: wgpu::TextureView,
     scene_copy_extent: [u32; 2],
 
-    // Buffers
+    // Buffers & dynamic capacities
     storm: wgpu::Buffer,
+    storm_bytes: u64,
     storm_travel: wgpu::Buffer,
+    travel_bytes: u64,
     storm_cache: wgpu::Buffer,
+    cache_slots: u32,
     storm_stats: wgpu::Buffer,
     storm_receivers: wgpu::Buffer,
+    receiver_slots: u32,
     storm_sprites: wgpu::Buffer,
+    sprite_capacity: u32,
+    sprite_count: u32,
+    cloud_atlas_slots: u32,
 
     // Textures & views
     _noise_3d: wgpu::Texture,
     noise_3d_view: wgpu::TextureView,
     _shape_3d: wgpu::Texture,
-    _shape_3d_view: wgpu::TextureView,
+    shape_3d_view: wgpu::TextureView,
     _light_3d: wgpu::Texture,
     light_3d_view: wgpu::TextureView,
     _plan: wgpu::Texture,
@@ -350,6 +361,14 @@ pub struct AtmosphereRenderInstance {
     motion_pipe: wgpu::ComputePipeline,
     resolve_pipe: wgpu::RenderPipeline,
     draw_pipe: wgpu::RenderPipeline,
+
+    // Bind group layouts for rebuildable static bind groups
+    shape_bgl: wgpu::BindGroupLayout,
+    light_bgl: wgpu::BindGroupLayout,
+    sky_bgl: wgpu::BindGroupLayout,
+    census_bgl: wgpu::BindGroupLayout,
+    integrate_bgl: wgpu::BindGroupLayout,
+    draw_bgl: wgpu::BindGroupLayout,
 
     // Static bind groups
     noise_bg: wgpu::BindGroup,
@@ -396,10 +415,19 @@ impl AtmosphereRenderInstance {
 
         let storm = make_buf("pe-atmosphere.storm", STORM_GPU_BYTES);
         let storm_travel = make_buf("pe-atmosphere.stormTravel", TRAVEL_GPU_BYTES);
-        let storm_cache = make_buf("pe-atmosphere.stormCache", CACHE_BYTES);
+        let storm_cache = make_buf(
+            "pe-atmosphere.stormCache",
+            (DEFAULT_CLOUD_SLOTS as u64) * CACHE_STRIDE_BYTES,
+        );
         let storm_stats = make_buf("pe-atmosphere.stormStats", STATS_BYTES);
-        let storm_receivers = make_buf("pe-atmosphere.stormReceivers", RECEIVERS_BYTES);
-        let storm_sprites = make_buf("pe-atmosphere.stormSprites", SPRITE_BYTES);
+        let storm_receivers = make_buf(
+            "pe-atmosphere.stormReceivers",
+            (DEFAULT_RECEIVER_SLOTS as u64) * RECEIVER_STRIDE_BYTES,
+        );
+        let storm_sprites = make_buf(
+            "pe-atmosphere.stormSprites",
+            (DEFAULT_SPRITE_COUNT as u64) * SPRITE_STRIDE_BYTES,
+        );
 
         let (_noise_3d, noise_3d_view) =
             create_storage_texture(d, "pe-atmosphere.stormNoise3D", NOISE_EXTENT, rgba8);
@@ -776,15 +804,22 @@ impl AtmosphereRenderInstance {
             scene_copy_view,
             scene_copy_extent: extent,
             storm,
+            storm_bytes: STORM_GPU_BYTES,
             storm_travel,
+            travel_bytes: TRAVEL_GPU_BYTES,
             storm_cache,
+            cache_slots: DEFAULT_CLOUD_SLOTS,
             storm_stats,
             storm_receivers,
+            receiver_slots: DEFAULT_RECEIVER_SLOTS,
             storm_sprites,
+            sprite_capacity: DEFAULT_SPRITE_COUNT,
+            sprite_count: DEFAULT_SPRITE_COUNT,
+            cloud_atlas_slots: DEFAULT_CLOUD_SLOTS,
             _noise_3d,
             noise_3d_view,
             _shape_3d,
-            _shape_3d_view: shape_3d_view,
+            shape_3d_view,
             _light_3d,
             light_3d_view,
             _plan,
@@ -811,6 +846,12 @@ impl AtmosphereRenderInstance {
             motion_pipe,
             resolve_pipe,
             draw_pipe,
+            shape_bgl,
+            light_bgl,
+            sky_bgl,
+            census_bgl,
+            integrate_bgl,
+            draw_bgl,
             noise_bg,
             shape_bg,
             light_bg,
@@ -826,6 +867,178 @@ impl AtmosphereRenderInstance {
             needs_reset: true,
             last_tick: None,
             passes_encoded: 0,
+        }
+    }
+
+    fn rebuild_static_bind_groups(&mut self, d: &wgpu::Device) {
+        self.shape_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.shape.bg"),
+            layout: &self.shape_bgl,
+            entries: &[
+                bg_buf(0, &self.storm),
+                bg_buf(1, &self.storm_cache),
+                bg_tex(2, &self.noise_3d_view),
+                bg_sam(3, &self.linear_clamp),
+                bg_tex(4, &self.shape_3d_view),
+            ],
+        });
+        self.light_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.light.bg"),
+            layout: &self.light_bgl,
+            entries: &[
+                bg_buf(0, &self.storm),
+                bg_buf(1, &self.storm_cache),
+                bg_tex(2, &self.shape_3d_view),
+                bg_sam(3, &self.linear_clamp),
+                bg_tex(4, &self.light_3d_view),
+            ],
+        });
+        self.sky_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.sky.bg"),
+            layout: &self.sky_bgl,
+            entries: &[bg_buf(0, &self.storm), bg_tex(1, &self.dome_view)],
+        });
+        self.census_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.census.bg"),
+            layout: &self.census_bgl,
+            entries: &[
+                bg_buf(0, &self.storm),
+                bg_tex(1, &self.light_3d_view),
+                bg_sam(2, &self.linear_clamp),
+                bg_buf(3, &self.storm_stats),
+                bg_buf(4, &self.storm_receivers),
+                bg_buf(5, &self.storm_cache),
+            ],
+        });
+        self.integrate_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.integrate.bg"),
+            layout: &self.integrate_bgl,
+            entries: &[
+                bg_buf(0, &self.storm),
+                bg_tex(1, &self.plan_view),
+                bg_tex(2, &self.layers_view),
+                bg_tex(3, &self.noise_3d_view),
+                bg_tex(4, &self.light_3d_view),
+                bg_sam(5, &self.linear_clamp),
+                bg_tex(6, &self.metrics_view),
+                bg_tex(7, &self.radiance_view),
+            ],
+        });
+        self.draw_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-atmosphere.draw.bg"),
+            layout: &self.draw_bgl,
+            entries: &[
+                bg_buf(0, &self.storm),
+                bg_tex(1, &self.metrics_view),
+                bg_tex(2, &self.layers_view),
+                bg_buf(3, &self.storm_sprites),
+                bg_tex(4, &self.noise_3d_view),
+                bg_sam(5, &self.tile_repeat),
+            ],
+        });
+    }
+
+    fn ensure_dynamic_resources(&mut self, device: &wgpu::Device, state: &AtmosphereState) {
+        let make_buf = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+
+        let mut rebuilt = false;
+        let mut reset_cache = false;
+
+        let need_storm = ((state.p.len() * 16) as u64).max(STORM_GPU_BYTES);
+        if need_storm > self.storm_bytes {
+            let next_bytes = need_storm
+                .checked_next_power_of_two()
+                .unwrap_or(need_storm)
+                .max(STORM_GPU_BYTES);
+            self.storm = make_buf("pe-atmosphere.storm", next_bytes);
+            self.storm_bytes = next_bytes;
+            rebuilt = true;
+        }
+
+        let need_travel = ((state.travel.len() * 16) as u64).max(TRAVEL_GPU_BYTES);
+        if need_travel > self.travel_bytes {
+            let next_bytes = need_travel
+                .checked_next_power_of_two()
+                .unwrap_or(need_travel)
+                .max(TRAVEL_GPU_BYTES);
+            self.storm_travel = make_buf("pe-atmosphere.stormTravel", next_bytes);
+            self.travel_bytes = next_bytes;
+        }
+
+        let max_tex_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .max(ATLAS_TILE_WIDTH);
+        let max_cols = (max_tex_dim / ATLAS_TILE_WIDTH).max(1);
+        let want_cols = state.n[CLOUD].max(DEFAULT_CLOUD_SLOTS).div_ceil(8).min(max_cols);
+        let want_atlas_slots = want_cols * 8;
+        if want_atlas_slots > self.cloud_atlas_slots {
+            let extent = [want_cols * ATLAS_TILE_WIDTH, ATLAS_TILE_HEIGHT];
+            let rgba8 = wgpu::TextureFormat::Rgba8Unorm;
+            let (shape_tex, shape_view) =
+                create_storage_texture(device, "pe-atmosphere.stormShape3D", extent, rgba8);
+            let (light_tex, light_view) =
+                create_storage_texture(device, "pe-atmosphere.stormLight3D", extent, rgba8);
+            self._shape_3d = shape_tex;
+            self.shape_3d_view = shape_view;
+            self._light_3d = light_tex;
+            self.light_3d_view = light_view;
+            self.cloud_atlas_slots = want_atlas_slots;
+            rebuilt = true;
+            reset_cache = true;
+        }
+
+        let want_cache = want_atlas_slots.max(DEFAULT_CLOUD_SLOTS);
+        if want_cache > self.cache_slots {
+            let next_slots = want_cache.checked_next_power_of_two().unwrap_or(want_cache);
+            self.storm_cache = make_buf(
+                "pe-atmosphere.stormCache",
+                (next_slots as u64) * CACHE_STRIDE_BYTES,
+            );
+            self.cache_slots = next_slots;
+            rebuilt = true;
+            reset_cache = true;
+        }
+
+        let want_receivers = state.n[SURFACE].max(DEFAULT_RECEIVER_SLOTS);
+        if want_receivers > self.receiver_slots {
+            let next_slots = want_receivers
+                .checked_next_power_of_two()
+                .unwrap_or(want_receivers);
+            self.storm_receivers = make_buf(
+                "pe-atmosphere.stormReceivers",
+                (next_slots as u64) * RECEIVER_STRIDE_BYTES,
+            );
+            self.receiver_slots = next_slots;
+            rebuilt = true;
+        }
+
+        let want_sprites = state.sprite_partition()[3].max(DEFAULT_SPRITE_COUNT);
+        self.sprite_count = want_sprites;
+        if want_sprites > self.sprite_capacity {
+            let next_cap = want_sprites
+                .checked_next_power_of_two()
+                .unwrap_or(want_sprites);
+            self.storm_sprites = make_buf(
+                "pe-atmosphere.stormSprites",
+                (next_cap as u64) * SPRITE_STRIDE_BYTES,
+            );
+            self.sprite_capacity = next_cap;
+            rebuilt = true;
+        }
+
+        if rebuilt {
+            self.rebuild_static_bind_groups(device);
+        }
+        if reset_cache {
+            self.needs_reset = true;
         }
     }
 
@@ -867,8 +1080,12 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
             self.needs_reset = true;
         }
         self.last_tick = Some(state.tick);
+        self.ensure_dynamic_resources(gpu.device, state);
         gpu.queue
             .write_buffer(&self.storm, 0, bytemuck::cast_slice(&state.p));
+        let atlas_header = [self.cloud_atlas_slots as f32, 0.0, 0.0, 0.0];
+        gpu.queue
+            .write_buffer(&self.storm, 8 * 16, bytemuck::cast_slice(&atlas_header));
         gpu.queue
             .write_buffer(&self.storm_travel, 0, bytemuck::cast_slice(&state.travel));
     }
@@ -910,7 +1127,7 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
                     pass.set_pipeline(&self.shape_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.shape_bg, &[]);
-                    pass.dispatch_workgroups(64, 40, 8);
+                    pass.dispatch_workgroups(64, 40, self.cloud_atlas_slots);
                 }
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -920,7 +1137,7 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
                     pass.set_pipeline(&self.light_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.light_bg, &[]);
-                    pass.dispatch_workgroups(64, 40, 8);
+                    pass.dispatch_workgroups(64, 40, self.cloud_atlas_slots);
                 }
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -940,7 +1157,8 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
                     pass.set_pipeline(&self.census_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.census_bg, &[]);
-                    pass.dispatch_workgroups(1, 1, 1);
+                    let census_groups = self.cache_slots.max(self.receiver_slots).max(32).div_ceil(32);
+                    pass.dispatch_workgroups(census_groups, 1, 1);
                 }
                 self.passes_encoded += 4;
             }
@@ -1062,7 +1280,7 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
                     pass.set_pipeline(&self.motion_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &motion_bg, &[]);
-                    pass.dispatch_workgroups(SPRITE_COUNT / 64, 1, 1);
+                    pass.dispatch_workgroups(self.sprite_count.div_ceil(64), 1, 1);
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1100,7 +1318,7 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
                     pass.set_pipeline(&self.draw_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.draw_bg, &[]);
-                    pass.draw(0..6, 0..SPRITE_COUNT);
+                    pass.draw(0..6, 0..self.sprite_count);
                 }
                 self.passes_encoded += 2;
             }
@@ -1121,7 +1339,10 @@ impl RenderPluginInstance for AtmosphereRenderInstance {
             "extent": self.scene_copy_extent,
             "lastTick": self.last_tick,
             "passesEncoded": self.passes_encoded,
-            "spriteSlots": SPRITE_COUNT,
+            "spriteSlots": self.sprite_count,
+            "stormBufferBytes": self.storm_bytes,
+            "travelBufferBytes": self.travel_bytes,
+            "cloudAtlasSlots": self.cloud_atlas_slots,
         })
     }
 }

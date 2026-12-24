@@ -44,7 +44,8 @@ impl Moment {
 /// Memory for moments beyond those the exposure at hand needs.
 const LEAD_BYTES: usize = 64 << 20;
 const LEAD_MOMENTS: usize = 64;
-/// Ticks between the moments held for a shot that runs backwards or is drawn again.
+/// Ticks between the moments held for a shot that runs backwards or is drawn again. The film
+/// worker compares the game's digest before each of them (`simulate` in cinema-runtime.mjs).
 const LEAD_STRIDE: u32 = 64;
 
 /// The images a sample can come from: beauty, a debug pass and motion.

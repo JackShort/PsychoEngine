@@ -44,6 +44,8 @@ use fields::*;
 pub type Check<T> = Result<T, String>;
 pub const JSON: &str = "application/json";
 pub const RAW: &str = "application/octet-stream";
+/// Maximum receiver material IDs allowed on a single decal `materialFilter`.
+pub const DECAL_FILTER_LIMIT: usize = surfaces::LIMIT;
 
 /// Native replacement for the legacy Wasm `sdk/authoring::Files` map.
 pub type Files = BTreeMap<String, Vec<u8>>;
@@ -329,18 +331,18 @@ impl System {
             "planVersion": self.plan.version(),
             "integrator": "semi-implicit Euler",
             "slots": self.slots,
-            "slotLimit": SLOTS,
+            "slotLimit": MAX_SLOTS,
             "budget": {
                 "graph": graph,
                 "instances": sim::INSTANCES,
-                "stateBytes": size_of::<sim::State>(),
+                "stateBytes": "dynamic",
                 "configBytes": self.plan.encoded_len(),
-                "channelBytes": SLOTS * 64,
-                "activeBytes": self.slots * 64,
-                "events": sim::EVENT_GROUPS,
-                "birthsPerTick": sim::BIRTH_BUDGET,
-                "spawnProgramCreditsPerTick": sim::SPAWN_CREDITS,
-                "drawSlots": SLOTS,
+                "channelBytes": self.slots.max(SLOTS as u32) as usize * 64,
+                "activeBytes": self.slots as usize * 64,
+                "events": sim::MAX_EVENT_GROUPS,
+                "birthsPerTick": sim::birth_budget(&self.plan),
+                "spawnProgramCreditsPerTick": sim::spawn_credits(&self.plan),
+                "drawSlots": self.slots.max(SLOTS as u32),
                 "sceneCasts": {"upperBound": upper, "perTick": sim::MAX_CASTS, "byEmitter": casts}
             },
             "emitters": self.info,

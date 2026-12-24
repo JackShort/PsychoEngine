@@ -60,11 +60,7 @@ pub(super) fn preview(
     a: &Value,
 ) -> Result<Value> {
     let input: Scatter = decode(item)?;
-    let data = checked(input.build(
-        p.game.terrain(),
-        p.game.environment.water_y,
-        Some(&space.physics),
-    ))?;
+    let data = checked(input.build_for_project(p, Some(&space.physics)))?;
     let mut report = summary(&data);
     let window: Window = decode(&a.get("slice").cloned().unwrap_or_else(|| json!({})))?;
     let start = window.offset;
@@ -148,11 +144,7 @@ impl Source {
                     }
                     context = Some(checked(AuthoredSpace::new(&scene))?.physics);
                 }
-                let result = checked(scatter.build(
-                    p.game.terrain(),
-                    p.game.environment.water_y,
-                    context.as_ref(),
-                ))?;
+                let result = checked(scatter.build_for_project(p, context.as_ref()))?;
                 let report = summary(&result);
                 Ok((result.placements, scatter.bounds, report))
             }

@@ -213,8 +213,7 @@ struct MaterialRequest {
 /// at most. One upload a frame, the rule during play, left most of each frame
 /// idle and made the wait a count of frames. Upload for this long instead.
 const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12);
-/// Reads at once, and the decoded bytes they may hold. That is several 1K
-/// pairs, but still one 2K pair at a time.
+/// Reads at once, and the decoded bytes they may hold.
 const STARTUP_READS: usize = 4;
 /// How long a frame during play may go on uploading geometry pages and maps
 /// whose blocks are ready, and how many maps are read at once.
@@ -222,7 +221,7 @@ const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
 const PLAY_READS: usize = 3;
 /// Geometry pages being read or waiting for their upload. They hold some 20 KB.
 const PLAY_PAGES: usize = 16;
-const STARTUP_BYTES: usize = 64 << 20;
+const STARTUP_BYTES: usize = 256 << 20;
 
 /// A single startup barrier, independent of simulation time. The target is
 /// the profile's final conventional mip pyramid, not just a completed read:
@@ -420,9 +419,9 @@ fn virtual_jobs(offered: usize) -> usize {
     let burst = *BURST.get_or_init(|| std::thread::available_parallelism().map_or(VIRTUAL_JOBS, |n| (n.get() / 2).clamp(VIRTUAL_JOBS, 6)));
     if offered > VIRTUAL_JOBS { burst } else { VIRTUAL_JOBS }
 }
-/// Bounded compressed virtual-page cache (16 MiB), cleared on every level
+/// Bounded compressed virtual-page cache (128 MiB), cleared on every level
 /// change, reconnect, live swap or rollback.
-const VIRTUAL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const VIRTUAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Parse a manifest path for a virtual material page:
 /// `materials/<slot>-v<level>-<x>-<y>.mat` or
@@ -1983,6 +1982,7 @@ impl Runtime {
         let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
         launch.end("files", render::timestamp());
         let source = parse(&world);
+        crate::crash::settings(&source["game"]);
         let game = Game::with_navigation(&world, &code, &tiles)?;
         drop(tiles);
         let (tx, rx) = channel();
@@ -2572,14 +2572,18 @@ impl Runtime {
         if settled {
             self.recoveries = 0;
         }
-        if !(reason.contains("device_lost") || reason.contains("Device was lost"))
-            || self.recoveries >= 2
-        {
+        if !(reason.contains("device_lost") || reason.contains("Device was lost")) {
             return Err(reason);
+        }
+        let reason = self.view.as_ref().and_then(|view| both!(view, r => r.loss())).unwrap_or(reason);
+        // What the player and the crash report get to read.
+        let said = reason.trim_start_matches("device_lost: ").trim_start_matches("Unknown ").trim_start_matches("Destroyed ");
+        if self.recoveries >= 2 {
+            return Err(format!("The game lost the graphics device three times in a short while.\n{said}"));
         }
         self.recoveries += 1;
         self.last_loss = Some(std::time::Instant::now());
-        self.connect().map_err(|_| reason)?;
+        self.connect().map_err(|e| format!("The game lost the graphics device and could not open it again.\n{said}\n{e}"))?;
         self.suspended = false;
         Ok(())
     }
@@ -4206,11 +4210,15 @@ mod tests {
         let detail = [request(9, 512, false), request(1, 1024, true), request(2, 2048, true)];
         assert_eq!(Startup::start(&detail, 0, &[512]), None);
         assert_eq!(Startup::start(&detail, 1, &[1024]), Some(1));
-        // One 2K pair at a time, and always one map when nothing is held.
+        // Multiple 2K pairs fit in the 256 MiB startup budget, while a second
+        // 4K pair (~171 MiB each) waits, and one large map always starts when empty.
         assert_eq!(Startup::start(&detail[2..], 1, &[1024]), Some(0));
-        assert_eq!(Startup::start(&detail[2..], 1, &[2048]), None);
-        assert_eq!(Startup::start(&[request(2, 4096, true)], 0, &[]), Some(0));
+        assert_eq!(Startup::start(&detail[2..], 1, &[2048]), Some(0));
+        assert_eq!(Startup::start(&[request(2, 4096, true)], 1, &[4096]), None);
+        assert_eq!(Startup::start(&[request(2, 8192, true)], 0, &[]), Some(0));
         assert_eq!(Startup::start(&detail[..1], 0, &[]), None);
+        assert_eq!(STARTUP_BYTES, 256 << 20);
+        assert_eq!(VirtualPageStream::default().cache_limit, 128 * 1024 * 1024);
     }
 
     #[test]

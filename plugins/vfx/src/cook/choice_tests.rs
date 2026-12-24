@@ -4,8 +4,10 @@ fn preset()->Value{assets::preset("prism-fan").unwrap()}
 fn tag(s:&System,label:&str,ordinal:usize)->u32{
     s.plan.names(s.params[label] as usize)[ordinal][0]
 }
-fn bytes(state:&sim::State)->Vec<u8>{
-    unsafe{std::slice::from_raw_parts((state as *const sim::State).cast(),sim::STATE_BYTES).to_vec()}
+fn bytes(state:&sim::State,p:&Plan)->Vec<u8>{
+    let mut out=Vec::new();
+    state.encode_canonical(p,&mut out);
+    out
 }
 #[test]
 fn live_controls_keep_existing_births_and_migrate_by_name()->Check<()>{
@@ -13,7 +15,7 @@ fn live_controls_keep_existing_births_and_migrate_by_name()->Check<()>{
     let s=lower::compile(&doc)?;
     let p=&s.plan;
     assert_eq!(p.version(),5);
-    assert!(p.encoded_len()<80000);
+    assert!(p.encoded_len()<=core::mem::size_of::<Plan>());
     let mut state=Box::new(sim::State::EMPTY);
     let h=state.play(p,1,3,[0.;3],0).handle;
     state.step(p,1,&mut sim::Empty);
@@ -43,14 +45,14 @@ fn live_controls_keep_existing_births_and_migrate_by_name()->Check<()>{
     state.step(&t.plan,3,&mut sim::Empty);
     let c=state.particle(&t.plan,0,0).unwrap();
     assert!(c.origin[0]>0. && c.tint[2]>c.tint[0]);
-    let saved=bytes(&state);
+    let saved=bytes(&state,&t.plan);
     let mut removed=doc.clone();
     removed["params"]["palette"]["values"]=json!(["ember"]);
     removed["resources"].as_object_mut().unwrap().remove("ice");
     let incompatible=lower::compile(&removed)?;
     let fail=state.reconfigure(&t.plan,&incompatible.plan);
     assert_eq!((fail.status,fail.reason,fail.failed_key),(4,sim::transition::CHOICE_REMOVED,key("palette")));
-    assert!(saved==bytes(&state));
+    assert!(saved==bytes(&state,&t.plan));
     assert_eq!(state.reconfigure(&t.plan,p).status,1);
     assert_eq!(state.inspect(h).unwrap().params[s.params["palette"] as usize][0],1.);
     Ok(())

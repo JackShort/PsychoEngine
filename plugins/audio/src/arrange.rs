@@ -3,13 +3,18 @@
 //! reviewed template in `runtime.psy`. No caller-provided code is evaluated.
 use crate::{
     DSP_LIBRARY_JSON, RATE,
-    cook::{Files, Product, Reply, hash, parse},
-    dsp, recipe, valid_cook_id, wav,
+    cook::{Files, MAX_DOCUMENT_BYTES, Product, Reply, hash, parse},
+    dsp, recipe,
+    schema::{MAX_BARRIERS, MAX_EMITTERS, MAX_PORTALS, MAX_ROOMS, MAX_SECTIONS, MAX_STEMS},
+    valid_cook_id, wav,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use world::Result;
+
+pub const MAX_ARRANGEMENT_UNITS: usize = 65_536;
+pub const MAX_DEPENDENCY_BYTES: usize = 256 * 1024 * 1024;
 
 type Map<T> = BTreeMap<String, T>;
 type Point = [f64; 3];
@@ -506,8 +511,8 @@ impl Doppler {
 
 impl Music {
     fn compile(&self, ns: &str, b: &mut Builder, files: &Files<'_>) -> Result<Value> {
-        count(&self.stems, 1, 16, "stems")?;
-        count(&self.sections, 1, 32, "sections")?;
+        count(&self.stems, 1, MAX_STEMS, "stems")?;
+        count(&self.sections, 1, MAX_SECTIONS, "sections")?;
         require(
             self.sections.contains_key(&self.initial),
             "unknown initial score section",
@@ -580,7 +585,7 @@ fn entity_id(s: &str) -> bool {
 type Routes = Map<Map<Vec<Vec<String>>>>;
 
 fn paths(
-    ac: &Acoustics,
+    adj: &BTreeMap<&str, Vec<(&str, &str)>>,
     src: &str,
     room: &str,
     visited: &mut BTreeSet<String>,
@@ -602,31 +607,29 @@ fn paths(
     if path.len() >= 4 {
         return Ok(());
     }
-    for (key, link) in &ac.portals {
-        let other = if link.from == room {
-            &link.to
-        } else if link.to == room {
-            &link.from
-        } else {
-            continue;
-        };
-        if !visited.insert(other.clone()) {
-            continue;
+    if let Some(edges) = adj.get(room) {
+        for &(key, other) in edges {
+            if !visited.insert(other.to_owned()) {
+                continue;
+            }
+            path.push(key.to_owned());
+            paths(adj, src, other, visited, path, out)?;
+            path.pop();
+            visited.remove(other);
         }
-        path.push(key.clone());
-        paths(ac, src, other, visited, path, out)?;
-        path.pop();
-        visited.remove(other);
     }
     Ok(())
 }
 
 impl Acoustics {
     fn compile(&self, ns: &str, b: &mut Builder, files: &Files<'_>) -> Result<(Value, usize)> {
-        count(&self.rooms, 1, 16, "rooms")?;
-        count(&self.portals, 0, 32, "portals")?;
-        count(&self.emitters, 1, 16, "emitters")?;
-        require(self.barriers.len() <= 64, "more than 64 barrier materials")?;
+        count(&self.rooms, 1, MAX_ROOMS, "rooms")?;
+        count(&self.portals, 0, MAX_PORTALS, "portals")?;
+        count(&self.emitters, 1, MAX_EMITTERS, "emitters")?;
+        require(
+            self.barriers.len() <= MAX_BARRIERS,
+            "barrier material budget exceeded",
+        )?;
         require(
             matches!(self.rays, 1 | 3 | 5) && (1..=60).contains(&self.every_ticks),
             "rays must be 1, 3 or 5 and everyTicks must be 1..60",
@@ -694,9 +697,18 @@ impl Acoustics {
                 json!({"at": p.at, "open": p.open, "gain": t["gain"], "cutoff": t["cutoff"]}),
             );
         }
+        let mut adj: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for (key, link) in &self.portals {
+            adj.entry(link.from.as_str())
+                .or_default()
+                .push((key.as_str(), link.to.as_str()));
+            adj.entry(link.to.as_str())
+                .or_default()
+                .push((key.as_str(), link.from.as_str()));
+        }
         for key in self.rooms.keys() {
             let mut seen = BTreeSet::from([key.clone()]);
-            paths(self, key, key, &mut seen, &mut vec![], &mut routes)?;
+            paths(&adj, key, key, &mut seen, &mut vec![], &mut routes)?;
         }
         for (key, m) in &self.barriers {
             require(
@@ -901,8 +913,8 @@ pub fn arrange(args: &Value, files: &Files<'_>) -> Reply {
     let acoustics = compiled_acoustics.map(|(v, _)| v);
     let dependency_bytes = b.pins.values().map(|p| p.bytes).sum::<usize>();
     require(
-        dependency_bytes <= 8 * 1024 * 1024,
-        "graph sample inputs exceed 8 MiB",
+        dependency_bytes <= MAX_DEPENDENCY_BYTES,
+        "graph sample inputs exceed 256 MiB",
     )?;
     let num_files = files.len() - usize::from(files.contains_key("recipe"));
     require(
@@ -921,18 +933,21 @@ pub fn arrange(args: &Value, files: &Files<'_>) -> Reply {
     }
     doc.samples = b.pins;
     require(
-        b.cost <= 384,
-        "arrangement exceeds 384 continuous processor units",
+        b.cost <= MAX_ARRANGEMENT_UNITS,
+        "arrangement exceeds continuous processor units budget",
     )?;
     let raw = serde_json::to_vec(&json!(doc)).map_err(|e| e.to_string())?;
     require(
-        raw.len() <= 512 * 1024,
-        "arrangement document exceeds 512 KiB",
+        raw.len() <= MAX_DOCUMENT_BYTES,
+        "arrangement document exceeds 16 MiB",
     )?;
     let digest = hash(&raw);
     let runtime = json!({"music": music, "acoustics": acoustics, "revision": digest});
     let code = format!("const C={}\n{}", runtime, include_str!("runtime.psy"));
-    require(code.len() <= 128 * 1024, "generated library exceeds 128 KiB")?;
+    require(
+        code.len() <= MAX_DOCUMENT_BYTES,
+        "generated library exceeds 16 MiB",
+    )?;
     let max_scene = doc
         .acoustics
         .as_ref()

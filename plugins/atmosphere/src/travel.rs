@@ -40,20 +40,33 @@ impl AtmosphereState {
             }
             return;
         }
-        let old = self.travel;
-        let p = &self.p;
-        let g = at(REGION, 0);
+        let old = self.travel.clone();
+        let old_len = (self.travel_len as usize).min(old.len());
         let len = self.n[REGION] as usize;
+        let count = len * STRIDE;
+        let needed = count.max(TRAVEL_ROWS);
+        if self.travel.len() < needed {
+            self.travel.resize(needed, [0.0; 4]);
+        }
+        let p = &self.p;
+        let g = at(p, REGION, 0);
         let global_seed = if (p[g][2] as u32 & 1536) != 0 {
             p[g + 2][3]
         } else {
             self.seed() as f32
         };
+        let prev_row = |idx: usize, known: bool| -> Row {
+            if known && idx < old.len() {
+                old[idx]
+            } else {
+                [0.0; 4]
+            }
+        };
         for j in 0..len {
-            let b = at(REGION, j);
+            let b = at(p, REGION, j);
             let h = j * STRIDE;
             let region_id = p[b][0];
-            let prior = (0..self.travel_len as usize)
+            let prior = (0..old_len)
                 .step_by(STRIDE)
                 .find(|&x| old[x][0] == region_id);
             let start = prior.unwrap_or(0);
@@ -83,7 +96,7 @@ impl AtmosphereState {
             let response = p[q + 12];
             let flow = p[b + 6];
             let tracer = (self.p[3][0] as u32 & 16) != 0 && j != 0;
-            let previous = if known { old[start] } else { [0.0; 4] };
+            let previous = prev_row(start, known);
             let mut meta = [region_id, (t % LIFE) as f32, 0.0, 0.0];
             if tracer {
                 let spd = length([flow[1], flow[2], 0.0]);
@@ -106,7 +119,7 @@ impl AtmosphereState {
                 let src = start + 1 + c * 5;
                 for k in 0..3 {
                     self.travel[dst + k] = accumulate(
-                        old[src + k],
+                        prev_row(src + k, known),
                         row(scale(wind, response[k]), speed[k]),
                         age,
                         known,
@@ -115,18 +128,22 @@ impl AtmosphereState {
                 let origin = if !known || age == 0 {
                     center
                 } else {
-                    xyz(old[src + 3])
+                    xyz(prev_row(src + 3, known))
                 };
                 self.travel[dst + 3] = row(origin, generation as f32);
-                let mut integral =
-                    accumulate(old[src + 4], [flow[1], flow[2], 0.0, 0.0], age, known);
+                let mut integral = accumulate(
+                    prev_row(src + 4, known),
+                    [flow[1], flow[2], 0.0, 0.0],
+                    age,
+                    known,
+                );
                 for side in 0..2 {
                     integral[2 + side] = if tracer {
                         let band = 2 * c + side;
                         let u = 0.07 + 0.67 * ((band as f32 + 0.5) / 6.0);
                         let taper = (1.0 - smooth(u)) / (1.0 + p[b + 7][3] * u);
                         let rate = flow[2] * taper / ((flow[3] * u).max(0.02) * TAU);
-                        let before = if known { old[src + 4][2 + side] } else { 0.0 };
+                        let before = prev_row(src + 4, known)[2 + side];
                         turns(before, rate)
                     } else {
                         0.0
@@ -135,8 +152,7 @@ impl AtmosphereState {
                 self.travel[dst + 4] = integral;
             }
         }
-        let count = len * STRIDE;
-        if count < TRAVEL_ROWS {
+        if count < self.travel.len() {
             self.travel[count..].fill([0.0; 4]);
         }
         self.travel_len = count as u32;

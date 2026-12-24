@@ -223,7 +223,7 @@ impl SubstrateGpu {
         indices: &[u32],
         edge: u32,
         layers: &[LayerUpload<'_>],
-        links: &[(usize, u32)],
+        links: &[(usize, [u32; 2])],
     ) -> Option<Self> {
         use crate::gpu::{buf, empty, group, sample, tex, upload};
         use wgpu as w;
@@ -360,7 +360,7 @@ impl SubstrateGpu {
         let mat_rgb = mk_mat_arr(false);
         let mat_orm = mk_mat_arr(true);
 
-        let mut surfaces_data = [[0.0f32; 4]; art::material::MAX_LAYERS];
+        let mut surfaces_data = vec![[0.0f32; 4]; art::material::MAX_LAYERS];
         for slot in 0..layers.len() {
             surfaces_data[slot] = [edge as f32, 0.0, 0.0, edge as f32];
         }
@@ -368,8 +368,10 @@ impl SubstrateGpu {
 
         let mut cluster_words = vec![0u32; crate::lighting::clusters::WORDS + crate::decals::WORDS];
         let link_base = crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS + crate::decals::MAX * crate::decals::ROW_WORDS;
-        for &(slot, word) in links {
-            cluster_words[link_base + slot] = word;
+        for &(slot, words) in links {
+            let at = link_base + slot * art::material::relief::LINK_WORDS_PER_LAYER;
+            cluster_words[at] = words[0];
+            cluster_words[at + 1] = words[1];
         }
         let clusters_buf = upload(&d, "sub clusters", B::STORAGE, &cluster_words);
 
@@ -394,8 +396,8 @@ impl SubstrateGpu {
         let nodes_buf = storage_zero(256);
         let joints_buf = upload(&d, "sub joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
         let deltas_buf = empty(&d, "sub deltas", B::STORAGE | B::COPY_DST, 64 * 16);
-        let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-        let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+        let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
         let frame_buf = empty(&d, "sub frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
         let vbuf = upload(&d, "sub verts", B::VERTEX, vertices);
@@ -742,15 +744,18 @@ fn gpu_coat_over_fabric_and_standard_reflects_grazing_specular_and_attenuates_ba
         return;
     };
 
-    let make_obj = |shading: Shading, meta_hi: u32| Object {
-        current: rows(Mat4::IDENTITY),
-        previous: rows(Mat4::IDENTITY),
-        tint: vec4(0.8, 0.8, 0.8, 1.0),
-        glow: Vec4::ZERO,
-        response: vec4(0.85, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2001, 0.0), 0, NO_LAYER | (shading.packed() << 8), NO_LAYER | meta_hi],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let make_obj = |shading: Shading, meta_hi: u32| {
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading.packed() << 8, meta_hi, 0);
+        Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: vec4(0.8, 0.8, 0.8, 1.0),
+            glow: Vec4::ZERO,
+            response: vec4(0.85, 0.0, 1.0, 0.0),
+            meta: [pack_tag_wetness(2001, 0.0), 0, meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     // Grazing view from (+3.4, 0, 0.9) looking at origin; sun on mirror reflection side (-3.4, 0, 0.9).
@@ -885,8 +890,8 @@ fn gpu_height_contrast_slope_and_vertex_r_blend_masks_separate_regions() {
             flat_orm[i..i + 4].copy_from_slice(&[128, 128, 200, 0]);
         }
     }
-    // Link word for slot 0: relief=1 (+1=2), height=0 (no parallax shift), second=2 (+1=3).
-    let link0 = 2u32 | (3u32 << 16);
+    // 2-word link entry for slot 0: relief=1 (+1=2), second=2 (+1=3); word 1: height=0.
+    let link0 = [2u32 | (3u32 << 16), 0];
     let Some(gpu) = SubstrateGpu::new(
         &verts,
         &indices,
@@ -910,15 +915,16 @@ fn gpu_height_contrast_slope_and_vertex_r_blend_masks_separate_regions() {
         let shading = Shading { blend_mask: Some(mask), ..Default::default() };
         let (meta_hi, rows_buf) = slab_rows_for(shading);
         let flags = pack_material_flags(None, None, None, layer_blend, None);
+        let (meta2, meta3, cm2) = pack_material_slots(0, NO_LAYER, 0, meta_hi, 0);
         let inst = Object {
             current: rows(Mat4::IDENTITY),
             previous: rows(Mat4::IDENTITY),
             tint: Vec4::ONE,
             glow: Vec4::ZERO,
             response: vec4(0.5, 0.0, 1.0, 0.0),
-            meta: [pack_tag_wetness(2001, 0.0), pack_joints_material(0, flags), 0, NO_LAYER | meta_hi],
+            meta: [pack_tag_wetness(2001, 0.0), pack_joints_material(0, flags), meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         };
         gpu.render(PipeKind::Deep, eye, Vec3::ZERO, sun, 7, &[inst], &rows_buf, draws)
     };
@@ -1013,7 +1019,7 @@ fn gpu_self_shadowed_steep_pom_and_normal_aligned_micro_displacement() {
         }
     }
     // Relief slot 1 (+1 = 2), height = 0.06 m (240 steps of 0.25 mm) -> crisp relief self-shadowing.
-    let link0 = 2u32 | (240u32 << 8);
+    let link0 = [2u32, 240u32];
     let Some(gpu) = SubstrateGpu::new(
         &verts,
         &indices,
@@ -1027,15 +1033,16 @@ fn gpu_self_shadowed_steep_pom_and_normal_aligned_micro_displacement() {
         return;
     };
 
+    let (meta2, meta3, cm2) = pack_material_slots(0, NO_LAYER, 0, 0, 0);
     let inst = Object {
         current: rows(Mat4::IDENTITY),
         previous: rows(Mat4::IDENTITY),
         tint: Vec4::ONE,
         glow: Vec4::ZERO,
         response: vec4(0.6, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2001, 0.0), 0, 0, NO_LAYER],
+        meta: [pack_tag_wetness(2001, 0.0), 0, meta2, meta3],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+        custom_mat: [0, 0, cm2, 0],
     };
     let eye = vec3(0.0, 0.0, 0.85);
     let draws = [(0..6u32, 0..1u32)];
@@ -1113,15 +1120,18 @@ fn gpu_self_shadowed_steep_pom_and_normal_aligned_micro_displacement() {
     };
     let (mf, rf) = slab_rows_for(flat_shading);
     let (md, rd) = slab_rows_for(disp_shading);
-    let mk_disp_obj = |m_hi: u32| Object {
-        current: rows(Mat4::IDENTITY),
-        previous: rows(Mat4::IDENTITY),
-        tint: Vec4::ONE,
-        glow: Vec4::ZERO,
-        response: vec4(0.6, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2001, 0.0), 0, NO_LAYER, NO_LAYER | m_hi],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let mk_disp_obj = |m_hi: u32| {
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, m_hi, 0);
+        Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: Vec4::ONE,
+            glow: Vec4::ZERO,
+            response: vec4(0.6, 0.0, 1.0, 0.0),
+            meta: [pack_tag_wetness(2001, 0.0), 0, meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     // Debug mode 9 outputs `v.p + 96.0`. Because color_pipe uses `Equal` depth compare

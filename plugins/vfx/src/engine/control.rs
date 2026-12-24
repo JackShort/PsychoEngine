@@ -21,13 +21,15 @@ impl State {
         let Some(first) = p.members[..p.emitter_count as usize].iter().position(|k| *k == effect) else {
             return reply(0, REJECTED)
         };
-        let Some(ix) = self.instances.iter().position(|i| !i.active()) else {
-            return reply(0, FULL);
+        let ix = match self.instances.iter().position(|i| !i.active()) {
+            Some(ix) => ix,
+            None if self.instances.len() < INSTANCES => self.instances.len(),
+            None => return reply(0, FULL),
         };
         if self.generation >= 0x00ff_ffff {
             return reply(0, FULL);
         }
-        let handle = ((self.generation + 1) << 8) | (ix as u32 + 1);
+        let handle = ((self.generation + 1) << 8) | ((ix as u32 + 1) & 255);
         if !self.remember(Receipt {
             id: request,
             handle,
@@ -38,6 +40,7 @@ impl State {
         }) {
             return reply(0, FULL);
         }
+        self.ensure_slots(p.total_slots() as usize);
         self.generation += 1;
         let mut v = Instance {
             handle,
@@ -67,7 +70,11 @@ impl State {
             multiplier: 1.,
             ..Quality::default()
         };
-        self.instances[ix] = v;
+        if ix == self.instances.len() {
+            self.instances.push(v);
+        } else {
+            self.instances[ix] = v;
+        }
         reply(handle, ACCEPTED)
     }
     pub fn choose(&mut self,p:&Plan,handle:u32,key:u32,choice:u32)->Reply{
@@ -106,12 +113,13 @@ impl State {
         let Some(j) = emitter(p, key) else {
             return reply(handle, REJECTED);
         };
-        if count == 0 || count > BIRTH_BUDGET || v.phase != PLAYING || p.members[j] != v.effect
+        let limit = birth_budget(p);
+        if count == 0 || count > limit || v.phase != PLAYING || p.members[j] != v.effect
             || requires_event(&p.emitters[j]) {
             return reply(handle, REJECTED);
         }
         let n = v.schedule[j].burst;
-        if n > BIRTH_BUDGET - count {
+        if n > limit - count {
             return reply(handle, FULL);
         }
         if !self.remember(Receipt {
@@ -253,7 +261,7 @@ impl State {
         }
         let q = &mut self.pending[self.side as usize];
         let mut kept = 0;
-        for k in 0..self.count as usize {
+        for k in 0..q.len() {
             if q[k].handle != handle {
                 q[kept] = q[k];
                 kept += 1
@@ -262,12 +270,13 @@ impl State {
                 *n = n.saturating_sub(q[k].count);
             }
         }
+        q.truncate(kept);
         self.count = kept as u32;
         self.instances[index(handle)].phase = 0;
     }
 
     pub(super) fn prepare(&mut self, p: &Plan, env: &mut impl Environment) {
-        for ix in 0..INSTANCES {
+        for ix in 0..self.instances.len() {
             if self.instances[ix].active() {
                 self.resolve(ix, p, env)
             }
