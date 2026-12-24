@@ -1,7 +1,7 @@
 use super::*;
 
 /// A chain with turning, moving, scaling and still tracks, and five weights.
-fn figure() -> (Rig, Vec<Key>) {
+pub(crate) fn figure() -> (Rig, Vec<Key>) {
     let node = |parent, y: f32| Node {
         parent,
         rest: Local { translation: [0., y, 0.], ..Default::default() },
@@ -31,7 +31,7 @@ fn figure() -> (Rig, Vec<Key>) {
     (rig, keys)
 }
 /// Pack every channel with the same bits. A single key becomes a still track.
-fn pack(rig: &Rig, keys: &[Key], count: u8) -> (Rig, Vec<u32>) {
+pub(crate) fn pack(rig: &Rig, keys: &[Key], count: u8) -> (Rig, Vec<u32>) {
     let mut draft = Draft { steps: 40, ..Default::default() };
     for c in &rig.clips[0].channels {
         let own = &keys[c.first as usize..][..c.count as usize];

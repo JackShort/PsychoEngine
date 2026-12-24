@@ -5,7 +5,7 @@
 //! presentation (less plugin joint writes).
 use super::hit_region::{self, ActorRegions, BoneTransform, PosedHitRegion};
 use super::{FrameQueries, Hit, Physics, PhysicsQuery, QueryFilter, Shape};
-use crate::visual::evaluator::{Key, Playback, Pose, Rig};
+use crate::visual::evaluator::{Playback, Pose, Rig, Tracks};
 use crate::visual::placement;
 use crate::{Entity, Presentation, Project, Result, Stage, Terrain, valid_id};
 use glam::{DMat3, DQuat, Mat4, Quat, Vec3};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// One linked ragdoll actor's model, checked when the stage is built.
 pub(crate) struct Model {
     rig: Rig,
-    keys: Vec<Key>,
+    keys: Tracks,
     anchor: placement::Anchor,
     direct: bool,
     fit: Mat4,
@@ -169,7 +169,7 @@ impl Model {
 /// Decoded pose binding shared across all scene actors referencing the same model asset.
 struct BoundAsset {
     rig: Rig,
-    keys: Vec<Key>,
+    keys: Tracks,
     correction: Option<[f32; 16]>,
     sockets: Vec<bool>,
 }

@@ -528,4 +528,4 @@ impl Rig {
 
 #[cfg(test)]
 #[path = "packed_tests.rs"]
-mod tests;
+pub(crate) mod tests;
