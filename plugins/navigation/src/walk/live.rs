@@ -40,7 +40,9 @@ pub(super) struct Shared<'a> {
 /// the obstacles alone and kept while those stay the same, so they never take part in equality or
 /// in a snapshot.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Rests(BTreeMap<String, ((bool, String), Arc<BTreeMap<String, String>>)>);
+pub(super) struct Rests(BTreeMap<String, (Stamp, Arc<BTreeMap<String, String>>)>);
+/// Whether followers steer around each other, and the fingerprint of all obstacles.
+type Stamp = (bool, String);
 impl PartialEq for Rests {
     fn eq(&self, _: &Self) -> bool {
         true

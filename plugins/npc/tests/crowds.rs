@@ -19,9 +19,11 @@ impl Rng {
         (self.0 >> 8) as f32 / 16777216.
     }
 }
-fn walker(id: &str, at: [f32; 2], yaw: f32) -> Value {
+fn walker(id: &str, at: [f32; 2], turn: [f32; 2]) -> Value {
+    // Sine and cosine differ in the last digit from one platform to another. A root does not.
+    let [s, c] = turn.map(|v| v / (turn[0] * turn[0] + turn[1] * turn[1]).sqrt());
     json!({"id":id,"name":"Walker","components":{
-        "Transform":{"translation":[at[0],0.9,at[1]],"rotation":[0.,(yaw*0.5).sin(),0.,(yaw*0.5).cos()]},
+        "Transform":{"translation":[at[0],0.9,at[1]],"rotation":[0.,s,0.,c]},
         "Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}})
 }
 /// Two streams that cross.
@@ -68,8 +70,8 @@ fn scene(kind: &str, n: usize) -> Project {
             let c = if k == 0 { i % side } else { i / side };
             (c as f32 + 0.5) * spacing - half + 2. + (rng.next() - 0.5) * jitter
         });
-        let yaw = rng.next() * 6.283;
-        entities.push(walker(&format!("w{i:04}"), at, yaw));
+        let turn = [rng.next() * 2. - 1., rng.next() + 0.01];
+        entities.push(walker(&format!("w{i:04}"), at, turn));
         home.push(at);
     }
     let targets: Vec<_> = (0..n).map(|i| format!("w{i:04}")).collect();
