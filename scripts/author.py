@@ -22,6 +22,14 @@ def program_file(path):
     return full if os.name == "nt" and not path.is_file() and full.is_file() else path
 
 
+def deep(path):
+    """A folder in the spelling that has no limit of 260 characters on Windows, if files in it may pass it."""
+    path = Path(path).resolve()
+    if os.name != "nt" or len(str(path)) < 120 or str(path).startswith("\\\\"):
+        return path
+    return Path("\\\\?\\" + str(path))
+
+
 @contextlib.contextmanager
 def workplace(out, prefix, keep=False):
     """The folder a test writes to: `out`, or a new one in `target`, which goes when the test passes."""
@@ -129,7 +137,7 @@ def with_libraries(path):
 
 def author(args):
     source = args.program.resolve()
-    base = args.out.resolve() if args.out else Path(tempfile.mkdtemp(
+    base = deep(args.out) if args.out else Path(tempfile.mkdtemp(
         dir=root/"target", prefix=f"{source.stem}-"))
     base.mkdir(exist_ok=True, parents=True)
     key = args.key or str(uuid.uuid4())
@@ -138,7 +146,7 @@ def author(args):
     if args.session:
         client.session = args.session
         opened = client("session.attach")
-        project = Path(opened["project"])
+        project = deep(opened["project"])
     else:
         project = base/slug
         client("project.create", template="blank", id=slug, path=str(project), requestKey="project")
