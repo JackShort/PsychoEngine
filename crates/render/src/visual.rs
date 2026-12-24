@@ -2392,6 +2392,16 @@ impl Planner {
                         // Relief and secondary layered maps are read where their colour map is.
                         self.demand.include(b, 0., opacity, relief, None, is_translucent);
                         self.demand.include(b, 0., opacity, second, None, is_translucent);
+                        // A custom surface samples the layers its parameters name.
+                        if custom_mat[0] != 0
+                            && let Some(cm) = custom.as_deref()
+                        {
+                            for layer in cm.surfaces(custom_mat[0], custom_mat[1]) {
+                                if response.texture != Some(layer) {
+                                    self.demand.include(b, 0., opacity, Some(layer), None, is_translucent);
+                                }
+                            }
+                        }
                     }
                     let joints = piece
                         .skin

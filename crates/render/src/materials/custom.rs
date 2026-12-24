@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use wgpu as w;
 use world::materials::{
-    BlendMode, MAX_MATERIAL_PARAMS_VEC4, ParamLayout, ParamValue, ResolvedMaterial,
+    BlendMode, MAX_MATERIAL_PARAMS_VEC4, ParamKind, ParamLayout, ParamValue, ResolvedMaterial,
     has_programmable_materials, layout_params, master_indices, pack_instance_params, resolve,
 };
 
@@ -104,6 +104,8 @@ pub(crate) struct CustomMaterials {
     #[cfg(test)]
     pub shader_fingerprint: [u8; 32],
     master_row_counts: BTreeMap<u32, u32>,
+    /// Row and lane of each surface parameter of the masters that have any.
+    surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
     data: Vec<[f32; 4]>,
     cursor: u32,
     static_slots: BTreeMap<String, StaticSlot>,
@@ -128,6 +130,7 @@ impl CustomMaterials {
             #[cfg(test)]
             shader_fingerprint: [0u8; 32],
             master_row_counts: BTreeMap::new(),
+            surface_lanes: BTreeMap::new(),
             data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
             cursor: 1,
             static_slots: BTreeMap::new(),
@@ -148,11 +151,21 @@ impl CustomMaterials {
         self.master_ids = master_indices(project);
         self.layouts.clear();
         self.master_row_counts.clear();
+        self.surface_lanes.clear();
         self.scene_readers.clear();
         for (id, &master_id) in &self.master_ids {
             if let Some(mat) = project.materials.get(id) {
                 let layout = layout_params(&mat.params);
                 self.master_row_counts.insert(master_id, layout.vec4_count);
+                let lanes: Vec<_> = layout
+                    .entries
+                    .iter()
+                    .filter(|e| e.kind == ParamKind::Surface)
+                    .map(|e| (e.vec4_index, e.lane))
+                    .collect();
+                if !lanes.is_empty() {
+                    self.surface_lanes.insert(master_id, lanes);
+                }
                 let reads = scene_flags(project, mat);
                 if reads != 0 {
                     self.scene_readers.insert(master_id, reads);
@@ -344,6 +357,18 @@ impl CustomMaterials {
             }
         }
         Some([master_id, param_base, flags, max_disp_bits])
+    }
+
+    /// Layers bound to the surface parameters of a resolved slot. The hooks sample them with
+    /// `oe_sample`, so they are on screen wherever the piece is.
+    pub fn surfaces(&self, master_id: u32, param_base: u32) -> impl Iterator<Item = u32> + '_ {
+        self.surface_lanes
+            .get(&master_id)
+            .filter(|_| param_base != 0)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(row, lane)| self.data.get((param_base + row) as usize).map(|r| r[lane as usize].to_bits()))
+            .filter(|&slot| slot < UNBOUND_SURFACE_SLOT)
     }
 
     /// Deterministic hash of the packed `[f32; 4]` parameter slice for
