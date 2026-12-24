@@ -4,7 +4,7 @@ pub fn rule(r:&str)->Value{
     if let Some(v)=crate::topics::rule(r){return v}
     let text=match r{
         "no_control"=>"The command came from a spectator or a seat other than the current player.",
-        "transform.cycle"=>"Parent chains must terminate at a root in 32 links or less.",
+        "transform.cycle"=>"Parent chains must terminate at a root. An entity cannot be above itself.",
         "edit.expected_head"=>"Read the new branch head, inspect revision.diff, then reapply the intended change using a fresh request key.",
         "asset.reference"=>"Import a local mesh first and set Prop.asset to its logical ID.",
         _=>"Inspect the reported path with scene.query or trace.explain. Project gameplay programs may return custom reasons."

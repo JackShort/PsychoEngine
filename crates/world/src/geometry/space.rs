@@ -147,8 +147,8 @@ impl<'a> AuthoredSpace<'a> {
             let mut depth = 0;
             while let Some(parent) = current.parent.as_deref() {
                 depth += 1;
-                if depth > 32 {
-                    return Err("Entity hierarchy depth above 32".into());
+                if depth > map.len() {
+                    return Err(format!("Parent cycle at {}", e.id));
                 }
                 current = map
                     .get(parent)
@@ -445,4 +445,30 @@ fn sand_fraction(water: &dyn crate::plugin::services::WaterField, x: f32, z: f32
         + noise(x * 0.31, z * 0.31) * 0.17
         + noise(x * 0.035, z * 0.035) * 0.38;
     water.sand_fraction(x, z, height, k)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_deep_hierarchy_is_placed_and_a_loop_refused() {
+        for n in [40, 4096] {
+            let mut p = crate::fixtures::example();
+            p.game.terrain = Some(Terrain::default());
+            p.scene.entities = (0..n)
+                .map(|i| {
+                    let mut e: Entity = serde_json::from_value(serde_json::json!({"id":format!("n{i}"),"name":"Link",
+                        "components":{"Transform":{"translation":[0.25,0,0]}}}))
+                    .unwrap();
+                    e.parent = (i > 0).then(|| format!("n{}", i - 1));
+                    e
+                })
+                .collect();
+            let end = n as f64 * 0.25;
+            let mut found = 0;
+            AuthoredSpace::new(&p).unwrap().index.visit([end, -1e9, -1.], [end, 1e9, 1.], |_, _| found += 1);
+            assert_eq!(found, 1);
+            p.scene.entities[0].parent = Some(format!("n{}", n - 1));
+            assert!(AuthoredSpace::new(&p).err().unwrap().contains("Parent cycle"));
+        }
+    }
 }

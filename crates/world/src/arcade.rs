@@ -269,7 +269,8 @@ impl SceneHierarchy{
     }
     pub fn is_descendant_of(&self,id:&str,ancestor:&str)->bool{
         let mut cur=id;
-        for _ in 0..32{
+        // Every step uses up a child, so more steps than children are a loop.
+        for _ in 0..self.parents.len(){
             let Some(p)=self.parents.get(cur) else {return false};
             if p==ancestor{return true}
             cur=p;
@@ -279,26 +280,29 @@ impl SceneHierarchy{
     pub fn ancestors(&self,id:&str)->Vec<String>{
         let mut out=Vec::new();
         let mut cur=id;
-        for _ in 0..32{
+        for _ in 0..self.parents.len(){
             let Some(p)=self.parents.get(cur) else {break};
             out.push(p.clone());
             cur=p;
         }
         out
     }
+    /// Every entity below `id` with its distance, each parent before its
+    /// children. Without `max_depth` this is the whole tree.
     pub fn descendants(&self,id:&str,max_depth:Option<usize>)->Vec<(String,usize)>{
-        let limit=max_depth.unwrap_or(32).min(32);
+        let limit=max_depth.unwrap_or(usize::MAX);
         let mut out=Vec::new();
-        fn walk(h:&SceneHierarchy,cur:&str,depth:usize,limit:usize,out:&mut Vec<(String,usize)>){
-            if depth>=limit{return}
-            if let Some(kids)=h.children.get(cur){
-                for kid in kids{
-                    out.push((kid.clone(),depth+1));
-                    walk(h,kid,depth+1,limit,out);
-                }
-            }
+        let mut next=Vec::new();
+        let below=|id:&str,depth:usize,next:&mut Vec<_>|{
+            if depth<limit&&let Some(kids)=self.children.get(id){next.extend(kids.iter().rev().map(|k|(k,depth+1)))}
+        };
+        below(id,0,&mut next);
+        while let Some((kid,depth))=next.pop(){
+            // Every entity is a child once, so more are a loop.
+            if out.len()==self.parents.len(){break}
+            out.push((kid.clone(),depth));
+            below(kid,depth,&mut next);
         }
-        walk(self,id,0,limit,&mut out);
         out
     }
 }
@@ -411,7 +415,7 @@ impl EmitterSpec{
             }else{
                 let mut cur=e.parent.as_deref();
                 let mut found=None;
-                for _ in 0..32{
+                for _ in 0..by_id.len(){
                     let Some(pid)=cur else{break};
                     let Some(anc)=by_id.get(pid).copied() else{break};
                     if actor_ids.contains(&anc.id){
@@ -2220,6 +2224,37 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn a_hierarchy_is_followed_to_its_end(){
+    for n in [40,4096]{
+        let mut entities:Vec<Entity>=(0..n).map(|i|serde_json::from_value(json!({"id":format!("n{i}"),"name":"Link",
+            "components":{"Transform":{"translation":[0.25,0,0]}}})).unwrap()).collect();
+        for i in 1..n{entities[i].parent=Some(format!("n{}",i-1))}
+        entities[n-1].components.emitter=Some(serde_json::from_value(json!({"kind":"spark","rate":1,"color":"#ffffff",
+            "simulation":{"space":"local"}})).unwrap());
+        // The emitter rides on the only actor, at the very top.
+        let actors=[String::from("n0")].into();
+        let specs=EmitterSpec::from_entities(&Terrain::default(),&entities,&actors);
+        assert_eq!(specs[0].mount_actor.as_deref(),Some("n0"));
+        assert_eq!(specs[0].local.w_axis.x,(n-1)as f32*0.25);
+        let actors=entities.iter().map(|e|e.id.clone()).collect();
+        let h=SceneHierarchy::from_entities(true,&entities,&actors);
+        let end=format!("n{}",n-1);
+        assert!(h.is_descendant_of(&end,"n0")&&!h.is_descendant_of("n0",&end));
+        assert!(h.ancestors(&end).into_iter().eq((0..n-1).rev().map(|i|format!("n{i}"))));
+        assert!(h.descendants("n0",None).into_iter().eq((1..n).map(|i|(format!("n{i}"),i))));
+        assert_eq!(h.descendants("n0",Some(35)).len(),35);
+    }
+    // Siblings keep their order, each before its own children.
+    let mut h=SceneHierarchy::default();
+    for (kid,parent) in [("a","r"),("b","r"),("a1","a"),("a2","a"),("b1","b")]{
+        h.parents.insert(kid.into(),parent.into());h.children.entry(parent.into()).or_default().push(kid.into());
+    }
+    let below:Vec<_>=h.descendants("r",None).into_iter().map(|(id,_)|id).collect();
+    assert_eq!(below,["a","a1","a2","b","b1"]);
+    // A loop ends.
+    h.parents.insert("r".into(),"b1".into());h.children.insert("b1".into(),vec!["r".into()]);
+    assert!(!h.is_descendant_of("a","x")&&h.ancestors("a").len()==6&&h.descendants("r",None).len()==6);
+ }
  #[test]fn a_long_chain_of_parents_needs_no_more_stack_than_a_short_one(){
     // Every parent moves its child, and the last entity emits.
     let n=4096;

@@ -1513,7 +1513,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(root_id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(cx.array(&[]));
                 };
-                let max_depth = args.get(2).as_f64().unwrap_or(32.0) as usize;
+                let max_depth = args.get(2).as_f64().map_or(usize::MAX, |d| d as usize);
                 let mut filter_tags: Option<Vec<String>> = None;
                 let tags_arg = args.get(3);
                 if let Some(n) = cx.array_len(tags_arg) {
@@ -1528,47 +1528,35 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 }
                 let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
                 let mut matched_ids: Vec<&str> = Vec::new();
-                fn walk<'m>(
-                    s: &'m scene::Scene,
-                    plan: &Plan,
-                    id: &str,
-                    depth: usize,
-                    max_depth: usize,
-                    tags: Option<&[String]>,
-                    out: &mut Vec<&'m str>,
-                ) {
-                    if depth >= max_depth || !s.world.visible.contains(id) {
-                        return;
+                let hierarchy = &s.stage.hierarchy;
+                let mut next: Vec<(&str, usize)> = Vec::new();
+                let below = |id: &str, depth: usize, next: &mut Vec<_>| {
+                    if depth < max_depth
+                        && s.world.visible.contains(id)
+                        && let Some(kids) = hierarchy.children.get(id)
+                    {
+                        let seen = kids.iter().rev().filter(|k| s.world.visible.contains(*k));
+                        next.extend(seen.map(|k| (k.as_str(), depth + 1)));
                     }
-                    let Some(kids) = s.stage.hierarchy.children.get(id) else {
-                        return;
+                };
+                below(&root_id, 0, &mut next);
+                // Every entity is a child once, so more steps are a loop.
+                for _ in 0..hierarchy.parents.len() {
+                    let Some((k, depth)) = next.pop() else {
+                        break;
                     };
-                    for k in kids {
-                        if !s.world.visible.contains(k) {
-                            continue;
+                    let ok = match filter_tags.as_deref() {
+                        None | Some([]) => true,
+                        Some(want) => {
+                            let at = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
+                            want.iter().any(|w| at.iter().any(|t| t == w))
                         }
-                        let ok = match tags {
-                            None | Some([]) => true,
-                            Some(want) => {
-                                let at = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
-                                want.iter().any(|w| at.iter().any(|t| t == w))
-                            }
-                        };
-                        if ok {
-                            out.push(k.as_str());
-                        }
-                        walk(s, plan, k, depth + 1, max_depth, tags, out);
+                    };
+                    if ok {
+                        matched_ids.push(k);
                     }
+                    below(k, depth, &mut next);
                 }
-                walk(
-                    s,
-                    plan,
-                    &root_id,
-                    0,
-                    max_depth,
-                    filter_tags.as_deref(),
-                    &mut matched_ids,
-                );
                 let out = cx.array_with_capacity(matched_ids.len());
                 for id in matched_ids {
                     if let Some(member) = s.members.get(id) {

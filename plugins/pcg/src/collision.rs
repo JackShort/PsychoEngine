@@ -231,7 +231,8 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
     let mut grade = 0.;
     if let Some(id) = &source.entity {
         let mut e = p.by_id(id).context("Missing collision source")?;
-        for _ in 0..32 {
+        // No way up is longer than the scene, unless it is a loop.
+        for _ in 0..p.scene.entities.len() {
             let Some(parent) = e.parent.as_deref() else {
                 break;
             };

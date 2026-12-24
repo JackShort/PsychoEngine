@@ -2145,3 +2145,22 @@ fn lifted_npc_policy_claims_facts_and_sense_ranges_validate() {
         4096
     );
 }
+
+#[test]
+fn a_spot_follows_an_actor_any_number_of_levels_above() {
+    init_hosts();
+    for n in [40, 4096] {
+        let mut p = project("return {step(f){return {}}}", base());
+        for i in 0..n {
+            let parent = if i == 0 { "watcher".into() } else { format!("n{}", i - 1) };
+            p.scene.entities.push(read(json!({"id":format!("n{i}"),"name":"Link","parent":parent,
+                "components":{"Transform":{"translation":[0.25,0,0]}}})));
+        }
+        let mut npc = base();
+        npc["spots"] = json!({"seat":{"owner":format!("n{}", n - 1)}});
+        let config = read(npc);
+        let spots = claims::compile_spots(&p, &config);
+        let spot = &spots["seat"];
+        assert!(spot.root_actor && spot.chain.len() == n + 1 && spot.chain[0].id == "watcher");
+    }
+}

@@ -28,7 +28,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
-use world::network_view::{RelevancyConfig, can_see};
+use world::network_view::{RelevancyConfig, can_see, hierarchy_depths};
 
 /// Maximum number of deduplicated recent `MeshEvent`s retained for seat delivery.
 const MAX_RECENT_EVENTS: usize = 16_384;
@@ -531,7 +531,8 @@ impl MeshProxy {
             visited.insert(gid);
             let mut blocked = false;
             while let Some(parent_gid) = cur {
-                if !visited.insert(parent_gid) {
+                // What lies above a promoted entity is promoted with it.
+                if promoted.contains(&parent_gid) || !visited.insert(parent_gid) {
                     break;
                 }
                 if !allowed.contains(&parent_gid) {
@@ -576,11 +577,11 @@ impl MeshProxy {
             .copied()
             .filter(|wire_id| !relevant_wires.contains_key(wire_id))
             .collect();
-        removed_net_ids.sort_by(|a, b| {
-            let da = baseline_hierarchy_depth(*a, &seat_state.sent_baselines);
-            let db = baseline_hierarchy_depth(*b, &seat_state.sent_baselines);
-            db.cmp(&da).then_with(|| a.cmp(b))
+        let depths = hierarchy_depths(removed_net_ids.iter().copied(), |wire_id| {
+            let parent = seat_state.sent_baselines.get(&wire_id)?.parent_net_id;
+            (parent != 0).then_some(parent)
         });
+        removed_net_ids.sort_by(|a, b| depths[b].cmp(&depths[a]).then_with(|| a.cmp(b)));
         for &wire_id in &removed_net_ids {
             seat_state.sent_baselines.remove(&wire_id);
             seat_state.starvation.remove(&wire_id);
@@ -793,10 +794,12 @@ impl MeshProxy {
 
         // 9. Topological parent-before-child ordering of selected updates.
         let mut selected_net_ids: Vec<u32> = selected_set.into_iter().collect();
+        let depths = hierarchy_depths(selected_net_ids.iter().map(|id| candidates[id].gid), |gid| {
+            self.merged.get(&gid)?.parent_global_id.filter(|parent| self.merged.contains_key(parent))
+        });
         selected_net_ids.sort_by(|a, b| {
-            let da = merged_hierarchy_depth(candidates[a].gid, &self.merged);
-            let db = merged_hierarchy_depth(candidates[b].gid, &self.merged);
-            da.cmp(&db)
+            depths[&candidates[a].gid]
+                .cmp(&depths[&candidates[b].gid])
                 .then_with(|| priority_rank.get(a).cmp(&priority_rank.get(b)))
                 .then_with(|| a.cmp(b))
         });
@@ -949,43 +952,6 @@ fn matches_baseline(ent: &MeshEntity, parent_wire_id: u32, prev: &QuantizedEntit
         && ent.opacity == prev.opacity
         && parent_wire_id == prev.parent_net_id
         && ent.components == prev.components
-}
-
-fn merged_hierarchy_depth(
-    gid: GlobalNetId,
-    merged: &BTreeMap<GlobalNetId, MeshEntity>,
-) -> usize {
-    let mut depth = 0usize;
-    let mut cur = gid;
-    let mut visited = BTreeSet::new();
-    visited.insert(cur);
-    while let Some(parent) = merged.get(&cur).and_then(|e| e.parent_global_id) {
-        if !visited.insert(parent) || !merged.contains_key(&parent) {
-            break;
-        }
-        depth += 1;
-        cur = parent;
-    }
-    depth
-}
-
-fn baseline_hierarchy_depth(
-    wire_id: u32,
-    baselines: &BTreeMap<u32, QuantizedEntity>,
-) -> usize {
-    let mut depth = 0usize;
-    let mut cur = wire_id;
-    let mut visited = BTreeSet::new();
-    visited.insert(cur);
-    while let Some(ent) = baselines.get(&cur) {
-        let parent = ent.parent_net_id;
-        if parent == 0 || !visited.insert(parent) {
-            break;
-        }
-        depth += 1;
-        cur = parent;
-    }
-    depth
 }
 
 #[inline]
@@ -1434,6 +1400,37 @@ mod tests {
 
         let s2 = visible_names(&mut proxy, 2);
         assert_eq!(s2, BTreeSet::from(["public_flag".to_owned()]));
+    }
+
+    #[test]
+    fn a_deep_chain_arrives_whole_with_every_parent_first_and_leaves_in_reverse() {
+        for n in [40u32, 1024] {
+            let mut proxy = MeshProxy::new();
+            proxy.register_seat(0, "viewer".into(), ShardId(0), None);
+            // Only the end is near, and the IDs run against the depth.
+            let gid = |i: u32| GlobalNetId::new(0, n - i);
+            let chain = (0..n)
+                .map(|i| {
+                    let x = if i + 1 == n { 1. } else { 80. };
+                    let mut e = make_entity(gid(i), &format!("n{i}"), ShardId(0), 1, [x, 0., 0.], 1);
+                    if i > 0 {
+                        e.parent_global_id = Some(gid(i - 1));
+                        e.parent_id = Some(format!("n{}", i - 1));
+                    }
+                    e
+                })
+                .collect();
+            proxy.ingest_slab(make_slab(ShardId(0), 1, chain, vec![], vec![]));
+            let rel = RelevancyConfig { radius: 25., byte_budget: 1 << 20, ..RelevancyConfig::default() };
+            let mut seen = |x: f32, tick| {
+                decode_delta(&proxy.project_seat_delta(0, [x, 0., 0.], [1., 0., 0.], &rel, tick).unwrap()).unwrap()
+            };
+            let came: Vec<u32> = seen(0., 1).entities.iter().map(|e| e.net_id).collect();
+            let gone = seen(-500., 2).removed;
+            let expected: Vec<u32> = (0..n).map(|i| proxy.wire_id(gid(i)).unwrap()).collect();
+            assert_eq!(came, expected);
+            assert!(gone.iter().rev().eq(&expected), "{gone:?}");
+        }
     }
 
     #[test]

@@ -688,6 +688,29 @@ fn paint(root: &DiskPath, p: &mut Project, id: &str, slot: u32, color: [u8; 4], 
     p.assets.insert(id.into(), record);
 }
 #[test]
+fn a_replacement_finds_the_collider_any_number_of_levels_above() {
+    let root = Workspace::new();
+    let mut p = engine::project::template("blank").unwrap();
+    for (key, size) in [("live", 1.), ("big", 1.8)] {
+        let a = args(key, json!({"kind":"box","color":"#bb3613","size":[1.,size,1.]}), json!({}));
+        prepare(&root.0, &mut p, &a).unwrap();
+    }
+    actor(&mut p, "live");
+    for n in [40, 4096] {
+        let mut p = p.clone();
+        let mut above = String::from("actor");
+        for i in 0..n {
+            let id = format!("n{i}");
+            p.scene.entities.push(serde_json::from_value(json!({"id":id,"name":"Link","parent":above,"components":{}})).unwrap());
+            above = id;
+        }
+        p.scene.entities.iter_mut().find(|e| e.id == "skin").unwrap().parent = Some(above);
+        let result = compatibility(&root.0, &p, "first", &json!({"id":"live","replacement":"big"})).unwrap();
+        assert_eq!(result["issues"][0]["code"], "collider_fit");
+        assert_eq!(result["issues"][0]["colliders"][0], "actor");
+    }
+}
+#[test]
 fn replacement_keeps_ids_colliders_and_donor_intact() {
     let root = Workspace::new();
     let mut p = engine::project::template("blank").unwrap();

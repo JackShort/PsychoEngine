@@ -777,3 +777,31 @@ fn clearance_and_checkpoint_lifted_budgets_hold() {
     );
     assert_eq!(checkpoint::SHARE, 1536u64 << 20);
 }
+
+/// Parts of an actor below any number of joints still follow it and count as its shape.
+#[test]
+fn subjects_and_bounds_reach_every_level_of_an_actor() {
+    for n in [40, 4096] {
+        let mut p = engine::project::template("blank").unwrap();
+        p.scene.entities.push(
+            serde_json::from_value(json!({"id":"n0","name":"Actor","components":{"Transform":{},"Driver":{}}})).unwrap(),
+        );
+        let code = world::cook_rules(&p.scripts[&p.game.rules]).unwrap();
+        let run = engine::project::run(&p, &code, 7, 0).unwrap();
+        for i in 1..n {
+            let mut e = json!({"id":format!("n{i}"),"name":"Link","parent":format!("n{}", i - 1),
+                "components":{"Transform":{"translation":[0.25,0,0]}}});
+            if i == n - 1 {
+                e["components"]["Prop"] = json!({"kind":"box","size":[1,1,1]});
+            }
+            p.scene.entities.push(serde_json::from_value(e).unwrap());
+        }
+        let subject = clock::Subject::resolve(&p, &run.state, &format!("n{}", n - 1)).unwrap();
+        let clock::Subject::Driver(id, local) = &subject else { panic!("the part follows no actor") };
+        let away = (n - 1) as f32 * 0.25;
+        assert_eq!((id.as_str(), local.w_axis.x), ("n0", away));
+        let binding = framing::Binding { entity: "n0".into(), socket: Some("center".into()), ..Default::default() };
+        let shape = framing::Shape::resolve(&p, &run.state, &subject, &binding).unwrap();
+        assert_eq!(shape.anchor.x, away as f64);
+    }
+}

@@ -632,29 +632,42 @@ pub fn parent_map(project: &Project) -> BTreeMap<String, String> {
     map
 }
 
-/// Compute hierarchy depth (0 for roots, 1 for children of roots, etc.), guarded against cycles.
-pub fn hierarchy_depth(id: &str, parents: &BTreeMap<String, String>) -> usize {
-    let mut depth = 0usize;
-    let mut cur = id;
-    let mut seen = BTreeSet::new();
-    seen.insert(cur);
-    while let Some(parent) = parents.get(cur) {
-        if !seen.insert(parent.as_str()) || depth >= 32 {
-            break;
+/// How many parents each of `ids` has above it, and each of their parents.
+/// Every entity is looked at once, however deep the scene is, and a loop ends
+/// where it closes.
+pub fn hierarchy_depths<K: Ord + Copy>(
+    ids: impl IntoIterator<Item = K>,
+    parent: impl Fn(K) -> Option<K>,
+) -> BTreeMap<K, usize> {
+    let mut depths = BTreeMap::new();
+    let mut path = Vec::new();
+    for id in ids {
+        let mut cur = Some(id);
+        while let Some(k) = cur
+            && !depths.contains_key(&k)
+        {
+            depths.insert(k, 0);
+            path.push(k);
+            cur = parent(k);
         }
-        depth += 1;
-        cur = parent.as_str();
+        let mut depth = cur.map_or(0, |k| depths[&k] + 1);
+        while let Some(k) = path.pop() {
+            depths.insert(k, depth);
+            depth += 1;
+        }
     }
-    depth
+    depths
 }
 
 /// Deterministically order entity IDs so every parent strictly precedes its descendants.
 pub fn order_parent_before_child(ids: &mut [String], parents: &BTreeMap<String, String>) {
-    ids.sort_by(|a, b| {
-        hierarchy_depth(a, parents)
-            .cmp(&hierarchy_depth(b, parents))
-            .then_with(|| a.cmp(b))
-    });
+    let depths = hierarchy_depths(ids.iter().map(String::as_str), |id| parents.get(id).map(String::as_str));
+    let depths: Vec<usize> = ids.iter().map(|id| depths[id.as_str()]).collect();
+    let mut rows: Vec<(usize, String)> = depths.into_iter().zip(ids.iter_mut().map(std::mem::take)).collect();
+    rows.sort_unstable();
+    for (slot, (_, id)) in ids.iter_mut().zip(rows) {
+        *slot = id;
+    }
 }
 
 /// Project `play.state` for a specific seat (or spectator when `viewer_seat == None`).
@@ -1062,19 +1075,16 @@ pub fn export_subtree(state: &State, project: &Project, root_id: &str) -> Result
         kids.sort_unstable();
     }
 
-    // Collect root + all reachable descendants (depth-bounded against cycles).
+    // Collect root + all reachable descendants. An entity is queued once, so a loop ends.
     let mut subtree_set: BTreeSet<String> = BTreeSet::new();
     let mut queue = std::collections::VecDeque::new();
     subtree_set.insert(root_id.to_owned());
-    queue.push_back((root_id, 0usize));
-    while let Some((cur, depth)) = queue.pop_front() {
-        if depth >= 32 {
-            continue;
-        }
+    queue.push_back(root_id);
+    while let Some(cur) = queue.pop_front() {
         if let Some(kids) = children.get(cur) {
             for &kid in kids {
                 if live.contains(kid) && subtree_set.insert(kid.to_owned()) {
-                    queue.push_back((kid, depth + 1));
+                    queue.push_back(kid);
                 }
             }
         }
@@ -1507,15 +1517,12 @@ pub fn remove_subtree_with_project(
     if live.contains(root_id) {
         matched.insert(root_id.to_owned());
     }
-    queue.push_back((root_id, 0usize));
-    while let Some((cur, depth)) = queue.pop_front() {
-        if depth >= 32 {
-            continue;
-        }
+    queue.push_back(root_id);
+    while let Some(cur) = queue.pop_front() {
         if let Some(kids) = children.get(cur) {
             for &kid in kids {
                 if live.contains(kid) && matched.insert(kid.to_owned()) {
-                    queue.push_back((kid, depth + 1));
+                    queue.push_back(kid);
                 }
             }
         }
@@ -1845,6 +1852,42 @@ mod tests {
         let mut ids = vec!["grandchild".into(), "root".into(), "child".into()];
         order_parent_before_child(&mut ids, &parents);
         assert_eq!(ids, vec!["root", "child", "grandchild"]);
+    }
+
+    #[test]
+    fn a_deep_chain_is_ordered_and_removed_whole() {
+        for n in [40, 512, 4096] {
+            // Names run against the depth.
+            let name = |i: usize| format!("n{:04}", n - i);
+            let chain: Vec<String> = (0..n).map(name).collect();
+            let mut project = fixtures::example();
+            project.game.play = Some(serde_json::from_value(json!({})).unwrap());
+            project.scene.entities.truncate(1);
+            for (i, id) in chain.iter().enumerate() {
+                let mut e = json!({"id":id,"name":"Link","components":{"Transform":{},"Driver":{}}});
+                if i > 0 {
+                    e["parent"] = json!(chain[i - 1]);
+                }
+                project.scene.entities.push(serde_json::from_value(e).unwrap());
+            }
+            let mut ids = chain.clone();
+            ids.sort();
+            order_parent_before_child(&mut ids, &parent_map(&project));
+            assert_eq!(ids, chain);
+            if n > 512 {
+                // Cooking a scene this deep takes most of a minute.
+                continue;
+            }
+            let nav = crate::Navigation::cook(&project);
+            let mut state = State::start(&project, &nav, 9, 0).unwrap();
+            let subtree = export_subtree(&state, &project, &chain[0]).unwrap();
+            assert!(subtree.entities.iter().map(|e| &e.id).eq(&chain));
+            assert_eq!(remove_subtree_with_project(&mut state, &project, &chain[0]), chain);
+        }
+        // A loop ends, and what hangs below it still comes after it.
+        let up = BTreeMap::from([(1, 2), (2, 3), (3, 1), (4, 3), (5, 4)]);
+        let depths = hierarchy_depths(1..=6, |id| up.get(&id).copied());
+        assert!(depths[&5] > depths[&4] && depths[&4] > depths[&3] && depths[&6] == 0);
     }
 
     #[test]

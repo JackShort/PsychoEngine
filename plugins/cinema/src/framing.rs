@@ -4,6 +4,7 @@
 use super::*;
 use clock::{Camera, Pose, Subject};
 use glam::{DMat4, DQuat, DVec2, DVec3};
+use std::collections::BTreeMap;
 use timeline::Shot;
 
 pub fn safe() -> [f64; 4] {
@@ -241,6 +242,8 @@ impl Shape {
         let mut source = "anchor";
         let e = p.by_id(&b.entity).context("binding has no scene root")?;
         let mut bounds = Box3::empty();
+        let by_id: BTreeMap<&str, &world::Entity> =
+            p.scene.entities.iter().map(|e| (e.id.as_str(), e)).collect();
         for (i, child) in p.scene.entities.iter().enumerate() {
             let visible =
                 child.components.visual.is_some() || child.components.prop.is_some();
@@ -249,7 +252,8 @@ impl Shape {
             }
             let mut m = DMat4::IDENTITY;
             let mut current = child;
-            for _ in 0..=32 {
+            // No way up is longer than the scene, unless it is a loop.
+            for _ in 0..=by_id.len() {
                 if current.id == e.id {
                     if visible {
                         tags.push(2000 + i as u32);
@@ -266,7 +270,7 @@ impl Shape {
                 if c.driver.is_some() || c.body.is_some() {
                     break;
                 }
-                let Some(parent) = current.parent.as_ref().and_then(|id| p.by_id(id))
+                let Some(&parent) = current.parent.as_deref().and_then(|id| by_id.get(id))
                 else {
                     break;
                 };

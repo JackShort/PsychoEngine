@@ -17,7 +17,7 @@ use slab::{
 };
 use world::network_view::{
     RelevancyConfig, can_see, effective_component_visibility,
-    effective_entity_visibility, entity_team, filter_play_state, hierarchy_depth,
+    effective_entity_visibility, entity_team, filter_play_state, hierarchy_depths,
 };
 
 /// Deterministic spatial hash grid rebuilt once per tick in `O(entities)`.
@@ -453,6 +453,12 @@ pub(super) fn project_seats_parallel(
     out
 }
 
+/// How many parents each of `ids` has above it.
+fn depths_of<'a>(slab: &'a TickSlab, ids: &[u32]) -> impl Fn(u32) -> usize + use<'a> {
+    let names = ids.iter().filter_map(|id| slab.table.get_name(*id));
+    let depths = hierarchy_depths(names, |name| slab.parents.get(name).map(String::as_str));
+    move |id| slab.table.get_name(id).map_or(0, |name| depths[name])
+}
 #[allow(clippy::too_many_arguments)]
 fn project_for_seat_inner(
     cfg: &Config,
@@ -530,8 +536,9 @@ fn project_for_seat_inner(
         let mut cur = slab.current[&net_id].parent_net_id;
         let mut chain = Vec::new();
         let mut blocked = false;
-        let mut depth = 0usize;
-        while cur != 0 && depth < 32 {
+        // What lies above a promoted entity is promoted with it. A chain with
+        // more links than there are entities is a loop.
+        while cur != 0 && !promoted_ancestors.contains(&cur) && chain.len() <= slab.current.len() {
             if !allowed.contains_key(&cur) {
                 blocked = true;
                 break;
@@ -542,7 +549,6 @@ fn project_for_seat_inner(
                 .get(&cur)
                 .map(|e| e.parent_net_id)
                 .unwrap_or(0);
-            depth += 1;
         }
         if blocked {
             forbidden_children.insert(net_id);
@@ -563,17 +569,8 @@ fn project_for_seat_inner(
         .copied()
         .filter(|id| !relevant.contains(id))
         .collect();
-    removed_net_ids.sort_by(|a, b| {
-        let da = slab
-            .table
-            .get_name(*a)
-            .map_or(0, |n| hierarchy_depth(n, &slab.parents));
-        let db = slab
-            .table
-            .get_name(*b)
-            .map_or(0, |n| hierarchy_depth(n, &slab.parents));
-        db.cmp(&da).then_with(|| a.cmp(b))
-    });
+    let depth = depths_of(slab, &removed_net_ids);
+    removed_net_ids.sort_by(|a, b| depth(*b).cmp(&depth(*a)).then_with(|| a.cmp(b)));
     let removed_ids: Vec<String> = removed_net_ids
         .iter()
         .filter_map(|&nid| slab.table.get_name(nid).map(str::to_owned))
@@ -704,8 +701,8 @@ fn project_for_seat_inner(
         // Gather this entity plus any unsent/pending ancestors not yet selected.
         let mut bundle = Vec::new();
         let mut cur = net_id;
-        let mut depth = 0usize;
-        while cur != 0 && depth < 32 {
+        let mut steps = 0usize;
+        while cur != 0 && steps <= slab.current.len() {
             if !selected_set.contains(&cur) && candidates.contains_key(&cur) {
                 bundle.push(cur);
             }
@@ -714,7 +711,7 @@ fn project_for_seat_inner(
                 .get(&cur)
                 .map(|e| e.parent_net_id)
                 .unwrap_or(0);
-            depth += 1;
+            steps += 1;
         }
         // Compute incremental byte cost of adding `bundle` (entity bytes + any new name bindings).
         let mut cost = 0usize;
@@ -738,11 +735,10 @@ fn project_for_seat_inner(
 
     // 8. Topological parent-before-child ordering of selected entities!
     let mut selected_net_ids: Vec<u32> = selected_set.into_iter().collect();
+    let depth = depths_of(slab, &selected_net_ids);
     selected_net_ids.sort_by(|a, b| {
-        let na = slab.table.get_name(*a).unwrap_or("");
-        let nb = slab.table.get_name(*b).unwrap_or("");
-        hierarchy_depth(na, &slab.parents)
-            .cmp(&hierarchy_depth(nb, &slab.parents))
+        depth(*a)
+            .cmp(&depth(*b))
             .then_with(|| priority_rank.get(a).cmp(&priority_rank.get(b)))
             .then_with(|| a.cmp(b))
     });
@@ -1086,6 +1082,52 @@ mod tests {
         let delta0 = project_for_seat(&cfg, &project, &run, &slab, &grid, &v0, &mut s0_state, 0, false, false, vec![], None).unwrap();
         assert!(!delta0.selected_ids.contains(&"statue".to_owned()), "dormant entity must not appear in delta");
         assert!(delta0.selected_ids.contains(&"p0".to_owned()), "moving entity must appear in delta");
+    }
+
+    #[test]
+    fn a_deep_chain_arrives_whole_with_every_parent_first() {
+        for n in [40, 512] {
+            // Only the end is near, and names run against the depth.
+            let name = |i: usize| format!("n{:04}", n - i);
+            let entities = (0..n)
+                .map(|i| {
+                    let far = if i == 0 { 500 } else if i == n - 1 { -500 } else { 0 };
+                    let mut e = json!({"id":name(i),"name":"Link","components":{
+                        "Transform":{"translation":[far,0,0]},"Driver":{}}});
+                    if i > 0 {
+                        e["parent"] = json!(name(i - 1));
+                    }
+                    e
+                })
+                .collect::<Vec<_>>();
+            let net = json!({"relevancy":{"cellSize":16,"radius":50,"byteBudget":65_536}});
+            let (project, code) = projected_scene("return {step(f){return {}}}", json!(entities), net);
+            let run = project::run(&project, &code, 7, 0).unwrap();
+            let source = Source { project: project.clone(), code, seal: "seal".into() };
+            let seats = vec![Seat { axes: vec!["a0".into()], entities: vec![], ui: false, team: None }];
+            let mut cfg = scripted_config(&source, seats);
+            cfg.mode = ReplicationMode::Projected;
+            let mut slab = TickSlab::new(&project);
+            slab.capture(0, &run.state, &project);
+            let grid = SpatialGrid::build(&slab, 16.);
+            let viewer = ViewerContext {
+                client_id: "alice",
+                seat: Some(0),
+                generation: 1,
+                team: None,
+                interest: &Interest::default(),
+                ack: 0,
+                ack_seq: Some(0),
+                ack_tick: Some(0),
+                next_seq: 1,
+                last_requested: 0,
+                status: "connected",
+            };
+            let mut seat = SeatProjectionState::default();
+            let packet = project_for_seat(&cfg, &project, &run, &slab, &grid, &viewer, &mut seat, 0, true, false, vec![], None).unwrap();
+            let links: Vec<_> = packet.selected_ids.iter().filter(|id| id.starts_with('n')).cloned().collect();
+            assert_eq!(links, (0..n).map(name).collect::<Vec<_>>());
+        }
     }
 
     #[test]

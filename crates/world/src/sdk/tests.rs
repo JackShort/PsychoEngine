@@ -678,6 +678,65 @@ fn scene_graph_sliding_door_end_to_end_and_replay() {
     assert_eq!(r.state.digest(), end);
 }
 
+/// Whatever a script asks of its own object reaches its last part.
+#[test]
+fn scripts_reach_every_level_of_their_object() {
+    for n in [40, 512] {
+        let mut p = fixtures::example();
+        p.game.terrain = Some(Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.game.play = Some(serde_json::from_value(json!({"sdk":{"version":1,"sceneGraph":true,
+            "events":{"wave":{"type":"object","properties":{}}},
+            "behaviors":{"top":{"script":"top","read":["Transform"],"write":["Light"],"publish":["wave"],"state":{"type":"object","properties":{"count":{"type":"integer"},"near":{"type":"integer"},"last":{"type":"string"}}}},
+                "end":{"script":"end","read":["Transform"],"subscribe":["wave"],"state":{"type":"object","properties":{"up":{"type":"integer"},"heard":{"type":"string"}}}}}}})).unwrap());
+        let mut entities = vec![json!({"id":"camera","name":"Opening","components":{
+            "Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}})];
+        for i in 0..n {
+            let mut e = json!({"id":format!("n{i}"),"name":"Link","components":{"Transform":{},"Driver":{}}});
+            if i > 0 {
+                e["parent"] = json!(format!("n{}", i - 1));
+            }
+            entities.push(e);
+        }
+        entities[1]["components"]["Driver"] = json!({"bindings":{"top":{"module":"top"}}});
+        entities[n]["components"]["Driver"] = json!({"bindings":{"end":{"module":"end"}}});
+        entities[n]["components"]["Light"] = json!({"color":"#ff4400","lumens":60,"radius":5});
+        p.scene = serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        p.scripts.insert(p.game.rules.clone(), "return {step(f){return {}}}".into());
+        p.scripts.insert("top".into(), r##"return {onTick(c){
+            const all=c.descendants()
+            c.state.count=all.length
+            c.state.near=c.descendants({maxDepth:32}).length
+            if(all.length)c.state.last=all[all.length-1].id
+            if(c.tick===1){
+                c.write(all[all.length-1],"Light",{color:"#00ff88",lumens:240,radius:5})
+                c.sendDown("wave",{})
+            }
+            if(c.tick===3)c.destroy(c.children()[0])
+        }}"##.into());
+        p.scripts.insert("end".into(), r#"return {
+            onTick(c){c.state.up=c.ancestors().length},
+            onMessage(c,e){c.state.heard=e.name}
+        }"#.into());
+        assert!(p.validate().is_ok(), "{:?}", p.issues());
+        let mut r = run(&p);
+        r.advance(2).unwrap();
+        let last = format!("n{}", n - 1);
+        let play = r.state.play.as_ref().unwrap();
+        let members = &play.sdk.as_ref().unwrap().members;
+        let top = &members["n0"].bindings["top"].state;
+        assert_eq!((&top["count"], &top["near"], &top["last"]), (&json!(n - 1), &json!(32), &json!(last)));
+        let end = &members[&last].bindings["end"].state;
+        assert_eq!((&end["up"], &end["heard"]), (&json!(n - 1), &json!("wave")));
+        assert_eq!(r.state.presentation(&last, 1.).unwrap().light.unwrap().lumens, 240.);
+        // Nothing below a destroyed part stays behind.
+        r.advance(2).unwrap();
+        let left = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members;
+        assert_eq!(left.keys().filter(|k| k.starts_with('n')).count(), 1);
+    }
+}
+
 #[test]
 fn scene_graph_atomic_subtree_spawn_destroy_and_cooked_parity() {
     let mut p = fixtures::example();

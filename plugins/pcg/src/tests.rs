@@ -1043,3 +1043,27 @@ fn lifted_instance_scale_and_terrain_layer_caps_work() -> Result<()> {
     assert_eq!(stack.layers.len(), 140);
     Ok(())
 }
+
+#[test]
+fn a_fitted_collider_stands_on_the_ground_of_its_root() -> Result<()> {
+    for n in [40, 4096] {
+        let mut p = engine::project::template("blank")?;
+        for i in 0..n {
+            let mut e = json!({"id":format!("n{i}"),"name":"Link","components":{"Transform":{"translation":[0.25,0,0]}}});
+            if i > 0 {
+                e["parent"] = json!(format!("n{}", i - 1));
+            } else {
+                e["components"]["Transform"]["translation"][0] = json!(3);
+            }
+            if i == n - 1 {
+                e["components"]["Visual"] = json!({"kind":"box","size":[1,1,1]});
+            }
+            p.scene.entities.push(decode(&e)?);
+        }
+        let recipe = json!({"entity":format!("n{}", n - 1),"settings":{"kind":"hull"}});
+        collision::generate(None, &mut p, &json!({"id":"fit","recipe":recipe}))?;
+        let record = p.scene.recipes.values().next().context("collision recipe")?;
+        assert_eq!(record["info"]["terrainAnchor"][0].as_f64(), Some(3.), "{record}");
+    }
+    Ok(())
+}

@@ -99,7 +99,8 @@ impl Review {
                 continue;
             }
             let mut ancestor = e;
-            for _ in 0..=32 {
+            // No way up is longer than the scene, unless it is a loop.
+            for _ in 0..=p.scene.entities.len() {
                 let cmp = &ancestor.components;
                 if cmp.body.is_some() || cmp.collider.is_some() {
                     colliders.insert(ancestor.id.clone());

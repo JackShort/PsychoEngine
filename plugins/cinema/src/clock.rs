@@ -46,7 +46,8 @@ impl Subject {
             .with_context(|| format!("unknown subject {id}"))?;
         let mut current = e;
         let mut m = glam::Mat4::IDENTITY;
-        for _ in 0..=32 {
+        // No way up is longer than the scene, unless it is a loop.
+        for _ in 0..=p.scene.entities.len() {
             if s.presentation(&current.id, 1.).is_some() {
                 return Ok(Self::Driver(current.id.clone(), m));
             }

@@ -91,14 +91,14 @@ Enable `game.play.sdk.sceneGraph: true` (or `version >= 2`). On the frozen tick 
 |---|---|
 | `c.parent(target?)` | Generation-checked handle of the live parent, or `null`. Defaults to `c.me`. |
 | `c.children(target?)` | Ordered array of direct live child handles in stable tree order. |
-| `c.ancestors(target?)` | Ordered array `[parent, grandparent, ...]` up to the root (max depth 32). |
-| `c.descendants(targetOrOptions?, options?)` | Pre-order DFS array of live descendant handles. Optional `{ maxDepth?, tags?, tag? }`. |
+| `c.ancestors(target?)` | Ordered array `[parent, grandparent, ...]` up to the root. |
+| `c.descendants(targetOrOptions?, options?)` | Pre-order DFS array of live descendant handles. Optional `{ maxDepth?, tags?, tag? }`. Without `maxDepth` (1–32) it holds the whole tree. |
 | `c.findChild(nameOrTag, target?)` | Breadth-first lookup matching direct children before deeper descendants by node name, path suffix, or tag. |
 
 Hierarchy-scoped messaging queues schema-validated envelopes on the deterministic SDK message bus (identical across snapshots, seeks, restores, and native/Wasm parity):
 
 - `c.sendUp(name, data?, { maxDepth?, tags?, target? })` — bubbles up the ancestor chain in bottom-up order to enabled subscribing bindings.
-- `c.sendDown(name, data?, { maxDepth?, tags?, target? })` — broadcasts down descendants in deterministic pre-order tree order, bounded by optional `maxDepth` (1–32) and filtered by optional `tags` (any matching tag).
+- `c.sendDown(name, data?, { maxDepth?, tags?, target? })` — broadcasts down descendants in deterministic pre-order tree order, bounded by optional `maxDepth` (1–32, the whole tree without it) and filtered by optional `tags` (any matching tag).
 
 Both methods respect declared `publish` / `subscribe` permissions, event schemas, and the 4 KiB payload / 512 message queue budgets.
 
