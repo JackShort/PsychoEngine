@@ -1489,11 +1489,17 @@ mod headless_tests {
     #[test]
     fn ground_sends_back_the_colour_it_is_drawn_in() {
         let near = |textures: &[(u32, [u8; 3])]| {
-            let (colors, frame) = ground_from_above(json!({"form": "flat"}), textures);
-            let (drawn, sent) = (mean(colors.into_iter()), frame.land.truncate());
-            let off = (sent / drawn - 1.).abs();
-            assert!(off.max_element() < 0.08, "drawn {drawn}, sent back {sent}");
-            drawn
+            // The second one has paths 32 m wide every 7 m, so all of it is path.
+            let side_by_side = (-4..5).map(|i| json!({"points": [[-300, 7 * i], [300, 7 * i]], "width": 32})).collect::<Vec<_>>();
+            let [meadow, path] = [json!([]), json!(side_by_side)].map(|paths| {
+                let (colors, frame) = ground_from_above(json!({"form": "flat", "paths": paths}), textures);
+                let sent = if paths == json!([]) { frame.land } else { frame.ground_albedo[1] }.truncate();
+                let drawn = mean(colors.into_iter());
+                assert!((sent / drawn - 1.).abs().max_element() < 0.08, "drawn {drawn}, sent back {sent}, {paths}");
+                drawn
+            });
+            assert!((path / meadow - 1.).abs().max_element() > 0.2, "{path} on the path, {meadow} beside it");
+            meadow
         };
         let plain = near(&[]);
         let covered = near(&[(0, [110, 120, 60]), (1, [150, 110, 80]), (7, [170, 140, 90])]);
@@ -2188,8 +2194,8 @@ mod headless_tests {
     }
 
     /// The light from all around on a wall in its own shade, with sunlit grass
-    /// before it: ground of a level's own, or of a streamed world.
-    fn light_on_a_shaded_wall(streamed: bool) -> Vec3 {
+    /// before it: ground of a level's own, or of a streamed world. `paths` cross it.
+    fn light_on_a_shaded_wall(streamed: bool, paths: Value) -> Vec3 {
         let (game, manifest, _) = test_scene();
         let mut stream = art::visual::Stream::default();
         let mut wall = |n: Vec3| {
@@ -2208,7 +2214,7 @@ mod headless_tests {
         manifest.pages = vec![page];
         let mut project = game.project.clone();
         project.game.environment = serde_json::from_value(json!({"sun": [0.3, 0.75, 0.6], "clouds": 0})).unwrap();
-        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry", "turf": "#5f9a35", "beach": "#5f9a35"})).unwrap());
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry", "turf": "#5f9a35", "beach": "#5f9a35", "trail": "#a04028", "paths": paths})).unwrap());
         let mut levels = json!({
             "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
             "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8}}
@@ -2236,8 +2242,11 @@ mod headless_tests {
 
     #[test]
     fn a_wall_takes_the_light_of_streamed_ground_as_that_of_a_level() {
-        let [level, streamed] = [false, true].map(light_on_a_shaded_wall);
+        let [level, streamed] = [false, true].map(|streamed| light_on_a_shaded_wall(streamed, json!([])));
         assert!(level.y > 1.4 * level.x && level.y > 1.2 * level.z, "the grass gives no light: {level}");
         assert!((streamed / level - 1.).abs().max_element() < 0.08, "{streamed} in a streamed world, {level} in a level");
+        // A path of red earth, 12 m wide, from left to right before the wall.
+        let path = light_on_a_shaded_wall(false, json!([{"points": [[-60, -6], [60, -6]], "width": 12}]));
+        assert!(path.x > 1.3 * level.x && path.y < 0.85 * level.y, "the path gives no light: {path}, and {level} without it");
     }
 }

@@ -212,7 +212,9 @@ impl Materials{
     /// This is that mix with every noise at its mean of one half.
     fn plain_ground(&self,frame:&mut crate::lighting::Frame){
         use art::{Vec3,vec3};
-        if frame.land.w>0.5{frame.land=vec3(0.279,0.375,0.071).extend(1.)}
+        let mut path=frame.trail.truncate()*1.135;
+        if frame.land.w>0.5{frame.land=vec3(0.279,0.375,0.071).extend(1.);path=vec3(0.534,0.368,0.185)}
+        frame.ground_albedo[1]=path.extend(1.);
         let tile=|slot:u32|{
             let p=self.parameters.get(slot as usize)?;
             if p[0]<=0.||p[2]as u32&material::MODEL!=0{return None}
@@ -225,6 +227,7 @@ impl Materials{
         let broad=vec3(1.04,0.96,0.78)*1.19;
         frame.land=(meadow.lerp(dry,0.68*covered)*tint*broad).extend(frame.land.w);
         frame.ground_albedo[0]=(trail*vec3(0.69,0.734,0.61)).extend(0.83);
+        frame.ground_albedo[1]=(trail*vec3(1.09,1.034,0.982)*broad).extend(1.);
     }
     /// Fill a slot with one colour.
     #[cfg(test)]

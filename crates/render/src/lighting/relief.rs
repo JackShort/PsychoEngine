@@ -27,8 +27,9 @@ pub(super) struct Part {
     pub offset: usize,
     pub values: Vec<f32>,
 }
-/// Samples of one square: heights, and with authored surfaces the share of
-/// each at every sample. Cells of a streamed world put their colour there.
+/// Samples of one square: heights, and the shares of the surfaces at every
+/// sample, of which ground without layers only has the path. Cells of a
+/// streamed world put their colour there.
 #[derive(Default)]
 struct Square {
     heights: Vec<f32>,
@@ -70,15 +71,16 @@ impl Ground<'_> {
                 // A sample also says whether the cell that starts at it lies in a hole.
                 let open = t.hole(x + 0.5 * step, z + 0.5 * step);
                 out.heights.push(if open { y - OPEN_GROUND } else { y });
-                if t.surfaces.is_none() {
-                    continue;
-                }
                 let q = |n: f32| (n.clamp(0., 1.) * 31.).round() as u32;
                 let pack = |w: [f32; 4]| (q(w[0]) | (q(w[1]) << 5) | (q(w[2]) << 10) | (q(w[3]) << 15)) as f32;
                 // Region weights share the height index. Updating a material
                 // only replaces its mean albedo in the frame uniform.
                 let road = t.road(x, z);
                 let trail = 1. - world::terrain::smooth(0.05, 1.08, road * 0.79);
+                if t.surfaces.is_none() {
+                    out.shares.push(pack([trail, 0., 0., 0.]));
+                    continue;
+                }
                 let sand = water.sand_fraction(x, z, y, world::terrain::noise(x * 0.09, z * 0.09));
                 let cliff = 1. - world::terrain::smooth(0.54, 0.92, t.normal(x, z).y);
                 let patch = world::terrain::smooth(0.18, 0.83, world::terrain::noise(x * 0.073, z * 0.073));
@@ -211,7 +213,6 @@ fn parts(square: Square, wide: usize) -> impl Iterator<Item = Part> {
     [square.heights, square.shares]
         .into_iter()
         .enumerate()
-        .filter(|(_, values)| !values.is_empty())
         .map(move |(kind, values)| Part { offset: (2 * kind + wide) * CELLS, values })
 }
 impl Relief {
@@ -220,14 +221,9 @@ impl Relief {
         let (mut near, mut wide) = (Square::default(), Square::default());
         ground.rows([0.; 2], 1., 0..N, &mut near);
         ground.rows([0.; 2], WIDE_STEP, 0..N, &mut wide);
-        let mut all = vec![];
+        let mut all = vec![0.; 4 * CELLS];
         for part in parts(near, 0).chain(parts(wide, 1)) {
-            all.resize(all.len().max(part.offset + CELLS), 0.);
             all[part.offset..part.offset + CELLS].copy_from_slice(&part.values);
-        }
-        // Without terrain, the cells of a streamed world may bring ground.
-        if ground.terrain.form == world::Landform::Void {
-            all.resize(4 * CELLS, 0.);
         }
         (Self { near: [0.; 2], wide: [0.; 2], next: [None, None], shown: None }, all)
     }
@@ -299,11 +295,14 @@ mod tests {
     #[test]
     fn samples_record_terrain_heights_and_surface_shares() {
         let hills: world::Terrain = serde_json::from_value(serde_json::json!({
-            "form": "hills", "elevation": 30, "relief": 8, "wavelength": 60
+            "form": "hills", "elevation": 30, "relief": 8, "wavelength": 60,
+            "paths": [{"points": [[-30, 0], [30, 0]], "width": 6}]
         }))
         .unwrap();
         let (_, bare) = Relief::new(ground(&hills));
-        assert_eq!(bare.len(), 2 * CELLS);
+        // The path runs from west to east through the middle.
+        let path = |x: usize, z: usize| bare[2 * CELLS + z * N + x];
+        assert_eq!([path(64, 64), path(64, 70), path(10, 64)], [31., 0., 0.]);
         for (i, &y) in bare.iter().take(CELLS).enumerate() {
             let (x, z) = ((i % N) as f32 - 64., (i / N) as f32 - 64.);
             assert!((y - hills.height(x, z)).abs() < 1e-4, "{x} {z}: {y}");
@@ -317,13 +316,13 @@ mod tests {
         );
         let (_, with_shares) = Relief::new(ground(&painted));
         assert_eq!(with_shares.len(), 4 * CELLS);
-        assert_eq!(&with_shares[..2 * CELLS], &bare[..]);
+        assert_eq!(&with_shares[..2 * CELLS], &bare[..2 * CELLS]);
+        assert!(with_shares[2 * CELLS..].iter().zip(&bare[2 * CELLS..]).all(|(a, b)| *a as u32 & 31 == *b as u32));
     }
     #[test]
     fn a_walk_moves_the_wide_square_over_several_frames_and_a_jump_at_once() {
         let t = world::Terrain::default();
         let (mut r, all) = Relief::new(ground(&t));
-        assert_eq!(all.len(), if t.surfaces.is_some() { 4 * CELLS } else { 2 * CELLS });
         assert_eq!(all[CELLS + 64 * N + 64], t.height(0., 0.));
         assert_eq!(all[CELLS + 64 * N + 65], t.height(WIDE_STEP, 0.));
         let mut frames = 0;
@@ -339,7 +338,7 @@ mod tests {
         assert_eq!((frames, r.wide), (N.div_ceil(ROWS), [40., 0.]));
         assert!(r.follow(p, ground(&t), false).is_empty());
         let parts = r.follow(Vec3::new(900., 0., 0.), ground(&t), false);
-        assert_eq!(parts.iter().map(|p| p.offset).collect::<Vec<_>>()[..2], [0, CELLS]);
+        assert_eq!(parts.iter().map(|p| p.offset / CELLS).collect::<Vec<_>>(), [0, 2, 1, 3]);
         assert_eq!((r.near, r.wide), ([896., 0.], [900., 0.]));
     }
     /// A streamed world of 32 m cells with ridges, from two cells west and
