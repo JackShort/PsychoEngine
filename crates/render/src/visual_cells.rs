@@ -370,7 +370,7 @@ impl Planner {
             if !root.visible {
                 continue;
             }
-            for part in &root.parts {
+            for part in root.parts.iter().filter(|p| !p.shadow_only) {
                 let model = &manifest.visuals.models[part.slot];
                 if model.morph_rows() > 0 {
                     return None;
