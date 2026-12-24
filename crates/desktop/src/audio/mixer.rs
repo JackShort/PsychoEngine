@@ -717,7 +717,10 @@ impl Mixer {
         self.active.iter_mut().find(|m| m.id == id)
     }
     fn stop(&mut self, e: &mut Desk, keep_tail: bool) {
-        self.running = false;
+        // Its sounds end now, not after what is already mixed.
+        if std::mem::take(&mut self.running) {
+            e.cut();
+        }
         for id in std::mem::take(&mut self.instances).into_values() {
             self.stop_cursor(e, id);
         }
@@ -1177,6 +1180,7 @@ impl Mixer {
     pub fn jump(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
         self.with(|m, e| {
             let tracked = !(m.sustained.is_empty() && m.parameters.is_empty());
+            e.cut();
             m.tick = tick;
             m.seen.clear();
             m.last_cue.clear();
@@ -1820,7 +1824,7 @@ impl Mixer {
             let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
             json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
                 "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":report.peak,"loudest":report.loudest,
-                "callbacks":report.callbacks,"reduction":report.reduction,"gaps":health.0,"aheadFrames":health.1,"waitingBatches":health.2,"lateVoices":report.late,
+                "callbacks":report.callbacks,"reduction":report.reduction,"gaps":health.gaps,"aheadFrames":health.ahead,"longestMixMs":health.longest,"waitingBatches":health.waiting,"lateVoices":report.late,
                 "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(report.buses[i]))).collect::<Map<String,Value>>(),
                 "master":report.master,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
                 "sustained":m.sustained.iter().map(|s| &s.instance).collect::<Vec<_>>(),

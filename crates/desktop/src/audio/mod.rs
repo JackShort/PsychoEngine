@@ -218,6 +218,9 @@ impl Output {
     pub fn resume(&mut self) {
         if let Mix::Ahead(mix) = &self.mix {
             mix.shared.pace(if self.stream.is_some() { Pace::Device } else { Pace::Clock });
+            if self.stream.is_some() && self.paused.is_some() {
+                mix.shared.settle();
+            }
         }
         if let Some(stream) = &self.stream {
             let _ = stream.play();

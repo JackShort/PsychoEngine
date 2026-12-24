@@ -431,6 +431,8 @@ impl Engine {
                     stream.shift(soon);
                 }
             }
+            // Only for the frames on their way.
+            Command::Cut => {}
             Command::Offline => {
                 self.bypass_limiter = true;
                 if let Some(stream) = &mut self.stream {

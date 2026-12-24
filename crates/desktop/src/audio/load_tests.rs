@@ -330,12 +330,7 @@ fn steady(id: u64, start: u64) -> Voice {
 
 #[test]
 fn the_callback_uses_no_heap_and_goes_on_while_the_game_hangs() {
-    let dir = std::env::temp_dir().join(format!("pe-audio-hang-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"hang","files":{}}"#).unwrap();
-    let library = Library::new(&Bundle::open(&dir).unwrap());
-    let (desk, booth) = desk::open(Engine::new(48000., 0.));
-    let mut mixer = Mixer::new(json!({"ambient":{"preset":"wind"}}), Value::Null, desk, library, &Value::Null);
+    let (mut mixer, booth) = small("hang", json!({"ambient":{"preset":"wind"}}));
     mixer.scene("playing", 1);
     let mix = booth.spawn();
     let shared = mix.shared.clone();
@@ -346,7 +341,6 @@ fn the_callback_uses_no_heap_and_goes_on_while_the_game_hangs() {
         mixer.play("impact", &Value::Null);
         mixer.hold(Duration::from_millis(50));
     }
-    let _ = std::fs::remove_dir_all(dir);
     let (loud, longest, touched) = sound.join().unwrap();
     assert_eq!(touched, [0; 2], "the callback used the heap");
     let gaps = shared.ring.gaps.load(std::sync::atomic::Ordering::Relaxed);
@@ -366,13 +360,13 @@ fn nothing_is_lost_when_the_game_sends_more_than_fits() {
         desk.turn(Knob::Gain(id), 0, Turn::Set(id as f32));
         desk.send();
     }
-    assert!(desk.health().2 > 200, "{:?}", desk.health());
+    assert!(desk.health().waiting > 200, "{:?}", desk.health());
     for _ in 0..8 {
         booth.render(&mut [0.; 256], 2);
         desk.look();
         desk.send();
     }
-    assert_eq!(desk.health().2, 0);
+    assert_eq!(desk.health().waiting, 0);
     let order: Vec<_> = booth.engine.voices.iter().map(|v| (v.id, v.gain.value)).collect();
     assert_eq!(order, (1..=300).map(|id| (id, id as f32)).collect::<Vec<_>>());
     // The game hears of each voice that ends, also when it looks late.
@@ -440,7 +434,7 @@ fn another_device_takes_the_mix_at_its_own_pace_and_the_music_goes_on() {
     desk.send();
     std::thread::sleep(Duration::from_millis(120));
     desk.ask();
-    assert_eq!((desk.frame, desk.health().2), (frame, 0));
+    assert_eq!((desk.frame, desk.health().waiting), (frame, 0));
     mix.shared.pace(Pace::Clock);
     std::thread::sleep(Duration::from_millis(120));
     desk.ask();
@@ -460,6 +454,97 @@ fn a_mono_device_hears_both_sides_and_spare_channels_stay_silent() {
         assert_eq!(&out[99 * channels..], &heard[..], "{channels} channels");
         mix.shared.pace(Pace::Held);
     }
+}
+
+#[test]
+fn leaving_a_run_drops_what_was_mixed_for_it() {
+    let (mut mixer, booth) = small("cut", json!({"ambient":{"preset":"wind"}}));
+    let mix = booth.spawn();
+    let mut feed = Feed::new(mix.shared.clone(), 48000., 2);
+    mix.shared.pace(Pace::Device);
+    let mut wait = |leave: &dyn Fn(&mut Mixer), name: &str| {
+        mixer.scene("menu", 0);
+        mixer.scene("playing", 200);
+        for _ in 0..20 {
+            feed.fill(&mut [0f32; 960], |v| v);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let before = mix.shared.ring.dropped();
+        leave(&mut mixer);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(mix.shared.ring.dropped() > before, "{name} left the old run in the ring");
+    };
+    wait(&|m| m.scene("paused", 200), "a pause");
+    wait(&|m| m.scene("menu", 0), "the menu");
+    wait(&|m| m.scene("playing", 0), "a new run");
+    wait(&|m| m.jump(&[], 100, &Value::Null), "a jump");
+    wait(&|m| m.suspend(), "a hidden window");
+}
+/// A mixer without files.
+fn small(name: &str, config: Value) -> (Mixer, Booth) {
+    let dir = std::env::temp_dir().join(format!("pe-audio-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"small","files":{}}"#).unwrap();
+    let library = Library::new(&Bundle::open(&dir).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+    let (desk, booth) = desk::open(Engine::new(48000., 0.));
+    (Mixer::new(config, Value::Null, desk, library, &Value::Null), booth)
+}
+
+/// `cargo test --release -p desktop -- --ignored --nocapture how_long_a_sound_takes`
+#[test]
+#[ignore = "figures, not a check"]
+fn how_long_a_sound_takes_to_the_device() {
+    for size in [144usize, 240, 480] {
+        for by_event in [false, true] {
+            let (mut mixer, booth) = small("delay", json!({}));
+            mixer.scene("playing", 1);
+            let mix = booth.spawn();
+            let mut feed = Feed::new(mix.shared.clone(), 48000., 2);
+            mix.shared.pace(Pace::Device);
+            mix.shared.settle();
+            let took = delays(&mut mixer, size, by_event, move |out| feed.fill(out, |v| v));
+            println!("period of {} ms, {}: {}", size / 48, if by_event { "event of a tick" } else { "direct" }, spread(took));
+            drop(mix);
+        }
+    }
+}
+/// From the call that starts a sound to the frame with it that the device takes.
+fn delays(mixer: &mut Mixer, size: usize, by_event: bool, mut fill: impl FnMut(&mut [f32]) + Send) -> Vec<f64> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (done, (tx, rx)) = (AtomicBool::new(false), std::sync::mpsc::channel());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut out, start) = (vec![0f32; size * 2], Instant::now());
+            for i in 0u32.. {
+                if done.load(Relaxed) {
+                    return;
+                }
+                let due = Duration::from_secs_f64(size as f64 / 48000.) * i;
+                while start.elapsed() < due { std::hint::spin_loop() }
+                let at = Instant::now();
+                fill(&mut out);
+                let _ = tx.send((at, out.chunks_exact(2).position(|f| f[0].abs() > 1e-5)));
+            }
+        });
+        let mut took = vec![];
+        for i in 0..40u32 {
+            // Until the last one is over, and at another place in the period.
+            std::thread::sleep(Duration::from_micros(300_000 + u64::from(i) * 770 % 10_000));
+            while rx.try_recv().is_ok() {}
+            let start = Instant::now();
+            match by_event {
+                true => mixer.events(&[json!({"kind":"audio","tick":100 + i,"detail":{"cue":"click"}})], 100 + i, &Value::Null),
+                false => mixer.play("click", &Value::Null),
+            }
+            // A callback from before the call has nothing of it.
+            took.extend(rx.iter().find_map(|(at, first)| {
+                Some((at.max(start) - start).as_secs_f64() * 1000. + first.filter(|_| at + Duration::from_millis(1) > start)? as f64 / 48.)
+            }));
+        }
+        done.store(true, Relaxed);
+        took
+    })
 }
 
 /// `cargo test --release -p desktop -- --ignored --nocapture how_a_device_hears_a_busy_scene`
@@ -485,7 +570,7 @@ fn how_a_device_hears_a_busy_scene() {
         }
         let (_, longest, touched) = sound.join().unwrap();
         let gaps = shared.ring.gaps.load(std::sync::atomic::Ordering::Relaxed);
-        println!("period of {} ms, game hangs {stall} ms: {gaps} gaps in {periods}, longest callback {longest:?}, heap {touched:?}, {:.1} ms ahead, game {}",
-            size / 48, shared.ring.ahead() as f64 / 48., spread(held));
+        println!("period of {} ms, game hangs {stall} ms: {gaps} gaps in {periods}, longest callback {longest:?}, heap {touched:?}, {:.1} ms ahead, longest part {:.2} ms, game {}",
+            size / 48, shared.ring.ahead() as f64 / 48., busy.mixer.inspect("null")["longestMixMs"], spread(held));
     }
 }

@@ -24,6 +24,8 @@ use std::{
 const MAIL: usize = 64;
 /// Frames mixed at once.
 const PART: usize = 128;
+/// Frames over which the sound fades where the mix is cut or missing.
+const FADE: usize = 48;
 /// Frames that a report on the mix may be old.
 const REPORT: u64 = 4800;
 
@@ -82,13 +84,18 @@ pub struct Ring {
     frames: Box<[AtomicU64]>,
     written: AtomicUsize,
     read: AtomicUsize,
+    /// The device goes on from here when it has not come so far. What lies
+    /// before belongs to a run that the game has left.
+    skip: AtomicUsize,
     /// Frames the device last asked for.
     asked: AtomicUsize,
-    /// Frames kept on top of that. Grows when the mix came too late.
+    /// Frames kept on top of that. Grows when the mix came too late, and stays.
     spare: AtomicUsize,
     pub calls: AtomicU64,
     /// Callbacks that found too little.
     pub gaps: AtomicU64,
+    /// The longest time that one part took to mix, in microseconds.
+    longest: AtomicU64,
 }
 impl Ring {
     /// Room for a second.
@@ -97,19 +104,33 @@ impl Ring {
             frames: (0..rate as usize).map(|_| AtomicU64::new(0)).collect(),
             written: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
+            skip: AtomicUsize::new(0),
             // A device first asks for its whole buffer.
             asked: AtomicUsize::new((rate * 0.025) as usize),
-            spare: AtomicUsize::new((rate * 0.005) as usize),
+            spare: AtomicUsize::new(PART),
             calls: AtomicU64::new(0),
             gaps: AtomicU64::new(0),
+            longest: AtomicU64::new(0),
         }
     }
     fn len(&self) -> usize {
         self.written.load(Acquire).wrapping_sub(self.read.load(Acquire))
     }
-    /// Frames to have ready.
+    /// Frames to have ready: what the device asks for and a part more, and 8 ms
+    /// at least. The rooms work in blocks, so one part can cost four times as
+    /// much as another, which a short period cannot absorb.
     pub fn ahead(&self) -> usize {
-        (self.asked.load(Relaxed) + self.spare.load(Relaxed)).min(self.frames.len() - PART)
+        let least = self.frames.len() / 125;
+        (self.asked.load(Relaxed) + self.spare.load(Relaxed)).max(least).min(self.frames.len() - PART)
+    }
+    fn frame(&self, at: usize) -> [f32; 2] {
+        let bits = self.frames[at % self.frames.len()].load(Relaxed);
+        [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)]
+    }
+    /// How far the ring has been dropped for a cut.
+    #[cfg(test)]
+    pub fn dropped(&self) -> usize {
+        self.skip.load(Acquire)
     }
     fn push(&self, stereo: &[f32]) {
         let at = self.written.load(Relaxed);
@@ -130,14 +151,19 @@ pub struct Feed {
     at: f64,
     ends: [[f32; 2]; 2],
     playing: bool,
+    /// The last frame there was, and how much of it is heard. Falls to
+    /// silence when the mix runs out.
+    last: [f32; 2],
+    open: f32,
+    /// Frames of a left run that still fade out, and where they lie.
+    old: (usize, usize),
 }
 impl Feed {
     pub fn new(shared: Arc<Shared>, rate: f64, channels: usize) -> Self {
         let ring = &shared.ring;
         ring.read.store(ring.written.load(Acquire), Release);
         ring.asked.store((shared.rate * 0.025) as usize, Relaxed);
-        ring.spare.store((shared.rate * 0.005) as usize, Relaxed);
-        Self { step: shared.rate / rate, shared, channels, at: 1., ends: [[0.; 2]; 2], playing: false }
+        Self { step: shared.rate / rate, shared, channels, at: 1., ends: [[0.; 2]; 2], playing: false, last: [0.; 2], open: 1., old: (0, 0) }
     }
     /// Extra channels stay silent, and a single channel carries the average.
     pub fn fill<T>(&mut self, out: &mut [T], sample: impl Fn(f32) -> T) {
@@ -149,17 +175,30 @@ impl Feed {
         let count = out.len() / self.channels;
         // `at` lies between the two ends. Take every frame this block passes.
         let need = (self.at + self.step * count.saturating_sub(1) as f64).floor() as usize;
-        let (from, there) = (ring.read.load(Relaxed), ring.len());
+        let mut from = ring.read.load(Relaxed);
+        let cut = ring.skip.load(Acquire).wrapping_sub(from);
+        if (cut as isize) > 0 {
+            self.old = (cut.min(FADE), from);
+            from = from.wrapping_add(cut);
+        }
+        let there = ring.written.load(Acquire).wrapping_sub(from);
         let mut taken = 0;
         for frame in out.chunks_exact_mut(self.channels) {
             while self.at >= 1. {
                 self.ends[0] = self.ends[1];
-                self.ends[1] = if taken < there {
-                    let bits = ring.frames[from.wrapping_add(taken) % ring.frames.len()].load(Relaxed);
-                    [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)]
-                } else {
-                    [0.; 2]
-                };
+                let left = there.saturating_sub(taken);
+                if left > 0 {
+                    self.last = ring.frame(from.wrapping_add(taken));
+                    if self.old.0 > 0 {
+                        let (share, old) = (self.old.0 as f32 / FADE as f32, ring.frame(self.old.1));
+                        self.last = std::array::from_fn(|c| self.last[c] + (old[c] - self.last[c]) * share);
+                        self.old = (self.old.0 - 1, self.old.1.wrapping_add(1));
+                    }
+                }
+                // Close in time for the last frame, and open again after a gap.
+                let closing = there < need && left <= FADE;
+                self.open = (self.open + if closing { -1. } else { 1. } / FADE as f32).clamp(0., 1.);
+                self.ends[1] = self.last.map(|v| v * self.open);
                 taken += 1;
                 self.at -= 1.;
             }
@@ -180,10 +219,11 @@ impl Feed {
         ring.read.store(from.wrapping_add(taken.min(there)), Release);
         ring.asked.store(need, Relaxed);
         ring.calls.fetch_add(1, Relaxed);
-        if need > there {
+        // A device that is about to pause may still ask.
+        if need > there && self.shared.pace.load(Relaxed) == Pace::Device as u8 {
             ring.gaps.fetch_add(1, Relaxed);
-            // Once 5 ms more each time, to 60 ms.
-            let more = ring.spare.load(Relaxed) + (self.shared.rate * 0.005) as usize;
+            // Two parts more each time, to 60 ms.
+            let more = ring.spare.load(Relaxed) + 2 * PART;
             ring.spare.store(more.min((self.shared.rate * 0.06) as usize), Relaxed);
         }
         self.shared.wake();
@@ -223,7 +263,8 @@ impl Shared {
         self.pace.store(pace as u8, Release);
         self.wake();
     }
-    /// Wait until the ring can serve the first callback.
+    /// Wait until the ring can serve the first callback. For the thread that
+    /// starts a device.
     pub fn settle(&self) {
         let start = Instant::now();
         while self.ring.len() < self.ring.ahead() && start.elapsed() < Duration::from_millis(60) {
@@ -265,6 +306,9 @@ pub enum Command {
     /// One row for the stream.
     Row(Value),
     ShiftRows(u64),
+    /// The game has left the run it was in. What is mixed ahead of this must
+    /// not be heard any more.
+    Cut,
     /// Sample for sample, without the limiter and with a longer queue of rows.
     Offline,
 }
@@ -301,6 +345,17 @@ pub struct Report {
     pub stream: Option<StreamState>,
 }
 
+#[derive(Debug)]
+pub struct Health {
+    /// Callbacks that found too little.
+    pub gaps: u64,
+    /// Frames mixed ahead of the device.
+    pub ahead: usize,
+    /// The longest time that a part of 128 frames took to mix, in milliseconds.
+    pub longest: f64,
+    /// Batches that wait on the game's side.
+    pub waiting: usize,
+}
 /// The game's side.
 pub struct Desk {
     pub rate: f64,
@@ -370,10 +425,14 @@ impl Desk {
     pub fn noise_seconds(&self) -> f64 {
         Engine::noise_frames(self.rate) as f64 / self.rate
     }
-    /// Callbacks that found too little, frames mixed ahead, and batches that wait.
-    pub fn health(&self) -> (u64, usize, usize) {
-        let threaded = self.shared.thread.get().is_some();
-        (self.shared.ring.gaps.load(Relaxed), if threaded { self.shared.ring.ahead() } else { 0 }, self.waiting.len())
+    pub fn health(&self) -> Health {
+        let ring = &self.shared.ring;
+        Health {
+            gaps: ring.gaps.load(Relaxed),
+            ahead: if self.shared.thread.get().is_some() { ring.ahead() } else { 0 },
+            longest: ring.longest.load(Relaxed) as f64 / 1000.,
+            waiting: self.waiting.len(),
+        }
     }
 
     fn push(&mut self, command: Command) {
@@ -441,6 +500,9 @@ impl Desk {
             self.push(Command::ResetStream);
         }
     }
+    pub fn cut(&mut self) {
+        self.push(Command::Cut);
+    }
     pub fn shift_rows(&mut self, soon: u64) {
         self.push(Command::ShiftRows(soon));
     }
@@ -459,6 +521,8 @@ pub struct Booth {
     pub shared: Arc<Shared>,
     reported: u64,
     failed: bool,
+    /// Where in the ring the run begins that the device should go to.
+    cut: Option<usize>,
 }
 /// Both sides of one engine.
 pub fn open(engine: Engine) -> (Desk, Booth) {
@@ -487,14 +551,17 @@ pub fn open(engine: Engine) -> (Desk, Booth) {
         stream: None,
         report: Report::default(),
     };
-    (desk, Booth { engine, batches, out: news, waiting: VecDeque::new(), shared, reported: 0, failed: false })
+    (desk, Booth { engine, batches, out: news, waiting: VecDeque::new(), shared, reported: 0, failed: false, cut: None })
 }
 impl Booth {
     /// Take what the game has sent.
     fn take(&mut self) {
         while let Some(batch) = self.batches.take() {
             for command in *batch {
-                self.engine.apply(command);
+                match command {
+                    Command::Cut => self.cut = Some(self.shared.ring.written.load(Relaxed)),
+                    command => self.engine.apply(command),
+                }
             }
         }
     }
@@ -559,34 +626,42 @@ impl Booth {
         let shared = self.shared.clone();
         let _ending = Ending(shared.clone());
         raise_mixing();
-        let mut part = [0f32; PART * 2];
+        let (ring, mut part) = (&shared.ring, [0f32; PART * 2]);
         // When the time began to run without a device, and the frame then.
         let mut clock = None;
         while !shared.closing.load(Acquire) {
             let pace = shared.pace.load(Acquire);
-            let (mut due, wait) = if pace == Pace::Clock as u8 {
+            let device = pace == Pace::Device as u8;
+            let (due, wait) = if pace == Pace::Clock as u8 {
                 let (since, from) = *clock.get_or_insert((Instant::now(), self.engine.frame));
-                let frame = from + (since.elapsed().as_secs_f64() * shared.rate) as u64;
-                (frame.saturating_sub(self.engine.frame) as usize / PART, 5)
+                let due = (from + (since.elapsed().as_secs_f64() * shared.rate) as u64).saturating_sub(self.engine.frame);
+                if due as f64 > shared.rate {
+                    // The computer slept. Nothing is owed for that.
+                    clock = None;
+                }
+                (clock.is_some() && due >= PART as u64, 5)
             } else {
                 clock = None;
-                let missing = if pace == Pace::Device as u8 { shared.ring.ahead().saturating_sub(shared.ring.len()) } else { 0 };
-                (missing.div_ceil(PART), 50)
+                // Behind a cut, the ring fills up before the device goes there.
+                let mixed = self.cut.map_or(usize::MAX, |cut| ring.written.load(Relaxed).wrapping_sub(cut));
+                let full = ring.len().min(mixed) >= ring.ahead();
+                if self.cut.is_some() && (full || !device) {
+                    ring.skip.store(self.cut.take().unwrap_or_default(), Release);
+                }
+                (device && !full, 50)
             };
-            // The computer slept. Nothing is owed for that.
-            if due > (shared.rate as usize) / PART {
-                clock = None;
-                due = 0;
-            }
-            if due == 0 {
+            if due {
+                let start = Instant::now();
+                self.render(&mut part, 2);
+                ring.longest.fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+                if device {
+                    ring.push(&part);
+                }
+            } else {
                 self.take();
                 self.tell();
-                std::thread::park_timeout(Duration::from_millis(wait));
-            }
-            for _ in 0..due {
-                self.render(&mut part, 2);
-                if pace == Pace::Device as u8 {
-                    shared.ring.push(&part);
+                if self.cut.is_none() {
+                    std::thread::park_timeout(Duration::from_millis(wait));
                 }
             }
         }
@@ -639,4 +714,83 @@ pub fn raise_mixing() -> bool {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> (Desk, Booth) {
+        open(Engine::new(48000., 0.))
+    }
+    /// The largest step between two neighbouring frames of one side.
+    fn step(of: &[f32]) -> f32 {
+        of.windows(3).step_by(2).map(|w| (w[2] - w[0]).abs()).fold(0., f32::max)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_first_callback_raises_its_own_thread() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        let (_desk, booth) = shared();
+        let mut feed = Feed::new(booth.shared.clone(), 48000., 2);
+        let priority = std::thread::spawn(move || {
+            feed.fill(&mut [0f32; 2], |v| v);
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        });
+        assert_eq!(priority.join().unwrap(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    #[test]
+    fn the_sound_fades_out_and_in_where_the_mix_runs_dry() {
+        for there in [600usize, 100, 20, 0] {
+            let (_desk, booth) = shared();
+            let ring = &booth.shared.ring;
+            let mut feed = Feed::new(booth.shared.clone(), 48000., 2);
+            booth.shared.pace(Pace::Device);
+            let before = ring.ahead();
+            ring.push(&vec![0.5; 2 * (480 + there)]);
+            let mut heard = vec![0f32; 2 * 480];
+            feed.fill(&mut heard, |v| v);
+            assert!(heard.iter().all(|v| *v == 0.5) && ring.gaps.load(Relaxed) == 0);
+            ring.asked.store((48000. * 0.025) as usize, Relaxed);
+            let mut out = vec![0f32; 2 * 720];
+            feed.fill(&mut out, |v| v);
+            heard.extend(&out);
+            assert_eq!(out[2 * 719], 0., "{there} frames were left");
+            assert_eq!(ring.gaps.load(Relaxed), 1);
+            ring.push(&vec![0.5; 2 * 480]);
+            let mut out = vec![0f32; 2 * 480];
+            feed.fill(&mut out, |v| v);
+            assert_eq!(out[2 * FADE..], vec![0.5; 2 * (480 - FADE)][..]);
+            heard.extend(&out);
+            assert!(step(&heard) <= 0.5 / FADE as f32 + 1e-6, "a click of {} with {there} left", step(&heard));
+            ring.asked.store((48000. * 0.025) as usize, Relaxed);
+            assert_eq!(ring.ahead(), before + 2 * PART, "the mix keeps further ahead from then on");
+        }
+    }
+
+    #[test]
+    fn what_was_mixed_for_a_left_run_is_dropped_without_a_click() {
+        let (_desk, booth) = shared();
+        let ring = &booth.shared.ring;
+        // Blocks shorter than the fade, too.
+        for size in [480usize, 20] {
+            let mut feed = Feed::new(booth.shared.clone(), 48000., 2);
+            ring.push(&vec![0.5; 2 * 2000]);
+            let cut = ring.written.load(Relaxed);
+            ring.push(&vec![-0.25; 2 * 1000]);
+            let mut heard = vec![0f32; 2 * size];
+            feed.fill(&mut heard, |v| v);
+            assert!(heard.iter().all(|v| *v == 0.5));
+            ring.skip.store(cut, Release);
+            for _ in 0..960 / size {
+                let mut out = vec![0f32; 2 * size];
+                feed.fill(&mut out, |v| v);
+                heard.extend(&out);
+            }
+            assert!(heard[2 * (size + FADE)..].iter().all(|v| *v == -0.25), "the old run went on");
+            assert!(step(&heard) <= 0.75 / FADE as f32 + 1e-6, "a click of {}", step(&heard));
+        }
+    }
 }
