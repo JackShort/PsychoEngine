@@ -585,7 +585,7 @@ fn build_frame(
     let proj = perspective_reverse_z(55.0f32.to_radians(), width as f32 / height as f32, near, far);
     let clip = proj * view;
     let (inv_clip, camera_dir) = inverse_clip_reverse_z(view, proj, Vec2::ZERO, eye, near, far);
-    let sky = dome.illuminate(q, env, weather, None, eye, frame_idx as f32 * 0.05, false);
+    let sky = dome.illuminate(q, env, weather, eye, frame_idx as f32 * 0.05, false);
     let mut f = Frame {
         clip,
         previous: prev_clip.unwrap_or(clip),
@@ -607,7 +607,7 @@ fn build_frame(
         ..Default::default()
     };
     sky.bind(&mut f);
-    f.atmosphere(env, weather, None);
+    f.atmosphere(env, weather);
     let rc = CloudSystem::setup_frame(
         &mut f,
         env,
@@ -1543,7 +1543,6 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
         &q,
         &clear_game.environment,
         &mut clear_w,
-        None,
         vec3(0.0, 10.0, 0.0),
         0.0,
         false,
@@ -1628,7 +1627,7 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     fair_game.environment.clouds = 0.45;
     let mut fair_dome = Dome::new(&d, &fair_game, true);
     let mut fair_w: Weather = (&fair_game.environment).into();
-    let fair = fair_dome.illuminate(&q, &fair_game.environment, &mut fair_w, None, vec3(0.0, 10.0, 0.0), 0.0, false);
+    let fair = fair_dome.illuminate(&q, &fair_game.environment, &mut fair_w, vec3(0.0, 10.0, 0.0), 0.0, false);
     let share = fair.ambient_color / clear_ambient;
     assert!(share.min_element() > 0.9 && share.max_element() < 1.1, "fair weather holds {share} times the light of a clear sky");
 
