@@ -801,9 +801,9 @@ mod tests{
         apply(&mut p,&json!({"op":"prefab.define","prefab":"node_a","tree":{"children":{"b":{"prefab":"node_b"}}}}))?;
         let err=apply(&mut p,&json!({"op":"prefab.define","prefab":"node_b","tree":{"children":{"a":{"prefab":"node_a"}}}})).unwrap_err();
         assert!(format!("{err:#}").contains("cycle"),"{err:#}");
-        // Depth > 8 is rejected.
+        // One level more than allowed is rejected.
         let mut chain=json!({"components":{"Visual":{"kind":"box"}}});
-        for i in 0..9{chain=json!({"children":{format!("n{i}"):chain}});}
+        for i in 0..=world::MAX_PREFAB_DEPTH{chain=json!({"children":{format!("n{i}"):chain}});}
         let depth_err=apply(&mut p,&json!({"op":"prefab.define","prefab":"too_deep","tree":chain})).unwrap_err();
         assert!(format!("{depth_err:#}").contains("depth"),"{depth_err:#}");
         // Non-leaf non-unit scale is rejected.
