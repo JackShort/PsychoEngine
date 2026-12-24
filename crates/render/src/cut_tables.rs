@@ -145,7 +145,7 @@ impl Element {
             program: 0,
             capacity: g.capacity() as u32,
             floor: [low.range[0], low.range[1]],
-            apex: g.apex.iter().take(4).map(|a| [a.first, a.count]).collect(),
+            apex: g.apex.iter().take(art::refinement::MAX_APEX).map(|a| [a.first, a.count]).collect(),
             nodes: [start, count],
             skinned: !g.bones.is_empty(),
             roots: g.roots,

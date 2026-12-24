@@ -1,7 +1,7 @@
 //! A portable indexed-indirect cut. The CPU uploads placements and verified
 //! page offsets only. GPU workgroups decide the cut, compact the selected
 //! triangle indices and populate demand counters for asynchronous streaming.
-use art::{Mat4, Vec3, refinement::{Group,Limits}};
+use art::{Mat4, Vec3, refinement::{Group,Limits,MAX_APEX}};
 use crate::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use wgpu::{self as w,Buffer,BufferUsages as B,Device,Queue,BindGroup};
@@ -113,9 +113,9 @@ pub(crate) struct Floor{
     pub lower:[f32;4],
     pub upper:[f32;4],
     pub range:[u32;4],
-    pub first:[u32;4],
-    pub count:[u32;4],
-    pub error:[f32;4],
+    pub first:[u32;MAX_APEX],
+    pub count:[u32;MAX_APEX],
+    pub error:[f32;MAX_APEX],
 }
 pub(crate) struct Element{
     pub tag:u32,
@@ -347,8 +347,8 @@ fn floor(g:&Group)->Floor{
     let max=roots.iter().fold(Vec3::NEG_INFINITY,|m,n|m.max(n.max.into()));
     let range=g.apex.last().map_or_else(||[roots[0].geometry[1],roots.iter().map(|n|n.geometry[2]).sum()],|a|[a.first,a.count]);
     let mut floor=Floor{lower:min.extend(0.).to_array(),upper:max.extend(g.pixels).to_array(),
-        range:[range[0],range[1],g.apex.len().min(4) as u32,0],..Default::default()};
-    for (k,a) in g.apex.iter().take(4).enumerate(){
+        range:[range[0],range[1],g.apex.len().min(MAX_APEX) as u32,0],..Default::default()};
+    for (k,a) in g.apex.iter().take(MAX_APEX).enumerate(){
         (floor.first[k],floor.count[k],floor.error[k])=(a.first,a.count,a.error);
     }
     floor
@@ -597,7 +597,7 @@ impl Cuts{
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
             let rank=group(device,&p.rank,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(11,&self.floors),buf(12,&self.grants)]);
-            let allocate=group(device,&p.allocate,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(12,&self.grants)]);
+            let allocate=group(device,&p.allocate,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]);
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
                 buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]);
@@ -861,7 +861,7 @@ mod tests{
         group.apex=vec![art::refinement::Apex{first:18,count:6,error:0.2},art::refinement::Apex{first:24,count:3,error:0.5}];
         let (_,draws,floors,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[18,6],[24,3]][..]));
-        assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0],[6,3,0,0],[0.2,0.5,0.,0.]));
+        assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0,0,0,0,0],[6,3,0,0,0,0,0,0],[0.2,0.5,0.,0.,0.,0.,0.,0.]));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
         assert!(flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).is_err());
         // Desktop-native builds accept cut indices past the portable 16M cap.
@@ -934,7 +934,7 @@ mod tests{
         }
         assert_eq!(std::mem::size_of::<Record>(),64);
         assert_eq!(std::mem::size_of::<Placement>(),80);
-        assert_eq!(std::mem::size_of::<Floor>(),96);
+        assert_eq!(std::mem::size_of::<Floor>(),144);
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
     #[test]

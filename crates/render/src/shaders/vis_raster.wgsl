@@ -71,9 +71,9 @@ struct Floor {
     lower: vec4f,
     upper: vec4f,
     range: vec4u,
-    first: vec4u,
-    count: vec4u,
-    error: vec4f,
+    first: array<vec4u, 2>,
+    count: array<vec4u, 2>,
+    error: array<vec4f, 2>,
 }
 struct NodeBone {
     min_joint: vec4f, // xyz = bind-pose AABB min, w = bitcast<f32>(joint_u32)

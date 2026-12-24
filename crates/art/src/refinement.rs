@@ -77,7 +77,7 @@ impl Limits {
 }
 pub const MAX_DEPTH: u32 = 12;
 /// Levels of a group below its roots.
-pub const MAX_APEX: usize = 4;
+pub const MAX_APEX: usize = 8;
 /// Advice only: the cooker never reads these. A model is clustered when
 /// its settings ask, whatever its size. From the measurements in
 /// docs/clustered-geometry.md, taken on one Mac: below this many source
@@ -223,10 +223,10 @@ pub struct Group {
     /// children. [first, count] per root, packed after all ordinary roots.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub support: Vec<[u32;2]>,
-    /// Simplified meshes of the whole group below its roots, finest first,
-    /// for views where even the roots are finer than needed. Packed in the
-    /// foundation after the support spans. Only the group's open border is
-    /// locked. Each level is coarser than the last and no more exact.
+    /// Simplified meshes of the whole group, finest first, for views where
+    /// one error suits all of it. Packed in the foundation after the support
+    /// spans. Only the group's open border is locked. Each level is coarser
+    /// than the last and no more exact.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub apex: Vec<Apex>,
     /// A skinned group's bounds. Per node, sorted by joint: the bind-pose
@@ -246,14 +246,14 @@ impl Bone {
         self.0 == other.0 && (0..3).all(|k| self.1[k] <= other.1[k] && other.2[k] <= self.2[k])
     }
 }
-/// One level of a group below its roots, drawn instead of every root.
+/// One level of a whole group, drawn instead of its cut.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Apex {
     /// Absolute first index in the foundation and index count.
     pub first: u32,
     pub count: u32,
-    /// Accumulated object-space error, at least every root's.
+    /// Object-space error against the source.
     pub error: f32,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -422,9 +422,8 @@ impl Group {
         }
         // Apex levels follow the support spans back to back, each coarser
         // than the last and no more exact.
-        let roots = &self.nodes[..self.roots as usize];
-        let mut error = roots.iter().fold(0f32, |e, r| e.max(r.error));
-        let mut fine = roots.iter().map(|r| u64::from(r.geometry[2])).sum::<u64>();
+        let mut error = 0f32;
+        let mut fine = self.capacity() as u64;
         let mut next = extra;
         if self.apex.len() > MAX_APEX {
             return Err("invalid cluster apex".into());

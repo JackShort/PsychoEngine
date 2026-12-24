@@ -15,16 +15,16 @@ struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
-// The coarsest level of a placement, its last apex level below the roots
-// or the roots themselves, and up to four apex levels, finest first. Each
-// is one contiguous range of the foundation.
+// The coarsest level of a placement, its last apex level or the roots, and
+// up to eight apex levels, finest first. Each is one contiguous range of
+// the foundation.
 struct Floor {
   lower:vec4f, // object minimum, reserved
   upper:vec4f, // object maximum, base pixel limit
   range:vec4u, // floor's first source index, index count, apex levels, reserved
-  first:vec4u, // each apex level's first source index
-  count:vec4u, // and index count
-  error:vec4f, // and accumulated object-space error
+  first:array<vec4u,2>, // each apex level's first source index
+  count:array<vec4u,2>, // and index count
+  error:array<vec4f,2>, // and object-space error
 }
 // Written by rank_cut, settled by allocate, read by pack_cut. The floor's
 // first source index, first node, instance index (pad.x), and SW index count
@@ -339,19 +339,23 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     var wanted=total;
     var least=min(total,low.range.y);
     var source=low.range.x;
-    // Below the roots: the coarsest apex level whose error is under the
-    // limit replaces the whole cut. A level as coarse as last frame's
-    // holds until its error passes the full limit; a coarser one needs 80%.
+    // The coarsest apex level whose error is under the limit replaces the
+    // whole cut, unless what is left of the cut in view is smaller. A level
+    // as coarse as last frame's holds until its error passes the full
+    // limit; a coarser one needs 80%.
     if total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
       let before=grants[draw].mode;
       let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
       let limit=pixel_limit(low.upper.w,place);
-      for(var k=i32(min(low.range.z,4u))-1;k>=0;k--){
-        if projected(vec4f(low.lower.xyz,low.error[k]),box,place)<limit*select(.8,1.,held>=k){
+      for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
+        let row=k/4;
+        let column=k%4;
+        if projected(vec4f(low.lower.xyz,floors[draw].error[row][column]),box,place)<limit*select(.8,1.,held>=k){
+          if floors[draw].count[row][column]>total{break;}
           mode|=APEX|(u32(k)<<13u);
-          wanted=low.count[k];
-          least=wanted;
-          source=low.first[k];
+          wanted=floors[draw].count[row][column];
+          least=min(wanted,low.range.y);
+          source=floors[draw].first[row][column];
           sw_size=0u;
           break;
         }
@@ -442,8 +446,8 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
     }
     let shedding=!whole&&g.least<g.wanted;
     g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
-    let draw_whole=(g.mode&(APEX|SHED))==0u;
-    let hw_count=select(g.least,g.wanted-g.pad.y,draw_whole);
+    if shedding{g.floor=floors[e].range.x;}
+    let hw_count=select(g.wanted-g.pad.y,g.least,shedding);
     g.first=hw_count;
     total+=hw_count;
     grants[e]=g;
@@ -490,7 +494,7 @@ fn settle(i:u32,lane:u32){
   let offset=grant.first+choices[i].destination;
   // A placement drawing its floor copies that range once, from the lane of
   // its first node, in place of every node it selected.
-  let granted=select(grant.wanted-grant.pad.y,grant.least,!whole);
+  let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
   if !whole&&i==grant.node&&granted>0u{
     if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
@@ -499,7 +503,7 @@ fn settle(i:u32,lane:u32){
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);
-      count(select(17u,16u,(grant.mode&APEX)!=0u),1u);
+      count(select(16u,17u,(grant.mode&SHED)!=0u),1u);
     }
   }
   // Residency marks follow the request keys, one word per page. A page
