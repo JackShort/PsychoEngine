@@ -52,6 +52,11 @@ pub(super) struct JointState {
     pub impulses: [V; 2],
     /// Cumulative motor impulse spent across substeps of the current tick.
     pub motor_used: f64,
+    /// Peak substep `[push, twist]` impulse magnitudes observed across all substeps
+    /// of the current tick, used to evaluate `break_force` and `break_torque` even
+    /// for single-tick impact impulses that settle before the final substep.
+    pub peak_push: f64,
+    pub peak_twist: f64,
     /// Whether this joint emitted active rows on the current substep.
     /// `false` for dormant sleeping pairs and immovable (`!a.dynamic && !b.dynamic`)
     /// pairs, in which case `impulses` is preserved untouched.
@@ -68,6 +73,8 @@ impl JointState {
             joint_index,
             impulses: [vec([x, y, z]), vec([u, v, w])],
             motor_used: 0.0,
+            peak_push: 0.0,
+            peak_twist: 0.0,
             active: false,
         }
     }
@@ -79,6 +86,8 @@ impl JointState {
             joint_index,
             impulses,
             motor_used: 0.0,
+            peak_push: 0.0,
+            peak_twist: 0.0,
             active: false,
         }
     }
@@ -1471,6 +1480,8 @@ pub(super) fn commit_substep_impulses(rows: &[JointRow], state: &mut JointState)
         }
     }
     state.impulses = [push, twist];
+    state.peak_push = state.peak_push.max(push.length());
+    state.peak_twist = state.peak_twist.max(twist.length());
 }
 
 /// Linear-time batch commit across an ordered slice of [`JointState`]s whose

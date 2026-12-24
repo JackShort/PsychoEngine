@@ -905,6 +905,7 @@ struct Link<'a> {
 /// Per-tick joint warm-start impulses and reusable constraint scratch.
 struct Memory {
     impulses: Vec<[V; 2]>,
+    peak_impulses: Vec<[f64; 2]>,
     patches: Vec<Witnessed>,
     scratch: constraints::Scratch,
 }
@@ -1884,6 +1885,7 @@ pub(super) fn step(
                 [vec([x, y, z]), vec([u, v, w])]
             })
             .collect(),
+        peak_impulses: vec![[0.0; 2]; joints.len()],
         patches,
         scratch,
     };
@@ -2053,13 +2055,18 @@ pub(super) fn step(
     }
     let inv_h = 1.0 / scene.h;
     let mut broken = Vec::new();
-    for (&joint_idx, impulse) in joints.iter().zip(&joint_impulses) {
+    for (&joint_idx, (&impulse, &peak)) in joints
+        .iter()
+        .zip(joint_impulses.iter().zip(&memory.peak_impulses))
+    {
         let j = &config.joints[joint_idx as usize];
         if j.break_force.is_none() && j.break_torque.is_none() {
             continue;
         }
-        let force = vec([impulse[0], impulse[1], impulse[2]]).length() * inv_h;
-        let torque = vec([impulse[3], impulse[4], impulse[5]]).length() * inv_h;
+        let end_force = vec([impulse[0], impulse[1], impulse[2]]).length() * inv_h;
+        let end_torque = vec([impulse[3], impulse[4], impulse[5]]).length() * inv_h;
+        let force = end_force.max(peak[0] * inv_h);
+        let torque = end_torque.max(peak[1] * inv_h);
         let over_force = j.break_force.is_some_and(|lim| force > f64::from(lim));
         let over_torque = j.break_torque.is_some_and(|lim| torque > f64::from(lim));
         if over_force || over_torque {

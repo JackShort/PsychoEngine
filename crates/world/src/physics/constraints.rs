@@ -1059,6 +1059,7 @@ struct TickPass<'s, 'sc, 'a> {
     scene: &'s Scene<'sc>,
     bodies: SyncMutPtr<Rigid<'a>>,
     impulses: SyncMutPtr<[V; 2]>,
+    peak_impulses: SyncMutPtr<[f64; 2]>,
     touch_results: SyncMutPtr<Option<TouchResult>>,
     exported: SyncMutPtr<Option<CachedManifold>>,
     patches: &'s [Witnessed],
@@ -1323,10 +1324,15 @@ impl<'a> TickPass<'_, '_, 'a> {
             }
         }
 
-        // Write back joint warm-start impulses.
+        // Write back joint warm-start impulses and peak substep magnitudes.
         for state in joint_states.iter() {
             // SAFETY: Each joint belongs exclusively to this island.
-            unsafe { *self.impulses.add(state.joint_index as usize) = state.impulses };
+            unsafe {
+                *self.impulses.add(state.joint_index as usize) = state.impulses;
+                let pk = &mut *self.peak_impulses.add(state.joint_index as usize);
+                pk[0] = pk[0].max(state.peak_push);
+                pk[1] = pk[1].max(state.peak_twist);
+            }
         }
 
         // Export touched contact events, supports, and next-tick cached manifolds.
@@ -1724,6 +1730,7 @@ fn solve_large_island(
     scene: &Scene,
     bodies: &mut [Rigid],
     impulses: &mut [[V; 2]],
+    peak_impulses: &mut [[f64; 2]],
     touch_results: &mut [Option<TouchResult>],
     exported: &mut [Option<CachedManifold>],
     patches: &[Witnessed],
@@ -2417,7 +2424,10 @@ fn solve_large_island(
     }
 
     for state in &rows.joint_states {
-        impulses[state.joint_index as usize] = state.impulses;
+        let idx = state.joint_index as usize;
+        impulses[idx] = state.impulses;
+        peak_impulses[idx][0] = peak_impulses[idx][0].max(state.peak_push);
+        peak_impulses[idx][1] = peak_impulses[idx][1].max(state.peak_twist);
     }
 
     // Export touched contact events & cached manifolds in parallel (disjoint `t_idx` slots).
@@ -2638,6 +2648,7 @@ pub(super) fn step_tick(
                 scene,
                 bodies: SyncMutPtr::new(bodies),
                 impulses: SyncMutPtr::new(&mut memory.impulses),
+                peak_impulses: SyncMutPtr::new(&mut memory.peak_impulses),
                 touch_results: SyncMutPtr::new(touch_results),
                 exported: SyncMutPtr::new(exported),
                 patches: &memory.patches,
@@ -2685,6 +2696,7 @@ pub(super) fn step_tick(
                 scene,
                 bodies,
                 &mut memory.impulses,
+                &mut memory.peak_impulses,
                 touch_results,
                 exported,
                 &memory.patches,
@@ -3060,6 +3072,7 @@ pub(super) fn step_substep(
 
         let bodies_ptr = SyncMutPtr::new(bodies);
         let impulses_ptr = SyncMutPtr::new(&mut memory.impulses);
+        let peak_ptr = SyncMutPtr::new(&mut memory.peak_impulses);
         let substep_ptr = SyncMutPtr::new(substep_islands);
         let results_ptr = SyncMutPtr::new(touch_results);
         let exported_ptr = SyncMutPtr::new(exported);
@@ -3120,7 +3133,12 @@ pub(super) fn step_substep(
                     rows.joint_ws.commit_impulses(&mut rows.joint_states);
                     for state in &rows.joint_states {
                         // SAFETY: Each joint belongs exclusively to this island.
-                        unsafe { *impulses_ptr.add(state.joint_index as usize) = state.impulses };
+                        unsafe {
+                            *impulses_ptr.add(state.joint_index as usize) = state.impulses;
+                            let pk = &mut *peak_ptr.add(state.joint_index as usize);
+                            pk[0] = pk[0].max(state.peak_push);
+                            pk[1] = pk[1].max(state.peak_twist);
+                        }
                     }
                 }
                 for sb in &rows.moving[..dynamic_count] {

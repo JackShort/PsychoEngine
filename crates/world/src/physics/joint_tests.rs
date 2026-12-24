@@ -905,3 +905,39 @@ fn rich_contact_events_report_compound_parts_surfaces_and_speeds() {
     assert!(ev.closing_speed > 1.5, "expected positive closing speed, got {}", ev.closing_speed);
     assert!(ev.tangent_speed > 1.5, "expected positive tangent speed, got {}", ev.tangent_speed);
 }
+
+#[test]
+fn single_tick_impact_impulse_breaks_joint_across_substeps() {
+    let mut cfg = PhysicsConfig {
+        gravity: [0., 0., 0.],
+        substeps: 4,
+        ..Default::default()
+    };
+    cfg.joints.push(Joint {
+        id: Some("grip".into()),
+        a: "hand".into(),
+        b: "wand".into(),
+        anchor_a: [0., 0., -0.2],
+        anchor_b: [0., 0., 0.2],
+        kind: JointKind::Fixed { rotation: [0., 0., 0., 1.] },
+        break_force: Some(500.0),
+        break_torque: Some(150.0),
+        ..Default::default()
+    });
+    let mut w = Physics::new(cfg).unwrap();
+    put(&mut w, "hand", Body { mass: 3.0, ..body(cube(0.1, 0.1, 0.1)) }, [0., 2., 0.]);
+    put(&mut w, "wand", Body { mass: 0.5, ..body(cube(0.05, 0.05, 0.2)) }, [0., 2., -0.4]);
+
+    // Gentle step keeps the grip intact.
+    w.step_at(&void(), 0., 1).unwrap();
+    assert!(w.broken_joints().is_empty());
+    assert!(w.joint_reading(0).unwrap().enabled);
+
+    // A sharp single-tick impact impulse spikes substep 1 above breakForce even though substeps 2..4 equalize velocities.
+    w.apply("wand", BodyAction::Impulse([0., 40., -40.])).unwrap();
+    w.step_at(&void(), 0., 2).unwrap();
+    assert_eq!(w.broken_joints().len(), 1, "peak substep impulse should break joint");
+    assert_eq!(w.broken_joints()[0].id.as_deref(), Some("grip"));
+    assert!(w.broken_joints()[0].force > 500.0);
+    assert!(!w.joint_reading(0).unwrap().enabled);
+}
