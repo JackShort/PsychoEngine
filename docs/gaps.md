@@ -169,7 +169,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- **Animation keys are stored as they were imported.** *Owner: Claude (Windows), in progress.* Every key of a clip is kept as 32-bit floats, in the project, in the export and in memory. Most tracks hardly move, and rotations need far fewer bits, so clips can become about four times smaller with an error below 0.1 mm at the skin. After that, a budget for how many characters are posed anew in each frame, so that a crowd has a fixed cost. *Medium.*
+- **A crowd poses every character in every frame.** *Owner: Claude (Windows).* Give the number of characters posed anew in a frame a budget, nearest and largest first, so that 200 characters have a fixed cost. The others keep their pose for a few frames or blend between two. Hit regions and ragdolls must not notice, because the simulation poses on its own. *Medium.*
 - **A script's pose for a child that has neither `Driver` nor `Body`** *Owner: Claude (gaps-work), in progress.* isn't drawn, and nothing says so. The child follows the nearest ancestor that has one, as [models](models.md) says (`Anchor::resolve` in `crates/world/src/visual/placement.rs`). Seen with the doors of a car, where an empty `Driver` on the child helps. A notice from the script or a check in `scene.patch` would do. *Small.*
 - **Trapped followers wake each other.** In `travel()` in `plugins/navigation/src/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too. In one tick each trapped follower plans twice. When a search takes several ticks (`expansionsPerTick` 64), each plans 180 times in 900 ticks. Other rules were measured and left out, because none is clearly better on jams, arrivals and mean arrival time together. *Small, low priority, because `navigate.budget` limits the cost.*
   - **Keep a follower that the world stopped as an obstacle until it has a new route.** Trapped followers plan twice at any budget. With 24 followers going one way through a door that shuts and opens again, 174 of 192 arrive (today 190) after 1174 ticks on average (today 928).
@@ -249,6 +249,14 @@ What a solution needs, read from the code and not tried:
 4. Whether a window that is fully covered or on another virtual desktop still answers while Direct3D 12 opens after Vulkan. The last backend's loading screen draws on the window's thread there (`advance_opening` in `crates/desktop/src/runtime.rs`), and getting a Vulkan image can wait up to a second when nothing takes the frames, as with a display that is off. A minimised window is safe, since `Platform::frame` in `platform.rs` draws nothing for it. Windows reports no other hidden window, and `covered` in `main.rs` only knows macOS. A window that was never shown did get its frames taken: `opening_tests.rs` measured 38 ms at most. To check, start a game with `PSYCHOENGINE_BACKEND_FAIL=vulkan` behind another window and on a second desktop, and time the answers to `WM_NULL`. *Check only.*
 
 **Tests of `render` without a graphics card.** *Owner: Claude (gaps-work), in progress.* The tests in `crates/render/src` that open their own device pass without having tested anything when there is no card, and several also when the card does not open. The note that some print stays hidden. The plugins' tests show it, fail when the card does not open, and with `PSYCHOENGINE_TESTS_NEED_GPU=1` also fail without a card. Do the same in `render`: `git grep -n request_adapter crates/render/src` lists the places, and `without_gpu` in `plugins/ocean/src/tests.rs` is the helper. *Small.*
+
+**Packed clips on a real character.** Clips are [packed](models.md#packed-clips) in the export and in memory. The project keeps exact keys, so its files do not get smaller. The encoder has only seen synthetic motion, because no model file with clips is on the Windows PC. The witch of `witchlight` has 78 joints, five clips and 1.06 MB of keys. On a machine with her model file, open `examples/witchlight` and measure without changing anything:
+
+```sh
+./pe plugin.animation.bind '{"session":"s_…","base":"REVISION","asset":"witch","dryRun":true,"requestKey":"witch-clips"}'
+```
+
+`details.animation` should show five packed clips, `bytes` near a sixth of `bytesBefore` and `error` of at most 0.0001. Then watch her hands on the staff in `cast_a_spell`, packed and with `clipPrecision:"exact"`. *Check only.*
 
 **Browsers.** Loading in a hidden tab was checked in Chromium and in WebKit, the engine of Safari, but not in Firefox.
 

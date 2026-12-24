@@ -131,6 +131,7 @@ Review `warnings` and counts. Submit `fab.import` with the same input, omit `dry
 | `fitWidth`, `fitHeight`, `fitDepth` | Choose one non-flat dimension. Uniformly resize fitted bind bounds to the given metres. |
 | `pivot`, `offset` | Keep `source` origin, choose `center` or centre XZ at `floor`. Then add [x,y,z] in metres. |
 | `clips`, `fps` | Select clips by name or zero-based index. An empty array omits all. FBX samples animation stacks at 30 Hz by default, clamped to 1–120 Hz. glTF retains step, linear or cubic keyframes. |
+| `clipPrecision` | How far the skin may be off, in metres, when an export [packs the clips](#packed-clips). Defaults to 0.0001. `"exact"` keeps every key, and `{exact:["climb"]}` keeps those of single clips. Also available on `models.prepare`. |
 | `morphs` | Defaults to true. Import blend shapes, rest weights and weight animation. Set false to use the original base vertices and remove the associated channels. Also available on `models.prepare`. |
 | `triangles`, `coarseTriangles` | Targets per model. Fine can keep every triangle of the source, up to 100 million, and coarse up to 500,000. Give a model above 65,536 triangles [clustered geometry](clustered-geometry.md). Fine defaults to 32,000. Coarse defaults to one twelfth clamped to 64–2,400. The simplifier considers normals, UVs, common skin influences and each vertex’s largest positional morph. Small islands can raise delivered counts. Inspect both counts. |
 | `keepFoliage` | Off unless asked. Set `true` for a tree or shrub with masked leaf cards, to [keep its crown at the coarse level](#keep-a-crown-at-the-coarse-level). |
@@ -332,6 +333,19 @@ Use `settings.retarget` to bring clips from a second imported model to the curre
 ```
 
 Explicit mappings run from source to target. A null destination skips that source joint. Matched names, common side labels and aliases supply additional pairs where unambiguous. `strict:true` rejects unmatched source joints. Rotation deltas are measured in model space and applied to target rest transforms. Root translation defaults to the mapped pelvis or first mapped target and scales with the ratio of the longest bind dimensions. Override `scale` or disable `translation`. The transfer bakes linear keys at 1–120 Hz and retains marker names and scaled root samples. Inspect `retarget.mapping`, `unmatched` and the resulting clip names. Check contacts and limb lengths with `models.pose` on both skeletons.
+
+### Packed clips
+
+The model file keeps the keys as they were imported. An export and a preview pack them, and so does [binding a model](animation-bindings.md) for the simulation. Two synthetic characters with 81 and 339 joints shrank to a sixth of their size this way. Compressed for the web, they still take less than a quarter of what the keys take. Packed clips take the same space in memory, and posing from them is faster than from keys.
+
+A clip is sampled evenly, at the rate that leaves the least data, and cut into segments of 16 steps. In a segment each track gets as few bits as the skin allows. The limit is a distance at the skin: every joint has a box around all vertices that it moves, and the difference is measured at its corners through the whole chain of joints. A finished clip is read back the way the player reads it and compared at its samples, halfway between them and at the original keys. Between those times the limit may be passed by a few percent. Joints without vertices are measured 10 cm away, and those named `socket.` at 50 cm, because they carry something.
+
+- **Layers and blends.** The limit holds for each clip. A blend of two clips stays at about the larger limit of the two. An additive layer adds its own, so a clip with one additive layer at full weight may be off by the sum of both, 0.2 mm by default.
+- **Blend shapes.** In a clip that moves them, they get 30 percent of the limit and the joints the rest. No weight is off by more than 0.003.
+- **What stays exact.** Tracks with `step` or `cubic` curves, tracks with so few keys that samples would take more space, keys that no even rate meets closely enough, and any clip that would not become smaller.
+- **What you can keep exact.** Set `clipPrecision:"exact"` for a model, or `{exact:["climb"]}` for clips where hands or feet must hold to the last bit. `{error:0.0005}` allows half a millimetre, for a crowd that is never close.
+
+Preparing a model again starts from the exact keys, so errors never add up.
 
 ### Topology, UVs and fidelity
 

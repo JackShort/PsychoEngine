@@ -72,7 +72,7 @@ Each response carries `version`, `revision`, `asset`, `table`, `piece`, `lod`, `
 | --- | --- |
 | `assetKey` | Unsigned FNV-1a-32 of the UTF-8 project asset ID, matching `psy_key` in the simulation SDK. |
 | `digest` | BLAKE3 of the exact registered asset bytes, including embedded materials in a prepared package. |
-| `rigId` | BLAKE3 fingerprint of node hierarchy, bind data, skin palettes, morph definitions, clips, keys and coordinate correction before catalog relocation. |
+| `rigId` | BLAKE3 fingerprint of node hierarchy, bind data, skin palettes, morph definitions, clips, exact keys and coordinate correction before clips are packed and catalogs relocate them. |
 | `meshId` | BLAKE3 deformation ID covering `rigId`, exact packed vertices, indices and morph deltas in both streams, and the piece and LOD mappings. Retargeting keys changes this ID. Atlas renumbering, proxy boxes and global catalog offsets leave it unchanged. |
 | `pin` | Cooker snapshot of the operation version, local ID, source digest, asset settings and `meshId`. A material-only replacement can change this while preserving `meshId`. |
 
