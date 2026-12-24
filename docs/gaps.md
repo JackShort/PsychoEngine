@@ -122,6 +122,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ### Checks left from native captures
 
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
+- **The first browser capture after a new web player can fail while the build still runs.** `render.capture` in a browser first makes a build, and waits 180 seconds for it (`build` in `crates/engine/src/preview.rs`). Packing a new player takes longer than that on a busy computer: 188 seconds with a load of about 50 on a Mac with 12 cores. The capture then says that the build did not complete. The build goes on, and the same capture works once it is done. **To do.** Go on waiting for as long as the job is running, and say how far it is. *Small.*
 
 ### Smaller film items
 
