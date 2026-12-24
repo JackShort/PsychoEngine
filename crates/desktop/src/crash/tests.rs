@@ -32,6 +32,21 @@ fn child() {
             fault::lock_heap();
             Trial::Fault
         }
+        // Threads that hold the locks of Windows most of the time.
+        #[cfg(windows)]
+        "busy" => {
+            for i in 0..8 {
+                std::thread::spawn(move || loop {
+                    if i % 2 == 0 {
+                        fault::load_a_library();
+                    } else {
+                        std::hint::black_box(vec![1u8; 100_000]);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Trial::Fault
+        }
         "ended" => {
             println!("{}", ended("the device was lost"));
             return;
@@ -193,6 +208,18 @@ fn a_fault_with_the_heap_locked_still_leaves_the_text() {
     complete(&text);
     assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{text}");
     assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005));
+}
+/// Whoever pauses the threads that hold a lock must not wait for it.
+#[cfg(windows)]
+#[test]
+fn a_fault_among_busy_threads_leaves_a_dump() {
+    for _ in 0..10 {
+        let begun = std::time::Instant::now();
+        let (text, dump, code, _) = fail("busy");
+        assert_eq!(code, Some(0xc000_0005u32 as i32));
+        assert!(text.contains("Memory dump: 2") && dump.is_some_and(|d| d.starts_with(b"MDMP")), "{text}");
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
+    }
 }
 #[test]
 fn paths_and_names_stay_out() {

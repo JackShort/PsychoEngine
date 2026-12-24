@@ -23,21 +23,31 @@ use windows_sys::Wdk::{
     Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile},
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING, WAIT_TIMEOUT},
+    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, S_FALSE, UNICODE_STRING, WAIT_TIMEOUT},
     Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE},
     System::{
         Diagnostics::Debug::{
-            CONTEXT, EXCEPTION_POINTERS, FunctionTableStream, IncludeThreadCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT, MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpFilterMemory, MiniDumpFilterModulePaths, MiniDumpWithUnloadedModules, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind,
+            CONTEXT, EXCEPTION_POINTERS, FunctionTableStream, IncludeThreadCallback, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT, MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpFilterMemory, MiniDumpFilterModulePaths, MiniDumpWithUnloadedModules, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind,
             SetUnhandledExceptionFilter,
         },
+        Diagnostics::ProcessSnapshotting::{PSS_CAPTURE_THREAD_CONTEXT, PSS_CAPTURE_THREADS, PSS_CAPTURE_VA_CLONE, PssCaptureSnapshot, PssFreeSnapshot},
         LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         SystemInformation::OSVERSIONINFOW,
         Threading::{CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits, INFINITE, SetEvent, Sleep, TerminateProcess, WaitForSingleObject},
     },
     UI::WindowsAndMessaging::ClipCursor,
 };
+#[cfg(target_arch = "x86_64")]
+use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_ALL_AMD64;
+#[cfg(target_arch = "aarch64")]
+use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_ALL_ARM64;
 use windows_sys::core::BOOL;
 
+/// All registers of a thread.
+#[cfg(target_arch = "x86_64")]
+const REGISTERS: u32 = CONTEXT_ALL_AMD64;
+#[cfg(target_arch = "aarch64")]
+const REGISTERS: u32 = CONTEXT_ALL_ARM64;
 /// The most frames of a stack.
 const FRAMES: usize = 100;
 
@@ -173,11 +183,27 @@ fn writer() -> Option<Writer> {
     }
 }
 
+/// Take the loader's lock for a while.
+#[cfg(test)]
+pub fn load_a_library() {
+    let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+    // SAFETY: the name ends in NUL, and the handle is this call's own.
+    unsafe {
+        windows_sys::Win32::Foundation::FreeLibrary(LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32));
+    }
+}
 /// Leaves this thread out of the dump. It knows the report's path, and Windows
-/// does not filter the stack of the thread that writes.
-unsafe extern "system" fn others(_: *mut core::ffi::c_void, about: *const MINIDUMP_CALLBACK_INPUT, _: *mut MINIDUMP_CALLBACK_OUTPUT) -> BOOL {
-    // SAFETY: Windows passes a valid structure, and its kind names the union's field.
-    unsafe { ((*about).CallbackType != IncludeThreadCallback as u32 || (*about).Anonymous.IncludeThread.ThreadId != WATCHER.load(SeqCst)) as BOOL }
+/// does not filter the stack of the thread that writes. Also says that the dump
+/// is of a snapshot.
+unsafe extern "system" fn others(_: *mut core::ffi::c_void, about: *const MINIDUMP_CALLBACK_INPUT, answer: *mut MINIDUMP_CALLBACK_OUTPUT) -> BOOL {
+    // SAFETY: Windows passes valid structures, and the kind names the unions' field.
+    unsafe {
+        if (*about).CallbackType == IsProcessSnapshotCallback as u32 {
+            (*answer).Anonymous.Status = S_FALSE;
+            return 1;
+        }
+        ((*about).CallbackType != IncludeThreadCallback as u32 || (*about).Anonymous.IncludeThread.ThreadId != WATCHER.load(SeqCst)) as BOOL
+    }
 }
 
 /// SAFETY: `fault` is the record of a thread that is still held in the filter.
@@ -205,8 +231,20 @@ unsafe fn report(fault: &EXCEPTION_POINTERS, dump: Option<Writer>) {
         // folders of the modules.
         let kind = MiniDumpFilterMemory | MiniDumpFilterModulePaths | MiniDumpWithUnloadedModules;
         let others = MINIDUMP_CALLBACK_INFORMATION { CallbackRoutine: Some(others), CallbackParam: null_mut() };
-        // SAFETY: the handles are open and the record outlives the call.
-        let done = unsafe { dump(GetCurrentProcess(), GetCurrentProcessId(), file.as_raw_handle(), kind, &about, null(), &others) };
+        // Of a process that runs, Windows would pause every other thread. One
+        // that holds a lock the dump needs would hold it for good, and the
+        // thread that ends the player after a while would be paused with it.
+        // SAFETY: the handles are open and the record outlives the calls.
+        let done = unsafe {
+            let mut snapshot = null_mut();
+            let what = PSS_CAPTURE_VA_CLONE | PSS_CAPTURE_THREADS | PSS_CAPTURE_THREAD_CONTEXT;
+            if PssCaptureSnapshot(GetCurrentProcess(), what, REGISTERS, &mut snapshot) != 0 {
+                return None;
+            }
+            let done = dump(snapshot, GetCurrentProcessId(), file.as_raw_handle(), kind, &about, null(), &others);
+            PssFreeSnapshot(GetCurrentProcess(), snapshot);
+            done
+        };
         // Better none than one that may name the player.
         if done == 0 || without_scraps(&file).is_err() {
             return None;
