@@ -10,11 +10,17 @@ def sha(p):
 
 def residents(engine):
     """The processes of this engine that stay between calls on runs."""
+    if os.name=="nt":
+        # They run from a copy in the user's folder, which `stays_open` sets.
+        found=subprocess.run(["powershell","-NoProfile","-Command","Get-Process engine-resident -ErrorAction Ignore | ForEach-Object { \"$($_.Id) $($_.Path)\" }"],
+            capture_output=True,text=True,check=False).stdout.splitlines()
+        return [int(row.split()[0]) for row in found if Path(row.split(" ",1)[1]).is_relative_to(engine.parent)]
     rows=subprocess.run(["ps","-axo","pid=,command="],capture_output=True,text=True,check=True).stdout.splitlines()
-    return [int(row.split()[0]) for row in rows if row.endswith(f"{engine} __resident")]
+    return [int(row.split()[0]) for row in rows if f"{engine} __resident " in row]
 
 def stays_open(c, engine, revision):
     """Calls on a run give the same with a process that stays, without one, and with one that is killed."""
+    env,c.env=c.env,dict(c.env,LOCALAPPDATA=str(engine.parent/"local"))
     def play(mode):
         c.env["ENGINE_RESIDENT"]="0" if mode=="none" else "1"
         rows,calls=[],0
@@ -74,7 +80,7 @@ def stays_open(c, engine, revision):
         assert play("killed")[1]==want
     finally:
         for pid in residents(engine):os.kill(pid,9)
-        c.env.pop("ENGINE_RESIDENT",None)
+        c.env=env
     print("Worlds that stay open changed nothing",flush=True)
 
 def run(folder, engine, reuse=False, browser=True):
@@ -187,7 +193,7 @@ def run(folder, engine, reuse=False, browser=True):
     # Check the rule again as an independently exported build.
     clean=patch([game(json.loads((Path(report["project"])/"game.json").read_text())["play"]),
                  script("rewind",rewind)])
-    if os.name!="nt":stays_open(c,engine,clean)
+    stays_open(c,engine,clean)
     job=put("build.create",revision=clean)
     v2=c("job.wait",job=job["id"])
     assert v2["state"]=="succeeded",v2

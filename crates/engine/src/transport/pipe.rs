@@ -1,9 +1,8 @@
 //! Windows named-pipe endpoint for the daemon.
 //!
-//! This file is compiled only for Windows. It was written and cross-compiled
-//! on macOS and has not been executed: see docs/daemon.md for what that leaves
-//! unverified. The request and response handling is the shared `protocol`
-//! module, which is tested on every host.
+//! This file is compiled only for Windows. docs/daemon.md says what was checked
+//! there. The request and response handling is the shared `protocol` module,
+//! which is tested on every host.
 //!
 //! Access is limited to the current user twice over. The daemon creates every
 //! pipe instance with a protected descriptor whose owner and only access entry
@@ -39,7 +38,8 @@ use windows_sys::Win32::{
             GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
         },
         EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeDefault,
+        TokenElevationTypeFull, TokenUser,
     },
     Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
@@ -65,9 +65,13 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The process token's user, held in a buffer aligned for `TOKEN_USER`.
-struct User(Vec<u64>);
+pub(super) struct User {
+    token: Vec<u64>,
+    /// Whether it holds administrator rights that the same user's other processes lack.
+    pub elevated: bool,
+}
 impl User {
-    fn current() -> io::Result<Self> {
+    pub(super) fn current() -> io::Result<Self> {
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -85,18 +89,20 @@ impl User {
                 &mut bytes,
             );
             let error = io::Error::last_os_error();
+            let mut kind = TokenElevationTypeDefault;
+            GetTokenInformation(token, TokenElevationType, (&raw mut kind).cast(), 4, &mut bytes);
             CloseHandle(token);
             if ok == 0 {
                 return Err(error);
             }
-            Ok(Self(buffer))
+            Ok(Self { token: buffer, elevated: kind == TokenElevationTypeFull })
         }
     }
-    /// Points into `self.0`, valid while `self` lives.
+    /// Points into `self.token`, valid while `self` lives.
     fn sid(&self) -> PSID {
-        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        unsafe { (*self.token.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
-    fn text(&self) -> io::Result<String> {
+    pub(super) fn text(&self) -> io::Result<String> {
         unsafe {
             let mut raw: *mut u16 = ptr::null_mut();
             if ConvertSidToStringSidW(self.sid(), &mut raw) == 0 {
@@ -168,7 +174,7 @@ fn instance(name: &[u16], security: &Descriptor, first: bool) -> io::Result<File
 
 /// A connected pipe end with bounded reads and writes. The handle is switched
 /// to non-blocking mode and polled, the same approach as `browser::ipc`.
-struct Stream {
+pub(super) struct Stream {
     file: File,
     read: Duration,
     write: Duration,
@@ -184,12 +190,35 @@ impl Stream {
         }
         Ok(Self { file, read, write })
     }
+    /// Look from elsewhere whether the other end is still open.
+    pub(super) fn end(&self) -> io::Result<End> {
+        Ok(End(self.file.try_clone()?))
+    }
+}
+/// The other end of a stream.
+pub struct End(File);
+impl End {
+    pub fn gone(&self) -> io::Result<bool> {
+        Ok(match waiting(&self.0) {
+            Err(error) => code(&error, ERROR_BROKEN_PIPE),
+            Ok(_) => false,
+        })
+    }
+}
+/// The bytes that can be read now.
+fn waiting(pipe: &File) -> io::Result<u32> {
+    let mut available = 0;
+    let none = ptr::null_mut();
+    let ok = unsafe { PeekNamedPipe(pipe.as_raw_handle(), none, 0, ptr::null_mut(), &mut available, ptr::null_mut()) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(available) }
 }
 fn pause(start: Instant, budget: Duration) -> io::Result<()> {
-    if start.elapsed() >= budget {
+    let waited = start.elapsed();
+    if waited >= budget {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
-    thread::sleep(Duration::from_millis(4));
+    // Look often at first, so that a quick answer does not wait.
+    thread::sleep((waited / 16).clamp(Duration::from_micros(100), Duration::from_millis(4)));
     Ok(())
 }
 fn code(error: &io::Error, expected: u32) -> bool {
@@ -202,22 +231,11 @@ impl Read for Stream {
         }
         let start = Instant::now();
         loop {
-            let mut available = 0;
-            let ok = unsafe {
-                PeekNamedPipe(
-                    self.file.as_raw_handle(),
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                    &mut available,
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let error = io::Error::last_os_error();
+            let available = match waiting(&self.file) {
                 // The peer closed its end and everything it wrote was read.
-                return if code(&error, ERROR_BROKEN_PIPE) { Ok(0) } else { Err(error) };
-            }
+                Err(error) if code(&error, ERROR_BROKEN_PIPE) => return Ok(0),
+                other => other?,
+            };
             if available > 0 {
                 match self.file.read(buf) {
                     Err(error) if code(&error, ERROR_NO_DATA) => {}
@@ -249,34 +267,43 @@ impl Write for Stream {
     }
 }
 
-pub fn listen(service: Service, address: &Path) -> Result<()> {
-    let name = protocol::pipe_name(address.to_str().context("pipe name must be Unicode")?)?;
-    let wide_name = wide(name);
-    let security = Descriptor::current_user_only()?;
-    let mut next = instance(&wide_name, &security, true)
-        .with_context(|| format!("could not create {name}. Choose a fresh pipe name"))?;
-    eprintln!("Listening on {name}");
-    let slots = Slots::default();
-    loop {
-        let pipe = next;
-        let connected = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } != 0
+/// The one process that answers under a name.
+pub(super) struct Listener {
+    name: Vec<u16>,
+    security: Descriptor,
+    next: File,
+}
+impl Listener {
+    /// Fails if any process has the name already.
+    pub(super) fn bind(address: &Path) -> Result<Self> {
+        let name = protocol::pipe_name(address.to_str().context("pipe name must be Unicode")?)?;
+        let (wide_name, security) = (wide(name), Descriptor::current_user_only()?);
+        let next = instance(&wide_name, &security, true)
+            .with_context(|| format!("could not create {name}. Choose a fresh pipe name"))?;
+        Ok(Self { name: wide_name, security, next })
+    }
+    /// The next caller, or None if it went at once.
+    pub(super) fn accept(&mut self) -> io::Result<Option<Stream>> {
+        let connected = unsafe { ConnectNamedPipe(self.next.as_raw_handle(), ptr::null_mut()) } != 0
             || code(&io::Error::last_os_error(), ERROR_PIPE_CONNECTED);
         // Open the next instance before this one is served or dropped, so the
         // name always has a live instance carrying this user's descriptor.
-        next = instance(&wide_name, &security, false)
-            .with_context(|| format!("could not continue listening on {name}"))?;
-        if !connected {
-            continue;
-        }
+        let pipe = mem::replace(&mut self.next, instance(&self.name, &self.security, false)?);
+        Ok(connected.then(|| Stream::new(pipe, protocol::SERVER_TIMEOUT, protocol::SERVER_TIMEOUT).ok()).flatten())
+    }
+}
+
+pub fn listen(service: Service, address: &Path) -> Result<()> {
+    let mut listener = Listener::bind(address)?;
+    eprintln!("Listening on {}", address.display());
+    let slots = Slots::default();
+    loop {
+        let caller = listener.accept().context("could not continue listening")?;
+        let Some(mut stream) = caller else { continue };
         let Some(slot) = slots.take() else { continue };
         let service = service.clone();
         protocol::worker(move || {
             let _slot = slot;
-            let Ok(mut stream) =
-                Stream::new(pipe, protocol::SERVER_TIMEOUT, protocol::SERVER_TIMEOUT)
-            else {
-                return;
-            };
             let _ = protocol::serve(&mut stream, |request| super::handle(&service, request));
             // Dropping the handle without DisconnectNamedPipe leaves the
             // written response readable by the client.
@@ -330,12 +357,15 @@ fn owned_by_current_user(file: &File) -> Result<()> {
     Ok(())
 }
 
-pub fn connect(address: &Path, request: &Value) -> Result<Value> {
+/// Open the pipe of a process of the same user.
+pub(super) fn dial(address: &Path) -> Result<Stream> {
     let name = protocol::pipe_name(address.to_str().context("pipe name must be Unicode")?)?;
     let file = open(name).with_context(|| format!("could not connect to {name}"))?;
     owned_by_current_user(&file)?;
-    let mut stream = Stream::new(file, protocol::CLIENT_TIMEOUT, protocol::SERVER_TIMEOUT)?;
-    protocol::exchange(&mut stream, request)
+    Ok(Stream::new(file, protocol::CLIENT_TIMEOUT, protocol::SERVER_TIMEOUT)?)
+}
+pub fn connect(address: &Path, request: &Value) -> Result<Value> {
+    protocol::exchange(&mut dial(address)?, request)
 }
 
 #[cfg(test)]

@@ -22,15 +22,22 @@ Configure `--root` and `--grants` on the daemon. A client that passes `--socket`
 
 ## A process that stays
 
-A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So on macOS and Linux, a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.
+A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.
 
 - One process serves all projects and sessions of a user. Another engine binary gets its own, and so does a command with other variables that start with `ENGINE_`, `PSYCHOENGINE_`, `PE_`, `PHYSICS_` or `VFX_`.
 - Each command brings its own actor, `--root`, grants and state folder. The process holds nothing but open worlds. It takes one only if the journal still has the same revision and the same ledger for the run.
 - It keeps up to 16 runs and lets the oldest go first. Large projects reach the limit of about 1 GiB earlier, which is an estimate from the size of their text. With a very large game the process took 750 MB for one run and 1.35 GB for five.
 - It ends five minutes after its last call. `pe daemon` and `pe mcp` close a world that long after its last use too.
-- You can end it at any time. Its number is in `/tmp/pe-<user id>/*.lock`. A command that was waiting runs by itself then, and one that was already saved gives its receipt. A command also runs by itself if the process answers with a general error, such as a folder that it may not read.
+- You can end it at any time. On macOS and Linux its number is in `/tmp/pe-<user id>/*.lock`, and on Windows it is the program `engine-resident.exe`. A command that was waiting runs by itself then, and one that was already saved gives its receipt. A command also runs by itself if the process answers with a general error, such as a folder that it may not read.
 - A command that is stopped while it waits leaves its run as it was, unless the step was already saved.
-- `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too.
+- `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too. Tests that `cargo test` starts have 0.
+
+On Windows:
+
+- It runs from a copy of the engine in `%LOCALAPPDATA%\PsychoEngine\resident`, because Windows does not replace a program that runs. So a build or an update of the engine works while it stays. The copy is as large as the engine. The next engine that leaves a process removes it.
+- It listens on a named pipe that only its user can open. A command with administrator rights neither asks such a process nor leaves one, because that would do the work of commands without these rights.
+- It has no window, holds no output, input or folder of the command that started it, and outlives its console.
+- Some callers put a command in a job and wait until every process in it has ended, as `Start-Process -Wait` does in PowerShell. If such a job lets no process out, the one that stays ends as soon as it is alone there.
 
 `run.profile`, `run.measure`, `run.sweep`, `run.wait`, `play.bindings` and `state.diff` always run in the command itself.
 

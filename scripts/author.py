@@ -39,6 +39,9 @@ class Client:
         self.env = os.environ.copy()
         if state is not None:
             self.env["ENGINE_STATE"] = str(state)
+        if os.name == "nt":
+            # A slow command leaves no process behind that outlives this one.
+            self.env.setdefault("ENGINE_RESIDENT", "0")
         self.session = None
 
     def __call__(self, operation, **arguments):

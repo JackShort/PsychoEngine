@@ -4,20 +4,25 @@
 //! It answers with the same `handle` as the call itself would, with the caller's own actor,
 //! grants, root and state folder. All it has for itself is open worlds. So it may end at any
 //! moment: the caller then runs the call, and finds the receipt if that was already saved.
-use super::{Client, protocol, unix};
-use crate::{checkpoint, error::{Args, Fault}, registry, runner::warm, service::Service};
-use anyhow::{Context, Result};
+use super::{Client, protocol};
+use crate::{error::{Args, Fault}, registry, runner::warm, service::Service};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
-    env, fs,
-    io::{self, Write},
-    os::unix::{fs::{DirBuilderExt, MetadataExt}, net::UnixStream, process::CommandExt},
+    env, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Mutex, atomic::{AtomicUsize, Ordering}},
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+#[path = "resident/unix.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "resident/windows.rs"]
+mod system;
+pub use system::Caller;
 
 /// Calls that read one run and go on from it. Others replay it or wait.
 const CALLS: &[&str] = &[
@@ -59,7 +64,7 @@ fn answer(request: &Value) -> Value {
 /// None if no process stays, or if it went before it answered. Also for a general error: that may
 /// come from what the process cannot do and the caller can, such as reading a folder.
 fn ask(at: &Path, service: &Service, op: &str, args: &Value) -> Option<Result<Value>> {
-    let mut stream = UnixStream::connect(at).ok()?;
+    let mut stream = system::connect(at)?;
     let mut out = protocol::exchange(&mut stream, &request(service, op, args)).ok()?;
     match out["error"].take() {
         Value::Null => Some(Ok(out.get_mut("result")?.take())),
@@ -67,48 +72,29 @@ fn ask(at: &Path, service: &Service, op: &str, args: &Value) -> Option<Result<Va
         error => error.is_object().then(|| Err(Fault(error).into())),
     }
 }
-/// Where the process of this user, program and environment listens. The folder is the
-/// boundary: only its owner can enter it.
+/// Where the process of this user, program and environment listens.
 fn address() -> Option<PathBuf> {
-    let program = checkpoint::pin()?.metadata().ok()?;
     let mut hash = blake3::Hasher::new();
-    for n in [program.dev(), program.ino(), program.size(), program.mtime() as u64, program.mtime_nsec() as u64] {
-        hash.update(&n.to_le_bytes());
-    }
     let ours = ["ENGINE_", "PSYCHOENGINE_", "PE_", "PHYSICS_", "VFX_"];
     let mut vars: Vec<_> = env::vars_os()
         // The state folder comes with each request, and the wish for a process is the caller's.
-        .filter(|(k, _)| k != "ENGINE_STATE" && k != "ENGINE_RESIDENT" && k.to_str().is_some_and(|k| ours.iter().any(|o| k.starts_with(o))))
+        .filter(|(k, _)| k != "ENGINE_STATE" && k != "ENGINE_RESIDENT" && k.to_str().is_some_and(|k| ours.iter().any(|o| k.to_ascii_uppercase().starts_with(o))))
         .collect();
     vars.sort();
     for text in vars.iter().flat_map(|(k, v)| [k, v]) {
         hash.update(&(text.len() as u64).to_le_bytes());
         hash.update(text.as_encoded_bytes());
     }
-    let user = unsafe { libc::getuid() };
-    // Socket paths are short, particularly on macOS.
-    let folder = PathBuf::from(format!("/tmp/pe-{user}"));
-    let _ = fs::DirBuilder::new().mode(0o700).create(&folder);
-    let found = fs::symlink_metadata(&folder).ok()?;
-    let private = found.is_dir() && found.uid() == user && found.mode() & 0o077 == 0;
-    private.then(|| folder.join(format!("{}.sock", &hash.finalize().to_hex()[..16])))
+    system::address(hash)
 }
-/// Start the process and hand it the run to open. It outlives this one and its terminal.
+/// Start the process and hand it the run to open.
 fn stay(at: &Path, first: &Value) -> Result<()> {
-    if UnixStream::connect(at).is_ok() {
+    if system::connect(at).is_some() {
         return Ok(());
     }
-    let mut child = Command::new(env::current_exe()?)
-        .arg("__resident")
-        .current_dir("/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    writeln!(child.stdin.take().context("no input")?, "{first}")?;
+    system::start(at, &first.to_string())?;
     let start = Instant::now();
-    while UnixStream::connect(at).is_err() && start.elapsed() < Duration::from_millis(400) {
+    while system::connect(at).is_none() && start.elapsed() < Duration::from_millis(400) {
         thread::sleep(Duration::from_millis(5));
     }
     Ok(())
@@ -131,19 +117,9 @@ impl Drop for Busy {
 }
 /// The process that stays. Its first request comes on standard input. Others that come
 /// meanwhile wait until that run is open.
-pub fn serve() -> Result<()> {
-    let at = address().context("no private folder for the socket")?;
-    let mut lock = fs::File::options().create(true).append(true).open(at.with_extension("lock"))?;
-    if lock.try_lock().is_err() {
-        return Ok(());
-    }
-    lock.set_len(0)?;
-    writeln!(lock, "{}", std::process::id())?;
-    // Only the holder of the lock gets here, so a socket that is there belongs to nobody.
-    let _ = fs::remove_file(&at);
-    let listener = unix::bind(&at)?;
+pub fn serve(at: PathBuf) -> Result<()> {
+    let Some(mut listener) = system::claim(&at)? else { return Ok(()) };
     let first = Busy::new();
-    let socket = at.clone();
     thread::spawn(move || {
         loop {
             thread::sleep(warm::STAY / 60);
@@ -151,9 +127,8 @@ pub fn serve() -> Result<()> {
                 continue;
             }
             let idle = LAST.lock().unwrap().is_some_and(|last| last.elapsed() > warm::STAY);
-            // Without its socket nobody finds this process.
-            if idle || !socket.exists() {
-                let _ = fs::remove_file(&socket);
+            if idle || !system::found(&at) {
+                system::leave(&at);
                 std::process::exit(0);
             }
         }
@@ -162,16 +137,14 @@ pub fn serve() -> Result<()> {
         answer(&request);
     }
     drop(first);
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+    loop {
+        let Some(mut stream) = listener.accept()? else { continue };
         let busy = Busy::new();
         protocol::worker(move || {
             let _busy = busy;
-            let _ = stream.set_read_timeout(Some(protocol::SERVER_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(protocol::SERVER_TIMEOUT));
-            super::CALLER.set(stream.try_clone().ok());
+            system::limit(&mut stream, protocol::SERVER_TIMEOUT);
+            super::CALLER.set(system::Caller::new(&stream));
             let _ = protocol::serve(&mut stream, answer);
         });
     }
-    Ok(())
 }

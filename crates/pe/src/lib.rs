@@ -107,9 +107,9 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
     if raw.as_slice()==["__audio"]{
         engine::audio::isolated::serve()?;return Ok(None)
     }
-    #[cfg(unix)]
-    if raw.as_slice()==["__resident"]{
-        transport::resident::serve()?;return Ok(None)
+    #[cfg(any(unix,windows))]
+    if let [name,at]=raw.as_slice()&&name=="__resident"{
+        transport::resident::serve(at.into())?;return Ok(None)
     }
     #[cfg(unix)]
     if raw.as_slice()==["__pe_activation_guard"]{
@@ -349,9 +349,9 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
             result["path"]=json!(folder);
             Ok(Some(result))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix,windows))]
         _=>Ok(Some(transport::resident::call(&client,op,data)?)),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix,windows)))]
         _=>Ok(Some(client.call(op,data)?))
     }
 }
