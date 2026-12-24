@@ -114,6 +114,8 @@ struct Varying{
    @location(11) @interpolate(flat) slab:vec4u,
    @location(12) blend_v:f32,
    @location(13) @interpolate(flat) custom_mat:vec4u,
+   @location(14) local_p:vec3f,
+   @location(15) local_n:vec3f,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -170,6 +172,8 @@ fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
     o.slab=vec4u(0u);
     o.blend_v=v.color.r;
     o.custom_mat=vec4u(0u);
+    o.local_p=v.pos;
+    o.local_n=v.norm.xyz;
     return o;
 }
 const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
@@ -578,6 +582,8 @@ fn metal_and_glow(y:f32)->u32{
     o.slab=slab;
     o.blend_v=v.color.r;
     o.custom_mat=instance.custom_mat;
+    o.local_p=shape.point;
+    o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
@@ -1129,7 +1135,7 @@ const DECAL_COUNT_BITS=12u;
 // so flat decals leave it as they always did. `glow` is light they emit.
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
 // `n` is the surface's own normal and `mapped` the normal its maps give.
-fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->Paint{
+fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
     var level=0u;
     for(;level+1u<f.decal.x;level++){
@@ -1143,19 +1149,27 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
     // Scene order: a later decal paints over an earlier one.
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let raw_shape=clusters[row+16u];
+        let tagged=(raw_shape&0x80000000u)!=0u;
+        let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
+        if target_tag!=0u&&target_tag!=frag_tag{continue;}
+        let is_local=tagged&&(raw_shape&2u)!=0u;
+        let is_disc=select(bitcast<f32>(raw_shape)>.5,(raw_shape&1u)!=0u,tagged);
         let across=decal_row(row);
         let along=decal_row(row+4u);
         let ahead=decal_row(row+8u);
-        let q=vec3f(dot(across,vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(ahead,vec4f(p,1.)));
+        let sp=select(p,local_p,is_local);
+        let sn=select(n,normalize(local_n+vec3f(1e-12,0.,0.)),is_local);
+        let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
         if any(abs(q)>vec3f(1.)){continue;}
         let tint=decal_row(row+12u);
         let form=decal_row(row+16u);
         let more=decal_row(row+20u);
-        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),form.x>.5);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),is_disc);
         // Fade toward the ends of the projection and on a surface that
         // runs along it, where the footprint would smear.
         var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
-            *smoothstep(.15,.45,abs(dot(n,normalize(along.xyz))));
+            *smoothstep(.15,.45,abs(dot(sn,normalize(along.xyz))));
         var color=tint.rgb;
         var paint_rough=form.z;
         var paint_metal=more.w;
@@ -1167,7 +1181,13 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
             // decal's edge, so mips do not jump there.
             let slot=u32(form.w)-1u;
             let uv=q.xz*.5+.5;
-            let span=.5*max(length(vec2f(dot(across.xyz,dx),dot(ahead.xyz,dx))),length(vec2f(dot(across.xyz,dy),dot(ahead.xyz,dy))));
+            let sdx=select(dx,ldx,is_local);
+            let sdy=select(dy,ldy,is_local);
+            let dux=dot(across.xyz,sdx);
+            let dvx=dot(ahead.xyz,sdx);
+            let duy=dot(across.xyz,sdy);
+            let dvy=dot(ahead.xyz,sdy);
+            let span=.5*max(length(vec2f(dux,dvx)),length(vec2f(duy,dvy)));
             let s=baked(slot,uv,span);
             color*=s.base;
             light=color;
@@ -1175,8 +1195,12 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
             paint_rough=select(s.roughness,form.z,form.z>=0.);
             paint_metal=select(s.metal,more.w,more.w>=0.);
             if more.z>0.{
-                let t=normalize(across.xyz-n*dot(across.xyz,n)+vec3f(1e-12,0.,0.));
-                let b=normalize(ahead.xyz-n*dot(ahead.xyz,n)+vec3f(1e-12,0.,0.));
+                let det=dux*dvy-duy*dvx;
+                let sgn=select(-1.,1.,det>=0.);
+                let t_dir=select(across.xyz,(dx*dvy-dy*dvx)*sgn,is_local&&abs(det)>1e-12);
+                let b_dir=select(ahead.xyz,(dy*dux-dx*duy)*sgn,is_local&&abs(det)>1e-12);
+                let t=normalize(t_dir-n*dot(t_dir,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
                 // Up the image runs toward the box's -Z, against `ahead`.
                 let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
@@ -1491,7 +1515,7 @@ struct SurfaceState{
    cavity:f32, relief:f32, skin_reach:f32,
    custom_alpha:f32, custom_coat:vec2f, custom_sheen:vec2f,
 }
-fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->SurfaceState{
+fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
    // The engine's own surfaces have kinds under 64 and models have none of
@@ -1853,7 +1877,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
    if !custom_unlit&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
-       let paint=decals(v.p,gn,n,base,rough,dx,dy);
+       let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
        n=paint.normal;painted_glow=paint.glow;
@@ -2463,9 +2487,10 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
 }
 fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
    let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
    let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
-   let state=eval_surface_material(v,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y);
+   let state=eval_surface_material(v,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
@@ -2473,7 +2498,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
 }
 fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let zero=vec3f(0.);
-   let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero);
+   let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero,dx,dy);
    return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
@@ -2609,6 +2634,8 @@ struct VisPixel{
    v.slab=vec4u(0u);
    v.blend_v=vcol.r;
    v.custom_mat=instance.custom_mat;
+   v.local_p=p;
+   v.local_n=n;
 
    let shaded=shade_vis_surface(v,dx,dy,ds,dt);
    var out:VisPixel;
@@ -2785,6 +2812,7 @@ fn see_through(v:Varying)->Veiled{
    // curvature in 1/m only tells a flat face from a round one.
    let facing=normalize(v.n+vec3f(1e-15));
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    // Both broad sides of a thin pane get the same light, since the normal of
    // the far one is turned to the eye. Where the view passes through both, the
@@ -2804,7 +2832,7 @@ fn see_through(v:Varying)->Veiled{
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    on_glass=coating(v.props.w).family==2u;
-   let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
+   let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny,lpx,lpy);
    // How far a programmable surface shifts the scene behind it, in metres
    // to the right and up in the view.
    var bend=vec2f(0.);

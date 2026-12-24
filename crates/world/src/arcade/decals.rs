@@ -32,6 +32,12 @@ fn is_zero(v: &f32) -> bool {
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn valid_bone_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+}
 fn default_shape() -> String {
     "box".into()
 }
@@ -96,6 +102,18 @@ pub struct RuntimeDecal {
     pub emissive: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<String>,
+    /// Optional animated rig bone or socket name on `attach` (1–128 bytes).
+    /// Requires `attach` to be set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bone: Option<String>,
+    /// When true, restrict projection strictly to fragments belonging to `attach`.
+    /// Requires `attach` to be set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub target_only: bool,
+    /// When true, project in the attached mesh's undeformed bind/local vertex space
+    /// so decals deform across skinned joints. Implies `targetOnly` and requires `attach`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_space: bool,
     pub born_tick: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ticks: Option<u32>,
@@ -149,6 +167,17 @@ impl RuntimeDecal {
         }
         if self.attach.as_deref().is_some_and(|s| !valid_id(s)) {
             return Err("decals: invalid attach actor ID".into());
+        }
+        if let Some(bone) = &self.bone {
+            if self.attach.is_none() {
+                return Err("decals: bone requires attach".into());
+            }
+            if !valid_bone_name(bone) {
+                return Err("decals: bone name must be 1..=128 bytes".into());
+            }
+        }
+        if (self.target_only || self.local_space) && self.attach.is_none() {
+            return Err("decals: targetOnly and localSpace require attach".into());
         }
         if self.ttl_ticks == Some(0) {
             return Err("decals: ttlTicks must be at least 1".into());
@@ -273,6 +302,9 @@ impl RuntimeDecals {
                 texture: spec.texture,
                 emissive: spec.emissive,
                 attach: spec.attach,
+                bone: spec.bone,
+                target_only: spec.target_only,
+                local_space: spec.local_space,
                 born_tick: tick,
                 ttl_ticks: spec.ttl_ticks,
                 fade_ticks: spec.fade_ticks,
@@ -347,6 +379,15 @@ impl RuntimeDecals {
                 }
                 decal.attach = v;
             }
+            if let Some(v) = patch.bone {
+                decal.bone = v;
+            }
+            if let Some(v) = patch.target_only {
+                decal.target_only = v;
+            }
+            if let Some(v) = patch.local_space {
+                decal.local_space = v;
+            }
             if let Some(v) = patch.ttl_ticks {
                 decal.ttl_ticks = v;
             }
@@ -406,6 +447,12 @@ pub(crate) struct RuntimeDecalSpec {
     #[serde(default)]
     pub attach: Option<String>,
     #[serde(default)]
+    pub bone: Option<String>,
+    #[serde(default)]
+    pub target_only: bool,
+    #[serde(default)]
+    pub local_space: bool,
+    #[serde(default)]
     pub ttl_ticks: Option<u32>,
     #[serde(default)]
     pub fade_ticks: Option<u32>,
@@ -434,6 +481,10 @@ pub(crate) struct RuntimeDecalPatch {
     pub emissive: Option<Option<String>>,
     #[serde(default, deserialize_with = "super::deserialize_nullable")]
     pub attach: Option<Option<String>>,
+    #[serde(default, deserialize_with = "super::deserialize_nullable")]
+    pub bone: Option<Option<String>>,
+    pub target_only: Option<bool>,
+    pub local_space: Option<bool>,
     #[serde(default, deserialize_with = "super::deserialize_nullable")]
     pub ttl_ticks: Option<Option<u32>>,
     #[serde(default, deserialize_with = "super::deserialize_nullable")]

@@ -86,6 +86,8 @@ struct Varying{
    @location(11) @interpolate(flat) slab:vec4u,
    @location(12) blend_v:f32,
    @location(13) @interpolate(flat) custom_mat:vec4u,
+   @location(14) local_p:vec3f,
+   @location(15) local_n:vec3f,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -395,6 +397,8 @@ fn metal_and_glow(y:f32)->u32{
     o.slab=slab;
     o.blend_v=v.color.r;
     o.custom_mat=instance.custom_mat;
+    o.local_p=shape.point;
+    o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
@@ -551,7 +555,7 @@ fn relief_link(slot:u32)->vec2u{
     return vec2u(clusters[base],clusters[base+1u]);
 }
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
-fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->Paint{
+fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
     var level=0u;
     for(;level+1u<f.decal.x;level++){
@@ -564,17 +568,25 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let raw_shape=clusters[row+16u];
+        let tagged=(raw_shape&0x80000000u)!=0u;
+        let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
+        if target_tag!=0u&&target_tag!=frag_tag{continue;}
+        let is_local=tagged&&(raw_shape&2u)!=0u;
+        let is_disc=select(bitcast<f32>(raw_shape)>.5,(raw_shape&1u)!=0u,tagged);
         let across=decal_row(row);
         let along=decal_row(row+4u);
         let ahead=decal_row(row+8u);
-        let q=vec3f(dot(across,vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(ahead,vec4f(p,1.)));
+        let sp=select(p,local_p,is_local);
+        let sn=select(n,normalize(local_n+vec3f(1e-12,0.,0.)),is_local);
+        let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
         if any(abs(q)>vec3f(1.)){continue;}
         let tint=decal_row(row+12u);
         let form=decal_row(row+16u);
         let more=decal_row(row+20u);
-        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),form.x>.5);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),is_disc);
         var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
-            *smoothstep(.15,.45,abs(dot(n,normalize(along.xyz))));
+            *smoothstep(.15,.45,abs(dot(sn,normalize(along.xyz))));
         var color=tint.rgb;
         var paint_rough=form.z;
         var paint_metal=more.w;
@@ -582,7 +594,13 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         if form.w>0.{
             let slot=u32(form.w)-1u;
             let uv=q.xz*.5+.5;
-            let span=.5*max(length(vec2f(dot(across.xyz,dx),dot(ahead.xyz,dx))),length(vec2f(dot(across.xyz,dy),dot(ahead.xyz,dy))));
+            let sdx=select(dx,ldx,is_local);
+            let sdy=select(dy,ldy,is_local);
+            let dux=dot(across.xyz,sdx);
+            let dvx=dot(ahead.xyz,sdx);
+            let duy=dot(across.xyz,sdy);
+            let dvy=dot(ahead.xyz,sdy);
+            let span=.5*max(length(vec2f(dux,dvx)),length(vec2f(duy,dvy)));
             let s=baked(slot,uv,span);
             color*=s.base;
             light=color;
@@ -590,8 +608,12 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
             paint_rough=select(s.roughness,form.z,form.z>=0.);
             paint_metal=select(s.metal,more.w,more.w>=0.);
             if more.z>0.{
-                let t=normalize(across.xyz-n*dot(across.xyz,n)+vec3f(1e-12,0.,0.));
-                let b=normalize(ahead.xyz-n*dot(ahead.xyz,n)+vec3f(1e-12,0.,0.));
+                let det=dux*dvy-duy*dvx;
+                let sgn=select(-1.,1.,det>=0.);
+                let t_dir=select(across.xyz,(dx*dvy-dy*dvx)*sgn,is_local&&abs(det)>1e-12);
+                let b_dir=select(ahead.xyz,(dy*dux-dx*duy)*sgn,is_local&&abs(det)>1e-12);
+                let t=normalize(t_dir-n*dot(t_dir,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
                 let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
                 out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
@@ -611,6 +633,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
 // custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
 @fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
     let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
     let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
     let kind=v.props.z;
     vertex_frame=vec4f(0.);
@@ -699,7 +722,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
     }
     var painted_glow=vec3f(0.);
     if !custom_unlit&&allow_light&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
-        let paint=decals(v.p,gn,n,base,rough,dx,dy);
+        let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
         base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
         n=paint.normal;painted_glow=paint.glow;
     }

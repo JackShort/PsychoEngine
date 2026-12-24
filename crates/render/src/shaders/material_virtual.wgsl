@@ -121,7 +121,7 @@ fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2
 // The tile of the topmost textured decal over `p` whose surface streams
 // tiles, or zero. Decals map their surface once across the box. Match
 // decals() in main.wgsl.
-fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
+fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->u32{
     if f.decal.w==0u{ return 0u; }
     var level=0u;
     for(;level+1u<f.decal.x;level++){
@@ -135,6 +135,11 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
     var code=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let raw_shape=clusters[row+16u];
+        let tagged=(raw_shape&0x80000000u)!=0u;
+        let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
+        if target_tag!=0u&&target_tag!=frag_tag{continue;}
+        let is_local=tagged&&(raw_shape&2u)!=0u;
         let form=decal_row(row+16u);
         if form.w<=0.{continue;}
         let slot=u32(form.w)-1u;
@@ -144,9 +149,13 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         let across=decal_row(row);
         let along=decal_row(row+4u);
         let ahead=decal_row(row+8u);
-        let q=vec3f(dot(across,vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(ahead,vec4f(p,1.)));
-        if any(abs(q)>vec3f(1.))||abs(dot(n,normalize(along.xyz)))<.15{continue;}
-        let span=.5*max(length(vec2f(dot(across.xyz,dx),dot(ahead.xyz,dx))),length(vec2f(dot(across.xyz,dy),dot(ahead.xyz,dy))));
+        let sp=select(p,local_p,is_local);
+        let sn=select(n,normalize(local_n+vec3f(1e-12,0.,0.)),is_local);
+        let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
+        if any(abs(q)>vec3f(1.))||abs(dot(sn,normalize(along.xyz)))<.15{continue;}
+        let sdx=select(dx,ldx,is_local);
+        let sdy=select(dy,ldy,is_local);
+        let span=.5*max(length(vec2f(dot(across.xyz,sdx),dot(ahead.xyz,sdx))),length(vec2f(dot(across.xyz,sdy),dot(ahead.xyz,sdy))));
         let lod=virtual_lod(f32(info.y),vec2f(span,0.),vec2f(0.,span));
         if lod>=f32(info.w){continue;}
         let at=u32(max(lod,0.));
@@ -204,10 +213,10 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
 // the far end of its parallax shift, where the forward pass reads up to,
 // a textured decal's tile and its emissive map's tile, when they apply;
 // terrain asks for its layers, and a fixed surface for its own tile.
-fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
+fn virtual_request_grad_local(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f)->u32{
     let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
     if role==2u{
-        let decal=virtual_decal(v.p,normalize(v.n+vec3f(1e-15)),dx,dy);
+        let decal=virtual_decal(v.p,normalize(v.n+vec3f(1e-15)),dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
         if decal!=0u{ return decal; }
     }
     let kind=v.props.z;
@@ -234,6 +243,9 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     }
     return virtual_tile(slot,uv,ds,dt);
 }
+fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
+    return virtual_request_grad_local(v,dx,dy,ds,dt,dx,dy);
+}
 fn virtual_request(v:Varying)->u32{
-    return virtual_request_grad(v,dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv));
+    return virtual_request_grad_local(v,dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv),dpdx(v.local_p),dpdy(v.local_p));
 }

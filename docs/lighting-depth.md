@@ -216,6 +216,12 @@ entity("sign",[0,.04,4],{Decal:{size:[1.6,1,1.6],color:"#ffffff",texture:"hazard
 
 Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
 
+**Runtime attached, bone-tracked, and skinned decals.** Gameplay scripts can spawn and update up to 2,048 deterministic runtime decals via `decals: { spawn, set, remove, clear }`. When `attach` names an entity, three optional flags control surface-locked projection:
+
+- `bone`: names an animated rig bone or socket (`1–128` bytes) on `attach` so the decal follows that bone's interpolated world transform.
+- `targetOnly`: restricts projection strictly to fragments belonging to the attached entity (zero spillover onto adjacent floors, walls, props, or colliding characters).
+- `localSpace`: projects in the attached mesh's undeformed bind/local vertex space (while culling against the actor's or bone's live world position) so scorch marks, cuts, and impacts deform cleanly across animated skinned joints. Implies `targetOnly`.
+
 A frame draws up to 4096 decals: the scene's, of which the nearest to the camera focus stay when there are more, and up to 2048 that a running game spawned, of which the newest stay. Validation reports `decal.bounds` for a field out of range.
 
 Decals are found in two nested 64 × 64 grids of 4 m and 16 m columns around the camera focus. Each column lists the decals whose footprint, seen from above, reaches it, in scene order and then by age. The wider level saturates to its edge columns, so a decal more than 512 m from the focus is still found beside it. All lists share one pool of 65,536 entries, so a crowded spot takes what it needs: one column can list 4095 decals, or 32 in the compact profile, where that bounds the loop. When a column or the pool is full, the scene's decals stay and the oldest spawned ones leave the list first. The grid and decal rows, 24 words each, follow the [light clusters](#light-clusters) in the same storage buffer, with two words per material slot after them that tell the forward program where a material's [relief map](materials.md#relief-maps) is. Together they take 688 KiB of GPU memory. Only the part in use is written, and only when a decal moves or fades, the grid moves a column, a draw switches decals or their maps on or off, or the material table changes.

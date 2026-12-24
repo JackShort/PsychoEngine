@@ -736,6 +736,8 @@ struct Root {
     look: Option<rest::Look>,
     /// Since it is hidden, the value of `Planner::traced_sent` at the start.
     hidden: Option<u64>,
+    /// Last evaluated root parent matrix, used for bone-attached and local-space decals.
+    last_parent: Mat4,
 }
 impl Root {
     fn new(p: &Project, index: usize) -> Result<Self, String> {
@@ -754,6 +756,7 @@ impl Root {
             parts: vec![],
             look: None,
             hidden: None,
+            last_parent: fallback,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -1725,6 +1728,7 @@ impl Planner {
             } else {
                 root.fallback
             };
+            root.last_parent = parent;
             let state = pose.unwrap_or_else(|| world::Presentation {
                 visible: root.visible,
                 seconds,
@@ -3950,6 +3954,70 @@ impl Visuals {
     /// The entity behind a tag that a streamed cell's placement holds.
     pub fn cell_label(&self, tag: u32) -> Option<&str> {
         self.planner.roots[self.planner.cells.shared..].iter().find(|r| r.tag == tag).map(|r| r.id.as_str())
+    }
+    /// Resolve a visual actor's render tag, world model matrix, optional animated
+    /// bone world matrix (plus rest-to-current bone delta for local-space culling),
+    /// and current visibility for attached runtime decals.
+    pub fn decal_attachment(
+        &self,
+        catalog: &Catalog,
+        actor_id: &str,
+        bone: Option<&str>,
+    ) -> Option<crate::decals::Attachment> {
+        let root = self.planner.roots.iter().find(|r| r.id == actor_id)?;
+        let visible = root.hidden.is_none();
+        let primary = root.parts.iter().find(|p| p.primary).or_else(|| root.parts.first());
+        let mesh_world = primary.map_or(root.last_parent, |p| root.last_parent * p.local);
+        let Some(bone_name) = bone else {
+            return Some(crate::decals::Attachment {
+                tag: root.tag,
+                mesh_world,
+                bone_world: None,
+                bone_delta: None,
+                visible,
+            });
+        };
+        for part in &root.parts {
+            let Some(model) = catalog.models.get(part.slot) else { continue };
+            let Some(idx) = model.rig.node_index(bone_name) else { continue };
+            let Some(&cur_node) = part.pose.world.get(idx) else { continue };
+            let world = root.last_parent * part.local;
+            let bone_world = world * cur_node;
+            // Compute rest model-space matrix of `idx` so local-space decals attached
+            // to a bone can place their world culling box accurately on the moved limb.
+            let mut chain = Vec::new();
+            let mut cur = Some(idx);
+            while let Some(i) = cur {
+                chain.push(i);
+                cur = model.rig.nodes.get(i).and_then(|n| n.parent);
+            }
+            let mut rest = Mat4::IDENTITY;
+            for &i in chain.iter().rev() {
+                if let Some(n) = model.rig.nodes.get(i) {
+                    let t = Vec3::from_array(n.rest.translation);
+                    let r = Quat::from_array(n.rest.rotation);
+                    let r = if r.is_finite() && r.length_squared() > 1e-8 { r.normalize() } else { Quat::IDENTITY };
+                    let s = Vec3::from_array(n.rest.scale);
+                    rest *= Mat4::from_scale_rotation_translation(s, r, t);
+                }
+            }
+            let rest_inv = rest.inverse();
+            let bone_delta = rest_inv.is_finite().then_some(bone_world * rest_inv);
+            return Some(crate::decals::Attachment {
+                tag: root.tag,
+                mesh_world,
+                bone_world: Some(bone_world),
+                bone_delta,
+                visible,
+            });
+        }
+        Some(crate::decals::Attachment {
+            tag: root.tag,
+            mesh_world,
+            bone_world: None,
+            bone_delta: None,
+            visible,
+        })
     }
     fn build_instance_ids(d: &Device, count: usize) -> Buffer {
         let ids: Vec<u32> = (0..count.max(1) as u32).collect();

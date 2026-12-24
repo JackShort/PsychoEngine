@@ -316,6 +316,7 @@ impl Planner {
             parts: vec![],
             look: None,
             hidden: None,
+            last_parent: anchor.fallback,
         };
         let rtt: BTreeMap<&str, u32> = self.rtt_slots.iter().map(|(k, &v)| (k.as_str(), v)).collect();
         let mut slots = |v: &Visual| manifest.visuals.cells.get(&v.geometry_key()).map(|c| c.slot);

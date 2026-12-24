@@ -3381,6 +3381,9 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
             texture: None,
             emissive: None,
             attach: None,
+            bone: None,
+            target_only: false,
+            local_space: false,
             born_tick: 1,
             ttl_ticks: None,
             fade_ticks: None,
@@ -3428,6 +3431,9 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
                 texture: None,
                 emissive: None,
                 attach: None,
+                bone: None,
+                target_only: false,
+                local_space: false,
                 born_tick: 1,
                 ttl_ticks: None,
                 fade_ticks: None,
@@ -3441,6 +3447,129 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let blue_rm = render_with_decals(&dec_big, 15);
     assert!(blue_base[0] < 0.05 && blue_base[1] < 0.05 && blue_base[2] > 0.95, "decal index 300 (>256) failed: {blue_base:?}");
     assert!((blue_rm[0] - 0.35).abs() < 0.02, "decal index 300 roughness failed: {blue_rm:?}");
+
+    // Scenario C: entity-scoped (`targetOnly: true`) decal paints ONLY the matching entity tag
+    // and never bleeds onto an overlapping entity with a different tag.
+    let mut dec_scoped = crate::decals::Decals::new(&empty_p, false);
+    let mut rt_scoped = world::RuntimeDecals::default();
+    rt_scoped.items.insert(
+        "wound".into(),
+        world::RuntimeDecal {
+            translation: [0., 0., 0.],
+            rotation: [0., 0., 0., 1.],
+            size: [2., 2., 2.],
+            color: [1., 0., 0.],
+            opacity: 1.,
+            shape: "box".into(),
+            edge: 0.05,
+            roughness: Some(0.15),
+            metallic: None,
+            normal: 1.,
+            emission: 0.,
+            texture: None,
+            emissive: None,
+            attach: Some("target".into()),
+            bone: None,
+            target_only: true,
+            local_space: false,
+            born_tick: 1,
+            ttl_ticks: None,
+            fade_ticks: None,
+            serial: 0,
+        },
+    );
+    let att_scoped = |id: &str, _bone: Option<&str>| {
+        (id == "target").then_some(crate::decals::Attachment {
+            tag: 2055,
+            mesh_world: Mat4::IDENTITY,
+            bone_world: None,
+            bone_delta: None,
+            visible: true,
+        })
+    };
+    assert!(dec_scoped.update_with_attachments(true, true, [0., 0.], Some(&rt_scoped), 1., |_| None, att_scoped, |_| None));
+    // Instance with matching tag 2055 is painted red.
+    let mut tagged_hit = inst;
+    tagged_hit.meta[0] = (inst.meta[0] & 0xff00_0000) | 2055;
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&tagged_hit));
+    let hit_base = render_with_decals(&dec_scoped, 7);
+    assert!(hit_base[0] > 0.95 && hit_base[1] < 0.05 && hit_base[2] < 0.05, "targetOnly matching tag was not painted: {hit_base:?}");
+    // Instance with non-matching tag 2099 stays clean white (zero bleed!).
+    let mut tagged_miss = inst;
+    tagged_miss.meta[0] = (inst.meta[0] & 0xff00_0000) | 2099;
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&tagged_miss));
+    let miss_base = render_with_decals(&dec_scoped, 7);
+    assert!(miss_base[0] > 0.9 && miss_base[1] > 0.9 && miss_base[2] > 0.9, "targetOnly bled onto non-matching tag: {miss_base:?}");
+
+    // Scenario D: `localSpace: true` projects in the attached mesh's undeformed local vertex
+    // space so a translated/deformed mesh carries the decal strictly in mesh-local coordinates.
+    let mut dec_local = crate::decals::Decals::new(&empty_p, false);
+    let mut rt_local = world::RuntimeDecals::default();
+    rt_local.items.insert(
+        "rune".into(),
+        world::RuntimeDecal {
+            translation: [-0.5, 0., 0.],
+            rotation: [0., 0., 0., 1.],
+            size: [0.4, 2.0, 0.4],
+            color: [0., 1., 1.],
+            opacity: 1.,
+            shape: "box".into(),
+            edge: 0.05,
+            roughness: Some(0.25),
+            metallic: None,
+            normal: 1.,
+            emission: 0.,
+            texture: None,
+            emissive: None,
+            attach: Some("target".into()),
+            bone: None,
+            target_only: true,
+            local_space: true,
+            born_tick: 1,
+            ttl_ticks: None,
+            fade_ticks: None,
+            serial: 0,
+        },
+    );
+    // Mesh shifted +0.5 on X: world center (0, 0, 0) corresponds to mesh-local (-0.5, 0, 0) -> HIT cyan.
+    let shift_pos = Mat4::from_translation(vec3(0.5, 0.0, 0.0));
+    let att_pos = |id: &str, _bone: Option<&str>| {
+        (id == "target").then_some(crate::decals::Attachment {
+            tag: 2055,
+            mesh_world: shift_pos,
+            bone_world: None,
+            bone_delta: None,
+            visible: true,
+        })
+    };
+    assert!(dec_local.update_with_attachments(true, true, [0., 0.], Some(&rt_local), 1., |_| None, att_pos, |_| None));
+    let mut local_hit = tagged_hit;
+    local_hit.current = rows(shift_pos);
+    local_hit.previous = rows(shift_pos);
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&local_hit));
+    let cyan_base = render_with_decals(&dec_local, 7);
+    assert!(
+        cyan_base[0] < 0.05 && cyan_base[1] > 0.95 && cyan_base[2] > 0.95,
+        "localSpace decal missed mesh-local (-0.5,0,0) on +0.5 shifted mesh: {cyan_base:?}"
+    );
+    // Same decal at local (-0.5,0,0), now with mesh at identity: world center is mesh-local (0,0,0) -> MISS white.
+    let att_ident = |id: &str, _bone: Option<&str>| {
+        (id == "target").then_some(crate::decals::Attachment {
+            tag: 2055,
+            mesh_world: Mat4::IDENTITY,
+            bone_world: None,
+            bone_delta: None,
+            visible: true,
+        })
+    };
+    assert!(dec_local.update_with_attachments(true, true, [0., 0.], Some(&rt_local), 1., |_| None, att_ident, |_| None));
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&tagged_hit));
+    let local_miss = render_with_decals(&dec_local, 7);
+    assert!(
+        local_miss[0] > 0.9 && local_miss[1] > 0.9 && local_miss[2] > 0.9,
+        "localSpace decal erroneously hit mesh-local (0,0,0): {local_miss:?}"
+    );
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 }
 
 #[test]

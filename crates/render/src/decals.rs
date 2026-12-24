@@ -12,7 +12,34 @@ use crate::lamps::Mount;
 use crate::lighting::clusters;
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use world::{Presentation, Project, RuntimeDecals};
+
+/// Resolved visual attachment metadata for a runtime decal targeting an actor/bone.
+#[derive(Clone, Copy, Debug)]
+pub struct Attachment {
+    pub tag: u32,
+    pub mesh_world: Mat4,
+    pub bone_world: Option<Mat4>,
+    pub bone_delta: Option<Mat4>,
+    pub visible: bool,
+}
+
+/// Bit 31 of row word 16 marks packed tagged/local-space decal metadata.
+/// When clear, word 16 holds the legacy float `0.0` (box) or `1.0` (disc).
+const PACKED_FLAG: u32 = 0x8000_0000;
+const PACKED_DISC: u32 = 1;
+const PACKED_LOCAL: u32 = 2;
+
+fn pack_shape_word(disc: bool, local_space: bool, target_tag: u32) -> u32 {
+    if target_tag == 0 && !local_space {
+        return (if disc { 1.0f32 } else { 0.0f32 }).to_bits();
+    }
+    PACKED_FLAG
+        | ((target_tag & 0x00ff_ffff) << 2)
+        | if local_space { PACKED_LOCAL } else { 0 }
+        | if disc { PACKED_DISC } else { 0 }
+}
 
 /// Total decal row slots: static scene decals + dynamic runtime decals.
 pub const MAX: usize = 4096;
@@ -173,9 +200,10 @@ impl Columns {
 }
 pub(crate) struct Decals {
     sites: Vec<Site>,
+    entity_tags: BTreeMap<String, u32>,
     grid: Columns,
     limit: usize,
-    rows: Vec<f32>,
+    rows: Vec<u32>,
     spheres: Vec<[f32; 4]>,
     /// Centre and half extents, across the ground, of every shown decal's box.
     footprints: Vec<Option<[f32; 4]>>,
@@ -208,8 +236,16 @@ impl Decals {
                 Some(Site { mount: Mount::new(p, e), rest: art::scene::entity_matrix(p, e), decal, color })
             })
             .collect();
+        let entity_tags = p
+            .scene
+            .entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), 2000 + i as u32))
+            .collect();
         Self {
             sites,
+            entity_tags,
             grid: Columns::default(),
             limit: if compact { COMPACT_CELL_LIMIT } else { CELL_LIMIT },
             rows: vec![],
@@ -229,7 +265,7 @@ impl Decals {
     /// Packs every static and runtime decal at its presented pose. Returns whether
     /// the buffer section changed and must be written again. `slot` finds a level
     /// surface by its ID. With `maps` off a decal paints its colour.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         enabled: bool,
@@ -237,7 +273,23 @@ impl Decals {
         focus: [f32; 2],
         runtime: Option<&RuntimeDecals>,
         tick_f: f32,
+        pose: impl FnMut(&str) -> Option<Presentation>,
+        slot: impl Fn(&str) -> Option<u32>,
+    ) -> bool {
+        self.update_with_attachments(enabled, maps, focus, runtime, tick_f, pose, |_, _| None, slot)
+    }
+    /// Same as [`Self::update`], additionally resolving animated bone matrices and
+    /// render tags for bone-attached, entity-scoped, and bind-space skinned decals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_attachments(
+        &mut self,
+        enabled: bool,
+        maps: bool,
+        focus: [f32; 2],
+        runtime: Option<&RuntimeDecals>,
+        tick_f: f32,
         mut pose: impl FnMut(&str) -> Option<Presentation>,
+        mut attachment: impl FnMut(&str, Option<&str>) -> Option<Attachment>,
         slot: impl Fn(&str) -> Option<u32>,
     ) -> bool {
         let mut candidates = Vec::with_capacity(self.sites.len());
@@ -277,7 +329,7 @@ impl Decals {
             dynamic.drain(..dynamic.len() - room);
         }
         let total = candidates.len() + dynamic.len();
-        let mut rows = Vec::with_capacity(total * ROW_WORDS);
+        let mut rows: Vec<u32> = Vec::with_capacity(total * ROW_WORDS);
         let mut spheres = Vec::with_capacity(total);
         let mut footprints = Vec::with_capacity(total);
         let fixed = candidates.len();
@@ -295,20 +347,21 @@ impl Decals {
             ),
             _ => 0.,
         };
+        let push_f = |rows: &mut Vec<u32>, vals: &[f32]| {
+            rows.extend(vals.iter().map(|v| v.to_bits()));
+        };
         for (index, shown, opacity, inverse, center, radius, _, on_ground) in candidates {
             let site = &self.sites[index];
             for row in 0..3 {
-                rows.extend_from_slice(&inverse.row(row).to_array());
+                push_f(&mut rows, &inverse.row(row).to_array());
             }
-            rows.extend_from_slice(&[site.color.x, site.color.y, site.color.z, if shown { opacity } else { 0. }]);
+            push_f(&mut rows, &[site.color.x, site.color.y, site.color.z, if shown { opacity } else { 0. }]);
             let (texture, glow) = (find_slot(&site.decal.texture), find_slot(&site.decal.emissive));
-            rows.extend_from_slice(&[
-                if site.decal.shape == "disc" { 1. } else { 0. },
+            rows.push(pack_shape_word(site.decal.shape == "disc", false, 0));
+            push_f(&mut rows, &[
                 site.decal.edge,
                 site.decal.roughness.unwrap_or(-1.),
                 texture,
-            ]);
-            rows.extend_from_slice(&[
                 glow,
                 site.decal.emission,
                 if texture > 0. { site.decal.normal } else { 0. },
@@ -338,47 +391,89 @@ impl Decals {
                 q,
                 Vec3::from_array(d.translation),
             );
-            let (model, attach_opacity) = if let Some(actor_id) = &d.attach {
-                if let Some(p) = pose(actor_id) {
+            let (proj_model, cull_model, attach_opacity, target_tag) = if let Some(actor_id) = &d.attach {
+                let vis_att = attachment(actor_id, d.bone.as_deref());
+                let pres = pose(actor_id);
+                let tag = vis_att
+                    .map(|a| a.tag)
+                    .or_else(|| self.entity_tags.get(actor_id).copied())
+                    .unwrap_or(0);
+                let pres_mat = pres.as_ref().map(|p| {
                     let pq = Quat::from_array(p.rotation);
                     let pq = if pq.is_finite() && pq.length_squared() > 1e-8 { pq.normalize() } else { Quat::IDENTITY };
-                    let parent = Mat4::from_scale_rotation_translation(
+                    Mat4::from_scale_rotation_translation(
                         Vec3::from_array(p.scale),
                         pq,
                         Vec3::from_array(p.translation),
-                    );
-                    (parent * local, if p.visible { p.opacity.clamp(0., 1.) } else { 0. })
+                    )
+                });
+                let pres_opacity = pres
+                    .as_ref()
+                    .map(|p| if p.visible { p.opacity.clamp(0., 1.) } else { 0. });
+                let base_opacity = match (vis_att, pres_opacity) {
+                    (Some(a), Some(po)) => if a.visible { po } else { 0. },
+                    (Some(a), None) => if a.visible { 1. } else { 0. },
+                    (None, Some(po)) => po,
+                    (None, None) => 0.,
+                };
+                let wants_tag = d.target_only || d.local_space;
+                let resolved_tag = if wants_tag { tag } else { 0 };
+                let tag_ok = !wants_tag || resolved_tag != 0;
+                if d.local_space {
+                    // Project in undeformed mesh bind/local space while placing the world-space
+                    // culling footprint on the moved actor (or animated bone if specified).
+                    let world_xform = if d.bone.is_some() {
+                        vis_att.and_then(|a| a.bone_delta)
+                    } else {
+                        vis_att.map(|a| a.mesh_world).or(pres_mat)
+                    };
+                    match world_xform {
+                        Some(wx) if tag_ok => (local, wx * local, base_opacity, resolved_tag),
+                        _ => (local, local, 0., resolved_tag),
+                    }
+                } else if d.bone.is_some() {
+                    match vis_att.and_then(|a| a.bone_world) {
+                        Some(bw) if tag_ok => {
+                            let m = bw * local;
+                            (m, m, base_opacity, resolved_tag)
+                        }
+                        _ => (local, local, 0., resolved_tag),
+                    }
                 } else {
-                    (local, 0.)
+                    match pres_mat.or_else(|| vis_att.map(|a| a.mesh_world)) {
+                        Some(pm) if tag_ok => {
+                            let m = pm * local;
+                            (m, m, base_opacity, resolved_tag)
+                        }
+                        _ => (local, local, 0., resolved_tag),
+                    }
                 }
             } else {
-                (local, 1.)
+                (local, local, 1., 0)
             };
             let opacity = d.opacity.clamp(0., 1.) * fade * attach_opacity;
-            let inverse = model.inverse();
-            let shown = enabled && opacity > 0. && inverse.is_finite();
+            let inverse = proj_model.inverse();
+            let shown = enabled && opacity > 0. && inverse.is_finite() && cull_model.is_finite();
             for row in 0..3 {
-                rows.extend_from_slice(&inverse.row(row).to_array());
+                push_f(&mut rows, &inverse.row(row).to_array());
             }
-            rows.extend_from_slice(&[d.color[0], d.color[1], d.color[2], if shown { opacity } else { 0. }]);
+            push_f(&mut rows, &[d.color[0], d.color[1], d.color[2], if shown { opacity } else { 0. }]);
             let (texture, glow) = (find_slot(&d.texture), find_slot(&d.emissive));
-            rows.extend_from_slice(&[
-                if d.shape == "disc" { 1. } else { 0. },
+            rows.push(pack_shape_word(d.shape == "disc", d.local_space, target_tag));
+            push_f(&mut rows, &[
                 d.edge,
                 d.roughness.unwrap_or(-1.),
                 texture,
-            ]);
-            rows.extend_from_slice(&[
                 glow,
                 d.emission,
                 if texture > 0. { d.normal } else { 0. },
                 d.metallic.unwrap_or(-1.),
             ]);
             self.textured += usize::from(shown && texture > 0.);
-            let radius = (model.x_axis.truncate().length_squared() + model.y_axis.truncate().length_squared() + model.z_axis.truncate().length_squared()).sqrt();
-            let center = model.w_axis.truncate();
+            let radius = (cull_model.x_axis.truncate().length_squared() + cull_model.y_axis.truncate().length_squared() + cull_model.z_axis.truncate().length_squared()).sqrt();
+            let center = cull_model.w_axis.truncate();
             spheres.push([center.x, center.y, center.z, if shown { radius } else { 0. }]);
-            footprints.push(shown.then(|| footprint(&model)));
+            footprints.push(shown.then(|| footprint(&cull_model)));
             self.active += usize::from(shown);
         }
         if self.built && enabled == self.enabled && rows == self.rows && spheres == self.spheres && Columns::grids(focus) == self.grid.grids {
@@ -420,14 +515,14 @@ impl Decals {
                 continue;
             }
             let base = i * ROW_WORDS;
-            let opacity = self.rows[base + 15];
+            let opacity = f32::from_bits(self.rows[base + 15]);
             if opacity <= 0. {
                 continue;
             }
-            let tex = (self.rows[base + 19] as u32).checked_sub(1);
-            let glow = (self.rows[base + 20] as u32)
+            let tex = (f32::from_bits(self.rows[base + 19]) as u32).checked_sub(1);
+            let glow = (f32::from_bits(self.rows[base + 20]) as u32)
                 .checked_sub(1)
-                .filter(|_| self.rows[base + 21] > 0.);
+                .filter(|_| f32::from_bits(self.rows[base + 21]) > 0.);
             if tex.is_none() && glow.is_none() {
                 continue;
             }
@@ -459,7 +554,7 @@ impl Decals {
     /// The parts of this module's section in use, each with its word offset
     /// from the start of the cluster buffer: the columns and lists, then the rows.
     pub fn sections(&self) -> [(usize, &[u32]); 2] {
-        [(clusters::WORDS, &self.grid.words), (clusters::WORDS + GRID_WORDS, bytemuck::cast_slice(&self.rows))]
+        [(clusters::WORDS, &self.grid.words), (clusters::WORDS + GRID_WORDS, &self.rows)]
     }
     /// The whole section with the free part of the pool filled in, for tests.
     #[cfg(test)]
@@ -467,7 +562,7 @@ impl Decals {
         let mut words = self.grid.words.clone();
         debug_assert!(words.len() <= GRID_WORDS);
         words.resize(GRID_WORDS, 0);
-        words.extend(self.rows.iter().map(|v| v.to_bits()));
+        words.extend_from_slice(&self.rows);
         words
     }
     /// The material links when they differ from those last written, with
@@ -774,6 +869,9 @@ mod tests {
                 texture: Some("rust".into()),
                 emissive: Some("glow".into()),
                 attach: Some("mover".into()),
+                bone: None,
+                target_only: false,
+                local_space: false,
                 born_tick: 10,
                 ttl_ticks: Some(10),
                 fade_ticks: Some(4),
@@ -844,6 +942,9 @@ mod tests {
                     texture: None,
                     emissive: None,
                     attach: None,
+                    bone: None,
+                    target_only: false,
+                    local_space: false,
                     born_tick: 1,
                     ttl_ticks: None,
                     fade_ticks: None,
@@ -856,5 +957,99 @@ mod tests {
         assert_eq!(big.header()[3], 316);
         assert_eq!(listed(&big, 4., 4.), vec![300], "index 300 must not wrap mod 256");
         assert!(inside(&big, 300, [4., 0., 4.]));
+    }
+
+    #[test]
+    fn runtime_decals_support_bone_attachment_target_only_and_local_space_packing() {
+        let p = project(json!([]));
+        let mut d = Decals::new(&p, false);
+        let mut rt = RuntimeDecals::default();
+        // 1. Bone-attached + targetOnly decal: follows animated bone transform and packs tag.
+        rt.items.insert(
+            "scorch".into(),
+            world::RuntimeDecal {
+                translation: [0., 0.1, 0.],
+                rotation: [0., 0., 0., 1.],
+                size: [0.6, 0.4, 0.6],
+                color: [0.1, 0.05, 0.05],
+                opacity: 1.,
+                shape: "disc".into(),
+                edge: 0.2,
+                roughness: Some(0.9),
+                metallic: None,
+                normal: 1.,
+                emission: 0.,
+                texture: None,
+                emissive: None,
+                attach: Some("duelist".into()),
+                bone: Some("Chest".into()),
+                target_only: true,
+                local_space: false,
+                born_tick: 1,
+                ttl_ticks: None,
+                fade_ticks: None,
+                serial: 0,
+            },
+        );
+        // 2. Local-space skinned decal: inverse matrix stays in bind space while grid footprint moves with actor.
+        rt.items.insert(
+            "cut".into(),
+            world::RuntimeDecal {
+                translation: [0., 1.2, 0.],
+                rotation: [0., 0., 0., 1.],
+                size: [0.4, 0.4, 0.4],
+                color: [0.6, 0.02, 0.02],
+                opacity: 1.,
+                shape: "box".into(),
+                edge: 0.1,
+                roughness: None,
+                metallic: None,
+                normal: 1.,
+                emission: 0.,
+                texture: None,
+                emissive: None,
+                attach: Some("duelist".into()),
+                bone: None,
+                target_only: false,
+                local_space: true,
+                born_tick: 1,
+                ttl_ticks: None,
+                fade_ticks: None,
+                serial: 1,
+            },
+        );
+        let actor_world = Mat4::from_translation(Vec3::new(8.0, 0.0, -4.0));
+        let bone_world = Mat4::from_translation(Vec3::new(8.0, 1.5, -4.0));
+        let att = |id: &str, bone: Option<&str>| {
+            (id == "duelist").then(|| Attachment {
+                tag: 2042,
+                mesh_world: actor_world,
+                bone_world: (bone == Some("Chest")).then_some(bone_world),
+                bone_delta: (bone == Some("Chest")).then_some(bone_world),
+                visible: true,
+            })
+        };
+        assert!(d.update_with_attachments(true, true, [8., -4.], Some(&rt), 1., |_| None, att, none));
+        assert_eq!(d.active, 2);
+        let words = d.words();
+        // Row 0 ("scorch"): bone-attached at (8, 1.6, -4), packed disc + target_tag 2042, not local_space.
+        assert!(inside(&d, 0, [8.0, 1.6, -4.0]));
+        assert!(!inside(&d, 0, [0.0, 0.1, 0.0]));
+        let w0 = words[GRID_WORDS + 16];
+        assert_eq!(w0 & PACKED_FLAG, PACKED_FLAG);
+        assert_eq!(w0 & PACKED_DISC, PACKED_DISC);
+        assert_eq!(w0 & PACKED_LOCAL, 0);
+        assert_eq!((w0 >> 2) & 0x00ff_ffff, 2042);
+
+        // Row 1 ("cut"): localSpace projection tests bind-space point (0, 1.2, 0),
+        // while its spatial grid footprint sits at world (8, -4) where the actor stands!
+        assert!(inside(&d, 1, [0.0, 1.2, 0.0]));
+        assert!(!inside(&d, 1, [8.0, 1.2, -4.0]));
+        assert!(listed(&d, 8.0, -4.0).contains(&1));
+        let w1 = words[GRID_WORDS + ROW_WORDS + 16];
+        assert_eq!(w1 & PACKED_FLAG, PACKED_FLAG);
+        assert_eq!(w1 & PACKED_DISC, 0);
+        assert_eq!(w1 & PACKED_LOCAL, PACKED_LOCAL);
+        assert_eq!((w1 >> 2) & 0x00ff_ffff, 2042);
     }
 }
