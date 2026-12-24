@@ -8,6 +8,10 @@ pub const MAX_EMITTERS: usize = 128;
 pub const MAX_CAPACITY: u32 = 32768;
 pub const MAX_SOURCE: u32 = 8192;
 pub const MAX_TRAIL_SAMPLES: usize = 256;
+/// Particles in a scene that play a sheet. They are drawn sorted, in one GPU pass over all.
+pub const MAX_SHEET_PARTICLES: u32 = 4096;
+/// Metres. A sheet of a large explosion or a dust storm fills most of a view.
+pub const MAX_RADIUS: f32 = 200.;
 /// Births per second. A one-tick pulse at this rate throws 333 particles, and an emitter that
 /// never rests counts its births in 32 bits for over two days.
 pub const MAX_RATE: f32 = 20_000.;
@@ -26,6 +30,10 @@ fn is_local(space: &Space) -> bool {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
 }
 
 fn is_false(v: &bool) -> bool {
@@ -171,6 +179,125 @@ impl Default for SubEmitter {
     }
 }
 
+/// Frames of a film on one surface, played by every particle from its own birth.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Sheet {
+    /// Asset ID of the surface with the frames, in rows from the top left.
+    pub surface: String,
+    /// Frames across and down (1..=32).
+    pub columns: u32,
+    pub rows: u32,
+    /// Frames in use (0 = every cell).
+    pub frames: u32,
+    /// Seconds one run takes (0 = the particle's lifetime; 0..600).
+    pub seconds: f32,
+    /// How much the film slows down toward its end, as an exponent: 1 is even, 2 starts at twice
+    /// the pace and comes to rest (1..8). Not with `loop`.
+    pub ease: f32,
+    /// Start over at the end instead of holding the last frame.
+    #[serde(rename = "loop")]
+    pub looped: bool,
+    /// Begin each particle at a random frame.
+    pub random_start: bool,
+    /// Blend each frame into the next.
+    pub blend: bool,
+    /// Mirror a random half of the particles left to right.
+    pub mirror: bool,
+    /// Greatest random turn at birth, either way, in radians (0..π).
+    pub turn: f32,
+    /// Where on the frame the particle sits, from its lower edge (0) to its upper one (1).
+    pub foot: f32,
+    /// Metres over which the picture fades into geometry behind it (0 = by its size; 0..100).
+    pub soft: f32,
+    /// Shares of the lifetime spent fading in and out.
+    pub fade: [f32; 2],
+    /// Width of the first frame as a share of `radius`, and the exponent with which it grows to
+    /// all of it, for a film shot through a lens that pulls back. `[1, 1]` for any other.
+    pub zoom: [f32; 2],
+    /// Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from
+    /// the sky, metallic its heat and alpha how much it hides.
+    pub gas: bool,
+    /// With `gas`: the sun of the film stood to its right. The picture is mirrored to agree with
+    /// the scene's sun, so `mirror` has no effect.
+    pub sun_right: bool,
+    /// With `gas`: brightness of what is hot (0..1000).
+    pub fire: f32,
+    /// With `gas`: colour of what is hot, "#RRGGBB". The hottest parts turn white.
+    pub fire_color: String,
+}
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            surface: String::new(),
+            columns: 8,
+            rows: 8,
+            frames: 0,
+            seconds: 0.,
+            ease: 1.,
+            looped: false,
+            random_start: false,
+            blend: true,
+            mirror: false,
+            turn: 0.,
+            foot: 0.5,
+            soft: 0.,
+            fade: [0., 0.2],
+            zoom: [1., 1.],
+            gas: false,
+            sun_right: false,
+            fire: 5.,
+            fire_color: "#ff7e23".into(),
+        }
+    }
+}
+impl Sheet {
+    /// Frames in use, at least one.
+    pub fn frame_count(&self) -> u32 {
+        let cells = self.columns * self.rows;
+        if self.frames == 0 { cells } else { self.frames }
+    }
+    fn validate(&self) -> Result<()> {
+        let range = |v: f32, a: f32, b: f32| (a..=b).contains(&v);
+        if self.surface.is_empty() {
+            return Err("sheet.surface must name a surface asset that holds the frames".into());
+        }
+        if !(1..=32).contains(&self.columns)
+            || !(1..=32).contains(&self.rows)
+            || self.frames > self.columns * self.rows
+        {
+            return Err(format!(
+                "sheet requires columns and rows 1..32 and frames 0..columns × rows (got {} × {} and {})",
+                self.columns, self.rows, self.frames
+            ));
+        }
+        if !range(self.seconds, 0., 600.)
+            || !range(self.ease, 1., 8.)
+            || !range(self.turn, 0., std::f32::consts::PI)
+            || !range(self.foot, 0., 1.)
+            || !range(self.soft, 0., 100.)
+            || !self.fade.iter().all(|v| range(*v, 0., 1.))
+            || self.fade[0] + self.fade[1] > 1.
+        {
+            return Err(
+                "sheet requires seconds 0..600, ease 1..8, turn 0..π, foot 0..1, soft 0..100 and two fade shares that add up to 1 at most"
+                    .into(),
+            );
+        }
+        if !range(self.zoom[0], 0.01, 1.)
+            || !range(self.zoom[1], 0.05, 8.)
+            || !range(self.fire, 0., 1000.)
+            || !crate::valid_color(&self.fire_color)
+        {
+            return Err(
+                "sheet requires zoom [0.01..1, 0.05..8], fire 0..1000 and a #RRGGBB fireColor"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -186,11 +313,18 @@ pub struct Config {
     pub velocity: [f32; 3],
     pub spread: [f32; 3],
     pub volume: [f32; 3],
+    /// Speed at birth away from the emitter's upright axis, in m/s. Births then fill a disc of
+    /// `volume` evenly by direction, not a box, so that a burst leaves as a ring.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outward: f32,
     pub acceleration: [f32; 3],
     pub drag: f32,
     pub wind: f32,
     pub rain: f32,
     pub radius: [f32; 2],
+    /// How far a particle's size may lie from `radius`, either way, as a share of it (0..=0.95).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size_spread: f32,
     pub opacity: f32,
     pub spin: f32,
     pub aspect: f32,
@@ -199,6 +333,9 @@ pub struct Config {
     /// scene's sun, sky and lamps instead of its kind's own brightness.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scene_light: bool,
+    /// Play a film on every particle instead of the look of the emitter's kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Sheet>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub gpu_sim: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,16 +368,19 @@ impl Default for Config {
             velocity: [0., 2., 0.],
             spread: [0.6, 0.5, 0.6],
             volume: [0.; 3],
+            outward: 0.,
             acceleration: [0.; 3],
             drag: 0.,
             wind: 0.5,
             rain: 0.,
             radius: [0.04, 0.01],
+            size_spread: 0.,
             opacity: 0.9,
             spin: 0.3,
             aspect: 1.,
             collision: None,
             scene_light: false,
+            sheet: None,
             gpu_sim: false,
             turbulence: None,
             collide_scene: None,
@@ -291,20 +431,24 @@ impl Config {
         if !vec(self.velocity, -100., 100.)
             || !vec(self.spread, 0., 100.)
             || !vec(self.volume, 0., 200.)
+            || !range(self.outward, -200., 200.)
             || !vec(self.acceleration, -100., 100.)
             || !range(self.drag, 0., 20.)
             || !range(self.wind, -10., 10.)
             || !range(self.rain, 0., 1.)
         {
-            return Err("Check emitter volume, force or environmental response".into());
+            return Err("Check emitter volume, outward speed, force or environmental response".into());
         }
-        if !self.radius.iter().all(|n| range(*n, 0., 12.))
+        if !self.radius.iter().all(|n| range(*n, 0., MAX_RADIUS))
             || self.radius == [0., 0.]
+            || !range(self.size_spread, 0., 0.95)
             || !range(self.opacity, 0., 1.)
             || !range(self.spin, -100., 100.)
             || !range(self.aspect, 0.02, 4.)
         {
-            return Err("Check start/end radius, opacity, spin or aspect".into());
+            return Err(format!(
+                "Emitter requires a start or end radius above 0 and up to {MAX_RADIUS} m, sizeSpread 0..0.95, opacity 0..1, spin -100..100 and aspect 0.02..4"
+            ));
         }
         if let Some(c) = &self.collision {
             if !range(c.restitution, 0., 1.)
@@ -356,6 +500,12 @@ impl Config {
                     "attractor requires finite center, non-zero axis, strength -200..200, radial/swirl -10..10 and radius 0..500"
                         .into(),
                 );
+            }
+        }
+        if let Some(sheet) = &self.sheet {
+            sheet.validate()?;
+            if self.ribbon.as_ref().is_some_and(|r| r.enabled) {
+                return Err("An emitter draws a sheet or a ribbon, not both".into());
             }
         }
         if let Some(r) = &self.ribbon
@@ -773,10 +923,11 @@ impl EmitterTrail {
         }
 
         // Losslessly prune samples whose successor is strictly older than `lifetime + 2 ticks`.
-        let cutoff_tick = tick.saturating_sub(lifetime_ticks.saturating_add(2));
+        // Until then all of them count, a burst on the first tick included.
+        let cutoff_tick = tick.checked_sub(lifetime_ticks.saturating_add(2));
         let mut drop_prefix = 0usize;
         while drop_prefix + 1 < self.samples.len()
-            && self.samples[drop_prefix + 1].tick <= cutoff_tick
+            && cutoff_tick.is_some_and(|cutoff| self.samples[drop_prefix + 1].tick <= cutoff)
         {
             drop_prefix += 1;
         }
@@ -1957,5 +2108,61 @@ mod tests {
         for bad in [json!({"size":0}), json!({"size":101}), json!({"speed":-1})] {
             assert!(e.edit(serde_json::from_value(bad).unwrap()).is_err());
         }
+    }
+
+    /// An emitter in the world that starts a pulse with the scene keeps its burst for a lifetime.
+    #[test]
+    fn a_burst_on_the_first_tick_lives_its_lifetime() {
+        let c = Config { space: Space::World, capacity: 64, burst: 40, lifetime: 1., ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let still = ([0.; 3], [0., 0., 0., 1.]);
+        for tick in 0..=70 {
+            trail.record(
+                tick, still.0, still.1, still.0, still.1, 0.5, Scale::default(), [1.; 3], 1., true, &c,
+            );
+            let live = trail.window(f64::from(tick) / f64::from(crate::HZ), &c).active;
+            let expected = if (1..60).contains(&tick) { 40..=41 } else { 0..=1 };
+            assert!(tick == 60 || expected.contains(&live), "{live} live at tick {tick}");
+        }
+    }
+
+    #[test]
+    fn a_sheet_is_checked_and_left_out_when_absent() {
+        let sheet = Sheet { surface: "film".into(), ..Default::default() };
+        let with = |edit: &dyn Fn(&mut Sheet)| {
+            let mut s = sheet.clone();
+            edit(&mut s);
+            Config { sheet: Some(s), radius: [20., 34.], ..Default::default() }.validate()
+        };
+        with(&|_| ()).unwrap();
+        with(&|s| s.frames = 64).unwrap();
+        with(&|s| s.zoom = [0.36, 0.42]).unwrap();
+        assert_eq!((sheet.frame_count(), Sheet { frames: 9, ..sheet.clone() }.frame_count()), (64, 9));
+        let wrong: [&dyn Fn(&mut Sheet); 11] = [
+            &|s| s.surface.clear(),
+            &|s| s.columns = 0,
+            &|s| s.rows = 33,
+            &|s| s.frames = 65,
+            &|s| s.seconds = -1.,
+            &|s| s.ease = 0.5,
+            &|s| s.turn = 4.,
+            &|s| s.foot = f32::NAN,
+            &|s| s.fade = [0.6, 0.5],
+            &|s| s.zoom = [0., 1.],
+            &|s| s.fire_color = "orange".into(),
+        ];
+        for (i, edit) in wrong.iter().enumerate() {
+            assert!(with(edit).is_err(), "case {i}");
+        }
+        let both = Config { sheet: Some(sheet), ribbon: Some(Ribbon::default()), ..Default::default() };
+        assert!(both.validate().is_err());
+        assert!(Config { size_spread: 1., ..Default::default() }.validate().is_err());
+        assert!(Config { outward: 60., ..Default::default() }.validate().is_ok());
+        assert!(Config { outward: 201., ..Default::default() }.validate().is_err());
+        // Emitters without the new settings are stored as before.
+        let text = serde_json::to_string(&Config::default()).unwrap();
+        assert!(["sheet", "sizeSpread", "outward"].iter().all(|k| !text.contains(k)), "{text}");
+        let read: Config = serde_json::from_str(r#"{"sheet":{"surface":"film","loop":true,"sunRight":true}}"#).unwrap();
+        assert!(read.sheet.is_some_and(|s| s.looped && s.sun_right && s.columns == 8));
     }
 }

@@ -43,6 +43,10 @@ const SIM_FLAG_CLEAR: u32 = 256;
 const PARTICLE_FLAG_BORN: u32 = 2;
 /// Added to the sprite type of an emitter lit by the scene. Mirrors `SCENE_LIT`.
 const SCENE_LIT: u32 = 8;
+/// A sprite type holds one plus the row of its sheet above these bits. Mirrors `SHEET_SHIFT`.
+const SHEET_SHIFT: u32 = 4;
+/// Rows of `SheetTable`, and runs of sprites it can name.
+const SHEET_ROWS: usize = world::particles::MAX_EMITTERS;
 /// Ribbon points that lie before `clock` seconds, one per tick. A clock that reaches a tick up
 /// to rounding has not passed its point yet.
 fn ribbon_points(clock: f64) -> f64 {
@@ -64,6 +68,106 @@ fn sprite_kind(source: &world::Emitter, config: &world::particles::Config) -> u3
         _ => 0,
     };
     kind | if config.scene_light { SCENE_LIT } else { 0 }
+}
+/// A film that the particles of one emitter play. Mirrors `Sheet` in particle_sheet_table.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SheetGpu {
+    cells: Vec4,
+    play: Vec4,
+    form: Vec4,
+    fire: Vec4,
+    ids: [u32; 4],
+}
+impl SheetGpu {
+    fn new(sheet: &world::particles::Sheet, aspect: f32) -> Self {
+        let flags = [
+            sheet.looped,
+            sheet.random_start,
+            sheet.blend,
+            sheet.mirror,
+            sheet.gas,
+            sheet.sun_right,
+        ];
+        let flags = flags.iter().enumerate().map(|(i, on)| u32::from(*on) << i).sum();
+        let tall = aspect * 2. * sheet.foot.max(1. - sheet.foot);
+        Self {
+            cells: vec4(
+                sheet.columns as f32,
+                sheet.rows as f32,
+                sheet.frame_count() as f32,
+                sheet.seconds,
+            ),
+            play: vec4(sheet.fade[0], sheet.fade[1], sheet.turn, 1f32.hypot(tall)),
+            form: vec4(aspect, sheet.foot, sheet.soft, sheet.zoom[0]),
+            fire: linear(to_rgb(&sheet.fire_color)).extend(sheet.fire),
+            ids: [0, flags, sheet.zoom[1].to_bits(), sheet.ease.to_bits()],
+        }
+    }
+}
+/// The sheets of a scene and where their particles stand among the sprites this frame.
+struct Sheets {
+    surfaces: Vec<String>,
+    rows: Vec<SheetGpu>,
+    /// Unsorted sprites: the first, how many, and how many come before them in all runs.
+    runs: Vec<[u32; 4]>,
+    /// First of the sorted copies.
+    first: u32,
+    count: u32,
+    table: Buffer,
+}
+impl Sheets {
+    const BYTES: usize = 16 + SHEET_ROWS * (16 + std::mem::size_of::<SheetGpu>());
+    fn new(d: &Device) -> Self {
+        let table = gpu::empty(
+            d,
+            "particle sheets",
+            Usage::UNIFORM | Usage::COPY_DST,
+            Self::BYTES,
+        );
+        Self { surfaces: Vec::new(), rows: Vec::new(), runs: Vec::new(), first: 0, count: 0, table }
+    }
+    /// The bits that name this emitter's sheet in a sprite type.
+    fn add(&mut self, config: &world::particles::Config) -> u32 {
+        let Some(sheet) = config.sheet.as_ref().filter(|_| self.rows.len() < SHEET_ROWS) else {
+            return 0;
+        };
+        self.surfaces.push(sheet.surface.clone());
+        self.rows.push(SheetGpu::new(sheet, config.aspect));
+        (self.rows.len() as u32) << SHEET_SHIFT
+    }
+    fn begin(&mut self) {
+        self.runs.clear();
+        self.count = 0;
+    }
+    fn run(&mut self, sheet: u32, first: u32, count: u32) {
+        let count = count.min(world::particles::MAX_SHEET_PARTICLES - self.count);
+        if sheet == 0 || count == 0 || self.runs.len() == SHEET_ROWS {
+            return;
+        }
+        self.runs.push([first, count, self.count, 0]);
+        self.count += count;
+    }
+    fn write(&self, q: &Queue) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let head = [self.first, self.count, self.runs.len() as u32, 0];
+        q.write_buffer(&self.table, 0, bytemuck::bytes_of(&head));
+        q.write_buffer(&self.table, 16, bytemuck::cast_slice(&self.runs));
+        q.write_buffer(&self.table, 16 + SHEET_ROWS as u64 * 16, bytemuck::cast_slice(&self.rows));
+    }
+}
+
+/// Where in the birth volume a particle starts, as shares of its half extents, and its velocity
+/// away from the upright axis. Mirrors `birth_draw` in emission.wgsl.
+fn birth_draw(n: Vec3, outward: f32) -> (Vec3, Vec3) {
+    if outward == 0. {
+        return (n, Vec3::ZERO);
+    }
+    let (sin, cos) = (n.x * std::f32::consts::PI).sin_cos();
+    let r = (0.5 + 0.5 * n.z).sqrt();
+    (vec3(cos * r, n.y, sin * r), vec3(cos, 0., sin) * outward)
 }
 
 #[repr(C)]
@@ -131,6 +235,8 @@ struct Site {
     mount: Mount,
     position: Vec3,
     seed: u32,
+    /// Its sheet, as the high bits of the sprite type. Zero without one.
+    sheet: u32,
     window: Window,
     enabled: bool,
     trail_samples: usize,
@@ -400,6 +506,7 @@ impl StatefulPipelines {
             label: Some("stateful particle simulation layout"),
             entries: &[
                 uniform(0),
+                uniform(9),
                 storage(2, false),
                 storage(3, false),
                 storage(5, true),
@@ -453,6 +560,7 @@ struct CachedStatefulBindings {
 
 pub struct Simulation {
     sites: Vec<Site>,
+    sheets: Sheets,
     packed: Vec<Block>,
     packed_trails: Vec<TrailSampleGpu>,
     blocks: Buffer,
@@ -537,6 +645,7 @@ impl Simulation {
         let mut adapter_clamped = false;
         let mut sites = Vec::new();
         let mut stateful_sites = Vec::new();
+        let mut sheets = Sheets::new(d);
 
         for entity in &p.scene.entities {
             let Some(src) = entity.components.emitter.as_ref() else {
@@ -552,7 +661,7 @@ impl Simulation {
                 .id
                 .bytes()
                 .fold(config.seed, |n, c| world::mix(n ^ u32::from(c)));
-            let site = Site {
+            let mut site = Site {
                 id: entity.id.clone(),
                 source: src.clone(),
                 mount,
@@ -561,6 +670,7 @@ impl Simulation {
                 enabled: false,
                 trail_samples: 0,
                 seed,
+                sheet: 0,
             };
 
             if config.uses_gpu_sim() {
@@ -595,6 +705,7 @@ impl Simulation {
                     adapter_clamped = true;
                     continue;
                 }
+                site.sheet = sheets.add(config);
                 let first_primary = primary_slots;
                 primary_slots = primary_slots.saturating_add(config.capacity);
                 let first_trail_slot = total_trail_history;
@@ -634,6 +745,7 @@ impl Simulation {
                     adapter_clamped = true;
                     continue;
                 }
+                site.sheet = sheets.add(config);
                 analytic_capacity = analytic_capacity.saturating_add(config.capacity);
                 rows = rows.saturating_add(add_rows);
                 trail_slots = trail_slots.saturating_add(add_trails);
@@ -709,6 +821,7 @@ impl Simulation {
 
         Self {
             sites,
+            sheets,
             packed: Vec::with_capacity(rows as usize),
             packed_trails: Vec::with_capacity(trail_slots),
             blocks,
@@ -827,12 +940,62 @@ impl Simulation {
     pub fn has_stateful(&self) -> bool {
         self.primary_slots > 0
     }
+    /// Give every sheet the material layer of its surface. `spare` is the first sprite behind all
+    /// others in the buffer, where `record_order` writes the sorted ones.
+    pub fn place_sheets(&mut self, spare: u32, slot: &dyn Fn(&str) -> Option<u32>) {
+        self.sheets.first = spare;
+        for (row, surface) in self.sheets.rows.iter_mut().zip(&self.sheets.surfaces) {
+            row.ids[0] = slot(surface).map_or(0, |n| n + 1);
+        }
+    }
+    /// Material layers that the sheets show.
+    pub fn sheet_layers(&self) -> Vec<u32> {
+        self.sheets.rows.iter().filter_map(|row| row.ids[0].checked_sub(1)).collect()
+    }
+    pub fn has_sheets(&self) -> bool {
+        !self.sheets.rows.is_empty()
+    }
+    /// Sprites to reserve behind all others for the sorted copies.
+    pub fn sheet_capacity(&self) -> u32 {
+        let particles = self
+            .sites
+            .iter()
+            .chain(self.stateful_sites.iter().map(|s| &s.site))
+            .filter(|s| s.sheet > 0)
+            .map(|s| s.source.simulation.as_ref().map_or(0, |c| c.capacity))
+            .fold(0u32, u32::saturating_add);
+        particles.min(world::particles::MAX_SHEET_PARTICLES)
+    }
+    /// The sorted sprites of this frame. The draw takes them first, from back to front.
+    pub fn sorted(&self) -> std::ops::Range<u32> {
+        self.sheets.first..self.sheets.first + self.sheets.count
+    }
+    pub fn sheet_table(&self) -> &Buffer {
+        &self.sheets.table
+    }
+    /// Sort the particles that play a sheet, after both kernels have written them.
+    pub fn record_order(
+        &self,
+        d: &Device,
+        e: &mut w::CommandEncoder,
+        kernel: &w::ComputePipeline,
+        uniform: &Buffer,
+        sprites: &Buffer,
+    ) {
+        use gpu::buf;
+        if self.sheets.count == 0 {
+            return;
+        }
+        let inputs = [buf(0, uniform), buf(2, sprites), buf(9, &self.sheets.table)];
+        gpu::dispatch(e, "particle order", kernel, &gpu::group(d, kernel, &inputs), 1, 1, None);
+    }
     pub fn bytes(&self) -> usize {
         (self.blocks.size()
             + self.trails.size()
             + self.stats.size()
             + self.sim_emitters_buf.size()
             + self.sim_params_buf.size()
+            + self.sheets.table.size()
             + self.state_ping[0].size()
             + self.state_ping[1].size()) as usize
     }
@@ -854,6 +1017,7 @@ impl Simulation {
                 buf(2, dst),
                 buf(3, &self.stats),
                 buf(4, &self.trails),
+                buf(9, &self.sheets.table),
                 buf(27, water),
             ],
         )
@@ -882,6 +1046,7 @@ impl Simulation {
                     buf(6, &self.state_ping[p]),
                     buf(7, &self.state_ping[1 - p]),
                     tex(8, depth_view),
+                    buf(9, &self.sheets.table),
                     buf(10, &self.sim_params_buf),
                     buf(13, acceleration),
                     buf(27, water),
@@ -918,6 +1083,7 @@ impl Simulation {
         self.seconds = clamped_seconds;
         self.packed.clear();
         self.packed_trails.clear();
+        self.sheets.begin();
 
         // 1. Stateless analytic emitters (exact existing path).
         for site in &mut self.sites {
@@ -1034,7 +1200,7 @@ impl Simulation {
             };
             // Births on a trail carry their own scale.
             let Scale { size, speed } = if trail_header[1] > 0 { Scale::default() } else { scale };
-            let kind = sprite_kind(&site.source, c);
+            let kind = sprite_kind(&site.source, c) | site.sheet;
             let floor = c.collision.as_ref().and_then(|v| v.floor).map(|y| y + self.origin.y);
             let water = c.collision.as_ref().is_some_and(|v| v.extinguish_in_water);
             let bounce = if floor.is_some() {
@@ -1056,7 +1222,12 @@ impl Simulation {
                         offset + self.analytic_count + k,
                     ],
                     schedule: [w.period, w.slots, site.seed, kind],
-                    trail: trail_header,
+                    trail: [
+                        trail_header[0],
+                        trail_header[1],
+                        c.size_spread.to_bits(),
+                        (c.outward * speed).to_bits(),
+                    ],
                     origin: pos.extend(sec_per_birth),
                     volume: (Vec3::from_array(c.volume) * size).extend(w.phase),
                     velocity: (Vec3::from_array(c.velocity) * speed).extend(c.lifetime),
@@ -1073,6 +1244,7 @@ impl Simulation {
                 };
                 self.packed.push(block);
             }
+            self.sheets.run(site.sheet, offset + self.analytic_count, w.active);
             self.analytic_count += w.active;
         }
         if self.analytic_count > 0 {
@@ -1235,17 +1407,21 @@ impl Simulation {
                     let origin = if local { pos } else { b.position };
                     // Same draws as `emit_particles`: volume, then velocity, both in emitter space.
                     let seed = world::mix(b.ordinal ^ s.site.seed);
-                    let at = origin + b.rotation * (noise3(seed) * Vec3::from_array(c.volume) * b.scale.size);
+                    let (place, away) = birth_draw(noise3(seed), c.outward);
+                    let at = origin + b.rotation * (place * Vec3::from_array(c.volume) * b.scale.size);
                     let velocity = b.rotation
                         * (Vec3::from_array(c.velocity)
+                            + away
                             + noise3(seed.wrapping_add(3)) * Vec3::from_array(c.spread))
                         * b.scale.speed;
+                    // Same draw as `size_draw`.
+                    let size = b.scale.size * (1. + c.size_spread * noise3(seed.wrapping_add(9)).x);
                     ParticleStateGpu {
                         pos_age: at.extend(age(b) as f32).to_array(),
-                        vel_life: velocity.extend(b.scale.size).to_array(),
+                        vel_life: velocity.extend(size).to_array(),
                         color_alpha: b.color.to_array(),
                         meta: [em_idx, seed, PARTICLE_FLAG_BORN, p.slot],
-                        prev_pos_size: at.extend(c.radius[0] * b.scale.size).to_array(),
+                        prev_pos_size: at.extend(c.radius[0] * size).to_array(),
                     }
                 }));
                 for run in self.born.chunk_by(|a, b| a.meta[3] + 1 == b.meta[3]) {
@@ -1268,7 +1444,10 @@ impl Simulation {
                     dropped: births.dropped,
                     ..c.window(s.site.source.rate, f64::from(now))
                 };
-                let kind = sprite_kind(&s.site.source, c);
+                let kind = sprite_kind(&s.site.source, c) | s.site.sheet;
+                if enabled {
+                    self.sheets.run(s.site.sheet, running_sprite, s.sprite_slots);
+                }
                 let mut flags = 0u32;
                 if s.site.enabled {
                     flags |= SIM_FLAG_ENABLED;
@@ -1409,6 +1588,7 @@ impl Simulation {
             }
         }
         self.count = self.analytic_count.saturating_add(self.stateful_count);
+        self.sheets.write(q);
     }
     fn drops(&self) -> u64 {
         self.sites
@@ -1629,6 +1809,7 @@ impl Simulation {
             "emitters": self.sites.len() + self.stateful_sites.len(),
             "statefulEmitters": self.stateful_sites.len(),
             "subPoolCapacity": self.sub_capacity,
+            "sheets": self.sheets.rows.len(),
             "limits": self.limits,
             "adapterClamped": self.adapter_clamped,
             "descriptorBytes": self.bytes(),

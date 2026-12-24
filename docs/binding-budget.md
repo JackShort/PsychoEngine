@@ -43,13 +43,15 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 8,560 B |
 | Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 8,560 B |
 | Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 8,560 B |
-| Particle compute `emission/emit_particles` (analytic) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
-| Particle compute `emission/simulate_particles` (stateful GPU sim) | 1 | 0 | 7 | 0 | 2 | 8,560 B |
+| Particle compute `emission/emit_particles` (analytic) | 0 | 0 | 5 | 0 | 2 | 12,304 B |
+| Particle compute `emission/simulate_particles` (stateful GPU sim) | 1 | 0 | 7 | 0 | 3 | 12,304 B |
 | Particle compute `emission/simulate_sub_particles` (sub-emitters) | 0 | 0 | 6 | 0 | 2 | 8,560 B |
 | Particles draw `particles/particle` (Vertex) / `particles/dust` (Fragment) | 1 / 2 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
 | Particle layer `particles/particle_layer` (Vertex) / `particles/dust_layer` (Fragment, 2 attachments) | 1 / 3 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
 | Particle overlay `screen/particle_overlay` (Fragment, 2 attachments) | 5 | 1 | 0 | 0 | 1 | 8,560 B |
 | Particles draw with a `sceneLight` emitter in the scene | 3 / 2 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 8,560 B |
+| Particle order `particle_order/order_sheets` (only with a `sheet` emitter, 16 KB workgroup memory) | 0 | 0 | 1 | 0 | 2 | 12,304 B |
+| Particles draw with a `sheet` emitter, on top of either of the above | +0 / +2, +4 with 1K or 2K maps | 0 | 0 | 0 | +2 / +2 | 12,304 B |
 | XPBD cloth & hair `sim_xpbd` (`xpbd_predict`, `cloth_air`, `predict_cloth`, `solve_distance`, `solve_bend`, `collide_and_finalize`, `solve_hair_chains`) | 0 | 0 | 1–3 | 0 | 1 | 80 B |
 | XPBD small cloths `sim_xpbd` (`xpbd_small_cloths`, 256 invocations per workgroup) | 0 | 0 | 6 | 0 | 0 | 0 B |
 | Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,560 B |

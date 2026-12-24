@@ -293,7 +293,7 @@ impl ParticleLayer{
  /// history image, which this frame has finished reading and the next one overwrites.
  #[allow(clippy::too_many_arguments)]
  fn record(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,history:&[Image;2],i:usize)->usize{
-    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.scene_lit()))else{return i};
+    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.look(p.detail)))else{return i};
     let clear=|view,color|Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,
         ops:w::Operations{load:w::LoadOp::Clear(color),store:w::StoreOp::Store}});
     if self.idle.take(){
@@ -304,7 +304,7 @@ impl ParticleLayer{
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
             color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
         pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
-        pass.draw(0..6,r.fx.marks()..r.fx.sprites());
+        r.fx.draw(&mut pass,r.fx.marks()..r.fx.sprites());
     }
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle overlay"),
         color_attachments:&[attach(&history[1-i].view,false),attach(&self.open[i].view,false)],..Default::default()});
@@ -677,6 +677,11 @@ impl Targets{
         local_tables:&r.local.tables,
         depth:&depth.view,
         water:&water.view,
+        surfaces:crate::particles::SurfaceMaps{
+            maps:[&r.materials.maps[0],&r.materials.maps[1]],
+            layers:&r.materials.settings,
+            detail:p.detail.then(||r.materials.detail_views()),
+        },
     };
     r.fx.create_dust_groups(d,&p.particles,&ctx)
  }
@@ -1559,7 +1564,7 @@ impl Plan{
       let Contents{materials,world,mut transport}=*contents;
       #[cfg(not(target_arch="wasm32"))]
       settle_ray_queries(&device,&mut program,&mut transport);
-      let fx=crate::particles::Effects::new(&device,&game.project,compact);
+      let fx=crate::particles::Effects::new(&device,&game.project,compact,&materials);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
@@ -1624,6 +1629,13 @@ impl Renderer{
                scores.resize(art::material::MAX_LAYERS,0.);
            }
            self.steady.decals.accumulate_demand(self.frame.clip,&mut scores);
+       }
+       // A burst may start on any frame, and its sheet must be there on the first one.
+       for &slot in self.steady.fx.sheet_layers(){
+           if scores.len()<art::material::MAX_LAYERS{
+               scores.resize(art::material::MAX_LAYERS,0.);
+           }
+           scores[slot as usize]=scores[slot as usize].max(0.25);
        }
        scores
    }
@@ -3285,6 +3297,7 @@ impl Renderer{
         r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
         let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
         r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
+        r.fx.record_order(&self.device,e,&p.particles,&r.uniform);
         if self.film.is_none(){
             // The filter samples what the trace stored. Separate passes keep
             // that order explicit and give each its own timer pair.
@@ -3312,8 +3325,9 @@ impl Renderer{
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             let sprites=if layer.is_some(){r.fx.marks()}else{r.fx.sprites()};
-            if sprites>0 && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.scene_lit())){
-                pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);pass.draw(0..6,0..sprites);
+            if sprites>0 && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.look(p.detail))){
+                pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);
+                if layer.is_some(){pass.draw(0..6,0..sprites)}else{r.fx.draw(&mut pass,0..sprites)}
             }
         }
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::SkyAndAtmosphere,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));

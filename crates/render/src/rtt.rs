@@ -1304,6 +1304,7 @@ impl Renderer {
             self.frames.wrapping_add(1),
             true,
         );
+        r.fx.record_order(&self.device, e, &p.particles, &r.uniform);
         if self.film.is_none() {
             let (x, y) = (slot.contact.width.div_ceil(8), slot.contact.height.div_ceil(8));
             dispatch(e, "rtt contact", &p.contact_half, &slot.contact_pass, x, y, None);
@@ -1335,11 +1336,15 @@ impl Renderer {
             let sprites = if layer.is_some() { r.fx.marks() } else { r.fx.sprites() };
             if sprites > 0
                 && let (Some(dust), Some(scene_pipe)) =
-                    (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.scene_lit()))
+                    (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.look(p.detail)))
             {
                 pass.set_pipeline(scene_pipe);
                 pass.set_bind_group(0, &dust.scene, &[]);
-                pass.draw(0..6, 0..sprites);
+                if layer.is_some() {
+                    pass.draw(0..6, 0..sprites);
+                } else {
+                    r.fx.draw(&mut pass, 0..sprites);
+                }
             }
         }
         encode_native_plugins(
