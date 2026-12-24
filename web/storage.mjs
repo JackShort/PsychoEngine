@@ -3,7 +3,7 @@
 // This checksum catches storage damage. The Rust recorder independently
 // validates version, input integrity and replayed state before committing.
 const validSlot=name=>typeof name==='string'&&/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(name)
-const limit=16*1024*1024
+const limit=128*1024*1024
 function checksum(text){
    let h=2166136261
    for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619)

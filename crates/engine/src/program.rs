@@ -32,7 +32,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
     let task=request(a)?.to_string();let actor=s.actor.clone();let root=db.root.clone();
     let hash=crate::store::request_hash(a);
     let source=a.text("source")?;
-    ensure!(source.len()<=128*1024,"script exceeds 128 KiB");
+    ensure!(source.len()<=4*1024*1024,"script exceeds 4 MiB");
     let tx=transaction(&db.sql)?;
     crate::store::check_active(&tx,s)?;
     let init=json!({"session":s.id,"task":task,"revision":pinned.map(|p|p.0.to_owned()).unwrap_or(crate::store::head(&tx,&s.branch)?),"profile":profile,"branch":s.branch,"input":a["input"]});
@@ -55,7 +55,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             let command=if check{None}else{Some(registry::get(op)?)};
             ensure!(registry::script_allowed(op),"operation unavailable in authoring code");
             let n=invocations.fetch_add(1,Ordering::Relaxed);
-            ensure!(n<128&&init_time.elapsed().as_millis()<u128::from(limits.timeout_ms.unwrap()),"host work budget exhausted");
+            ensure!(n<4096&&init_time.elapsed().as_millis()<u128::from(limits.timeout_ms.unwrap()),"host work budget exhausted");
             let mut arg=args[1].to_json().context("expected JSON arguments")?;
             world::portable_numbers(&mut arg);
             ensure!(arg.is_object()&&arg.get("session").is_none(),"the host binds the session");

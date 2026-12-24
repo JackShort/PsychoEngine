@@ -3,11 +3,11 @@
 // budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
 export const ANTI_ALIASING_MODES=Object.freeze(['tsr','fxaa','off'])
-const heights=[540,720,900,1080,1440,2160]
+const heights=[540,720,900,1080,1440,2160,2880,4320]
 const outputs=['auto',...heights.map(h=>h+'p'),'native']
 export const outputPreference=value=>outputs.includes(value)?value:'auto'
 
-export const MAX_CANVAS_DIMENSION=8192
+export const MAX_CANVAS_DIMENSION=16384
 // The page and UI keep the full canvas. The scene resolves to a separate
 // pixel grid, with the existing profile budget in Auto. Render scale applies
 // *inside* this grid. Keep the saved choice through temporary resizes.
@@ -15,8 +15,8 @@ export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DI
   const limit=Number.isFinite(maxDimension)&&maxDimension>=64?Math.floor(maxDimension):MAX_CANVAS_DIMENSION
   const ratio=Math.min(pixelRatio||1,2,limit/w,limit/h)
   const width=Math.round(w*ratio),height=Math.round(h*ratio)
-  const low=profile!=='standard'
-  const auto=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
+  const low=profile==='compact'||profile==='mobile'
+  const auto=low?Math.min(ratio,1280/w,960/h):ratio
   const selected=outputPreference(mode)
   const outputResolutions=outputs.filter(key=>key==='auto'||key==='native'||key===selected||parseInt(key,10)<height)
   let resolveWidth=Math.round(w*auto),resolveHeight=Math.round(h*auto)

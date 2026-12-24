@@ -413,11 +413,11 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let optics=stage.sample_atmosphere(game.camera.eye,game.camera.target,tick,game.weather(stage),None);
             if let Some(lines)=a.get("sightLines"){
                 let lines=lines.as_array().context("sightLines expects a list of {from, to} points in metres")?;
-                ensure!(lines.len()<=64,"at most 64 atmosphere sight lines per request");
+                ensure!(lines.len()<=1024,"at most 1024 atmosphere sight lines per request");
                 for (index,q) in lines.iter().enumerate(){
                     let from:[f32;3]=serde_json::from_value(q["from"].clone())?;
                     let to:[f32;3]=serde_json::from_value(q["to"].clone())?;
-                    ensure!(from.iter().chain(&to).all(|x|x.abs()<=100000.),"sight line outside ±100 km");
+                    ensure!(from.iter().chain(&to).all(|x|x.is_finite()),"sight line coordinates must be finite");
                     let mut line=stage.sample_atmosphere(from,to,tick,game.weather(stage),None);
                     line["index"]=json!(index);
                     sight.push(line);
@@ -486,27 +486,26 @@ pub fn path(p:&Project,a:&Value)->Result<Value>{
     };
     let from=pos("from")?;let to=pos("to")?;
     let radius=a["radius"].as_f64().unwrap_or(0.42);
-    ensure!((0.01..=5.).contains(&radius),"radius must be 0.01 to 5 metres");
+    ensure!((0.01..=500.).contains(&radius),"radius must be 0.01 to 500 metres");
     let result=nav.path(from,to,(radius*100.).round()as i32).map(|v|v.iter().map(|p|p.xy()).collect::<Vec<_>>());
     Ok(json!({"reachable":result.is_some(),"path":result,"radius":radius,"units":"m","simulation":p.simulation_id()}))
 }
 pub fn terrain(p:&Project,a:&Value)->Result<Value>{
     let points:Vec<[f32;2]>=serde_json::from_value(a["points"].clone())?;
     let r=a["radius"].as_f64().unwrap_or(0.38);
-    ensure!((0.0..=5.).contains(&r)&&(1..=256).contains(&points.len()),"expected 1–256 samples, radius 0–5 m");
+    ensure!((0.0..=500.).contains(&r)&&(1..=4096).contains(&points.len()),"expected 1–4096 samples, radius 0–500 m");
     let t=p.game.terrain();
     let nav=world::Navigation::cook(p);
     let tick=a.int("tick",0)?;
-    ensure!(tick<=world::MAX_TICKS,"tick must be within 0..={}",world::MAX_TICKS);
+    ensure!(tick<=world::MAX_PLAY_TICKS,"tick must be within 0..={}",world::MAX_PLAY_TICKS);
     let has_ocean=crate::plugin::is_plugin_enabled(p,"ocean");
     let poses=has_ocean.then(||world::geometry::AuthoredSpace::new(p))
         .transpose().map_err(anyhow::Error::msg)?;
     let field=world::plugin::services::static_water_field(p,poses.as_ref().map(|s|&s.physics));
     let seconds=tick as f32/world::HZ as f32;
     let mut rows=Vec::with_capacity(points.len());
-    let limit=16384.0f32;
     for [x,z] in points{
-        ensure!(x.abs()<=limit&&z.abs()<=limit,"samples limited to ±{limit} m");
+        ensure!(x.is_finite()&&z.is_finite(),"sample coordinates must be finite");
         let pos=Pos::metres(x,z);
         let y=t.height(x,z);let n=t.normal(x,z);
         let water=field.sample(glam::Vec3::new(x,y,z),seconds).map(|v|v.height);

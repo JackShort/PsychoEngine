@@ -416,12 +416,33 @@ const VIRTUAL_JOBS: usize = 2;
 /// camera that is many, and every one of them shows as a coarse surface.
 fn virtual_jobs(offered: usize) -> usize {
     static BURST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let burst = *BURST.get_or_init(|| std::thread::available_parallelism().map_or(VIRTUAL_JOBS, |n| (n.get() / 2).clamp(VIRTUAL_JOBS, 6)));
+    let burst = *BURST.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(VIRTUAL_JOBS, |n| (n.get() / 2).max(VIRTUAL_JOBS))
+    });
     if offered > VIRTUAL_JOBS { burst } else { VIRTUAL_JOBS }
 }
-/// Bounded compressed virtual-page cache (128 MiB), cleared on every level
-/// change, reconnect, live swap or rollback.
-const VIRTUAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Default bounded compressed virtual-page cache (256 MiB, or higher when
+/// `game.budgets.rendering.virtualCacheMiB` specifies a larger pool), cleared
+/// on every level change, reconnect, live swap or rollback.
+const VIRTUAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Resolve the compressed virtual-page cache ceiling from `game.budgets` while
+/// keeping `VIRTUAL_CACHE_BYTES` (256 MiB) as the floor.
+pub(crate) fn virtual_cache_limit(budgets: &Value) -> usize {
+    let configured_mib = serde_json::from_value::<world::budgets::Budgets>(budgets.clone())
+        .ok()
+        .and_then(|b| b.resolve().ok())
+        .map(|r| r.rendering.virtual_cache_mib)
+        .or_else(|| {
+            budgets["rendering"]["virtualCacheMiB"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+        })
+        .unwrap_or(0);
+    let configured_bytes = (configured_mib as usize).saturating_mul(1024 * 1024);
+    VIRTUAL_CACHE_BYTES.max(configured_bytes)
+}
 
 /// Parse a manifest path for a virtual material page:
 /// `materials/<slot>-v<level>-<x>-<y>.mat` or
@@ -702,7 +723,7 @@ impl VirtualPageStream {
 }
 
 /// Bounded LRU cache capacity (pages) for verified per-page cell bundles.
-const STREAM_BUNDLE_CACHE_PAGES: usize = 8;
+const STREAM_BUNDLE_CACHE_PAGES: usize = 32;
 
 fn sha256_hex_bytes(data: &[u8]) -> String {
     use std::fmt::Write;
@@ -924,7 +945,7 @@ impl StreamedCellFeed {
             .as_str()
             .map(String::from);
         Self {
-            limit: 4,
+            limit: 16,
             every: 8,
             frame: 0,
             mode,
@@ -1983,6 +2004,7 @@ impl Runtime {
         launch.end("files", render::timestamp());
         let source = parse(&world);
         crate::crash::settings(&source["game"]);
+        let virtual_cache_bytes = virtual_cache_limit(&source["game"]["budgets"]);
         let game = Game::with_navigation(&world, &code, &tiles)?;
         drop(tiles);
         let (tx, rx) = channel();
@@ -2043,7 +2065,7 @@ impl Runtime {
             detail_failed: HashSet::new(),
             startup: Startup::new(&manifest["presentation"]["startup"]),
             launch,
-            virtual_pages: VirtualPageStream::default(),
+            virtual_pages: VirtualPageStream::new(virtual_cache_bytes),
             background: false,
             active: 0,
             paging: 0,
@@ -3384,13 +3406,14 @@ impl Runtime {
         }
         // Frames of the loading screen are not measured.
         self.times.begin(args.target_ms);
-        let rate = clamp(args.speed, 0., 2.);
+        let rate = clamp(args.speed, 0., 16.);
         if rate != 0. && !self.game.ended() {
             self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
+            let max_steps = (30. * rate.max(1.)).min(240.) as u32;
             let limit = args
                 .stop_at_tick
-                .map_or(30, |t| t.saturating_sub(self.game.tick()));
-            let steps = 30.min(self.carry.floor() as u32).min(limit);
+                .map_or(max_steps, |t| t.saturating_sub(self.game.tick()));
+            let steps = max_steps.min(self.carry.floor() as u32).min(limit);
             if steps != 0 && self.levels.is_some() {
                 self.step_levels(&args, steps)?;
             } else if steps != 0 {
@@ -4218,7 +4241,15 @@ mod tests {
         assert_eq!(Startup::start(&[request(2, 8192, true)], 0, &[]), Some(0));
         assert_eq!(Startup::start(&detail[..1], 0, &[]), None);
         assert_eq!(STARTUP_BYTES, 256 << 20);
-        assert_eq!(VirtualPageStream::default().cache_limit, 128 * 1024 * 1024);
+        assert_eq!(VirtualPageStream::default().cache_limit, 256 * 1024 * 1024);
+        assert_eq!(virtual_cache_limit(&Value::Null), 256 * 1024 * 1024);
+        assert_eq!(virtual_cache_limit(&json!({"profile": "ultra"})), 512 * 1024 * 1024);
+        assert_eq!(
+            virtual_cache_limit(&json!({"rendering": {"virtualCacheMiB": 1024}})),
+            1024 * 1024 * 1024
+        );
+        let feed = StreamedCellFeed::new(&Value::Null);
+        assert_eq!((feed.limit, feed.bundle_cache_limit), (16, 32));
     }
 
     #[test]

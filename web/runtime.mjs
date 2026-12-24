@@ -122,9 +122,12 @@ function startDecoder(){
 // `virtual` asks for the tiles of a virtual page named by its mask, in the
 // renderer's block format. Background and virtual work need the decoder.
 // `edge` drops the levels finer than it from a material packet.
+function maxDecoders(){
+   return reduced()?1:Math.min(8,Math.max(2,(globalThis.navigator?.hardwareConcurrency||4)>>1))
+}
 function prepare(bytes,background=false,virtual=null,edge=undefined){
    let decoder=decoders.find(d=>!d.jobs.size)
-   if(!decoder&&decoders.length<(reduced()?1:2)){
+   if(!decoder&&decoders.length<maxDecoders()){
       try{decoder=startDecoder()}
       catch(e){if(!decoders.length){if(background||virtual)throw e;return bytes}}
    }
@@ -141,7 +144,7 @@ function prepare(bytes,background=false,virtual=null,edge=undefined){
 // compressed pages stay for a camera that turns back, up to `limit` bytes.
 // A request that disappears before its turn is simply not served.
 class VirtualPages{
-  constructor({fetch,decode,limit=32*1024*1024,fetches=2,decodes=()=>1,idle=120}){
+  constructor({fetch,decode,limit=128*1024*1024,fetches=2,decodes=()=>1,idle=120}){
     Object.assign(this,{fetch,decode,limit,fetches,decodes,idleFrames:idle})
     this.cache=new Map();this.cached=0
     this.generation=0
@@ -215,7 +218,7 @@ const virtualPages=new VirtualPages({
   // A decoder that cannot start rejects rather than throwing into the frame.
   decode:(bytes,mask,format)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format})),
   // After a jump of the camera many are wanted at once. One per decoder.
-  fetches:4,decodes:()=>reduced()?1:2,
+  fetches:8,decodes:()=>maxDecoders(),
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
@@ -583,7 +586,7 @@ function awaitingVisibleBase(){
 // tests/unit/material-queue.test.mjs runs on its own.
 function reduced(){return quality==='compact'||quality==='mobile'}
 function connectOptions(){
-  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
+  const options=['mobile','compact','standard','high','ultra'].includes(quality)?{...rendererOptions,tier:quality}:rendererOptions
   return options&&JSON.stringify(options)
 }
 async function start(data) {
@@ -749,7 +752,7 @@ const startupReads=4,startupBytes=256*1024*1024
 // How long a frame during play may go on uploading geometry pages and maps
 // whose blocks are ready, how many maps are read at once, and how many pages
 // may be on their way or wait for their upload. A page holds some 20 KB.
-const playUploadMs=2,playReads=3,playPages=16
+const playUploadMs=2,playReads=3,playPages=64
 const isPage=item=>item.id>=0
 // Base maps go first, and detail waits for the last of them, so none can
 // replace its own detail.
@@ -905,7 +908,7 @@ function configureTarget(data) {
 async function render(data) {
   if (!renderer || suspended) { send('skip'); return }
   const before = now()
-  const rate = normal(data.speed,0,2)
+  const rate = normal(data.speed,0,16)
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
     if(timeline.playing&&seconds>0){
@@ -914,7 +917,8 @@ async function render(data) {
     }
   }else if (rate && !g.ended()) {
     carry += normal(data.elapsed,0,.24)*60*rate
-    const steps = Math.min(30,Math.floor(carry),data.stopAtTick===undefined?30:Math.max(0,data.stopAtTick-g.tick()))
+    const maxSteps = Math.max(30,Math.ceil(rate*15))
+    const steps = Math.min(maxSteps,Math.floor(carry),data.stopAtTick===undefined?maxSteps:Math.max(0,data.stopAtTick-g.tick()))
     if(steps&&levels)await stepLevels(data,steps)
     else if (steps) {
       let consumed=0

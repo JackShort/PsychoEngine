@@ -46,7 +46,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
 }
 
 test('one staged packet yields to pages and prevents further large downloads until committed',async()=>{
-  const t=stream([layer(9),layer(6,1024)],{pages:40})
+  const t=stream([layer(9),layer(6,1024)],{pages:100})
   const {ctx,events,packets}=t
   let peak=0
   for(let i=0;i<35;i++){
@@ -66,7 +66,7 @@ test('one staged packet yields to pages and prevents further large downloads unt
   const committed=events.findIndex(e=>e[0]==='part'&&e[3]===20)
   assert(events.slice(first,committed).some(e=>e[0]==='page'))
   assert(events.findIndex(e=>e[1]==='materials/6-1024.mat')>committed)
-  assert.equal(events.filter(e=>e[0]==='page').length,40)
+  assert.equal(events.filter(e=>e[0]==='page').length,100)
   assert.equal(packets[0],packets[2])
   assert.notEqual(packets[0],packets[3])
   assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
@@ -162,16 +162,16 @@ test('maps that arrive as blocks upload several a frame, and detail waits only f
 
 test('geometry pages load many at a time and share the upload time of a frame',async()=>{
   for(const slow of [false,true]){
-    const t=stream([],{pages:40,slow})
+    const t=stream([],{pages:100,slow})
     const count=kind=>t.events.filter(e=>e[0]===kind).length
     t.tick()
-    assert.equal(count('get'),16)
+    assert.equal(count('get'),64)
     await settle()
     t.tick()
     // A slow upload ends the frame's share after one page, and one more is asked for.
-    assert.deepEqual([count('page'),count('get')],slow?[1,17]:[16,32])
-    for(let i=0;i<45;i++){await settle();t.tick()}
-    assert.deepEqual([count('page'),count('get')],[40,40])
+    assert.deepEqual([count('page'),count('get')],slow?[1,65]:[64,100])
+    for(let i=0;i<110;i++){await settle();t.tick()}
+    assert.deepEqual([count('page'),count('get')],[100,100])
     assert.equal(t.ctx.complete.length+t.ctx.activePages,0)
   }
 })
@@ -364,7 +364,7 @@ test('a hidden tab goes on loading what the menu waits for, until it is seen or 
   const t=stream([{...layer(1,512),early:true},{...layer(2,512),early:true},layer(3,512)]),{ctx,events}=t
   const resident=[0,0,0,0],timers=new Map()
   let id=0
-  ctx.suspended=false;ctx.reduced=()=>false
+  ctx.suspended=false;ctx.quality='standard';ctx.reduced=()=>false
   ctx.self={onmessage:({data})=>t.unseen(data)}
   ctx.setTimeout=f=>(timers.set(++id,f),id);ctx.clearTimeout=n=>timers.delete(n)
   ctx.scenery.materials=[1,2,3].map(slot=>({slot,loadEarly:slot<3}))

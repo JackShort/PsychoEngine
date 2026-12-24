@@ -48,4 +48,11 @@ check.equal(denied.commit(slot,sample(13)).mode,'memory')
 check.equal(denied.open(slot).tick,13)
 check.equal(reload().open(slot).tick,12)
 check.throws(()=>reload().commit('invalid/slot',sample(27)))
+// Lifted 128 MiB recording import limit accepts recordings larger than the old 16 MiB cap.
+{
+  const pad='a'.repeat(17*1024*1024)
+  const big=JSON.stringify({simulation:'binaryA',inputs:[{pad}],ticks:42,integrity:'big'})
+  check(big.length>16*1024*1024)
+  check.equal(client.importRecording(big).tick,42)
+}
 console.log('Verified 2 generations, interrupted and damaged writes, mismatched simulations, denied storage and local file boundaries.')

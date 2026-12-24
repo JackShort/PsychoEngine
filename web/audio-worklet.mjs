@@ -31,7 +31,7 @@ class StreamPlayer extends AudioWorkletProcessor {
       if(data.reset){this.reset();return}
       if(data.dispose){this.done=true;this.bank.free();return}
       if(typeof data.paused==='boolean'){this.pause(data.paused);return}
-      if(this.pending.length+data.length>4096){this.port.postMessage({error:'Stream queue overflow'});return}
+      if(this.pending.length+data.length>65536){this.port.postMessage({error:'Stream queue overflow'});return}
       this.pending.push(...data)
     }
   }

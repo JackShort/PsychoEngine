@@ -654,4 +654,42 @@ mod tests {
             assert!(!dir.exists());
         }
     }
+
+    #[test]
+    fn ipc_accepts_requests_larger_than_4_mib() {
+        assert_eq!(ipc::MAX_REQUEST_BYTES, 128 * 1024 * 1024);
+        let (dir, channel) = temp_channel_dir("large-req");
+        let server_dir = dir.clone();
+        let cfg = WorkerConfig {
+            idle_timeout: Duration::from_secs(30),
+            heartbeat_interval: Duration::from_secs(1),
+        };
+        let worker = thread::spawn(move || {
+            run_with_config(&server_dir, cfg, || {
+                |req: &Value, _: &AtomicBool, _: &ProgressTracker| {
+                    let len = req["payload"].as_str().map_or(0, str::len);
+                    Ok(json!({"receivedBytes": len}))
+                }
+            })
+            .unwrap();
+        });
+
+        let payload = "x".repeat(5 * 1024 * 1024);
+        let mut s = connect_local(&dir);
+        writeln!(s, "{}", json!({"channel": channel, "payload": payload})).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"receivedBytes": 5 * 1024 * 1024})
+        );
+
+        writeln!(
+            connect_local(&dir),
+            "{}",
+            json!({"channel": channel, "close": true})
+        )
+        .unwrap();
+        ends_soon(worker);
+    }
 }

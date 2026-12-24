@@ -130,7 +130,7 @@ pub(crate) fn entries(audio: &Value) -> Vec<(String, &Value, bool)> {
             ambient
                 .iter()
                 .enumerate()
-                .map(|(i, v)| (format!("ambient[{i}]"), v, i < 4)),
+                .map(|(i, v)| (format!("ambient[{i}]"), v, true)),
         )
     } else {
         refs.push(("ambient".into(), &audio["ambient"], true))
@@ -225,7 +225,7 @@ fn analyze_with_budget(
     let mut order: Vec<String> = vec![];
     let mut users = BTreeMap::<String, Vec<String>>::new();
     let mut issues = vec![];
-    for (path, entry, included) in entries(audio) {
+    for (path, entry, _included) in entries(audio) {
         if entry.get("file").is_none() {
             continue;
         }
@@ -233,11 +233,6 @@ fn analyze_with_budget(
             issues.push(json!({"path":path,"reason":"invalid file ID"}));
             continue;
         };
-        if !included {
-            issues
-                .push(json!({"path":path,"reason":"only the first four ambient beds are loaded"}));
-            continue;
-        }
         if !users.contains_key(id) {
             order.push(id.into())
         }
@@ -340,7 +335,7 @@ fn analyze_with_budget(
         "decodeRate":if rates.len()==1{rates.first()}else{None},"decodeRates":rates,
         "expectedLoadedFiles":loaded,"expectedLoadedBytes":decoded_cap-remaining,
         "overBudgetBytes":decoded.saturating_sub(decoded_cap),"streamBytes":streamed,
-        "limits":{"fileBytes":single,"decodedBytes":decoded_cap,"files":max_files,"seconds":max_seconds,"ambient":4,
+        "limits":{"fileBytes":single,"decodedBytes":decoded_cap,"files":max_files,"seconds":max_seconds,
             "streamFileBytes":stream_file_cap,"streamBytes":streams_cap,"streamWindowSeconds":stream::WINDOW}})
 }
 
@@ -374,8 +369,8 @@ pub(super) fn packed_with_budget(
 mod tests {
     use super::*;
     #[test]
-    fn file_order_matches_browser_integer_keys_and_limited_ambient() {
-        let config = json!({"music":{"file":"intro"},"ambient":[{},{},{},{},{"file":"extra"}],
+    fn file_order_matches_browser_integer_keys_and_loads_all_ambient_beds() {
+        let config = json!({"music":{"file":"intro"},"ambient":[{},{},{},{},{"file":"extra"},{"file":"extra2"}],
             "cues":{"02":{"file":"string"},"10":{"file":"ten"},"2":{"file":"two"},"4":{"file":"intro"}}});
         let mut ordered = Vec::new();
         let report = analyze(&config, |id| {
@@ -388,13 +383,16 @@ mod tests {
                 stream: None,
             })
         });
-        assert_eq!(ordered, ["intro", "two", "ten", "string"]);
-        assert_eq!(report["expectedLoadedFiles"], 4);
-        assert_eq!(report["expectedLoadedBytes"], 4 * 48001 * 4);
+        assert_eq!(ordered, ["intro", "extra", "extra2", "two", "ten", "string"]);
+        assert_eq!(report["verdict"], "pass");
+        assert_eq!(report["expectedLoadedFiles"], 6);
+        assert_eq!(report["expectedLoadedBytes"], 6 * 48001 * 4);
         assert_eq!(report["decodeRate"], 48000);
         assert_eq!(report["decodeRates"], json!([48000]));
         assert_eq!(report["files"][0]["cues"], json!(["music", "cues.4"]));
-        assert_eq!(report["issues"][0]["path"], "ambient[4]");
+        assert_eq!(report["files"][1]["cues"], json!(["ambient[4]"]));
+        assert_eq!(report["files"][2]["cues"], json!(["ambient[5]"]));
+        assert_eq!(report["issues"], json!([]));
     }
     #[test]
     fn decoded_totals_are_unique_and_separate_from_encoded_limits() {

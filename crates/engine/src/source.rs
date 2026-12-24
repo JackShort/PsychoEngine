@@ -93,14 +93,12 @@ pub fn inspect(dir:&Path)->Result<Snapshot>{
             }
         }
     }
-    let mut out=Snapshot::new();let mut total=0;
+    let mut out=Snapshot::new();
     for name in names{
         let file=local(dir,&name)?;
         if file.exists(){
             let meta=fs::symlink_metadata(&file)?;
-            // Scene geometry is validated as a typed scene, separately from metadata.
-            if !name.starts_with("scenes/"){total+=meta.len();}
-            ensure!(meta.file_type().is_file()&&total<=32*1024*1024,"invalid or oversized project records");
+            ensure!(meta.file_type().is_file(),"invalid project record {name}");
             out.insert(name,file_digest(&file)?);
         }
     }

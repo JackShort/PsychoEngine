@@ -981,20 +981,20 @@ fn validate_common_fields(
         return Err(format!("{label}: wetness must be finite in [0, 1]"));
     }
     if let Some(v) = emission
-        && !(0.0..=128.0).contains(&v)
+        && !(0.0..=100_000.0).contains(&v)
     {
-        return Err(format!("{label}: emission must be finite in [0, 128]"));
+        return Err(format!("{label}: emission must be finite in [0, 100000]"));
     }
     if let Some(v) = repeat
-        && !(0.001..=1024.0).contains(&v)
+        && !(0.001..=65_536.0).contains(&v)
     {
-        return Err(format!("{label}: repeat must be finite in [0.001, 1024]"));
+        return Err(format!("{label}: repeat must be finite in [0.001, 65536]"));
     }
     if let Some(v) = max_displacement_m
-        && (!v.is_finite() || !(0.0..=64.0).contains(&v))
+        && (!v.is_finite() || !(0.0..=1000.0).contains(&v))
     {
         return Err(format!(
-            "{label}: maxDisplacementMeters must be finite in [0, 64]"
+            "{label}: maxDisplacementMeters must be finite in [0, 1000]"
         ));
     }
     if let Some(c) = color
@@ -1759,9 +1759,9 @@ mod tests {
             MaterialAsset { metallic: Some(1.1), ..Default::default() },
             MaterialAsset { opacity: Some(f32::NAN), ..Default::default() },
             MaterialAsset { wetness: Some(-0.01), ..Default::default() },
-            MaterialAsset { emission: Some(129.0), ..Default::default() },
+            MaterialAsset { emission: Some(100_001.0), ..Default::default() },
             MaterialAsset { repeat: Some(0.0001), ..Default::default() },
-            MaterialAsset { repeat: Some(2000.0), ..Default::default() },
+            MaterialAsset { repeat: Some(70_000.0), ..Default::default() },
             MaterialAsset { color: Some("red".into()), ..Default::default() },
             MaterialAsset {
                 shading: Some(crate::shading::Shading { ior: 0.5, ..Default::default() }),
@@ -2153,7 +2153,7 @@ mod tests {
         }
 
         // Out-of-range / non-finite maxDisplacementMeters rejected on both Master & Instance.
-        for bad_d in [-0.01, -10.0, 64.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for bad_d in [-0.01, -10.0, 1000.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut bad_m = crate::fixtures::example();
             bad_m.materials.insert(
                 "bad_d".into(),

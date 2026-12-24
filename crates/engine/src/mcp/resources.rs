@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 pub const SCHEME: &str = "psychoengine://";
 const PAGE: usize = 100;
 /// Largest artifact returned inline. Larger ones are read in slices by tool.
-const ARTIFACT_LIMIT: usize = 4 * 1024 * 1024;
+const ARTIFACT_LIMIT: usize = 64 * 1024 * 1024;
 const SLICE: u32 = 262144;
 const NOT_FOUND: i32 = -32002;
 const INVALID: i32 = -32602;
@@ -201,7 +201,7 @@ fn artifact(client: &Client, uri: &str, mut args: Value) -> Outcome<Value> {
         offset = part["next"].as_u64();
         if offset.is_some() && (chunk.is_empty() || bytes.len() >= ARTIFACT_LIMIT) {
             return Err(Failure::invalid(
-                "artifact exceeds 4 MiB. Read it in slices with artifact.read offset and bytes",
+                "artifact exceeds 64 MiB. Read it in slices with artifact.read offset and bytes",
             ));
         }
     }
@@ -303,7 +303,7 @@ pub fn templates() -> Value {
         row("session/{session}/validation{?revision}","validation","Project validation","project.validate for a session. Needs the read grant.","application/json"),
         row("session/{session}/workspace","workspace","Workspace status","workspace.status for a session. Needs the read grant.","application/json"),
         row("session/{session}/script/{id}{?revision}","script","Script source","script.read for a session. Needs the read grant.","text/plain"),
-        row("session/{session}/artifact/{id}","artifact","Artifact","artifact.read for a session, up to 4 MiB. Needs the read grant.","application/octet-stream"),
+        row("session/{session}/artifact/{id}","artifact","Artifact","artifact.read for a session, up to 64 MiB. Needs the read grant.","application/octet-stream"),
         row("session/{session}/run/{run}","run","Run state","run.inspect for a live run. Needs the execute grant.","application/json"),
     ]})
 }

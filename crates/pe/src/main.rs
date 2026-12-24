@@ -206,11 +206,25 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let sid=sess.text("session")?.to_string();
             let rev=sess.text("revision")?.to_string();
             let build_job=client.call("build.create",json!({"session":sid,"revision":rev,"requestKey":format!("{key_base}-build")}))?;
+            const PLAY_BUILD_TIMEOUT_MS:u64=3_600_000;
             let build_id=if let Some(b)=build_job.opt("build"){
                 b.to_string()
             }else{
                 let job=build_job.text("id")?.to_string();
-                let waited=client.call("job.wait",json!({"session":sid,"job":job,"timeoutMs":120000}))?;
+                let deadline=std::time::Instant::now()+std::time::Duration::from_millis(PLAY_BUILD_TIMEOUT_MS);
+                let waited=loop{
+                    let remaining=deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                    let slice=remaining.clamp(1,PLAY_BUILD_TIMEOUT_MS);
+                    let status=client.call("job.wait",json!({"session":sid,"job":job,"timeoutMs":slice}))?;
+                    match status.opt("state"){
+                        Some("queued"|"running"|"interrupted") if std::time::Instant::now()<deadline=>continue,
+                        _=>break status,
+                    }
+                };
+                if waited.opt("state")==Some("failed"){
+                    bail!("build failed: {}",waited["error"]);
+                }
+                ensure!(waited.opt("state")==Some("succeeded"),"build job {} did not finish within {} ms (state: {})",job,PLAY_BUILD_TIMEOUT_MS,waited.opt("state").unwrap_or("unknown"));
                 waited["result"].text("build")?.to_string()
             };
             let mut open_args=json!({

@@ -31,7 +31,7 @@ const settingsKey='arcade.preferences.1'
 const prefs={...defaults,keys:{}}
 const savedPrefs=storage.read(settingsKey)
 for(const [k,v] of Object.entries(defaults))if(typeof savedPrefs?.[k]===typeof v)prefs[k]=savedPrefs[k]
-const profile=()=>['standard','compact','mobile'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
+const profile=()=>['mobile','compact','standard','high','ultra'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
   innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
 // Mobile shares Compact's content, frame rate and display size, renders
 // fewer internal pixels and leaves out the lens passes.
@@ -279,7 +279,7 @@ function showSlots(){
 async function openFile(file){
   if(!file)return
   try{
-    if(file.size>16*1024*1024)throw Error('Choose a recording smaller than 16 MiB.')
+    if(file.size>128*1024*1024)throw Error('Choose a recording smaller than 128 MiB.')
     const record=await file.text(),{ticks}=parseRecord(record)
     records.set('imported',{record,ticks,date:Date.now(),slot:'imported'})
     showSlots()
@@ -569,7 +569,7 @@ function configure(data){
 function resize(){
   const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1)
   const compact=reduced()
-  const ratio=Math.min(devicePixelRatio,(compact?1280:8192)/Math.max(w,h),(compact?720:8192)/Math.min(w,h))
+  const ratio=Math.min(devicePixelRatio,(compact?1280:16384)/Math.max(w,h),(compact?720:16384)/Math.min(w,h))
   width=Math.max(1,Math.round(w*ratio));height=Math.max(1,Math.round(h*ratio))
   scale=quality==='mobile'?.7:compact?.74:.84
   display?.resize(w,h,compact)

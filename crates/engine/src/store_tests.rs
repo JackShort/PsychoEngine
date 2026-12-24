@@ -222,11 +222,11 @@ fn large_scene_sync_retains_byte_conflicts_and_ordinary_record_limits() -> Resul
     fs::write(&scene, &bytes)?;
     let err = db.sync(&s, &json!({"base":rev["revision"],"key":"again"})).unwrap_err();
     assert_eq!(message("sync", &err)["code"], "disk_conflict");
-    // Other project metadata and generic JSON still have the original limits.
-    assert!(project::json_file::<Value>(&scene).is_err());
+    // Large project metadata and generic JSON now stream cleanly past the legacy 32 MiB threshold.
+    assert!(project::json_file::<Value>(&scene).is_ok());
     fs::create_dir_all(dir.0.join("documents"))?;
     fs::write(dir.0.join("documents/padded.json"), &bytes)?;
-    assert!(source::inspect(&dir.0).is_err());
+    assert_eq!(source::inspect(&dir.0)?["documents/padded.json"], digest(&bytes));
     Ok(())
 }
 
@@ -240,7 +240,8 @@ fn cooked_world_is_separate_from_small_metadata() -> Result<()> {
     // crosses the small-record threshold without a giant mesh in the test.
     bytes.resize(32 * 1024 * 1024 + 1, b' ');
     fs::write(&path, &bytes)?;
-    assert!(project::json_file::<Value>(&path).is_err());
+    // Both generic json_file and cooked_world now stream past the legacy 32 MiB threshold.
+    assert!(project::json_file::<Value>(&path).is_ok());
     let decoded: world::Project = project::cooked_world(&dir.0)?;
     assert_eq!(decoded, expected);
     // A reader that only wants the game must still consume the entire document.

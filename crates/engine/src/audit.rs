@@ -13,7 +13,7 @@ use world::{
     physics::{Physics, PhysicsQuery, QueryFilter, Shape},
 };
 
-const MAX_ITEMS: usize = 64;
+const MAX_ITEMS: usize = 1024;
 const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 pub fn example(op: &str, a: &mut Value) {
@@ -53,10 +53,10 @@ pub fn schema(op: &str, input: &mut Value) {
             props["overlapTolerance"]["description"] =
                 json!("Minimum collider penetration depth in metres to report as an overlap (default 0.005).");
             props["clearance"]["description"] = json!(
-                "Up to 64 sweep checks: {name?, id?, shape?, from?:[x,y,z], to?:[x,y,z], displacement?:[x,y,z], rotation?:[x,y,z,w], ignore?, terrain?:boolean, sensors?:boolean}."
+                "Up to 1024 sweep checks: {name?, id?, shape?, from?:[x,y,z], to?:[x,y,z], displacement?:[x,y,z], rotation?:[x,y,z,w], ignore?, terrain?:boolean, sensors?:boolean}."
             );
             props["sightlines"]["description"] = json!(
-                "Up to 64 line-of-sight checks: {name?, from: string|[x,y,z], to: string|[x,y,z], eyeHeight?:number, targetHeight?:number, ignore?:string|string[], terrain?:boolean, sensors?:boolean}."
+                "Up to 1024 line-of-sight checks: {name?, from: string|[x,y,z], to: string|[x,y,z], eyeHeight?:number, targetHeight?:number, ignore?:string|string[], terrain?:boolean, sensors?:boolean}."
             );
             props["reachability"]["description"] = json!(
                 "Navigation reachability batch: {from: string|[x,y,z], targets: (string|[x,y,z])[], profile?:string, budget?:integer}."
@@ -67,7 +67,7 @@ pub fn schema(op: &str, input: &mut Value) {
             props["target"]["description"] =
                 json!("Optional target entity ID or [x,y,z] point to probe for line-of-sight occlusion.");
             props["targets"]["description"] =
-                json!("Optional list of up to 16 target entity IDs or [x,y,z] points to probe for line-of-sight occlusion.");
+                json!("Optional list of up to 256 target entity IDs or [x,y,z] points to probe for line-of-sight occlusion.");
             props["history"]["description"] =
                 json!("Maximum number of recent NPC decision traces to include (0..16, default 4).");
         }
@@ -94,8 +94,8 @@ fn parse_point_ref(
         let pt: [f32; 3] =
             serde_json::from_value(value.clone()).context("expected entity ID or [x,y,z] metres")?;
         ensure!(
-            pt.iter().all(|x| x.is_finite() && x.abs() <= 100_000.0),
-            "coordinate outside ±100 km"
+            pt.iter().all(|x| x.is_finite()),
+            "coordinate must be finite"
         );
         Ok((pt, None))
     }
@@ -121,8 +121,8 @@ fn foot_position(
         let pt: [f32; 3] =
             serde_json::from_value(value.clone()).context("expected entity ID or [x,y,z] metres")?;
         ensure!(
-            pt.iter().all(|x| x.is_finite() && x.abs() <= 100_000.0),
-            "coordinate outside ±100 km"
+            pt.iter().all(|x| x.is_finite()),
+            "coordinate must be finite"
         );
         Ok((pt, None))
     }
@@ -137,10 +137,9 @@ fn authored_positions(p: &Project) -> Result<BTreeMap<String, [f32; 3]>> {
         let tr = &e.components.transform;
         let mut pos = glam::Vec3::from_array(tr.translation);
         let mut cur = *e;
-        let mut depth = 0;
+        let mut visited = BTreeSet::from([id]);
         while let Some(parent) = cur.parent.as_deref() {
-            depth += 1;
-            ensure!(depth <= 32, "entity hierarchy depth above 32");
+            ensure!(visited.insert(parent), "entity hierarchy cycle at {parent}");
             cur = *map
                 .get(parent)
                 .with_context(|| format!("missing parent {parent}"))?;
@@ -390,7 +389,10 @@ fn check_clearance(
             }
         }
         let filter = QueryFilter {
-            limit: (ignored.len() + 8).min(64),
+            limit: ignored
+                .len()
+                .saturating_add(8)
+                .min(physics.max_bodies().saturating_add(1)),
             ignore: if ignored.len() == 1 {
                 ignored.iter().next().cloned()
             } else {
@@ -477,7 +479,10 @@ fn ray_sightline(
     }
     let dir = (delta / dist).as_vec3().to_array();
     let filter = QueryFilter {
-        limit: (ignored.len() + 2).min(64),
+        limit: ignored
+            .len()
+            .saturating_add(2)
+            .min(physics.max_bodies().saturating_add(1)),
         ignore: None,
         sensors,
         terrain: use_terrain,
@@ -1317,7 +1322,7 @@ pub fn play_why(game: &Arcade, stage: &Stage, tick: u32, a: &Value) -> Result<Va
         probe_targets.push(t.clone());
     }
     if let Some(arr) = a.get("targets").and_then(Value::as_array) {
-        ensure!(arr.len() <= 16, "at most 16 targets per play.why request");
+        ensure!(arr.len() <= 256, "at most 256 targets per play.why request");
         probe_targets.extend(arr.iter().cloned());
     }
     let mut target_probes = Vec::<Value>::new();

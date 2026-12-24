@@ -90,7 +90,7 @@ pub fn once(db:&Connection,actor:&str,op:&str,a:&Value,work:impl FnOnce(&Connect
     let mut result=work(&tx)?;let ts=now();
     let uid=token(&tx,"op")?;
     result["receipt"]=json!({"id":uid,"key":key,"created":ts,"retainUntil":ts+86400});
-    let text=serde_json::to_string(&result)?;ensure!(text.len()<=4*1024*1024,"receipt over limit");
+    let text=serde_json::to_string(&result)?;ensure!(text.len()<=64*1024*1024,"receipt over limit");
     tx.execute("insert into receipts values(?,?,?,?,?,?)",params![actor,op,key,hash,text,ts])?;
     tx.commit()?;Ok(result)
 }

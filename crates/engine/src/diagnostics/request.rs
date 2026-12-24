@@ -14,10 +14,9 @@ fn camera(cam: &Value) -> Result<()> {
             "eye" | "target" | "sun" => {
                 let [x, y, z]: [f32; 3] = serde_json::from_value(v.clone())
                     .with_context(|| format!("camera.{k} requires [x,y,z]"))?;
-                let limit = if k == "sun" { 10000. } else { 200000. };
                 ensure!(
-                    [x, y, z].iter().all(|x| x.abs() <= limit),
-                    "camera.{k} coordinates exceed {limit}"
+                    [x, y, z].iter().all(|c| c.is_finite()),
+                    "camera.{k} coordinates must be finite"
                 );
                 ensure!(
                     k != "sun" || x * x + y * y + z * z > 1e-8,
@@ -48,7 +47,7 @@ fn camera(cam: &Value) -> Result<()> {
                 ensure!(cam.int(k, 0)? <= limit, "camera.{k} must be 0–{limit}")
             }
             "shadowCacheMiB" => {
-                ensure!(cam.int(k, 0)? <= 2048, "camera.shadowCacheMiB must be 0–2048")
+                ensure!(cam.int(k, 0)? <= 32768, "camera.shadowCacheMiB must be 0–32768")
             }
             "lights" => {
                 let lights = v.as_array().context("camera.lights must be an array")?;
@@ -66,10 +65,10 @@ fn camera(cam: &Value) -> Result<()> {
                     let c: [f32; 4] = serde_json::from_value(light["color_watts"].clone())
                         .context("use color_watts [r,g,b,watts]")?;
                     ensure!(
-                        p[3] > 0.
-                            && p.iter().all(|x| x.abs() <= 10000.)
-                            && c.iter().all(|x| (0.0..=100000.).contains(x)),
-                        "positive light radius, bounded coordinates and nonnegative RGB and intensity required"
+                        p.iter().all(|x| x.is_finite())
+                            && p[3] > 0.
+                            && c.iter().all(|x| x.is_finite() && (0.0..=1.0e9).contains(x)),
+                        "positive finite light radius, finite coordinates and nonnegative RGB and intensity up to 1e9 required"
                     )
                 }
             }
@@ -118,14 +117,16 @@ fn validate(a: &mut Value) -> Result<()> {
         finite(v, "minimum", 0., 1.)?;
     }
     if let Some(v) = a.get("groundY") {
-        finite(v, "groundY", -10000., 10000.)?;
+        v.as_f64()
+            .filter(|n| n.is_finite())
+            .context("groundY requires a finite number")?;
     }
     if let Some(v) = a.get("depthRange") {
         let [near, far]: [f32; 2] = serde_json::from_value(v.clone())
             .context("depthRange requires [near,far] in metres")?;
         ensure!(
-            near >= 0.001 && far <= 10000. && near < far,
-            "choose a positive, increasing depthRange up to 10,000 metres"
+            near.is_finite() && far.is_finite() && near >= 0.001 && near < far,
+            "choose a positive, increasing finite depthRange"
         );
     }
     if let Some(v) = a.get("camera") {
@@ -145,7 +146,7 @@ fn validate(a: &mut Value) -> Result<()> {
         (64..=MAX_DIM).contains(&w) && (64..=MAX_DIM).contains(&h),
         "diagnostic dimensions must be 64–{MAX_DIM} pixels"
     );
-    ensure!((1..=120).contains(&warmup), "warmup must be 1–120 frames");
+    ensure!((1..=600).contains(&warmup), "warmup must be 1–600 frames");
     let passes = a.get("passes").cloned().unwrap_or_else(|| {
         json!([
             "color", "ids", "depth", "normals", "albedo", "material", "cost"
@@ -287,11 +288,11 @@ pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -
         );
         let tick = a.int("tick", record.ticks)?;
         ensure!(
-            tick <= record.ticks && record.ticks <= world::MAX_TICKS,
+            tick <= record.ticks && record.ticks <= world::MAX_PLAY_TICKS,
             "requested tick exceeds recording horizon"
         );
         ensure!(
-            record.inputs.len() <= world::MAX_TICKS as usize + 1024,
+            record.inputs.len() <= (world::MAX_PLAY_TICKS as usize).saturating_add(1024),
             "recording exceeds input limits"
         );
         a["tick"] = json!(tick);
@@ -415,17 +416,39 @@ mod tests {
         let err = validate(&mut json!({"camera":{"lights":too_many_lights}}))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("at most 1024 local lights"), "{err}");
+        assert!(err.contains(&format!("at most {MAX_LOCAL_LIGHTS} local lights")), "{err}");
 
-        // Viewport dimensions above 2048 up to 8192 validate when within the readback budget.
-        for (w, h) in [(2560, 1440), (4096, 1024), (8192, 512), (512, 8192)] {
+        // Viewport dimensions up to 16384 validate when within the readback budget.
+        for (w, h) in [(2560, 1440), (4096, 1024), (8192, 512), (16384, 512), (512, 16384)] {
             validate(&mut json!({"passes":["ids","depth"],"width":w,"height":h})).unwrap();
         }
-        for (w, h) in [(8193, 64), (64, 8193)] {
+        for (w, h) in [(16385, 64), (64, 16385)] {
             let err = validate(&mut json!({"passes":["ids"],"width":w,"height":h}))
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("64–8192"), "{w}x{h}: {err}");
+            assert!(err.contains("64–16384"), "{w}x{h}: {err}");
+        }
+
+        // Open-world coordinates, high watts, 32 GiB shadow cache and 600-frame warmup validate.
+        validate(&mut json!({
+            "warmup": 600,
+            "groundY": 50000.0,
+            "depthRange": [0.1, 500000.0],
+            "camera": {
+                "eye": [500000.0, 1000.0, -500000.0],
+                "target": [500000.0, 0.0, -500100.0],
+                "sun": [50000.0, 50000.0, 0.0],
+                "shadowCacheMiB": 32768,
+                "lights": [{"pos_radius": [500000.0, 50.0, -500000.0, 50000.0], "color_watts": [1.0, 1.0, 1.0, 1.0e8]}]
+            }
+        }))
+        .unwrap();
+        for mut bad in [
+            json!({"warmup": 601}),
+            json!({"camera": {"shadowCacheMiB": 32769}}),
+            json!({"camera": {"lights": [{"pos_radius": [0, 0, 0, 1], "color_watts": [1, 1, 1, 1.0e10]}]}}),
+        ] {
+            assert!(validate(&mut bad).is_err(), "{bad}");
         }
     }
 }

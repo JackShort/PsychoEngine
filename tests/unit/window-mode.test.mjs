@@ -231,3 +231,51 @@ test('sound turned on by a game waits for a gesture and a visible page',()=>{
   ctx.audio.ctx={state:'running'}
   assert.equal(set({volume:.5}),'settings')
 })
+
+test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip planes, and high-res WebXR',()=>{
+  for(const tier of ['mobile','compact','standard','high','ultra']){
+    const ctx={
+      localStorage:{getItem:k=>k==='game.renderer.profile'?tier:null,setItem(){}},
+      phone:()=>false,innerWidth:3840,innerHeight:2160,devicePixelRatio:1,navigator:{hardwareConcurrency:8},
+      sceneSize,outputPreference,ANTI_ALIASING_MODES,Resolution,currentFrame:()=>0,stereo:null,
+      settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
+      sample:(items,msg)=>items.push(msg),errors:[],speed:1,camera:null,baseCamera:null,cameras:{},cut:false
+    }
+    const api=vm.runInNewContext([
+      block('function preference(','const resolution='),
+      block('const resolution=new Resolution','const shadowKey='),
+      block('function size()','// Drop device state'),
+      block('function command(','function pollDevices('),
+      block('function headsetShape(','function settleStereo('),
+      `let view=size()
+      renderFeatures={spatial:true,antiAliasing:true}
+      ;({profile,view,headsetShape,set:(name,data)=>command({kind:'platform',name,data}),
+        get speed(){return speed},get camera(){return camera}})`
+    ].join('\n'),ctx)
+    assert.equal(api.profile,tier)
+    const low=tier==='compact'||tier==='mobile'
+    assert.deepEqual([api.view.resolveWidth,api.view.resolveHeight],low?[1280,720]:[3840,2160],tier)
+    // WebXR stereo budget: 16e6 for standard/high/ultra (Vision Pro / Quest 3 / PCVR), 1.3e6 for compact/mobile.
+    const vr=api.headsetShape([4128,2208])
+    assert.deepEqual([vr.width,vr.height],[4128,2208])
+    if(low)assert(vr.resolveWidth*vr.resolveHeight<=1.35e6)
+    else assert.deepEqual([vr.resolveWidth,vr.resolveHeight],[4128,2208],tier+' Quest 3 stereo unblurred')
+    const vp=api.headsetShape([7320,3200])
+    assert.deepEqual([vp.width,vp.height],[7320,3200])
+    if(!low)assert(vp.resolveWidth*vp.resolveHeight>=15.5e6,tier+' Vision Pro uses 16e6 pixel budget')
+    // Lifted playback speed up to 16x.
+    api.set('speed',{rate:16})
+    assert.equal(api.speed,16)
+    api.set('speed',{rate:32})
+    assert.equal(api.speed,16)
+    // Reverse-Z clip planes: near >= 0.001, far <= 1e7, far >= near * 1.0001 (no 10000 or 100000*near cap).
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.001,farMeters:1e7}})
+    assert.equal(api.camera.nearMeters,0.001)
+    assert.equal(api.camera.farMeters,1e7)
+    assert.equal(ctx.errors.length,0)
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.0005,farMeters:100}})
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.01,farMeters:1.1e7}})
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:1,farMeters:1}})
+    assert.equal(ctx.errors.length,3)
+  }
+})

@@ -577,17 +577,17 @@ fn clip_frames(a: &Value, fps: u32) -> Result<u32> {
         ensure!(a.get("frames").is_none(), "choose frames or duration");
         let seconds = duration
             .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 60.0)
-            .context("duration must be a number of seconds in (0, 60]")?;
-        let frames = (seconds * f64::from(fps)).round() as u32;
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 36_000.0)
+            .context("duration must be a number of seconds in (0, 36000]")?;
+        let frames = (seconds * f64::from(fps)).round() as u64;
         ensure!(
-            (2..=600).contains(&frames),
-            "duration must span 2..600 frames at the chosen fps"
+            (2..=36_000).contains(&frames),
+            "duration must span 2..36000 frames at the chosen fps"
         );
-        return Ok(frames);
+        return Ok(frames as u32);
     }
     let frames = a.int("frames", 1)?;
-    ensure!((1..=600).contains(&frames), "frames must be 1..600");
+    ensure!((1..=36_000).contains(&frames), "frames must be 1..36000");
     Ok(frames)
 }
 
@@ -640,13 +640,13 @@ pub fn release(db: &Db, s: &Session) {
     }
 }
 
-/// Maximum still/clip dimension per axis (matches WebGPU max 2D texture dimension).
-const MAX_PREVIEW_DIM: u32 = 8192;
-/// Maximum total clip pixels (`width * height * frames`): covers up to 600 frames
-/// at 4K (3840×2160) or 150 frames at 8K UHD (7680×4320).
-const MAX_CLIP_PIXELS: u64 = 5_000_000_000;
+/// Maximum still/clip dimension per axis (16K 2D texture dimension).
+const MAX_PREVIEW_DIM: u32 = 16384;
+/// Maximum total clip pixels (`width * height * frames`): covers up to 36,000 frames
+/// at 4K UHD (3840×2160) or 9,000 frames at 8K UHD (7680×4320).
+const MAX_CLIP_PIXELS: u64 = 300_000_000_000;
 /// Maximum combined still/contact-sheet pixels (`width * height * views`): covers
-/// a full 8192×8192 still, two 8K UHD views, or eight 4K UHD views.
+/// a full 16384×16384 still, eight 8K UHD views, or thirty-two 4K UHD views.
 const MAX_STILL_PIXELS: u64 = (MAX_PREVIEW_DIM as u64) * (MAX_PREVIEW_DIM as u64);
 
 struct Settings {
@@ -685,8 +685,8 @@ impl Settings {
         let warmup = a.int("warmup", if sweep { 1 } else { 16 })?;
         let fps = a.int("fps", 24)?;
         ensure!(
-            warmup <= 96 && (1..=60).contains(&fps),
-            "warmup 0..96, fps 1..60"
+            warmup <= 600 && (1..=240).contains(&fps),
+            "warmup 0..600, fps 1..240"
         );
         let frames = clip_frames(a, fps)?;
         let audio = match a.get("audio") {
@@ -736,14 +736,17 @@ impl Settings {
             );
         }
         let audio_samples = (u64::from(frames) * 48000 + u64::from(fps) / 2) / u64::from(fps);
+        let end_tick = u64::from(tick).saturating_add(
+            (u64::from(frames - 1) * 60 + u64::from(fps) / 2) / u64::from(fps),
+        );
         ensure!(
-            tick.saturating_add(((frames - 1) * 60 + fps / 2) / fps) <= world::MAX_TICKS as u32
+            end_tick <= u64::from(world::MAX_PLAY_TICKS)
                 && u64::from(w) * u64::from(h) * u64::from(frames) <= MAX_CLIP_PIXELS,
             "preview tick or clip pixel budget exceeded"
         );
         if let Some(rec) = a.get("recording") {
             ensure!(
-                rec.int("ticks", 0)? >= tick + ((frames - 1) * 60 + fps / 2) / fps,
+                u64::from(rec.int("ticks", 0)?) >= end_tick,
                 "requested clip exceeds recording"
             );
         }
@@ -993,7 +996,7 @@ fn produce_with(
         let rows = meta["tiles"]
             .as_array_mut()
             .context("missing sample frames")?;
-        ensure!(rows.len() <= 36, "too many sample frames");
+        ensure!(rows.len() <= 256, "too many sample frames");
         for (i, row) in rows.iter_mut().enumerate() {
             let data = fs::read(scratch.0.join(format!("tile-{i}.png")))?;
             ensure!(
@@ -1126,10 +1129,13 @@ mod tests {
     fn clip_frames_and_passes_validate_cleanly() {
         assert_eq!(clip_frames(&json!({}), 24).unwrap(), 1);
         assert_eq!(clip_frames(&json!({"frames": 48}), 24).unwrap(), 48);
+        assert_eq!(clip_frames(&json!({"frames": 36_000}), 60).unwrap(), 36_000);
         assert_eq!(clip_frames(&json!({"duration": 2.0}), 24).unwrap(), 48);
+        assert_eq!(clip_frames(&json!({"duration": 61.0}), 24).unwrap(), 1464);
         assert!(clip_frames(&json!({"frames": 10, "duration": 1.0}), 24).is_err());
+        assert!(clip_frames(&json!({"frames": 36_001}), 60).is_err());
         assert!(clip_frames(&json!({"duration": 0.0}), 24).is_err());
-        assert!(clip_frames(&json!({"duration": 61.0}), 24).is_err());
+        assert!(clip_frames(&json!({"duration": 1501.0}), 24).is_err());
         assert!(clip_frames(&json!({"duration": 0.01}), 24).is_err());
         assert_eq!(pass_code("beauty").unwrap(), ("beauty", 0));
         assert_eq!(pass_code("normals").unwrap(), ("normals", 5));
@@ -1141,8 +1147,8 @@ mod tests {
 
     #[test]
     fn preview_settings_accept_4k_and_8k_stills_and_clips() {
-        // 4K, 8K UHD, and 8192x8192 stills succeed.
-        for [w, h] in [[3840, 2160], [7680, 4320], [8192, 8192]] {
+        // 4K, 8K UHD, 8192x8192, and 16384x16384 stills succeed.
+        for [w, h] in [[3840, 2160], [7680, 4320], [8192, 8192], [16384, 16384]] {
             let s = Settings::read("render.capture", &json!({"resolution": [w, h]})).unwrap();
             assert_eq!(s.size, [w, h]);
         }
@@ -1154,10 +1160,10 @@ mod tests {
         )
         .unwrap();
 
-        // 4K 600-frame clip and 8K UHD 120-frame clip fit cleanly in MAX_CLIP_PIXELS.
+        // 4K 36,000-frame clip at 240 fps with 600-frame warmup and 8K UHD 120-frame clip fit cleanly.
         Settings::read(
             "render.capture",
-            &json!({"resolution": [3840, 2160], "frames": 600, "fps": 24}),
+            &json!({"resolution": [3840, 2160], "frames": 36_000, "fps": 240, "warmup": 600}),
         )
         .unwrap();
         Settings::read(
@@ -1166,13 +1172,13 @@ mod tests {
         )
         .unwrap();
 
-        // Dimensions beyond 8192, clip pixel budget overflow, and oversized contact sheet fail.
+        // Dimensions beyond 16384, clip pixel budget overflow, and oversized contact sheet fail.
         for bad in [
-            json!({"resolution": [8193, 2160]}),
-            json!({"resolution": [3840, 8193]}),
+            json!({"resolution": [16385, 2160]}),
+            json!({"resolution": [3840, 16385]}),
             json!({"resolution": [63, 720]}),
-            json!({"resolution": [8192, 8192], "frames": 100, "fps": 24}),
-            json!({"resolution": [8192, 8192], "views": [null, null]}),
+            json!({"resolution": [16384, 16384], "frames": 2000, "fps": 24}),
+            json!({"resolution": [16384, 16384], "views": [null, null]}),
         ] {
             assert!(Settings::read("render.capture", &bad).is_err(), "{bad}");
         }

@@ -23,6 +23,7 @@ const requests=(...pages)=>new Uint32Array(pages.flat())
 test('fetches two pages at once, decodes one and serves only masked tiles',async()=>{
   const net=control(),dec=control()
   const v=new VirtualPages({fetch:net.call,decode:dec.call})
+  assert.equal(v.limit,128*1024*1024)
   const want=requests(page(3,0,2,1,0b1100),page(3,1,1,0,1<<9),page(3,2,0,0,1<<6))
   v.pump(want,1)
   assert.deepEqual(net.calls.map(c=>c.args[0]),['materials/3-v0-2-1.mat','materials/3-v1-1-0.mat'])

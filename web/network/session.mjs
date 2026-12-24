@@ -121,14 +121,13 @@ function destroy(){
 function size(){
   const box=el('platform')
   const w=Math.max(64,box.clientWidth),h=Math.max(64,box.clientHeight)
-  const ratio=Math.min(devicePixelRatio||1,2,8192/w,8192/h)
-  const scene=Math.min(ratio,1280/w,960/h)
+  const ratio=Math.min(devicePixelRatio||1,2,16384/w,16384/h)
+  const width=Math.max(64,Math.round(w*ratio)),height=Math.max(64,Math.round(h*ratio))
   const css=getComputedStyle(box)
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   viewport={...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}
   resize=false
-  return {width:Math.max(64,Math.round(w*ratio)),height:Math.max(64,Math.round(h*ratio)),
-    resolveWidth:Math.max(64,Math.round(w*scene)),resolveHeight:Math.max(64,Math.round(h*scene)),scale:.8}
+  return {width,height,resolveWidth:width,resolveHeight:height,scale:1}
 }
 function clockLabel(){
   if(view?.loading)return 'Loading scene'
@@ -418,7 +417,7 @@ function viewModel(mode){
     confirmed:peer.tick,serverTick:peer.serverTick,slot:peer.slot,events:effects.recent}
   return {phase:mode,cursor:controls.cursor,title:description.name,description:description.description,
     cameras:description.cameras,view:camera,network:net,
-    display:{profile:'compact',scale:.8,frameLimit:30,targetHz:30},settings:effects.settings,
+    display:{profile:'compact',scale:1,frameLimit:'auto',targetHz:60},settings:effects.settings,
     hasSave:false,persistence:{mode:'network'},caption:'',
     touch:navigator.maxTouchPoints>0}
 }
@@ -456,7 +455,6 @@ async function enterSeat(){
 }
 function frame(now){
   if(phase!=='playing')return
-  if(now-lastFrame<30){animation=requestAnimationFrame(frame);return}
   try{
     const frameDt=lastFrame>0?Math.min(0.1,(now-lastFrame)/1000):1/60
     if(peer.mode==='projected')peer.stepPrediction(frameDt)

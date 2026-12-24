@@ -131,10 +131,10 @@ fn valid_trigger(e: &Value) -> bool {
         && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= REACH))))
         && (e["bus"].is_null() || bus_index(&e["bus"]).is_some())
         && (e["id"].is_null() || e["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_control())))
-        && (e["velocity"].is_null() || e["velocity"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 1000.))))
+        && (e["velocity"].is_null() || e["velocity"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 10_000.))))
         && in_range(&e["gain"], 0., 3.)
         && in_range(&e["pitch"], 0.22, 4.)
-        && in_range(&e["range"], 0.1, 10000.)
+        && in_range(&e["range"], 0.1, 1_000_000.)
         && (e["priority"].is_null() || whole(&e["priority"]).is_some_and(|p| p <= 5))
 }
 
@@ -215,9 +215,13 @@ impl Graphs {
             occlusion: (e.stream.as_ref().is_some_and(|s| s.wide()) || tied).then_some(config),
         }
     }
-    /// Switch to deterministic offline sample-accurate timing (zero real-time lead).
-    pub fn set_offline(&mut self) {
+    /// Switch to deterministic offline sample-accurate timing (zero real-time lead)
+    /// and raise the stream queue capacity for long offline mixes.
+    pub fn set_offline(&mut self, e: &mut Engine) {
         self.lead = 0;
+        if let Some(stream) = &mut e.stream {
+            stream.offline = true;
+        }
     }
     /// Schedule a listener update at an exact 48 kHz sample in offline mode.
     pub fn listener_offline(&mut self, e: &mut Engine, camera: Option<&Value>, sample: u64) {
@@ -473,7 +477,7 @@ impl Graphs {
             if self.ids.contains(key) {
                 return self.drop_cue(m, cue, "duplicate", tick, true, None);
             }
-            if self.ids.len() >= 768 {
+            if self.ids.len() >= m.seen_limit() {
                 self.ids.pop_front();
             }
             self.ids.push_back(key.clone());
@@ -507,7 +511,8 @@ impl Graphs {
             self.submit(e, Some(cue), sent, t, elapsed.filter(|_| !placed));
             let named = event["voice"].as_str();
             if let Some(name) = named.or(instance.as_deref()) {
-                if self.starts.len() >= 512 {
+                let starts_limit = m.active_limit().max(4096);
+                if self.starts.len() >= starts_limit {
                     self.starts.pop_front();
                 }
                 self.starts.retain(|(k, ..)| k != name);
@@ -537,7 +542,7 @@ impl Graphs {
         let gain = clamp(number("gain", 1.) * def["gain"].as_f64().unwrap_or(1.), 0., 3.) * self.bus_gain(bus);
         let pitch = clamp(number("pitch", 1.) * def["pitch"].as_f64().unwrap_or(1.), 0.22, 4.);
         let priority = clamp(number("priority", def["priority"].as_f64().unwrap_or(1.)), 0., 5.);
-        let range = clamp(number("range", def["range"].as_f64().unwrap_or(20.)), 0.1, 10000.);
+        let range = clamp(number("range", def["range"].as_f64().unwrap_or(20.)), 0.1, 1_000_000.);
         let t = self.time(event, now, when);
         if !self.reserve_with(m, e, priority, t, cue) {
             return self.drop_cue(m, cue, "voiceLimit", tick, true, None);
@@ -716,5 +721,18 @@ impl Graphs {
             "clips":self.clips.iter().map(|(id,(_,info))|{let mut row=info.clone();row["id"]=json!(id);row}).collect::<Vec<_>>(),
             "reverb":if self.room{json!({"zone":self.zone,"send":e.zone_send.value,"target":self.last_send,"impulseBytes":self.plan["impulseBytes"]})}else{Value::Null},
             "active":voices,"meters":null,"scope":"peak after device limiting","physicalOutput":"unmeasured"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_trigger_accepts_relaxed_doppler_velocity_and_audible_range() {
+        assert!(valid_trigger(&json!({"velocity": [5000.0, -2500.0, 10000.0], "range": 500_000.0})));
+        assert!(valid_trigger(&json!({"range": 1_000_000.0})));
+        assert!(!valid_trigger(&json!({"velocity": [10_001.0, 0.0, 0.0]})));
+        assert!(!valid_trigger(&json!({"range": 1_000_001.0})));
     }
 }

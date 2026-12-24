@@ -1,12 +1,12 @@
 // Optional host for the shipped local player. No globals or work on import.
-const profiles = ['compact', 'standard', 'mobile']
+const profiles = ['mobile', 'compact', 'standard', 'high', 'ultra']
 function profile(value) {
-  if (!profiles.includes(value)) throw new TypeError('Expected compact, standard or mobile quality')
+  if (!profiles.includes(value)) throw new TypeError('Expected mobile, compact, standard, high or ultra quality')
   return value
 }
 
 function playbackSpeed(value) {
-  if (!Number.isFinite(value) || value < 0 || value > 2) throw new RangeError('Expected speed in [0, 2]')
+  if (!Number.isFinite(value) || value < 0 || value > 16) throw new RangeError('Expected speed in [0, 16]')
   return value
 }
 
@@ -156,7 +156,8 @@ export function mount(container, options = {}) {
     } else manual = null
     const w = manual?.width ?? Math.max(1, container.clientWidth)
     const h = manual?.height ?? Math.max(1, container.clientHeight)
-    const ratio = Math.min(devicePixelRatio, (quality === 'standard' ? 8192 : 1366) / w, (quality === 'standard' ? 8192 : 1280) / h)
+    const low = quality === 'compact' || quality === 'mobile'
+    const ratio = Math.min(devicePixelRatio, (low ? 1366 : 16384) / w, (low ? 1280 : 16384) / h)
     size = {width: Math.max(1, Math.round(w * ratio)), height: Math.max(1, Math.round(h * ratio))}
     cut = true
     schedule()

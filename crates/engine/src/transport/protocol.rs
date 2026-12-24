@@ -18,9 +18,9 @@ use std::{
 /// Largest accepted request line, newline included.
 pub const REQUEST_LIMIT: u64 = crate::registry::MAX_INPUT as u64;
 /// Largest response line a client reads, newline included.
-pub const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+pub const RESPONSE_LIMIT: u64 = 128 * 1024 * 1024;
 /// Connections served at once. Further connections are dropped unanswered.
-pub const CONNECTIONS: usize = 16;
+pub const CONNECTIONS: usize = 128;
 /// Per-call read and write budget for a daemon worker.
 pub const SERVER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a client waits for the response line.
@@ -38,7 +38,7 @@ pub fn frame(input: &mut impl BufRead) -> Result<Option<Value>> {
         if !bytes.ends_with(b"\n") {
             input.skip_until(b'\n')?;
         }
-        anyhow::bail!("request exceeds 2 MiB")
+        anyhow::bail!("request exceeds 64 MiB")
     }
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
@@ -80,7 +80,7 @@ pub fn exchange<S: Read + Write>(stream: &mut S, request: &Value) -> Result<Valu
     );
     ensure!(
         line.ends_with(b"\n") || (line.len() as u64) < RESPONSE_LIMIT,
-        "response exceeds 8 MiB"
+        "response exceeds 128 MiB"
     );
     Ok(serde_json::from_slice(&line)?)
 }
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(silent.output, b"{\"id\":1}\n");
         let mut flood = Wire::new(vec![b'1'; RESPONSE_LIMIT as usize + 16]);
         let error = exchange(&mut flood, &json!({"id":1})).unwrap_err();
-        assert!(error.to_string().contains("exceeds 8 MiB"));
+        assert!(error.to_string().contains("exceeds 128 MiB"));
         let big = json!({"op":"scene.patch","args":{"ops":[{"op":"create","id":"ground","pad":"x".repeat(REQUEST_LIMIT as usize)}]}});
         let mut unused = Wire::new(vec![]);
         let error = exchange(&mut unused, &big).unwrap_err().to_string();

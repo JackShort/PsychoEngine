@@ -12,6 +12,10 @@ pub const MUSIC: usize = 0;
 pub const EFFECTS: usize = 2;
 /// The engine's sound graphs render at this rate.
 pub const SOURCE_RATE: f64 = 48000.;
+/// Maximum queued stream events in live playback.
+pub const LIVE_QUEUE_CAPACITY: usize = 65_536;
+/// Maximum queued stream events in deterministic offline rendering.
+pub const OFFLINE_QUEUE_CAPACITY: usize = 1_048_576;
 const QUANTUM: usize = 128;
 
 /// Decoded PCM, interleaved, at its own rate.
@@ -162,6 +166,8 @@ pub struct Stream {
     /// The bank's sample zero on the device clock, in source frames.
     pub origin: u64,
     pending: Vec<serde_json::Value>,
+    /// True during deterministic offline rendering (raises queue ceiling to `OFFLINE_QUEUE_CAPACITY`).
+    pub offline: bool,
     pub late: u64,
     pub error: Option<String>,
 }
@@ -176,6 +182,7 @@ impl Stream {
             cursor: 0,
             origin: 0,
             pending: vec![],
+            offline: false,
             late: 0,
             error: None,
         }
@@ -209,9 +216,13 @@ impl Stream {
             }
         }
     }
+    /// Maximum pending rows accepted before reporting a stream queue overflow.
+    pub fn queue_capacity(&self) -> usize {
+        if self.offline { OFFLINE_QUEUE_CAPACITY } else { LIVE_QUEUE_CAPACITY }
+    }
     /// `sample` in each row is on the bank's 48 kHz clock.
     pub fn queue(&mut self, row: serde_json::Value) {
-        if self.pending.len() >= 4096 {
+        if self.pending.len() >= self.queue_capacity() {
             self.error = Some("Stream queue overflow".into());
         } else {
             self.pending.push(row);
@@ -581,5 +592,29 @@ impl Engine {
                 frame[1] = r;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stream_queue_capacities_lift_live_and_offline_limits() {
+        assert_eq!(LIVE_QUEUE_CAPACITY, 65_536);
+        assert_eq!(OFFLINE_QUEUE_CAPACITY, 1_048_576);
+        let bank = SoundBank::new(
+            r#"{"graphs":{"hum":{"continuous":true,"gain":0.1,"fade":0,"nodes":[{"id":"n","type":"noise","seed":1}]}}}"#,
+        )
+        .unwrap();
+        let mut stream = Stream::new(bank, SOURCE_RATE, false);
+        assert_eq!(stream.queue_capacity(), LIVE_QUEUE_CAPACITY);
+        for i in 0..8192u64 {
+            stream.queue(json!({"sample": i}));
+        }
+        assert!(stream.error.is_none(), "live stream must accept >4096 queued commands");
+        stream.offline = true;
+        assert_eq!(stream.queue_capacity(), OFFLINE_QUEUE_CAPACITY);
     }
 }

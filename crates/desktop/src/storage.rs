@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 512 * 1024 * 1024;
 
 /// Where this game keeps its files. `PSYCHOENGINE_PLAYER_DATA` or `--data`
 /// replaces the per-user location.

@@ -19,7 +19,7 @@ pub(crate) const NOTICES:&str="THIRD-PARTY-NOTICES.txt";
 /// thousand small files, and on Windows each one waits for the virus scanner.
 pub(crate) fn each<T:Sync,R:Send>(items:&[T],work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
     use std::sync::atomic::{AtomicUsize,Ordering};
-    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(8).min(items.len()/2);
+    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(items.len()/2);
     if threads<2{return items.iter().map(work).collect()}
     let next=AtomicUsize::new(0);
     let mut done=std::thread::scope(|scope|{

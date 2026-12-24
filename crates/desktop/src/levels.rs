@@ -48,8 +48,8 @@ struct Job {
 
 /// A level waits at most this long, in ms, for the pipelines that it opens with.
 const PIPELINES: f64 = 60_000.;
-/// Maximum verified prefetch cell package budget (512 MiB, matching `pack_wire::MAX_DIRECT`).
-const MAX_PREFETCH_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum verified prefetch cell package budget (2 GiB).
+const MAX_PREFETCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const FOUNDATION: [&str; 4] = [
     "scenery.json",
     "scenery/foundation.mesh",
@@ -160,7 +160,7 @@ impl Levels {
         unique.dedup();
         if index["version"] != 1
             || scenes.is_empty()
-            || scenes.len() > 32
+            || scenes.len() > world::levels::MAX_SCENES
             || folders.len() != scenes.len()
             || scenes.get(&initial).and_then(Value::as_str) != Some("")
             || unique.len() != folders.len()
@@ -576,13 +576,38 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_budget_accepts_packages_up_to_512_mib() {
+    fn level_index_accepts_more_than_32_scenes_up_to_world_limit() {
+        let (dir, bundle) = content("many-scenes");
+        let mut scenes = Map::new();
+        scenes.insert("start".into(), json!(""));
+        for i in 1..64usize {
+            scenes.insert(format!("scene_{i}"), json!(format!("levels/{i:020x}/")));
+        }
+        let index = json!({"version": 1, "initial": "start", "scenes": scenes});
+        let levels = Levels::new(index, &bundle).expect("64 scenes must be accepted");
+        assert_eq!(levels.store.scenes.len(), 64);
+
+        let mut too_many = Map::new();
+        too_many.insert("start".into(), json!(""));
+        for i in 1..=world::levels::MAX_SCENES {
+            too_many.insert(format!("scene_{i}"), json!(format!("levels/{i:020x}/")));
+        }
+        assert_eq!(too_many.len(), world::levels::MAX_SCENES + 1);
+        let over = json!({"version": 1, "initial": "start", "scenes": too_many});
+        assert!(Levels::new(over, &bundle).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prefetch_budget_accepts_packages_up_to_2_gib() {
         const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
         assert!(prefetch_budget_allows(Some(64 * MIB), 64 * MIB));
-        assert!(prefetch_budget_allows(Some(256 * MIB), 200 * MIB));
         assert!(prefetch_budget_allows(Some(512 * MIB), 512 * MIB));
-        assert!(!prefetch_budget_allows(Some(512 * MIB), 512 * MIB + 1));
-        assert!(!prefetch_budget_allows(Some(512 * MIB + 1), 64 * MIB));
+        assert!(prefetch_budget_allows(Some(GIB), 800 * MIB));
+        assert!(prefetch_budget_allows(Some(2 * GIB), 2 * GIB));
+        assert!(!prefetch_budget_allows(Some(2 * GIB), 2 * GIB + 1));
+        assert!(!prefetch_budget_allows(Some(2 * GIB + 1), 64 * MIB));
         assert!(!prefetch_budget_allows(Some(1023), 512));
         assert!(!prefetch_budget_allows(None, 1024));
     }

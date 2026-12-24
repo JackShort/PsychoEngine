@@ -443,7 +443,8 @@ fn prefab(p:&mut Project,op:&Value)->Result<Value>{
         }
         "prefab.pool"=>{
             let count=op.int("count",1)?;
-            ensure!((1..=512).contains(&count),"prefab pool capacity must be 1..512");
+            let max_entities=p.budgets().world.entities;
+            ensure!(count>=1&&(count as usize)<=max_entities,"prefab pool capacity must be 1..={max_entities}");
             ensure!(p.scene.prefabs.contains_key(key),"unknown prefab");
             ensure!(op.opt("parent").is_none(),"pooled actors must be roots");
             let prefix=op.opt("prefix").unwrap_or(key);
@@ -562,7 +563,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             ensure!(p.by_id(k).is_some(),"unknown entity {k}");
             let mut remove=BTreeSet::from([k.to_string()]);
             if op.flag("recursive"){
-                for _ in 0..32{
+                for _ in 0..p.scene.entities.len(){
                     let n=remove.len();
                     for e in &p.scene.entities{if e.parent.as_ref().is_some_and(|s|remove.contains(s)){remove.insert(e.id.clone());}}
                     if n==remove.len(){break}
@@ -586,7 +587,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             let k=op.text("entity")?;let new=id(op.text("id")?)?;
             let mut mapping=BTreeMap::from([(k.to_string(),new.to_string())]);
             if op.flag("recursive"){
-                for _ in 0..32{
+                for _ in 0..p.scene.entities.len(){
                     let n=mapping.len();
                     for e in &p.scene.entities{
                         if !mapping.contains_key(&e.id)&&e.parent.as_ref().is_some_and(|s|mapping.contains_key(s)){
@@ -704,7 +705,7 @@ pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
         return apply(p,&v)
     }
     let ops=args.get("ops").and_then(Value::as_array).context("expected ops array")?;
-    ensure!(!ops.is_empty()&&ops.len()<=8192,"provide 1..8192 operations");
+    ensure!(!ops.is_empty()&&ops.len()<=65_536,"provide 1..65536 operations");
     let mut reports=vec![];
     for (i,item) in ops.iter().enumerate(){
         match apply(p,item){
@@ -717,7 +718,7 @@ pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
 pub fn query(p:&Project,revision:&str,a:&Value)->Result<Value>{
     let mut rows=vec![];
     let fields:Vec<String>=a.get("fields").map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
-    ensure!(fields.len()<=32,"choose up to 32 fields");
+    ensure!(fields.len()<=256,"choose up to 256 fields");
     for e in &p.scene.entities{
         if a.opt("id").is_some_and(|id|e.id!=id)||a.opt("tag").is_some_and(|k|!e.tags.iter().any(|s|s==k)){continue}
         if a.opt("search").is_some_and(|k|!format!("{} {}",e.name,e.id).to_lowercase().contains(&k.to_lowercase())){continue}
@@ -801,9 +802,9 @@ mod tests{
         apply(&mut p,&json!({"op":"prefab.define","prefab":"node_a","tree":{"children":{"b":{"prefab":"node_b"}}}}))?;
         let err=apply(&mut p,&json!({"op":"prefab.define","prefab":"node_b","tree":{"children":{"a":{"prefab":"node_a"}}}})).unwrap_err();
         assert!(format!("{err:#}").contains("cycle"),"{err:#}");
-        // Depth > 8 is rejected.
+        // Depth > MAX_PREFAB_DEPTH (64) is rejected.
         let mut chain=json!({"components":{"Visual":{"kind":"box"}}});
-        for i in 0..9{chain=json!({"children":{format!("n{i}"):chain}});}
+        for i in 0..=world::MAX_PREFAB_DEPTH{chain=json!({"children":{format!("n{i}"):chain}});}
         let depth_err=apply(&mut p,&json!({"op":"prefab.define","prefab":"too_deep","tree":chain})).unwrap_err();
         assert!(format!("{depth_err:#}").contains("depth"),"{depth_err:#}");
         // Non-leaf non-unit scale is rejected.
@@ -930,6 +931,34 @@ mod tests{
             assert_eq!(p.by_id(&format!("{root}--right")).unwrap().parent.as_deref(),Some(root.as_str()));
         }
         assert!(p.validate().is_ok(), "{:?}", p.issues());
+        Ok(())
+    }
+    #[test]fn deep_hierarchy_duplicate_remove_and_large_prefab_pool_do_not_truncate()->Result<()>{
+        let mut p=crate::project::template("blank")?;
+        // Build a 40-level deep hierarchy (> old hardcoded 32-level cap).
+        let mut ops=Vec::new();
+        for i in 0..40{
+            let mut op=json!({"op":"create","id":format!("chain_{i}")});
+            if i>0{op["parent"]=json!(format!("chain_{}",i-1));}
+            ops.push(op);
+        }
+        patch(&mut p,"scene.patch",&json!({"ops":ops}))?;
+        let dup=apply(&mut p,&json!({"op":"duplicate","entity":"chain_0","id":"copy_0","recursive":true}))?;
+        assert_eq!(dup["created"].as_object().unwrap().len(),40);
+        let rem=apply(&mut p,&json!({"op":"remove","entity":"copy_0","recursive":true}))?;
+        assert_eq!(rem["removed"].as_array().unwrap().len(),40);
+        // Query with >32 requested fields succeeds cleanly.
+        let fields:Vec<String>=(0..40).map(|i|format!("f_{i}")).collect();
+        let q=query(&p,"r_1",&json!({"id":"chain_0","fields":fields}))?;
+        assert_eq!(q["total"],1);
+        // prefab.pool accepts >512 slots under unconstrained defaults, and respects explicit entity budgets.
+        patch(&mut p,"scene.patch",&json!({"ops":[
+            {"op":"prefab.define","prefab":"spark","components":{"Driver":{}}},
+            {"op":"prefab.pool","prefab":"spark","count":600,"prefix":"sp"}
+        ]}))?;
+        assert!(p.by_id("sp--599").is_some());
+        p.game.budgets=Some(world::Budgets{world:Some(world::WorldBudgets{entities:Some(10),bodies:None}),..Default::default()});
+        assert!(apply(&mut p,&json!({"op":"prefab.pool","prefab":"spark","count":11,"prefix":"over"})).is_err());
         Ok(())
     }
 }

@@ -14,8 +14,8 @@ function validTrigger(e,buses){
     (e.bus==null||typeof e.bus==='string'&&has(buses,e.bus))&&
     (e.id==null||typeof e.id==='string'&&e.id.length>0&&new TextEncoder().encode(e.id).length<=128&&
        !/[\x00-\x1f\x7f-\x9f]/.test(e.id))&&
-    (e.velocity==null||Array.isArray(e.velocity)&&e.velocity.length===3&&e.velocity.every(v=>Number.isFinite(v)&&Math.abs(v)<=1000))&&
-    inRange(e.gain,0,3)&&inRange(e.pitch,.22,4)&&inRange(e.range,.1,10000)&&
+    (e.velocity==null||Array.isArray(e.velocity)&&e.velocity.length===3&&e.velocity.every(v=>Number.isFinite(v)&&Math.abs(v)<=10000))&&
+    inRange(e.gain,0,3)&&inRange(e.pitch,.22,4)&&inRange(e.range,.1,1e6)&&
     (e.priority==null||validEvent(e.priority)&&e.priority<=5)
 }
 
@@ -286,7 +286,7 @@ class Continuous{
   // render between them.
   queue(...items){
     if(this.node)this.node.port.postMessage(items)
-    else if(this.pending.length+items.length>(this.offline?65536:4096))this.fail('Stream queue overflow')
+    else if(this.pending.length+items.length>65536)this.fail('Stream queue overflow')
     else this.pending.push(...items)
   }
   listener(camera,time){
@@ -508,7 +508,7 @@ class Sources{
       this.stream.submit(cue,placed?{...event,instance}:event,t,placed?undefined:elapsed)
       const voice=event.voice??instance
       if(voice!=null){
-        if(this.starts.size>=512)this.starts.delete(this.starts.keys().next().value)
+        if(this.starts.size>=4096)this.starts.delete(this.starts.keys().next().value)
         this.starts.delete(voice)
         this.starts.set(voice,{time:t,named:event.voice!=null})
       }
@@ -536,7 +536,7 @@ class Sources{
     const gain=clamp((event.gain??1)*def.gain,0,3)*this.busGain(bus)
     const pitch=clamp((event.pitch??1)*def.pitch,.22,4)
     const priority=clamp(event.priority??def.priority,0,5)
-    const range=clamp(event.range??def.range,.1,10000)
+    const range=clamp(event.range??def.range,.1,1e6)
     const t=this.time(event,m.ctx.currentTime,when)
     if(!this.reserve(priority,t,cue))return this.drop(cue,'voiceLimit',tick)
     const duration=source.buffer.duration/pitch

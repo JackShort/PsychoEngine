@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 mod bindings;
 pub(super) mod measure;
 
-const LIMIT: u32 = 384000;
+const LIMIT: u32 = 48_000 * 600;
 const BUSES: [&str; 6] = ["master", "music", "ambient", "effects", "dialogue", "ui"];
 
 pub(super) fn buses(a: &Value) -> Result<Vec<String>> {
@@ -33,7 +33,7 @@ pub(super) fn buses(a: &Value) -> Result<Vec<String>> {
 fn events(a: &Value, n: u32) -> Result<Value> {
     let mut events = a.get("events").cloned().unwrap_or_else(|| json!([]));
     let list = events.as_array_mut().context("events must be an array")?;
-    ensure!(list.len() <= 64, "at most 64 scheduled events");
+    ensure!(list.len() <= 1024, "at most 1024 scheduled events");
     let mut last = 0;
     for row in list {
         let keys = row.as_object().context("each event must be an object")?;
@@ -110,7 +110,7 @@ fn events(a: &Value, n: u32) -> Result<Value> {
         if let Some(at) = row.get("at") {
             let p: [f32; 3] = serde_json::from_value(at.clone())?;
             ensure!(
-                p.iter().all(|x| x.abs() <= 1e5),
+                p.iter().all(|x| x.is_finite()),
                 "invalid event coordinates"
             )
         }
@@ -150,7 +150,7 @@ fn candidate(db: &Db, h: &Host, a: &Value, q: &mut Value) -> Result<Payload> {
         info["kind"] = json!("wav");
         info["asset"] = json!(key);
         info["digest"] = json!(asset.digest);
-        info["pcm"] = crate::audio::budget::pcm(&data)?;
+        info["pcm"] = crate::audio::budget::pcm_with_budget(&data, project.budgets().assets)?;
         data
     } else {
         let key = a
@@ -179,7 +179,7 @@ fn candidate(db: &Db, h: &Host, a: &Value, q: &mut Value) -> Result<Payload> {
             &mut info,
         )?
     };
-    ensure!(data.len() <= 8 * 1024 * 1024, "audition exceeds 8 MiB");
+    ensure!(data.len() <= 128 * 1024 * 1024, "audition exceeds 128 MiB");
     let hash = pack::sha(&data);
     if let Some(pin) = a.opt("sha256") {
         ensure!(pin == hash, "preview checksum mismatch")
@@ -216,13 +216,13 @@ fn capture(a: &Value, q: &mut Value) -> Result<()> {
         (end - start) as u32
     } else {
         let lead = a.int("leadSamples", 4096)?;
-        ensure!(lead <= 96000, "leadSamples exceeds 96000");
+        ensure!(lead <= 48_000 * 60, "leadSamples exceeds 2880000");
         q["leadSamples"] = json!(lead);
         a.int("frames", 48000)?
     };
     ensure!(
         (1..=LIMIT).contains(&frames),
-        "request 1–384000 audio frames"
+        "request 1–{LIMIT} audio frames"
     );
     q["frames"] = json!(frames);
     q["buses"] = json!(buses(a)?);
@@ -292,8 +292,8 @@ pub(super) fn dispatch(
         }
     }
     ensure!(
-        serde_json::to_vec(&q)?.len() <= 64 * 1024,
-        "audio request over 64 KiB"
+        serde_json::to_vec(&q)?.len() <= 4 * 1024 * 1024,
+        "audio request over 4 MiB"
     );
     let request = store::event(
         &db.sql,

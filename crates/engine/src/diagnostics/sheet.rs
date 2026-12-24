@@ -70,8 +70,8 @@ pub(super) fn assemble(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let columns = a.int("columns", 3u32.min(tiles.len() as u32))?;
     let tw = a.int("tileWidth", 384)?;
     ensure!(
-        (1..=36).contains(&tiles.len()) && (1..=8).contains(&columns) && (128..=768).contains(&tw),
-        "choose 1–36 images, 1–8 columns and a tileWidth of 128–768"
+        (1..=256).contains(&tiles.len()) && (1..=32).contains(&columns) && (128..=4096).contains(&tw),
+        "choose 1–256 images, 1–32 columns and a tileWidth of 128–4096"
     );
     let columns = columns.min(tiles.len() as u32);
     let rows = (tiles.len() as u32).div_ceil(columns);
@@ -80,7 +80,7 @@ pub(super) fn assemble(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let mut records = vec![];
     let mut th = 0;
     let mut revision = String::new();
-    let mut total = 0usize;
+    let mut total = 0u64;
     let mut size = 0u64;
     let mut warnings = Vec::new();
     for (i, tile) in tiles.iter().enumerate() {
@@ -90,8 +90,8 @@ pub(super) fn assemble(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             item["kind"] == "image/png",
             "expected a retained PNG in tile {i}"
         );
-        total += item.int("bytes", 0)? as usize;
-        ensure!(total <= 192 * 1024 * 1024, "source images exceed 192 MiB");
+        total = total.saturating_add(u64::from(item.int("bytes", 0)?));
+        ensure!(total <= 1024 * 1024 * 1024, "source images exceed 1 GiB");
         let m = &item["metadata"];
         let label = tile.opt("label").or_else(|| m.opt("label")).unwrap_or(id);
         ensure!(
@@ -100,13 +100,13 @@ pub(super) fn assemble(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         );
         let image = Image::decode(&bytes(db, &item)?)?;
         size += u64::from(image.w) * u64::from(image.h);
-        ensure!(size <= 96_000_000, "source images exceed 96 million pixels");
+        ensure!(size <= 1_000_000_000, "source images exceed 1 billion pixels");
         if i == 0 {
             revision = item.text("revision")?.to_string();
             th = ((image.h * tw + image.w / 2) / image.w).clamp(64, tw * 3 / 2);
             let (w, h) = (columns * (tw + 6) + 6, rows * (th + 34) + 6);
             ensure!(
-                w <= 8192 && h <= 8192 && w * h <= 16_000_000,
+                w <= 16384 && h <= 16384 && u64::from(w) * u64::from(h) <= 67_108_864,
                 "review sheet too large, reduce tileWidth or split into groups"
             );
             sheet = Some(RgbaImage::from_pixel(w, h, Rgba([11, 15, 23, 255])));

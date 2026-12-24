@@ -48,7 +48,8 @@ fn frontend(files:&BTreeMap<String,Vec<u8>>)->BTreeMap<&String,String>{
     files.iter().map(|(k,v)|(k,world::digest(v))).collect()
 }
 fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
-    let ref_limits = art::refinement::Limits::for_native(budgets.is_native());
+    let unconstrained = budgets.target != world::BudgetTarget::Web;
+    let ref_limits = art::refinement::Limits::for_native(unconstrained);
     let scenery_vertices = budgets.geometry.vertices.min(u32::MAX as usize).saturating_sub(500_000);
     let scenery_indices = budgets.geometry.indices.min(u32::MAX as usize);
     json!({
@@ -58,9 +59,9 @@ fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
         "placedNodes": ref_limits.placed_nodes,
         "placedGroups": ref_limits.placed_groups,
         "cutIndices": ref_limits.cut_indices,
-        "morphDeltas": art::visual::max_morph_deltas(budgets.is_native()),
-        "animationKeys": world::visual::evaluator::max_keys(budgets.is_native()),
-        "parts": art::visual::max_parts(budgets.is_native()),
+        "morphDeltas": art::visual::max_morph_deltas(unconstrained),
+        "animationKeys": world::visual::evaluator::max_keys(unconstrained),
+        "parts": art::visual::max_parts(unconstrained),
         "sceneryVertices": scenery_vertices,
         "sceneryIndices": scenery_indices,
     })
@@ -424,7 +425,7 @@ fn status(db:&Db,s:&Session,id:&str)->Result<Value>{
 }
 fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let id=a.text("job")?;
-    let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(180000)));
+    let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
     loop{
         let result=status(db,s,id)?;
         match result.opt("state"){
@@ -738,5 +739,14 @@ mod tests {
         assert_eq!(native_limits["morphDeltas"], json!(art::visual::NATIVE_MAX_MORPH_DELTAS));
         assert_eq!(native_limits["parts"], json!(art::visual::NATIVE_MAX_PARTS));
         assert!(native_limits["sceneryVertices"].as_u64().unwrap() > world::budgets::MAX_GEOMETRY_VERTICES as u64);
+
+        // Default unconstrained projects (`BudgetTarget::Any`) must not be downgraded to web limits.
+        let any = world::ResolvedBudgets::default();
+        assert_eq!(any.target, world::BudgetTarget::Any);
+        let any_limits = build_limits(&any);
+        assert_eq!(any_limits["detailPages"], json!(art::refinement::NATIVE_DETAIL_PAGES));
+        assert_eq!(any_limits["placedNodes"], json!(art::refinement::NATIVE_MAX_PLACED_NODES));
+        assert_eq!(any_limits["morphDeltas"], json!(art::visual::NATIVE_MAX_MORPH_DELTAS));
+        assert_eq!(any_limits["parts"], json!(art::visual::NATIVE_MAX_PARTS));
     }
 }

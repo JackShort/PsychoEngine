@@ -38,7 +38,7 @@ const module=[
   "  return {draw:calls.at(-1),frame:messages.at(-1),state:messages.find(v=>v.type==='state')}",
   "}"
 ].join('\n')
-const create=name=>import('data:text/javascript;base64,'+Buffer.from(module).toString('base64')+'#'+name)
+const create=name=>import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
 
 test('unarmed and menu views never construct an index',async()=>{
   const worker=await create('off')

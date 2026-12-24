@@ -113,7 +113,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--size" => {
                 let text = value()?;
                 let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
-                cli.size = size.filter(|(w, h)| (64. ..=8192.).contains(w) && (48. ..=8192.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?;
+                cli.size = size.filter(|(w, h)| (64. ..=16_384.).contains(w) && (48. ..=16_384.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?;
             }
             "--audio" => {
                 cli.audio = match value()?.as_str() {

@@ -71,12 +71,12 @@ pub(super) fn prepare_with_materials(
     };
     let c: Candidate = serde_json::from_value(raw.clone()).context("invalid preview candidate")?;
     ensure!(
-        c.scripts.len() <= 16,
-        "preview at most 16 script replacements"
+        c.scripts.len() <= 128,
+        "preview at most 128 script replacements"
     );
     ensure!(
-        c.material_instances.len() <= 64 && c.material_params.len() <= 64,
-        "preview at most 64 materialInstances and 64 materialParams overrides"
+        c.material_instances.len() <= 1024 && c.material_params.len() <= 1024,
+        "preview at most 1024 materialInstances and 1024 materialParams overrides"
     );
     ensure!(
         !c.scripts.is_empty()
@@ -92,7 +92,7 @@ pub(super) fn prepare_with_materials(
     if total > crate::registry::MAX_INPUT {
         let (id, code) = c.scripts.iter().max_by_key(|(_, v)| v.len()).unwrap();
         bail!(
-            "the candidate scripts are {total} bytes and may take {} (2 MiB) together. The largest is {id} with {}. {}",
+            "the candidate scripts are {total} bytes and may take {} (64 MiB) together. The largest is {id} with {}. {}",
             crate::registry::MAX_INPUT,
             code.len(),
             crate::registry::COMMIT_SCRIPTS
@@ -689,24 +689,25 @@ pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
     let series: Vec<Series> = serde_json::from_value(a["series"].clone())
         .context("expected series of {samples:[{tick,camera,label}],commands?,seed?,seat?}")?;
     ensure!(
-        (1..=16).contains(&series.len()),
-        "expected 1..16 independent preview sequences"
+        (1..=128).contains(&series.len()),
+        "expected 1..128 independent preview sequences"
     );
     let mut total = 0;
-    let mut steps = 0;
+    let mut steps: u64 = 0;
     for s in &series {
         if let Some(state) = &s.state {
             world::state_size::check("series state", state, 32).map_err(anyhow::Error::msg)?;
         }
         ensure!(
-            !s.samples.is_empty() && s.commands.len() <= 256,
-            "each series needs samples and at most 256 commands"
+            !s.samples.is_empty() && s.commands.len() <= 4096,
+            "each series needs samples and at most 4096 commands"
         );
         let mut tick = 0;
         for sample in &s.samples {
             ensure!(
-                (tick..=36000).contains(&sample.tick),
-                "use ascending sample ticks up to 36000"
+                (tick..=world::MAX_PLAY_TICKS).contains(&sample.tick),
+                "use ascending sample ticks up to {}",
+                world::MAX_PLAY_TICKS
             );
             ensure!(
                 (1..=120).contains(&sample.label.len())
@@ -737,20 +738,21 @@ pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
         if let Some(seed) = s.seed {
             ensure!(seed > 0, "choose a positive seed")
         }
-        steps += tick;
+        steps = steps.saturating_add(u64::from(tick));
         total += s.samples.len() as u32;
     }
     ensure!(
-        (1..=36).contains(&total) && steps <= 72000,
-        "at most 36 views and 72000 steps per sweep"
+        (1..=256).contains(&total) && steps <= u64::from(world::MAX_PLAY_TICKS),
+        "at most 256 views and {} steps per sweep",
+        world::MAX_PLAY_TICKS
     );
     let cols = a.int("columns", 3)?;
-    ensure!((1..=8).contains(&cols), "columns must be 1..8");
-    let width = w * cols.min(total);
-    let height = (h + 32) * total.div_ceil(cols);
+    ensure!((1..=32).contains(&cols), "columns must be 1..32");
+    let width = u64::from(w) * u64::from(cols.min(total));
+    let height = u64::from(h + 32) * u64::from(total.div_ceil(cols));
     ensure!(
-        width <= 8192 && height <= 8192 && width * height <= 16_777_216,
-        "contact sheet exceeds 8192 px per axis or 16 megapixels"
+        width <= 16384 && height <= 16384 && width * height <= 67_108_864,
+        "contact sheet exceeds 16384 px per axis or 67 megapixels"
     );
     Ok(())
 }
@@ -1081,13 +1083,13 @@ mod tests {
         let e = run(json!({"materialInstances": {"stone_tex": {"parent": "weathered_bronze"}}}));
         assert!(e.contains("collides with an existing surface asset"), "{e}");
 
-        // Bound check: >64 entries rejected.
+        // Bound check: >1024 entries rejected.
         let mut too_many = serde_json::Map::new();
-        for i in 0..65 {
+        for i in 0..1025 {
             too_many.insert(format!("m_{i}"), json!({}));
         }
         let e = run(json!({"materialParams": too_many}));
-        assert!(e.contains("at most 64"), "{e}");
+        assert!(e.contains("at most 1024"), "{e}");
 
         // Verify uncooked surface that exists in author.assets ONLY (pruned from sealed world.json)
         // is also rejected clearly!

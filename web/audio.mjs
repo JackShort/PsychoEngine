@@ -227,7 +227,7 @@ function flacInfo(bytes){
   if(d.byteLength<42)throw Error('Truncated FLAC stream header')
   let pos=4,info=null,seekpoints=null,seen=0
   while(true){
-    if(pos+4>d.byteLength||++seen>16)throw Error('Invalid FLAC metadata')
+    if(pos+4>d.byteLength||++seen>256)throw Error('Invalid FLAC metadata')
     const h=u8[pos],last=!!(h&0x80),kind=h&0x7F
     const len=(u8[pos+1]<<16)|(u8[pos+2]<<8)|u8[pos+3]
     pos+=4
@@ -240,7 +240,7 @@ function flacInfo(bytes){
       const channels=((hi>>>9)&7)+1
       const bps=((hi>>>4)&31)+1
       const frames=(hi&0xF)*4294967296+lo
-      if(minBs<16||minBs!==maxBs||maxBs>8192||rate<8000||rate>96000||channels<1||channels>2||bps!==16||frames<1||frames>rate*3600)
+      if(minBs<16||minBs!==maxBs||maxBs>65535||rate<8000||rate>96000||channels<1||channels>2||bps!==16||frames<1)
         throw Error('Unsupported FLAC stream layout')
       info={channels,rate,frames,blockFrames:maxBs}
     }else if(kind===3){
@@ -509,7 +509,7 @@ export class Mixer {
     this.phase='menu';this.tick=0;this.tension=0
     this.seen=new Set()
     this.lastCue=new Map()
-    this.ambient=(Array.isArray(this.config.ambient)?this.config.ambient:[this.config.ambient]).map(options).slice(0,4)
+    this.ambient=(Array.isArray(this.config.ambient)?this.config.ambient:[this.config.ambient]).map(options)
     this.music=options(this.config.music)
     this.waiting=[]
     // The game starts a continuous sound once and expects it to last. Keep
@@ -735,7 +735,7 @@ export class Mixer {
   }
   layer(v,a,time,pitch=1){
     const c=this.ctx,t=time+clamp(a.start,0,5)
-    const length=clamp(a.duration??.2,.018,12)
+    const length=clamp(a.duration??.2,.018,300)
     const noise=a.wave==='noise'
     const node=noise?c.createBufferSource():c.createOscillator()
     const env=c.createGain()
@@ -868,7 +868,7 @@ export class Mixer {
     if(graph&&!this.graphs.reserve(priority,t,id))return
     const gain=clamp(row.gain*(def.gain??1),0,3)*(graph?this.graphs.busGain(bus):1)
     const end=row.loop||curve?until:Math.min(until,t+(duration-offset)/row.rate)
-    const v=this.voice(id,bus,gain,{at:row.at,range:clamp(def.range??20,.1,10000),priority,
+    const v=this.voice(id,bus,gain,{at:row.at,range:clamp(def.range??20,.1,1e6),priority,
       graph,until:end,cursor:row,start:t,offset,pitch:row.rate,order:this.scheduled,drift:0})
     if(!v)return
     if(!row.at){
@@ -1011,7 +1011,7 @@ export class Mixer {
       return
     }
     const preset=def.preset||id
-    const layers=(Array.isArray(def.layers)?def.layers:Object.hasOwn(presets,preset)?presets[preset]:[]).filter(a=>a&&typeof a==='object').slice(0,12)
+    const layers=(Array.isArray(def.layers)?def.layers:Object.hasOwn(presets,preset)?presets[preset]:[]).filter(a=>a&&typeof a==='object').slice(0,64)
     const buffer=this.files.get(def.file)
     const stream=!buffer&&this.streams.get(def.file)
     if(!layers.length&&!buffer&&!stream){this.dropped++;return}
@@ -1030,7 +1030,7 @@ export class Mixer {
         t=Math.round(Math.max(this.ctx.currentTime+.002,start+offset/48000)*48000)/48000
       }
     }
-    const v=this.voice(id,bus,gain,{at:event.at,range:clamp(event.range??def.range??20,.1,10000),priority})
+    const v=this.voice(id,bus,gain,{at:event.at,range:clamp(event.range??def.range??20,.1,1e6),priority})
     if(!v)return
     const pitch=clamp((event.pitch??1)*(def.pitch??1),.22,4)
     if(buffer)this.file(v,buffer,t,pitch)
@@ -1185,7 +1185,7 @@ export class Mixer {
     const music=this.music
     this.score=!this.files.has(music.file)&&!this.streams.has(music.file)&&Object.hasOwn(scores,music.preset)?music.preset:null
     if(this.score){
-      this.step=30/clamp(music.bpm??scores[this.score].bpm,35,190)
+      this.step=30/clamp(music.bpm??scores[this.score].bpm,10,600)
       const seconds=this.tick/60
       this.beat=Math.ceil(seconds/this.step)
       this.next=t+this.beat*this.step-seconds

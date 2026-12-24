@@ -270,21 +270,21 @@ fn finalize_report(
     blobs: &mut Vec<Blob>,
 ) -> Result<()> {
     if let Some(rows) = out.get("captures").and_then(Value::as_array).cloned() {
-        ensure!(rows.len() <= 48, "capture count exceeded");
+        ensure!(rows.len() <= 1024, "capture count exceeded");
         let mut refs = json!({});
-        let mut total = 0;
+        let mut total = 0u64;
         for item in rows {
             let label = error::id(item.text("label")?)?;
             let source = project::local(path, item.text("file")?)?;
             let (kind, max) = if item["type"] == "video/webm" {
                 ("video/webm", CAP)
             } else {
-                ("image/png", 24 * 1024 * 1024)
+                ("image/png", CAP)
             };
             ensure!(fs::metadata(&source)?.len() <= max as u64, "capture too large");
             let data = fs::read(source)?;
-            total += data.len();
-            ensure!(total <= 128 * 1024 * 1024, "capture budget exceeded");
+            total = total.saturating_add(data.len() as u64);
+            ensure!(total <= 2 * 1024 * 1024 * 1024, "capture budget exceeded");
             if kind == "image/png" {
                 Image::decode(&data)?;
             }

@@ -207,7 +207,7 @@ pub fn cook(p: &Project, root: &Path) -> Result<Vec<u8>> {
     validate(p)?;
     convert(compiler::build_for(
         &p.ui,
-        p.budgets().is_native(),
+        p.budgets().target != world::BudgetTarget::Web,
         |key| assets::bytes(root, &p.assets[key]).map_err(|e| e.to_string()),
         |key| {
             let asset = &p.assets[key];

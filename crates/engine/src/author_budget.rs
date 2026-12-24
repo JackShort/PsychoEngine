@@ -32,10 +32,10 @@ pub(crate) fn budget(a: &Value, background: bool) -> Result<Limits> {
         slice_ms: Some(if background { 120000 } else { 10000 }),
         max_heap_bytes: Some(u64::from(heap) * 1024 * 1024),
         max_objects: Some(heap as usize * 6250),
-        max_source_bytes: Some(144 * 1024),
-        max_output_bytes: Some(16_384),
-        max_result_bytes: Some(1024 * 1024),
-        max_value_depth: Some(64),
+        max_source_bytes: Some(4 * 1024 * 1024 + 64 * 1024),
+        max_output_bytes: Some(1024 * 1024),
+        max_result_bytes: Some(32 * 1024 * 1024),
+        max_value_depth: Some(256),
         ..Default::default()
     })
 }

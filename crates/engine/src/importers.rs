@@ -165,7 +165,7 @@ pub fn decode_prototype(bytes: &[u8], settings: &Value) -> Result<[art::Mesh; 2]
             m.verts
                 .iter()
                 .all(|v| (32..64).contains(&v.finish[2])
-                    && v.pos.iter().all(|x| x.is_finite() && x.abs() < 512.)),
+                    && v.pos.iter().all(|x| x.is_finite())),
             "invalid model geometry"
         );
     }

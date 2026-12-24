@@ -477,7 +477,7 @@ impl Mixer {
             clamp(config["voiceLimits"][key].as_f64().unwrap_or(default), 1., max_voices) as usize
         };
         let ambient = match &config["ambient"] {
-            Value::Array(list) => list.iter().map(options).take(4).collect(),
+            Value::Array(list) => list.iter().map(options).collect(),
             other => vec![options(other)],
         };
         let wants_graphs = config["graphs"].as_object().is_some_and(|g| !g.is_empty());
@@ -535,6 +535,15 @@ impl Mixer {
         if self.errors.len() < 16 {
             self.errors.push(message.into());
         }
+    }
+    pub(super) fn active_limit(&self) -> usize {
+        self.budget.1
+    }
+    pub(super) fn wait_limit(&self) -> usize {
+        self.budget.1.saturating_mul(4).max(128)
+    }
+    pub(super) fn seen_limit(&self) -> usize {
+        self.budget.1.saturating_mul(16).max(768)
     }
     /// Decode every referenced file once, off the main thread.
     pub fn preload(&mut self) {
@@ -794,7 +803,7 @@ impl Mixer {
     /// One synthesized layer of a preset, a custom cue or a score step.
     fn layer(&self, e: &mut Engine, id: u64, a: &Layer, time: f64, pitch: f64) {
         let t = time + clamp(a.start, 0., 5.);
-        let length = clamp(a.duration, 0.018, 12.);
+        let length = clamp(a.duration, 0.018, 300.);
         let limit = (e.rate * 0.48).min(16400.);
         let hz = clamp(a.hz * pitch, 19., limit);
         let end = clamp(a.end * pitch, 19., limit);
@@ -905,7 +914,7 @@ impl Mixer {
         let at = vector(&row["at"]);
         let mut meta = Meta::new(0, cue, bus, gain);
         meta.at = at;
-        meta.range = clamp(def["range"].as_f64().unwrap_or(20.), 0.1, 10000.);
+        meta.range = clamp(def["range"].as_f64().unwrap_or(20.), 0.1, 1_000_000.);
         meta.priority = priority;
         meta.graph = graph.clone();
         meta.until = end;
@@ -1057,7 +1066,7 @@ impl Mixer {
             s.velocity = velocity;
             s.since = tick;
         }
-        self.lagging |= !self.usable() || (self.graphs.is_none() && self.waiting.len() >= 32);
+        self.lagging |= !self.usable() || (self.graphs.is_none() && self.waiting.len() >= self.wait_limit());
     }
     /// Bring the stream up to date with what it missed. Each sound joins where
     /// the game has it now. One-shot cues that were missed stay missed.
@@ -1095,7 +1104,7 @@ impl Mixer {
         if self.wants_graphs && (def["graph"].is_string() || self.config["graphs"].get(id).is_some()) {
             if self.graphs.is_some() {
                 self.graph_play(e, Some(id), event, when, false);
-            } else if self.graph_failure.is_some() || self.waiting.len() >= 32 {
+            } else if self.graph_failure.is_some() || self.waiting.len() >= self.wait_limit() {
                 self.counters.dropped += 1;
             } else {
                 self.waiting.push((Some(id.into()), event.clone(), if when > 0. { when } else { e.now() }));
@@ -1104,8 +1113,8 @@ impl Mixer {
         }
         let preset = def["preset"].as_str().unwrap_or(id);
         let layers: Vec<Layer> = match def["layers"].as_array() {
-            Some(list) => list.iter().filter(|a| a.is_object()).take(12).map(custom_layer).collect(),
-            None => tables::preset(preset).unwrap_or_default().into_iter().take(12).collect(),
+            Some(list) => list.iter().filter(|a| a.is_object()).take(64).map(custom_layer).collect(),
+            None => tables::preset(preset).unwrap_or_default().into_iter().take(64).collect(),
         };
         let clip = def["file"].as_str().and_then(|f| self.files.get(f)).cloned();
         if layers.is_empty() && clip.is_none() {
@@ -1142,7 +1151,7 @@ impl Mixer {
         }
         let mut meta = Meta::new(0, id, bus, gain);
         meta.at = vector(&event["at"]);
-        meta.range = clamp(event["range"].as_f64().or(def["range"].as_f64()).unwrap_or(20.), 0.1, 10000.);
+        meta.range = clamp(event["range"].as_f64().or(def["range"].as_f64()).unwrap_or(20.), 0.1, 1_000_000.);
         meta.priority = priority;
         let Some(voice) = self.voice(e, meta) else {
             return;
@@ -1238,7 +1247,7 @@ impl Mixer {
                     self.counters.duplicates += 1;
                     continue;
                 }
-                if self.seen.len() >= 768 {
+                if self.seen.len() >= self.seen_limit() {
                     self.seen.pop_front();
                 }
                 self.seen.push_back(id);
@@ -1275,7 +1284,7 @@ impl Mixer {
                 }
                 if self.graphs.is_some() {
                     self.graph_play(e, None, &control, now, false);
-                } else if self.graph_failure.is_some() || self.waiting.len() >= 32 {
+                } else if self.graph_failure.is_some() || self.waiting.len() >= self.wait_limit() {
                     self.counters.dropped += 1;
                 } else {
                     self.waiting.push((None, control, now));
@@ -1371,7 +1380,7 @@ impl Mixer {
         self.score = if has_file { None } else { style.map(String::from) };
         if let Some(style) = &self.score {
             let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
-            self.step = 30. / clamp(bpm, 35., 190.);
+            self.step = 30. / clamp(bpm, 10., 600.);
             let seconds = self.tick as f64 / 60.;
             self.beat = (seconds / self.step).ceil() as u64;
             self.next = t + self.beat as f64 * self.step - seconds;
@@ -1476,7 +1485,7 @@ impl Mixer {
             match rx.recv() {
                 Ok(Ok(prepared)) => {
                     let mut graphs = Graphs::new(prepared, &mut e);
-                    graphs.set_offline();
+                    graphs.set_offline(&mut e);
                     self.occlusion = graphs.occlusion.clone();
                     self.graphs = Some(graphs);
                 }
@@ -1520,7 +1529,7 @@ impl Mixer {
         self.running = true;
         self.beds.clear();
         if let Some(mut g) = self.graphs.take() {
-            g.set_offline();
+            g.set_offline(&mut e);
             g.start_loops(self, &mut e, t);
             self.graphs = Some(g);
         }
@@ -1567,7 +1576,7 @@ impl Mixer {
         self.score = if has_file { None } else { style.map(String::from) };
         if let Some(style) = &self.score {
             let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
-            self.step = 30. / clamp(bpm, 35., 190.);
+            self.step = 30. / clamp(bpm, 10., 600.);
             let seconds = self.tick as f64 / 60.;
             self.beat = (seconds / self.step).ceil() as u64;
             self.next = t + self.beat as f64 * self.step - seconds;
@@ -1699,7 +1708,7 @@ impl Mixer {
                 self.counters.duplicates += 1;
                 continue;
             }
-            if self.seen.len() >= 768 {
+            if self.seen.len() >= self.seen_limit() {
                 self.seen.pop_front();
             }
             self.seen.push_back(id);
@@ -2172,6 +2181,84 @@ mod tests {
         );
         let (mut floored, _) = make(json!({"voiceLimits": {"tracked": 0, "active": -5}}));
         assert_eq!(floored.inspect("null")["voiceLimits"], json!({"tracked": 1, "active": 1}));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ambient_beds_are_not_capped_at_four() {
+        let dir = std::env::temp_dir().join(format!("pe-audio-ambient-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"ambient-test","files":{}}"#).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+        let config = json!({
+            "ambient": [
+                {"preset": "wind", "gain": 0.4},
+                {"preset": "rain", "gain": 0.4},
+                {"preset": "hum", "gain": 0.3},
+                {"preset": "crowd", "gain": 0.3},
+                {"preset": "wind", "gain": 0.25},
+                {"preset": "rain", "gain": 0.25},
+                {"preset": "hum", "gain": 0.2},
+                {"preset": "crowd", "gain": 0.2}
+            ]
+        });
+        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
+        let mut mixer = Mixer::new(config, Value::Null, engine, library, &Value::Null);
+        assert_eq!(mixer.ambient.len(), 8);
+        mixer.scene("playing", 1);
+        assert_eq!(mixer.beds.len(), 8, "all 8 ambient beds must start without a 4-bed cap");
+        assert_eq!(mixer.active.len(), 8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixer_scales_waiting_seen_and_relaxes_synth_limits() {
+        let dir = std::env::temp_dir().join(format!("pe-audio-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"scale-test","files":{}}"#).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+
+        let layers: Vec<Value> = (0..24)
+            .map(|i| json!({"wave": "sine", "hz": 220.0 + i as f64 * 10.0, "duration": 120.0, "gain": 0.05}))
+            .collect();
+        let config = json!({
+            "voiceLimits": {"tracked": 128, "active": 256},
+            "music": {"preset": "pulse", "bpm": 480},
+            "cues": {
+                "pad": {"layers": layers, "range": 500_000.0}
+            }
+        });
+        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
+        assert_eq!(mixer.wait_limit(), 1024);
+        assert_eq!(mixer.seen_limit(), 4096);
+
+        // Low-budget mixer keeps floor of 128 waiting / 768 seen.
+        let small = Mixer::new(
+            json!({"voiceLimits": {"active": 8}}),
+            Value::Null,
+            Arc::new(Mutex::new(Engine::new(48000., 0.))),
+            library,
+            &Value::Null,
+        );
+        assert_eq!(small.wait_limit(), 128);
+        assert_eq!(small.seen_limit(), 768);
+
+        // Relaxed BPM (480) is honored without clamping to 190.
+        mixer.scene("playing", 1);
+        assert!((mixer.step - 30.0 / 480.0).abs() < 1e-9, "step={}", mixer.step);
+
+        // 24 synth layers, 120s duration, and 500km audible range are honored.
+        mixer.play("pad", &json!({"at": [0, 0, -10]}));
+        let meta = mixer.active.iter().find(|m| m.name == "pad").expect("pad voice");
+        assert_eq!(meta.range, 500_000.0);
+        let e = engine.lock().unwrap();
+        let voice = e.voices.iter().find(|v| v.id == meta.id).expect("engine voice");
+        assert_eq!(voice.sources.len(), 24);
+        let stop = voice.sources[0].stop.expect("source stop frame");
+        let dur_s = (stop - voice.sources[0].start) as f64 / e.rate;
+        assert!(dur_s > 119.0, "120s duration should not clamp to 12s, got {dur_s}s");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

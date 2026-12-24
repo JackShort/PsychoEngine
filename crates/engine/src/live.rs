@@ -78,16 +78,16 @@ impl Host {
         })))?;
         let msg = serde_json::to_vec(&json!({"op":op,"args":a,"token":self.channel}))?;
         ensure!(
-            msg.len() < 256 * 1024,
-            "development request exceeds 256 KiB"
+            msg.len() < 16 * 1024 * 1024,
+            "development request exceeds 16 MiB"
         );
         stream.write_all(&msg)?;
         stream.write_all(b"\n")?;
         let mut bytes = vec![];
         let cap = if matches!(op, "capture" | "selection") {
-            32 * 1024 * 1024
+            128 * 1024 * 1024
         } else {
-            6 * 1024 * 1024
+            64 * 1024 * 1024
         };
         // The host finishes each response with LF. A page reload or a loaded
         // process can delay socket shutdown even when the full reply is here.
@@ -151,8 +151,8 @@ fn studio_launch_config(
         "engineBin": engine_bin,
         "socket": h.socket,
         "token": h.channel,
-        "width": a.int("width", 1280)?.clamp(320, 2560),
-        "height": a.int("height", 720)?.clamp(240, 1600),
+        "width": a.int("width", 1280)?.clamp(320, 16384),
+        "height": a.int("height", 720)?.clamp(240, 16384),
         "visible": a.flag("visible"),
         "profile": a.opt("profile"),
         "idleMs": a.int("idleMs", 1800000)?.clamp(60000, 86400000),
@@ -328,7 +328,7 @@ fn clip_request(a: &Value) -> Result<Option<ClipArgs>> {
         return Ok(None);
     }
     let fps = a.int("fps", 24)?;
-    ensure!((1..=60).contains(&fps), "fps must be 1..60");
+    ensure!((1..=240).contains(&fps), "fps must be 1..240");
     let count_specs = ["frames", "durationMs", "duration"]
         .iter()
         .filter(|k| a.get(**k).is_some())
@@ -339,21 +339,21 @@ fn clip_request(a: &Value) -> Result<Option<ClipArgs>> {
     );
     let frames = if a.get("frames").is_some() {
         let n = a.int("frames", 1)?;
-        ensure!((1..=300).contains(&n), "live clip frames must be 1..300");
+        ensure!((1..=18_000).contains(&n), "live clip frames must be 1..18000");
         n
     } else if a.get("durationMs").is_some() {
         let ms = a.int("durationMs", 0)?;
         ensure!(
-            (100..=10000).contains(&ms),
-            "durationMs must be 100..10000"
+            (100..=600_000).contains(&ms),
+            "durationMs must be 100..600000"
         );
-        ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).clamp(2, 300)
+        ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).clamp(2, 18_000)
     } else if let Some(dur) = a.get("duration") {
         let seconds = dur
             .as_f64()
-            .filter(|v| v.is_finite() && *v >= 0.1 && *v <= 10.0)
-            .context("duration must be 0.1..10.0 seconds")?;
-        ((seconds * f64::from(fps)).round() as u32).clamp(2, 300)
+            .filter(|v| v.is_finite() && *v >= 0.1 && *v <= 600.0)
+            .context("duration must be 0.1..600.0 seconds")?;
+        ((seconds * f64::from(fps)).round() as u32).clamp(2, 18_000)
     } else {
         1
     };
@@ -377,8 +377,8 @@ fn clip_request(a: &Value) -> Result<Option<ClipArgs>> {
         "live clip capture requires frames >= 2, durationMs or duration"
     );
     ensure!(
-        f64::from(frames) / f64::from(fps) <= 10.0 + 1e-6,
-        "live clip duration cannot exceed 10 seconds"
+        f64::from(frames) / f64::from(fps) <= 600.0 + 1e-6,
+        "live clip duration cannot exceed 600 seconds"
     );
     if a.get("buses").is_some() {
         ensure!(audio, "buses requires audio: true");
@@ -463,7 +463,7 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
     let dim = |buf: &[u8], i: usize| u32::from_be_bytes(buf[i..i + 4].try_into().unwrap());
     let (w, h_px) = (dim(&first_png, 16), dim(&first_png, 20));
     ensure!(
-        (64..=4096).contains(&w) && (64..=4096).contains(&h_px),
+        (64..=16384).contains(&w) && (64..=16384).contains(&h_px),
         "unsupported live frame dimensions"
     );
     for i in 1..clip.frames {
@@ -509,7 +509,9 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
             let rate = result["audioCapture"].int("sampleRate", 0)?;
             let captured = result["audioCapture"].int("frames", 0)?;
             ensure!(
-                (8000..=192000).contains(&rate) && captured >= 1 && captured <= rate * 12,
+                (8000..=192000).contains(&rate)
+                    && captured >= 1
+                    && u64::from(captured) <= u64::from(rate) * 610,
                 "invalid live audio capture dimensions"
             );
             let raw = fs::read(scratch.0.join("audio.f32")).context("missing live audio samples")?;
@@ -605,16 +607,16 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
 fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
     if a.get("limit").is_some() {
         ensure!(
-            (1..=128).contains(&a.int("limit", 32)?),
-            "limit must be 1..128"
+            (1..=2048).contains(&a.int("limit", 32)?),
+            "limit must be 1..2048"
         )
     }
     if let Some(points) = a.get("hdrPoints") {
         let values=points.as_array().context("hdrPoints must contain [u,v] pairs")?;
-        ensure!((1..=128).contains(&values.len()) && values.iter().all(|v|
+        ensure!((1..=2048).contains(&values.len()) && values.iter().all(|v|
             v.as_array().is_some_and(|xy|xy.len()==2 && xy.iter().all(|n|
                 n.as_f64().is_some_and(|p|(0.0..=1.0).contains(&p))))),
-            "supply 1–128 normalized [u,v] pairs");
+            "supply 1–2048 normalized [u,v] pairs");
     }
     if let Some(parts) = a["parts"].as_array() {
         for part in parts {
@@ -892,7 +894,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
             }
             if let Some(sel) = a.get("select") {
                 let ids = sel.as_array().context("select must be an array of entity IDs")?;
-                ensure!(ids.len() <= 64, "select up to 64 entities");
+                ensure!(ids.len() <= 256, "select up to 256 entities");
                 for item in ids {
                     let text = item.as_str().context("select entries must be entity ID strings")?;
                     ensure!(!text.is_empty() && text.len() <= 128, "invalid entity ID in select");
@@ -915,7 +917,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
         "subscribe" => store::once(&db.sql, &s.actor, name, a, |sql| {
             let ids: Vec<String> =
                 serde_json::from_value(a.get("entities").cloned().unwrap_or(json!([])))?;
-            ensure!(ids.len() <= 16, "watch up to 16 entities");
+            ensure!(ids.len() <= 256, "watch up to 256 entities");
             for name in &ids {
                 id(name)?;
             }
@@ -953,7 +955,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                 );
             }
             let actions = a["actions"].as_array().context("expected actions")?;
-            ensure!((1..=32).contains(&actions.len()), "use 1..32 actions");
+            ensure!((1..=512).contains(&actions.len()), "use 1..512 actions");
             let mut wait = 0;
             for action in actions {
                 match action.text("type")? {
@@ -961,8 +963,8 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                         ensure!(action.text("key")?.len() <= 50, "invalid input key")
                     }
                     "wait" => {
-                        wait += action.int("ms", 50)?.min(2000);
-                        ensure!(wait <= 6000, "wait limit is 6000 ms per batch")
+                        wait += action.int("ms", 50)?.min(60_000);
+                        ensure!(wait <= 300_000, "wait limit is 300000 ms per batch")
                     }
                     "reveal" => {
                         action.text("node")?;
@@ -977,8 +979,8 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                 }
             }
             ensure!(
-                serde_json::to_vec(a)?.len() <= 32 * 1024,
-                "input batch exceeds 32 KiB"
+                serde_json::to_vec(a)?.len() <= 4 * 1024 * 1024,
+                "input batch exceeds 4 MiB"
             );
             let audit = json!({"instance":h.instance,"build":h.build,"attachment":key,
                 "session":s.id,"actions":actions,"key":store::request(a)?,"source":"development intervention"});
@@ -1115,7 +1117,9 @@ fn live_clip_request_validates_modes_and_budgets() {
     assert!(clip_request(&json!({"audio":true})).is_err());
     assert!(clip_request(&json!({"format":"mp4"})).is_err());
     assert!(clip_request(&json!({"frames":10,"buses":["music"]})).is_err());
-    assert!(clip_request(&json!({"frames":300,"fps":10})).is_err()); // 30s > 10s limit
+    assert!(clip_request(&json!({"frames":300,"fps":10})).is_ok()); // 30s within 600s limit
+    assert!(clip_request(&json!({"frames":6010,"fps":10})).is_err()); // 601s > 600s limit
+    assert!(clip_request(&json!({"frames":18_001,"fps":60})).is_err()); // > 18000 frames
 }
 
 #[test]

@@ -556,3 +556,75 @@ const STUB_HANDSHAKE = {
 }
 
 console.log('network-prediction-sharding.test.mjs: all assertions passed')
+
+// ---------------------------------------------------------------------------
+// Lifted web/network.mjs datagram fragmentation (64) & Reassembly (64),
+// web/network-render.mjs (16384 extent, 4096 scenes), and web/network/session.mjs
+// (no 30ms/33fps throttle, full ratio, scale 1.0).
+// ---------------------------------------------------------------------------
+{
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  const netSrc = fs.readFileSync(new URL('../../web/network.mjs', import.meta.url), 'utf8')
+  const dStart = netSrc.indexOf('const DATAGRAM_MAGIC=')
+  const dEnd = netSrc.indexOf('function datagramOf(', dStart)
+  assert.ok(dStart >= 0 && dEnd > dStart)
+  const {splitFrame, Reassembly, DATAGRAM_FRAGMENTS} = vm.runInNewContext(
+    netSrc.slice(dStart, dEnd) + ';({splitFrame, Reassembly, DATAGRAM_FRAGMENTS})', {Uint8Array, DataView}
+  )
+  assert.equal(DATAGRAM_FRAGMENTS, 64)
+  // 20 KB payload -> 20 fragments (previously rejected past 8 fragments / 8 KB).
+  const payload = new Uint8Array(20000)
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff
+  const parts = splitFrame(42, payload)
+  assert.equal(parts.length, 20)
+  const inbox = new Reassembly()
+  let out = null
+  for (let i = parts.length - 1; i >= 0; i--) out = inbox.accept(parts[i])
+  assert.deepEqual(out, payload)
+  // 40 concurrent partial frames do not evict earlier frames (previously evicted past 16).
+  const multi = new Reassembly()
+  const batches = []
+  for (let id = 1; id <= 40; id++) {
+    const buf = new Uint8Array(1500).fill(id)
+    const p = splitFrame(id, buf)
+    batches.push({id, buf, p})
+    assert.equal(multi.accept(p[0]), null)
+  }
+  for (const {buf, p} of batches) {
+    assert.deepEqual(multi.accept(p[1]), buf)
+  }
+
+  // network-render.mjs: 16384 extent and >32 scenes up to 4096.
+  const nrSrc = fs.readFileSync(new URL('../../web/network-render.mjs', import.meta.url), 'utf8')
+  const nrStart = nrSrc.indexOf('const extent=')
+  const nrEnd = nrSrc.indexOf('async function bundle(', nrStart)
+  assert.ok(nrStart >= 0 && nrEnd > nrStart)
+  const {extent, indexOf} = vm.runInNewContext(
+    nrSrc.slice(nrStart, nrEnd) + ';({extent, indexOf})', {TextDecoder, Uint8Array}
+  )
+  assert.equal(extent(16384), 16384)
+  assert.throws(() => extent(16385), /16384/)
+  const scenes = {s0: ''}
+  for (let i = 1; i < 64; i++) scenes['s' + i] = `levels/${i.toString(16).padStart(20, '0')}/`
+  const encoded = new TextEncoder().encode(JSON.stringify({version: 1, initial: 's0', scenes}))
+  assert.equal(Object.keys(indexOf(encoded)).length, 64)
+
+  // web/network/session.mjs: no 30ms 33fps throttle, no 1280x960 cap, scale 1.0.
+  const sessSrc = fs.readFileSync(new URL('../../web/network/session.mjs', import.meta.url), 'utf8')
+  assert.ok(!sessSrc.includes('now-lastFrame<30'), 'hardcoded 30ms / 33fps throttle must be removed')
+  const sStart = sessSrc.indexOf('function size(){')
+  const sEnd = sessSrc.indexOf('function clockLabel(){', sStart)
+  assert.ok(sStart >= 0 && sEnd > sStart)
+  const sizeFn = vm.runInNewContext(sessSrc.slice(sStart, sEnd) + ';size', {
+    el: () => ({clientWidth: 1920, clientHeight: 1080}),
+    devicePixelRatio: 2,
+    getComputedStyle: () => ({}),
+    settings: {scale: 1},
+    viewport: null,
+    resize: true,
+  })
+  const sz = sizeFn()
+  assert.deepEqual({...sz}, {width: 3840, height: 2160, resolveWidth: 3840, resolveHeight: 2160, scale: 1})
+}
+console.log('PASS lifted datagram fragments/reassembly, network-render extent/scenes, and session uncapped sizing/FPS')

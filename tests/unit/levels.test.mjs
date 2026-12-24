@@ -573,3 +573,24 @@ function makePage(page, y) {
 }
 
 console.log('PASS CellFeed inline, paged manifest/bundle verification, tamper handling and retry caps')
+
+// 11. Lifted scene count cap (>32 up to 4096) and CellFeed defaults (limit=16, bundleCacheLimit=32).
+{
+  const makeScenes = count => {
+    const scenes = {s0: ''}
+    for (let i = 1; i < count; i++) {
+      scenes['s' + i] = `levels/${i.toString(16).padStart(20, '0')}/`
+    }
+    return {version: 1, initial: 's0', scenes}
+  }
+  const stream64 = new LevelStream(makeScenes(64), {}, {asset: async () => new Uint8Array(), send() {}, publish() {}, now: () => 0})
+  assert.equal(Object.keys(stream64.index.scenes).length, 64)
+  const stream4096 = new LevelStream(makeScenes(4096), {}, {asset: async () => new Uint8Array(), send() {}, publish() {}, now: () => 0})
+  assert.equal(Object.keys(stream4096.index.scenes).length, 4096)
+  assert.throws(() => new LevelStream(makeScenes(4097), {}, {asset: async () => new Uint8Array(), send() {}, publish() {}, now: () => 0}), /Invalid level index/)
+
+  const defaultFeed = new CellFeed({}, async () => new Uint8Array())
+  assert.equal(defaultFeed.limit, 16)
+  assert.equal(defaultFeed.bundleCacheLimit, 32)
+}
+console.log('PASS LevelStream >32 scenes up to 4096 and CellFeed lifted defaults')

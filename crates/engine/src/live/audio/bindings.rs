@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use world::{Project, audio::Bank};
 
-const MAX_PACKET: usize = 8 * 1024 * 1024;
+const MAX_PACKET: usize = 128 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,8 +28,8 @@ pub(super) fn encode(
         ensure!(
             value
                 .as_object()
-                .is_some_and(|o| (1..=32).contains(&o.len())),
-            "sampleBindings must map 1–32 logical file IDs to {{asset, sha256}}"
+                .is_some_and(|o| (1..=512).contains(&o.len())),
+            "sampleBindings must map 1–512 logical file IDs to {{asset, sha256}}"
         );
         overrides = serde_json::from_value(value.clone()).context("invalid sampleBindings")?;
         for key in overrides.keys() {
@@ -52,12 +52,12 @@ pub(super) fn encode(
             ensure!(replacement.format == "wav", "sample {file} needs a WAV");
             ensure!(
                 replacement.bytes <= MAX_PACKET - payload.len(),
-                "audition exceeds 8 MiB"
+                "audition exceeds 128 MiB"
             );
             let bytes = crate::assets::bytes(&db.root, replacement)?;
             ensure!(
                 bytes.len() <= MAX_PACKET - payload.len(),
-                "audition exceeds 8 MiB"
+                "audition exceeds 128 MiB"
             );
             ensure!(
                 pack::sha(&bytes) == binding.sha256,
@@ -96,7 +96,7 @@ pub(super) fn encode(
     }
     let header = serde_json::to_vec(&json!({"version":1,"bank":bank,"files":rows}))?;
     let size = 4 + header.len() + payload.len();
-    ensure!(size <= MAX_PACKET, "audition exceeds 8 MiB");
+    ensure!(size <= MAX_PACKET, "audition exceeds 128 MiB");
     let mut bytes = Vec::with_capacity(size);
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&header);

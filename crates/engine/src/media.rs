@@ -16,7 +16,7 @@ fn safe(name:&str)->bool{
 }
 pub fn contents(raw:&[u8])->Result<Vec<Value>>{
     let mut z=zip::ZipArchive::new(Cursor::new(raw))?;
-    ensure!(z.len()<=4096,"archive exceeds file count");
+    ensure!(z.len()<=65_536,"archive exceeds file count");
     let mut info=vec![];
     for i in 0..z.len(){
         let f=z.by_index(i)?;
@@ -35,13 +35,13 @@ fn extract(raw:Vec<u8>,source:&str,choice:Option<&str>,extensions:&[&str])->Resu
         return Ok((source.to_string(),raw))
     }
     let mut z=zip::ZipArchive::new(Cursor::new(raw))?;
-    ensure!(z.len()<=4096,"too many members");
+    ensure!(z.len()<=65_536,"too many members");
     let mut selected=None;
     for i in 0..z.len(){
         let f=z.by_index(i)?;
         if !extensions.contains(&ext(f.name()).as_str())||f.is_dir()||!safe(f.name())||!choice.is_none_or(|name|name==f.name()){continue}
         ensure!(selected.is_none(),"multiple compatible files, specify settings.file");
-        ensure!(f.enclosed_name().is_some()&&!f.is_symlink()&&f.size()<=512*1024*1024,"invalid or oversized media entry");
+        ensure!(f.enclosed_name().is_some()&&!f.is_symlink()&&f.size()<=4*1024*1024*1024,"invalid or oversized media entry");
         selected=Some(i);
     }
     let i=selected.context("no matching image or audio data in source")?;
@@ -63,7 +63,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     s["file"]=json!(&name);
     let (format,content)=if kind=="font"{
         let em=s.int("pixelsPerEm",96)?;
-        ensure!((32..=192).contains(&em),"pixelsPerEm must be within 32..192");
+        ensure!((32..=256).contains(&em),"pixelsPerEm must be within 32..256");
         let packed=interface::text::bake(&bytes,em as u16).map_err(anyhow::Error::msg)?;
         s["report"]=crate::ui::describe_asset("glyphs",&packed)?;
         s["report"]["pixelsPerEm"]=json!(em);
@@ -79,8 +79,8 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         let gain=s.get("exposure").and_then(Value::as_f64).unwrap_or(0.);
         ensure!((-16.0..=16.).contains(&gain),"sky exposure in EV must lie in ±16");
         let width=s.int("backgroundWidth",2048)?;
-        ensure!(matches!(width,2048|4096),"sky backgroundWidth must be 2048 or 4096");
-        let field=Dome::read(&bytes,&name,width==4096)?;
+        ensure!(matches!(width,2048|4096|8192),"sky backgroundWidth must be 2048, 4096 or 8192");
+        let field=Dome::read(&bytes,&name,(width>=4096).then_some(width as usize))?;
         s["sourceDimensions"]=json!([field.src_w,field.src_h]);
         let data=field.encode(2f32.powf(gain as f32))?;
         s["projection"]=json!("equirectangular");
@@ -109,19 +109,20 @@ const H:usize=W/2;
 struct Dome{
     src_w:usize,src_h:usize,
     data:Vec<[f32;4]>,
-    background:Option<Vec<[f32;4]>>,
+    background:Option<(usize,Vec<[f32;4]>)>,
 }
 impl Dome{
-    fn new(w:usize,h:usize,detail:bool)->Self{
+    fn new(w:usize,h:usize,detail_width:Option<usize>)->Self{
         Self{src_w:w,src_h:h,data:vec![[0.;4];W*H],
-            background:detail.then(||vec![[0.;4];art::backdrop::WIDTH*art::backdrop::HEIGHT])}
+            background:detail_width.map(|bw|(bw,vec![[0.;4];bw*(bw/2)]))}
     }
     fn push(&mut self,x:usize,y:usize,r:f32,g:f32,b:f32){
         // Accumulate independently at both sizes so detail never changes
         // the base lighting, including on source widths such as 8196.
-        if let Some(fine)=self.background.as_mut(){
-            use art::backdrop::{HEIGHT,WIDTH};
-            let idx=(y*HEIGHT/self.src_h)*WIDTH+x*WIDTH/self.src_w;
+        if let Some((bw,fine))=self.background.as_mut(){
+            let bw=*bw;
+            let bh=bw/2;
+            let idx=(y*bh/self.src_h)*bw+x*bw/self.src_w;
             Self::add(&mut fine[idx],r,g,b);
         }
         let idx=(y*H/self.src_h)*W+x*W/self.src_w;
@@ -134,23 +135,25 @@ impl Dome{
         }
         dst[3]+=1.;
     }
-    fn read(b:&[u8],name:&str,detail:bool)->Result<Self>{
+    fn read(b:&[u8],name:&str,detail_width:Option<usize>)->Result<Self>{
         let (w,h)=image::ImageReader::new(Cursor::new(b)).with_guessed_format()?.into_dimensions()?;
         ensure!((128..=16384).contains(&w)&&(64..=8192).contains(&h)&&w.abs_diff(h*2)<=(h/100).max(2),"expected a 2:1 lat-long sky, found {w}×{h}");
-        ensure!(!detail||(w>=4096&&h>=2048),"a 4096 background needs a source of at least 4096 by 2048");
+        if let Some(bw)=detail_width{
+            ensure!(w as usize>=bw&&h as usize>=bw/2,"a {bw} background needs a source of at least {bw} by {}",bw/2);
+        }
         if ext(name)=="exr"{
             use exr::prelude::*;
             let img=read().no_deep_data().largest_resolution_level()
-                .rgba_channels(|size,_|Self::new(size.width(),size.height(),detail),
+                .rgba_channels(|size,_|Self::new(size.width(),size.height(),detail_width),
                     |dome,pos,(r,g,b,_):(f32,f32,f32,f32)|dome.push(pos.x(),pos.y(),r,g,b))
                 .first_valid_layer().all_attributes().from_buffered(Cursor::new(b))?;
             let data=img.layer_data.channel_data.pixels;
             ensure!(data.src_w==w as usize&&data.src_h==h as usize,"inconsistent EXR layer size");
             Ok(data)
         }else{
-            ensure!(w<=8192,"non-EXR maps must be at most 8192 pixels wide");
+            ensure!(w<=16384,"non-EXR maps must be at most 16384 pixels wide");
             let pixels=image::load_from_memory(b)?.into_rgb32f();
-            let mut dome=Dome::new(w as usize,h as usize,detail);
+            let mut dome=Dome::new(w as usize,h as usize,detail_width);
             let hdr=ext(name)=="hdr";
             let channel=|v:f32|if hdr{v}else{v.powf(2.2)};
             for (x,y,p) in pixels.enumerate_pixels(){dome.push(x as usize,y as usize,channel(p[0]),channel(p[1]),channel(p[2]))}
@@ -196,9 +199,10 @@ impl Dome{
             }
             n/=2;
         }
-        let Some(fine)=self.background.take() else { return Ok(file) };
-        use art::backdrop::{HEIGHT,SOURCE,WIDTH};
-        let mut rgb=Vec::with_capacity(WIDTH*HEIGHT*3);
+        let Some((bw,fine))=self.background.take() else { return Ok(file) };
+        let bh=bw/2;
+        use art::backdrop::SOURCE;
+        let mut rgb=Vec::with_capacity(bw*bh*3);
         for pixel in fine{
             ensure!(pixel[3]>0.,"incomplete sky background");
             for value in pixel[..3].iter().copied(){
@@ -208,8 +212,8 @@ impl Dome{
         let mut combined=Vec::from(&SOURCE[..]);
         combined.extend((file.len()as u32).to_le_bytes());
         combined.extend(file);
-        JpegEncoder::new_with_quality(&mut combined,96).encode(&rgb,WIDTH as u32,HEIGHT as u32,ExtendedColorType::Rgb8)?;
-        ensure!(combined.len()<=art::radiance::LIMIT,"sky source exceeds 24 MiB");
+        JpegEncoder::new_with_quality(&mut combined,96).encode(&rgb,bw as u32,bh as u32,ExtendedColorType::Rgb8)?;
+        ensure!(combined.len()<=art::radiance::LIMIT,"sky source exceeds limit");
         Ok(combined)
     }
 }
@@ -233,7 +237,8 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
         None|Some(Value::Null)=>false,
         Some(v)=>v.as_bool().context("settings.mono must be true or false")?,
     };
-    ensure!((0.0..=300.).contains(&start)&&(0.01..=90.).contains(&seconds)&&(0.0..=8.).contains(&gain)&&(0.0..=3.).contains(&fade),"invalid audio edit");
+    const MAX_PCM_BYTES:usize=1024*1024*1024;
+    ensure!((0.0..=36_000.).contains(&start)&&(0.01..=36_000.).contains(&seconds)&&(0.0..=8.).contains(&gain)&&(0.0..=60.).contains(&fade),"invalid audio edit");
     let mut hint=Hint::new();hint.with_extension(&ext(name));
     crate::audio::stream::check_waves(&raw)?;
     let stream=MediaSourceStream::new(Box::new(Cursor::new(raw)),Default::default());
@@ -245,7 +250,7 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
     let mut folder=None;
     let mut offset=0usize;
     let mut pcm=Vec::new();
-    for _ in 0..100_000{
+    loop{
         let packet=match format.next_packet(){
             Ok(packet)=>packet,Err(Error::IoError(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof=>break,Err(e)=>return Err(e.into())
         };
@@ -269,6 +274,8 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
         let a=start_frame.saturating_sub(offset);
         let b=end_frame.saturating_sub(offset).min(packet_frames);
         if a<b{
+            let add_samples=(b-a).saturating_mul(out_ch);
+            ensure!(pcm.len().saturating_add(add_samples).saturating_mul(2)<=MAX_PCM_BYTES,"audio selection empty or larger than 1 GiB");
             for f in a..b{
                 let folded=map.fold(&buf.samples()[f*ch..(f+1)*ch]);
                 pcm.extend_from_slice(&folded[..out_ch]);
@@ -281,7 +288,7 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
     let src_ch=cfg.channels.count();
     let ch=folder.as_ref().unwrap().out_channels() as u16;
     let size=pcm.len()*2;
-    ensure!(size>0&&size<=23*1024*1024,"audio selection empty or larger than 23 MiB");
+    ensure!(size>0&&size<=MAX_PCM_BYTES,"audio selection empty or larger than 1 GiB");
     let mut bytes=vec![];
     bytes.extend(b"RIFF");bytes.extend((36+size as u32).to_le_bytes());bytes.extend(b"WAVEfmt ");bytes.extend(16u32.to_le_bytes());
     bytes.extend(1u16.to_le_bytes());bytes.extend(ch.to_le_bytes());bytes.extend(cfg.rate.to_le_bytes());bytes.extend((cfg.rate*ch as u32*2).to_le_bytes());
@@ -320,9 +327,10 @@ mod backdrop_validation {
     #[test]
     fn source_dimensions_must_support_the_selected_level() {
         let small = image(128, 64);
-        assert!(Dome::read(&small,"small.jpg",false).is_ok());
-        assert!(Dome::read(&small,"small.jpg",true).is_err());
-        assert!(Dome::read(&image(176,96),"wide.jpg",false).is_err());
+        assert!(Dome::read(&small,"small.jpg",None).is_ok());
+        assert!(Dome::read(&small,"small.jpg",Some(4096)).is_err());
+        assert!(Dome::read(&small,"small.jpg",Some(8192)).is_err());
+        assert!(Dome::read(&image(176,96),"wide.jpg",None).is_err());
     }
     #[test]
     fn separate_packets_are_bounded_and_typed() {

@@ -255,7 +255,7 @@ pub(super) fn collect(
 fn verify_background(
     root: &Path, entries: &serde_json::Map<String, Value>, base: &str, width: u32,
 ) -> Result<()> {
-    use art::backdrop::{DETAIL, HEADER, WIDTH};
+    use art::backdrop::{DETAIL, HEADER, valid_dimensions};
     let file = format!("{base}background.sky");
     let Some(binding) = entries.get(&file) else {
         ensure!(width == 0, "missing optional image declared by {base}scenery.json");
@@ -263,7 +263,9 @@ fn verify_background(
     };
     let sky = format!("{base}world.sky");
     ensure!(
-        entries.contains_key(&sky) && width == WIDTH as u32 && binding["startup"] == false,
+        entries.contains_key(&sky)
+            && valid_dimensions(width as usize, (width / 2) as usize)
+            && binding["startup"] == false,
         "expected deferred background paired with {sky}"
     );
     let packet = crate::pack::read_logical(root, &file, entries.get(&file))?;

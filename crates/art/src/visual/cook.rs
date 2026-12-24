@@ -38,7 +38,7 @@ impl Cook<'_> {
                 } else {
                     shape::build(v)?
                 };
-                let native = self.project.budgets().is_native();
+                let native = self.project.budgets().target != world::BudgetTarget::Web;
                 data.model.validate_for(&data.stream, native)?;
                 data.model.validate_detail_for(&data.detail, native)?;
                 // Identity excludes atlas slots and proxy boxes. Compute it
@@ -152,7 +152,7 @@ impl Cook<'_> {
                 }
             }
             self.catalog.slots.push(slot);
-            if self.catalog.slots.len() > max_parts(self.project.budgets().is_native()) {
+            if self.catalog.slots.len() > max_parts(self.project.budgets().target != world::BudgetTarget::Web) {
                 return Err("too many placed visual parts".into());
             }
         }
@@ -192,7 +192,7 @@ pub fn compile(
                 .map_err(|err| format!("{} Visual: {err}", e.id))?;
         }
     }
-    let native = project.budgets().is_native();
+    let native = project.budgets().target != world::BudgetTarget::Web;
     c.base.validate_for(native)?;
     c.catalog.validate_for(c.base, native)?;
     let geom = project.budgets().geometry;

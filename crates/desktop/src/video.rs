@@ -109,16 +109,19 @@ impl Video {
         scale: f64,
     ) -> Size {
         let [resolve_width, resolve_height] = if self.output == "auto" {
-            // Preserve the original profile caps and device-pixel policy.
-            let [w, h] = logical;
-            let scene = factor
-                .min(2.)
-                .min(if compact { 1280. } else { 1920. } / w)
-                .min(if compact { 960. } else { 1200. } / h);
-            [
-                ((w * scene).round() as u32).max(64),
-                ((h * scene).round() as u32).max(48),
-            ]
+            if compact {
+                // Keep compact/mobile tiers gently bounded on high-DPI displays.
+                let [w, h] = logical;
+                let scene = factor.min(2.).min(1280. / w).min(960. / h);
+                [
+                    ((w * scene).round() as u32).max(64),
+                    ((h * scene).round() as u32).max(48),
+                ]
+            } else {
+                // Standard / High / Ultra resolve up to the native physical
+                // viewport (bounded by MAX_DIM), avoiding artificial 1920x1200 caps.
+                fit(physical, MAX_DIM)
+            }
         } else {
             let lines = HEIGHTS
                 .iter()
@@ -168,13 +171,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_preserves_profile_caps_and_native_preserves_aspect() {
+    fn auto_resolves_native_on_desktop_keeps_compact_bounded_and_preserves_aspect() {
         let mut video = Video::new(None);
         let compact = video.size([2560, 1440], [1280., 720.], 2., true, 1.);
         assert_eq!([compact.resolve_width, compact.resolve_height], [1280, 720]);
         let initial = model(&video, 2560, 1440);
         assert_eq!(initial["outputResolution"], "auto");
-        assert_eq!(initial["outputSize"], json!([1920, 1080]));
+        assert_eq!(initial["outputSize"], json!([2560, 1440]));
         assert_eq!(initial["antiAliasing"], "tsr");
         assert_eq!(initial["antiAliasingModes"], json!(["tsr", "fxaa", "off"]));
         assert_eq!(
@@ -203,6 +206,20 @@ mod tests {
         );
         video.output("2880p", eight_k).unwrap();
         assert_eq!(model(&video, 7680, 4320)["outputSize"], json!([5120, 2880]));
+    }
+
+    #[test]
+    fn auto_mode_exceeds_1920x1200_on_4k_and_5k_displays() {
+        let video = Video::new(None);
+        let four_k = video.size([3840, 2160], [1920., 1080.], 2., false, 1.);
+        assert_eq!([four_k.resolve_width, four_k.resolve_height], [3840, 2160]);
+        let five_k = video.size([5120, 2880], [2560., 1440.], 2., false, 1.);
+        assert_eq!([five_k.resolve_width, five_k.resolve_height], [5120, 2880]);
+        let oversized = video.size([20_480, 10_240], [10_240., 5120.], 2., false, 1.);
+        assert_eq!([oversized.resolve_width, oversized.resolve_height], [16_384, 8192]);
+        // Compact/mobile stays gently bounded on a 4K display.
+        let compact_4k = video.size([3840, 2160], [1920., 1080.], 2., true, 1.);
+        assert_eq!([compact_4k.resolve_width, compact_4k.resolve_height], [1280, 720]);
     }
 
     #[test]

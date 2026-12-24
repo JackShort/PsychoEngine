@@ -31,7 +31,7 @@ pub const MAX_GRID_DIM: u32 = 8193;
 
 /// Minimum and maximum supported erosion iteration count per dispatch.
 pub const MIN_ITERATIONS: u32 = 1;
-pub const MAX_ITERATIONS: u32 = 2048;
+pub const MAX_ITERATIONS: u32 = 65_536;
 
 /// Number of simulation iterations submitted per command buffer chunk so
 /// cancellation checks and heartbeat progress remain responsive and GPU TDR
@@ -1959,5 +1959,28 @@ mod tests {
         assert!(!out_cancel.exists(), "cancelled request must not create outDir");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_request_accepts_iterations_up_to_65536() {
+        assert_eq!(MAX_ITERATIONS, 65_536);
+        let req = |iterations: u32| {
+            json!({
+                "mode": "terrain_erode",
+                "cols": 64,
+                "rows": 64,
+                "stepX": 1.0,
+                "stepZ": 1.0,
+                "minY": 0.0,
+                "maxY": 80.0,
+                "iterations": iterations,
+                "heightsPath": "/tmp/heights.bin",
+                "outDir": "/tmp/out"
+            })
+        };
+        assert_eq!(parse_request(&req(8192)).unwrap().iterations, 8192);
+        assert_eq!(parse_request(&req(65_536)).unwrap().iterations, 65_536);
+        assert!(parse_request(&req(0)).is_err());
+        assert!(parse_request(&req(65_537)).is_err());
     }
 }

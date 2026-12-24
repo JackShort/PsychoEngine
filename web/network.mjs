@@ -402,12 +402,12 @@ function successorOf(value){
   }catch{return null}
 }
 // Datagrams. A frame is the same JSON text the WebSocket carries, split over
-// at most eight datagrams: a magic byte, a frame number, this datagram's
+// at most 64 datagrams: a magic byte, a frame number, this datagram's
 // index and the count, then a slice of the frame. Nothing is sent again.
 const DATAGRAM_MAGIC=0xD1
 const DATAGRAM_HEADER=7
 const DATAGRAM_CHUNK=1000
-const DATAGRAM_FRAGMENTS=8
+const DATAGRAM_FRAGMENTS=64
 function splitFrame(id,bytes,chunk=DATAGRAM_CHUNK){
   if(!bytes.length||bytes.length>chunk*DATAGRAM_FRAGMENTS)return null
   const count=Math.ceil(bytes.length/chunk)
@@ -425,7 +425,7 @@ function splitFrame(id,bytes,chunk=DATAGRAM_CHUNK){
   return parts
 }
 // Puts frames back together from datagrams that arrive in any order, more
-// than once or not at all. It holds at most 16 unfinished frames.
+// than once or not at all. It holds at most 64 unfinished frames.
 class Reassembly{
   #partial=new Map()
   #done=[]
@@ -438,7 +438,7 @@ class Reassembly{
     if(count===1)return this.#finish(id,[body])
     let entry=this.#partial.get(id)
     if(!entry){
-      if(this.#partial.size===16)this.#partial.delete(this.#partial.keys().next().value)
+      if(this.#partial.size===64)this.#partial.delete(this.#partial.keys().next().value)
       entry={parts:new Array(count).fill(null),missing:count}
       this.#partial.set(id,entry)
     }

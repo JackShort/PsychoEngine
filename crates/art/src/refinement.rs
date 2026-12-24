@@ -72,7 +72,7 @@ impl Limits {
         if native { Self::NATIVE } else { Self::PORTABLE }
     }
     pub fn for_project(project: &world::Project) -> Self {
-        Self::for_native(project.budgets().is_native())
+        Self::for_native(project.budgets().target != world::BudgetTarget::Web)
     }
 }
 pub const MAX_DEPTH: u32 = 12;

@@ -1,15 +1,16 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'
+import {Resolution,Cadence,QualityController,QUALITY_TIERS,MAX_CANVAS_DIMENSION,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'
 
 test('scene output preserves automatic profile sizing and native canvas dimensions',()=>{
+  assert.equal(MAX_CANVAS_DIMENSION,16384)
   for(const [w,h,dpr] of [[1536,960,2],[864,481,1.25],[412,930,3],[4096,3600,2],[1440,900,1]]){
-    for(const profile of ['standard','compact','mobile']){
-      const ratio=Math.min(dpr,2,8192/w,8192/h),low=profile!=='standard'
-      const oldScale=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
+    for(const profile of ['mobile','compact','standard','high','ultra']){
+      const ratio=Math.min(dpr,2,16384/w,16384/h),low=profile==='compact'||profile==='mobile'
+      const autoScale=low?Math.min(ratio,1280/w,960/h):ratio
       const auto=sceneSize(w,h,dpr,profile,'auto')
       const native=sceneSize(w,h,dpr,profile,'native')
-      assert.deepEqual([auto.resolveWidth,auto.resolveHeight],[Math.round(w*oldScale),Math.round(h*oldScale)])
+      assert.deepEqual([auto.resolveWidth,auto.resolveHeight],[Math.round(w*autoScale),Math.round(h*autoScale)])
       assert.deepEqual([auto.width,auto.height],[Math.round(w*ratio),Math.round(h*ratio)])
       assert.deepEqual([native.resolveWidth,native.resolveHeight],[auto.width,auto.height])
       for(const mode of auto.outputResolutions){
@@ -24,10 +25,41 @@ test('scene output preserves automatic profile sizing and native canvas dimensio
   }
 })
 
+test('high and ultra tiers are never clamped to 1280x960 and auto preserves 4K/5K/8K',()=>{
+  for(const tier of ['standard','high','ultra']){
+    // 4K display (3840x2160 @ 1x)
+    const uhd=sceneSize(3840,2160,1,tier,'auto')
+    assert.deepEqual([uhd.resolveWidth,uhd.resolveHeight],[3840,2160],tier+' 4K')
+    // 5K Retina display (2560x1440 @ 2x)
+    const fiveK=sceneSize(2560,1440,2,tier,'auto')
+    assert.deepEqual([fiveK.resolveWidth,fiveK.resolveHeight],[5120,2880],tier+' 5K')
+    // 8K display (3840x2160 @ 2x)
+    const eightK=sceneSize(3840,2160,2,tier,'auto')
+    assert.deepEqual([eightK.resolveWidth,eightK.resolveHeight],[7680,4320],tier+' 8K')
+    // 16K max dimension bound (8192x4320 @ 2x -> 16384x8640)
+    const sixteenK=sceneSize(8192,4320,2,tier,'auto')
+    assert.deepEqual([sixteenK.width,sixteenK.height],[16384,8640],tier+' 16K')
+    assert.deepEqual([sixteenK.resolveWidth,sixteenK.resolveHeight],[16384,8640],tier+' 16K resolve')
+    // Resolution, Cadence and QualityController treat high/ultra as full non-low tiers.
+    const res=new Resolution(tier),cad=new Cadence(tier),qc=new QualityController(tier)
+    assert.equal(res.low,false,tier)
+    assert.equal(cad.base,60,tier)
+    assert.equal(qc.low,false,tier)
+    assert.equal(qc.maxTier,QUALITY_TIERS.standard.length-1,tier)
+  }
+  // Compact and Mobile remain gently bounded in auto mode.
+  for(const tier of ['compact','mobile']){
+    const bounded=sceneSize(3840,2160,1,tier,'auto')
+    assert.deepEqual([bounded.resolveWidth,bounded.resolveHeight],[1280,720],tier)
+  }
+})
+
 test('output choices retain a saved preset while temporarily too small and reject malformed data',()=>{
   for(const mode of [null,undefined,0,'2160','989p','WINDOWED','native ','720P','1080p-extra',{},['540p']]){
     assert.equal(outputPreference(mode),'auto')
   }
+  assert.equal(outputPreference('2880p'),'2880p')
+  assert.equal(outputPreference('4320p'),'4320p')
   const grid=(w,h,mode)=>sceneSize(w,h,1,'standard',mode)
   const large=grid(3840,2160,'1440p')
   assert.deepEqual(large.outputResolutions,['auto','540p','720p','900p','1080p','1440p','native'])
@@ -36,7 +68,8 @@ test('output choices retain a saved preset while temporarily too small and rejec
   assert.deepEqual(small.outputResolutions,['auto','540p','1440p','native'])
   assert.deepEqual([small.resolveWidth,small.resolveHeight],[1200,720])
   assert.deepEqual(grid(1200,720,'auto').outputResolutions,['auto','540p','native'])
-  assert.deepEqual(grid(7680,4320,'2160p').outputResolutions,[...large.outputResolutions.slice(0,-1),'2160p','native'])
+  assert.deepEqual(grid(7680,4320,'2160p').outputResolutions,[...large.outputResolutions.slice(0,-1),'2160p','2880p','native'])
+  assert.deepEqual(grid(15360,8640,'4320p').outputResolutions,[...large.outputResolutions.slice(0,-1),'2160p','2880p','4320p','native'])
   assert.deepEqual(grid(320,240,'auto').outputResolutions,['auto','native'])
 })
 

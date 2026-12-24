@@ -580,10 +580,10 @@ fn multichannel_sources_fold_deterministically_without_clipping() {
 
 #[test]
 fn media_import_lifts_ninety_second_cap_when_streaming() {
-    // 120 seconds at 8 kHz mono exceeds the 90-second whole-sound trim cap.
+    // 120 seconds at 8 kHz mono exceeds the legacy 90-second trim cap and now succeeds for both whole-sound and streamed imports.
     let long_wav = wav(8000, 1, 16, 8000 * 120, music(8000));
-    // Without settings.stream:true, requesting >90 seconds is still refused.
-    assert!(crate::media::audio(long_wav.clone(), "long.wav", &json!({"seconds":120})).is_err());
+    let (_, rep_whole) = crate::media::audio(long_wav.clone(), "long.wav", &json!({"seconds":120})).unwrap();
+    assert_eq!(rep_whole["frames"], 8000 * 120);
     // With settings.stream:true, both ADPCM and FLAC import the full 120 seconds.
     let (adpcm, rep_a) =
         crate::media::audio(long_wav.clone(), "long.wav", &json!({"stream":true})).unwrap();

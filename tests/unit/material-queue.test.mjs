@@ -102,8 +102,9 @@ test('connection and device recovery query the new coarse map before dispatch',a
   const materials=[{slot:19,flags:3},{slot:81,flags:16},{slot:7,flags:32,detailEdge:1024}]
   const begin=runtime.indexOf('let graphics=null')
   assert(begin>=0&&begin<start)
-  for(const quality of ['compact','mobile','standard']){
+  for(const quality of ['mobile','compact','standard','high','ultra']){
     const connected=[]
+    const low=quality==='compact'||quality==='mobile'
     const context={
       self:{},pipelineBatch:()=>undefined,quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
@@ -124,10 +125,10 @@ test('connection and device recovery query the new coarse map before dispatch',a
       '\n;({connect,requests:()=>materialRequests})',context)
     await run.connect()
     const packets=()=>Array.from(run.requests(),p=>[p.slot,p.edge])
-    assert.deepEqual(packets(),quality==='standard'?[[19,512],[81,512],[7,512],[7,1024]]:[[19,256],[7,256]])
-    // The compact flag, then the options: only Mobile names a tier.
-    assert.equal(connected[0][4],quality!=='standard')
-    assert.equal(connected[0][11],quality==='mobile'?'{"tier":"mobile"}':undefined)
+    assert.deepEqual(packets(),low?[[19,256],[7,256]]:[[19,512],[81,512],[7,512],[7,1024]])
+    // The compact flag matches compact/mobile, and ANY explicit tier is forwarded to Renderer.connect.
+    assert.equal(connected[0][4],low,quality)
+    assert.equal(connected[0][11],JSON.stringify({tier:quality}),quality)
     // The lost device's upgraded layers must not suppress the fresh downloads.
     context.renderer.materials({19:512,81:512,7:1024})
     const initial=packets()
@@ -135,23 +136,40 @@ test('connection and device recovery query the new coarse map before dispatch',a
     assert.deepEqual(packets(),initial)
   }
 })
-test('only a Standard world with a matching base requests a background, including after recovery',()=>{
-  for(const quality of ['compact','mobile','standard']){
+test('standard, high and ultra worlds with a matching base request a background, including after recovery',()=>{
+  for(const quality of ['mobile','compact','standard','high','ultra']){
+    const full=quality!=='compact'&&quality!=='mobile'
     const context={quality,scenery:{materials:[],backgroundWidth:4096},
       skyMap:new Uint8Array([1]),backgroundRequest:false,materialRequests:[]}
     const reset=vm.runInNewContext(runtime.slice(start,end)+'\n;queueMaterials',context)
     reset()
-    assert.equal(context.backgroundRequest,quality==='standard')
+    assert.equal(context.backgroundRequest,full,quality)
     context.skyMap=null
     reset()
     assert.equal(context.backgroundRequest,false)
     context.skyMap=new Uint8Array([1])
     reset()
-    assert.equal(context.backgroundRequest,quality==='standard')
+    assert.equal(context.backgroundRequest,full,quality)
     delete context.scenery.backgroundWidth
     reset()
     assert.equal(context.backgroundRequest,false)
   }
+})
+test('decode worker pool scales with hardwareConcurrency up to 8 while compact/mobile keep 1',()=>{
+  const decStart=runtime.indexOf('function maxDecoders(')
+  const decEnd=runtime.indexOf('function prepare(',decStart)
+  assert(decStart>=0&&decEnd>decStart)
+  const run=(quality,cores)=>vm.runInNewContext(runtime.slice(decStart,decEnd)+';maxDecoders()',{
+    reduced:()=>quality==='compact'||quality==='mobile',
+    globalThis:{navigator:cores===undefined?undefined:{hardwareConcurrency:cores}}
+  })
+  assert.equal(run('mobile',16),1)
+  assert.equal(run('compact',16),1)
+  assert.equal(run('standard',undefined),2)
+  assert.equal(run('standard',4),2)
+  assert.equal(run('high',8),4)
+  assert.equal(run('ultra',16),8)
+  assert.equal(run('ultra',32),8)
 })
 test('startup pipelines compile together and come back in creation order',async()=>{
   const pending=[],sync=[]

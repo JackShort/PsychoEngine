@@ -7,7 +7,7 @@
 //!   `create_new(true)` nonce file at `<dir>/gpu`.
 //!
 //! Protocol parity with `tools/preview.mjs`:
-//! - Line-delimited JSON requests up to 4 MiB; validates `channel == basename(dir)`.
+//! - Line-delimited JSON requests up to 128 MiB; validates `channel == basename(dir)`.
 //! - `{"close": true}` cancels active work, replies `{"closed": true}\n` (unless
 //!   `detach: true`), removes endpoint/dir, and initiates clean exit.
 //! - Emits 1-second heartbeats `{"steps": n, "progress": ...}\n` while waiting
@@ -28,14 +28,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum incoming request line length (4 MiB), matching `tools/preview.mjs`.
-pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum incoming request line length (128 MiB).
+pub const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 /// How often the connection monitor polls for peer disconnect and reply readiness.
 const POLL_STEP: Duration = Duration::from_millis(25);
 
 /// Initial timeout to receive the JSON request line after a client connects.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Write timeout for heartbeats and replies.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);

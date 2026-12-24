@@ -76,7 +76,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "gi":{"type":"integer","minimum":0,"maximum":2},"rays":{"type":"integer","minimum":0,"maximum":192},
                 "clusterError":{"type":"number","minimum":0,"maximum":1000000,"description":"Override the static geometry error target in pixels. Zero requests leaves."},
                 "clusterDepth":{"type":"boolean","description":"Use conservative depth rejection for static clusters. Defaults off for object isolation."},
-                "shadowCacheMiB":{"type":"integer","minimum":0,"maximum":2048,"description":"Override sun shadow static cache budget in MiB. Zero forces full redraws."},
+                "shadowCacheMiB":{"type":"integer","minimum":0,"maximum":32768,"description":"Override sun shadow static cache budget in MiB. Zero forces full redraws."},
                 "lights":{"type":"array","maxItems":MAX_LOCAL_LIGHTS,"items":{"type":"object","required":["pos_radius","color_watts"],
                     "properties":{"pos_radius":vector(4),"color_watts":vector(4)}}}
             });
@@ -107,7 +107,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
             for (key, default) in [("width", 640), ("height", 360)] {
                 p[key] = json!({"type":"integer","minimum":64,"maximum":MAX_DIM,"default":default})
             }
-            p["warmup"] = json!({"type":"integer","minimum":1,"maximum":120,"default":8});
+            p["warmup"] = json!({"type":"integer","minimum":1,"maximum":600,"default":8});
         }
         "view.buffer" => {
             p["region"] = vector(4);
@@ -156,10 +156,10 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
             p["limit"]["maximum"] = json!(250);
         }
         "view.sheet" => {
-            p["tiles"] = json!({"type":"array","minItems":1,"maxItems":36,"items":{"type":"object","required":["artifact"],
+            p["tiles"] = json!({"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","required":["artifact"],
                 "properties":{"artifact":{"type":"string"},"label":{"type":"string","maxLength":128}}}});
-            p["columns"] = json!({"type":"integer","minimum":1,"maximum":8,"default":3});
-            p["tileWidth"] = json!({"type":"integer","minimum":128,"maximum":768,"default":384});
+            p["columns"] = json!({"type":"integer","minimum":1,"maximum":32,"default":3});
+            p["tileWidth"] = json!({"type":"integer","minimum":128,"maximum":4096,"default":384});
         }
         _ => {}
     }

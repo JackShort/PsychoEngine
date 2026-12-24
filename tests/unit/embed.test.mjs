@@ -82,6 +82,7 @@ test('sequence requests call the corresponding Wasm exports with typed arguments
 async function renderWorker(id){
   const runtime=await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
   const source=[
+    '// worker-'+id,
     'const self={},messages=[],postMessage=data=>messages.push(data)',
     runtime,
     'export {syncSequence,messages,render}',
@@ -91,7 +92,7 @@ async function renderWorker(id){
     '  wasm={memory:{buffer:new ArrayBuffer(0)}}',
     '}'
   ].join('\n')
-  return import('data:text/javascript;base64,'+Buffer.from(source).toString('base64')+'#'+id)
+  return import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
 }
 
 test('skipped draws acknowledge only the simulation ticks that consumed input', async () => {
@@ -239,10 +240,23 @@ test('rendered readiness, bounded frame queue, quality, resize, device recovery 
   const {id}=b.log.at(-1)
   b.send('recovered',{quality:'compact',id})
   assert.equal(await quality,'compact')
-  await assert.rejects(player.setQuality('ultra'),/compact/)
+  await assert.rejects(player.setQuality('invalid'),/ultra/)
   assert.equal(player.resize(1000,500).width,1366)
   b.observer.notify()
   assert.equal(b.draw().height,683)
+  // High and Ultra tiers are accepted and NOT clamped to 1366x1280 or 8192.
+  for(const tier of ['high','ultra']){
+    const p=player.setQuality(tier)
+    await settle()
+    b.send('recovered',{quality:tier,id:b.log.at(-1).id})
+    assert.equal(await p,tier)
+    assert.deepEqual(player.resize(1920,1080),{width:3840,height:2160})
+    assert.deepEqual(player.resize(8192,4320),{width:16384,height:8640})
+  }
+  const back=player.setQuality('compact')
+  await settle()
+  b.send('recovered',{quality:'compact',id:b.log.at(-1).id})
+  assert.equal(await back,'compact')
   b.send('recovering',{tick:7})
   assert.deepEqual(lost,[7])
   assert.equal(b.callbacks.size,0)
@@ -250,6 +264,8 @@ test('rendered readiness, bounded frame queue, quality, resize, device recovery 
   player.resize()
   b.host.clientWidth=350
   b.observer.notify()
+  player.setSpeed(16)
+  assert.throws(()=>player.setSpeed(17),/16/)
   player.setSpeed(1)
   const frame=b.draw(3000)
   assert.equal(frame.width,700)

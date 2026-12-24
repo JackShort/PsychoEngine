@@ -14,17 +14,14 @@ pub fn inspect(path:&Path)->Result<fs::Metadata>{fs::symlink_metadata(path).map_
 fn unread(path:&Path,reason:&std::io::Error)->anyhow::Error{anyhow::anyhow!("read {}: {reason}",path.display())}
 pub fn json_file<T:DeserializeOwned>(path:impl AsRef<Path>)->Result<T>{
     let path=path.as_ref();
-    let bytes=load(path)?;
-    ensure!(bytes.len()<32*1024*1024,"oversized input");
-    serde_json::from_slice(&bytes).with_context(||format!("parse {}",path.display()))
-}
-// Large scene data belongs to the typed world, both on disk and in a build.
-// Keep the small metadata limit on json_file and avoid buffering a second
-// copy of all terrain and collision vertices when reading the world.
-fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
-    let file=fs::File::open(path).with_context(||format!("read {}",path.display()))?;
+    let file=fs::File::open(path).map_err(|e|unread(path,&e))?;
     serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(||format!("parse {}",path.display()))
+}
+// Stream large typed scenes directly from disk so we never double-buffer
+// vertex and instance arrays.
+fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
+    json_file(path)
 }
 pub fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{cooked(root,"world.json")}
 /// A cooked file that grows with what a level places, such as `scenery.json`.
@@ -190,11 +187,12 @@ pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Lo
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
         let (base,background)=crate::radiance::package(&source,sky.filter)?;
-        ensure!(background.is_some()==(p.assets[id].settings["backgroundWidth"]==4096),
+        let bg_width=p.assets[id].settings["backgroundWidth"].as_u64().unwrap_or(2048) as u32;
+        ensure!(background.is_some()==(bg_width>=4096),
             "sky background settings differ from the prepared source");
         atomic(dir.join("world.sky"),base)?;
         if let Some(bytes)=background{
-            cooked.index.background_width=art::backdrop::WIDTH as u32;
+            cooked.index.background_width=bg_width;
             atomic(dir.join("background.sky"),bytes)?;
         }
     }
@@ -338,7 +336,7 @@ pub fn template(name:&str)->Result<Project>{
     ensure!(name=="blank","only the blank template is supported");
     let mut p:Project=serde_json::from_value(json!({
         "game":{"schema":world::ENGINE_API,"id":"blank","name":"Untitled","scene":"main","seed":1,
-            "tickLimit":world::MAX_TICKS,"rules":"game",
+            "tickLimit":world::MAX_PLAY_TICKS,"rules":"game",
             "play":{"sdk":{"version":1},"state":{},"controls":{"move":false}},"environment":{"vegetation":0.0},"terrain":{}},
         "scene":{"schema":world::ENGINE_API,"scene":"main","entities":[
             {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,8,16]},"Camera":{"target":[0,1,0],"fov":52}}}
@@ -359,6 +357,7 @@ mod template_tests {
     fn starting_projects_do_not_depend_on_another_projects_asset_grants() -> Result<()> {
         for id in ["blank"] {
             let p=template(id)?;
+            assert_eq!(p.game.tick_limit,world::MAX_PLAY_TICKS);
             assert!(p.assets.is_empty());
             assert!(p.ui["fonts"].as_object().unwrap().values().all(|v|v=="builtin:mono"));
             assert!(p.ui["images"].as_object().is_none_or(|m|m.is_empty()));
@@ -366,5 +365,31 @@ mod template_tests {
             assert!(!crate::ui::cook(&p,Path::new("."))?.is_empty());
         }
         Ok(())
+    }
+    #[test]
+    fn json_file_and_source_inspect_accept_records_above_32_mib() -> Result<()> {
+        let dir=std::env::temp_dir().join(format!(
+            "pe-large-json-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        let result=(||->Result<()>{
+            let mut p=template("blank")?;
+            let big="x".repeat(33*1024*1024);
+            p.documents.insert("bigdoc".into(),json!({"blob":big}));
+            write(&dir,&p)?;
+            // Streaming json_file reads >32 MiB JSON without an arbitrary ceiling.
+            let loaded:Value=json_file(dir.join("documents/bigdoc.json"))?;
+            assert_eq!(loaded["blob"].as_str().unwrap().len(),33*1024*1024);
+            // source::inspect hashes >32 MiB non-scene project records cleanly.
+            let snap=crate::source::inspect(&dir)?;
+            assert!(snap.contains_key("documents/bigdoc.json"));
+            let reloaded=read(&dir)?;
+            assert_eq!(reloaded.documents["bigdoc"]["blob"].as_str().unwrap().len(),33*1024*1024);
+            Ok(())
+        })();
+        let _=fs::remove_dir_all(&dir);
+        result
     }
 }

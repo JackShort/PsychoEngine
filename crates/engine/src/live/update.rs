@@ -112,7 +112,7 @@ impl VirtualPageInventory {
                 continue;
             };
             let bytes = entry["bytes"].as_u64().unwrap_or(0);
-            if bytes == 0 || bytes > 64 * 1024 * 1024 {
+            if bytes == 0 || bytes > 512 * 1024 * 1024 {
                 issues.push(json!({
                     "domain": "materials",
                     "code": "invalid_virtual_page",

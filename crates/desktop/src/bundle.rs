@@ -184,15 +184,18 @@ impl Reader {
             });
         };
         // Desktop builds can carry much larger meshes and textures than the
-        // browser's 64 MiB transfer ceiling; bound local decompression at 1 GiB.
-        if pin.bytes == 0 || pin.bytes > 1024 * 1024 * 1024 {
+        // browser's 64 MiB transfer ceiling; bound local decompression at 4 GiB.
+        const MAX_DIRECT_DECOMPRESS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        if pin.bytes == 0 || pin.bytes > MAX_DIRECT_DECOMPRESS_BYTES {
             return Err(format!("Invalid transfer • {name}"));
         }
+        let capacity = usize::try_from(pin.bytes)
+            .map_err(|_| format!("Invalid transfer • {name}"))?;
         let mut sidecar = path.into_os_string();
         sidecar.push(".br");
         let raw = fs::read(&sidecar).map_err(|e| format!("Could not load {name} ({e})"))?;
         checked(&format!("{name}.br"), &raw, packed.bytes, &packed.sha256)?;
-        let mut data = Vec::with_capacity(pin.bytes as usize);
+        let mut data = Vec::with_capacity(capacity);
         brotli_decompressor::Decompressor::new(&raw[..], 4096)
             .take(pin.bytes + 1)
             .read_to_end(&mut data)

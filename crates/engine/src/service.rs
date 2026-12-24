@@ -6,7 +6,7 @@ use serde_json::{Value,json};
 use std::{fs,path::{Path,PathBuf},sync::Arc};
 use world::Project;
 pub const GRANTS:&[&str]=&["read","stage","commit","execute","acquire","native"];
-pub const MAX_NETWORK_SEATS:usize=64;
+pub const MAX_NETWORK_SEATS:usize=254;
 #[derive(Clone)]
 pub struct Service{
     pub actor:String,
@@ -155,7 +155,7 @@ impl Service{
             }
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
-                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":MAX_NETWORK_SEATS},
+                "limits":{"callsPerProgram":4096,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":MAX_NETWORK_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),
             "schema.describe"=>{
@@ -255,9 +255,9 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             let name=id(a.text("id")?)?;
             let method=id(a.text("method")?)?;
             let args=a.get("args").cloned().unwrap_or_else(||json!([]));
-            ensure!(args.as_array().is_some_and(|v|v.len()<=32)&&serde_json::to_vec(&args)?.len()<=128*1024,"supply up to 32 JSON arguments within 128 KiB");
+            ensure!(args.as_array().is_some_and(|v|v.len()<=256)&&serde_json::to_vec(&args)?.len()<=4*1024*1024,"supply up to 256 JSON arguments within 4 MiB");
             let budget=a.int("budget",100000)?;
-            ensure!((64..=250000).contains(&budget),"budget must be 64 to 250000");
+            ensure!((64..=10_000_000).contains(&budget),"budget must be 64 to 10000000");
             let key=p.game.play.as_ref().and_then(|v|v.sdk.as_ref()).and_then(|v|v.libraries.get(name)).context("unknown gameplay library")?;
             let mut code=world::sdk::library_factories(p).map_err(anyhow::Error::msg)?;
             code.push_str(r#"

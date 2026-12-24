@@ -292,12 +292,19 @@ pub fn inspect(root: &Path, p: &world::Project, rev: &str, a: &Value) -> Result<
     let asset = project.assets.get(id).context("sky asset missing")?;
     let bytes = crate::assets::bytes(root, asset)?;
     let (data, detail) = package(&bytes, sky.filter)?;
-    let background = detail.as_ref().map(|file| json!({
-        "width":art::backdrop::WIDTH,"height":art::backdrop::HEIGHT,"bytes":file.len(),
-        "sha256":crate::pack::sha(file),"path":"background.sky","startup":false,
-        "gpuBytes":art::backdrop::ROW * art::backdrop::HEIGHT,
-        "scope":"Standard background only. Lighting and Compact retain the base levels."
-    }));
+    let background = detail.as_ref().map(|file| {
+        let bg_w = asset.settings["backgroundWidth"]
+            .as_u64()
+            .filter(|&w| w >= 4096)
+            .unwrap_or(art::backdrop::WIDTH as u64) as usize;
+        let bg_h = bg_w / 2;
+        json!({
+            "width":bg_w,"height":bg_h,"bytes":file.len(),
+            "sha256":crate::pack::sha(file),"path":"background.sky","startup":false,
+            "gpuBytes":bg_w * 4 * bg_h,
+            "scope":"Standard background only. Lighting and Compact retain the base levels."
+        })
+    });
     let mapped = checked(&data)?;
     let version = mapped.brdf.is_some();
     let tint = art::linear(art::to_rgb(&sky.tint)) * sky.brightness;

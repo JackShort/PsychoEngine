@@ -22,14 +22,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bounded 64 MiB compressed virtual material page cache matching `tests/runtime/harness.mjs`.
-const VIRTUAL_PAGE_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+/// Bounded compressed virtual material page cache floor (256 MiB, scaling up
+/// when `game.budgets.rendering.virtualCacheMiB` specifies a larger pool).
+const VIRTUAL_PAGE_CACHE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Maximum virtual tile settle draws for a view when feedback is active.
-const VIRTUAL_SETTLE_LIMIT: u32 = 256;
+const VIRTUAL_SETTLE_LIMIT: u32 = 1024;
 
 /// Most draws that load mesh pages for a view.
-const PAGE_SETTLE_LIMIT: u32 = 512;
+const PAGE_SETTLE_LIMIT: u32 = 2048;
 
 /// Longest wait for the cells of a streamed world in one view.
 pub(super) const CELL_SETTLE_LIMIT: Duration = Duration::from_secs(60);
@@ -1553,6 +1554,8 @@ impl PreviewSession {
         };
 
         let interface_sha = store.sha256("interface.pui");
+        let virtual_cache_limit =
+            VIRTUAL_PAGE_CACHE_LIMIT.max(crate::runtime::virtual_cache_limit(&world_val["game"]["budgets"]));
         self.active = Some(Active {
             view,
             game,
@@ -1565,7 +1568,7 @@ impl PreviewSession {
             fingerprints: next_fp,
             interface_sha,
             loaded_pages,
-            virtual_cache: VirtualPageCache::new(VIRTUAL_PAGE_CACHE_LIMIT),
+            virtual_cache: VirtualPageCache::new(virtual_cache_limit),
             levels_index,
             opening_level: opening_level.clone(),
             current_level: opening_level,

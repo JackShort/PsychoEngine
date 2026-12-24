@@ -11,11 +11,11 @@ mod request;
 mod sheet;
 
 const BUDGET: usize = 1024 * 1024 * 1024;
-/// Matches `render::lighting::clusters::MAX_LAMPS` (`1024`), the renderer's
-/// active local light capacity.
-const MAX_LOCAL_LIGHTS: usize = 1024;
-/// Maximum diagnostic viewport width/height (matches WebGPU max 2D texture dimension).
-const MAX_DIM: u32 = 8192;
+/// Active local lights are prioritized into renderer clusters while allowing
+/// dense scenes up to 65,536 diagnostic lights.
+const MAX_LOCAL_LIGHTS: usize = 65_536;
+/// Maximum diagnostic viewport width/height (16K 2D texture dimension).
+const MAX_DIM: u32 = 16384;
 const FLOATS: &[&str] = &[
     "color", "direct", "indirect", "specular", "shadow", "albedo", "bounce", "emission", "fog",
     "normals", "material", "velocity", "localRadiance", "airVisibility", "skin", "cloud",

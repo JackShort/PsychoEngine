@@ -195,17 +195,18 @@ fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -
 }
 
 fn controlled(p: &Project, entity: &world::Entity) -> bool {
+    let mut visited = BTreeSet::new();
     let mut current = Some(entity);
-    for _ in 0..=32 {
-        let Some(e) = current else {
-            return false;
-        };
+    while let Some(e) = current {
         if e.components.driver.is_some() || e.components.body.is_some() {
+            return true;
+        }
+        if !visited.insert(e.id.as_str()) {
             return true;
         }
         current = e.parent.as_deref().and_then(|id| p.by_id(id));
     }
-    true
+    false
 }
 
 fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
@@ -215,10 +216,7 @@ fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
             continue;
         }
         let mut current = Some(e);
-        for _ in 0..=32 {
-            let Some(node) = current else {
-                break;
-            };
+        while let Some(node) = current {
             if !ids.insert(node.id.as_str()) {
                 break;
             }

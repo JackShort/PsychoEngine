@@ -696,7 +696,13 @@ impl Platform {
         let replay = self.import.take().unwrap_or(false);
         let result = std::fs::metadata(path)
             .map_err(|e| e.to_string())
-            .and_then(|m| if m.len() > 16 * 1024 * 1024 { Err("Recording must be under 16 MiB.".into()) } else { Ok(()) })
+            .and_then(|m| {
+                if m.len() >= crate::storage::LIMIT as u64 {
+                    Err("Recording must be under 512 MiB.".into())
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|_| std::fs::read_to_string(path).map_err(|e| e.to_string()))
             .and_then(|text| self.saves.import_recording(&text));
         match result {
@@ -761,7 +767,7 @@ impl Platform {
             "quit" => self.closing.command(d),
             "speed" => {
                 let rate = d["rate"].as_f64().filter(|r| *r != 0. && r.is_finite()).unwrap_or(1.);
-                self.speed = rate.clamp(0.1, 2.);
+                self.speed = rate.clamp(0.1, 16.);
             }
             "audio" => {
                 if let (Some(prefs), Some(d)) = (self.prefs.as_object_mut(), d.as_object()) {

@@ -5,7 +5,7 @@ import {compileLater,pipelineBatch} from './pipelines.mjs'
 
 const extent=(value,fallback)=>{
   const size=value??fallback
-  if(!Number.isSafeInteger(size)||size<64||size>8192)throw Error('Choose a canvas dimension from 64 through 8192 pixels')
+  if(!Number.isSafeInteger(size)||size<64||size>16384)throw Error('Choose a canvas dimension from 64 through 16384 pixels')
   return size
 }
 const scaleValue=value=>{
@@ -17,7 +17,7 @@ const empty=new Uint8Array()
 function indexOf(bytes){
   const index=JSON.parse(decode(bytes))
   const paths=Object.values(index.scenes||{})
-  if(index.version!==1||!paths.length||paths.length>32||index.scenes[index.initial]!==''||
+  if(index.version!==1||!paths.length||paths.length>4096||index.scenes[index.initial]!==''||
       new Set(paths).size!==paths.length||paths.some(s=>s!==''&&!/^levels\/[0-9a-f]{20}\/$/.test(s)))
     throw Error('The level index is invalid.')
   return index.scenes

@@ -430,3 +430,100 @@ for(const [rate,channels,frames] of [[48000,2,6500],[44100,1,2048],[22050,2,2049
   mixer.stop()
 }
 console.log('Streamed beds, cues, cursors, IMA-ADPCM and FLAC decode in windows and match the cooked recording')
+
+// Lifted FLAC duration (>3600s / 1 hour) and block size (up to 65535), plus >4 ambient beds and relaxed synth caps.
+{
+  const rate=8000,bf=65535,frames=rate*3700 // 3700 s (> 1 hour)
+  const blocks=Math.ceil(frames/bf)
+  const encodedBlocks=[],seekpoints=[]
+  let relOffset=0
+  const blockVal=b=>((b*37)%1000)-500
+  for(let b=0;b<blocks;b++){
+    const start=b*bf,count=Math.min(bf,frames-start)
+    seekpoints.push([start,relOffset,count])
+    const bytes=[0xff,0xf8,(7<<4)|4,(0<<4)|(4<<1)]
+    pushUtf8(bytes,b)
+    bytes.push((count-1)>>8,(count-1)&0xff)
+    bytes.push(crc8(bytes,0,bytes.length))
+    // CONSTANT subframe (kind=0) with 16-bit signed sample.
+    const val=blockVal(b)
+    const u=val<0?val+65536:val
+    bytes.push(0x00,(u>>8)&0xff,u&0xff)
+    const c16=crc16(bytes,0,bytes.length)
+    bytes.push((c16>>8)&0xff,c16&0xff)
+    const u8=Uint8Array.from(bytes)
+    encodedBlocks.push(u8)
+    relOffset+=u8.length
+  }
+  const out=[0x66,0x4c,0x61,0x43, 0x00,0,0,34]
+  const si=Buffer.alloc(34)
+  si.writeUInt16BE(bf,0);si.writeUInt16BE(bf,2)
+  const packed=(BigInt(rate)<<44n)|(0n<<41n)|(15n<<36n)|BigInt(frames)
+  si.writeBigUInt64BE(packed,10)
+  out.push(...si)
+  const stLen=seekpoints.length*18
+  out.push(0x83,(stLen>>16)&0xff,(stLen>>8)&0xff,stLen&0xff)
+  const st=Buffer.alloc(stLen)
+  seekpoints.forEach(([s,o,c],i)=>{
+    st.writeBigUInt64BE(BigInt(s),i*18)
+    st.writeBigUInt64BE(BigInt(o),i*18+8)
+    st.writeUInt16BE(c,i*18+16)
+  })
+  out.push(...st)
+  for(const blk of encodedBlocks)out.push(...blk)
+  const longFlac=Uint8Array.from(out).buffer
+  const info=streamInfo(longFlac)
+  assert.equal(info.codec,'flac')
+  assert.equal(info.frames,frames)
+  assert.equal(info.blockFrames,65535)
+  const sampleAt=rate*3650 // past 1 hour
+  const decoded=streamFrames(info,sampleAt,8,false)[0]
+  const expected=blockVal(Math.floor(sampleAt/bf))/32768
+  for(let i=0;i<8;i++)assert.equal(decoded[i],expected)
+}
+
+{
+  // >4 ambient beds are preserved (no .slice(0, 4) cap), BPM 10..600, >12 synth layers, >12s duration, >10000 range.
+  const beds=Array.from({length:8},()=>({preset:'wind',gain:0.2}))
+  const longLayers=Array.from({length:24},(_,i)=>({wave:'sine',hz:220+i*10,duration:120,gain:0.05}))
+  const mixer=new Mixer({
+    ambient:beds,
+    music:{preset:'pulse',bpm:400},
+    cues:{epic:{layers:longLayers,range:500000}}
+  },{volume:1,sound:true},'test')
+  assert.equal(mixer.ambient.length,8)
+  const {ctx,started}=device(48000)
+  mixer.install(ctx)
+  mixer.scene('playing',0)
+  assert.equal(mixer.beds.length,8)
+  assert.ok(Math.abs(mixer.step-30/400)<1e-9,'BPM 400 accepted')
+  const beforeCount=started.length
+  mixer.play('epic',{at:[0,0,-50000]},0.1)
+  const played=started.slice(beforeCount).filter(n=>n.kind==='Oscillator')
+  assert.equal(played.length,24,'24 synth layers played without 12-layer cap')
+  assert.ok(played[0].stopped>=120,'120s synth duration preserved without 12s cap')
+  const epicVoice=[...mixer.active].find(v=>v.name==='epic')
+  assert.equal(epicVoice.range,500000,'audible range >10000 preserved')
+  mixer.stop()
+}
+
+{
+  // Verify web/audio-graphs.mjs & web/audio-worklet.mjs lifted Doppler velocity (10000),
+  // range (1e6), stream queue cap (65536), and starts eviction cap (4096).
+  const fs=await import('node:fs')
+  const vm=await import('node:vm')
+  const graphsSrc=fs.readFileSync(new URL('../../web/audio-graphs.mjs',import.meta.url),'utf8')
+  const vtStart=graphsSrc.indexOf('const RATE=')
+  const vtEnd=graphsSrc.indexOf('export const sampleLibraryVersion=',vtStart)
+  const validTrigger=vm.runInNewContext(graphsSrc.slice(vtStart,vtEnd)+';validTrigger',{TextEncoder})
+  const buses={effects:true}
+  assert.equal(validTrigger({velocity:[5000,0,-8000],range:500000,bus:'effects'},buses),true)
+  assert.equal(validTrigger({velocity:[10001,0,0],bus:'effects'},buses),false)
+  assert.equal(validTrigger({range:1e6+1,bus:'effects'},buses),false)
+  assert.ok(graphsSrc.includes('this.pending.length+items.length>65536'))
+  assert.ok(graphsSrc.includes('this.starts.size>=4096'))
+
+  const workletSrc=fs.readFileSync(new URL('../../web/audio-worklet.mjs',import.meta.url),'utf8')
+  assert.ok(workletSrc.includes('this.pending.length+data.length>65536'))
+}
+console.log('PASS >3600s FLAC with 65535 block size, >4 ambient beds, and relaxed audio limits')

@@ -6,7 +6,7 @@ use anyhow::{Result,ensure,Context};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use world::{Asset,fingerprint,digest};
-const LIMIT:u64=384*1024*1024;
+const LIMIT:u64=16*1024*1024*1024;
 #[derive(Serialize,Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 struct Record{

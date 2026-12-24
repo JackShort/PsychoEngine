@@ -12,8 +12,9 @@ use std::{
 
 /// Starts both frames. A different engine build answers with another tag.
 const MAGIC: &[u8; 8] = b"PEAUDIO1";
-/// Cooked audio is at most 24 MiB. The answer adds a small report.
-const MAX_ANSWER: u64 = 32 << 20;
+/// Maximum framed answer from the isolated audio child process (covers both
+/// large streamed imports and up to 1 GiB uncompressed PCM decodes plus report).
+const MAX_ANSWER: u64 = 1088 << 20;
 pub(crate) const STOPPED: &str = "the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read. Export it again as WAV, FLAC, Ogg Vorbis or MP3";
 
 /// Decodes a recording held in memory and returns the edited PCM WAV and its report.
@@ -127,7 +128,7 @@ fn run(header: &Value, payload: &[u8]) -> Result<(Value, Vec<u8>)> {
     });
     let status = child.wait().context("the audio decoder could not finish")?;
     let output = output.context("the audio decoder gave no answer")??;
-    ensure!(output.len() as u64 <= MAX_ANSWER, "the audio decoder answer exceeds 32 MiB");
+    ensure!(output.len() as u64 <= MAX_ANSWER, "the audio decoder answer exceeds {} MiB", MAX_ANSWER >> 20);
     // A panic ends the child with a failure status, or a signal when panics abort.
     ensure!(status.success(), STOPPED);
     // The test harness prints its own lines around the answer.

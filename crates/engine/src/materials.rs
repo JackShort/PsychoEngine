@@ -120,14 +120,14 @@ pub const GUIDE: &str = concat!(
     "- Define master materials with material.set {base,id,material:{blend,cutoff,twoSided,unlit,shading,baseSurface,color,roughness,metallic,opacity,emission,wetness,repeat,maxDisplacementMeters,params,functions,surface,mask,vertex}}.\n",
     "- Derive lightweight variants with material.instance {base,id,instance:{parent,maxDisplacementMeters,params,...}} (instant uniform-only edits, zero shader recompile).\n",
     "- Inspect resolved parameters, vec4 packing layout, hasVertex, maxDisplacementMeters, BLAKE3 shaderFingerprint, vertexSafe, surface dependencies and scene users with material.inspect. Remove unreferenced records with material.remove.\n",
-    "- Bake static procedural materials into cooked MAT1 surface assets with material.bake {base,id,material,edge:512|1024|2048|4096,time,wetness,tileScale,virtual,slot}.\n",
+    "- Bake static procedural materials into cooked MAT1 surface assets with material.bake {base,id,material,edge:512|1024|2048|4096|8192,time,wetness,tileScale,virtual,slot}.\n",
     "WGSL Shader Contract:\n",
     "- surface body receives (p: MaterialInput, params: OEParams) and returns MaterialOutput. Start from var o = oe_surface(p); then mutate o.base, o.roughness, o.metallic, o.ao, o.emission, o.opacity, o.normal_tangent, o.normal_world, o.coat_weight, o.coat_roughness, o.sheen_weight, o.sheen_roughness and return o;.\n",
     "- MaterialInput fields: p.base, p.normal, p.geo_normal, p.position, p.uv, p.view_dir, p.roughness, p.metallic, p.ao, p.opacity, p.seconds, p.wetness, p.vertex_color.\n",
     "- Masked materials (blend:'masked', default cutoff 0.5) accept an optional lightweight mask body returning f32 alpha in [0,1] for shadow/depth cutouts.\n",
     "- World Position Offset (WPO) vertex hook: author material.vertex as the body of fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput. Start from var o = oe_vertex(v); then set o.offset (world-space metres) and optional o.normal_world (nonzero overrides shading normal) and return o;.\n",
     "- VertexInput fields: v.position, v.local_position, v.normal, v.uv, v.vertex_color, v.object_origin, v.seconds, v.wind, v.vertex_index. VertexOutput fields: o.offset, o.normal_world (helper oe_vertex(v)).\n",
-    "- maxDisplacementMeters in [0, 64] clamps GPU o.offset length AND inflates CPU culling/shadow bounds; overridable per MaterialInstance and per preview Candidate (candidate.materialInstances.<id>.maxDisplacementMeters) with zero shader recompile.\n",
+    "- maxDisplacementMeters in [0, 1000] clamps GPU o.offset length AND inflates CPU culling/shadow bounds; overridable per MaterialInstance and per preview Candidate (candidate.materialInstances.<id>.maxDisplacementMeters) with zero shader recompile.\n",
     "- Vertex-stage rules: pure stdlib math, noise/FBM/Voronoi (oe_hash*, oe_noise*, oe_fbm*, oe_ridged_fbm2, oe_voronoi*, oe_brick, oe_checker, oe_stripes, oe_fresnel, oe_rotate_uv, oe_remap), bounded loops, and vertexSafe MaterialFunctions are allowed; NO dpdx/dpdy/fwidth, oe_bump_height, oe_sample, oe_triplanar, oe_depth_fade, or discard.\n",
     "- Declare typed named parameters in material.params ({kind:'scalar'|'vec2'|'vec3'|'vec4'|'color'|'surface', default, min?, max?}) and read them as params.<name> in WGSL.\n",
     "- Built-in stdlib: oe_surface, oe_vertex, oe_hash1/2/22/3/33, oe_noise2/3, oe_fbm2/3, oe_ridged_fbm2, oe_voronoi2/3, oe_brick, oe_checker, oe_stripes, oe_sample, oe_triplanar, oe_blend_normals, oe_bump_height, oe_bump_from_grad, oe_fresnel, oe_rotate_uv, oe_remap, oe_depth_fade.\n",
@@ -215,15 +215,15 @@ fn validate_standalone_material_fields(name: &str, mat: &MaterialAsset) -> Resul
         ensure!((0.0..=1.0).contains(&v), "materials.{name}: wetness must be in [0, 1]");
     }
     if let Some(v) = mat.emission {
-        ensure!((0.0..=128.0).contains(&v), "materials.{name}: emission must be in [0, 128]");
+        ensure!((0.0..=100_000.0).contains(&v), "materials.{name}: emission must be in [0, 100000]");
     }
     if let Some(v) = mat.repeat {
-        ensure!((0.001..=1024.0).contains(&v), "materials.{name}: repeat must be in [0.001, 1024]");
+        ensure!((0.001..=65_536.0).contains(&v), "materials.{name}: repeat must be in [0.001, 65536]");
     }
     if let Some(v) = mat.max_displacement_m {
         ensure!(
-            v.is_finite() && (0.0..=64.0).contains(&v),
-            "materials.{name}: maxDisplacementMeters must be finite in [0, 64]"
+            v.is_finite() && (0.0..=1000.0).contains(&v),
+            "materials.{name}: maxDisplacementMeters must be finite in [0, 1000]"
         );
     }
     if let Some(c) = &mat.color {
@@ -992,8 +992,8 @@ pub fn bake(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
 
     let edge = a.int("edge", 512)?;
     ensure!(
-        matches!(edge, 512 | 1024 | 2048 | 4096),
-        "edge must be 512, 1024, 2048 or 4096"
+        matches!(edge, 512 | 1024 | 2048 | 4096 | 8192),
+        "edge must be 512, 1024, 2048, 4096 or 8192"
     );
     let time = a.get("time").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     ensure!(time.is_finite(), "time must be finite");
@@ -1004,8 +1004,8 @@ pub fn bake(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
     );
     let tile_scale = a.get("tileScale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     ensure!(
-        tile_scale.is_finite() && (0.001..=1024.0).contains(&tile_scale),
-        "tileScale must be finite in [0.001, 1024]"
+        tile_scale.is_finite() && (0.001..=65_536.0).contains(&tile_scale),
+        "tileScale must be finite in [0.001, 65536]"
     );
     let virtual_req = a.flag("virtual");
 
@@ -1163,10 +1163,10 @@ pub fn schema(name: &str, root: &mut Value) {
             "roughness":{"type":"number","minimum":0,"maximum":1},
             "metallic":{"type":"number","minimum":0,"maximum":1},
             "opacity":{"type":"number","minimum":0,"maximum":1},
-            "emission":{"type":"number","minimum":0,"maximum":128},
+            "emission":{"type":"number","minimum":0,"maximum":100000},
             "wetness":{"type":"number","minimum":0,"maximum":1},
-            "repeat":{"type":"number","minimum":0.001,"maximum":1024},
-            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":64,"description":"Maximum World Position Offset displacement in metres in [0, 64] (clamps GPU offset length and inflates CPU culling/shadow bounds). Pass null to clear."},
+            "repeat":{"type":"number","minimum":0.001,"maximum":65536},
+            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":1000,"description":"Maximum World Position Offset displacement in metres in [0, 1000] (clamps GPU offset length and inflates CPU culling/shadow bounds). Pass null to clear."},
             "params":{"type":"object","maxProperties":16,"additionalProperties":{"type":"object","additionalProperties":false,"required":["kind","default"],"properties":{
                 "kind":param_kind,
                 "default":{"description":"Scalar, [f32;2..4], #RRGGBB color, or surface asset ID (or '' for unbound)."},
@@ -1201,9 +1201,9 @@ pub fn schema(name: &str, root: &mut Value) {
             "twoSided":{"type":"boolean"},"unlit":{"type":"boolean"},"shading":{"type":"object"},
             "baseSurface":{"type":"string"},"color":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"},
             "roughness":{"type":"number","minimum":0,"maximum":1},"metallic":{"type":"number","minimum":0,"maximum":1},
-            "opacity":{"type":"number","minimum":0,"maximum":1},"emission":{"type":"number","minimum":0,"maximum":128},
-            "wetness":{"type":"number","minimum":0,"maximum":1},"repeat":{"type":"number","minimum":0.001,"maximum":1024},
-            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":64,"description":"Optional per-instance World Position Offset bound override in metres in [0, 64] (clamps GPU offset and inflates CPU bounds without recompiling shaders). Pass null to inherit parent."},
+            "opacity":{"type":"number","minimum":0,"maximum":1},"emission":{"type":"number","minimum":0,"maximum":100000},
+            "wetness":{"type":"number","minimum":0,"maximum":1},"repeat":{"type":"number","minimum":0.001,"maximum":65536},
+            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":1000,"description":"Optional per-instance World Position Offset bound override in metres in [0, 1000] (clamps GPU offset and inflates CPU bounds without recompiling shaders). Pass null to inherit parent."},
             "params":{"type":"object","description":"Override values for parameters declared on parent."},
             "description":{"type":"string"}
         }
@@ -1235,11 +1235,11 @@ pub fn schema(name: &str, root: &mut Value) {
             p["kind"]["enum"] = json!(["material", "instance", "function"]);
         }
         "material.bake" => {
-            p["edge"] = json!({"type":"integer","enum":[512,1024,2048,4096],"default":512,"description":"Output texture edge in pixels (512, 1024, 2048, or 4096)."});
+            p["edge"] = json!({"type":"integer","enum":[512,1024,2048,4096,8192],"default":512,"description":"Output texture edge in pixels (512, 1024, 2048, 4096, or 8192)."});
             p["time"]["description"] = json!("Evaluation time in seconds (default 0).");
             p["wetness"] = json!({"type":"number","minimum":0,"maximum":1,"default":0,"description":"Evaluation wetness in [0, 1] (default 0)."});
-            p["tileScale"] = json!({"type":"number","minimum":0.001,"maximum":1024,"default":1,"description":"UV tile scale multiplier (default 1)."});
-            p["virtual"]["description"] = json!("Emit tiled virtual texture pages (supported at 1024/2048; automatic at 4096).");
+            p["tileScale"] = json!({"type":"number","minimum":0.001,"maximum":65536,"default":1,"description":"UV tile scale multiplier (default 1)."});
+            p["virtual"]["description"] = json!("Emit tiled virtual texture pages (supported at 1024/2048; automatic at 4096/8192).");
             p["slot"] = json!({"type":"integer","minimum":0,"maximum":art::material::MAX_LAYERS - 1,"description":"Optional explicit global material slot; omit for automatic visual-only slot allocation."});
         }
         _ => {}
@@ -2149,8 +2149,8 @@ mod tests {
                 json!({"maxDisplacementMeters": -0.5, "vertex": "return oe_vertex(v);"}),
             ),
             (
-                "max_disp_over_64",
-                json!({"maxDisplacementMeters": 64.5, "vertex": "return oe_vertex(v);"}),
+                "max_disp_over_1000",
+                json!({"maxDisplacementMeters": 1000.5, "vertex": "return oe_vertex(v);"}),
             ),
         ] {
             let err = svc.call(
@@ -2216,5 +2216,43 @@ mod tests {
         assert_eq!(fps.len(), 68, "each unique programmable master must have a unique fingerprint");
         let list = inspect(&p, "r_test", &json!({})).unwrap();
         assert_eq!(list["materials"].as_object().unwrap().len(), 68);
+    }
+
+    #[test]
+    fn lifted_material_limits_and_8k_bake_schema() {
+        let (_dir, svc, _session, _rev) = open_test_service();
+        let ok = svc
+            .call(
+                "material.validate",
+                json!({
+                    "id": "sun_core",
+                    "material": {
+                        "emission": 50000.0,
+                        "repeat": 16384.0,
+                        "maxDisplacementMeters": 500.0,
+                        "vertex": "return oe_vertex(v);"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["valid"], true);
+        assert_eq!(ok["maxDisplacementMeters"], 500.0);
+
+        for bad in [
+            json!({"emission": 100001.0}),
+            json!({"repeat": 65537.0}),
+            json!({"maxDisplacementMeters": 1000.5, "vertex": "return oe_vertex(v);"}),
+        ] {
+            assert!(
+                svc.call("material.validate", json!({"id": "over_cap", "material": bad}))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+
+        let bake_schema = registry::get("material.bake").unwrap().describe();
+        let props = &bake_schema["inputSchema"]["properties"];
+        assert_eq!(props["edge"]["enum"], json!([512, 1024, 2048, 4096, 8192]));
+        assert_eq!(props["tileScale"]["maximum"], json!(65536));
     }
 }

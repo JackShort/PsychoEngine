@@ -26,8 +26,8 @@ pub fn average(pixels: &[u8], coverage: bool) -> [f32; 3] {
 /// Only these data types can be read. Nothing is extracted to the filesystem.
 pub fn archive(raw:&[u8])->Result<BTreeMap<String,Vec<u8>>>{
     let mut zip=zip::ZipArchive::new(Cursor::new(raw))?;
-    ensure!(zip.len()<=4096,"too many files in source archive");
-    let mut total=0;let mut files=BTreeMap::new();
+    ensure!(zip.len()<=65_536,"too many files in source archive");
+    let mut total=0u64;let mut files=BTreeMap::new();
     for i in 0..zip.len(){
         let mut f=zip.by_index(i)?;
         let path=f.enclosed_name().context("invalid member path")?;
@@ -35,7 +35,7 @@ pub fn archive(raw:&[u8])->Result<BTreeMap<String,Vec<u8>>>{
         if f.is_dir(){continue}
         let ext=path.extension().and_then(|k|k.to_str()).unwrap_or("").to_ascii_lowercase();
         if !["png","jpg","jpeg","tga","webp","ktx2","bin","gltf","glb","fbx","obj","mtl","usd","usda","usdc"].contains(&ext.as_str()){continue}
-        total+=f.size();ensure!(f.size()<=256*1024*1024&&total<=512*1024*1024,"archive expansion budget exceeded");
+        total=total.saturating_add(f.size());ensure!(f.size()<=4*1024*1024*1024&&total<=8*1024*1024*1024,"archive expansion budget exceeded");
         let name=f.name().to_string();let size=f.size();let mut b=Vec::with_capacity(size as usize);
         f.by_ref().take(size+1).read_to_end(&mut b)?;
         ensure!(b.len()as u64==size,"archive member changed size");

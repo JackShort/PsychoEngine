@@ -15,7 +15,7 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const profile=['mobile','compact','standard','high','ultra'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 let outputResolution=outputPreference(preference('game.renderer.outputResolution'))
 const savedAA=preference('game.renderer.antiAliasing')
@@ -417,7 +417,7 @@ function importRecording(replay){
     const file=picker.files[0]
     if(!file)return
     try{
-       if(file.size>16*1024*1024)throw Error('Recording must be under 16 MiB.')
+       if(file.size>128*1024*1024)throw Error('Recording must be under 128 MiB.')
        restore(saves.importRecording(await file.text()),replay?'replay':'load',true)
     }catch(e){persistence={...persistence,error:e.message}}
   }
@@ -444,7 +444,7 @@ function command(c,list){
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
     case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
-    case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
+    case 'speed':speed=Math.min(16,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
     case 'windowMode':setWindowMode(d.mode,list);break
     case 'outputResolution':case 'antiAliasing':setGraphics(c.name,d.mode);break
@@ -517,7 +517,7 @@ function command(c,list){
           const near=lens.nearMeters??0.07,far=lens.farMeters??490
           if(![lens.eye,lens.target].every(a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite))||
              Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155)||
-             !(typeof near==='number'&&typeof far==='number'&&Number.isFinite(near)&&Number.isFinite(far)&&near>=0.01&&far<=10000&&far>=near*1.0001&&far<=100000*near)){
+             !(typeof near==='number'&&typeof far==='number'&&Number.isFinite(near)&&Number.isFinite(far)&&near>=0.001&&far<=1e7&&far>=near*1.0001)){
              sample(errors,'Invalid camera lens',24);break
           }
           const {eye,target,fov,focus=0,roll=0,grade,optics,nearMeters,farMeters}=lens
@@ -966,9 +966,10 @@ function step(time,eyes){
 // The worker draws at the headset layer's size, within the texture limit,
 // and resolves the scene within a budget like the page's.
 function headsetShape([w,h]){
- const k=Math.min(1,8192/w,8192/h)
+ const k=Math.min(1,16384/w,16384/h)
  const width=Math.max(64,Math.round(w*k)),height=Math.max(48,Math.round(h*k))
- const s=Math.min(1,Math.sqrt((profile==='standard'?2.6e6:1.3e6)/(width*height)))
+ const low=profile==='compact'||profile==='mobile'
+ const s=Math.min(1,Math.sqrt((low?1.3e6:16e6)/(width*height)))
  return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}
 }
 function settleStereo(sequence,image){

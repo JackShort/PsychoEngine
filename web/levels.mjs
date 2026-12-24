@@ -10,7 +10,7 @@ const PIPELINES=60000
 export class LevelStream {
   constructor(index,files,{asset,send,publish,now,resident,timeoutMs=10000}){
     const folders=Object.values(index?.scenes||{})
-    if(index?.version!==1 || !folders.length || folders.length>32 ||
+    if(index?.version!==1 || !folders.length || folders.length>4096 ||
        !Object.hasOwn(index.scenes,index.initial) || index.scenes[index.initial]!=='' ||
        new Set(folders).size!==folders.length ||
        folders.some(v=>v!=='' && (typeof v!=='string'||!/^levels\/[0-9a-f]{20}\/$/.test(v)))){
@@ -436,7 +436,7 @@ export function extractBundleCellSlices(bytes){
 // draw, fetches a few digest-checked files at a time and installs them
 // between frames. Arrival order only changes what is drawn.
 export class CellFeed {
-  constructor(files,asset,{limit=4,every=8,index=null,bundleCacheLimit=8}={}){
+  constructor(files,asset,{limit=16,every=8,index=null,bundleCacheLimit=32}={}){
     this.files=files
     this.asset=asset
     this.limit=limit

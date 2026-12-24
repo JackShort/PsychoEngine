@@ -32,9 +32,9 @@ use std::{
 /// `crates/engine/src/diagnostics/mod.rs`.
 const READBACK_BUDGET: usize = 1024 * 1024 * 1024;
 
-/// Virtual tile settle period / limit / calm window matching `tests/runtime/harness.mjs`.
+/// Virtual tile settle period / limit / calm window matching `session.rs`.
 const VIRTUAL_SETTLE_PERIOD: u32 = 64;
-const VIRTUAL_SETTLE_LIMIT: u32 = 256;
+const VIRTUAL_SETTLE_LIMIT: u32 = 1024;
 const VIRTUAL_SETTLE_CALM: u32 = 6;
 
 fn native_module_digest() -> &'static str {
