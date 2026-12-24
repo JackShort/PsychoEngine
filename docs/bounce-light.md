@@ -56,6 +56,35 @@ Small steps of the sun add up. Once their sum matters, the probes wake, so a slo
 
 The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames.
 
+## Cloth and plants
+
+Rays do not meet the triangles of cloth and plants. A box stands in for each, for bounce light, for reflections, and for lamps without a shadow map. It lies where the model is now. The room that a model may move into widens only the box that decides whether to draw it.
+
+* **Live cloth.** The graphics card moves it and nothing reads it back. So the processor follows a few of its outermost points: each hangs from the pinned points and feels the same wind, weight and colliders. The box lies around them and turns with the cloth, so a curtain is a thin plate that leans with it. A gown has no single direction, and its box counts as partly filled. The box moves only once the cloth has moved by 8 percent of its size, at least 3 cm, so a gust does not wake the probes in every frame. In a film the box lies around all points of the cloth.
+* **Hair** keeps the box of its shape at rest.
+* **Plants in wind** get a box around the shape at rest and the same shape where the wind leans it on average. The gusts swing about that place.
+* **Displaced surfaces and materials with a vertex program** keep the box of the undisplaced shape. The processor does not know where the program puts a point, so a surface that a program moves far away lights its surroundings from its old place.
+
+Against the solver, the box of a 2 m panel is 0.1 to 0.25 m off once it hangs in steady wind. In the first second of a gust it trails, by up to 0.7 m at 2 m/s and 1.9 m at 8 m/s.
+
+A red cloth 2 m wide beside a 1 m box on open ground, against the [path tracer](mesh-tracing.md#path-traced-reference). Error is the summed difference over the reference's light and includes 3 to 5 percent of noise. "Before" had the box that decides what to draw:
+
+| View | Standard before | now | Compact before | now |
+| --- | --- | --- | --- | --- |
+| Lit side | 40% | 9% | 15% | 9% |
+| Shaded side | 42% | 10% | 16% | 11% |
+| Past the box | 22% | 10% | 12% | 10% |
+| Lit side, wind | 38% | 9% | 14% | 8% |
+| Shaded side, wind | 43% | 19% | 20% | 9% |
+| Past the box, wind | 21% | 10% | 12% | 10% |
+| Plants in wind | 15% | 15% | 15% | 15% |
+
+On the shaded side in wind on Standard, 9 of the 19 percent lie on the cloth itself and are a fault of the reference: there the leaning cloth lies inside its own plate and shades itself.
+
+The shaded side of the cloth gets as much bounce light as in the path tracer, and gets it from its first frame. It had a sixth of that.
+
+Two walls in the shade, with a flag of 2 m or a head of hair hanging in front of them, are 7 and 8 percent off on Standard and 10 and 13 on Compact. The same walls alone are 8 and 9 percent off.
+
 ## Light stays behind walls
 
 Two rules keep light out of closed rooms:
@@ -158,7 +187,8 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame and a lorry 16,000 to 24,000.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
 * Clouds that move with the wind and cast shadows count as a change of all light for every 8 m they travel. With them the field never rests and stays at the limit, 27,492 rays a frame on Standard.
-* The box that stands in for a cloth includes the distance it can travel, so it is much larger than the cloth. Things near it get too little light, tinted with its colour.
+* A large cloth that flaps in a storm moves its box several times in ten seconds and keeps the probes around it awake. Beside a panel of 2 m that is so at 32 m/s, about 23,000 rays a frame on Standard. At 16 m/s they rest.
+* A cloth, a plant or a skinned model bounces light as a box or a plate of one colour. No light passes through thin fabric to what lies behind it.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
 * The first-order harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.

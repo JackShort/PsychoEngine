@@ -2069,7 +2069,11 @@ impl Planner {
                         .as_ref()
                         .map(|s| s.offset(part.pose.weights(piece.node)));
                     let mut aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
+                    // What a surface may do next widens the box for culling.
+                    // In bounce light that room would count as filled.
+                    let mut solid = aabb;
                     if let Some(w) = piece.material.wind {
+                        solid = rest::swept(aabb, w, self.wind);
                         aabb = rest::blown(aabb, w, self.wind);
                     }
                     let piece_shading = part.finish.shading.or(piece.material.shading).unwrap_or_default();
@@ -2105,15 +2109,15 @@ impl Planner {
                         }
                     }
                     // Leaves a bend volume presses can leave the box they
-                    // sway in. Culling uses the grown box; detail, sorting
-                    // and light bounces keep the one at rest.
+                    // sway in. Culling uses the grown box; detail and sorting
+                    // keep the one at rest.
                     let reach = if piece.material.wind.is_some() && !self.bends.is_empty() {
                         let (lo, hi) = crate::bends::pad(&self.bends, aabb.lo, aabb.hi);
                         Bounds { lo, hi }
                     } else {
                         aabb
                     };
-                    current.push((matrix, aabb, offset, reach));
+                    current.push((matrix, aabb, offset, reach, solid));
                     bounds.union(aabb);
                     seen.union(reach);
                 }
@@ -2310,8 +2314,8 @@ impl Planner {
                     if kept.as_ref().is_some_and(|k| k.rows[i].ready) {
                         continue;
                     }
-                    let (matrix, b, offset, reach) = match &kept {
-                        Some(k) => (world, k.rows[i].bounds, None, k.rows[i].reach),
+                    let (matrix, b, offset, reach, solid) = match &kept {
+                        Some(k) => (world, k.rows[i].bounds, None, k.rows[i].reach, k.rows[i].solid),
                         None => current[i],
                     };
                     let old = if reset { matrix } else { part.previous[i] };
@@ -2625,7 +2629,7 @@ impl Planner {
                     } else { 1. };
                     let coverage = coverage * (1. - transmission);
                     let mut leaves = None;
-                    if part.gi && !beyond && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
+                    if part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015 {
                         let emitted = if eff_rtt_slot.is_some() {
                             color * part.emission * state.emission * override_emission
                         } else {
@@ -2662,7 +2666,13 @@ impl Planner {
                             && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
                         let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
-                        let leaf = |b: Bounds, fill: f32, local: Option<Bounds>| {
+                        let sheet = piece_has_sim
+                            .then(|| self.pres_sim.piece_box(sim_key, sim_root(&self.pres_sim, sim_key, matrix, &part.pose)))
+                            .flatten();
+                        let flat = sheet.is_some() && opacity >= 1. && !response.blend;
+                        // `local` has its own axes. A box that is `loose` around a
+                        // sheet too small or too round for them is open inside.
+                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, Mat4)>, loose: Option<f32>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
                                 return None;
@@ -2684,9 +2694,17 @@ impl Planner {
                             if piece.skin.is_some() {
                                 proxy = proxy.envelope(root.tag);
                             }
-                            let planes = local.filter(|_| rigid && coverage>=1.).and_then(|local| planes::Rigid::planes(local, matrix, &mut proxy));
+                            let planes = local.filter(|_| (rigid || flat) && coverage>=1.)
+                                .and_then(|(local, axes)| planes::Rigid::planes(local, axes, &mut proxy));
+                            if let Some(fill) = loose.filter(|_| planes.is_none()) {
+                                if fill * coverage < 1. {
+                                    proxy.albedo[3] = -fill * coverage;
+                                }
+                                proxy = proxy.envelope(root.tag);
+                            }
                             Some((proxy, planes))
                         };
+                        let divides = divides && sheet.is_none();
                         // Without room for them now there is none later in this frame either.
                         let full = self.proxies.len().saturating_add(proxies) > proxy_limit;
                         let split = if !divides || full && row.is_none() {
@@ -2695,16 +2713,26 @@ impl Planner {
                             let start = part.pose.starts[skin];
                             volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
                                 let joint = Some(part.pose.joints[start + bone]).filter(|j| *j != Mat4::ZERO)?;
-                                leaf(bounds.displaced(offset).transform(matrix * joint), fill, None)
+                                leaf(bounds.displaced(offset).transform(matrix * joint), fill, None, None)
                             }).collect()
                         } else {
                             piece.boxes.iter().filter_map(|&[lo, hi]| {
                                 let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-                                leaf(local.displaced(offset).transform(matrix),1.,Some(local))
+                                leaf(local.displaced(offset).transform(matrix),1.,Some((local,matrix)),None)
                             }).collect()
                         };
+                        let whole = if let Some(sheet) = sheet {
+                            let axes = Mat4::from_mat3(sheet.turn);
+                            let local = Bounds { lo: sheet.lo, hi: sheet.hi };
+                            let world = local.transform(axes);
+                            let d = (world.hi - world.lo).max(Vec3::splat(0.03));
+                            let fill = sheet.area * sheet.turn.z_axis.abs().element_sum() / (d.x * d.y + d.y * d.z + d.z * d.x);
+                            leaf(world, 1., Some((local, axes)), Some(fill.min(1.)))
+                        } else {
+                            leaf(solid, volume.coverage, Some((volume.rest, matrix)), None)
+                        };
                         if !sheer {
-                            leaves = Some(rest::Leaves { whole: leaf(b, volume.coverage, Some(volume.rest)), split, count: if divides { proxies } else { usize::MAX } });
+                            leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
                         }
                     }
                     if advancing {

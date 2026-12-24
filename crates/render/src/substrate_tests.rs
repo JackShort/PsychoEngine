@@ -26,8 +26,12 @@ fn wait_gpu<F: std::future::Future>(d: Option<&wgpu::Device>, f: F) -> F::Output
 }
 
 fn front_camera() -> crate::rig::View {
-    let eye = vec3(0.0, 0.0, 4.0);
-    let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+    camera_at(0.0)
+}
+
+fn camera_at(x: f32) -> crate::rig::View {
+    let eye = vec3(x, 0.0, 4.0);
+    let view = Mat4::look_at_rh(eye, vec3(x, 0.0, 0.0), Vec3::Y);
     let proj = crate::lens::perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
     crate::rig::View {
         eye,
@@ -146,12 +150,18 @@ fn planner_packs_composable_slabs_runtime_overrides_and_displacement_bounds() {
     assert_eq!(obj.meta[3] >> 8, 1, "meta[3] points to 1-based slab header row");
     assert_eq!(plan.morphs.rows[0], [0, 0, 0x8000_0000 | 2, 0]);
     assert_eq!(plan.morphs.rows[1], shading.pack_slab());
-    // Displaced AABB expanded by 0.12 m in all directions (proxy reflects expanded bounds).
-    assert!(plan.proxies[0].max[2] >= 0.11, "expected displaced AABB Z >= 0.11, got {:?}", plan.proxies[0].max);
+    // The box for bounce light stays where the surface is.
+    assert!(plan.proxies[0].max[2] < 0.02, "{:?}", plan.proxies[0].max);
 
     // 2. Runtime MaterialOverride dynamically activates coat & sheen on a plain Standard piece.
     let (p2, manifest2, mut stream2) = single_quad_project(None);
     let mut plan2 = Planner::new(&p2, &manifest2, &mut stream2).unwrap();
+    // The box for culling grows by the 0.12 m: a little out of view the displaced
+    // quad is still drawn, and the plain one is not.
+    for (plan, visuals, drawn) in [(&mut plan, &manifest.visuals, 1), (&mut plan2, &manifest2.visuals, 0)] {
+        plan.extract(visuals, &camera_at(3.45), 0.0, true, false, 32, None, |_| Some(Presentation::default()));
+        assert_eq!(plan.opaque.draws.len(), drawn);
+    }
     let mut mats = BTreeMap::new();
     mats.insert(
         "body".into(),

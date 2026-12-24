@@ -137,6 +137,8 @@ pub(super) struct Row {
     /// In the world and in the wind of this frame, without and with the bends.
     pub bounds: Bounds,
     pub reach: Bounds,
+    /// What it fills in the bounce light, which is less than it may reach.
+    pub solid: Bounds,
     /// Whether the rest of the row is known.
     pub ready: bool,
     pub leaves: Option<Leaves>,
@@ -144,10 +146,10 @@ pub(super) struct Row {
     pub made: Option<Made>,
 }
 impl Row {
-    /// Its one box in the bounce light, which grows with the wind.
+    /// Its one box in the bounce light, which leans with the wind.
     pub fn whole(&self, mut proxy: BoxProxy) -> BoxProxy {
         if self.still.is_some() {
-            let (lo, hi) = thick(self.bounds);
+            let (lo, hi) = thick(self.solid);
             proxy.min[..3].copy_from_slice(&lo.to_array());
             proxy.max[..3].copy_from_slice(&hi.to_array());
         }
@@ -171,12 +173,12 @@ pub(super) struct Rest {
 impl Rest {
     /// Keep the boxes of a part whose pieces stay as they are for as long as
     /// its actor does. `now` has them as they are in this wind.
-    pub fn new(model: &Model, volume: &[Volume], place: Mat4, pose: &Pose, now: &[(Mat4, Bounds, Option<Bounds>, Bounds)], wind: f32) -> Option<Self> {
+    pub fn new(model: &Model, volume: &[Volume], place: Mat4, pose: &Pose, now: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)], wind: f32) -> Option<Self> {
         let suits = model.rig.is_empty() && model.strand_pixels <= 0.
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
-        let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach))| Row {
+        let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, pose, None, None), w)),
-            bounds, reach, ready: false, leaves: None, made: None,
+            bounds, reach, solid, ready: false, leaves: None, made: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());
         let mut all = Bounds::default();
@@ -195,6 +197,7 @@ impl Rest {
         for row in &mut self.rows {
             if let Some((still, w)) = row.still {
                 row.bounds = blown(still, w, wind);
+                row.solid = swept(still, w, wind);
                 let (lo, hi) = crate::bends::pad(bends, row.bounds.lo, row.bounds.hi);
                 row.reach = Bounds { lo, hi };
             }
@@ -210,6 +213,12 @@ impl Rest {
             self.rows.iter_mut().for_each(|r| r.ready = false);
         }
     }
+}
+/// The box of a piece in still air and where this wind leans it on average.
+pub(super) fn swept(mut still: Bounds, by: art::visual::wind::Wind, wind: f32) -> Bounds {
+    let lean = by.mean_lean(wind);
+    still.union(Bounds { lo: still.lo + lean, hi: still.hi + lean });
+    still
 }
 /// The box of a piece in still air, as far as this wind can move it.
 pub(super) fn blown(mut still: Bounds, by: art::visual::wind::Wind, wind: f32) -> Bounds {

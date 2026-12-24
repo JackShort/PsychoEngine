@@ -87,6 +87,12 @@ impl Wind {
         // Primary gust (lean 0.35 + 0.65 * 1.42 = 1.273) + lateral (0.35) + flutter.
         (self.amplitude * 1.45 + self.flutter * 1.75) * w
     }
+
+    /// Where the tips lean on average. The gusts swing about it.
+    pub fn mean_lean(self, weather_wind: f32) -> Vec3 {
+        let push = 0.35 * self.amplitude * effective_wind(weather_wind);
+        Vec3::new(0.9325048 * push, -0.18 * push.abs(), 0.3611576 * push)
+    }
 }
 
 /// Encode a bend weight in `0..=1` into the spare `normal[3]` signed byte (`0..=127`).
@@ -190,6 +196,11 @@ mod tests {
         let b = displace(Vec3::new(11., 5., 2.), Vec3::new(10., 0., 0.), 1., cfg, 1.5, 4.2);
         assert!(a.length() > 0.02, "expected visible foliage sway, got {a:?}");
         assert!(a.distance(b) > 0.01, "neighboring trees should vary spatially: {a:?} vs {b:?}");
+        // The mean of the gusts, which the stand-in for bounce light leans by.
+        let tips = (0..6000).map(|i| displace(Vec3::new(1., 5., 2.), Vec3::ZERO, 1., cfg, 1.5, i as f32 * 0.05));
+        let mean = tips.sum::<Vec3>() / 6000.;
+        let lean = cfg.mean_lean(1.5);
+        assert!((mean - lean).with_y(0.).length() < 0.15 * lean.length(), "{mean:?} against {lean:?}");
     }
 
     #[test]

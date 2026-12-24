@@ -5,11 +5,12 @@
 //! solvers (`XpbdClothSim`, `HairStrandGroomSim`) and the WebGPU compute runner (`GpuXpbdRunner`
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
 pub mod cloth_wrap;
+mod stand_in;
 use cloth_wrap::When;
 use ::render::gpu;
 pub use ::render::gpu_sim::{
     FilmMotion, Held, HeldSimHandle, MAX_SIM_DT, PartDiscovery, PieceStreamDesc,
-    PresentationSimHandle, PresentationSimHost, SimPieceKey, SimPrograms,
+    PresentationSimHandle, PresentationSimHost, SheetBox, SimPieceKey, SimPrograms,
 };
 use art::cloth::{
     ClothCollider, ClothParams, ClothTopology, ConstraintBatch, DihedralBendConstraint,
@@ -2345,6 +2346,7 @@ enum EntryRef {
 
 struct ClothEntry {
     sim: XpbdClothSim,
+    stand_in: stand_in::StandIn,
     base_wind: Vec3,
     local_colliders: Vec<ClothCollider>,
     coarse: cloth_wrap::Surface,
@@ -3328,6 +3330,7 @@ impl PresentationSim {
     ) -> usize {
         let idx = self.cloth.len();
         self.cloth.push(ClothEntry {
+            stand_in: stand_in::StandIn::new(&ext.sim.rest_positions, &ext.sim.triangles, &ext.sim.inv_masses),
             sim: ext.sim,
             base_wind,
             local_colliders,
@@ -3791,6 +3794,25 @@ impl PresentationSim {
         }
     }
 
+    pub fn piece_box(&self, key: SimPieceKey, sim_root: Mat4) -> Option<SheetBox> {
+        let (EntryRef::Cloth(i) | EntryRef::Fine(i)) = *self.lookup.get(&key)? else {
+            return None;
+        };
+        let e = &self.cloth[i];
+        Some(match &self.film {
+            Some(film) => match film_held_cloth(film, i) {
+                Some((held, from)) => {
+                    let by = self.origin - from;
+                    e.stand_in.of(sim_root, &held.points[0].iter().map(|p| *p + by).collect::<Vec<_>>())
+                }
+                None => e.stand_in.at_rest(sim_root),
+            },
+            // One that was not drawn starts from rest.
+            None if !e.initialized || self.epoch.wrapping_sub(e.last_active_epoch) > 1 => e.stand_in.at_rest(sim_root),
+            None => e.stand_in.shown(sim_root),
+        })
+    }
+
     pub fn begin_frame(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.active_draws = 0;
@@ -3822,6 +3844,7 @@ impl PresentationSim {
         let to = Mat4::from_translation(by);
         for e in &mut self.cloth {
             e.pending_root = to * e.pending_root;
+            e.stand_in.shift(by);
             e.sim.shift(by);
         }
         for e in &mut self.grooms {
@@ -3975,6 +3998,11 @@ impl PresentationSim {
             if use_gpu {
                 let r = runner.unwrap();
                 let att = entry.gpu.as_mut().unwrap();
+                if entry.pending_reset {
+                    entry.stand_in.reset(entry.pending_root);
+                } else {
+                    entry.stand_in.step(entry.pending_root, &entry.sim.params, &world_cols, entry.sim.time, dt);
+                }
                 entry.sim.set_colliders(world_cols, entry.pending_reset);
                 let prep = r.prepare_live_cloth(
                     q,
@@ -4015,6 +4043,9 @@ impl PresentationSim {
                 } else {
                     entry.sim.set_root_transform(entry.pending_root);
                     entry.sim.step(dt);
+                }
+                if film.is_none() {
+                    entry.stand_in.follow(entry.pending_root, &entry.sim.positions);
                 }
                 for surface in std::iter::once(&entry.coarse).chain(&entry.fine).filter(|_| shown) {
                     surface.write(q, deltas, When::Now, &entry.sim, entry.pending_root, &mut self.cpu_scratch);
@@ -4290,6 +4321,10 @@ impl PresentationSimHandle for PresentationSim {
 
     fn piece_travel(&self, key: SimPieceKey) -> f32 {
         PresentationSim::piece_travel(self, key)
+    }
+
+    fn piece_box(&self, key: SimPieceKey, sim_root: Mat4) -> Option<SheetBox> {
+        PresentationSim::piece_box(self, key, sim_root)
     }
 
     fn begin_frame(&mut self) {
@@ -4577,6 +4612,31 @@ pub(crate) mod tests {
             let depth = sheet.positions.iter().map(|p| p.z.abs()).fold(0.0, f32::max);
             let moved = sheet.positions.iter().zip(&before).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
             assert!(depth < 1e-4 && moved < 1e-3, "{steps} steps: {depth} m out of plane, {moved} m in a frame");
+        }
+
+        // What stands in for a cloth in bounce light goes where the cloth goes, and
+        // then keeps still while the gusts only sway it.
+        for wind in [0.0, 2.0, 4.0, 8.0] {
+            let params = ClothParams { wind: vec3(0.0, 0.0, wind), ..Default::default() };
+            let mut sim = XpbdClothSim::new(flat_panel(12, 12, 2.0, 2.0, &params), params);
+            let mut stand_in = stand_in::StandIn::new(&sim.rest_positions, &sim.triangles, &sim.inv_masses);
+            let root = Mat4::IDENTITY;
+            stand_in.reset(root);
+            let mut settled = None;
+            for frame in 0..420 {
+                stand_in.step(root, &sim.params, &[], sim.time, 1.0 / 60.0);
+                sim.step(1.0 / 60.0);
+                let now = stand_in.shown(root);
+                let off = now.moved(&stand_in.of(root, &sim.positions));
+                assert!(frame < 90 || off < if frame < 180 { 1.0 } else { 0.5 }, "wind {wind}, frame {frame}: {off} m off");
+                if frame >= 180 {
+                    let changes = settled.get_or_insert((now, 0));
+                    if changes.0 != now {
+                        *changes = (now, changes.1 + 1);
+                    }
+                }
+            }
+            assert!(settled.unwrap().1 <= 3, "wind {wind} moves it {} times in 4 s", settled.unwrap().1);
         }
 
         // 2. Capsule body-collider non-penetration with Coulomb friction.
@@ -5725,11 +5785,18 @@ pub(crate) mod tests {
                 q.submit([enc.finish()]);
                 held = film.then(|| Arc::new(v.hold_presentation_sim()));
             }
-            banks(v)
+            let by = v.proxies().iter().map(|p| [p.min, p.max].map(|c| Vec3::from_slice(&c) - by)).collect::<Vec<_>>();
+            (banks(v), by)
         };
         for mode in ["live", "off line", "film"] {
-            let still = across(&mut visuals, mode, Vec3::ZERO);
-            let moved = across(&mut visuals, mode, vec3(-128., -64., 64.));
+            let (still, boxes) = across(&mut visuals, mode, Vec3::ZERO);
+            let (moved, along) = across(&mut visuals, mode, vec3(-128., -64., 64.));
+            // What stands in for them in bounce light is no larger than they are.
+            assert!(!boxes.is_empty() && boxes.len() == along.len());
+            for ([lo, hi], [lo2, hi2]) in boxes.iter().zip(&along) {
+                assert!(lo.distance(*lo2).max(hi.distance(*hi2)) < 0.01, "{mode}: {lo} {hi} against {lo2} {hi2}");
+                assert!((*hi - *lo).max_element() < 1.5, "{mode}: {lo} {hi}");
+            }
             for (still, moved) in still.iter().zip(&moved) {
                 let apart = still.iter().zip(moved).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 let most = still.chunks(8).map(|v| vec3(v[0], v[1], v[2]).length()).fold(0f32, f32::max);

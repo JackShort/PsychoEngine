@@ -10,7 +10,7 @@
 //! `render` compiles zero cloth/groom simulation code or shaders and keeps
 //! `Visuals::deltas` untouched at zero overhead.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -35,6 +35,24 @@ pub struct PieceStreamDesc {
     pub now_word: u32,
     pub old_word: u32,
     pub travel: f32,
+}
+
+/// The box around a live cloth now, along the axes of `turn`. It stands in for
+/// the cloth in bounce light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheetBox {
+    pub turn: Mat3,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    /// Square metres of cloth, one side.
+    pub area: f32,
+}
+impl SheetBox {
+    /// Metres that the corner furthest from its place in `other` is away.
+    pub fn moved(&self, other: &Self) -> f32 {
+        let corner = |b: &Self, k: usize| b.turn * Vec3::from_array(std::array::from_fn(|a| if k >> a & 1 == 0 { b.lo[a] } else { b.hi[a] }));
+        (0..8).map(|k| corner(self, k).distance(corner(other, k))).fold(0., f32::max)
+    }
 }
 
 /// Placed model-part summary inspected by [`PresentationSim::discover`].
@@ -120,6 +138,8 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn has_piece(&self, key: SimPieceKey) -> bool;
     fn piece_dominant_bone(&self, key: SimPieceKey) -> Option<(usize, usize)>;
     fn piece_travel(&self, key: SimPieceKey) -> f32;
+    /// Where a cloth is now. Hair keeps to its shape at rest and has none.
+    fn piece_box(&self, key: SimPieceKey, sim_root: Mat4) -> Option<SheetBox>;
     fn begin_frame(&mut self);
     fn set_film(&mut self, film: Option<FilmMotion>);
     /// Before the pieces of every draw: how far the origin of a streamed world has moved since the
@@ -317,6 +337,10 @@ impl PresentationSim {
 
     pub fn piece_travel(&self, key: SimPieceKey) -> f32 {
         self.inner.as_ref().map_or(0.0, |s| s.piece_travel(key))
+    }
+
+    pub fn piece_box(&self, key: SimPieceKey, sim_root: Mat4) -> Option<SheetBox> {
+        self.inner.as_ref()?.piece_box(key, sim_root)
     }
 
     pub fn begin_frame(&mut self) {
