@@ -391,6 +391,19 @@ impl Targets {
     ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
         forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter, keep_indirect)
     }
+    /// The attachments of a pass that draws depth before the forward pass.
+    /// That one clears all but the tags, so a tiled GPU need not write the
+    /// others. `go_on` adds to the tags of an earlier pass.
+    pub(super) fn depth_attachments(&self, go_on: bool) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
+        let mut out = self.forward_attachments(go_on, false, false);
+        for (slot, attachment) in out.iter_mut().enumerate() {
+            let tags = slot.checked_sub(2).and_then(|i| self.signals.iter().nth(i)).is_some_and(|img| img.texture.format() == TextureFormat::R32Uint);
+            if let Some(a) = attachment.as_mut().filter(|_| !tags) {
+                a.ops.store = w::StoreOp::Discard;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

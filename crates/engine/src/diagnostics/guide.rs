@@ -76,7 +76,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "fog":{"type":"number","minimum":0},"exposure":{"type":"number","minimum":0},"effects":{"type":"boolean"},
                 "gi":{"type":"integer","minimum":0,"maximum":2},"rays":{"type":"integer","minimum":0,"maximum":192},
                 "clusterError":{"type":"number","minimum":0,"maximum":1000000,"description":"Override the static geometry error target in pixels. Zero requests leaves."},
-                "clusterDepth":{"type":"boolean","description":"Use conservative depth rejection for static clusters. Defaults off for object isolation."},
+                "clusterDepth":{"type":"boolean","description":"Leave out clusters and whole pieces that stand behind others. Defaults off for object isolation."},
                 "shadowCacheMiB":{"type":"integer","minimum":0,"maximum":32768,"description":"Override sun shadow static cache budget in MiB. Zero forces full redraws."},
                 "lights":{"type":"array","maxItems":MAX_LOCAL_LIGHTS,"items":{"type":"object","required":["pos_radius","color_watts"],
                     "properties":{"pos_radius":vector(4),"color_watts":vector(4)}}}

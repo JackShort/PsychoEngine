@@ -27,6 +27,7 @@ pub(crate) use distant_shadow::ShadowState;
 use crate::lens::Lens;
 use super::quality;
 use crate::surfaces::{Kind,Kinds};
+use crate::behind::Share;
 #[path = "surfaces_later.rs"]
 mod later;
 use later::{cloudy,lit_ground,possible};
@@ -209,7 +210,7 @@ struct Programs{
     graph:graphics::Modules,
     clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,
     vis:crate::visbuffer::VisPrograms,
-    medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
+    medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,behind:crate::behind::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     particle_overlay:RenderPipeline,
@@ -255,7 +256,7 @@ impl Programs{
        surface,custom,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d),
-       select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
+       select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
@@ -2505,6 +2506,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,stale,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind);
+      if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
       if instances_reallocated||custom_upgraded{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
@@ -2610,7 +2612,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           let mut pass=commands.begin_render_pass(&w::RenderPassDescriptor{label:Some("film tile requests"),
               color_attachments:&self.targets.forward_attachments(false,false,false)[..self.program.signals.formats().len()],
               depth_stencil_attachment:z_attach_scene(&self.targets.depth.view),..Default::default()});
-          self.record_coverage(&mut pass,false);
+          self.record_coverage(&mut pass,false,Share::All);
           drop(pass);
           // A film adds up the requests of an exposure itself, with `filmTiles`.
           if !offline&&let (Some(requests),Some(gather))=(self.targets.signals.feedback.as_ref(),self.program.gather.as_ref()){
@@ -3020,7 +3022,7 @@ impl Renderer{
           geo.instances.draw(pass,&geo.source,false);
       }
   }
-  pub(super) fn record_custom_gbuf(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView){
+  pub(super) fn record_custom_gbuf(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets,depth_view:&w::TextureView,share:Share){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some((m_vis,bind))=geo.visuals.as_ref().zip(b.visuals.as_ref())else{return};
       let ranges=m_vis.custom_gbuf_ranges();
@@ -3040,10 +3042,10 @@ impl Renderer{
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
           let (Some(pipe),Some(bg))=(active.programs.gbuf_model(),cbind.gbuf_model.as_ref())else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-          m_vis.draw_custom(&mut pass,range);
+          m_vis.draw_custom(&mut pass,range,share);
       }
   }
-  pub(super) fn record_opaque_models(&self,pass:&mut w::RenderPass<'_>,i:usize){
+  pub(super) fn record_opaque_models(&self,pass:&mut w::RenderPass<'_>,i:usize,share:Share){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some(((m_vis,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
       use crate::visual::Program;
@@ -3051,7 +3053,7 @@ impl Renderer{
           if !m_vis.draws(program){continue}
           let (Some(pipeline),Some(group))=(p.kind(kind),&bind.kinds[kind as usize]) else{continue};
           pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
-          m_vis.draw_opaque(pass,program);
+          m_vis.draw_opaque(pass,program,share);
       }
       for range in m_vis.custom_forward_opaque_ranges(){
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
@@ -3062,7 +3064,7 @@ impl Renderer{
           };
           let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);
-          m_vis.draw_custom(pass,range);
+          m_vis.draw_custom(pass,range,share);
       }
   }
   pub(super) fn record_transparent_models(
@@ -3078,7 +3080,7 @@ impl Renderer{
       let Some(((m,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
-      m.bind_model_buffers(pass,true);
+      m.bind_model_buffers(pass);
       let mut active_master:Option<u32>=None;
       for (k,draw) in draws.iter().enumerate().skip(from.0){
           if k>to.0||(k==to.0&&to.1<=draw.instances.start){break}
@@ -3158,7 +3160,8 @@ impl Renderer{
           self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,from,to);
       }
   }
-  fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
+  /// The depth of the scene. `share` names the whole pieces of models that it draws.
+  fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool,share:Share){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
         let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -3193,68 +3196,70 @@ impl Renderer{
                 use crate::visual::Program;
                 for kind in [Program::Plain,Program::Deep,Program::Living].into_iter().filter(|&k|v.draws(k)){
                     set_id(pass,0);
-                    v.draw_opaque(pass,kind);
+                    v.draw_opaque(pass,kind,Share::All);
                 }
                 for range in v.custom_opaque_ranges(){
                     set_id(pass,range.master);
-                    v.draw_custom(pass,range);
+                    v.draw_custom(pass,range,Share::All);
                 }
                 let trans_draws=v.transparent_draws_slice();
                 if !trans_draws.is_empty(){
-                    v.bind_model_buffers(pass,true);
+                    v.bind_model_buffers(pass);
                     for item in trans_draws{
                         set_id(pass,item.custom_master);
                         pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
                     }
                 }
-            }else{
-                use crate::visual::Program;
-                let mut solid=None;
-                for kind in [Program::Plain,Program::Deep,Program::Living]{
-                    if v.has_cuts(kind){
-                        if solid!=Some(false){
-                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
-                            solid=Some(false);
-                        }
-                        v.draw_cuts(pass,kind);
-                    }
-                    if v.has_opaque(kind,false){
-                        if solid!=Some(true){
-                            pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
-                            solid=Some(true);
-                        }
-                        v.draw_direct(pass,kind,false);
-                    }
-                    if v.has_opaque(kind,true){
-                        if solid!=Some(false){
-                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
-                            solid=Some(false);
-                        }
-                        v.draw_direct(pass,kind,true);
-                    }
+            }else{self.record_model_coverage(pass,share)}
+        }
+  }
+  /// The depth of opaque models: whole pieces of `share`, and clustered
+  /// placements unless only the late pieces are wanted.
+  fn record_model_coverage(&self,pass:&mut w::RenderPass<'_>,share:Share){
+        let p=&self.program;
+        let models=self.steady.world.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.bind.visuals.as_ref());
+        let Some(((v,program),bind))=models else{return};
+        use crate::visual::Program;
+        let clusters=share!=Share::Late;
+        let mut solid=None;
+        for kind in [Program::Plain,Program::Deep,Program::Living]{
+            if clusters&&v.has_cuts(kind){
+                if solid!=Some(false){
+                    pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                    solid=Some(false);
                 }
-                for range in v.custom_opaque_ranges(){
-                    let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
-                    if range.masked{
-                        if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
-                            pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-                        }else{
-                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
-                        }
-                    }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
-                        pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-                    }else{
-                        pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
-                    }
-                    v.draw_custom_direct(pass,range);
-                    if range.cuts{
-                        // The solid programs find a piece by the index of its
-                        // draw, which every indirect draw of a cut shares.
-                        if !range.masked{pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);}
-                        v.draw_custom_cuts(pass,range);
-                    }
-                }
+                v.draw_cuts(pass,kind);
             }
+            if v.has_opaque(kind,false){
+                if solid!=Some(true){
+                    pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+                    solid=Some(true);
+                }
+                v.draw_direct(pass,kind,false,share);
+            }
+            if v.has_opaque(kind,true){
+                if solid!=Some(false){
+                    pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                    solid=Some(false);
+                }
+                v.draw_direct(pass,kind,true,share);
+            }
+        }
+        for range in v.custom_opaque_ranges(){
+            let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
+            if range.masked{
+                if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
+                    pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                }else{
+                    pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                }
+            }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
+                pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+            }else{
+                pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+            }
+            v.draw_custom_direct(pass,range,share);
+            if clusters&&range.cuts{v.draw_custom_cuts(pass,range);}
         }
   }
   pub(super) fn resize_native_plugins(&mut self){
@@ -3358,12 +3363,12 @@ impl Renderer{
             let builtin=v.builtin_cascade_draws(level,dynamic);
             if !builtin.is_empty(){
                 pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-                v.draw_slice(pass,builtin,true);
+                v.draw_slice(pass,builtin);
             }
             let custom_ranges=v.custom_cascade_ranges(level,dynamic);
             if !custom_ranges.is_empty(){
                 let draws=v.cascade_draws_slice(level,dynamic);
-                v.bind_model_buffers(pass,true);
+                v.bind_model_buffers(pass);
                 for range in custom_ranges{
                     let Some((pipe,bg))=custom(range.master,range.masked)else{continue};
                     pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
@@ -3490,10 +3495,18 @@ impl Renderer{
     let ids=matches!(self.frame.settings[2],4|12);
     let depth_cut=cluster_depth&&!ids&&domains!=0;
     let has_custom_gbuf=!ids&&v.custom_gbuf.is_some()&&geo.visuals.as_ref().is_some_and(|m|m.has_custom_gbuf_draws());
-    let separate_depth=depth_cut||has_custom_gbuf;
+    let behind=geo.visuals.as_ref().map(|m|&m.behind).filter(|b|k==0&&!ids&&b.looks());
+    let hide=behind.is_some_and(|b|b.culls());
+    let [first,seen]=if hide{[Share::First,Share::Seen]}else{[Share::All;2]};
+    let separate_depth=depth_cut||has_custom_gbuf||hide;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
     for (cut,_) in geo.cuts(){cut.clear(e,false)}
+    if let Some(b)=behind{
+        b.clear(e);
+        // The tiles still hold the depth of the last frame.
+        dispatch(e,"coarse depth of the last frame",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
+    }
     {
         journal.add(Pass::Visibility);
         encoded|=1<<0;
@@ -3502,6 +3515,7 @@ impl Renderer{
         for (cut,source,joints) in geo.cuts_with_joints(){
             cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,false,k);
         }
+        if let Some(b)=behind{b.encode(&self.device,&mut pass,&p.behind,&r.uniform,(&v.hiz.view,&v.wide.view),false);}
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // Treat the current depth prepass as the only occlusion authority for
@@ -3511,11 +3525,11 @@ impl Renderer{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(if depth_cut{"cluster visibility prepass"}else{"depth prepass"}),
             timestamp_writes:render(17),
-            color_attachments:&v.forward_attachments(false,false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
-        self.record_coverage(&mut pass,false);
+            color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
+        self.record_coverage(&mut pass,false,first);
         drop(pass);
-        if depth_cut{
-            for (cut,_) in geo.cuts(){cut.clear(e,true)}
+        if depth_cut||hide{
+            if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
             // Split storage-texture writes (hiz, wide) from subsequent sampled reads into
             // separate compute passes to guarantee explicit cross-pass synchronization on Metal/Vulkan.
@@ -3523,14 +3537,16 @@ impl Renderer{
             dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
             let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
             encoded|=1<<5;
-            for (cut,source,joints) in geo.cuts_with_joints(){
+            for (cut,source,joints) in geo.cuts_with_joints().filter(|_|depth_cut){
                 cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,true,k);
             }
+            if let Some(b)=behind.filter(|_|hide){b.encode(&self.device,&mut pass,&p.behind,&r.uniform,(&v.hiz.view,&v.wide.view),true);}
             drop(pass);
-            if observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
+            if depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
         }
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
+    if let Some(b)=behind{b.schedule(e);}
     let vis_active=!ids&&self.quality.has(quality::VIS_BUFFER)&&v.vis.is_some()
         &&geo.visuals.as_ref().is_some_and(|m|m.vis_supported&&m.cuts.is_some());
     if vis_active
@@ -3541,7 +3557,12 @@ impl Renderer{
     }
     if has_custom_gbuf && let Some(cg)=&v.custom_gbuf{
         journal.add(Pass::CustomGbuf);
-        self.record_custom_gbuf(e,cg,&v.depth.view);
+        if hide{
+            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
+                color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
+            self.record_model_coverage(&mut pass,Share::Late);
+        }
+        self.record_custom_gbuf(e,cg,&v.depth.view,seen);
     }
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
@@ -3551,10 +3572,12 @@ impl Renderer{
         encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(separate_depth,light_kept,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
-        if !separate_depth{self.record_coverage(&mut pass,ids);}
+        if !separate_depth{self.record_coverage(&mut pass,ids,Share::All);}
+        // Pieces that came into sight since the last frame.
+        else if hide&&!has_custom_gbuf{self.record_model_coverage(&mut pass,Share::Late);}
         if !ids{
         self.record_scenery(&mut pass,i);
-        self.record_opaque_models(&mut pass,i);
+        self.record_opaque_models(&mut pass,i,seen);
         if has_custom_gbuf
             && let (Some(cg),Some(resolve_pipe))=(&v.custom_gbuf,p.surface.custom_resolve_ready_pipe())
         {
@@ -3634,7 +3657,7 @@ impl Renderer{
         dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
         dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
     }
-    if !depth_cut{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
+    if !depth_cut&&!hide{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
         if r.fx.sim_count()>0{journal.add(Pass::Particles)}
         r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
@@ -3773,7 +3796,7 @@ impl Renderer{
         let vm_custom_ranges=models.custom_viewmodel_opaque_ranges();
         if !vm_custom_ranges.is_empty(){
             let draws=models.viewmodel_opaque_draws_slice();
-            models.bind_model_buffers(pass,true);
+            models.bind_model_buffers(pass);
             for range in vm_custom_ranges{
                 let custom_pair=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master));
                 if range.masked{
@@ -3828,7 +3851,7 @@ impl Renderer{
                 }),
                 ..Default::default()
             });
-            models.bind_model_buffers(&mut pass,true);
+            models.bind_model_buffers(&mut pass);
             for range in gbuf_ranges{
                 let Some((active,cbind))=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master))else{continue};
                 let (Some(pipe),Some(bg))=(active.programs.gbuf_model(),cbind.gbuf_model.as_ref())else{continue};
@@ -3871,7 +3894,7 @@ impl Renderer{
                 cur=Some(eff);
             }
         };
-        models.bind_model_buffers(&mut pass,true);
+        models.bind_model_buffers(&mut pass);
         let builtin=models.builtin_viewmodel_opaque_draws();
         if !builtin.is_empty(){
             set_id(&mut pass,0);
@@ -3905,7 +3928,7 @@ impl Renderer{
     };
     if !vm_fwd_ranges.is_empty(){
         let draws=models.viewmodel_opaque_draws_slice();
-        models.bind_model_buffers(&mut pass,true);
+        models.bind_model_buffers(&mut pass);
         for range in vm_fwd_ranges{
             let Some((active,cbind))=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master))else{continue};
             let (pipe,bg)=match range.program{
@@ -3930,7 +3953,7 @@ impl Renderer{
     // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
     let vm_trans=models.viewmodel_transparent_draws_slice();
     if !vm_trans.is_empty(){
-        models.bind_model_buffers(&mut pass,true);
+        models.bind_model_buffers(&mut pass);
         let mut active_master:Option<u32>=None;
         for draw in vm_trans{
             let eff=if draw.custom_master!=0

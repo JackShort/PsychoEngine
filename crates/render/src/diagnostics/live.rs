@@ -566,7 +566,7 @@ impl LiveInspector {
                 pass.set_bind_group(0, bg, &[]);
                 c.draw(&mut pass, &v.instance_ids, 4, None);
             }
-            v.bind_model_buffers(&mut pass, true);
+            v.bind_model_buffers(&mut pass);
             let mut active_master: Option<u32> = None;
             for (indices, copies, master) in v.submitted_with_masters() {
                 let eff = if master != 0

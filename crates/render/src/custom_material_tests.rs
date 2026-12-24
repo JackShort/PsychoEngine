@@ -585,6 +585,7 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             if !solid_draws.is_empty() {
+                pass.set_vertex_buffer(0, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
                 for (idx, inst, master) in solid_draws {
                     let hm = &self.masters[master];

@@ -1241,7 +1241,7 @@ impl Renderer {
                 depth_stencil_attachment: z_attach_scene(&slot.depth.view),
                 ..Default::default()
             });
-            self.record_coverage(&mut pass, false);
+            self.record_coverage(&mut pass, false, Share::All);
             drop(pass);
             if depth_cut {
                 for (cut, _) in geo.cuts() {
@@ -1288,7 +1288,7 @@ impl Renderer {
         if has_custom_gbuf
             && let Some(cg) = &slot.custom_gbuf
         {
-            self.record_custom_gbuf(e, cg, &slot.depth.view);
+            self.record_custom_gbuf(e, cg, &slot.depth.view, Share::All);
         }
         let mut veil_drawn = false;
         {
@@ -1307,10 +1307,10 @@ impl Renderer {
                 ..Default::default()
             });
             if !separate_depth {
-                self.record_coverage(&mut pass, false);
+                self.record_coverage(&mut pass, false, Share::All);
             }
             self.record_scenery(&mut pass, probe_idx);
-            self.record_opaque_models(&mut pass, probe_idx);
+            self.record_opaque_models(&mut pass, probe_idx, Share::All);
             if has_custom_gbuf
                 && let (Some(cg), Some(resolve_pipe)) =
                     (&slot.custom_gbuf, p.surface.custom_resolve_ready_pipe())
@@ -2204,6 +2204,7 @@ mod tests {
                 });
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &bind_depth, &[]);
+                pass.set_vertex_buffer(0, id_buf.slice(..));
                 pass.draw(0..6, 0..1);
             }
             {

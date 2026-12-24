@@ -619,7 +619,7 @@ struct DepthPoint{
 // Depth-only vertex path for opaque model pieces that cannot discard.
 // Uses the same position algebra as `visual` so `Equal` depth tests match
 // without computing or exporting shading varyings.
-@vertex fn visual_depth(@builtin(vertex_index) corner:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+@vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];

@@ -416,7 +416,7 @@ fn metal_and_glow(y:f32)->u32{
 struct DepthPoint{
     @invariant @builtin(position) pos:vec4f,
 }
-@vertex fn visual_depth(@builtin(vertex_index) corner:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+@vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];

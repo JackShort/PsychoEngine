@@ -1413,7 +1413,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius),
+        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), boxed: 0,
     };
     let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
@@ -1451,7 +1451,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let mut make = |start, program, masked, distance, tag: u32| {
         let object = objects.len() as u32;
         objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, boxed: 0 }
     };
     let mut batch = Batch::default();
     batch.pending.extend([
@@ -1966,7 +1966,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             module: &module,
             entry_point: Some("visual_depth"),
             compilation_options: Default::default(),
-            buffers: &[],
+            buffers: &model_layouts,
         },
         fragment: None,
         primitive: Default::default(),
@@ -2239,6 +2239,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
                 });
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &bind_depth, &[]);
+                pass.set_vertex_buffer(0, inst_ids.slice(..));
                 pass.draw(0..12, inst_idx..inst_idx + 1);
             }
             {
@@ -2773,6 +2774,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, inst_ids.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -3261,6 +3263,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -3613,6 +3616,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {

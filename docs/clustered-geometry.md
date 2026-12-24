@@ -224,6 +224,29 @@ In a [streamed world](streaming.md#models-in-cells) the tables of nodes, placeme
 
 `visuals.refinement.room` reports the room as placements, nodes and output indices, `moves` how often it changed and `moving` whether a change is on its way.
 
+## Whole pieces behind others
+
+Most models of a scene are not clustered, and the renderer finds out on the graphics card which of their pieces stand behind others (`crates/render/src/behind.rs`). Nothing has to be authored for it: no occluder meshes, no rooms and no portals. A live frame goes through these steps:
+
+1. Every opaque piece in the view is tested against the 8 × 8 and 64 × 64 pixel depth tiles of the last frame. Those that pass draw their depth.
+2. New tiles are made of that depth, and the pieces that did not pass are tested against them. Those that came into sight draw their depth as well.
+3. The forward pass shades what passed either test.
+
+The second test is made with the depth of the same frame. So no piece is missing for a frame when the camera turns a corner or a door opens, and the picture is the one that drawing everything gives. Pieces are tested by the boxes that the frustum test uses, which hold wind, cloth, bends and vertex programs.
+
+The depth has to be kept between two passes, which costs time too. A view therefore starts to leave pieces out once that spares 800,000 triangles, and stops under 500,000. Until then it counts every 16th frame. Films, stills, several views at once, headsets, pictures drawn into a texture and diagnostic views draw everything. So does `camera.clusterDepth: false`, which helps to compare. `renderer.report().geometry.visuals.behind` has whether the view is `active`, the hidden `pieces` and `triangles`, how many pieces were `late`, and in `lastDepth` the triangles that the last frame's depth hid. The other counts, such as `opaqueTriangles`, still hold what was submitted.
+
+GPU time of a whole frame of a dense forest in a browser on an M3 Max, output 2560 × 1440, rendered at 1280 × 720, in turns with and without:
+
+| Place | Triangles in view | Hidden | Frame |
+| --- | --- | --- | --- |
+| In a log cabin with one window | 6.7 million | 4.4 million | 29.7 → 23.5 ms |
+| Behind the cabin | 6.9 million | 3.2 million | 24.9 → 20.4 ms |
+| Among the trees | 5.9 million | 1.4 million | 22.7 → 21.1 ms |
+| Among the trees, over a clearing | 5.7 million | 1.3 million | 21.6 → 20.7 ms |
+
+In the cabin at full resolution it is 51.8 → 44.6 ms. Preparing the lists and the longer way through the draws takes up to 0.3 ms of the thread that draws.
+
 ## Moving placements
 
 A placement that the simulation moves keeps the shared hierarchy. This covers a `Driver`, a kinematic or dynamic body and any child of either: doors, vehicles and debris. Each copy has its own cut. The cooker output is identical to the static cook of the same model. Moving copies need no new page data, only the placement matrix.

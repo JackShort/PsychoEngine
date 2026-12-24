@@ -207,7 +207,7 @@ impl Binding {
             let draws = &draws[range.start..range.end];
             match near {
                 Some((volume, moving)) => v.draw_near(pass, draws, volume, moving),
-                None => v.draw_slice(pass, draws, true),
+                None => v.draw_slice(pass, draws),
             }
         }
     }
@@ -283,7 +283,7 @@ impl Binding {
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, builtin, true);
+                v.draw_slice(pass, builtin);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
             self.draw_cuts(pass, v, p, v.cascade_cuts(cascade, false), None);
@@ -314,7 +314,7 @@ impl Binding {
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, builtin, true);
+                v.draw_slice(pass, builtin);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
             self.draw_cuts(pass, v, p, v.cascade_cuts(cascade, true), None);
@@ -345,8 +345,8 @@ impl Binding {
             if !b_static.is_empty() || !b_dyn.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, b_static, true);
-                v.draw_slice(pass, b_dyn, true);
+                v.draw_slice(pass, b_static);
+                v.draw_slice(pass, b_dyn);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
