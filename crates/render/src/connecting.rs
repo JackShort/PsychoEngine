@@ -104,8 +104,15 @@ impl planar::PlanarRenderer {
 impl<T: Send + 'static> Connecting<T> {
     fn start(before: Option<Box<Screen>>, open: impl FnOnce() -> JsResult<T> + Send + 'static) -> JsResult<Self> {
         let begun = crate::timestamp();
+        // The test has the turn at the card, and the thread below works for it.
+        #[cfg(test)]
+        card_turn::take();
         // Every backend has been tried by the time this fails.
-        let work = Job::start("graphics device", move || open().map_err(|reason| Failure { reason, backend: false }))?;
+        let work = Job::start("graphics device", move || {
+            #[cfg(test)]
+            card_turn::lent();
+            open().map_err(|reason| Failure { reason, backend: false })
+        })?;
         Ok(Self { work, before, begun, report: begun + SLOW })
     }
     /// Whether `adopt` can go on without waiting.

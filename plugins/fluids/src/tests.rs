@@ -982,6 +982,7 @@ mod render_tests {
             }
         }
 
+        card_turn::take();
         let instance = wgpu::Instance::default();
         let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
             Ok(adapter) => adapter,

@@ -1523,6 +1523,8 @@ impl PreviewSession {
         let opening_level = parse(&game.level_status())["id"].as_str().map(String::from);
 
         let mut loaded_pages = HashSet::new();
+        #[cfg(test)]
+        card_turn::take();
         let view = if planar {
             let mut r = PlanarRenderer::open_headless(compact, width, height)?;
             if store.has("interface.pui") {

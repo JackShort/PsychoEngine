@@ -746,6 +746,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_gpu() -> Option<(Device, Queue)> {
+        card_turn::take();
         let instance = w::Instance::default();
         let adapter = match wait(None, instance.request_adapter(&w::RequestAdapterOptions::default())) {
             Ok(adapter) => adapter,

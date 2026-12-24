@@ -1,0 +1,156 @@
+//! None of these touches a graphics card.
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Read},
+    process::{Child, Stdio},
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    thread,
+};
+
+const CHILD: &str = "PSYCHOENGINE_CARD_TURN_CHILD";
+
+fn turns(most: usize, patience: Duration) -> &'static Turns {
+    Box::leak(Box::new(Turns::new(most, patience)))
+}
+/// A thread's own turn at `turns`, as `take` has it at the real ones.
+fn ask(turns: &'static Turns, count: usize) {
+    MINE.with(|mine| mine.take(turns, count));
+}
+
+#[test]
+fn a_few_threads_have_a_turn_and_the_others_wait() {
+    let turns = turns(4, Duration::from_secs(60));
+    let (now, most, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for i in 0..32 {
+            let (now, most, done) = (&now, &most, &done);
+            scope.spawn(move || {
+                // Every eighth wants the card for itself.
+                let count = if i % 8 == 7 { 4 } else { 1 };
+                ask(turns, count);
+                ask(turns, 1);
+                most.fetch_max(now.fetch_add(count, SeqCst) + count, SeqCst);
+                thread::sleep(Duration::from_millis(5));
+                now.fetch_sub(count, SeqCst);
+                done.fetch_add(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!((done.into_inner(), most.into_inner()), (32, 4));
+    // The scope waits for the closures and not for what their threads leave behind.
+    let begun = Instant::now();
+    while turns.lock().0 < 4 && begun.elapsed() < Duration::from_secs(10) {
+        thread::yield_now();
+    }
+    assert_eq!(turns.lock().0, 4);
+}
+#[test]
+fn a_test_that_fails_gives_its_turn_back() {
+    let turns = turns(1, Duration::from_secs(60));
+    let failed = thread::spawn(|| {
+        ask(turns, 1);
+        panic!("as a test does that fails");
+    });
+    assert!(failed.join().is_err());
+    thread::spawn(|| ask(turns, 1)).join().unwrap();
+}
+#[test]
+fn a_test_that_waits_for_itself_fails_with_the_reason() {
+    let turns = turns(1, Duration::from_millis(50));
+    ask(turns, 1);
+    let why = thread::spawn(|| ask(turns, 1)).join().unwrap_err();
+    assert!(why.downcast_ref::<String>().unwrap().contains("card_turn::lent()"));
+}
+#[test]
+fn a_thread_that_works_for_a_test_asks_for_nothing() {
+    let turns = turns(1, Duration::from_millis(50));
+    ask(turns, 1);
+    thread::spawn(|| {
+        lent();
+        ask(turns, 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(turns.lock().0, 0);
+}
+
+/// This test program again, with only `the_child` in it.
+fn child(path: &Path, mut change: impl FnMut(&mut Command)) -> Child {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["tests::the_child", "--exact", "--nocapture"]).env(CHILD, path).env_remove(PARENT);
+    change(&mut command);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+}
+/// Waits until the child has the lock.
+fn until_held(child: &mut Child) {
+    let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("the child holds it")));
+}
+#[test]
+fn the_child() {
+    let Some(path) = std::env::var_os(CHILD) else { return };
+    // Where the parent has the card, the child does not ask for the lock.
+    let _held = if std::env::var_os(PARENT).is_some() { None } else { Some(hold(Path::new(&path)).unwrap()) };
+    println!("\nthe child holds it");
+    // Until the parent closes the pipe or stops this process.
+    let _ = io::stdin().read(&mut [0]);
+}
+#[test]
+fn one_process_has_the_card_until_it_ends() {
+    let path = std::env::temp_dir().join(format!("psychoengine-card-turn-{}.lock", std::process::id()));
+    let mut first = child(&path, |_| ());
+    until_held(&mut first);
+    let file = File::open(&path).unwrap();
+    assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+
+    // The second waits for the first, also if that is stopped from outside.
+    let mut second = child(&path, |_| ());
+    let waits = thread::spawn(move || {
+        until_held(&mut second);
+        (second, Instant::now())
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(!waits.is_finished());
+    let stopped = Instant::now();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let (mut second, held) = waits.join().unwrap();
+    assert!(held > stopped);
+
+    // A child that works for a test has no lock to wait for.
+    let mut third = child(&path, |command| _ = command.env(PARENT, "1"));
+    until_held(&mut third);
+    for child in [&mut second, &mut third] {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    file.try_lock().unwrap();
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A test that opens a device without a turn stays unseen until a driver gives up.
+#[test]
+fn every_file_that_opens_the_card_takes_a_turn() {
+    fn walk(folder: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("card-turn/src/tests.rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let opens = [".request_adapter(", ".enumerate_adapters(", "fn player_bin("].iter().any(|call| text.contains(call));
+                if opens && !text.contains("card_turn::take") {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = vec![];
+    for folder in ["crates", "plugins"] {
+        walk(&root.join(folder), &mut found);
+    }
+    // Only backend.rs calls it, and that takes the turn.
+    assert_eq!(found, ["render.rs"]);
+}

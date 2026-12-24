@@ -1645,6 +1645,7 @@ fn wgpu_all_vfx_pipelines_bind_groups_and_resize_validate() {
         }
     }
 
+    card_turn::take();
     let instance = wgpu::Instance::default();
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,

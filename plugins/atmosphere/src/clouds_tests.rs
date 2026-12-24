@@ -198,6 +198,7 @@ fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
 }
 
 fn gpu() -> Option<(Device, Queue)> {
+    card_turn::take();
     let instance = w::Instance::default();
     let adapter = match wait(
         None,

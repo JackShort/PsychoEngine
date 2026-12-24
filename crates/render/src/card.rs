@@ -132,6 +132,7 @@ mod tests {
     /// Every backend this computer has, without opening a device.
     #[test]
     fn each_backend_reads_a_plausible_card() {
+        card_turn::take();
         let instance = w::Instance::default();
         let mut list = std::pin::pin!(instance.enumerate_adapters(w::Backends::all()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());

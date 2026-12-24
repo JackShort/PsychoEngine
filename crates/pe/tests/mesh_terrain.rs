@@ -54,7 +54,9 @@ fn engine_root() -> PathBuf {
     engine::project::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
+/// The player draws in a process of its own, so a test that starts it has the card for itself.
 fn player_bin() -> PathBuf {
+    card_turn::take_all();
     if let Ok(explicit) = std::env::var("PSYCHOENGINE_PLAYER_BIN")
         && !explicit.is_empty()
     {

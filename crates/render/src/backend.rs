@@ -183,12 +183,16 @@ fn allowed() -> (Backends, Backends) {
 /// adapters only if all hardware backends fail (or first when
 /// `PSYCHOENGINE_SOFTWARE_GPU=1` is set).
 pub fn open<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
+    #[cfg(test)]
+    card_turn::take();
     let (first, all) = allowed();
     attempts_with_fallback(first, all, force_software(), &FAILED, &FAILED_SOFTWARE, open)
 }
 /// Headless counterpart to [`open`], sharing the same hardware-then-software
 /// fallback policy and `PSYCHOENGINE_SOFTWARE_GPU` override.
 pub fn open_headless<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
+    #[cfg(test)]
+    card_turn::take();
     let (first, all) = allowed();
     attempts_with_fallback(first, all, force_software(), &FAILED, &FAILED_SOFTWARE, open)
 }

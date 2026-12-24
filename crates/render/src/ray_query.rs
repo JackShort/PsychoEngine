@@ -856,6 +856,7 @@ mod tests {
                 std::thread::yield_now();
             }
         }
+        card_turn::take();
         for backends in [w::Backends::VULKAN, w::Backends::DX12] {
             let instance = w::Instance::new(w::InstanceDescriptor { backends, ..w::InstanceDescriptor::new_without_display_handle() });
             let adapter = match block_on(instance.request_adapter(&Default::default())) {

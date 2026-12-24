@@ -1111,6 +1111,7 @@ fn wgpu_all_10_pipelines_and_bind_groups_validate_against_core_group0() {
         }
     }
 
+    card_turn::take();
     let instance = wgpu::Instance::default();
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,

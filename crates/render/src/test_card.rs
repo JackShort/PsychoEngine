@@ -16,6 +16,7 @@ pub(crate) fn left_out(why: impl std::fmt::Display) {
 /// `PSYCHOENGINE_TESTS_NEED_GPU=1` makes the missing card a failure, and
 /// `WGPU_BACKEND` picks the graphics interface.
 pub(crate) fn adapter() -> Option<w::Adapter> {
+    card_turn::take();
     let mut instance = w::InstanceDescriptor::new_without_display_handle();
     instance.backends = w::Backends::from_env().unwrap_or(instance.backends);
     let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };

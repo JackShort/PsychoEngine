@@ -38,6 +38,7 @@ fn vertices() -> Vec<ModelVertex> {
 fn compare(offset: usize) {
     let words = pack::vertices(&vertices());
     let bytes = ((offset * pack::BLOCK + words.len()) * 4) as u64;
+    card_turn::take();
     let instance = w::Instance::default();
     let Ok(adapter) = pool::tests::block(instance.request_adapter(&w::RequestAdapterOptions::default())) else { return };
     let most = adapter.limits();
