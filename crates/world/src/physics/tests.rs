@@ -1311,6 +1311,25 @@ fn dynamic_stack_remains_stable() {
         );
         assert!(p.sleeping, "{id} {p:?}");
     }
+    // On steep hills too, where the ground rises 4 to 5 mm into the middle of
+    // the lowest crate and it could stand on that and a few corners in turn.
+    use glam::{Quat, Vec3, vec3};
+    let hills = Terrain { form: Landform::Hills, seed: 7, relief: 3., wavelength: 19., ..Default::default() };
+    for (x, z) in [(33.7f32, -40f32), (-3.5, -13.9), (5.8, -13.9)] {
+        let corner = |i: u32| hills.height(x + (i & 1) as f32 - 0.5, z + (i >> 1) as f32 - 0.5);
+        let (a, b, c, d) = (corner(0), corner(1), corner(2), corner(3));
+        let up = vec3((a + c - b - d) / 2., 1., (a + b - c - d) / 2.).normalize();
+        let turn = Quat::from_rotation_arc(Vec3::Y, up).to_array();
+        for high in 1..=2 {
+            let mut w = Physics::default();
+            for i in 0..high {
+                let p = vec3(x, hills.height(x, z) + 0.01, z) + up * (0.5 + i as f32 * 1.002);
+                w.insert(&format!("crate{i}"), &body(cube(0.5, 0.5, 0.5)), p.to_array(), turn).unwrap();
+            }
+            run(&mut w, &hills, 180);
+            assert!(w.poses().all(|(_, p)| p.sleeping), "{high} at {x}, {z}: {:?}", w.poses().collect::<Vec<_>>());
+        }
+    }
 }
 
 #[test]

@@ -425,6 +425,21 @@ impl Patch {
     fn add(&mut self, c: Contact) {
         self.add_feature(c, Feature::NONE);
     }
+    /// Add the middle of a face whose corners may already fill the patch. Ground
+    /// that bulges by more than `slack` under it carries the shape there, so the
+    /// corner farthest from the ground makes room. Otherwise the corners do.
+    pub(super) fn add_middle(&mut self, c: Contact, slack: f64) {
+        if self.count < self.data.len() {
+            return self.add(c);
+        }
+        if self.data.iter().map(|v| v.gap).sum::<f64>() * 0.25 - c.gap > slack {
+            let far = (0..4)
+                .max_by(|&a, &b| self.data[a].gap.total_cmp(&self.data[b].gap))
+                .unwrap_or(0);
+            self.data[far] = c;
+            self.features[far] = Feature::NONE;
+        }
+    }
     fn add_feature(&mut self, c: Contact, feature: Feature) {
         for (old, old_f) in self.data[..self.count]
             .iter_mut()

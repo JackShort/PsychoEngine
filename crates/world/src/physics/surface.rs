@@ -4,6 +4,10 @@
 use super::*;
 use crate::Landform;
 
+/// How far the ground may rise into the middle of a face that rests on its
+/// corners, in metres.
+const BULGE: f64 = 0.00025;
+
 /// The scene loader validates all authored heights once. Check indexing and
 /// noise preconditions here too so an ad-hoc malformed query cannot panic.
 pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
@@ -49,10 +53,12 @@ pub(in crate::physics) fn under(c: Collider, t: &Terrain) -> bool {
     c.p.y + (b.max.y - b.min.y) * 0.25 < f64::from(t.height(c.p.x as f32, c.p.z as f32))
 }
 
-fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact)) {
+/// Calls `visit` with each point of the shape over the ground, and whether it is
+/// the middle of a face whose corners came before.
+fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact, bool)) {
     let flat = plane(t);
     let holes = t.has_holes();
-    let mut check = |p: V, r: f64| {
+    let mut check = |p: V, r: f64, middle: bool| {
         if holes && t.hole(p.x as f32, p.z as f32) {
             return;
         }
@@ -69,24 +75,21 @@ fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact))
             n = -n;
         }
         let gap = (p.y - h) * n.y - r;
-        visit(Contact {
-            n,
-            gap,
-            p: p - n * (r + gap * 0.5),
-        });
+        let p = p - n * (r + gap * 0.5);
+        visit(Contact { n, gap, p }, middle);
     };
     match *c.shape {
-        Shape::Sphere { radius } => check(c.p, f64::from(radius)),
+        Shape::Sphere { radius } => check(c.p, f64::from(radius), false),
         Shape::Capsule {
             radius,
             half_height,
         } => {
             let v = c.q * V::Y * f64::from(half_height);
             let r = f64::from(radius);
-            check(c.p - v, r);
-            check(c.p + v, r);
+            check(c.p - v, r, false);
+            check(c.p + v, r, false);
             if !flat && v.x * v.x + v.z * v.z > 0.01 {
-                check(c.p, r);
+                check(c.p, r, false);
             }
         }
         Shape::Box { half_extents } => {
@@ -97,14 +100,14 @@ fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact))
                     if i & 2 == 0 { h.y } else { -h.y },
                     if i & 4 == 0 { h.z } else { -h.z },
                 );
-                check(c.p + c.q * corner, 0.);
+                check(c.p + c.q * corner, 0., false);
             }
             if !flat {
                 // Lower face centres cover bumps between corners.
                 for i in 0..3 {
                     let axis = c.q * [V::X, V::Y, V::Z][i];
                     let face = axis * (axis.y.signum() * h[i]);
-                    check(if under { c.p + face } else { c.p - face }, 0.);
+                    check(if under { c.p + face } else { c.p - face }, 0., true);
                 }
             }
         }
@@ -112,20 +115,22 @@ fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact))
         | Shape::Compound { .. }
         | Shape::Cylinder { .. }
         | Shape::Cone { .. } => {
-            for h in c.hull.unwrap().leaves() {
+            let leaves = c.hull.unwrap().leaves();
+            let alone = leaves.len() == 1;
+            for h in leaves {
                 if let Some(f) = h.curve() {
-                    f.placed(c.q, c.p).samples(!flat, |p| check(p, 0.));
+                    f.placed(c.q, c.p).samples(!flat, |p| check(p, 0., false));
                     continue;
                 }
                 for &v in &h.points {
-                    check(c.p + c.q * v, 0.);
+                    check(c.p + c.q * v, 0., false);
                 }
                 if !flat {
                     for f in &h.faces {
                         if ((c.q * f.normal).y < 0.) != under {
                             let center = f.ring.iter().map(|&i| h.points[i]).sum::<V>()
                                 / (f.ring.len() as f64);
-                            check(c.p + c.q * center, 0.);
+                            check(c.p + c.q * center, 0., alone);
                         }
                     }
                 }
@@ -138,8 +143,13 @@ fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact))
 pub(in crate::physics) fn contacts(c: Collider, t: &Terrain, margin: f64) -> Patch {
     let mut patch = Patch::default();
     if t.form != Landform::Void {
-        sample(c, t, under(c, t), |v| {
-            if v.gap <= margin {
+        sample(c, t, under(c, t), |v, middle| {
+            if v.gap > margin {
+                return;
+            }
+            if middle {
+                patch.add_middle(v, BULGE);
+            } else {
                 patch.add(v);
             }
         });
@@ -152,7 +162,7 @@ fn closest(c: Collider, t: &Terrain, under: bool) -> Contact {
         gap: f64::INFINITY,
         ..Default::default()
     };
-    sample(c, t, under, |v| {
+    sample(c, t, under, |v, _| {
         if v.gap < best.gap {
             best = v;
         }
