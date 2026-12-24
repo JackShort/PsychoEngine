@@ -2253,7 +2253,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let decal_tick_f=posed.tick as f32+decal_alpha-1.;
       let runtime_decals=posed.play.as_ref().map(|g|&g.decals);
       if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|posed.presentation(id,decal_alpha),|id|r.materials.slot(id)){
-          self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+          for (at,words) in r.decals.sections(){
+              self.queue.write_buffer(&r.transport.cluster_words,(at*4)as u64,bytemuck::cast_slice(words));
+          }
       }
       // Each material's relief map follows the decal rows.
       if let Some((offset,links))=r.decals.links(&r.materials.links[..]){

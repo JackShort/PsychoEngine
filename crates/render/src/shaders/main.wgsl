@@ -1112,6 +1112,10 @@ fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_wor
 // Words per row and rows kept. Match ROW_WORDS and MAX in decals.rs.
 const DECAL_ROW_WORDS=24u;
 const DECAL_ROWS=4096u;
+// Columns along a side of the grid, and the low bits of a header that hold
+// the length of its list. Match SIDE and COUNT_BITS in decals.rs.
+const DECAL_SIDE=64u;
+const DECAL_COUNT_BITS=12u;
 // `metal` adds to the surface's metalness after `cover` takes its share,
 // so flat decals leave it as they always did. `glow` is light they emit.
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
@@ -1124,11 +1128,11 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
     }
     let g=f.decal_grid[level];
-    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
-    let first=f.decal.y+(cell>>8u);
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     // Scene order: a later decal paints over an earlier one.
-    for(var k=0u;k<(cell&255u);k++){
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
         let across=decal_row(row);
         let along=decal_row(row+4u);
