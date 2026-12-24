@@ -6,8 +6,8 @@ use world::physics::{Joint, JointKind, Spring};
 use world::physics::{BodyAction, CharacterMove};
 use world::{Body, BodyKind, Physics, PhysicsConfig, Shape};
 
-pub const NAMES: [&str; 10] =
-    ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles", "walkers", "street", "hall"];
+pub const NAMES: [&str; 13] =
+    ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles", "walkers", "street", "hall", "wall", "net", "ridges"];
 
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 
@@ -18,6 +18,16 @@ impl Random {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((self.0 >> 40) as f32) / 16777216.
     }
+}
+
+/// The library's `cbrt` may round differently in WebAssembly. Division and
+/// addition may not.
+fn cube_root(x: f32) -> f32 {
+    let mut root = x.max(1.);
+    for _ in 0..60 {
+        root = (2. * root + x / (root * root)) / 3.;
+    }
+    root
 }
 
 fn dynamic(shape: Shape) -> Body {
@@ -41,6 +51,96 @@ fn boxes(n: usize) -> Physics {
         let z = (column / side) as f32 * 1.1;
         let shape = Shape::Box { half_extents: [0.25; 3] };
         w.insert(&format!("b{i:05}"), &dynamic(shape), [x, 0.26 + level * 0.52, z], IDENTITY).unwrap();
+    }
+    w
+}
+
+/// A brick wall, twice as wide as it is high in bricks, that a ball hits. All
+/// bricks touch, so the solver has them in one large island.
+fn wall(n: usize) -> Physics {
+    let mut w = world(vec![]);
+    let wide = ((n as f32 * 2.).sqrt() as usize).max(2);
+    for i in 0..n {
+        let (row, place) = (i / wide, i % wide);
+        let at = [place as f32 * 0.5 + (row % 2) as f32 * 0.25, 0.126 + row as f32 * 0.251, 0.];
+        w.insert(&format!("b{i:05}"), &dynamic(Shape::Box { half_extents: [0.249, 0.125, 0.2] }), at, IDENTITY).unwrap();
+    }
+    let ball = Body { velocity: [0., 0., 12.], mass: 20., ..dynamic(Shape::Sphere { radius: 0.4 }) };
+    w.insert("ball", &ball, [wide as f32 * 0.25, 1.5, -6.], IDENTITY).unwrap();
+    w
+}
+
+/// Boxes, spheres and capsules that tumble over one mesh of uneven ridges, so
+/// that many contacts lie on edges between two triangles.
+fn ridges(n: usize) -> Physics {
+    let mut w = world(vec![]);
+    let mut r = Random(11);
+    let side = ((n as f32).sqrt().ceil() as usize).max(2) + 6;
+    let (mut vertices, mut triangles) = (vec![], vec![]);
+    for x in 0..=side {
+        for z in 0..=side {
+            vertices.push([x as f32, (x % 2) as f32 * 0.35 + r.unit() * 0.3, z as f32]);
+        }
+    }
+    for x in 0..side {
+        for z in 0..side {
+            let k = (x * (side + 1) + z) as u16;
+            let next = k + side as u16 + 1;
+            triangles.extend([[k, k + 1, next], [next, k + 1, next + 1]]);
+        }
+    }
+    w.insert("floor", &fixed(Shape::Mesh { vertices, triangles }), [0.; 3], IDENTITY).unwrap();
+    for i in 0..n {
+        let shape = match i % 3 {
+            0 => Shape::Box { half_extents: [0.25, 0.2, 0.3] },
+            1 => Shape::Sphere { radius: 0.25 },
+            _ => Shape::Capsule { radius: 0.15, half_height: 0.2 },
+        };
+        let at = [3. + (i % (side - 6)) as f32 + r.unit() * 0.4, 1.2 + r.unit(), 3. + (i / (side - 6)) as f32 + r.unit() * 0.4];
+        let body = Body { velocity: [r.unit() * 4. - 2., 0., r.unit() * 4. - 2.], ..dynamic(shape) };
+        w.insert(&format!("b{i:05}"), &body, at, IDENTITY).unwrap();
+    }
+    w
+}
+
+/// A square net of ropes that is held at its edge and catches boxes. `n` counts
+/// the knots. All joints are in one large island.
+fn net(n: usize) -> Physics {
+    let side = ((n as f32).sqrt() as usize).max(3);
+    let id = |x: usize, z: usize| format!("k{x:03}.{z:03}");
+    let rope = |a: String, b: String, length: f32| Joint {
+        id: None,
+        a,
+        b,
+        anchor_a: [0.; 3],
+        anchor_b: [0.; 3],
+        kind: JointKind::Rope { length },
+        contacts: false,
+    };
+    let mut ropes = vec![];
+    for x in 0..side {
+        for z in 0..side {
+            if x + 1 < side && z > 0 && z + 1 < side {
+                ropes.push(rope(id(x, z), id(x + 1, z), 0.42));
+            }
+            if z + 1 < side && x > 0 && x + 1 < side {
+                ropes.push(rope(id(x, z), id(x, z + 1), 0.42));
+            }
+        }
+    }
+    let mut w = world(ropes);
+    for x in 0..side {
+        for z in 0..side {
+            let edge = x == 0 || z == 0 || x + 1 == side || z + 1 == side;
+            let shape = Shape::Sphere { radius: 0.12 };
+            let knot = if edge { fixed(shape) } else { dynamic(shape) };
+            w.insert(&id(x, z), &knot, [x as f32 * 0.4, 8., z as f32 * 0.4], IDENTITY).unwrap();
+        }
+    }
+    let boxes = (side / 4).max(1);
+    for i in 0..boxes * boxes {
+        let at = [(i % boxes) as f32 * 1.5 + 0.9, 8.6, (i / boxes) as f32 * 1.5 + 0.9];
+        w.insert(&format!("b{i:04}"), &dynamic(Shape::Box { half_extents: [0.3; 3] }), at, IDENTITY).unwrap();
     }
     w
 }
@@ -115,7 +215,7 @@ pub fn drive(name: &str, n: usize, tick: usize, w: &mut Physics) {
 fn spheres(n: usize) -> Physics {
     let n = n.saturating_sub(4);
     let mut w = world(vec![]);
-    let side = ((n as f32).cbrt() * 0.45).max(2.);
+    let side = (cube_root(n as f32) * 0.45).max(2.);
     for (k, (x, z, hx, hz)) in [(-side, 0., 0.2, side), (side, 0., 0.2, side), (0., -side, side, 0.2), (0., side, side, 0.2)]
         .into_iter()
         .enumerate()
@@ -317,6 +417,9 @@ pub fn scene(name: &str, n: usize) -> Physics {
         "walkers" => walkers(n, None),
         "street" => walkers(n, Some(BodyKind::Static)),
         "hall" => walkers(n, Some(BodyKind::Dynamic)),
+        "wall" => wall(n),
+        "net" => net(n),
+        "ridges" => ridges(n),
         other => panic!("unknown scene {other}. Expected one of {NAMES:?}"),
     }
 }
