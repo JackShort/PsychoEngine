@@ -113,9 +113,12 @@ impl Renderer {
         }
         self.clock = None;
         let d = &self.device;
-        if self.steady.shadow[0].width != shadows {
+        let sun = self.steady.shadow[0].width != shadows;
+        if sun {
             self.steady.shadow = crate::sun_pair::SunPair::new(d, shadows);
             self.steady.distant.invalidate();
+        }
+        if self.steady.local.film(d) || sun {
             self.bind = SteadyBindings::new(d, &self.program, &self.steady, self.water_records_buffer());
             self.targets.rebind_steady(d, &self.program, &self.steady, self.bind.viewmodel_uniform());
         }

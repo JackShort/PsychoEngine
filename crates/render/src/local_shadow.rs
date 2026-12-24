@@ -348,6 +348,9 @@ fn on_tile(pass: &mut w::RenderPass<'_>, d: &Draw) {
     pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
     pass.set_scissor_rect(t.x, t.y, t.size, t.size);
 }
+fn pose(d: &Device) -> Buffer {
+    empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>())
+}
 fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>> {
     Some(w::RenderPassDepthStencilAttachment {
         view,
@@ -382,9 +385,7 @@ impl Atlas {
                 })
             })
             .collect();
-        let uniforms = (0..plan.slots())
-            .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
-            .collect();
+        let uniforms = (0..plan.slots()).map(|_| pose(d)).collect();
         // Frames upload only the views they use. The tables are written once.
         let profiles = crate::light_profiles::Profiles::new(d, project, world, tier);
         let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
@@ -408,6 +409,14 @@ impl Atlas {
             had_overflow_faces: false,
             blits: blits.clone(),
         }
+    }
+    /// Lift the limits of live play on the faces of one frame. Returns whether
+    /// the bindings have to be made anew.
+    pub fn film(&mut self, d: &Device) -> bool {
+        self.plan.film();
+        let before = self.uniforms.len();
+        self.uniforms.resize_with(self.plan.slots().max(before), || pose(d));
+        self.uniforms.len() > before
     }
     pub fn cache_bytes(&self) -> usize {
         self.cache.as_ref().map_or(0, |_| self.image.bytes)

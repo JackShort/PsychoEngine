@@ -513,9 +513,17 @@ impl Plan {
             e.carried = true;
         }
     }
-    /// Draw slots that one frame may need.
+    /// Draw slots that one frame may need. A face that is drawn takes one: its
+    /// static view, or with a static cache its composition.
     pub fn slots(&self) -> usize {
-        if self.faces == 0 { 0 } else { self.budget.statics + self.budget.composed }
+        if self.faces == 0 { 0 } else { self.budget.statics.max(self.budget.composed) }
+    }
+    /// A film takes the time to draw every face that has changed, so none of
+    /// them falls back to the coarse trace.
+    pub fn film(&mut self) {
+        let all = self.faces.min(VIEWS);
+        self.budget.statics = self.budget.statics.max(all);
+        self.budget.composed = self.budget.composed.max(all);
     }
     /// Forget every depth image. Tiles return to the allocator.
     pub fn clear(&mut self) {
@@ -1196,6 +1204,15 @@ mod tests {
         run(&mut p, &lights, &objects, &[]);
         // Faces looking at the camera's side of the room come first.
         assert_eq!((p.updates.len(), p.hits, p.requested), (4, 0, 6));
+        // A film draws all of them at once, also when a plant sways beside the lamp.
+        let mut film = plan(&[("entry", Shadow::Map)], Tier::Standard);
+        film.film();
+        assert!(film.slots() >= 6);
+        for sway in 0..3 {
+            let plant = [Caster { center: Vec3::Y, radius: 0.5, stamp: 10 + sway }];
+            run(&mut film, &lights, &plant, &[]);
+            assert_eq!((film.updates.len(), film.views), (6, 6));
+        }
         run(&mut p, &lights, &objects, &[]);
         assert_eq!((p.updates.len(), p.hits), (2, 4));
         lights[0].color_watts = [1., 0., 0., 1.];

@@ -40,7 +40,9 @@ Every mapped face is a square tile of one depth atlas. A face's tile follows its
 | Compact | 2048 | 64–512 | 0.6 | 2 | 8 | 6 × 128 × 128 | 32.4 MiB |
 | Mobile | 1024 | 32–256 | 0.4 | 1 | 4 | 6 × 128 × 128 | 8.4 MiB |
 
-The memory limit is the atlas at its largest edge, an equal static cache and every plugin layer, all 32-bit depth. Up to 512 views are drawn in a frame, for the first 256 lamps. The earlier array held 12 views of 256 texels (6 of 128 in the compact profile) and sent the rest to the proxy hierarchy.
+The memory limit is the atlas at its largest edge, an equal static cache and every plugin layer, all 32-bit depth. Up to 2,048 views are used in a frame, for the first 1,024 lamps. The earlier array held 12 views of 256 texels (6 of 128 in the compact profile) and sent the rest to the proxy hierarchy.
+
+The limits on views and compositions keep live play smooth. A [film](cinema.md) has none: every exposure draws all the faces that have changed, so a lamp beside a swaying plant never falls back to the coarser proxy shadow.
 
 ### Atlas size
 
@@ -214,9 +216,9 @@ The fixture compares an inclined beam with a clear light path, a distant control
 ## Limits
 
 * The atlas shrinks only after the held tiles have fitted a smaller edge for 120 frames, so a camera that leaves a crowded view keeps the larger allocation for two seconds at 60 frames per second. During a resize the old and new atlases, and the old and new static caches, exist together until the copy finishes. A shrink that drops a tile redraws its face within the update budget.
-* A scene with many mapped lights fills over several frames at the update budget, and faces wait on proxies until drawn. The fixture's 144 faces took 36 frames in the standard profile and 72 in the compact one.
+* A scene with many mapped lights fills over several frames at the update budget, and faces wait on proxies until drawn. A film draws them all at once. The fixture's 144 faces took 36 frames in the standard profile and 72 in the compact one.
 * An angled bias and bilinear depth comparison reduce acne. Fine contacts can detach, sub-texel details can be lost and point-light face seams can be visible. Small tiles make the fixed comparison and the soft filter coarser.
-* The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The search stops at 16 texels, so a large source seen through a small tile gives a narrower penumbra than its size implies. A rectangle or tube casts a round penumbra of one radius: a 1.6 m tube softens its shadows by 0.8 m in every direction, not only along its axis.
+* The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The search stops at an eighth of the light's view, so a source that is large for its distance gives a narrower penumbra than its size implies. A rectangle or tube casts a round penumbra of one radius: a 1.6 m tube softens its shadows by 0.8 m in every direction, not only along its axis.
 * A transformed cosine follows the lobe's shape only approximately. Against quadrature of panels at roughness 0.3, 0.5 and 0.8 and views up to 60 degrees from the normal, a dielectric's highlight is within 9 percent in most cases and 15 percent low at roughness 0.8 and 60 degrees. A metal's at roughness 0.3 is within 25 percent, since the cosine does not follow the clamp at the lobe's peak. The table's 24 cells per side are interpolated. A sphere's highlight still uses the representative point.
 * The lobe of `specular()` caps its peak below roughness 0.27, so at the smallest roughness a highlight is a plateau carrying about 37 percent of the energy of the GGX lobe it approximates. The anisotropic lobe has no such cap. Area highlights follow the capped lobe, as point highlights do, and on an anisotropic surface take the isotropic table's energy, so on a surface smoother than 0.27, turning anisotropy on brightens a point lamp's highlight up to about 2.7 times and an area lamp's not at all. A change to `specular()` needs the table fitted again.
 * The participating medium and the plugin interface treat rectangles and tubes as points at their centres. Plugins read the hard comparison at the earlier resolution.
