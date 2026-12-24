@@ -1369,6 +1369,7 @@ fn wgpu_all_pipelines_bind_groups_and_passes_validate_cleanly() {
         }
     }
 
+    card_turn::take();
     let instance = wgpu::Instance::default();
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,

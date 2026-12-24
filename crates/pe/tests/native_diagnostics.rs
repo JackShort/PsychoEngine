@@ -55,7 +55,9 @@ fn engine_root() -> PathBuf {
 
 /// Locate the freshly built `psychoengine-player` binary beside the test target
 /// directory (works with custom `CARGO_TARGET_DIR`) or via `engine::desktop::local()`.
+/// The player draws in a process of its own, so a test that starts it has the card for itself.
 fn player_bin() -> PathBuf {
+    card_turn::take_all();
     if let Ok(explicit) = std::env::var("PSYCHOENGINE_PLAYER_BIN")
         && !explicit.is_empty()
     {

@@ -376,3 +376,239 @@ fn composition_batches_text_without_triggering_shortcuts() {
     tick(&mut s, 6., json!({"type":"key","key":"j"}));
     assert_eq!(s.state["toggle"], true);
 }
+
+/// Numbers that look random and are the same every time.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+        ((self.0 >> 33) % sides as u64) as usize
+    }
+    fn pick<'a, T: ?Sized>(&mut self, list: &[&'a T]) -> &'a T {
+        list[self.roll(list.len())]
+    }
+}
+fn busy() -> Value {
+    json!({"jsx":r#"
+      const KINDS=["ore","rope","lamp"]
+      const label=(kind,n)=>kind+" "+n
+      function Row(p){return <button id={"row"+p.n} class={p.n===p.chosen?"row chosen":"row"} disabled={p.n%7===3}
+        draggable dropTarget onDrop="drop" onPress="pick"><text>{label(KINDS[p.n%3],p.n)}</text><text class="far">x</text></button>}
+      function Book(p,u){return virtualize("books",Array.from({length:40},(_,i)=>i),20,4,n=><button id={"book"+n} class="book">{n}</button>)}
+      function view(u){
+        const s=u.state,g=u.game
+        return <screen id="all">
+          <panel id="top"><text id="count" stringKey="count">{s.count}</text><heading id="lead">{"Lead "+(g.lead??"none")}</heading>
+            {s.focusShown&&<status id="where">{u.focus}</status>}
+            <text id="mixed">Hold <span class="hot">{s.count}</span> of <span>{g.total}</span></text></panel>
+          <panel id="box">{Array.from({length:g.rows},(_,n)=><Row n={n} chosen={s.chosen}/>)}</panel>
+          <list id="books">{s.books&&<Book/>}</list>
+          <input id="name" value={s.name} onInput="name" placeholder="Name"/>
+          <textarea id="notes" onInput="notes"/>
+          <select id="hue" value={s.hue} onChange="hue"><option value="red">Red</option><option value="blue">Blue</option></select>
+          <tabs id="parts" value={s.part} onChange="part"><tablist id="partlist"><tab id="one" value="1">One</tab><tab id="two" value="2">Two</tab></tablist>
+            <tabpanel id="p1" value="1"><text id="inner1">First</text></tabpanel><tabpanel id="p2" value="2"><button id="inner2">Second</button></tabpanel></tabs>
+          <slider id="level" aria-label="Level" min={0} max={10} step={1} value={s.level} onChange="level"/>
+          {g.pulse&&<panel id="pulse"><text>Beat</text></panel>}
+          {s.twin&&<text id="row1">Twin</text>}
+          {s.ask&&<dialog id="ask" modal><button id="yes" onPress="confirm">Yes</button><text>{s.name}</text></dialog>}
+        </screen>}
+      function handle(e,s,u){
+        if(e.action==="pick"){s.count++;s.chosen=+e.current.slice(3)||0;if(s.chosen%5===4)s.ask=true}
+        if(e.action==="confirm"){s.ask=false;emit("take")}
+        if(e.action==="name")s.name=e.detail.text
+        if(e.action==="hue")s.hue=e.detail.value
+        if(e.action==="part")s.part=e.detail.value
+        if(e.action==="level")s.level=e.detail.value
+        if(e.action==="drop")s.count+=2
+        if(e.action==="notes")local("notes",{length:0}).length=e.detail.text.length
+      }"#,
+    "initial":{"count":0,"chosen":2,"name":"Ada","hue":"red","part":"1","level":3,"ask":false,"books":false,"focusShown":false,"twin":false},
+    "strings":{"en":{"count":"Count"},"es":{"count":"Cuenta"}},
+    "themes":{"night":{"--ink":"#112233"},"day":{"--ink":"#ddeeff"}},
+    "css":r#"
+      screen{flex-direction:column;gap:4px;padding:6px;color:var(--ink,#ffffff)}
+      #top{gap:6px;opacity:0.9} .hot{color:#ff8800;font-size:20px}
+      #box{flex-direction:column;height:120px;width:300px;overflow:scroll;flex-shrink:0;transform:translate(3px,2px)}
+      .row{height:24px;flex-shrink:0;background:#222222;transition:background 100ms linear;justify-content:space-between}
+      .row:hover{background:#445566} .row:focus{background:#665544} .row:active{color:#ff0000} .row:disabled{opacity:0.5}
+      .chosen{z-index:2;transform:scale(1.1)} .row:hover .far{color:#00ff00} .far{color:#888888}
+      #books{flex-direction:column;height:80px;overflow:auto;flex-shrink:0} .book{height:20px;flex-shrink:0}
+      input,textarea,select,slider{height:28px;width:200px;flex-shrink:0} textarea{height:50px}
+      @keyframes beat{from{opacity:0.2}to{opacity:1}} #pulse{width:60px;height:20px;animation:beat 400ms linear infinite alternate}
+      dialog{position:absolute;inset:40px;background:#334455}
+      @media(max-width:660px){#top{flex-direction:column} .far{display:none}}"#})
+}
+
+/// Whatever happens in between: what an interface kept is what it would make from nothing. The
+/// tests compile a check of that into every frame. This makes them many and different.
+#[test]
+fn what_is_kept_between_frames_is_what_a_run_from_nothing_makes() {
+    for seed in 0..4 {
+        let mut dice = Dice(seed * 77 + 5);
+        let mut s = Surface::load(&build(&busy())).unwrap();
+        let mut game = json!({"rows":12,"lead":"Bo","total":9,"pulse":false,"spare":0});
+        let mut view = Viewport { size: [700., 640.], ..Default::default() };
+        let (mut time, mut save, mut list) = (0., None, Elements::default());
+        let mut atlas = draw::Atlas::from_package(&s.package).unwrap();
+        let mut short = 0;
+        for _ in 0..180 {
+            let some = |dice: &mut Dice| match dice.roll(5) {
+                0 => dice.pick(&["name", "notes", "hue", "one", "two", "level", "yes", "inner2", "books", "box"]).to_string(),
+                1 => format!("book{}", dice.roll(12)),
+                _ => format!("row{}", dice.roll(14)),
+            };
+            let at = |dice: &mut Dice| (dice.roll(330) as f32, dice.roll(520) as f32);
+            for _ in 0..dice.roll(3) {
+                let ((x, y), node) = (at(&mut dice), some(&mut dice));
+                let event = match dice.roll(16) {
+                    0..=3 => json!({"type":"scroll","node":dice.pick(&["box","box","books","notes"]),"delta":dice.roll(90) as i32 - 40}),
+                    4..=5 => json!({"type":"pointermove","x":x,"y":y}),
+                    6 => json!({"type":"pointerdown","x":x,"y":y,"button":0}),
+                    7 => json!({"type":"pointerup","x":x,"y":y,"button":0}),
+                    8 => json!({"type":"wheel","x":x,"y":y,"delta":dice.roll(60) as i32 - 30}),
+                    9 => json!({"type":"activate","node":node}),
+                    10 => json!({"type":"focus","node":node}),
+                    11 => json!({"type":"tab","reverse":dice.roll(2) == 0}),
+                    12 => json!({"type":"key","key":dice.pick(&["ArrowDown","ArrowUp","Enter","Escape","ArrowRight","Backspace"])}),
+                    13 => json!({"type":"text","text":dice.pick(&["a","é","🚀"])}),
+                    14 => json!({"type":"composition","text":dice.pick(&["ni","", "ho"])}),
+                    _ => match dice.roll(3) {
+                        0 => json!({"type":"push","screen":{"tag":"dialog","props":{"id":format!("note{}", dice.roll(1 << 30))},"children":[],"text":"Note"}}),
+                        _ => json!({"type":"pop"}),
+                    },
+                };
+                // Many cannot be done just now.
+                let _ = s.event(&event);
+            }
+            match dice.roll(24) {
+                0 => game["rows"] = json!(6 + dice.roll(8)),
+                1 | 2 => game["total"] = json!(dice.roll(5)),
+                3 => game["pulse"] = json!(dice.roll(2) == 0),
+                4 => game["spare"] = json!(dice.roll(100)),
+                5 => {
+                    game.as_object_mut().unwrap().remove("lead");
+                }
+                6 => game["lead"] = json!(dice.pick(&["Bo", "Cy"])),
+                7 => view.size = [600. + dice.roll(3) as f32 * 50., 640.],
+                8 => view.locale = dice.pick(&["es", "en", "de"]).to_string(),
+                9 => view.theme = dice.pick(&["day", "night"]).to_string(),
+                10 => view.screen_reader = dice.roll(2) == 0,
+                11 => view.reduced_motion = dice.roll(2) == 0,
+                12 => save = Some(s.snapshot()),
+                13 => {
+                    if let Some(save) = &save {
+                        s.restore(save).unwrap();
+                    }
+                }
+                14 => {
+                    let mut next = busy();
+                    if dice.roll(2) == 0 {
+                        next["css"] = json!(next["css"].as_str().unwrap().replace("24px", "26px"));
+                    }
+                    s.replace(&build(&next)).unwrap();
+                    atlas = draw::Atlas::from_package(&s.package).unwrap();
+                }
+                15 if s.can_rollback() => {
+                    s.rollback("test".into());
+                    atlas = draw::Atlas::from_package(&s.package).unwrap();
+                }
+                16 => {
+                    let key = dice.pick(&["books", "focusShown"]);
+                    let mut changed = s.snapshot();
+                    changed["state"][key] = json!(changed["state"][key] == false);
+                    s.restore(&changed).unwrap();
+                }
+                17 => {
+                    // Two elements with the same name are an error, and then all goes on.
+                    let good = s.snapshot();
+                    let mut bad = good.clone();
+                    bad["state"]["twin"] = json!(true);
+                    assert!(s.restore(&bad).unwrap_err().contains("row1"));
+                    s.restore(&good).unwrap();
+                }
+                _ => {}
+            }
+            time += [0., 16., 16., 50., 700.][dice.roll(5)];
+            let (views, steps) = (s.vm.invocations, s.tree.version);
+            s.update(&game, view.clone(), time, None).unwrap();
+            short += usize::from(s.vm.invocations == views && s.tree.version > steps);
+            list = s.tree.elements(&list);
+            assert_eq!(*list, *s.tree.elements(&Elements::default()));
+            atlas.prepare(&s).unwrap();
+            let mut new = draw::Atlas::from_package(&s.package).unwrap();
+            new.prepare(&s).unwrap();
+            // Glyphs may lie elsewhere in the atlas.
+            let places = |a: &draw::Atlas| a.quads.iter().map(|q| q[0]).collect::<Vec<_>>();
+            assert_eq!(places(&atlas), places(&new));
+            s.take_commands();
+        }
+        assert!((20..150).contains(&short), "seed {seed}: {short} new trees without a run of the view");
+    }
+}
+
+/// A handler can change more than the state. Then the view has to run, and else it does not.
+#[test]
+fn the_view_runs_again_only_after_a_handler_that_changed_something() {
+    let run = |outside: &str, body: &str| {
+        let mut s = from(&json!({"jsx":format!(r#"{outside}
+          function view(u){{return <screen><panel id="box"><button id="a">{{show(u)}}</button><button id="b">B</button></panel></screen>}}
+          function handle(e,s,u){{if(e.kind==="scroll"){{{body}}}}}"#),
+          "initial":{"n":1,"list":[1,2],"deep":{"a":{"x":1},"b":{"x":1}},"none":{}},
+          "css":"#box{flex-direction:column;height:50px;overflow:scroll}button{height:40px;flex-shrink:0}"}));
+        // The second scroll meets a view that ran with nothing else going on.
+        for i in 1..4 {
+            tick(&mut s, i as f32, Value::Null);
+        }
+        let before = s.vm.invocations;
+        tick(&mut s, 5., json!({"type":"scroll","node":"box","delta":7}));
+        assert_eq!(s.tree.get("box").unwrap().scroll, 7.);
+        s.vm.invocations - before
+    };
+    let show = "function show(u){return u.state.n}";
+    for (outside, body) in [
+        (show, ""),
+        (show, "s.n+=0"),
+        (show, "return {...s}"),
+        (show, "emit('beep')"),
+        ("const TABLE={rows:[{a:1}],f(x){return x}};const twice=x=>x*2;function show(u){return twice(TABLE.rows[0].a)}", "TABLE.f(3)"),
+        ("const LIST=Object.freeze([1,2,3].map(x=>({x})));let last=null;function show(u){return LIST[1].x}", "last=null"),
+        ("function show(u){return u.state.list.map(x=>x*2).join()}", "const {n}=s; void n"),
+    ] {
+        assert_eq!(run(outside, body), 0, "{outside} {body}");
+    }
+    for (outside, body) in [
+        (show, "s.n++"),
+        ("function show(u){return u.scroll.box||0}", ""),
+        ("function show(u){return JSON.stringify(u.events)}", ""),
+        ("let n=0;function show(u){return n}", "n++"),
+        ("const c={n:0};function show(u){return c.n}", "c.n++"),
+        ("const c={list:[1]};function show(u){return c.list.length}", "c.list.push(2)"),
+        ("const c=[1];function show(u){return c.extra||0}", "c.extra=4"),
+        ("const c=(()=>{let n=0;return {up(){n++},get:()=>n}})();function show(u){return c.get()}", "c.up()"),
+        ("const c=new Map();function show(u){return c.size}", "c.set(1,2)"),
+        ("const c=[1,2,3].values();function show(u){return c.next().value}", "c.next()"),
+        ("const c=/a/g;function show(u){return c.lastIndex}", "c.test('aa')"),
+        ("const c={get n(){return 1}};function show(u){return c.n}", ""),
+        ("class Count{static n=0};function show(u){return Count.n}", "Count.n++"),
+        ("function show(u){return show.n||0}", "show.n=3"),
+        ("function show(u){return u.extra||0}", "u.extra=3"),
+        ("function show(u){return u.focus}", "u.focus='x'"),
+        ("function show(u){return u.focus}", "delete u.focus;u.focus='x'"),
+        ("function show(u){return typeof u.focus}", "delete u.focus"),
+        ("function show(u){return u.game.tick>=0?u.game.tick:1}", "u.game.tick=900"),
+        ("function show(u){return u.game.more||0}", "u.game.more=900"),
+        ("function show(u){return u.state.list.sum||0}", "s.list.sum=3"),
+        ("function show(u){return u.state.deep.a===u.state.deep.b?1:0}", "s.deep.b=s.deep.a"),
+        ("function show(u){return Object.isFrozen(u.state)?1:0}", "Object.freeze(s)"),
+        ("function show(u){return u.state.none.size===undefined?1:0}", "s.none=new Map()"),
+        ("function show(u){return Object.keys(u.state).join()}", "const n=s.n;delete s.n;s.n=n"),
+        ("function show(u){return 1/u.state.n}", "s.n=-0"),
+        ("const O=Object;const c={};function show(u){return c.n||0}", "O.assign(c,{n:2})"),
+        ("function show(u){return ui.focus}", "ui={...ui,focus:'me'}"),
+        ("function show(u){return Object.keys(__windows).length}", ""),
+        ("const c={f:()=>1};function show(u){return c.f()}", "c.f=()=>2"),
+    ] {
+        assert!(run(outside, body) > 0, "{outside} {body}");
+    }
+}

@@ -318,6 +318,17 @@ fn source_digest(root: &Path) -> Result<Option<String>> {
     }
     Ok(Some(pack::hex(&state.finalize())))
 }
+/// Add a warning to an export whose program Windows does not start where it lies.
+pub fn check_place(export: &mut Value) {
+    let length = export["executable"].as_str().unwrap_or_default().encode_utf16().count();
+    if length >= 260 && export["target"].as_str().is_some_and(|t| t.starts_with("windows")) {
+        let warning = format!("the path of the program has {length} characters, and Windows starts none from 260 on. Move the folder of the game before you start it");
+        match export["warnings"].as_array_mut() {
+            Some(all) => all.push(json!(warning)),
+            None => export["warnings"] = json!([warning]),
+        }
+    }
+}
 /// Write the verified program under its game's name.
 pub fn write_program(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes)?;

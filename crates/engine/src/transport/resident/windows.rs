@@ -105,6 +105,8 @@ fn copy(at: &Path) -> Result<PathBuf> {
     let (ours, part) = (env::current_exe()?, folder.join(format!("{}.part", std::process::id())));
     let copied = (|| {
         fs::copy(&ours, &part)?;
+        // Without this a computer that goes down now keeps the name and loses the contents.
+        File::options().write(true).open(&part)?.sync_all()?;
         // A build may have put another program there since this one started.
         ensure!(checkpoint::pin().and_then(identity) == identity(&File::open(&ours)?), "the program was replaced");
         Ok(fs::rename(&part, &to)?)
@@ -115,16 +117,22 @@ fn copy(at: &Path) -> Result<PathBuf> {
     // Another command may have been first.
     if to.is_file() { Ok(to) } else { copied.map(|()| to) }
 }
-/// Remove the copies of other programs, except those that run.
+/// Remove the copies of other programs, except those that run, and what a command that was
+/// stopped left of its copy.
 fn clean(ours: &Path) {
     let Some(all) = ours.parent().and_then(Path::parent) else { return };
     if folder().as_deref() != Some(all) {
         return;
     }
     for old in fs::read_dir(all).into_iter().flatten().flatten().map(|e| e.path()) {
-        if !ours.starts_with(&old) && fs::remove_file(old.join(PROGRAM)).is_ok() {
-            let _ = fs::remove_dir(&old);
+        // Windows removes no file that runs or that somebody writes.
+        for file in fs::read_dir(&old).into_iter().flatten().flatten().map(|e| e.path()) {
+            if file != ours {
+                let _ = fs::remove_file(file);
+            }
         }
+        // A folder with files in it stays.
+        let _ = fs::remove_dir(&old);
     }
 }
 
@@ -213,6 +221,8 @@ pub fn start(at: &Path, first: &str) -> Result<()> {
         let error = io::Error::last_os_error();
         DeleteProcThreadAttributeList(list);
         if !started {
+            // It may be damaged. The next command makes a new one.
+            let _ = fs::remove_file(&program);
             return Err(error).context("the process that stays could not start");
         }
         CloseHandle(child.hThread);

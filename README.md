@@ -243,6 +243,8 @@ Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugin
 
 The Rust tests of `render` and the plugins that open a graphics card of their own say so and are left out on a machine without one. With `PSYCHOENGINE_TESTS_NEED_GPU=1` they fail there instead. They always fail when there is a card that does not open.
 
+Tests on the graphics card take turns, since a driver can fail under a device for each processor thread and take the computer down with it. One test program of the whole computer has the card at a time, and at most four of its tests open devices together. A new test that opens an adapter calls `card_turn::take()` first, and one that starts a player calls `card_turn::take_all()`. See [card-turn](crates/card-turn/src/lib.rs). `cargo test -p card-turn` needs no card. Games and the scripts in `tests/e2e` take no turn, so run those one at a time.
+
 Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 
 ## Guides and reference

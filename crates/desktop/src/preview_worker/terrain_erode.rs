@@ -1172,6 +1172,8 @@ fn force_software_env() -> bool {
 }
 
 fn open_headless_device() -> Res<(wgpu::Device, wgpu::Queue)> {
+    #[cfg(test)]
+    card_turn::take();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let order = if force_software_env() {
         [true, false]

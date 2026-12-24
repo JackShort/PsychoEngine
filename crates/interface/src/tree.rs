@@ -11,6 +11,7 @@ pub use crate::editing::Selection;
 use glam::{Affine2, Mat4, Vec2, Vec3};
 use std::rc::Rc;
 use taffy::prelude::*;
+use world::Piece;
 
 pub const MAX_NODES: usize = 65_536;
 pub const MAX_DEPTH: usize = 128;
@@ -98,7 +99,7 @@ pub struct Node {
     pub(crate) select: Option<Box<crate::choice::Select>>,
     pub(crate) tabs: Option<Box<crate::tabs::TabList>>,
     pub semantic_hidden: bool,
-    pub props: Value,
+    pub props: Rc<Value>,
     pub parent: Option<usize>,
     pub path: String,
     pub style: Rc<Fields>,
@@ -130,6 +131,24 @@ pub struct Node {
     /// Inline runs of a text element with spans or icons. Empty otherwise.
     pub(crate) rich: Vec<crate::text::Run>,
     pub handle: NodeId,
+    kept: Remains,
+}
+/// What the next run needs to know to keep an element with all it holds.
+#[derive(Clone)]
+struct Remains {
+    piece: Rc<Piece>,
+    /// How many nodes this one and those in it are.
+    size: usize,
+    /// From when on nothing in it changes its style by itself.
+    calm: f32,
+    /// A tab or its panel is in it, which the list of the tabs decides about.
+    tabs: bool,
+    /// The box it was placed with.
+    layout: Layout,
+    /// Made in this run.
+    new: bool,
+    /// Lies where it did after the last run, and looks the same.
+    still: bool,
 }
 /// What an element does something with, whatever the value.
 pub(crate) const ACTS: [&str; 8] = [
@@ -316,6 +335,80 @@ pub struct ViewProjection {
     pub nodes: Vec<ViewNode>,
     pub viewport: [f32; 2],
 }
+/// What the last run saw besides the view, for the next one to compare.
+struct Seen {
+    input: Interaction,
+    strings: Rc<Fields>,
+    /// The elements at the top, each with its place in what the view returned.
+    roots: Vec<(usize, usize)>,
+    /// Nothing in it has a place in the world.
+    flat: bool,
+}
+/// The nodes of the last run that no new one has replaced yet.
+#[derive(Default)]
+struct Old {
+    nodes: std::vec::IntoIter<Node>,
+    /// How many are gone already.
+    first: usize,
+    /// Those that the player's input reaches, in order.
+    touched: Vec<usize>,
+    dropped: Vec<String>,
+}
+impl Old {
+    fn get(&self, i: usize) -> &Node {
+        &self.nodes.as_slice()[i - self.first]
+    }
+    fn next(&mut self) -> Option<Node> {
+        self.first += 1;
+        self.nodes.next()
+    }
+    /// Pass over all before `i`.
+    fn drop_to(&mut self, i: usize) {
+        while self.first < i {
+            let gone = self.next().unwrap();
+            self.dropped.push(gone.id);
+        }
+    }
+    /// Whether an element is in it as `piece` says, and would become the same again.
+    fn holds(&self, i: usize, piece: &Rc<Piece>, time: f32) -> bool {
+        let Remains { piece: old, size, calm, tabs, .. } = &self.get(i).kept;
+        Rc::ptr_eq(old, piece)
+            && !tabs
+            && *calm <= time
+            && self.touched.get(self.touched.partition_point(|t| *t < i)).is_none_or(|t| *t >= i + size)
+    }
+}
+impl Seen {
+    /// The elements that show a difference in the input, but for what they scrolled.
+    fn touched<'a>(&'a self, now: &'a Interaction) -> Vec<&'a str> {
+        let last = &self.input;
+        let mut out = vec![];
+        let mut pair = |a: &'a String, b: &'a String| if a != b { out.extend([a.as_str(), b.as_str()]) };
+        pair(&last.focus, &now.focus);
+        pair(&last.hover, &now.hover);
+        pair(&last.active, &now.active);
+        pair(&last.carry, &now.carry);
+        pair(&last.over, &now.over);
+        if last.contacts != now.contacts {
+            out.extend([last, now].iter().flat_map(|i| i.contacts.values()).map(|c| c.target.as_str()));
+        }
+        if last.composing != now.composing {
+            out.push(&now.focus);
+        }
+        if (&last.popup, last.highlight) != (&now.popup, now.highlight) {
+            out.extend([last.popup.as_str(), &now.popup]);
+        }
+        fn differ<'a, T: PartialEq>(a: &'a Map<String, T>, b: &'a Map<String, T>) -> impl Iterator<Item = &'a str> {
+            let one = |a: &'a Map<String, T>, b: &'a Map<String, T>| {
+                a.iter().filter(|(k, v)| b.get(*k) != Some(*v)).map(|(k, _)| k.as_str())
+            };
+            one(a, b).chain(one(b, a))
+        }
+        out.extend(differ(&last.text, &now.text));
+        out.extend(differ(&last.selections, &now.selections));
+        out
+    }
+}
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub(crate) panels: Vec<Rc<crate::panel::Panel>>,
@@ -330,11 +423,14 @@ pub struct Tree {
     layout: TaffyTree<Measure>,
     root: NodeId,
     retained: Map<String, Kept>,
+    seen: Option<Seen>,
     pub updated: usize,
     pub viewport: Viewport,
     pub dirty: bool,
     pub time: f32,
     pub version: u64,
+    #[cfg(test)]
+    twin: bool,
 }
 impl Default for Tree {
     fn default() -> Self {
@@ -352,11 +448,14 @@ impl Default for Tree {
             layout,
             root,
             retained: Map::new(),
+            seen: None,
             viewport: Viewport::default(),
             updated: 0,
             dirty: true,
             time: 0.,
             version: 0,
+            #[cfg(test)]
+            twin: false,
         }
     }
 }
@@ -366,7 +465,9 @@ struct MountedNode {
     handle: NodeId,
     updated: bool,
     is_tabs: bool,
-    replaced: Option<Vec<Value>>,
+    replaced: Option<Vec<Rc<Piece>>>,
+    /// Hands down what it did in the last run.
+    alike: bool,
 }
 struct Context<'a> {
     package: &'a Package,
@@ -376,6 +477,7 @@ struct Context<'a> {
     ancestors: Vec<Rc<Cascade>>,
     /// Open tab lists as (owner node, ordinal of its next tab).
     tablists: Vec<(usize, usize)>,
+    old: Old,
 }
 pub(crate) fn inline(props: &Value) -> Result<Fields> {
     let Some(style) = props.get("style") else {
@@ -857,7 +959,7 @@ impl Tree {
     #[inline(never)]
     fn mount_self(
         &mut self,
-        value: &Value,
+        value: &Rc<Piece>,
         parent: Option<usize>,
         index: usize,
         ctx: &mut Context,
@@ -867,12 +969,11 @@ impl Tree {
                 "interface tree exceeds {MAX_NODES} nodes or {MAX_DEPTH} levels"
             ));
         }
-        let tag = value["tag"]
-            .as_str()
-            .ok_or("view should return JSX elements")?;
-        let derived = crate::tabs::derive(self, tag, &value["props"], &mut ctx.tablists);
-        let props = derived.as_ref().unwrap_or(&value["props"]);
-        let path = value["source"].as_str().unwrap_or("injected");
+        let tag = value.tag.as_deref().ok_or("view should return JSX elements")?;
+        let derived = crate::tabs::derive(self, tag, &value.props, &mut ctx.tablists);
+        let props = derived.map_or_else(|| value.props.clone(), Rc::new);
+        let props = &props;
+        let path = value.source.as_deref().unwrap_or("injected");
         let key = props["key"]
             .as_str()
             .map(str::to_string)
@@ -889,7 +990,8 @@ impl Tree {
         if id.is_empty()
             || id.len() > MAX_ID_LEN
             || id.chars().any(char::is_control)
-            || self.lookup.insert(id.clone(), ix).is_some()
+            // The index can be one from the last run.
+            || self.lookup.insert(id.clone(), ix).is_some_and(|i| i < ix && self.nodes[i].id == id)
         {
             return Err(format!("{path} invalid or duplicate node id {id}"));
         }
@@ -935,6 +1037,7 @@ impl Tree {
         };
         // Taken out, so that an error below leaves no half of it behind.
         let last = kept.styled.take();
+        let handed = last.as_ref().map(|s| s.cascade.clone());
         let same_target = last.as_ref().is_some_and(|s| {
             s.cascade.target == target
                 && match (&s.cascade.up, up) {
@@ -981,8 +1084,10 @@ impl Tree {
         };
         let (style, paint) = (styled.style.clone(), styled.paint.clone());
         let cascade = styled.cascade.clone();
+        let alike = handed.is_some_and(|c| Rc::ptr_eq(&c, &cascade));
+        let calm = kept.motion.calm();
         kept.styled = Some(styled);
-        let mut text = value["text"].as_str().unwrap_or("").to_owned();
+        let mut text = value.text.clone();
         if let Some(key) = props["stringKey"].as_str() {
             text = ctx.strings.get(key).cloned().unwrap_or_else(|| {
                 if text.is_empty() {
@@ -1030,7 +1135,7 @@ impl Tree {
             }
         }
         let mut rich = vec![];
-        if let Some(list) = value["runs"].as_array().filter(|_| field.is_none()) {
+        if let Some(list) = value.runs.as_array().filter(|_| field.is_none()) {
             let mut spans = crate::spans::Inline {
                 sheet: &ctx.package.sheet,
                 images: &ctx.package.images,
@@ -1165,6 +1270,15 @@ impl Tree {
             paragraph: None,
             rich,
             handle,
+            kept: Remains {
+                piece: value.clone(),
+                size: 1,
+                calm,
+                tabs: matches!(tag, "tab" | "tabpanel"),
+                layout: Layout::new(),
+                new: true,
+                still: false,
+            },
         });
         ctx.ancestors.push(cascade);
         Ok(MountedNode {
@@ -1174,22 +1288,48 @@ impl Tree {
             updated,
             is_tabs: tag == "tabs",
             replaced,
+            alike,
         })
     }
+    /// `old` is the node that had this place in the last run.
     fn mount(
         &mut self,
-        value: &Value,
+        value: &Rc<Piece>,
         parent: Option<usize>,
         index: usize,
         ctx: &mut Context,
+        old: Option<usize>,
     ) -> Result<NodeId> {
-        let mut node = self.mount_self(value, parent, index, ctx)?;
-        let mut children = vec![];
-        if let Some(kids) = node.replaced.as_ref().or(value["children"].as_array()) {
-            for (i, child) in kids.iter().enumerate() {
-                children.push(self.mount(child, Some(node.ix), i, ctx)?);
-            }
+        if let Some(i) = old.filter(|i| ctx.old.holds(*i, value, ctx.time))
+            && self.nodes.len() + ctx.old.get(i).kept.size <= MAX_NODES
+        {
+            return Ok(self.keep(i, parent, &mut ctx.old));
         }
+        let mut node = self.mount_self(value, parent, index, ctx)?;
+        // Those in it can stay if they inherit the same.
+        let mut inside = old.and_then(|i| {
+            let (n, was) = (&self.nodes[node.ix], ctx.old.get(i));
+            let alike = node.alike
+                && n.id == was.id
+                && (n.disabled, n.semantic_hidden, n.layer) == (was.disabled, was.semantic_hidden, was.layer);
+            alike.then_some(i + 1..i + was.kept.size)
+        });
+        let mut children = vec![];
+        let (mut calm, mut tabs) = (self.nodes[node.ix].kept.calm, self.nodes[node.ix].kept.tabs);
+        for (i, child) in node.replaced.as_ref().unwrap_or(&value.children).iter().enumerate() {
+            let was = inside.as_mut().filter(|r| r.start < r.end).map(|r| {
+                let first = r.start;
+                r.start += ctx.old.get(first).kept.size;
+                first
+            });
+            let ix = self.nodes.len();
+            children.push(self.mount(child, Some(node.ix), i, ctx, was)?);
+            calm = calm.max(self.nodes[ix].kept.calm);
+            tabs |= self.nodes[ix].kept.tabs;
+        }
+        let size = self.nodes.len() - node.ix;
+        let remains = &mut self.nodes[node.ix].kept;
+        (remains.size, remains.calm, remains.tabs) = (size, calm, tabs);
         ctx.ancestors.pop();
         if node.is_tabs {
             ctx.tablists.pop();
@@ -1207,6 +1347,30 @@ impl Tree {
         }
         Ok(node.handle)
     }
+    /// Take over a node of the last run with all that it holds.
+    fn keep(&mut self, i: usize, parent: Option<usize>, old: &mut Old) -> NodeId {
+        old.drop_to(i);
+        let ix = self.nodes.len();
+        let scope = parent.map(|p| self.nodes[p].scope);
+        for at in ix..ix + old.get(i).kept.size {
+            let mut n = old.next().unwrap();
+            n.parent = if at == ix { parent } else { n.parent.map(|p| p - i + ix) };
+            n.scope = if n.scope >= i { n.scope - i + ix } else { scope.unwrap() };
+            if n.scope == at {
+                self.stack.push(at);
+                if n.tag == "dialog" || n.flag("modal") {
+                    self.modal = Some(at)
+                }
+            }
+            if ix != i {
+                self.lookup.insert(n.id.clone(), at);
+            }
+            n.kept.new = false;
+            self.nodes.push(n);
+        }
+        self.nodes[ix].handle
+    }
+    /// The elements of a view as JSON, and no headset.
     pub fn resolve(
         &mut self,
         package: &mut Package,
@@ -1217,24 +1381,55 @@ impl Tree {
         time: f32,
         matrix: Option<[f32; 16]>,
     ) -> Result<()> {
-        self.resolve_with_diegetic(package, tree, input, strings, view, time, matrix, None)
+        let screens = tree.as_array().ok_or("expected a list of screens")?;
+        let screens = screens.iter().map(|v| Rc::new(Piece::of(v))).collect::<Vec<_>>();
+        self.resolve_with_diegetic(package, &screens, input, &Rc::new(strings.clone()), view, time, matrix, None)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_with_diegetic(
         &mut self,
         package: &mut Package,
-        tree: &Value,
+        tree: &[Rc<Piece>],
         input: &Interaction,
-        strings: &Fields,
+        strings: &Rc<Fields>,
         view: Viewport,
         time: f32,
         matrix: Option<[f32; 16]>,
         diegetic: Option<&crate::panel::Diegetic>,
     ) -> Result<()> {
-        self.nodes.clear();
+        #[cfg(test)]
+        let twin = self.twin();
+        let known = self.seen.is_some();
+        let mut result = self.run(package, tree, input, strings, view.clone(), time, matrix, diegetic);
+        if known && result.is_err() {
+            // From the beginning it says what is wrong with the whole, and holds nothing old.
+            result = self.run(package, tree, input, strings, view.clone(), time, matrix, diegetic);
+        }
+        #[cfg(test)]
+        if let Some(mut twin) = twin {
+            let expected = twin.run(package, tree, input, strings, view, time, matrix, diegetic);
+            assert_eq!(result, expected);
+            if result.is_ok() {
+                self.assert_like(&twin);
+            }
+        }
+        result
+    }
+    /// Work out all that is not known from the last run.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        package: &mut Package,
+        tree: &[Rc<Piece>],
+        input: &Interaction,
+        strings: &Rc<Fields>,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+        diegetic: Option<&crate::panel::Diegetic>,
+    ) -> Result<()> {
         self.panels.clear();
         self.diegetic = None;
-        self.lookup.clear();
         self.stack.clear();
         self.order.clear();
         self.modal = None;
@@ -1256,10 +1451,23 @@ impl Tree {
             width: (width - safe[1] - safe[3]).max(1.),
             height: (height - safe[0] - safe[2]).max(1.),
         };
+        let mut seen = self.seen.take();
         if self.viewport != view {
             self.retained.values_mut().for_each(|kept| kept.styled = None);
+            seen = None;
         }
-        self.viewport = view;
+        let nodes = std::mem::take(&mut self.nodes);
+        let seen = seen.filter(|seen| Rc::ptr_eq(&seen.strings, strings));
+        let mut old = Old::default();
+        if let Some(seen) = &seen {
+            self.nodes.reserve(nodes.len());
+            old.nodes = nodes.into_iter();
+            old.touched = seen.touched(input).iter().filter_map(|id| self.lookup.get(*id).copied()).collect();
+            old.touched.sort_unstable();
+        } else {
+            self.lookup.clear();
+        }
+        self.viewport = view.clone();
         let mut context = Context {
             package,
             input,
@@ -1267,19 +1475,17 @@ impl Tree {
             time,
             ancestors: vec![],
             tablists: vec![],
+            old,
         };
         let mut screens = vec![];
-        for (idx, v) in tree
-            .as_array()
-            .ok_or("expected a list of screens")?
-            .iter()
-            .enumerate()
-        {
-            if v.is_null() || v == false {
-                continue;
-            }
-            screens.push(self.mount(v, None, idx, &mut context)?);
+        let mut roots = vec![];
+        for (idx, v) in tree.iter().enumerate().filter(|(_, v)| !v.nothing) {
+            let was = seen.as_ref().and_then(|s| s.roots.iter().find(|r| r.0 == idx)).map(|r| r.1);
+            roots.push((idx, self.nodes.len()));
+            screens.push(self.mount(v, None, idx, &mut context, was)?);
         }
+        let mut old = context.old;
+        old.drop_to(old.first + old.nodes.len());
         let root_style = Style {
             size: Size {
                 width: length(content.width),
@@ -1297,13 +1503,27 @@ impl Tree {
                 .set_children(self.root, &screens)
                 .map_err(failure)?
         }
-        self.retained.retain(|k, v| {
-            if self.lookup.contains_key(k) {
-                return true;
+        if seen.is_none() {
+            self.retained.retain(|k, v| {
+                if self.lookup.contains_key(k) {
+                    return true;
+                }
+                let _ = self.layout.remove(v.handle);
+                false
+            });
+        }
+        for id in old.dropped {
+            if self.lookup.get(&id).and_then(|i| self.nodes.get(*i)).is_some_and(|n| n.id == id) {
+                continue;
             }
-            let _ = self.layout.remove(v.handle);
-            false
-        });
+            self.lookup.remove(&id);
+            if let Some(kept) = self.retained.remove(&id) {
+                let _ = self.layout.remove(kept.handle);
+            }
+        }
+        if self.lookup.len() != self.nodes.len() {
+            return Err("two elements have the same name, one of them from the last run".into());
+        }
         self.layout
             .compute_layout_with_measure(
                 self.root,
@@ -1362,11 +1582,30 @@ impl Tree {
             self.diegetic = Some(surface);
         }
         let root = Affine2::from_translation(Vec2::new(safe[3], safe[0]));
+        let flat = diegetic.is_none() && seen.is_some_and(|s| s.flat);
         for i in 0..self.nodes.len() {
             let (before, after) = self.nodes.split_at_mut(i);
             let n = &mut after[0];
             let parent = n.parent.map(|i| &before[i]);
             let b = self.layout.layout(n.handle).map_err(failure)?;
+            let scrolled = input.scroll.get(&n.id).copied().unwrap_or(0.);
+            // An open list follows its highlight, and a field its caret.
+            n.kept.still = flat
+                && !n.kept.new
+                && !n.follows
+                && n.field.is_none()
+                && parent.is_none_or(|p| p.kept.still)
+                && n.kept.layout == *b
+                && n.scroll == scrolled.clamp(0., n.scroll_limit);
+            if n.kept.still {
+                self.order.push(i);
+                continue;
+            }
+            let popup = n.props.get("listOf").is_some();
+            n.kept.layout = *b;
+            n.scroll = scrolled;
+            (n.panel, n.panel_clip, n.world_anchor, n.world_root) = (None, Box2::default(), None, false);
+            let wrapped = n.content.width;
             let size = Vec2::new(b.size.width, b.size.height);
             let pos = Vec2::new(b.location.x, b.location.y);
             n.layout_pos = pos;
@@ -1378,7 +1617,6 @@ impl Tree {
             n.picking = n.paint.interactive && parent.is_none_or(|p| p.picking);
             // An open list is drawn over everything, so the overflow of the
             // containers around its select never cuts it off.
-            let popup = n.props.get("listOf").is_some();
             n.clip = parent.filter(|_| !popup).map_or(screen, |p| {
                 if p.paint.clip {
                     p.clip.intersect(p.bounds)
@@ -1507,7 +1745,7 @@ impl Tree {
                     translate + pivot,
                 )
                 * Affine2::from_translation(-pivot);
-            if n.matrix.matrix2 == glam::Mat2::IDENTITY && n.paragraph.is_none() {
+            if n.matrix.matrix2 == glam::Mat2::IDENTITY {
                 let scale = self.viewport.pixel_ratio * self.viewport.scale;
                 n.matrix.translation = (n.matrix.translation * scale).round() / scale;
             }
@@ -1583,12 +1821,13 @@ impl Tree {
                     n.scroll = n.scroll.clamp(0., n.scroll_limit);
                 }
             }
+            let same = n.paragraph.take().filter(|_| !n.kept.new && n.content.width == wrapped);
             if !n.rich.is_empty() {
-                n.paragraph = Some(package.fonts.rich(&n.rich, &n.paint.text, n.content.width));
+                let rich = || package.fonts.rich(&n.rich, &n.paint.text, n.content.width);
+                n.paragraph = Some(same.unwrap_or_else(rich));
             } else if !n.text.is_empty() || n.field.is_some() {
-                let paragraph = package
-                    .fonts
-                    .paragraph(&n.text, &n.paint.text, n.content.width);
+                let plain = || package.fonts.paragraph(&n.text, &n.paint.text, n.content.width);
+                let paragraph = same.unwrap_or_else(plain);
                 if let Some(field) = &mut n.field {
                     let follow = !input.pinned && input.focus == n.id;
                     let (scroll, limit) =
@@ -1601,7 +1840,7 @@ impl Tree {
                 }
                 n.paragraph = Some(paragraph);
             }
-            self.order.push(i)
+            self.order.push(i);
         }
         if self.modal.is_some_and(|i| !self.nodes[i].visible) {
             self.modal = self.stack.iter().rev().copied().find(|i| {
@@ -1615,6 +1854,8 @@ impl Tree {
                 self.nodes[*i].layer,
             )
         });
+        let flat = self.diegetic.is_none() && !self.has_spatial();
+        self.seen = Some(Seen { input: input.clone(), strings: strings.clone(), roots, flat });
         self.dirty = false;
         self.version = self.version.wrapping_add(1);
         Ok(())
@@ -1699,7 +1940,7 @@ impl Tree {
             let text = n.paragraph.as_ref();
             let mut row = json!({"id":id,"role":n.role,"tag":n.tag,"source":n.path,"text":n.text,"stringKey":n.props["stringKey"],
             "parent":n.parent.map(|i|&self.nodes[i].id),"command":n.props.get("action").or_else(||n.props.get("onPress")),
-            "props":n.props,"style":*n.style,"textStyle":n.paint.text,"fontMissing":text.map(|t|&t.missing),"textSize":text.map(|t|t.size),
+            "props":&*n.props,"style":*n.style,"textStyle":n.paint.text,"fontMissing":text.map(|t|&t.missing),"textSize":text.map(|t|t.size),
             "overflow":text.is_some_and(|t|t.size[0]>n.content.width+1.||t.size[1]>n.content.height+1.),
             "visible":n.visible,"alpha":n.alpha,"depth":n.depth,"focus":input.focus==*id,"focusable":n.focusable,
             "surface":n.panel.as_ref().map(|p|p.inspect(n.local,n.matrix)),
@@ -1731,5 +1972,35 @@ impl Tree {
         "total":nodes.len(),"rows":rows,"start":start,
         "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.stops().iter().map(|n|&n.id).collect::<Vec<_>>(),
         "readingOrder":elements.iter().map(|e|&e.id).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
+    }
+}
+/// Every run in a test is compared with one that knows nothing but the motions under way.
+#[cfg(test)]
+impl Tree {
+    fn twin(&self) -> Option<Self> {
+        let mut twin = Self { twin: true, ..Default::default() };
+        for (id, kept) in &self.retained {
+            let handle = twin.layout.new_leaf(Style::default()).unwrap();
+            let kept = Kept { handle, measure: None, children: vec![], motion: kept.motion.clone(), styled: None };
+            twin.retained.insert(id.clone(), kept);
+        }
+        (!self.twin).then_some(twin)
+    }
+    fn assert_like(&self, twin: &Self) {
+        assert_eq!((&self.order, &self.stack, self.modal), (&twin.order, &twin.stack, twin.modal));
+        assert_eq!((&self.lookup, &self.drag), (&twin.lookup, &twin.drag));
+        assert_eq!(self.retained.keys().collect::<Vec<_>>(), twin.retained.keys().collect::<Vec<_>>());
+        assert_eq!(format!("{:?} {:?}", self.panels, self.diegetic), format!("{:?} {:?}", twin.panels, twin.diegetic));
+        assert_eq!(self.nodes.len(), twin.nodes.len());
+        for (a, b) in self.nodes.iter().zip(&twin.nodes) {
+            let facts = |n: &Node| {
+                let made = format!("{:?}", (&n.id, &n.tag, &n.role, &n.text, &n.edit_value, &n.field, &n.select, &n.tabs, n.semantic_hidden, &n.props, n.parent));
+                let look = format!("{:?}", (&n.path, &n.style, &n.paint, n.focusable, n.disabled, n.scope, n.visible, n.alpha, n.picking, n.layer, n.tab));
+                let place = format!("{:?}", (n.content, n.bounds, n.clip, n.local, n.matrix, &n.panel, n.panel_clip, n.world_anchor, n.world_root, n.layout_pos));
+                let rest = format!("{:?}", (n.depth, n.scroll, n.scroll_limit, n.follows, &n.paragraph, &n.rich, n.kept.size, n.kept.tabs));
+                [made, look, place, rest]
+            };
+            assert_eq!(facts(a), facts(b), "{}", a.id);
+        }
     }
 }

@@ -1470,6 +1470,7 @@ fn wgpu_all_pipelines_and_bind_groups_validate_and_lazy_spectral_allocation_work
         }
     }
 
+    card_turn::take();
     let instance = wgpu::Instance::default();
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,

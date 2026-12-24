@@ -668,7 +668,7 @@ impl MeshStore {
                 })?;
             }
         }
-        let conn = Connection::open(path)
+        let conn = Connection::open(engine::project::for_library(path.into()))
             .with_context(|| format!("open SQLite mesh store at {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
@@ -1286,14 +1286,16 @@ mod tests {
 
         // File-backed SQLite persistence across reopen
         let unique = format!(
-            "psycho_mesh_store_test_{}_{}.sqlite",
+            "psycho_mesh_store_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let db_path = std::env::temp_dir().join(unique);
+        // Deeper than Windows opens a file by its ordinary path.
+        let top = std::env::temp_dir().join(unique);
+        let db_path = (0..5).fold(top.clone(), |at, i| at.join(format!("{i}{}", "x".repeat(50)))).join("mesh.sqlite");
         {
             let store = MeshStore::open(&db_path).unwrap();
             store.save_topology(&before_topo, 1).unwrap();
@@ -1308,8 +1310,6 @@ mod tests {
             assert_eq!(recovered[0].root_id, "boss");
             assert_eq!(recovered[0].authority_epoch, 4);
         }
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
+        std::fs::remove_dir_all(top).unwrap();
     }
 }

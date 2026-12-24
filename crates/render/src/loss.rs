@@ -67,6 +67,7 @@ fn a_loss_has_a_reason_that_people_can_read() {
 /// PC without one they all would, and then this test needs a program of its own.
 #[test]
 fn a_removed_device_says_so() {
+    card_turn::take();
     let instance = w::Instance::new(w::InstanceDescriptor { backends: w::Backends::DX12, ..w::InstanceDescriptor::new_without_display_handle() });
     let options = w::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() };
     let adapter = crate::render::native::wait(None, instance.request_adapter(&options)).unwrap();

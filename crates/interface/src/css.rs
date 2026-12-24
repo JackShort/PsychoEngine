@@ -730,6 +730,10 @@ impl Motion {
     pub fn settled(&self, now: f32) -> bool {
         self.settled.is_some_and(|then| now >= then)
     }
+    /// From when on the same values give the last sample again.
+    pub fn calm(&self) -> f32 {
+        self.settled.unwrap_or(f32::INFINITY)
+    }
     pub fn sample(
         &mut self,
         sheet: &Sheet,

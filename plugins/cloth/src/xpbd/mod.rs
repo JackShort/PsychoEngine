@@ -4688,6 +4688,7 @@ pub(crate) mod tests {
 
     /// The same with other limits, none above the defaults.
     pub(super) fn gpu_within(required_limits: w::Limits) -> Option<(Device, Queue)> {
+        card_turn::take();
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
         let adapter = match wait(None, instance.request_adapter(&options)) {

@@ -1980,6 +1980,7 @@ mod tests {
     }
 
     fn gpu() -> Option<(Device, Queue)> {
+        card_turn::take();
         let instance = w::Instance::default();
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
         let adapter = match wait(None, instance.request_adapter(&options)) {

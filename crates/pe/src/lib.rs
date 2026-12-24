@@ -335,6 +335,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
                 out["build"]=web["build"].clone();
                 let warnings:Vec<_>=[&web,&out].into_iter().filter_map(|v|v["warnings"].as_array()).flatten().cloned().collect();
                 if !warnings.is_empty(){out["warnings"]=json!(warnings);}
+                desktop::check_place(&mut out);
                 out
             }else{
                 let options=pack::ExportOptions::from_args(&data)?;

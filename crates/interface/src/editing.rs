@@ -219,6 +219,7 @@ impl<'a> Content<'a> {
 /// One visual line of a laid out field. Offsets count graphemes of the
 /// displayed string and `to` is the last caret position on the line.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct Row {
     from: usize,
     to: usize,
@@ -243,6 +244,7 @@ impl Row {
 /// Cached alongside a retained node, rebuilt from committed state and the
 /// current shape, never serialized or used to determine keyboard edits.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Field {
     pub selection: Selection,
     pub length: usize,

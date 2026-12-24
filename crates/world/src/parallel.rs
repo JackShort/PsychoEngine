@@ -787,6 +787,87 @@ where
     }
 }
 
+/// Run `f(stage, item)` for every item of every stage on up to `threads` threads.
+/// `stages` tells how many items each has. A stage begins once the one before it
+/// is finished, but the threads are woken only once for all.
+///
+/// Each thread begins with the same share of the items in every stage, and in the
+/// next call too, so what it works on stays in the cache of its core. Only then
+/// it helps the others.
+pub(crate) fn par_stages<F>(stages: &[usize], threads: usize, f: F)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let most = stages.iter().copied().max().unwrap_or(0);
+        let workers = worker_count(most, 2).min(threads);
+        if workers > 1 {
+            // Whether an item is taken, and how many of each stage are not done.
+            let taken: Vec<AtomicBool> = (0..stages.iter().sum()).map(|_| AtomicBool::new(false)).collect();
+            let open: Vec<AtomicUsize> = stages.iter().map(|&count| AtomicUsize::new(count)).collect();
+            /// Counts an item as done, also if it panics, so nobody waits for it.
+            struct Done<'a>(&'a AtomicUsize);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
+            let task = |worker: usize| {
+                let mut first = 0;
+                for (stage, (&count, open)) in stages.iter().zip(&open).enumerate() {
+                    let taken = &taken[first..first + count];
+                    let home = count * worker / workers;
+                    for item in (home..count).chain(0..home) {
+                        if !taken[item].load(Ordering::Relaxed) && !taken[item].swap(true, Ordering::Relaxed) {
+                            let _done = Done(open);
+                            f(stage, item);
+                        }
+                    }
+                    let mut spins = 0;
+                    while open.load(Ordering::Acquire) > 0 {
+                        spins += 1;
+                        if spins < STAGE_SPINS {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    first += count;
+                }
+            };
+            pool::global().run_scoped(workers, &task);
+            return;
+        }
+    }
+    let _ = threads;
+    for (stage, &count) in stages.iter().enumerate() {
+        (0..count).for_each(|item| f(stage, item));
+    }
+}
+
+/// How often a thread looks whether a stage is finished before it lets another
+/// thread have its core.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGE_SPINS: u32 = 4096;
+
+/// Mutate every element of `slice` on up to `threads` threads, each the same ones in
+/// every call if it can. See [`par_stages`].
+pub(crate) fn par_for_each_mut_at_home<T, F>(slice: &mut [T], threads: usize, f: F)
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
+{
+    if threads <= 1 {
+        slice.iter_mut().for_each(f);
+        return;
+    }
+    let len = slice.len();
+    let base = SyncMutPtr::new(slice);
+    // SAFETY: Every item is in bounds and runs once.
+    par_stages(&[len], threads, |_, item| f(unsafe { &mut *base.add(item) }));
+}
+
 /// Append `f(index, item)` of every item to `out` in exact input index order.
 ///
 /// Workers write only into disjoint slots, so the order never depends on
@@ -1013,6 +1094,41 @@ mod tests {
             });
             assert!(done.iter().all(|&d| d));
         }
+    }
+
+    #[test]
+    fn a_stage_begins_once_the_one_before_is_finished() {
+        let stages = [40, 0, 1, 7, 40];
+        for threads in [1, 2, 3, 8, 16] {
+            for _ in 0..200 {
+                let ran: Vec<Vec<AtomicUsize>> =
+                    stages.iter().map(|&count| (0..count).map(|_| AtomicUsize::new(0)).collect()).collect();
+                with_threads(threads, || {
+                    par_stages(&stages, threads, |stage, item| {
+                        let all = |stage: &Vec<AtomicUsize>, n| stage.iter().all(|x| x.load(Ordering::SeqCst) == n);
+                        assert!(ran[..stage].iter().all(|before| all(before, 1)), "{threads} threads: stage {stage}");
+                        assert!(ran[stage + 1..].iter().all(|after| all(after, 0)), "{threads} threads: stage {stage}");
+                        ran[stage][item].fetch_add(1, Ordering::SeqCst);
+                    });
+                });
+                assert!(ran.iter().flatten().all(|x| x.load(Ordering::SeqCst) == 1), "{threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_stage_reaches_the_caller() {
+        for round in 0..20 {
+            let caught = std::panic::catch_unwind(|| {
+                with_threads(4, || {
+                    par_stages(&[16, 16], 4, |stage, item| assert!(stage == 1 || item != round % 16, "planned"));
+                });
+            });
+            assert!(caught.is_err());
+        }
+        let ran = AtomicUsize::new(0);
+        with_threads(4, || par_stages(&[16], 4, |_, _| _ = ran.fetch_add(1, Ordering::SeqCst)));
+        assert_eq!(ran.into_inner(), 16);
     }
 
     #[test]

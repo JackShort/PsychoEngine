@@ -350,15 +350,29 @@ function aria(el,name,value){
   else if(el.getAttribute('aria-'+name)!==String(value))el.setAttribute('aria-'+name,String(value))
 }
 const mirrorId=id=>'a11y-'+encodeURIComponent(id)
+// Whether an element says the same as in the list before. Where it lies is not said.
+const restated=(a,b)=>{
+  let more=0
+  for(const k in a)more++
+  for(const k in b){
+    more--
+    if(a[k]!==b[k]&&k!=='bounds'&&(typeof b[k]!=='object'||JSON.stringify(a[k])!==JSON.stringify(b[k])))return false
+  }
+  return more===0
+}
+// The elements of the last list with what they said.
+let mirrored=new Map()
 function accessibility(packet){
   if(packet.locale&&document.documentElement.lang!==packet.locale)document.documentElement.lang=packet.locale
   if(packet.semantics){
     semantics=packet.semantics
-    const existing=new Map([...mirror.children].map(node=>[node.dataset.node,node]))
+    const existing=mirrored
     const next=[]
+    mirrored=new Map()
     for(const n of semantics){
-       let el=existing.get(n.id)
+       let {el,said}=existing.get(n.id)??{}
        if(!el||(el.tagName==='BUTTON')!==!!n.interactive){
+         said=null
          el=document.createElement(n.interactive?'button':'div')
          el.id='a11y-'+encodeURIComponent(n.id)
          el.dataset.node=n.id
@@ -376,10 +390,14 @@ function accessibility(packet){
            })
          }
        }
+       mirrored.set(n.id,{el,said:n})
+       next.push(el)
+       const hidden=!!packet.editing&&n.id===packet.focus
+       if(el.hidden!==hidden)el.hidden=hidden
+       if(said&&restated(said,n))continue
        const role=['text','label'].includes(n.role)?'group':n.role
        el.setAttribute('role',role)
        el.dir=n.rtl?'rtl':'ltr'
-       el.hidden=!!packet.editing&&n.id===packet.focus
        if(n.interactive)el.disabled=!!n.disabled
        aria(el,'live',n.live)
        aria(el,'label',n.name)
@@ -409,7 +427,6 @@ function accessibility(packet){
        // A closed select reads as its current choice, like a native one.
        const text=n.role==='combobox'&&n.valueText?n.valueText:n.name
        if(el.textContent!==text)el.textContent=text
-       next.push(el)
     }
     if(next.length!==mirror.children.length||next.some((e,i)=>mirror.children[i]!==e))mirror.replaceChildren(...next)
   }

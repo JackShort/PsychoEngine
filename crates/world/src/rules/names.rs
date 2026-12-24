@@ -331,6 +331,130 @@ impl<'a> Visit<'a> for Uses<'_, 'a> {
     }
 }
 
+/// What a linked interface keeps outside its functions, as a function `__held` that gives it out:
+/// first what the script wrote down itself, then what calls returned. The engine finds out with
+/// it whether handlers changed something there. `None` if they could without being seen.
+/// `author` is where the script itself starts.
+pub fn holdings(source: &str, author: usize) -> Option<String> {
+    with_stack(source, || find_holdings(source, author)).ok()?
+}
+fn find_holdings(source: &str, author: usize) -> Option<String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs())
+        .with_options(ParseOptions { allow_return_outside_function: true, ..ParseOptions::default() })
+        .parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let own = author as u32..;
+    let mut lists = [vec![], vec![]];
+    for statement in parsed.program.body.iter().filter(|s| own.contains(&s.span().start)) {
+        match statement {
+            Statement::EmptyStatement(_) => {}
+            Statement::FunctionDeclaration(f) => lists[0].push(f.id.as_ref()?.name.as_str()),
+            Statement::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    let mut calls = Calls(!v.kind.is_const());
+                    if let Some(e) = &d.init {
+                        calls.visit_expression(e);
+                    }
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { return None };
+                    lists[usize::from(calls.0)].push(id.name.as_str());
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Nobody may put another function in the place of one, nor touch the engine's own part.
+    let scoping = semantic.scoping();
+    let mut hidden = Hidden { own: own.clone(), semantic: &semantic, found: false };
+    for symbol in scoping.symbol_ids() {
+        if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
+            && (!own.contains(&scoping.symbol_span(symbol).start) || scoping.symbol_flags(symbol).is_function())
+        {
+            hidden.found |= scoping
+                .get_resolved_references(symbol)
+                .any(|r| r.is_write() && own.contains(&semantic.reference_span(r).start));
+        }
+    }
+    hidden.visit_program(&parsed.program);
+    let [wrote, called] = lists.map(|names| names.join(","));
+    (!hidden.found).then(|| format!("function __held(){{return [[{wrote}],[{called}]]}}"))
+}
+/// Whether an expression calls something at once.
+struct Calls(bool);
+impl<'a> Visit<'a> for Calls {
+    fn visit_call_expression(&mut self, _: &CallExpression<'a>) {
+        self.0 = true;
+    }
+    fn visit_new_expression(&mut self, _: &NewExpression<'a>) {
+        self.0 = true;
+    }
+    fn visit_tagged_template_expression(&mut self, _: &TaggedTemplateExpression<'a>) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
+/// Finds ways to keep a value where `__held` does not show it.
+struct Hidden<'s, 'a> {
+    own: std::ops::RangeFrom<u32>,
+    semantic: &'s Semantic<'a>,
+    found: bool,
+}
+impl Hidden<'_, '_> {
+    /// Names of ways to give an object fields that nobody sees, or another prototype.
+    fn way(name: &str) -> bool {
+        matches!(
+            name,
+            "defineProperty" | "defineProperties" | "setPrototypeOf" | "seal" | "preventExtensions"
+                | "__defineGetter__" | "__defineSetter__" | "callee" | "caller"
+        )
+    }
+}
+impl<'a> Visit<'a> for Hidden<'_, 'a> {
+    fn visit_class(&mut self, class: &Class<'a>) {
+        self.found |= self.own.contains(&class.span.start);
+    }
+    fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
+        self.found |= p.kind != PropertyKind::Init && self.own.contains(&p.span.start);
+        walk::walk_object_property(self, p);
+    }
+    fn visit_static_member_expression(&mut self, e: &StaticMemberExpression<'a>) {
+        let name = e.property.name.as_str();
+        let own = self.own.contains(&e.span.start);
+        self.found |= own && Self::way(name);
+        if let Expression::Identifier(id) = &e.object
+            && id.name == "Object"
+            && matches!(name, "keys" | "values" | "entries" | "fromEntries" | "assign" | "freeze" | "hasOwn" | "is" | "isFrozen")
+        {
+            return;
+        }
+        walk::walk_static_member_expression(self, e);
+    }
+    fn visit_expression(&mut self, e: &Expression<'a>) {
+        // Any other name could be made of parts, but only on purpose.
+        if self.own.contains(&e.span().start) && constant(e, LONGEST).is_some_and(|text| Self::way(&text)) {
+            self.found = true;
+        }
+        walk::walk_expression(self, e);
+    }
+    fn visit_binding_property(&mut self, p: &BindingProperty<'a>) {
+        self.found |= self.own.contains(&p.span.start) && p.key.static_name().is_some_and(|n| n.as_str().is_some_and(Self::way));
+        walk::walk_binding_property(self, p);
+    }
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if !self.own.contains(&id.span.start) {
+            return;
+        }
+        let name = id.name.as_str();
+        self.found |= name.starts_with("__") && name != "__jsx"
+            || self.semantic.is_reference_to_global_variable(id)
+                && matches!(name, "Object" | "Proxy" | "Reflect" | "Symbol" | "WeakRef" | "FinalizationRegistry" | "require" | "arguments");
+    }
+}
+
 /// The text of an expression made only of literal pieces, up to `room` bytes.
 fn constant(e: &Expression<'_>, room: usize) -> Option<String> {
     match e {
