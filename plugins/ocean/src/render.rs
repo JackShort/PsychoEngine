@@ -1926,8 +1926,8 @@ impl RenderPluginInstance for OceanRenderInstance {
             self.needs_froth = false;
             self.needs_reset_history = false;
             self.needs_spectral_step = false;
-            // A cut that comes before the sea does still separates it from what came earlier.
-            if frame.reset
+            // A jump that comes before the sea does still separates it from what came earlier.
+            if frame.restart
                 && let Some(sp) = &mut self.spectral
             {
                 sp.history_ready = false;
