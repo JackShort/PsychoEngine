@@ -495,11 +495,7 @@ fn resolve_piece_materials(
                 blend: Some(resolved.blend),
                 cutoff: resolved.cutoff,
                 flags: crate::materials::custom::material_flags(&resolved)
-                    | if world::materials::surface_reads_scene(project, resolved.master) {
-                        crate::materials::custom::READS_SCENE
-                    } else {
-                        0
-                    },
+                    | crate::materials::custom::scene_flags(project, resolved.master),
                 surface_layer,
                 from_slot_map,
                 color: resolved.color.map(|hex| linear(to_rgb(hex)).to_array()),
@@ -1093,6 +1089,7 @@ struct Stats {
     refractive: usize,
     /// Visible transparent pieces that fade near the scene behind them.
     fading: usize,
+    bending: usize,
     /// Glass with a rough layer, which reads blurred levels of the scene.
     frosted: usize,
     /// Widest mean scattering radius of visible skin, in pixels.
@@ -2571,7 +2568,9 @@ impl Planner {
                             self.stats.transparent += 1;
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
-                            self.stats.fading += usize::from(custom_mat[0] != 0 && custom_mat[2] & crate::materials::custom::READS_SCENE != 0);
+                            let scene = if custom_mat[0] != 0 { custom_mat[2] } else { 0 };
+                            self.stats.fading += usize::from(scene & crate::materials::custom::READS_SCENE != 0);
+                            self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                             used_cluster = true;
@@ -3949,10 +3948,11 @@ impl Visuals {
     pub fn traced_updates(&self) -> &[crate::traced::DynamicUpdate] {
         &self.planner.traced_updates
     }
-    /// Whether the last update put glass in view, which is when the
-    /// transparent pass needs a copy of the opaque scene to refract.
+    /// Whether the last update put glass or a surface that bends the scene
+    /// in view, which is when the transparent pass needs a copy of the
+    /// opaque scene to refract.
     pub fn refractive(&self) -> bool {
-        self.planner.stats.refractive > 0
+        self.planner.stats.refractive > 0 || self.planner.stats.bending > 0
     }
     /// Whether the last update put a surface in view that fades near the
     /// scene, which is when the transparent pass needs the scene depth.

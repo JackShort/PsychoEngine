@@ -401,7 +401,7 @@ struct VertexOutput {
 - **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
-- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
+- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
 
 ```js
 // Author a swaying cloth banner with WPO + zero-compile instance override
@@ -503,6 +503,7 @@ All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `verte
 | | `oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f` | `Both` | Rotates `uv` counter-clockwise by `angle` radians. |
 | | `oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32` | `Both` | Clamped linear remap from `[in_lo, in_hi]` to `[out_lo, out_hi]`. |
 | **Scene** | `oe_depth_fade(metres: f32) -> f32` | `Fragment only` | `0` where a translucent surface touches the opaque scene behind it, rising to `1` once the scene lies `metres` farther away along the view axis. Always `1` in an opaque or masked material, in the first-person layer and in a bake. See [Soft edges](#soft-edges-near-the-scene). |
+| | `oe_bend_scene(metres: vec2f)` | `Fragment only` | Shows the opaque scene behind a translucent surface shifted by `metres`, measured at the surface to the right and up in the view. Does nothing in an opaque or masked material, in the first-person layer, in a bake or with `refraction: false`. See [Bending the scene](#bending-the-scene). |
 | **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | `Fragment only` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
 | | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | `Fragment only` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
 
@@ -523,6 +524,22 @@ return o;
 The other way round, `1.0 - oe_depth_fade(0.3)` lights a shield or the shore of a pool where it meets the scene.
 
 A frame with such a surface in view ends the forward pass after the sky and draws every transparent surface in a second one that reads the finished depth, as it does for [glass](lighting-depth.md#refraction), but makes no copy of the scene. `overdraw.transparentSeparatePass` in the renderer's report says so. Only opaque surfaces count as the scene: two translucent surfaces do not fade against each other. The setting `refraction: false` leaves the fade alone.
+
+### Bending the scene
+
+The pressure wave of an explosion and the air above a fire are seen only by how they distort what lies behind them. `oe_bend_scene` shifts that picture, and needs no opacity of its own:
+
+```wgsl
+var o = oe_surface(p);
+let d = p.uv - vec2f(0.5);
+let r = length(d);
+let rim = exp(-pow((r - params.radius) / 0.03, 2.0));
+oe_bend_scene(vec2f(d.x, -d.y) / max(r, 1e-3) * rim * params.strength);
+o.opacity = 0.0;
+return o;
+```
+
+The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. As with [glass](lighting-depth.md#refraction), the frame draws its transparent surfaces in a second pass over a copy of the opaque scene, so other transparent surfaces and particles are not shifted. `family: "glass"` bends the view by its own index of refraction and ignores the call.
 
 ### Bounded loops and `// oe:repeat`
 

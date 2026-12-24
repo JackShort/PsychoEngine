@@ -2720,6 +2720,11 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
+   // How far a programmable surface shifts the scene behind it, in metres
+   // to the right and up in the view.
+   var bend=vec2f(0.);
+   /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
@@ -2733,7 +2738,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
        pane=pane_alpha(layer,abs(dot(facing,eye)));
        alpha*=pane;
    }
-   if coverage<v.dye.w||alpha<.005{discard;}
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
    // Only the face toward the eye bends the view. The far side of a solid
    // would add the same difference a second time. Debug views show the
    // surface alone.
@@ -2780,6 +2785,22 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
        // behind, so divide by it first.
        blend=1.-(1.-alpha)*through.share;
        let light=(out.color.rgb*alpha+through.light*(1.-alpha))/max(blend,.02);
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
+   }
+   if bends&&layer.family!=2u{
+       let size=vec2f(textureDimensions(scene_color));
+       let here=v.pos.xy/size;
+       let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
+       let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+       let bent=mix(here,uv,smoothstep(0.,.03,border));
+       let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
+       // A surface in front of this one is not behind it.
+       let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+       // The difference between the two views is added, as for glass, so what
+       // is drawn in between stays. The blend needs some alpha to add it with.
+       let share=.98;
+       blend=1.-(1.-alpha)*share;
+       let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
    out.color.a=blend;
