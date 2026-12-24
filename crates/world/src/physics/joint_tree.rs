@@ -22,7 +22,7 @@ const ROWS: usize = 8;
 /// How a body moves with an impulse or the rows of a joint with a body.
 type Mass = [[f64; DIRECTIONS]; DIRECTIONS];
 type Sides = [[f64; DIRECTIONS]; ROWS];
-type Block = [[f64; ROWS]; ROWS];
+pub(super) type Block = [[f64; ROWS]; ROWS];
 const ZERO: Block = [[0.; ROWS]; ROWS];
 const NO_MASS: Mass = [[0.; DIRECTIONS]; DIRECTIONS];
 const NO_SIDES: Sides = [[0.; DIRECTIONS]; ROWS];
@@ -163,8 +163,8 @@ macro_rules! with_rows {
 
 /// The softness of a joint's rows as the passes have it: the pin gives by its
 /// own resistance, and the turning rows by theirs with the pin held.
-fn softness<const N: usize>(link: &Link, rows: &[JointRow], bodies: &[SolverBody], bias: bool) -> Block {
-    let row = |r: usize| &rows[link.held.rows[r] as usize];
+fn softness<const N: usize>(held: &Held, rows: &[JointRow], bodies: &[SolverBody], bias: bool) -> Block {
+    let row = |r: usize| &rows[held.rows[r] as usize];
     let mut out = ZERO;
     for (r, line) in out.iter_mut().enumerate().take(N) {
         line[r] = LEAST_SOFTNESS * row(r).axis.inv_mass + row(r).gamma;
@@ -173,7 +173,7 @@ fn softness<const N: usize>(link: &Link, rows: &[JointRow], bodies: &[SolverBody
         return out;
     }
     let mass = |i: u32| if bodies[i as usize].dynamic { bodies[i as usize].mass_inv } else { 0. };
-    let sum = mass(link.held.pair.0) + mass(link.held.pair.1);
+    let sum = mass(held.pair.0) + mass(held.pair.1);
     let mut own = ZERO;
     for r in 0..N {
         for c in 0..=r {
@@ -182,12 +182,12 @@ fn softness<const N: usize>(link: &Link, rows: &[JointRow], bodies: &[SolverBody
             own[c][r] = own[r][c];
         }
     }
-    let first = link.held.rows[0] as usize;
+    let first = held.rows[0] as usize;
     let rigid = |r: usize| row(r).kind == RowKind::Rigid;
     let pin = (0..N).take_while(|&r| rigid(r) && !row(r).axis.is_angular()).count();
     // The passes hold the pin only where it leads the rows of its joint.
-    let leads = first == 0 || rows[first - 1].joint_index != link.held.joint;
-    let held = match pin {
+    let leads = first == 0 || rows[first - 1].joint_index != held.joint;
+    let pinned = match pin {
         2 if leads && N > 2 => invert::<2>(&own),
         3 if leads && N > 3 => invert::<3>(&own),
         _ => None,
@@ -201,7 +201,7 @@ fn softness<const N: usize>(link: &Link, rows: &[JointRow], bodies: &[SolverBody
                 continue;
             }
             let mut x = own[r][c];
-            if let Some(held) = held.filter(|_| r >= pin) {
+            if let Some(held) = pinned.filter(|_| r >= pin) {
                 for i in 0..pin {
                     for k in 0..pin {
                         x -= row(0).softness.mass_scale * own[r][i] * held[i][k] * own[c][k];
@@ -212,6 +212,19 @@ fn softness<const N: usize>(link: &Link, rows: &[JointRow], bodies: &[SolverBody
         }
     }
     out
+}
+
+/// The softness of all rows of one joint, given on their own.
+pub(super) fn own_softness(pair: LocalPair, rows: &[JointRow], bodies: &[SolverBody]) -> Block {
+    let count = rows.len().min(ROWS);
+    let held = Held {
+        joint: rows[0].joint_index,
+        pair,
+        moves: [true; 2],
+        rows: std::array::from_fn(|r| r as u32),
+        count,
+    };
+    with_rows!(count, softness(&held, rows, bodies, true))
 }
 
 /// Fold a joint and everything further out into the inverse mass of its parent.
@@ -455,7 +468,7 @@ impl JointTree {
                     link.to_child[r] = side(row, link.child);
                 }
             }
-            link.soft = with_rows!(link.held.count, softness(link, rows, bodies, bias));
+            link.soft = with_rows!(link.held.count, softness(&link.held, rows, bodies, bias));
             if !with_rows!(link.held.count, fold(link, &mut self.mass)) {
                 return false;
             }

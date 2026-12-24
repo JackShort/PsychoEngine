@@ -35,6 +35,7 @@ mod rest;
 mod solver_types;
 mod contact_solver;
 mod joint_solver;
+mod joint_gradient;
 mod joint_tree;
 mod graph;
 mod wide;

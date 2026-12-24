@@ -9,6 +9,7 @@
 //! - Four row modes (`Rigid`, `Limit`, `Motor`, `Spring`) with bias-free post-position
 //!   relaxation (`use_bias = false`) that skips motors and springs.
 
+use super::joint_gradient::Gradient;
 use super::joint_tree::{self, JointTree};
 use super::joints::{self, Frames};
 use super::motion::rotation_delta;
@@ -62,7 +63,7 @@ impl JointPasses {
 /// cost less.
 const PASSES_BEFORE_TREES: usize = 4;
 /// Groups in which more than one joint in this many closes a loop, such as nets,
-/// are left to the passes. Trees are too small a part of them.
+/// are solved by [`Gradient`]. Trees are too small a part of them.
 const JOINTS_PER_LOOP: usize = 4;
 
 /// Constraint mode of a single 1-DOF [`JointRow`].
@@ -455,6 +456,10 @@ pub(super) struct JointWorkspace {
     stubborn: bool,
     /// Whether too many joints close loops, once that is known.
     tangled: Option<bool>,
+    /// Used while they are.
+    pub gradient: Gradient,
+    /// Whether the pass that runs is a guess for `gradient`.
+    guided: bool,
 }
 
 impl JointWorkspace {
@@ -464,7 +469,7 @@ impl JointWorkspace {
 
     #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<JointRow>() + self.tree.bytes()
+        self.rows.capacity() * size_of::<JointRow>() + self.tree.bytes() + self.gradient.bytes()
     }
 
     /// Make ready for another island.
@@ -510,6 +515,7 @@ impl JointWorkspace {
     pub fn begin(&mut self, bodies: &[SolverBody]) {
         self.rows.clear();
         self.tree.restart(bodies);
+        self.gradient.restart();
     }
 
     /// Apply warm-start impulses for all built rows.
@@ -524,14 +530,20 @@ impl JointWorkspace {
         solve_rows(&mut self.rows, bodies, inv_h, use_bias);
     }
 
-    /// Run one Gauss–Seidel solve pass in an explicit sweep direction.
-    pub fn solve_dir(
-        &mut self,
-        bodies: &mut [SolverBody],
-        inv_h: f64,
-        use_bias: bool,
-        forward: bool,
-    ) {
+    /// The way there of a pass before the bodies move. `joints_only` tells that
+    /// no contact is solved before the way back.
+    pub fn solve_there(&mut self, bodies: &mut [SolverBody], inv_h: f64, joints_only: bool) {
+        self.guided = joints_only && self.tangled(bodies);
+        if self.guided {
+            self.gradient.before(joints(&self.rows), bodies, inv_h, true);
+        } else {
+            self.gradient.interrupt();
+        }
+        solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, true, true);
+    }
+
+    /// Run one pass over all rows in one direction.
+    pub fn solve_dir(&mut self, bodies: &mut [SolverBody], inv_h: f64, use_bias: bool, forward: bool) {
         solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, use_bias, forward);
     }
 
@@ -546,6 +558,10 @@ impl JointWorkspace {
         passes: &JointPasses,
         alone: bool,
     ) -> f64 {
+        if self.guided {
+            solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, true, false);
+            return self.gradient.after(&mut [&mut self.rows], bodies, false);
+        }
         let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, false);
         if !passes.settled(change) && self.solve_trees(bodies, inv_h, true, pass, alone) {
             return 0.0;
@@ -561,15 +577,32 @@ impl JointWorkspace {
         passes: &JointPasses,
         alone: bool,
     ) {
+        self.gradient.interrupt();
+        let guided = self.tangled(bodies);
         for pass in 0..passes.relax {
+            if guided {
+                self.gradient.before(joints(&self.rows), bodies, inv_h, false);
+            }
             self.solve_dir(bodies, inv_h, false, false);
-            let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true);
-            if passes.settled(change) || self.solve_trees(bodies, inv_h, false, pass, alone) {
+            let change = if guided {
+                solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, true);
+                self.gradient.after(&mut [&mut self.rows], bodies, false)
+            } else {
+                solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true)
+            };
+            if passes.settled(change) || !guided && self.solve_trees(bodies, inv_h, false, pass, alone) {
                 break;
             }
         }
     }
 
+    /// Whether too many joints close loops for the exact solve of trees.
+    fn tangled(&mut self, bodies: &[SolverBody]) -> bool {
+        *self.tangled.get_or_insert_with(|| {
+            let pairs: Vec<_> = joints(&self.rows).map(|(pair, _)| pair).collect();
+            joint_tree::loops(&pairs, bodies) * JOINTS_PER_LOOP > pairs.len()
+        })
+    }
 
     /// Solve the joints that form trees exactly if the passes take long.
     /// Returns whether that left nothing to do.
@@ -585,18 +618,18 @@ impl JointWorkspace {
         if !self.stubborn {
             return false;
         }
-        let tangled = *self.tangled.get_or_insert_with(|| {
-            let joints = self.rows.chunk_by(|a, b| a.joint_index == b.joint_index);
-            let pairs: Vec<_> = joints.map(|rows| rows[0].pair).collect();
-            joint_tree::loops(&pairs, bodies) * JOINTS_PER_LOOP > pairs.len()
-        });
-        !tangled && self.tree.solve(&mut self.rows, bodies, inv_h, bias) && alone
+        !self.tangled(bodies) && self.tree.solve(&mut self.rows, bodies, inv_h, bias) && alone
     }
 
     /// Commit solved substep impulses back into every active [`JointState`].
     pub fn commit_impulses(&self, states: &mut [JointState]) {
         commit_all_substep_impulses(&self.rows, states);
     }
+}
+
+/// The rows of each joint, with its bodies.
+fn joints(rows: &[JointRow]) -> impl Iterator<Item = (LocalPair, &[JointRow])> + Clone {
+    rows.chunk_by(|a, b| a.joint_index == b.joint_index).map(|rows| (rows[0].pair, rows))
 }
 
 /// Returns `true` if `joint` between dormant bodies `(a, b)` exceeds
@@ -1037,9 +1070,13 @@ fn solve_group<const MEASURE: bool>(
     let [av, aw, bv, bw] = [bodies[i].v, bodies[i].w, bodies[j].v, bodies[j].w];
     solve_joint_group(group, bodies, inv_h, use_bias);
     let (a, b) = (&bodies[i], &bodies[j]);
-    let push = (a.v - av).length_squared().max((b.v - bv).length_squared());
-    let turn = (a.w - aw).length_squared().max((b.w - bw).length_squared());
-    push.max(SETTLED_ARM * SETTLED_ARM * turn)
+    size(a.v - av, a.w - aw).max(size(b.v - bv, b.w - bw))
+}
+
+/// How much a change of the velocity and spin of a body counts, squared.
+#[inline]
+pub(super) fn size(push: V, turn: V) -> f64 {
+    push.length_squared().max(SETTLED_ARM * SETTLED_ARM * turn.length_squared())
 }
 
 #[inline]

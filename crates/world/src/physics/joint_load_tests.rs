@@ -311,19 +311,128 @@ fn a_motor_turns_a_loaded_boom_at_its_speed() {
     }
 }
 
+/// Balls of 1 kg in a square, joined to their neighbours. The top row hangs
+/// from a pin and one ball at the bottom weighs `load` kg.
+fn net(n: usize, load: f32, ropes: bool) -> Physics {
+    let name = |i: usize, j: usize| format!("knot{i:02}{j:02}");
+    let mut joints = vec![];
+    let mut tie = |a: String, b: String, anchor_a: [f32; 3], anchor_b: [f32; 3]| {
+        let kind = if ropes { JointKind::Rope { length: 0.2 } } else { JointKind::Ball };
+        let short = |x: [f32; 3]| if ropes { x.map(|x| x / 3.) } else { x };
+        let pinned = b == "pin";
+        joints.push(Joint { a, b, anchor_a: if pinned && ropes { [0., 0.1, 0.] } else { short(anchor_a) }, anchor_b: if pinned { anchor_b } else { short(anchor_b) }, kind, ..Joint::default() });
+    };
+    for i in 0..n {
+        for j in 0..n {
+            if i == 0 { tie(name(i, j), "pin".into(), [0., 0.3, 0.], [0.3 * j as f32, 0., 0.]); }
+            if i > 0 { tie(name(i, j), name(i - 1, j), [0., 0.15, 0.], [0., -0.15, 0.]); }
+            if j > 0 { tie(name(i, j), name(i, j - 1), [-0.15, 0., 0.], [0.15, 0., 0.]); }
+        }
+    }
+    let mut w = Physics::new(PhysicsConfig { joints, ..Default::default() }).unwrap();
+    w.insert("pin", &solid(sphere(0.05)), [0.; 3], IDENTITY).unwrap();
+    for i in 0..n {
+        for j in 0..n {
+            let mass = if i + 1 == n && j == n / 2 { load } else { 1. };
+            let knot = Body { mass, can_sleep: false, group: 1, ..body(sphere(0.05)) };
+            w.insert(&name(i, j), &knot, [0.3 * j as f32, -0.3 - 0.3 * i as f32, 0.], IDENTITY).unwrap();
+        }
+    }
+    w
+}
+
+/// Planks of 5 kg between two posts, each on two hinges to the next, with a body
+/// of `load` kg lying on it. They start in balance: from one to the next the
+/// slope changes by `bend`. The hinges have `limits`.
+fn bridge(planks: usize, load: f32, bend: f64, limits: Option<[f32; 2]>) -> Physics {
+    let name = |i: usize| format!("plank{i:02}");
+    let (wide, gap) = (0.3f64, 0.02f64);
+    let end = |i: usize| {
+        (0..i).map(|k| V::new(1., bend * (k as f64 - (planks as f64 - 1.) / 2.), 0.).normalize() * (wide + gap)).sum::<V>()
+    };
+    let mut joints = vec![];
+    for i in 0..=planks {
+        for z in [-0.5f32, 0.5] {
+            let side = |s: f32| [s * (wide + gap) as f32 / 2., 0., z];
+            let far = end(i);
+            let post = [far.x as f32, far.y as f32, z];
+            let (a, b, anchor_a, anchor_b) = if i == 0 {
+                (name(0), "posts".to_owned(), side(-1.), post)
+            } else if i == planks {
+                (name(i - 1), "posts".to_owned(), side(1.), post)
+            } else {
+                (name(i), name(i - 1), side(-1.), side(1.))
+            };
+            let kind = JointKind::Hinge { axis_a: [0., 0., 1.], axis_b: [0., 0., 1.], motor_speed: 0., max_torque: 0., limits, spring: None };
+            joints.push(Joint { a, b, anchor_a, anchor_b, kind, ..Joint::default() });
+        }
+    }
+    let mut w = Physics::new(PhysicsConfig { joints, ..Default::default() }).unwrap();
+    w.insert("posts", &solid(sphere(0.02)), [0.; 3], IDENTITY).unwrap();
+    for i in 0..planks {
+        let (a, b) = (end(i), end(i + 1));
+        let turn = Q::from_rotation_z((b.y - a.y).atan2(b.x - a.x));
+        let plank = Body { mass: 5., can_sleep: false, group: 1, friction: 0.8, ..body(cube(wide as f32 / 2., 0.03, 0.6)) };
+        w.insert(&name(i), &plank, arr((a + b) / 2.).map(|x| x as f32), turn.to_array().map(|x| x as f32)).unwrap();
+    }
+    if load > 0. {
+        let at = [end(planks).x as f32 / 2., end(planks / 2).y as f32 + 0.2, 0.];
+        w.insert("walker", &Body { mass: load, can_sleep: false, friction: 0.8, ..body(cube(0.15, 0.15, 0.3)) }, at, IDENTITY).unwrap();
+    }
+    w
+}
+
 #[test]
-fn exact_joints_are_the_same_on_every_number_of_threads_and_after_a_restore() {
+fn a_net_with_a_heavy_load_stays_at_rest() {
+    // The last has enough joints for a large group in a debug build.
+    for (n, load) in [(4, 1.), (4, 20.), (5, 100.), (7, 20.)] {
+        let [speed, turn] = fastest(&mut net(n, load, false), 200);
+        assert!(speed < 0.01 && turn < 0.05, "{n} by {n} with {load} kg: {speed} m/s, {turn} rad/s");
+        // Ropes stretch a little at first.
+        let mut ropes = net(n, load, true);
+        fastest(&mut ropes, 100);
+        let [speed, turn] = fastest(&mut ropes, 100);
+        assert!(speed < 0.01 && turn < 0.2, "{n} by {n} of ropes with {load} kg: {speed} m/s, {turn} rad/s");
+    }
+}
+
+#[test]
+fn a_rope_bridge_hangs_at_rest_and_carries_a_load() {
+    // The bends keep it in balance, and with none it is straight between its
+    // ends, so that no force on them could hold a load without any give.
+    for (planks, bend) in [(8, 0.05), (24, 0.03)] {
+        let [speed, turn] = fastest(&mut bridge(planks, 0., bend, None), 200);
+        assert!(speed < 0.05 && turn < 0.2, "{planks} planks: {speed} m/s, {turn} rad/s");
+    }
+    for (planks, bend, limits) in [(12, 0.05, None), (12, 0., None), (8, 0., Some([-0.01, 0.01]))] {
+        let mut w = bridge(planks, 80., bend, limits);
+        let [speed, _] = fastest(&mut w, 200);
+        assert!(speed < 3., "{planks} planks, bend {bend}: {speed} m/s");
+        let [speed, turn] = fastest(&mut w, 100);
+        assert!(speed < 0.4 && turn < 1., "{planks} planks, bend {bend}, later: {speed} m/s, {turn} rad/s");
+        let lowest = w.poses().map(|(_, pose)| pose.translation[1]).fold(0f32, f32::min);
+        assert!(lowest > -1.5, "{planks} planks, bend {bend}: {lowest} m");
+    }
+}
+
+#[test]
+fn joints_are_the_same_on_every_number_of_threads_and_after_a_restore() {
     // Two groups below the size for large ones, and one above that touches a wall.
+    // Then groups with loops, the last above that size.
     let mut start = vec![chain(17, 20.), boom(5., Some(1.)), chain(70, 20.)];
+    start.extend([bridge(8, 80., 0., Some([-0.1, 0.1])), net(4, 20., true), net(8, 20., false), net(8, 20., true)]);
     start[2].insert("wall", &solid(cube(0.1, 1., 1.)), [0.1401, -1., 0.], IDENTITY).unwrap();
     push(&mut start[0], "link000", [0.5, 0., 0.]);
     push(&mut start[2], "link010", [0.5, 0., 0.]);
+    for w in &mut start[4..] {
+        push(w, "knot0202", [0.5, 0., 2.]);
+    }
     let run = |threads: usize, restore: bool| {
         with_threads(threads, || {
             let mut out = vec![];
-            for w in &start {
+            for (i, w) in start.iter().enumerate() {
                 let mut w = w.clone();
-                for tick in 1..=150 {
+                for tick in 1..=if i < 3 { 150 } else { 50 } {
                     if restore && tick % 40 == 0 {
                         w = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
                     }

@@ -13,6 +13,7 @@
 //!   `Body.frame` requires per-substep narrowphase or per-island CCD barriers.
 use super::contact_solver::{ContactConstraint, ContactPoint};
 use super::graph::{COLOR_COUNT, ColorGraph};
+use super::joint_gradient::Gradient;
 use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
 use super::joint_tree;
 use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
@@ -1232,7 +1233,7 @@ impl<'a> TickPass<'_, '_, 'a> {
                     p < contact_iters || (run_joints && (done || p + 1 == passes));
                 let mut change = 0f64;
                 if run_joints {
-                    joint_ws.solve_dir(moving, inv_h, true, true);
+                    joint_ws.solve_there(moving, inv_h, !run_contacts || contacts.is_empty());
                 }
                 if run_contacts {
                     for c in &mut *contacts {
@@ -1739,6 +1740,29 @@ impl JointColorBatch {
     }
 }
 
+/// The rows of each coloured joint with its bodies, in a fixed order.
+fn colored_joints<'a>(
+    batches: &'a [JointColorBatch],
+    overflow: &'a JointColorBatch,
+) -> impl Iterator<Item = (LocalPair, &'a [JointRow])> + Clone {
+    batches.iter().chain([overflow]).flat_map(|batch| {
+        batch.groups.iter().map(|(range, pair, _)| (*pair, &batch.rows[range.clone()]))
+    })
+}
+
+/// Replace the pass over coloured joints that has run by a better step. Returns
+/// the largest change of the pass.
+fn improve_colored(
+    gradient: &mut Gradient,
+    batches: &mut [JointColorBatch],
+    overflow: &mut JointColorBatch,
+    bodies: &mut [SolverBody],
+    parallel: bool,
+) -> f64 {
+    let mut parts: Vec<_> = batches.iter_mut().chain([overflow]).map(|batch| &mut batch.rows[..]).collect();
+    gradient.after(&mut parts, bodies, parallel)
+}
+
 /// The exact solve of coloured joints runs on one thread, so it takes turns with
 /// this many passes.
 const PASSES_PER_TREE_SOLVE: usize = 4;
@@ -1969,7 +1993,8 @@ fn solve_large_island(
     // Joints without loops can be solved exactly. If nothing touches them, that
     // leaves no passes for the threads to share.
     let many_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
-    let trees = many_joints && joint_tree::loops(joint_pairs, &rows.moving) == 0;
+    let loops = many_joints && joint_tree::loops(joint_pairs, &rows.moving) > 0;
+    let trees = many_joints && !loops;
     let use_colored_joints = many_joints && !(trees && touch_count == 0);
     {
         let moving_ref: &[SolverBody] = &rows.moving;
@@ -2204,14 +2229,23 @@ fn solve_large_island(
             let run_joints = has_joint_rows;
             let run_contacts = p < contact_iters || (run_joints && (done || p + 1 == passes));
             let mut change = 0f64;
+            let mut guided = false;
             if run_joints {
                 if use_colored_joints {
+                    let gradient = &mut rows.joint_ws.gradient;
+                    guided = loops && (!run_contacts || touch_count == 0);
+                    if guided {
+                        let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
+                        gradient.before(joints, &rows.moving, inv_h, true);
+                    } else {
+                        gradient.interrupt();
+                    }
                     for batch in &mut joint_batches[..active_joint_colors] {
                         batch.solve::<false>(&mut rows.moving, inv_h, true, true, use_parallel);
                     }
                     joint_overflow.solve::<false>(&mut rows.moving, inv_h, true, true, false);
                 } else {
-                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
+                    rows.joint_ws.solve_there(&mut rows.moving, inv_h, !run_contacts || touch_count == 0);
                 }
             }
             if run_contacts {
@@ -2237,6 +2271,10 @@ fn solve_large_island(
                     for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
                         let joints = batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel);
                         change = change.max(joints);
+                    }
+                    if guided {
+                        let batches = &mut joint_batches[..active_joint_colors];
+                        change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
                     }
                     if trees && !scene.joint_passes.settled(change) {
                         let batches = &mut joint_batches[..active_joint_colors];
@@ -2382,7 +2420,12 @@ fn solve_large_island(
         // 5. Bias-free velocity relaxation (`use_bias = false`): joints + reverse color sweep.
         if has_joint_rows {
             if use_colored_joints {
+                rows.joint_ws.gradient.interrupt();
                 for pass in 0..scene.joint_passes.relax {
+                    if loops {
+                        let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
+                        rows.joint_ws.gradient.before(joints, &rows.moving, inv_h, false);
+                    }
                     joint_overflow.solve::<false>(&mut rows.moving, inv_h, false, false, false);
                     for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
                         batch.solve::<false>(&mut rows.moving, inv_h, false, false, use_parallel);
@@ -2392,6 +2435,10 @@ fn solve_large_island(
                         change = change.max(batch.solve::<true>(&mut rows.moving, inv_h, false, true, use_parallel));
                     }
                     change = change.max(joint_overflow.solve::<true>(&mut rows.moving, inv_h, false, true, false));
+                    if loops {
+                        let batches = &mut joint_batches[..active_joint_colors];
+                        change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
+                    }
                     if scene.joint_passes.settled(change) {
                         break;
                     }
@@ -3096,7 +3143,7 @@ pub(super) fn step_substep(
                         p < contact_iters || (run_joints && (done || p + 1 == passes));
                     let mut change = 0f64;
                     if run_joints {
-                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
+                        rows.joint_ws.solve_there(&mut rows.moving, inv_h, !run_contacts || rows.contacts.is_empty());
                     }
                     if run_contacts {
                         for c in &mut rows.contacts {
