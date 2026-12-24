@@ -63,7 +63,7 @@ fn mount(
     ensure!(offset.abs().max_element() <= 1000., "invalid socket offset");
     let rotation = rotation(opt.map_or(identity(), |v| v.rotation))?;
     let accepts = opt.map_or_else(Vec::new, |v| v.accepts.clone());
-    ensure!(accepts.len() <= 32, "at most 32 item types per socket");
+    ensure!(accepts.len() <= 256, "at most 256 item types per socket");
     check_ids(accepts.iter())?;
     // Fitted bones may still carry centimetre-to-metre or exporter scales.
     // Remove them at bind, preserving handedness, then follow all changes
@@ -182,13 +182,14 @@ pub(super) fn expressions(
         all.insert(name.clone(), controls.clone());
     }
     ensure!(
-        all.len() <= MAX_EXPRESSIONS && rig.clips.len() + all.len() <= 256,
+        all.len() <= MAX_EXPRESSIONS && rig.clips.len() + all.len() <= MAX_CLIPS,
         "character exceeds expression or clip budget"
     );
     for (name, controls) in all {
         ensure!(
-            (1..=128).contains(&controls.len()),
-            "expression {name} needs 1..128 morph controls"
+            (1..=world::visual::MAX_MORPH_CONTROLS).contains(&controls.len()),
+            "expression {name} needs 1..{} morph controls",
+            world::visual::MAX_MORPH_CONTROLS
         );
         let mut groups = BTreeMap::new();
         let mut seen = BTreeSet::new();

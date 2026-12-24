@@ -14,7 +14,7 @@ fn external(files: &Files, file: &str, uri: &str) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {
         let (mime, body) = data.split_once(',').context("invalid data URI")?;
         ensure!(
-            mime.ends_with(";base64") && body.len() <= 256 * 1024 * 1024,
+            mime.ends_with(";base64") && body.len() <= 512 * 1024 * 1024,
             "expected a bounded Base64 URI"
         );
         return Ok(STANDARD.decode(body)?);
@@ -33,10 +33,10 @@ fn unpack(files: &Files, file: &str) -> Result<(gl::Document, Vec<Vec<u8>>)> {
     } = gl::Gltf::from_slice(bytes)?;
     ensure!(
         doc.nodes().len() <= MAX_NODES
-            && doc.meshes().len() <= 4096
-            && doc.images().len() <= 512
-            && doc.accessors().len() <= 65_536
-            && doc.animations().len() <= 4096
+            && doc.meshes().len() <= MAX_NODES
+            && doc.images().len() <= 4096
+            && doc.accessors().len() <= 262_144
+            && doc.animations().len() <= MAX_CLIPS
             && doc.skins().len() <= MAX_NODES,
         "model metadata budget exceeded"
     );
@@ -49,7 +49,7 @@ fn unpack(files: &Files, file: &str) -> Result<(gl::Document, Vec<Vec<u8>>)> {
         };
         total += bytes.len();
         ensure!(
-            total <= 384 * 1024 * 1024 && bytes.len() >= b.length(),
+            total <= 1024 * 1024 * 1024 && bytes.len() >= b.length(),
             "invalid glTF buffer length"
         );
         buffers.push(bytes);

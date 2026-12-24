@@ -76,11 +76,11 @@ impl Pose {
         let valid = |label: &str| !label.is_empty() && label.len() <= 256;
         if !valid(&self.part)
             || !crate::valid_id(&self.asset)
-            || self.joints.len() > 128
-            || self.layers.len() > 8
-            || self.look.len() > 8
-            || self.ik.len() > 8
-            || self.morphs.len() > 64
+            || self.joints.len() > 1024
+            || self.layers.len() > super::MAX_LAYERS
+            || self.look.len() > super::MAX_LOOK_TARGETS
+            || self.ik.len() > super::MAX_IK_CHAINS
+            || self.morphs.len() > super::MAX_MORPH_CONTROLS
         {
             return Err("invalid or oversized actor pose".into());
         }
@@ -102,7 +102,7 @@ impl Pose {
             !valid(&l.clip)
                 || !weight(l.weight)
                 || l.seconds.abs() > 1e6
-                || l.speed.abs() > 8.
+                || l.speed.abs() > 32.
                 || l.mask.as_deref().is_some_and(|s| !valid(s))
         }) || self.look.iter().any(|l| {
             !valid(&l.node)

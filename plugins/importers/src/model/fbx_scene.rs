@@ -7,8 +7,8 @@ mod shapes;
 
 fn allocation() -> f::AllocatorOpts {
     f::AllocatorOpts {
-        memory_limit: 512 * 1024 * 1024,
-        allocation_limit: 3_000_000,
+        memory_limit: 2usize.saturating_mul(1024 * 1024 * 1024),
+        allocation_limit: 16_000_000,
         ..Default::default()
     }
 }
@@ -615,7 +615,7 @@ impl Source {
             clean_skin_weights: true,
             use_blender_pbr_material: true,
             inherit_mode_handling: f::InheritModeHandling::HelperNodes,
-            node_depth_limit: 96,
+            node_depth_limit: 512,
             temp_allocator: allocation(),
             result_allocator: allocation(),
             file_format: f::FileFormat::Fbx,
@@ -626,7 +626,7 @@ impl Source {
         ensure!(
             scene.nodes.len() <= MAX_NODES
                 && scene.meshes.len() <= MAX_NODES
-                && scene.anim_stacks.len() <= 4096,
+                && scene.anim_stacks.len() <= MAX_CLIPS,
             "FBX exceeds node or animation budget"
         );
         let mut mapping = BTreeMap::new();

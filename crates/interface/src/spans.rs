@@ -9,6 +9,9 @@ use super::{
     *,
 };
 
+const MAX_RUNS: usize = 4096;
+const MAX_SPAN_DEPTH: usize = 64;
+
 pub(crate) struct Inline<'a> {
     pub sheet: &'a Sheet,
     pub images: &'a Map<String, Image>,
@@ -24,8 +27,8 @@ impl Inline<'_> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.runs.len() >= 256 {
-            return Err("text holds at most 256 inline runs".into());
+        if self.runs.len() >= MAX_RUNS {
+            return Err(format!("text holds at most {MAX_RUNS} inline runs"));
         }
         let text = match fields.get("text-transform").map(String::as_str) {
             Some("uppercase") => text.to_uppercase(),
@@ -50,8 +53,8 @@ impl Inline<'_> {
         style: &Style,
         depth: usize,
     ) -> Result<()> {
-        if depth > 8 {
-            return Err("spans nest at most 8 deep".into());
+        if depth > MAX_SPAN_DEPTH {
+            return Err(format!("spans nest at most {MAX_SPAN_DEPTH} deep"));
         }
         for item in list {
             if let Some(text) = item.as_str() {

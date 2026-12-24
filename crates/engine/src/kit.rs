@@ -76,7 +76,7 @@ fn manifest(v: &Value) -> Result<()> {
     }
     let required_plugins = strings(v, "requiresPlugins")?;
     ensure!(
-        required_plugins.len() <= 32,
+        required_plugins.len() <= 256,
         "kit {name} requires too many plugins"
     );
     for plugin_id in required_plugins {
@@ -85,8 +85,8 @@ fn manifest(v: &Value) -> Result<()> {
     }
     generator::validate(v)?;
     ensure!(
-        v.to_string().len() <= 1024 * 1024,
-        "kit record exceeds 1 MiB"
+        v.to_string().len() <= 16 * 1024 * 1024,
+        "kit record exceeds 16 MiB"
     );
     Ok(())
 }
@@ -113,7 +113,7 @@ fn verify(name: &str, spec: &Value, value: &Value) -> Result<()> {
     }
     if let Some(text) = value.as_str() {
         ensure!(
-            text.len() <= spec.int("maxLength", 4096)? as usize,
+            text.len() <= spec.int("maxLength", 65_536)? as usize,
             "string too long at {name}"
         )
     }
@@ -134,7 +134,7 @@ fn verify(name: &str, spec: &Value, value: &Value) -> Result<()> {
     }
     if let Some(list) = value.as_array() {
         ensure!(
-            list.len() <= spec.int("maxItems", 128)? as usize,
+            list.len() <= spec.int("maxItems", 4096)? as usize,
             "array too long at {name}"
         );
         for v in list {
@@ -153,7 +153,7 @@ fn visit<'a>(
         return Ok(());
     }
     ensure!(
-        visiting.len() < 32 && visiting.insert(k),
+        visiting.len() < 256 && visiting.insert(k),
         "cyclic or excessive kit dependencies at {k}"
     );
     for req in strings(&p.kits[k], "requires")? {
@@ -199,7 +199,7 @@ fn check_required_plugins(p: &Project, v: &Value) -> Result<()> {
     Ok(())
 }
 pub fn validate(p: &Project) -> Result<()> {
-    ensure!(p.kits.len() <= 128, "kit budget exceeded");
+    ensure!(p.kits.len() <= 4096, "kit budget exceeded");
     let mut picked = BTreeSet::new();
     let mut declared = BTreeMap::new();
     for (k, v) in &p.kits {
@@ -232,8 +232,8 @@ pub fn validate(p: &Project) -> Result<()> {
             }
         }
         ensure!(
-            serde_json::to_vec(&c.custom)?.len() <= 4096,
-            "extension data exceeds 4 KiB on {id}"
+            serde_json::to_vec(&c.custom)?.len() <= 256 * 1024,
+            "extension data exceeds 256 KiB on {id}"
         );
     }
     Ok(())
@@ -546,6 +546,90 @@ mod tests {
             .insert("kitseamtest".into(), json!({}));
         let receipt = edit(root, &mut p, "kit.apply", &json!({"manifest": compiled}))?;
         assert_eq!(receipt["id"], "needs.seam");
+        Ok(())
+    }
+
+    #[test]
+    fn lifted_kit_ceilings_accept_large_kit_sets_arrays_and_generators() -> Result<()> {
+        let root = Path::new(".");
+        let mut p = project::template("blank")?;
+
+        // 1. More than 128 installed kits (150) validate cleanly.
+        for i in 0..150usize {
+            let kit_id = format!("bulk_{i:03}");
+            let m = json!({
+                "id": kit_id,
+                "version": "1.0.0",
+                "engineApi": world::ENGINE_API,
+                "license": "MIT",
+                "targets": ["headless", "web"],
+                "permissions": ["scene.read"]
+            });
+            p.kits.insert(kit_id, m);
+        }
+
+        // 2. Component with > 128 array items (300) and > 4 KiB custom payload validates cleanly.
+        let array_kit = json!({
+            "id": "waypoints",
+            "version": "1.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "MIT",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read", "scene.stage"],
+            "components": ["waypoints.Route"],
+            "schemas": {
+                "waypoints.Route": {
+                    "type": "object",
+                    "required": ["labels"],
+                    "properties": {
+                        "labels": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "generators": {
+                "spawn_many": {
+                    "params": {
+                        "type": "object",
+                        "properties": {
+                            "count": { "type": "integer", "minimum": 1, "maximum": 4096 }
+                        }
+                    },
+                    "budget": 1_000_000,
+                    "source": "return { step(input) { const n = input.params.count; const ops = []; for (let i = 0; i < n; i++) { ops.push({ op: 'create', id: 'gen_prop_' + i, at: [i * 0.5, 0, 0] }); } return { ops }; } }"
+                }
+            }
+        });
+        edit(root, &mut p, "kit.apply", &json!({"manifest": array_kit}))?;
+        let labels: Vec<String> = (0..300)
+            .map(|i| format!("waypoint_station_label_{i:04}"))
+            .collect();
+        let custom_val = json!({"labels": labels});
+        assert!(serde_json::to_vec(&custom_val)?.len() > 4096);
+        p.scene
+            .entities
+            .iter_mut()
+            .find(|e| e.id == "camera")
+            .unwrap()
+            .components
+            .custom
+            .insert("waypoints.Route".into(), custom_val);
+        validate(&p)?;
+
+        // 3. Kit generator returning > 512 operations (600) proposes and validates cleanly.
+        let proposal = inspect(
+            &p,
+            "kit.generate",
+            &json!({
+                "id": "waypoints",
+                "generator": "spawn_many",
+                "params": { "count": 600 }
+            }),
+        )?;
+        assert_eq!(proposal["ops"].as_array().unwrap().len(), 600);
+        assert_eq!(proposal["committed"], false);
         Ok(())
     }
 }

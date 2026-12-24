@@ -194,8 +194,8 @@ impl Units {
                 n.trim()
                     .parse::<usize>()
                     .ok()
-                    .filter(|v| (1..=128).contains(v))
-                    .ok_or("repeat needs 1 to 128 tracks")?,
+                    .filter(|v| (1..=1024).contains(v))
+                    .ok_or("repeat needs 1 to 1024 tracks")?,
                 tracks,
             )
         } else {
@@ -204,7 +204,7 @@ impl Units {
         let mut tracks = vec![];
         for _ in 0..n {
             for token in s.split_whitespace() {
-                if tracks.len() >= 128 {
+                if tracks.len() >= 1024 {
                     return Err("grid track limit".into());
                 }
                 tracks.push(if let Some(rel) = token.strip_suffix("fr") {
@@ -309,7 +309,7 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
         size: v.logical(),
         em: 16.,
     };
-    let size = (u.px(val!("font-size", "16px"))? * v.text_scale).clamp(3., 256.);
+    let size = (u.px(val!("font-size", "16px"))? * v.text_scale).clamp(3., 1024.);
     u.em = size;
     let line = match val!("line-height", "1.3") {
         n if n.ends_with("px") || n.ends_with("em") => u.px(n)?,
@@ -323,7 +323,7 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
     };
     let text = Text {
         size,
-        line: line.clamp(1., 512.),
+        line: line.clamp(1., 2048.),
         letter: u.px(val!("letter-spacing", "0"))?,
         family: val!("font-family", "system")
             .trim_matches(['\'', '"'])

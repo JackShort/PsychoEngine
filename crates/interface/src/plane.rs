@@ -156,14 +156,20 @@ fn extent(size: [f32; 2]) -> bool {
 fn coordinate(p: [f32; 2]) -> bool {
     p.into_iter().all(|x| x.is_finite() && x.abs() <= 1e6)
 }
+const MAX_SPRITES: usize = 65_536;
+const MAX_TILE_LAYERS: usize = 256;
+
 impl Plane {
     pub fn check(&self, images: &Fields) -> Result<()> {
+        let max_edge = crate::package::MAX_IMAGE_EDGE;
         if !(0.01..=1e5).contains(&self.height)
             || !coordinate(self.center)
-            || self.sprites.len() > 2048
-            || self.tiles.len() > 32
+            || self.sprites.len() > MAX_SPRITES
+            || self.tiles.len() > MAX_TILE_LAYERS
         {
-            return Err("plane needs finite center, height 0.01–100000, at most 2048 sprites and 32 tile layers".into());
+            return Err(format!(
+                "plane needs finite center, height 0.01–100000, at most {MAX_SPRITES} sprites and {MAX_TILE_LAYERS} tile layers"
+            ));
         }
         if css::color(&self.clear)?[3] != 1. {
             return Err("plane clear must be opaque".into());
@@ -177,11 +183,11 @@ impl Plane {
                     .iter()
                     .chain(&s.tint)
                     .all(|x| (0.0..=1.).contains(x))
-                || !(1..=2048).contains(&s.frames)
+                || !(1..=4096).contains(&s.frames)
                 || !(0.0..=240.).contains(&s.fps)
                 || (s.frames > 1 && (s.region.is_none() || s.fps == 0.))
                 || s.region.is_some_and(|[x, y, w, h]| {
-                    x >= 2048 || y >= 2048 || w == 0 || w > 2048 || h == 0 || h > 2048
+                    x >= max_edge || y >= max_edge || w == 0 || w > max_edge || h == 0 || h > max_edge
                 })
             {
                 return Err(format!(
@@ -197,13 +203,16 @@ impl Plane {
             if !images.contains_key(&grid.image)
                 || !extent(grid.size)
                 || !coordinate(grid.origin)
-                || !grid.cell.iter().all(|x| (1..=2048).contains(x))
+                || !grid.cell.iter().all(|x| (1..=max_edge).contains(x))
                 || cols == 0
                 || grid.cells.is_empty()
                 || !grid.cells.len().is_multiple_of(cols)
-                || count > 12_288
+                || count > crate::draw::MAX_QUADS
             {
-                return Err("tile layer needs an image, positive cell and size, complete rows and at most 12288 combined quads including sprites and background".into());
+                return Err(format!(
+                    "tile layer needs an image, positive cell and size, complete rows and at most {} combined quads including sprites and background",
+                    crate::draw::MAX_QUADS
+                ));
             }
         }
         Ok(())

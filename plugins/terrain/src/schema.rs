@@ -10,12 +10,15 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const MAX_MATERIALS: usize = 16;
-pub const MAX_MODIFIERS: usize = 256;
-pub const MAX_REGIONS: usize = 256;
-pub const MAX_WORLD_SPAN: f32 = 16_384.0;
+pub const MAX_MATERIALS: usize = 64;
+pub const MAX_MODIFIERS: usize = 8192;
+pub const MAX_REGIONS: usize = 4096;
+pub const MAX_WORLD_SPAN: f32 = 65_536.0;
+pub const MAX_VERTICAL_SPAN: f32 = 16_384.0;
 pub const MIN_PARTITION_SIZE: f32 = 16.0;
-pub const MAX_PARTITION_SIZE: f32 = 512.0;
+pub const MAX_PARTITION_SIZE: f32 = 2048.0;
+pub const MAX_HEIGHTMAP_DIM: u32 = 8193;
+pub const MAX_POLY_POINTS: usize = 4096;
 
 /// Root specification for a Partitioned 3D Mesh Terrain asset/document.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -25,13 +28,13 @@ pub struct TerrainSpec {
     #[serde(default = "default_seed")]
     pub seed: u32,
     pub bounds: TerrainBounds,
-    /// Edge length in world metres of each spatial mesh partition (`16..=512`, default `64`).
+    /// Edge length in world metres of each spatial mesh partition (`16..=2048`, default `64`).
     #[serde(default = "default_partition_size")]
     pub partition_size: f32,
     /// Adaptive resolution preset or custom edge-length budget.
     #[serde(default)]
     pub resolution: ResolutionSpec,
-    /// Named terrain materials (up to 16) blended via triplanar world-space mapping.
+    /// Named terrain materials (up to 64) blended via triplanar world-space mapping.
     #[serde(default = "default_materials")]
     pub materials: Vec<TerrainMaterial>,
     /// Named semantic regions referenced by modifiers and `pe-pcg` biome rules.
@@ -178,8 +181,8 @@ impl TerrainBounds {
             "terrain XZ span must be at most {MAX_WORLD_SPAN} m per axis"
         );
         ensure!(
-            self.height() <= 8192.0,
-            "terrain vertical span maxY - minY must be at most 8192 m"
+            self.height() <= MAX_VERTICAL_SPAN,
+            "terrain vertical span maxY - minY must be at most {MAX_VERTICAL_SPAN} m"
         );
         Ok(())
     }
@@ -275,12 +278,12 @@ impl ResolutionSpec {
             "terrain resolution parameters must be finite"
         );
         ensure!(
-            (0.1..=32.0).contains(&r.min_edge)
+            (0.1..=128.0).contains(&r.min_edge)
                 && r.max_edge >= r.min_edge
-                && r.max_edge <= 64.0
-                && (0.125..=16.0).contains(&r.grid_step)
-                && (0.1..=16.0).contains(&r.voxel_size),
-            "invalid terrain resolution: minEdge 0.1..32, maxEdge >= minEdge (<=64), gridStep 0.125..16, voxelSize 0.1..16"
+                && r.max_edge <= 512.0
+                && (0.125..=128.0).contains(&r.grid_step)
+                && (0.1..=64.0).contains(&r.voxel_size),
+            "invalid terrain resolution: minEdge 0.1..128, maxEdge >= minEdge (<=512), gridStep 0.125..128, voxelSize 0.1..64"
         );
         Ok(())
     }
@@ -424,8 +427,8 @@ impl RegionShape {
             }
             Self::Polygon { points } => {
                 ensure!(
-                    points.len() >= 3 && points.len() <= 256,
-                    "polygon region requires 3..=256 points"
+                    points.len() >= 3 && points.len() <= MAX_POLY_POINTS,
+                    "polygon region requires 3..={MAX_POLY_POINTS} points"
                 );
                 ensure!(
                     points.iter().all(|p| p.iter().all(|v| v.is_finite())),
@@ -1111,7 +1114,7 @@ impl TerrainSpec {
                     && (0.0..=1.0).contains(&m.metallic)
                     && (0.0..=1.0).contains(&m.height_contrast)
                     && m.triplanar_meters.is_finite()
-                    && (0.1..=256.0).contains(&m.triplanar_meters),
+                    && (0.1..=1000.0).contains(&m.triplanar_meters),
                 "invalid shading parameters on terrain material {:?}",
                 m.id
             );
@@ -1131,8 +1134,8 @@ impl TerrainSpec {
             );
             r.shape.validate()?;
             ensure!(
-                r.falloff.is_finite() && (0.0..=1024.0).contains(&r.falloff),
-                "region {:?} falloff must be within 0..=1024 m",
+                r.falloff.is_finite() && (0.0..=4096.0).contains(&r.falloff),
+                "region {:?} falloff must be within 0..=4096 m",
                 r.id
             );
             if let Some(y) = r.elevation_hint {
@@ -1194,15 +1197,19 @@ impl TerrainSpec {
                             bail!("{ctx} with primitive \"heightmap\" requires a heightmap object");
                         };
                         ensure!(
-                            (2..=4096).contains(&hm.columns) && (2..=4096).contains(&hm.rows),
-                            "{ctx} heightmap dimensions must be 2..=4096"
+                            (2..=MAX_HEIGHTMAP_DIM).contains(&hm.columns)
+                                && (2..=MAX_HEIGHTMAP_DIM).contains(&hm.rows),
+                            "{ctx} heightmap dimensions must be 2..={MAX_HEIGHTMAP_DIM}"
                         );
                         ensure!(
                             hm.low.is_finite() && hm.high.is_finite() && hm.high >= hm.low,
                             "{ctx} heightmap low/high must be finite with high >= low"
                         );
+                        let expected_len = (hm.columns as usize)
+                            .checked_mul(hm.rows as usize)
+                            .ok_or_else(|| anyhow::anyhow!("{ctx} heightmap dimensions overflow"))?;
                         ensure!(
-                            hm.values.len() == (hm.columns as usize) * (hm.rows as usize),
+                            hm.values.len() == expected_len,
                             "{ctx} heightmap values length must equal columns * rows"
                         );
                         ensure!(
@@ -1271,7 +1278,7 @@ impl TerrainSpec {
                     }
                     ensure!(
                         road.width.is_finite()
-                            && (0.5..=64.0).contains(&road.width)
+                            && (0.5..=256.0).contains(&road.width)
                             && road.max_grade.is_finite()
                             && (0.01..=1.0).contains(&road.max_grade)
                             && (5.0..=85.0).contains(&road.bank_slope_deg)
@@ -1284,8 +1291,8 @@ impl TerrainSpec {
                     check_mat(&river.bed_material, &ctx)?;
                     check_mat(&river.bank_material, &ctx)?;
                     ensure!(
-                        (0.5..=256.0).contains(&river.width)
-                            && (0.1..=64.0).contains(&river.depth)
+                        (0.5..=1024.0).contains(&river.width)
+                            && (0.1..=256.0).contains(&river.depth)
                             && (5.0..=85.0).contains(&river.bank_slope_deg),
                         "{ctx} river dimensions out of range"
                     );
@@ -1295,14 +1302,14 @@ impl TerrainSpec {
                             count,
                         } => {
                             ensure!(
-                                (0.0..=1.0).contains(min_accumulation) && (1..=16).contains(count),
-                                "{ctx} autoFlow requires minAccumulation in 0..=1 and count 1..=16"
+                                (0.0..=1.0).contains(min_accumulation) && (1..=128).contains(count),
+                                "{ctx} autoFlow requires minAccumulation in 0..=1 and count 1..=128"
                             );
                         }
                         RiverSource::Spline { points } => {
                             ensure!(
-                                points.len() >= 2 && points.len() <= 512,
-                                "{ctx} river spline requires 2..=512 points"
+                                points.len() >= 2 && points.len() <= MAX_POLY_POINTS,
+                                "{ctx} river spline requires 2..={MAX_POLY_POINTS} points"
                             );
                             ensure!(
                                 points.iter().all(|p| p.iter().all(|v| v.is_finite())),
@@ -1335,24 +1342,24 @@ impl TerrainSpec {
                     check_mat(&cave.wall_material, &ctx)?;
                     check_mat(&cave.floor_material, &ctx)?;
                     ensure!(
-                        cave.points.len() >= 2 && cave.points.len() <= 256,
-                        "{ctx} cave requires 2..=256 3D centerline points"
+                        cave.points.len() >= 2 && cave.points.len() <= MAX_POLY_POINTS,
+                        "{ctx} cave requires 2..={MAX_POLY_POINTS} 3D centerline points"
                     );
                     ensure!(
                         cave.points.iter().all(|p| p.iter().all(|v| v.is_finite())),
                         "{ctx} cave points must be finite"
                     );
                     ensure!(
-                        cave.radius.is_finite() && (0.5..=64.0).contains(&cave.radius),
-                        "{ctx} cave radius must be within 0.5..=64 m"
+                        cave.radius.is_finite() && (0.5..=256.0).contains(&cave.radius),
+                        "{ctx} cave radius must be within 0.5..=256 m"
                     );
                     ensure!(
                         cave.radii.is_empty() || cave.radii.len() == cave.points.len(),
                         "{ctx} cave radii must be empty or match points.len()"
                     );
                     ensure!(
-                        cave.radii.iter().all(|r| r.is_finite() && (0.5..=64.0).contains(r)),
-                        "{ctx} cave radii entries must be within 0.5..=64 m"
+                        cave.radii.iter().all(|r| r.is_finite() && (0.5..=256.0).contains(r)),
+                        "{ctx} cave radii entries must be within 0.5..=256 m"
                     );
                     ensure!(
                         (0.0..=1.0).contains(&cave.floor_flatness)
@@ -1377,8 +1384,8 @@ impl TerrainSpec {
                     ensure!(world::valid_id(&ov.id), "{ctx} has invalid overhang id");
                     check_mat(&ov.material, &ctx)?;
                     ensure!(
-                        ov.points.len() >= 2 && ov.points.len() <= 256,
-                        "{ctx} overhang requires 2..=256 crest points"
+                        ov.points.len() >= 2 && ov.points.len() <= MAX_POLY_POINTS,
+                        "{ctx} overhang requires 2..={MAX_POLY_POINTS} crest points"
                     );
                     ensure!(
                         ov.crest_y > ov.base_y
@@ -1413,9 +1420,9 @@ impl TerrainSpec {
                 TerrainModifier::Remesh(rm) => {
                     check_region(&rm.region, &ctx)?;
                     ensure!(
-                        (0.1..=32.0).contains(&rm.min_edge)
+                        (0.1..=128.0).contains(&rm.min_edge)
                             && rm.max_edge >= rm.min_edge
-                            && rm.max_edge <= 64.0
+                            && rm.max_edge <= 512.0
                             && (0.0..=1.0).contains(&rm.curvature_weight),
                         "{ctx} remesh parameters out of range"
                     );
@@ -1444,7 +1451,7 @@ impl TerrainSpec {
                     );
                     ensure!(
                         !pt.points.is_empty()
-                            && pt.points.len() <= 512
+                            && pt.points.len() <= MAX_POLY_POINTS
                             && pt.points.iter().all(|p| p.iter().all(|v| v.is_finite()))
                             && pt.radius > 0.0
                             && (0.0..=1.0).contains(&pt.core)

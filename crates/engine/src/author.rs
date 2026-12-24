@@ -704,7 +704,7 @@ pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
         return apply(p,&v)
     }
     let ops=args.get("ops").and_then(Value::as_array).context("expected ops array")?;
-    ensure!(!ops.is_empty()&&ops.len()<=4096,"provide 1..4096 operations");
+    ensure!(!ops.is_empty()&&ops.len()<=8192,"provide 1..8192 operations");
     let mut reports=vec![];
     for (i,item) in ops.iter().enumerate(){
         match apply(p,item){

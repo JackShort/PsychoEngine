@@ -16,10 +16,10 @@ const QUANTIZED: &str = "KHR_mesh_quantization";
 const BASISU: &str = "KHR_texture_basisu";
 const NAMES: [&str; 4] = [MESHOPT, DRACO, QUANTIZED, BASISU];
 /// Matches the total buffer allowance of the plain reader.
-const LIMIT: usize = 384 * 1024 * 1024;
+const LIMIT: usize = 1024 * 1024 * 1024;
 const MAX_VIEWS: usize = 262_144;
-const MAX_ACCESSORS: usize = 65_536;
-const MAX_PRIMITIVES: usize = 65_536;
+const MAX_ACCESSORS: usize = 262_144;
+const MAX_PRIMITIVES: usize = 262_144;
 
 fn uint(v: &Value, key: &str, default: Option<usize>) -> Result<usize> {
     match v.get(key) {

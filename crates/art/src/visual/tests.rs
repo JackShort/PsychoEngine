@@ -613,9 +613,15 @@ fn repeated_material_sections_are_distinct_from_model_and_rig_limits() {
     catalog.slots.resize(MAX_PARTS + 1, 0);
     assert!(catalog.validate(&asset.stream).is_err());
     catalog.slots.truncate(copies);
+    // 4 nodes * 32,769 copies = 131,076 nodes succeeds under the lifted MAX_PALETTE (1,048,575).
     catalog.models[0].rig.nodes.resize_with(4, Node::default);
+    catalog.validate(&asset.stream).unwrap();
+    // Exceeding MAX_PALETTE (1,048,575) still fails with a clear node budget error.
+    let overflow_nodes = MAX_PALETTE / copies + 1;
+    let expected_total = copies * overflow_nodes;
+    catalog.models[0].rig.nodes.resize_with(overflow_nodes, Node::default);
     let problem = catalog.validate(&asset.stream).unwrap_err();
-    assert!(problem.contains("131076 nodes"), "{problem}");
+    assert!(problem.contains(&format!("{expected_total} nodes")), "{problem}");
 }
 
 #[test]

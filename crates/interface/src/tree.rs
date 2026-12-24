@@ -11,6 +11,12 @@ pub use crate::editing::Selection;
 use glam::{Affine2, Mat4, Vec2, Vec3};
 use std::rc::Rc;
 use taffy::prelude::*;
+
+pub const MAX_NODES: usize = 65_536;
+pub const MAX_DEPTH: usize = 128;
+pub const MAX_ID_LEN: usize = 2048;
+pub const MAX_TEXT_BYTES: usize = 262_144;
+
 #[derive(Clone, Copy, Default, Debug, Serialize, PartialEq)]
 pub struct Box2 {
     pub x: f32,
@@ -329,6 +335,14 @@ impl Default for Tree {
             version: 0,
         }
     }
+}
+struct MountedNode {
+    ix: usize,
+    id: String,
+    handle: NodeId,
+    updated: bool,
+    is_tabs: bool,
+    replaced: Option<Vec<Value>>,
 }
 struct Context<'a> {
     package: &'a Package,
@@ -721,15 +735,18 @@ impl Tree {
         nodes.sort_by_key(|n| if n.tab == 0 { i32::MAX } else { n.tab });
         nodes
     }
-    fn mount(
+    #[inline(never)]
+    fn mount_self(
         &mut self,
         value: &Value,
         parent: Option<usize>,
         index: usize,
         ctx: &mut Context,
-    ) -> Result<NodeId> {
-        if self.nodes.len() >= 1024 || ctx.ancestors.len() > 24 {
-            return Err("interface tree exceeds 1024 nodes or 24 levels".into());
+    ) -> Result<MountedNode> {
+        if self.nodes.len() >= MAX_NODES || ctx.ancestors.len() > MAX_DEPTH {
+            return Err(format!(
+                "interface tree exceeds {MAX_NODES} nodes or {MAX_DEPTH} levels"
+            ));
         }
         let tag = value["tag"]
             .as_str()
@@ -751,7 +768,7 @@ impl Tree {
         });
         let ix = self.nodes.len();
         if id.is_empty()
-            || id.len() > 192
+            || id.len() > MAX_ID_LEN
             || id.chars().any(char::is_control)
             || self.lookup.insert(id.clone(), ix).is_some()
         {
@@ -872,7 +889,10 @@ impl Tree {
                 multiline,
             );
             if value.len() > editing::MAX_BYTES {
-                return Err(format!("{path} {id} text input exceeds 4 KiB"));
+                return Err(format!(
+                    "{path} {id} text input exceeds {} KiB",
+                    editing::MAX_BYTES / 1024
+                ));
             }
             let (display, editor) = editing::Field::build(
                 &value,
@@ -918,8 +938,8 @@ impl Tree {
             text = spans.plain;
             rich = spans.runs;
         }
-        if text.len() > 8192 {
-            return Err(format!("{path} {id} text exceeds 8192 bytes"));
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(format!("{path} {id} text exceeds {MAX_TEXT_BYTES} bytes"));
         }
         let measure = if let Some(src) = props["src"].as_str() {
             Some(Measure::Image(
@@ -1034,28 +1054,45 @@ impl Tree {
             handle,
         });
         ctx.ancestors.push(target);
+        Ok(MountedNode {
+            ix,
+            id,
+            handle,
+            updated,
+            is_tabs: tag == "tabs",
+            replaced,
+        })
+    }
+    fn mount(
+        &mut self,
+        value: &Value,
+        parent: Option<usize>,
+        index: usize,
+        ctx: &mut Context,
+    ) -> Result<NodeId> {
+        let mut node = self.mount_self(value, parent, index, ctx)?;
         let mut children = vec![];
-        if let Some(kids) = replaced.as_ref().or(value["children"].as_array()) {
+        if let Some(kids) = node.replaced.as_ref().or(value["children"].as_array()) {
             for (i, child) in kids.iter().enumerate() {
-                children.push(self.mount(child, Some(ix), i, ctx)?);
+                children.push(self.mount(child, Some(node.ix), i, ctx)?);
             }
         }
         ctx.ancestors.pop();
-        if tag == "tabs" {
+        if node.is_tabs {
             ctx.tablists.pop();
         }
-        let kept = self.retained.get_mut(&id).unwrap();
+        let kept = self.retained.get_mut(&node.id).unwrap();
         if kept.children != children {
             self.layout
-                .set_children(handle, &children)
+                .set_children(node.handle, &children)
                 .map_err(failure)?;
             kept.children = children;
-            updated = true
+            node.updated = true
         }
-        if updated {
+        if node.updated {
             self.updated += 1
         }
-        Ok(handle)
+        Ok(node.handle)
     }
     pub fn resolve(
         &mut self,

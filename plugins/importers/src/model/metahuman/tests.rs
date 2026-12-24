@@ -525,11 +525,11 @@ fn standard_shapes_in_the_file_are_used_and_correctives_are_not() {
     let (reach, direction) = movement(&package, part_index(&package, "head"), &rest(&package), &open);
     assert!((reach - 0.015).abs() < 0.001 && direction.y < 0., "{reach} {direction}");
 
-    // All shapes on request, up to the per-mesh limit.
+    // All shapes on request: real MetaHuman faces (675 shapes) fit well within MAX_MORPH_TARGETS (2048).
     let all = cook(&zip, json!({"metahuman":{"shapes":"all"}})).unwrap();
     let rig = &all.imported.model.rig;
-    assert_eq!(rig.morphs[&face_node(&all)].len(), MAX_MORPH_TARGETS);
-    assert!(mentions(&all.report["metahuman"]["dropped"], "beyond the limit of 256 per mesh"));
+    assert_eq!(rig.morphs[&face_node(&all)].len(), 6 + CORRECTIVES);
+    assert!(!mentions(&all.report["metahuman"]["dropped"], "beyond the limit"));
     let none = cook(&zip, json!({"metahuman":{"shapes":"none"}})).unwrap();
     assert!(none.imported.model.rig.morphs.is_empty());
 }
@@ -1383,4 +1383,127 @@ fn skin8_sidecar_and_groom_metadata_cook_end_to_end() {
     assert_eq!(bald_grooms["readiness"], "metadata-only");
     assert_eq!(bald_grooms["alembicGrooms"][0]["fallbackCards"]["linked"], false);
     assert_eq!(bald_grooms["summary"]["unlinkedGrooms"], 1);
+}
+
+#[test]
+fn dna_compiles_and_binds_high_density_metahuman_facial_joints_and_rules() {
+    // 250 facial joints (> old 64 cap), 320 raw controls + PSDs (> old 256 rule/control caps),
+    // and 300 animated wrinkle drivers (> old 256 driver cap).
+    let joint_count = 250usize;
+    let control_count = 320usize;
+    let anim_map_count = 300usize;
+
+    let mut b = dna::synthetic::Builder {
+        name: "FullMetaHumanFace".into(),
+        translation_unit: 0, // cm
+        rotation_unit: 0,    // deg
+        lod_count: 1,
+        ..Default::default()
+    };
+    b.joints = (0..joint_count).map(|i| format!("FACIAL_C_Joint_{i}")).collect();
+    b.raw_controls = (0..control_count).map(|i| format!("CTRL_raw_{i}")).collect();
+    b.blend_shapes = (0..control_count).map(|i| format!("shape_{i}")).collect();
+    b.animated_maps = (0..anim_map_count)
+        .map(|i| format!("wm1_brow_{i}"))
+        .collect();
+
+    // Drive every raw control -> one blend shape channel.
+    for i in 0..control_count {
+        b.blend_channels.push((i as u16, i as u16));
+    }
+    // Drive all 250 facial joints via 250 joint groups (one joint tx per control).
+    for j in 0..joint_count {
+        let attr_tx = (j * 9) as u16;
+        b.joint_groups.push((
+            vec![j as u16],
+            vec![attr_tx],
+            vec![2.0], // 2 cm -> 0.02 m
+            vec![j as u16],
+        ));
+    }
+    // Add 40 PSD combinations on top of the 320 raw controls -> 360 rules total (> 256).
+    b.psd_count = 40;
+    for p in 0..40usize {
+        let row = (control_count + p) as u16;
+        b.psds.push((row, (p * 2) as u16, 1.0));
+        b.psds.push((row, (p * 2 + 1) as u16, 1.0));
+        b.blend_channels.push((row, p as u16));
+    }
+    // Add 300 animated wrinkle map drivers (> old 256 cap).
+    for i in 0..anim_map_count {
+        b.animated_map_conditionals.push((i as u16, i as u16, 0.0, 1.0, 1.0, 0.0));
+    }
+
+    let bytes = b.encode_v22();
+    let compiled = dna::CompiledDna::compile("full_face.dna", &bytes).unwrap();
+    assert_eq!(compiled.referenced_joints.len(), joint_count);
+    assert_eq!(compiled.raw_rules.len(), control_count);
+    assert_eq!(compiled.psd_rules.len(), 40);
+    assert_eq!(compiled.animated_map_drivers.len(), anim_map_count);
+
+    // Build a matching Rig with head + all 250 facial joints and all 320 morph shapes.
+    let mut nodes = vec![world::visual::evaluator::Node {
+        name: "head".into(),
+        ..Default::default()
+    }];
+    for name in &b.joints {
+        nodes.push(world::visual::evaluator::Node {
+            name: name.clone(),
+            parent: Some(0),
+            ..Default::default()
+        });
+    }
+    let mut morphs = world::visual::evaluator::MorphGroups::new();
+    morphs.insert(
+        0,
+        b.blend_shapes
+            .iter()
+            .map(|name| world::visual::evaluator::MorphTarget {
+                name: name.clone(),
+                weight: 0.0,
+                wrinkle: [0.0; 4],
+            })
+            .collect(),
+    );
+    let mut rig = world::visual::evaluator::Rig {
+        nodes,
+        morphs,
+        ..Default::default()
+    };
+    let bound = compiled.bind(&rig, None).unwrap();
+    assert_eq!(bound.rules.len(), control_count + 40);
+    assert_eq!(bound.summary["jointDrives"], joint_count);
+    assert_eq!(bound.summary["animatedMaps"]["drivers"], anim_map_count);
+    rig.expressions = bound.rules;
+    rig.validate(&[]).unwrap();
+
+    // Evaluate with > 256 runtime controls active and verify the 249th facial joint translates cleanly.
+    let mut controls = BTreeMap::new();
+    for i in 0..control_count {
+        controls.insert(format!("CTRL_raw_{i}"), 0.5);
+    }
+    let anim = world::visual::Animation {
+        expressions: Some(Box::new(world::visual::evaluator::Expressions {
+            controls,
+            rules: vec![],
+            use_rig: true,
+        })),
+        ..Default::default()
+    };
+    let mut pose = Pose::default();
+    let stats = rig.controlled(
+        &[],
+        Playback {
+            clip: None,
+            seconds: 0.,
+            speed: 1.,
+            looping: true,
+            animation: Some(&anim),
+            model: Mat4::IDENTITY,
+        },
+        &mut pose,
+    );
+    assert_eq!(stats.unresolved, 0);
+    // Joint 249 (node index 250) moved by 0.5 * 0.02 m = 0.01 m along X!
+    assert!((pose.world[250].w_axis.x - 0.01).abs() < 1e-6);
 }

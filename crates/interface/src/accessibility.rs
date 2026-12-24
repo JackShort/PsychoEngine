@@ -72,7 +72,7 @@ impl Tree {
                         continue;
                     }
                     let part = child.semantic_name().trim();
-                    if !part.is_empty() && name.len() + part.len() < 8192 {
+                    if !part.is_empty() && name.len() + part.len() < 65_536 {
                         if !name.is_empty() {
                             name.push(' ')
                         }

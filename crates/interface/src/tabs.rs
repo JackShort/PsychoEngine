@@ -8,6 +8,8 @@ use super::{
 };
 use glam::Vec2;
 
+const MAX_TABS: usize = 512;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub value: Value,
@@ -35,8 +37,8 @@ impl TabList {
         }
         let mut entries = vec![];
         collect(element, strings, &mut entries);
-        if entries.len() > 64 {
-            return Err("tabs holds at most 64 tabs".into());
+        if entries.len() > MAX_TABS {
+            return Err(format!("tabs holds at most {MAX_TABS} tabs"));
         }
         let selected = element["props"]
             .get("value")

@@ -186,7 +186,7 @@ impl Rig {
         self.validate_expressions()?;
         if self.nodes.len() > MAX_NODES
             || self.skins.len() > MAX_NODES
-            || self.clips.len() > 256
+            || self.clips.len() > MAX_CLIPS
             || self.joint_count() > MAX_PALETTE
         {
             return Err("rig exceeds node, skin, clip or joint budget".into());

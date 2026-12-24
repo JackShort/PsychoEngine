@@ -6,6 +6,8 @@ use super::{
     *,
 };
 
+pub(crate) const MAX_CHOICES: usize = 4096;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Choice {
     pub id: String,
@@ -36,7 +38,7 @@ pub(crate) fn caption(element: &Value, strings: &Fields) -> String {
     }
     for child in element["children"].as_array().into_iter().flatten() {
         let part = caption(child, strings);
-        if !part.is_empty() && text.len() + part.len() < 1024 {
+        if !part.is_empty() && text.len() + part.len() < 8192 {
             if !text.is_empty() {
                 text.push(' ')
             }
@@ -64,8 +66,8 @@ impl Select {
                 face.push(child.clone());
                 continue;
             }
-            if choices.len() >= 256 {
-                return Err("select holds at most 256 options".into());
+            if choices.len() >= MAX_CHOICES {
+                return Err(format!("select holds at most {MAX_CHOICES} options"));
             }
             let label = caption(child, strings);
             let index = choices.len();

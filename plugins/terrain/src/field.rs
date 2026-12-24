@@ -14,9 +14,10 @@ use anyhow::{Result, bail};
 use glam::Vec3;
 use std::f32::consts::{PI, TAU};
 
-/// Hard ceiling on per-axis authoring grid samples (`2049 × 2049`) so huge worlds
-/// automatically widen `step_x` / `step_z` instead of exhausting memory.
-pub const MAX_FIELD_AXIS_SAMPLES: usize = 2049;
+/// Hard ceiling on per-axis authoring grid samples (`8193 × 8193`, matching UE5
+/// 8129+ heightmap tiles) so huge worlds automatically widen `step_x` / `step_z`
+/// instead of exhausting memory.
+pub const MAX_FIELD_AXIS_SAMPLES: usize = 8193;
 
 /// Interpolated physical erosion and occlusion masks sampled at a world `(x, z)` point.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -77,8 +78,9 @@ pub struct EvaluateReport {
 }
 
 impl TerrainField {
-    /// Allocate an empty, zero-initialized field sized deterministically from `spec`.
-    pub fn allocate(spec: &TerrainSpec) -> Result<Self> {
+    /// Compute the deterministic `(cols, rows, step_x, step_z)` dimensions that
+    /// [`Self::allocate`] will use for `spec`, without allocating grid buffers.
+    pub fn planned_dimensions(spec: &TerrainSpec) -> Result<(usize, usize, f32, f32)> {
         spec.validate()?;
         let bounds = spec.bounds;
         let res = spec.resolution.resolve();
@@ -92,9 +94,20 @@ impl TerrainField {
         let rows = cells_z + 1;
         let step_x = bounds.width() / cells_x as f32;
         let step_z = bounds.depth() / cells_z as f32;
+        Ok((cols, rows, step_x, step_z))
+    }
 
-        let len = cols * rows;
+    /// Allocate an empty, zero-initialized field sized deterministically from `spec`.
+    pub fn allocate(spec: &TerrainSpec) -> Result<Self> {
+        let (cols, rows, step_x, step_z) = Self::planned_dimensions(spec)?;
+        let bounds = spec.bounds;
+        let len = cols
+            .checked_mul(rows)
+            .ok_or_else(|| anyhow::anyhow!("terrain field grid size {cols}x{rows} overflows"))?;
         let material_count = spec.materials.len();
+        let weight_len = len.checked_mul(material_count).ok_or_else(|| {
+            anyhow::anyhow!("terrain field weight buffer {len}*{material_count} overflows")
+        })?;
 
         Ok(Self {
             bounds,
@@ -113,7 +126,7 @@ impl TerrainField {
             wetness: vec![0.0; len],
             sky_occlusion: vec![0.0; len],
             material_count,
-            weights: vec![0.0; len * material_count],
+            weights: vec![0.0; weight_len],
             road_mask: vec![0.0; len],
         })
     }
@@ -1699,16 +1712,17 @@ mod tests {
 
     #[test]
     fn huge_world_clamps_grid_samples_without_oom() {
-        let spec = TerrainSpec {
-            id: "giant".into(),
+        // 65 km x 65 km world at Final resolution clamps cleanly to 8193 x 8193 (8 m step).
+        let world_65km = TerrainSpec {
+            id: "giant_65km".into(),
             seed: 1,
             bounds: TerrainBounds {
-                min: [-8192.0, -8192.0],
-                max: [8192.0, 8192.0],
+                min: [-32_768.0, -32_768.0],
+                max: [32_768.0, 32_768.0],
                 min_y: -128.0,
                 max_y: 512.0,
             },
-            partition_size: 512.0,
+            partition_size: 2048.0,
             resolution: ResolutionSpec::Preset(ResolutionPreset::Final),
             materials: serde_json::from_value(json!([
                 { "id": "ground", "color": "#5d7446" }
@@ -1719,9 +1733,136 @@ mod tests {
             tags: vec!["terrain".into()],
             collision: true,
         };
-        let field = TerrainField::allocate(&spec).unwrap();
+        let (cols, rows, step_x, step_z) = TerrainField::planned_dimensions(&world_65km).unwrap();
+        assert_eq!(cols, MAX_FIELD_AXIS_SAMPLES);
+        assert_eq!(rows, MAX_FIELD_AXIS_SAMPLES);
+        assert!((step_x - 8.0).abs() < 1e-5);
+        assert!((step_z - 8.0).abs() < 1e-5);
+
+        // Actually allocate a full 8193-sample X axis without OOM.
+        let strip_spec = TerrainSpec {
+            id: "giant_strip".into(),
+            bounds: TerrainBounds {
+                min: [-8192.0, -8.0],
+                max: [8192.0, 8.0],
+                min_y: -128.0,
+                max_y: 512.0,
+            },
+            partition_size: 512.0,
+            ..world_65km
+        };
+        let field = TerrainField::allocate(&strip_spec).unwrap();
         assert_eq!(field.cols, MAX_FIELD_AXIS_SAMPLES);
-        assert_eq!(field.rows, MAX_FIELD_AXIS_SAMPLES);
-        assert!((field.step_x - 8.0).abs() < 1e-5);
+        assert_eq!(field.rows, 33);
+        assert!((field.step_x - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn field_axis_above_2049_and_4096_heightmap_preserve_full_resolution() {
+        // 4097-column inline heightmap with sharp 1-sample spires proves no downsampling
+        // past the legacy 2049 field cap and 4096 heightmap import cap.
+        let hm_cols: u32 = 4097;
+        let hm_rows: u32 = 5;
+        let mut values = vec![0.0f32; (hm_cols * hm_rows) as usize];
+        for r in 0..hm_rows as usize {
+            values[r * hm_cols as usize + 2048] = 1.0;
+            values[r * hm_cols as usize + 3500] = 0.75;
+            values[r * hm_cols as usize + 4096] = 0.5;
+        }
+        let spec = TerrainSpec {
+            id: "hi_res_hm".into(),
+            seed: 5,
+            bounds: TerrainBounds {
+                min: [0.0, 0.0],
+                max: [4096.0, 4.0],
+                min_y: -16.0,
+                max_y: 256.0,
+            },
+            partition_size: 512.0,
+            resolution: ResolutionSpec::Custom {
+                min_edge: 1.0,
+                max_edge: 8.0,
+                grid_step: 1.0,
+                voxel_size: 1.0,
+            },
+            materials: serde_json::from_value(json!([
+                { "id": "ground", "color": "#5d7446" }
+            ]))
+            .unwrap(),
+            regions: vec![],
+            modifiers: vec![TerrainModifier::Landform(LandformModifier {
+                id: Some("imported".into()),
+                primitive: LandformPrimitive::Heightmap,
+                blend: BlendMode::Replace,
+                seed_offset: 0,
+                amplitude: 1.0,
+                wavelength: 64.0,
+                octaves: 1,
+                lacunarity: 2.0,
+                gain: 0.5,
+                offset_y: 0.0,
+                terrace_steps: 0,
+                region: None,
+                heightmap: Some(InlineHeightmap {
+                    columns: hm_cols,
+                    rows: hm_rows,
+                    low: 0.0,
+                    high: 100.0,
+                    values,
+                }),
+            })],
+            tags: vec!["terrain".into()],
+            collision: false,
+        };
+        let field = TerrainField::evaluate_base(&spec).expect("4097-sample heightmap evaluates");
+        assert_eq!(field.cols, 4097);
+        assert_eq!(field.rows, 5);
+        assert!((field.step_x - 1.0).abs() < 1e-5);
+        // Exact 1-sample peaks preserved with zero downsampling.
+        assert!((field.sample_height(2048.0, 2.0) - 100.0).abs() < 1e-4);
+        assert!((field.sample_height(2047.0, 2.0) - 0.0).abs() < 1e-4);
+        assert!((field.sample_height(3500.0, 2.0) - 75.0).abs() < 1e-4);
+        assert!((field.sample_height(4096.0, 2.0) - 50.0).abs() < 1e-4);
+
+        // Also verify 8192-wide heightmap passes schema validation and evaluates 1:1.
+        let hm8k_cols: u32 = 8192;
+        let hm8k_rows: u32 = 2;
+        let mut vals8k = vec![0.0f32; (hm8k_cols * hm8k_rows) as usize];
+        vals8k[6000] = 1.0;
+        vals8k[hm8k_cols as usize + 6000] = 1.0;
+        let spec8k = TerrainSpec {
+            id: "hm_8k".into(),
+            bounds: TerrainBounds {
+                min: [0.0, 0.0],
+                max: [8191.0, 1.0],
+                min_y: -16.0,
+                max_y: 256.0,
+            },
+            modifiers: vec![TerrainModifier::Landform(LandformModifier {
+                id: Some("imported_8k".into()),
+                primitive: LandformPrimitive::Heightmap,
+                blend: BlendMode::Replace,
+                seed_offset: 0,
+                amplitude: 1.0,
+                wavelength: 64.0,
+                octaves: 1,
+                lacunarity: 2.0,
+                gain: 0.5,
+                offset_y: 0.0,
+                terrace_steps: 0,
+                region: None,
+                heightmap: Some(InlineHeightmap {
+                    columns: hm8k_cols,
+                    rows: hm8k_rows,
+                    low: 0.0,
+                    high: 80.0,
+                    values: vals8k,
+                }),
+            })],
+            ..spec
+        };
+        let field8k = TerrainField::evaluate_base(&spec8k).expect("8192-wide heightmap evaluates");
+        assert_eq!(field8k.cols, 8192);
+        assert!((field8k.sample_height(6000.0, 0.5) - 80.0).abs() < 1e-4);
     }
 }

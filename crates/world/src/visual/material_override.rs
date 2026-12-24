@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Maximum number of material override slots stored on a single actor.
-pub const MAX_MATERIAL_OVERRIDES_PER_ACTOR: usize = 32;
+pub const MAX_MATERIAL_OVERRIDES_PER_ACTOR: usize = 256;
 
 /// Maximum byte length of a material slot key or camera texture identifier.
 pub const MAX_MATERIAL_SLOT_LEN: usize = 64;

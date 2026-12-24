@@ -127,8 +127,27 @@ fn a_marker_fires_once_on_the_tick_that_passes_it() {
     };
     m.step(&fast, &motion(), 1, 32.).unwrap();
     m.step(&fast, &motion(), 2, 32.).unwrap();
-    assert_eq!(m.events.len(), MAX_FIRED);
+    // 17.07 loops * 4 markers = 68 events fire cleanly (> old 64 cap) without truncation.
+    assert!(m.events.len() > 64 && m.events.len() < MAX_FIRED, "got {}", m.events.len());
     assert!(m.events.windows(2).all(|pair| pair[0].at <= pair[1].at));
+
+    // Extreme sub-tick wrap with dense markers still caps cleanly at MAX_FIRED (512).
+    let dense_fast = compiled({
+        let mut v = stride();
+        v["states"]["walk"]["speed"] = json!(32);
+        v["events"]["walk"] = json!((0..40)
+            .map(|i| json!({"name": format!("m_{i}"), "time": (i as f32) * 0.02}))
+            .collect::<Vec<_>>());
+        v
+    });
+    let mut capped = Machine {
+        id: "fast_cap".into(),
+        ..Default::default()
+    };
+    capped.step(&dense_fast, &motion(), 1, 32.).unwrap();
+    capped.step(&dense_fast, &motion(), 2, 32.).unwrap();
+    assert_eq!(capped.events.len(), MAX_FIRED);
+    assert!(capped.events.windows(2).all(|pair| pair[0].at <= pair[1].at));
 }
 
 #[test]

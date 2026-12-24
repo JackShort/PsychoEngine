@@ -13,7 +13,7 @@ fn walk(
         return Ok(());
     }
     ensure!(
-        path.len() < 32 && path.insert(name.into()),
+        path.len() < 256 && path.insert(name.into()),
         "cyclic or excessive kit dependencies at {name}"
     );
     let item = |key: &str| {
@@ -53,7 +53,7 @@ pub(super) fn install(p: &mut Project, root: Value, dependencies: Option<&Value>
     pins.insert(name.clone(), root);
     if let Some(list) = dependencies {
         let list = list.as_array().context("expected dependencies array")?;
-        ensure!(list.len() <= 127, "too many bundled dependencies");
+        ensure!(list.len() <= 4095, "too many bundled dependencies");
         for declaration in list {
             let kit = &declaration["manifest"];
             let key = kit.text("id")?;
@@ -92,8 +92,8 @@ pub(super) fn bundle(p: &Project, name: &str) -> Result<Value> {
     let mut out = dep(name);
     out["dependencies"] = json!(order.iter().map(|key| dep(key)).collect::<Vec<_>>());
     ensure!(
-        serde_json::to_vec(&out)?.len() <= 1024 * 1024,
-        "bundle exceeds 1 MiB. Install dependencies individually."
+        serde_json::to_vec(&out)?.len() <= 16 * 1024 * 1024,
+        "bundle exceeds 16 MiB. Install dependencies individually."
     );
     Ok(out)
 }

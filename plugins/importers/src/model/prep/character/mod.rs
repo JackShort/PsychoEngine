@@ -15,11 +15,11 @@ mod outfit;
 mod socket_clips;
 pub use inspect_character::{cast, character};
 
-const MAX_SLOTS: usize = 32;
-const MAX_OPTIONS: usize = 64;
-const MAX_SOCKETS: usize = 64;
-const MAX_EXPRESSIONS: usize = 64;
-const MAX_METADATA: usize = 192 * 1024;
+const MAX_SLOTS: usize = 256;
+const MAX_OPTIONS: usize = 512;
+const MAX_SOCKETS: usize = 512;
+const MAX_EXPRESSIONS: usize = 1024;
+const MAX_METADATA: usize = 4 * 1024 * 1024;
 
 fn identity() -> [f32; 4] {
     [0., 0., 0., 1.]
@@ -203,11 +203,11 @@ fn valid_set(list: &[usize], max: usize) -> bool {
 impl Profile {
     fn validate(&self, n: usize) -> Result<()> {
         ensure!(
-            self.roles.len() <= 64
+            self.roles.len() <= 512
                 && self.sockets.len() <= MAX_SOCKETS
                 && self.expressions.len() <= MAX_EXPRESSIONS
-                && self.actions.len() <= 256
-                && self.regions.len() <= 256,
+                && self.actions.len() <= MAX_CLIPS
+                && self.regions.len() <= 1024,
             "character profile exceeds role, socket, expression, action or region limits"
         );
         check_ids(

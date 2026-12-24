@@ -294,7 +294,7 @@ impl<'a> Detach<'a,'_>{
     fn value(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
         use serde_json::Value;
         self.charge(8,path)?;
-        if depth>32{return Err(at_path("cyclic or excessively nested gameplay result",path))}
+        if depth>512{return Err(at_path("cyclic or excessively nested gameplay result",path))}
         if let Some(x)=v.as_f64(){
             if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
             let y=canonical_number(x,self.preserve_f32);
@@ -304,7 +304,7 @@ impl<'a> Detach<'a,'_>{
         if v.is_null(){return Ok(Value::Null)}
         if let Some(s)=c.text(v){self.charge(s.len(),path)?;return Ok(Value::String(s.into_owned()))}
         if let Some(n)=c.array_len(v){
-            if n>8192{return Err(at_path("oversized gameplay list",path))}
+            if n>65536{return Err(at_path("oversized gameplay list",path))}
             let mut out=Vec::with_capacity(n);
             for i in 0..n{
                 let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;

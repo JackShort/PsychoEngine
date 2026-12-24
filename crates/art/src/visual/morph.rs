@@ -2,10 +2,10 @@
 //! skinning. The same packed displacement is used for GPU and CPU readback.
 use super::*;
 
-pub const MAX_MORPH_DELTAS: usize = 4_194_304;
+pub const MAX_MORPH_DELTAS: usize = 16_777_216;
 /// Expanded morph delta ceiling for desktop-native (`game.budgets.target = "native"`)
 /// builds where GPU adapters exceed WebGPU's 128 MiB storage-binding baseline.
-pub const NATIVE_MAX_MORPH_DELTAS: usize = 16_777_216;
+pub const NATIVE_MAX_MORPH_DELTAS: usize = 67_108_864;
 pub const fn max_morph_deltas(native: bool) -> usize {
     if native { NATIVE_MAX_MORPH_DELTAS } else { MAX_MORPH_DELTAS }
 }
@@ -553,5 +553,40 @@ mod tests {
         assert!(copy.validate(&asset.detail, &[0, 1, 0], 3).is_err());
         copy.blocks.pop();
         assert!(copy.validate(&asset.detail, &[0, 1, 0], 3).is_err());
+    }
+
+    #[test]
+    fn high_target_count_morph_span_above_old_256_cap_validates_and_deforms() {
+        let targets = 512usize;
+        let vertices = 4usize;
+        let up = MorphDelta::pack(Vec3::Y, Vec3::ZERO, 1.0);
+        let mut asset = Imported::default();
+        asset.stream.vertices = vec![ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO); vertices];
+        // Populate 512 targets (2x old 256 cap) with target #511 displacing vertex 2 by +Y.
+        asset.stream.deltas = vec![MorphDelta::default(); targets * vertices];
+        asset.stream.deltas[(targets - 1) * vertices + 2] = up;
+        asset.model.pieces.push(Piece {
+            node: Some(0),
+            morph: Some(MorphSpan {
+                first: 0,
+                vertex: 0,
+                vertices: vertices as u32,
+                scales: vec![1.0; targets],
+                blocks: vec![],
+                ends: vec![],
+            }),
+            ..Default::default()
+        });
+        asset.compact_morphs().unwrap();
+        let span = asset.model.pieces[0].targets(false).unwrap();
+        span.validate(&asset.stream, &[0, 1, 2, 3], targets).unwrap();
+        assert_eq!(span.blocks.len(), targets);
+        assert_eq!(span.delta(&asset.stream, targets - 1, 2), up);
+        let mut pose = Pose::default();
+        let mut weights = vec![0.0; targets];
+        weights[targets - 1] = 0.5;
+        pose.morphs.insert(0, weights);
+        let (p, _) = asset.model.pieces[0].deformed(&asset.stream, false, 2, &pose);
+        assert!((p.y - 0.5).abs() < 1e-3, "expected y ~= 0.5, got {p:?}");
     }
 }

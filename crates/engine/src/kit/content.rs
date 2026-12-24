@@ -49,7 +49,7 @@ fn read(v: &Value) -> Result<Content> {
     }
     for (id, src) in &content.scripts {
         ensure!(
-            !src.trim().is_empty() && src.len() <= 65536,
+            !src.trim().is_empty() && src.len() <= 1024 * 1024,
             "invalid script length for {id}"
         );
         ensure!(

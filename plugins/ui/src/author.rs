@@ -79,7 +79,7 @@ pub fn schema() -> Value {
             "style":"color, font-size, font-weight, font-family, letter-spacing, text-transform, opacity","icon":["src","alt","tint"],
             "inspect":"row.runs and row.lines"},
         "spatial":"A container with spatial moves focus by position with arrows and the D-pad, for grids."},
-    "textField":{"unit":"extended grapheme clusters","limitBytes":4096,
+    "textField":{"unit":"extended grapheme clusters","limitBytes":interface::MAX_EDIT_BYTES,
         "replace":[{"type":"focus","node":"visitor"},{"type":"selection","anchor":0,"caret":2},{"type":"text","text":"Hi"}],
         "selection":"Directed anchor/caret offsets in the committed value. Inspect row.selection, caretBounds and highlights.",
         "keys":"ArrowLeft/Right, Home/End, Shift extends, Control+ArrowLeft/Right by word, Control+KeyA selects all, Backspace/Delete remove whole graphemes and whole words with Control.",
@@ -209,7 +209,7 @@ pub fn inspect(
     let mut timeline = vec![];
     let mut commands = surface.take_commands();
     if let Some(inputs) = a["inputs"].as_array() {
-        ensure!(inputs.len() <= 512, "ui.test exceeds 512 input frames");
+        ensure!(inputs.len() <= 4096, "ui.test exceeds 4096 input frames");
         for (i, e) in inputs.iter().enumerate() {
             let at = e["atMs"].as_f64().unwrap_or(ms as f64 + 1000. / 60.) as f32;
             ensure!(at >= ms && at < 1e8, "input times must be ordered");

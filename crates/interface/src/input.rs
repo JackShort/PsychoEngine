@@ -160,7 +160,7 @@ impl Router {
             "text" | "paste" | "composition" | "compositionend" => {
                 let value = e["text"].as_str().ok_or("expected text input")?;
                 if value.len() > editing::MAX_BYTES {
-                    return Err("text event exceeds 4 KiB".into());
+                    return Err("text event exceeds 64 KiB".into());
                 }
                 let value = editing::clean(value, multiline);
                 if key == "composition" {
@@ -348,7 +348,7 @@ impl Router {
             json!({"serial":self.serial,"kind":kind,"target":id,"path":path,"detail":detail,
        "source":source,"handled":handled,"handlers":handlers,"focus":self.input.focus,"timeMs":tree.time}),
         );
-        while self.trace.len() > 128 {
+        while self.trace.len() > 512 {
             self.trace.pop_front();
         }
     }
@@ -461,7 +461,7 @@ impl Router {
                 self.input.scroll.insert(n.id.clone(), n.scroll);
             }
         }
-        if self.saved_focus.len() > 64 {
+        if self.saved_focus.len() > 256 {
             self.saved_focus.clear()
         }
     }
@@ -535,7 +535,7 @@ impl Router {
         hot: &Fields,
         point_override: Option<RoutePoint>,
     ) -> Result<bool> {
-        if self.events.len() > 256 {
+        if self.events.len() > 2048 {
             return Err("too many pending UI events".into());
         }
         self.serial = self.serial.saturating_add(1);
@@ -714,7 +714,7 @@ impl Router {
                         input_modifiers(&mut detail, e);
                         self.events.push(json!({"kind":"key","id":focused,"action":name,"detail":detail,"serial":self.serial,"source":e["source"]}));
                         self.trace.push_back(json!({"kind":"key","target":focused,"action":name,"key":s,"serial":self.serial,"timeMs":t.time,"source":e["source"],"handled":true}));
-                        if self.trace.len() > 128 {
+                        if self.trace.len() > 512 {
                             self.trace.pop_front();
                         }
                     }
@@ -883,8 +883,8 @@ impl Router {
                         self.send(t, &old.target, "cancel", e, json!({"pointer":contact}))
                     }
                     if let Some(n) = target.filter(|n| !n.disabled && n.action()) {
-                        if self.input.contacts.len() >= 16 {
-                            return Err("at most 16 simultaneous UI contacts".into());
+                        if self.input.contacts.len() >= 32 {
+                            return Err("at most 32 simultaneous UI contacts".into());
                         }
                         if n.focusable {
                             self.focus(t, id, e)?;

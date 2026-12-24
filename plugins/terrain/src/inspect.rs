@@ -27,7 +27,7 @@ pub const DEFAULT_TOPO_SIZE: u32 = 512;
 /// Minimum clamped edge length (in pixels) for [`render_topo_png`].
 pub const MIN_TOPO_SIZE: u32 = 128;
 /// Maximum clamped edge length (in pixels) for [`render_topo_png`].
-pub const MAX_TOPO_SIZE: u32 = 1024;
+pub const MAX_TOPO_SIZE: u32 = 4096;
 /// Default eye height (in metres above ground) for [`SightlineQuery`].
 pub const DEFAULT_EYE_HEIGHT_M: f32 = 1.7;
 /// Default minimum floor-to-ceiling vertical headroom in caves (in metres).
@@ -212,7 +212,7 @@ impl TerrainAudit {
 /// Render a deterministic top-down topographic or physical-mask visualization of
 /// `field` and encode it as PNG bytes.
 ///
-/// `size` defaults to `512` when `0` and is clamped to `128..=1024`.
+/// `size` defaults to `512` when `0` and is clamped to `128..=4096`.
 pub fn render_topo_png(
     spec: &TerrainSpec,
     field: &TerrainField,
@@ -896,7 +896,7 @@ fn region_outline_px(
             let rx_px = (*radius / bounds.width().max(1e-6)) * w as f32;
             let rz_px = (*radius / bounds.depth().max(1e-6)) * h as f32;
             let approx_circ = TAU * rx_px.max(rz_px);
-            let segs = (approx_circ * 0.5).ceil().clamp(24.0, 256.0) as usize;
+            let segs = (approx_circ * 0.5).ceil().clamp(24.0, 1024.0) as usize;
             let mut pts = Vec::with_capacity(segs);
             for i in 0..segs {
                 let ang = TAU * (i as f32) / (segs as f32);
@@ -1165,7 +1165,7 @@ pub fn sample_profile(
     eye_height: f32,
     steps: usize,
 ) -> ProfileReport {
-    let station_count = steps.clamp(4, 256);
+    let station_count = steps.clamp(4, 4096);
     let eye = if eye_height.is_finite() {
         eye_height.max(0.0)
     } else {
@@ -1271,7 +1271,7 @@ fn check_sightline(
     };
     let march_steps = ((ray_len / target_step).ceil() as usize)
         .max(min_steps)
-        .clamp(8, 2048);
+        .clamp(8, 65_536);
 
     let mut prev_t = 0.0f32;
     let s0 = eval_sightline_sdf(spec, field, compiled_vol, p0);
@@ -1865,7 +1865,7 @@ fn audit_cave_clearance(
             .max(0.25);
         let seg_len = (b - a).length();
         let target_ds = (ra.min(rb) * 0.6).clamp(1.0, 3.0);
-        let sub = ((seg_len / target_ds).ceil() as usize).clamp(1, 64);
+        let sub = ((seg_len / target_ds).ceil() as usize).clamp(1, 1024);
         let start_k = if i == 0 { 0 } else { 1 };
         for k in start_k..=sub {
             let t = k as f32 / sub as f32;
@@ -2086,10 +2086,14 @@ mod tests {
             }
         }
 
-        // Verify size clamping (`64` -> `128`, `0` -> `512`, `2048` -> `1024`) and determinism.
+        // Verify size clamping (`64` -> `128`, `0` -> `512`, `>1024` preserved up to `4096`) and determinism.
         let small = render_topo_png(&spec, &field, TopoMode::Slope, 64, 5.0, &overlay).unwrap();
         let small_img = engine::image::Image::decode(&small).unwrap();
         assert_eq!((small_img.w, small_img.h), (128, 128));
+
+        let hi_res = render_topo_png(&spec, &field, TopoMode::Slope, 1280, 5.0, &overlay).unwrap();
+        let hi_res_img = engine::image::Image::decode(&hi_res).unwrap();
+        assert_eq!((hi_res_img.w, hi_res_img.h), (1280, 1280));
 
         let relief_repeat =
             render_topo_png(&spec, &field, TopoMode::Relief, 256, 5.0, &overlay).unwrap();

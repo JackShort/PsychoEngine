@@ -18,14 +18,14 @@ use world::visual::evaluator::{
     MAX_EXPRESSION_DRIVES, MAX_EXPRESSION_INPUTS, MAX_EXPRESSION_RULES, MorphDrive,
 };
 
-pub(super) const MAX_DNA_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const MAX_DNA_FACIAL_JOINTS: usize = 64;
-pub(super) const MAX_ANIMATED_MAP_DRIVERS: usize = 256;
+pub(super) const MAX_DNA_BYTES: usize = 512 * 1024 * 1024;
+pub(super) const MAX_DNA_FACIAL_JOINTS: usize = 1024;
+pub(super) const MAX_ANIMATED_MAP_DRIVERS: usize = 2048;
 const MAX_STRING_LEN: usize = 4096;
-const MAX_SECTIONS: usize = 64;
-const MAX_ITEMS: usize = 65_536;
-const MAX_MATRIX_VALUES: usize = 4_000_000;
-const MAX_JOINT_GROUPS: usize = 4096;
+const MAX_SECTIONS: usize = 256;
+const MAX_ITEMS: usize = 1_048_576;
+const MAX_MATRIX_VALUES: usize = 32_000_000;
+const MAX_JOINT_GROUPS: usize = 16_384;
 
 /// True when `bytes` starts with the binary MetaHuman DNA file signature (`b"DNA"`).
 /// Non-DNA placeholders (e.g. text notes with a `.dna` suffix) return `false`.

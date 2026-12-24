@@ -243,8 +243,8 @@ impl Source {
             }
         }
         ensure!(
-            selected.iter().filter(|&&s| s).count() <= 256,
-            "more than 256 selected clips. Supply settings.clips with names or indices"
+            selected.iter().filter(|&&s| s).count() <= MAX_CLIPS,
+            "more than {MAX_CLIPS} selected clips. Supply settings.clips with names or indices"
         );
         Ok(selected)
     }

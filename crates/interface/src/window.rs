@@ -14,7 +14,7 @@ pub(crate) fn validate(windows: &Value) -> Result<()> {
         for key in keys {
             let key = key.as_str().ok_or("expected a virtual item key")?;
             if key.is_empty()
-                || key.len() > 192
+                || key.len() > tree::MAX_ID_LEN
                 || key.chars().any(char::is_control)
                 || !seen.insert(key)
             {

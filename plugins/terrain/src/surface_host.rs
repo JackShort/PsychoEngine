@@ -19,7 +19,7 @@ use world::terrain_surface::{
     TerrainSurfaceHost, TerrainSurfaceSample, register_terrain_surface_host,
 };
 
-const MAX_SURFACE_CACHE_ENTRIES: usize = 8;
+const MAX_SURFACE_CACHE_ENTRIES: usize = 64;
 
 struct CachedEvaluatedTerrain {
     spec: TerrainSpec,

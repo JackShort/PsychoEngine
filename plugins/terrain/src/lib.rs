@@ -215,4 +215,136 @@ mod tests {
         assert_eq!(removed["removed"], true);
         assert!(store::list(&project).is_empty());
     }
+
+    #[test]
+    fn lifted_schema_ceilings_accept_large_ue5_scale_worlds_and_rich_stacks() {
+        // 65 km span, 2048 m partitions, 24 materials (> 16), 320 regions (> 256),
+        // 320 modifiers (> 256), and 1000-point polygons/splines/caves/overhangs/paint (> 256/512).
+        let materials: Vec<TerrainMaterial> = (0..24)
+            .map(|i| TerrainMaterial {
+                id: format!("mat_{i:02}"),
+                surface: None,
+                color: format!("#{:02x}{:02x}{:02x}", (i * 9 + 30) % 256, (i * 7 + 40) % 256, (i * 5 + 60) % 256),
+                roughness: 0.85,
+                metallic: 0.0,
+                triplanar_meters: 8.0,
+                height_contrast: 0.5,
+                walkable: true,
+            })
+            .collect();
+
+        let poly_pts: Vec<[f32; 2]> = (0..1000)
+            .map(|i| {
+                let a = std::f32::consts::TAU * (i as f32) / 1000.0;
+                [a.cos() * 500.0, a.sin() * 500.0]
+            })
+            .collect();
+
+        let mut regions = Vec::with_capacity(320);
+        regions.push(SemanticRegion {
+            id: "giant_poly".into(),
+            shape: RegionShape::Polygon { points: poly_pts },
+            falloff: 2048.0,
+            elevation_hint: None,
+            tags: vec![],
+        });
+        for i in 1..320 {
+            regions.push(SemanticRegion {
+                id: format!("zone_{i:03}"),
+                shape: RegionShape::Circle {
+                    center: [(i as f32) * 100.0 - 16_000.0, 0.0],
+                    radius: 40.0,
+                },
+                falloff: 16.0,
+                elevation_hint: None,
+                tags: vec![],
+            });
+        }
+
+        let spline_pts: Vec<[f32; 2]> = (0..1000).map(|i| [i as f32 * 2.0, 0.0]).collect();
+        let cave_pts: Vec<[f32; 3]> = (0..1000).map(|i| [i as f32 * 2.0, 10.0, 0.0]).collect();
+
+        let mut modifiers: Vec<TerrainModifier> = Vec::with_capacity(320);
+        modifiers.push(TerrainModifier::River(RiverModifier {
+            id: "long_river".into(),
+            source: RiverSource::Spline {
+                points: spline_pts.clone(),
+            },
+            width: 512.0,
+            depth: 120.0,
+            bank_slope_deg: 35.0,
+            monotonic: true,
+            bed_material: Some("mat_20".into()),
+            bank_material: Some("mat_21".into()),
+        }));
+        modifiers.push(TerrainModifier::Cave(CaveModifier {
+            id: "deep_cavern".into(),
+            points: cave_pts,
+            radius: 128.0,
+            radii: vec![],
+            floor_flatness: 0.75,
+            roughness_amplitude: 0.4,
+            roughness_wavelength: 4.0,
+            wall_material: Some("mat_22".into()),
+            floor_material: Some("mat_23".into()),
+        }));
+        modifiers.push(TerrainModifier::Overhang(OverhangModifier {
+            id: "long_cliff".into(),
+            points: spline_pts.clone(),
+            base_y: 0.0,
+            crest_y: 40.0,
+            depth: 8.0,
+            lip_thickness: 3.0,
+            direction: [0.0, 1.0],
+            roughness_amplitude: 0.5,
+            material: Some("mat_19".into()),
+        }));
+        modifiers.push(TerrainModifier::Paint(PaintModifier {
+            id: Some("long_stroke".into()),
+            material: "mat_18".into(),
+            points: spline_pts,
+            radius: 12.0,
+            core: 0.5,
+            weight: 1.0,
+            mode: PaintMode::Set,
+        }));
+        for i in 4..320 {
+            modifiers.push(TerrainModifier::Pad(PadModifier {
+                id: format!("pad_{i:03}"),
+                region: Some(format!("zone_{:03}", (i % 319) + 1)),
+                shape: None,
+                elevation: Some(20.0),
+                skirt_width: 8.0,
+                skirt_slope_deg: 35.0,
+                material: Some(format!("mat_{:02}", i % 24)),
+            }));
+        }
+
+        let spec = TerrainSpec {
+            id: "ue5_continent".into(),
+            seed: 42,
+            bounds: TerrainBounds {
+                min: [-32_768.0, -32_768.0],
+                max: [32_768.0, 32_768.0],
+                min_y: -2048.0,
+                max_y: 10_000.0,
+            },
+            partition_size: 2048.0,
+            resolution: ResolutionSpec::Custom {
+                min_edge: 16.0,
+                max_edge: 128.0,
+                grid_step: 64.0,
+                voxel_size: 32.0,
+            },
+            materials,
+            regions,
+            modifiers,
+            tags: vec!["terrain".into()],
+            collision: false,
+        };
+        spec.validate().expect("65km world with >256 regions/modifiers and 24 materials validates");
+        let plan = TerrainPlan::build(&spec, None);
+        assert_eq!((plan.grid.cols, plan.grid.rows), (32, 32));
+        assert_eq!(plan.total_partitions, 1024);
+    }
 }

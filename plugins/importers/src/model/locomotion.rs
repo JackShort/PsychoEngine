@@ -394,7 +394,7 @@ fn contacts(
     for (j, foot) in rig.feet.iter().enumerate() {
         if let Some(spans) = config.contacts.get(&foot.node) {
             ensure!(
-                spans.len() <= 256
+                spans.len() <= 4096
                     && spans
                         .iter()
                         .all(|&[a, b]| a >= 0. && a <= b && b <= length + 1e-4),

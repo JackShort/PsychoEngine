@@ -3,8 +3,8 @@
 //! of its own length, so feet land together whatever the mix.
 use super::*;
 
-pub const MAX_BLENDS: usize = 64;
-pub const MAX_CHILDREN: usize = 12;
+pub const MAX_BLENDS: usize = 512;
+pub const MAX_CHILDREN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

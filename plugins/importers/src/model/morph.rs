@@ -3,7 +3,7 @@
 use super::*;
 use world::visual::MORPH_LIMIT;
 
-pub(super) const MAX_SOURCE_DELTAS: usize = 12_000_000;
+pub(super) const MAX_SOURCE_DELTAS: usize = 134_217_728;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct RawDelta {

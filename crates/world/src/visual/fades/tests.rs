@@ -179,6 +179,9 @@ fn interruption_keeps_subframes_morphs_and_both_contacts() {
 fn smooth_interruption_replays_under_repeated_preemption_and_pressure() {
     let (rig, keys) = fixture();
     let mut p = contact_pose();
+    // Use a fade longer than MAX_PRIOR ticks so repeated preemption genuinely
+    // saturates and compacts the prior fade buffer before entries expire.
+    p.animation.as_mut().unwrap().fade = 0.75;
     let mut checkpoint = vec![];
     let mut expected = vec![];
     let step = |p: &mut Presentation, i: usize| {

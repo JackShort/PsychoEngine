@@ -17,7 +17,7 @@ use crate::render::{Renderer, planar::PlanarRenderer};
 use crate::{Game, JsResult, err, gpu::*};
 use interface::{
     Surface, Viewport,
-    draw::{Atlas, MAX_QUADS, Quad},
+    draw::{Atlas, DEFAULT_QUAD_CAPACITY, MAX_QUADS, Quad},
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -44,10 +44,11 @@ pub struct Overlay {
     view: w::TextureView,
     sampler: w::Sampler,
     quads: w::Buffer,
+    quads_capacity: usize,
     screen: w::Buffer,
-    /// Per-view `(quads, screen)` buffers lazily allocated only for multi-view/stereo
+    /// Per-view `(quads, capacity, screen)` buffers lazily allocated only for multi-view/stereo
     /// frames (`views.len() > 1`) so single-view builds pay zero extra memory.
-    view_buffers: Vec<(w::Buffer, w::Buffer)>,
+    view_buffers: Vec<(w::Buffer, usize, w::Buffer)>,
     diegetic: Option<interface::Diegetic>,
     viewport: Viewport,
     model: Value,
@@ -65,10 +66,27 @@ pub struct Overlay {
     pub elapsed: f64,
 }
 const DISPLAY_BYTES: usize = 32;
+fn max_quad_capacity(d: &w::Device) -> usize {
+    let quad_bytes = std::mem::size_of::<Quad>();
+    let by_storage = (d.limits().max_storage_buffer_binding_size as usize) / quad_bytes;
+    let by_buffer = (d.limits().max_buffer_size as usize) / quad_bytes;
+    MAX_QUADS.min(by_storage).min(by_buffer).max(1)
+}
+fn grow_quad_capacity(current: usize, needed: usize, max_cap: usize) -> usize {
+    let target = needed.min(max_cap);
+    let mut cap = current.max(DEFAULT_QUAD_CAPACITY.min(max_cap)).max(1);
+    while cap < target && cap < max_cap {
+        cap = cap.saturating_mul(2).min(max_cap);
+    }
+    cap.min(max_cap)
+}
 impl Overlay {
     pub(crate) fn memory(&self) -> usize {
-        let buffers = MAX_QUADS * std::mem::size_of::<Quad>() + DISPLAY_BYTES;
-        buffers * (1 + self.view_buffers.len()) + (self.texture.width() * self.texture.height() * 4) as usize
+        let mut buffers = self.quads_capacity * std::mem::size_of::<Quad>() + DISPLAY_BYTES;
+        for &(_, cap, _) in &self.view_buffers {
+            buffers += cap * std::mem::size_of::<Quad>() + DISPLAY_BYTES;
+        }
+        buffers + (self.texture.width() * self.texture.height() * 4) as usize
     }
     fn ui_pipeline(d: &w::Device, format: w::TextureFormat, panels: bool) -> w::RenderPipeline {
         let source = if panels {
@@ -146,11 +164,12 @@ impl Overlay {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
+        let quads_capacity = DEFAULT_QUAD_CAPACITY.min(max_quad_capacity(d));
         let quads = empty(
             d,
             "UI draw list",
             B::COPY_DST | B::STORAGE,
-            MAX_QUADS * std::mem::size_of::<Quad>(),
+            quads_capacity * std::mem::size_of::<Quad>(),
         );
         let screen = empty(d, "UI display", B::COPY_DST | B::UNIFORM, DISPLAY_BYTES);
         Ok(Box::new(Self {
@@ -167,6 +186,7 @@ impl Overlay {
             view,
             sampler,
             quads,
+            quads_capacity,
             screen,
             view_buffers: vec![],
             diegetic: None,
@@ -197,7 +217,7 @@ impl Overlay {
     /// Take the next frame's model, viewport and events.
     pub(crate) fn frame(&mut self, data: &str) -> JsResult<()> {
         let f: Frame = world::parse_json(data).map_err(err)?;
-        if !f.model.is_object() || f.events.len() + self.events.len() > 128 {
+        if !f.model.is_object() || f.events.len() + self.events.len() > 1024 {
             return Err(err("invalid UI frame"));
         }
         self.events.extend(f.events);
@@ -412,38 +432,69 @@ impl Overlay {
         if self.atlas.quads.is_empty() {
             return;
         }
+        let max_cap = max_quad_capacity(d);
+        let needed = self.atlas.quads.len().saturating_add(self.atlas.panels.len());
         while slot > self.view_buffers.len() {
+            let cap = grow_quad_capacity(0, needed, max_cap);
             let qb = empty(
                 d,
                 "UI view draw list",
                 B::COPY_DST | B::STORAGE,
-                MAX_QUADS * std::mem::size_of::<Quad>(),
+                cap * std::mem::size_of::<Quad>(),
             );
             let sb = empty(d, "UI view display", B::COPY_DST | B::UNIFORM, DISPLAY_BYTES);
-            self.view_buffers.push((qb, sb));
+            self.view_buffers.push((qb, cap, sb));
         }
+        let slot_cap = if slot == 0 {
+            if needed > self.quads_capacity && self.quads_capacity < max_cap {
+                let new_cap = grow_quad_capacity(self.quads_capacity, needed, max_cap);
+                self.quads = empty(
+                    d,
+                    "UI draw list",
+                    B::COPY_DST | B::STORAGE,
+                    new_cap * std::mem::size_of::<Quad>(),
+                );
+                self.quads_capacity = new_cap;
+                self.uploaded_draw_version = None;
+            }
+            self.quads_capacity
+        } else {
+            let entry = &mut self.view_buffers[slot - 1];
+            if needed > entry.1 && entry.1 < max_cap {
+                let new_cap = grow_quad_capacity(entry.1, needed, max_cap);
+                entry.0 = empty(
+                    d,
+                    "UI view draw list",
+                    B::COPY_DST | B::STORAGE,
+                    new_cap * std::mem::size_of::<Quad>(),
+                );
+                entry.1 = new_cap;
+            }
+            entry.1
+        };
         let (quads_buf, screen_buf) = if slot == 0 {
             (&self.quads, &self.screen)
         } else {
-            let (qb, sb) = &self.view_buffers[slot - 1];
+            let (qb, _, sb) = &self.view_buffers[slot - 1];
             (qb, sb)
         };
-        let draw_sig = (
-            self.atlas.draw_version,
-            self.atlas.quads.len(),
-            self.atlas.panels.len(),
-        );
+        let panel_count = self.atlas.panels.len().min(slot_cap);
+        let quad_count = self.atlas.quads.len().min(slot_cap.saturating_sub(panel_count));
+        if quad_count == 0 {
+            return;
+        }
+        let draw_sig = (self.atlas.draw_version, quad_count, panel_count);
         let need_quad_upload = slot != 0 || self.uploaded_draw_version != Some(draw_sig);
-        let pipeline = if self.atlas.panels.is_empty() {
+        let pipeline = if panel_count == 0 {
             &self.pipeline
         } else {
             if need_quad_upload {
-                let offset =
-                    (MAX_QUADS - self.atlas.panels.len()) * std::mem::size_of::<Quad>();
+                let offset = (slot_cap - panel_count) * std::mem::size_of::<Quad>();
+                let tail = self.atlas.panels.len() - panel_count;
                 q.write_buffer(
                     quads_buf,
                     offset as u64,
-                    bytemuck::cast_slice(&self.atlas.panels),
+                    bytemuck::cast_slice(&self.atlas.panels[tail..]),
                 );
             }
             let format = self.format;
@@ -452,12 +503,17 @@ impl Overlay {
                 .get_or_insert_with(|| Self::ui_pipeline(d, format, true))
         };
         if need_quad_upload {
-            q.write_buffer(quads_buf, 0, bytemuck::cast_slice(&self.atlas.quads));
+            q.write_buffer(
+                quads_buf,
+                0,
+                bytemuck::cast_slice(&self.atlas.quads[..quad_count]),
+            );
             if slot == 0 {
                 self.uploaded_draw_version = Some(draw_sig);
             }
         }
         let [w, h] = view_logical;
+        let panel_shift = (MAX_QUADS - slot_cap) as f32;
         let screen_data = [
             1. / w,
             1. / h,
@@ -465,7 +521,7 @@ impl Overlay {
             self.plane.is_some() as u32 as f32,
             depth_offset[0],
             depth_offset[1],
-            0.,
+            panel_shift,
             0.,
         ];
         let screen_bits = screen_data.map(f32::to_bits);
@@ -498,7 +554,7 @@ impl Overlay {
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &set, &[]);
-        pass.draw(0..6, 0..self.atlas.quads.len() as u32);
+        pass.draw(0..6, 0..quad_count as u32);
     }
     pub fn record(
         &mut self,
@@ -890,6 +946,25 @@ mod tests {
         assert_eq!(d.space, "xr");
         assert_eq!(d.segments, 8);
         assert!(d.validate().is_ok());
+    }
+    #[test]
+    fn dynamic_quad_buffer_grows_by_doubling_and_preserves_panel_tail_indices() {
+        assert_eq!(grow_quad_capacity(DEFAULT_QUAD_CAPACITY, 100, MAX_QUADS), DEFAULT_QUAD_CAPACITY);
+        assert_eq!(grow_quad_capacity(DEFAULT_QUAD_CAPACITY, 20_000, MAX_QUADS), 32_768);
+        assert_eq!(grow_quad_capacity(32_768, 70_000, MAX_QUADS), 131_072);
+        assert_eq!(grow_quad_capacity(131_072, 200_000, MAX_QUADS), MAX_QUADS);
+        // Hardware storage limit clamps cleanly.
+        assert_eq!(grow_quad_capacity(DEFAULT_QUAD_CAPACITY, 200_000, 65_536), 65_536);
+        // Verify shader formula `u32(-d.x.w - 2. - screen.panelShift)` lands on `cap - 1 - panel_idx`
+        // for every capacity from DEFAULT_QUAD_CAPACITY up to MAX_QUADS and every valid panel index.
+        for cap in [DEFAULT_QUAD_CAPACITY, 32_768, 65_536, 131_072, MAX_QUADS] {
+            let panel_shift = (MAX_QUADS - cap) as f32;
+            for panel_idx in [0usize, 1, 31, 63, interface::panel::MAX_PANELS - 1] {
+                let encoded_depth = -((MAX_QUADS + 1 - panel_idx) as f32);
+                let decoded = (-encoded_depth - 2.0 - panel_shift) as u32 as usize;
+                assert_eq!(decoded, cap - 1 - panel_idx, "cap={cap} panel={panel_idx}");
+            }
+        }
     }
 }
 }

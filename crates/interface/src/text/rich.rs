@@ -288,7 +288,9 @@ impl Fonts {
                 .ceil(),
             result.lines.iter().map(|l| l.height).sum::<f32>().ceil(),
         ];
-        if self.entries + self.rich_cache.len() >= 1024 || self.count + text.len() > 1024 * 1024 {
+        if self.entries + self.rich_cache.len() >= super::MAX_CACHE_ENTRIES
+            || self.count + text.len() > super::MAX_CACHE_BYTES
+        {
             self.cache.clear();
             self.rich_cache.clear();
             self.entries = 0;

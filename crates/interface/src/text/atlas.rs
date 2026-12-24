@@ -3,6 +3,10 @@
 use super::{Face, Result};
 use fontdue::{Font, Metrics};
 const MAGIC: &[u8] = b"UIRG0001";
+const MAX_GLYPHS: u16 = u16::MAX;
+const MAX_CODEPOINTS: u32 = 262_144;
+const MAX_MASK_EDGE: usize = 4096;
+const MAX_EM: u16 = 256;
 
 #[derive(Clone)]
 struct Glyph {
@@ -56,7 +60,7 @@ impl Raster {
         }
         let face =
             Face::from_slice(&bytes, 0).ok_or_else(|| format!("invalid font data {name}"))?;
-        if face.number_of_glyphs() > 32768 || face.units_per_em() <= 0 {
+        if face.number_of_glyphs() > MAX_GLYPHS || face.units_per_em() <= 0 {
             return Err("font exceeds glyph limit".into());
         }
         let font = Font::from_bytes(
@@ -89,7 +93,10 @@ impl Bitmap {
         let count = short(&mut bytes)?;
         let codes = word(&mut bytes)?;
         let size = word(&mut bytes)?;
-        if !(32..=192).contains(&em) || !(1..=32768).contains(&count) || codes > 131072 {
+        if !(32..=MAX_EM).contains(&em)
+            || !(1..=MAX_GLYPHS).contains(&count)
+            || codes > MAX_CODEPOINTS
+        {
             return Err("invalid font mask limits".into());
         }
         let shaping = take(&mut bytes, size as usize)?.to_vec();
@@ -113,7 +120,7 @@ impl Bitmap {
         for _ in 0..count {
             let origin = [short(&mut bytes)? as i16, short(&mut bytes)? as i16];
             let size = [short(&mut bytes)?, short(&mut bytes)?];
-            if size.iter().any(|n| *n > 1024) {
+            if size.iter().any(|n| usize::from(*n) > MAX_MASK_EDGE) {
                 return Err("oversize glyph".into());
             }
             glyphs.push(Glyph {
@@ -122,7 +129,7 @@ impl Bitmap {
                 offset,
             });
             offset += size[0] as usize * size[1] as usize;
-            if offset > 8 * 1024 * 1024 {
+            if offset > super::MAX_FONT_BYTES {
                 return Err("mask budget exceeded".into());
             }
         }
@@ -143,7 +150,7 @@ impl Bitmap {
         let Some(g) = self.glyphs.get(id as usize) else {
             return Metrics::default();
         };
-        if g.size.contains(&0) || !(0.01..=1024.).contains(&px) {
+        if g.size.contains(&0) || !(0.01..=MAX_MASK_EDGE as f32).contains(&px) {
             return Metrics::default();
         }
         let scale = px / self.em as f32;
@@ -159,7 +166,11 @@ impl Bitmap {
     }
     fn render(&self, id: u16, px: f32) -> (Metrics, Vec<u8>) {
         let m = self.metrics(id, px);
-        if m.width == 0 || m.height == 0 || m.width > 1024 || m.height > 1024 {
+        if m.width == 0
+            || m.height == 0
+            || m.width > MAX_MASK_EDGE
+            || m.height > MAX_MASK_EDGE
+        {
             return (Metrics::default(), vec![]);
         }
         let g = &self.glyphs[id as usize];
@@ -197,7 +208,7 @@ fn layout_tables(bytes: &[u8]) -> Result<Vec<u8>> {
     // bitmaps, names, hint programs, embedded SVG, colour layers or metadata.
     let head = bytes.get(..12).ok_or("truncated font")?;
     let fields = u16::from_be_bytes([head[4], head[5]]) as usize;
-    if fields > 512 {
+    if fields > 1024 {
         return Err("font table budget exceeded".into());
     }
     let mut keep = Vec::new();
@@ -253,7 +264,7 @@ fn layout_tables(bytes: &[u8]) -> Result<Vec<u8>> {
         while out.len() % 4 != 0 {
             out.push(0)
         }
-        if out.len() > 8 * 1024 * 1024 {
+        if out.len() > super::MAX_FONT_BYTES {
             return Err("layout tables too large".into());
         }
     }
@@ -261,8 +272,11 @@ fn layout_tables(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 #[cfg(feature = "compiler")]
 pub fn bake(bytes: &[u8], em: u16) -> Result<Vec<u8>> {
-    if bytes.len() > 8 * 1024 * 1024 || !(32..=192).contains(&em) {
-        return Err("expected at most 8 MiB and 32–192 pixels per em".into());
+    if bytes.len() > super::MAX_FONT_BYTES || !(32..=MAX_EM).contains(&em) {
+        return Err(format!(
+            "expected at most {} MiB and 32–{MAX_EM} pixels per em",
+            super::MAX_FONT_BYTES >> 20
+        ));
     }
     let layout = layout_tables(bytes)?;
     let (_, Raster::Native(font)) = Raster::load(bytes.to_vec(), "source")? else {
@@ -287,15 +301,18 @@ pub fn bake(bytes: &[u8], em: u16) -> Result<Vec<u8>> {
     let mut mask = Vec::new();
     for i in 0..font.glyph_count() {
         let m = font.metrics_indexed(i, em as f32);
-        if m.width > 1024
-            || m.height > 1024
+        if m.width > MAX_MASK_EDGE
+            || m.height > MAX_MASK_EDGE
             || i16::try_from(m.xmin).is_err()
             || i16::try_from(m.ymin).is_err()
         {
             return Err("oversize glyph".into());
         }
-        if mask.len() + m.width * m.height + out.len() + 8 > 8 * 1024 * 1024 {
-            return Err("glyph package exceeds 8 MiB. Reduce settings.pixelsPerEm".into());
+        if mask.len() + m.width * m.height + out.len() + 8 > super::MAX_FONT_BYTES {
+            return Err(format!(
+                "glyph package exceeds {} MiB. Reduce settings.pixelsPerEm",
+                super::MAX_FONT_BYTES >> 20
+            ));
         }
         for x in [
             m.xmin as u16,

@@ -17,16 +17,16 @@ pub use events::{ClipEvent, EventMode, Fired, MAX_CLIP_EVENTS, MAX_EVENT_CLIPS, 
 #[path = "graph/tests.rs"]
 pub(crate) mod tests;
 
-pub const MAX_GRAPHS: usize = 64;
-pub const MAX_STATES: usize = 64;
-pub const MAX_TRANSITIONS: usize = 256;
-pub const MAX_PARAMETERS: usize = 64;
-pub const MAX_CONDITIONS: usize = 8;
-/// Interrupted transitions keep fading out. A fifth interruption drops the
+pub const MAX_GRAPHS: usize = 512;
+pub const MAX_STATES: usize = 512;
+pub const MAX_TRANSITIONS: usize = 4096;
+pub const MAX_PARAMETERS: usize = 512;
+pub const MAX_CONDITIONS: usize = 64;
+/// Interrupted transitions keep fading out. Exceeding this drops the
 /// oldest source, which by then usually carries the least weight.
-pub const MAX_FADES: usize = 4;
+pub const MAX_FADES: usize = 16;
 /// Clips blended into one base pose, after the smallest shares are dropped.
-pub const MAX_SAMPLES: usize = 16;
+pub const MAX_SAMPLES: usize = 128;
 /// Matches the clip name bound of a dynamic presentation.
 const MAX_CLIP_NAME: usize = 160;
 const ANY: &str = "*";

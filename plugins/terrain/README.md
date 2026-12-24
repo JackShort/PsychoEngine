@@ -10,7 +10,7 @@ Agent-native **Partitioned 3D Mesh Terrain** authoring plugin for PsychoEngine. 
 - `terrain.plan` — Validate a `TerrainSpec`, partition grid, volumetric vs. projected chunk split, and BLAKE3 prefix cache reuse.
 - `terrain.build` — Evaluate landforms, GPU/CPU erosion, self-solving constraints (`pad`, `road`, `river`, `lake`), 3D SDF volumetrics (`cave`, `arch`, `overhang`, `boolean`, `noise3d`), and `weights`/`paint`, then cook watertight `VMD1` partitions + colliders + triplanar materials.
 - `terrain.inspect` — Inspect constraint telemetry, automated gameplay audits (pad flatness/flooding, road grade compliance, river monotonicity, cave headroom, 3D sightlines, elevation profiles), and render annotated 2×2 composite or single-channel topographic PNGs (`topo: true`).
-- `terrain.sample3d` — Query up to 256 `[x, z]` columns for elevation, normal, slope, curvature, physical masks, dominant material, `roadMask`, semantic `regions`, and multi-level 3D `hits`.
+- `terrain.sample3d` — Query up to 4096 `[x, z]` columns for elevation, normal, slope, curvature, physical masks, dominant material, `roadMask`, semantic `regions`, and multi-level 3D `hits`.
 - `terrain.remove` — Remove an authored terrain document and all of its cooked partition entities, assets, and material instances.
 
 ## Quick Example (CLI / Psychoscript)

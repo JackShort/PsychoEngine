@@ -4,7 +4,7 @@
 @vertex fn surfaceVertex(@builtin(vertex_index) i:u32,@builtin(instance_index) k:u32)->Vary{
     let d=draws[k];
     if(d.x.w > -1.5){return screenVertex(i,k);}
-    let record=draws[u32(-d.x.w-2.)];
+    let record=draws[u32(-d.x.w-2.-screen.panelShift)];
     let p=array<vec2f,6>(vec2f(0,0),vec2f(0,1),vec2f(1,0),vec2f(1,0),vec2f(0,1),vec2f(1,1))[i];
     let local=vec3f(d.rect.xy+d.rect.zw*p,1);
     let xy=vec2f(dot(local,d.x.xyz),dot(local,d.y.xyz));
@@ -14,7 +14,7 @@
 @fragment fn surfaceFragment(p:Vary)->@location(0) vec4f{
     let d=draws[p.id];
     if(d.x.w > -1.5){return screenFragment(p);}
-    let record=draws[u32(-d.x.w-2.)];
+    let record=draws[u32(-d.x.w-2.-screen.panelShift)];
     let visible=p.logical-d.clip.xy;
     if(any(visible<vec2f(0))||any(visible>=d.clip.zw)){discard;}
     let clip=record.rect*p.logical.x+record.x*p.logical.y+record.y;

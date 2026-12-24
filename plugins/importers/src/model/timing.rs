@@ -105,7 +105,9 @@ impl Source {
             let steps = (clip.length * opt.fps as f32).ceil().max(1.) as usize;
             total += steps + 1;
             ensure!(
-                steps <= 4096 && total <= 65536 && total * self.rig.nodes.len() <= 16_000_000,
+                steps < world::visual::MAX_MOTION_ROOT_SAMPLES_PER_CLIP
+                    && total <= world::visual::MAX_MOTION_ROOT_SAMPLES
+                    && total.saturating_mul(self.rig.nodes.len()) <= 256_000_000,
                 "root motion sample budget exceeded. Select fewer clips or lower rootMotion.fps"
             );
             let mut anchor = Vec3::ZERO;

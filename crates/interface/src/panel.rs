@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
 pub const DIEGETIC_ID: &str = "__diegetic";
-pub const MAX_PANELS: usize = 32;
-pub const MAX_CURVE_SEGMENTS: u8 = 16;
+pub const MAX_PANELS: usize = 256;
+pub const MAX_CURVE_SEGMENTS: u8 = 64;
 
 fn default_space() -> String {
     "world".into()
@@ -42,7 +42,7 @@ pub struct Diegetic {
     /// Concave cylinder curvature radius in metres (`0` = flat planar panel).
     #[serde(default)]
     pub curvature_radius: f32,
-    /// Horizontal chord strips for curved projection (`1` = planar, `2..=16` = curved).
+    /// Horizontal chord strips for curved projection (`1` = planar, `2..=64` = curved).
     #[serde(default = "default_segments")]
     pub segments: u8,
     /// `"always"` (default for VR pause/menu panels) or `"scene"`.
@@ -98,13 +98,13 @@ impl Diegetic {
         }
         if !self.width.is_finite()
             || !self.height.is_finite()
-            || !(0.05..=50.0).contains(&self.width)
-            || !(0.05..=50.0).contains(&self.height)
+            || !(0.01..=500.0).contains(&self.width)
+            || !(0.01..=500.0).contains(&self.height)
         {
-            return Err("diegetic width and height must be in 0.05..=50 m".into());
+            return Err("diegetic width and height must be in 0.01..=500 m".into());
         }
-        if !self.curvature_radius.is_finite() || self.curvature_radius < 0.0 || self.curvature_radius > 100.0 {
-            return Err("diegetic.curvatureRadius must be in 0..=100 m".into());
+        if !self.curvature_radius.is_finite() || self.curvature_radius < 0.0 || self.curvature_radius > 1000.0 {
+            return Err("diegetic.curvatureRadius must be in 0..=1000 m".into());
         }
         if self.segments > MAX_CURVE_SEGMENTS {
             return Err(format!("diegetic.segments must be at most {MAX_CURVE_SEGMENTS}"));
@@ -112,8 +112,8 @@ impl Diegetic {
         if !matches!(self.depth.as_str(), "always" | "scene") {
             return Err("diegetic.depth must be always or scene".into());
         }
-        if !self.floor_offset.is_finite() || !(-10.0..=10.0).contains(&self.floor_offset) {
-            return Err("diegetic.floorOffset must be finite within ±10 m".into());
+        if !self.floor_offset.is_finite() || !(-100.0..=100.0).contains(&self.floor_offset) {
+            return Err("diegetic.floorOffset must be finite within ±100 m".into());
         }
         Ok(())
     }
@@ -451,7 +451,7 @@ impl Panel {
         matrix: Option<[f32; 16]>,
     ) -> Result<Self> {
         if index >= MAX_PANELS {
-            return Err("a view supports up to 32 world surfaces".into());
+            return Err(format!("a view supports up to {MAX_PANELS} world surfaces"));
         }
         let spec: SurfaceSpec = serde_json::from_value(props["surface"].clone())
             .map_err(|e| format!("surface expects origin, right and down vectors: {e}"))?;

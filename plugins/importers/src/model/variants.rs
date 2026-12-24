@@ -74,7 +74,7 @@ pub struct Variants {
 impl Variants {
     pub fn scene(doc: &gltf::Document, scene: gltf::Scene<'_>, settings: &Value) -> Result<Self> {
         ensure!(
-            doc.nodes().len() <= MAX_NODES && doc.meshes().len() <= 4096,
+            doc.nodes().len() <= MAX_NODES && doc.meshes().len() <= MAX_NODES,
             "model metadata budget exceeded"
         );
         let mut transforms = BTreeMap::new();

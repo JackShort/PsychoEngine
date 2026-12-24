@@ -24,18 +24,24 @@ fn angle_from_dot(dot: f32) -> f32 {
     glam::Vec2::new(c, (1. - c * c).max(0.).sqrt()).to_angle()
 }
 
-pub const MAX_NODES: usize = 4096;
-pub const MAX_PALETTE: usize = 131_072;
+pub const MAX_NODES: usize = 65_536;
+/// Maximum total joint or node palette entries across placed instances.
+/// Bounded to `0x000f_ffff` (1,048,575) so the 1-based joint palette base
+/// packed into the lower 20 bits of `Object.meta[1]` (`JOINT_MASK`) never
+/// overflows.
+pub const MAX_PALETTE: usize = 1_048_575;
+/// Maximum animation clips carried by one rig.
+pub const MAX_CLIPS: usize = 4096;
 /// Animation keys of one scene in a build that a browser can open.
-pub const MAX_KEYS: usize = 1_000_000;
+pub const MAX_KEYS: usize = 16_777_216;
 /// The same for a desktop-only build (`game.budgets.target = "native"`). Keys
-/// stay in main memory at 20 bytes each, so this is 320 MiB.
-pub const NATIVE_MAX_KEYS: usize = 16_777_216;
+/// stay in main memory at 20 bytes each (~1.25 GiB at the ceiling).
+pub const NATIVE_MAX_KEYS: usize = 67_108_864;
 pub const fn max_keys(native: bool) -> usize {
     if native { NATIVE_MAX_KEYS } else { MAX_KEYS }
 }
-pub const MAX_MORPH_TARGETS: usize = 256;
-pub const MAX_MORPH_ROWS: usize = 131_072;
+pub const MAX_MORPH_TARGETS: usize = 2048;
+pub const MAX_MORPH_ROWS: usize = 1_048_576;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MorphTarget {

@@ -9,7 +9,7 @@ struct Draw {
 @group(0) @binding(2) var linearClamp: sampler;
 struct Display {
     inverseSize: vec2f, srgb: f32, planar: f32,
-    sceneDepthOffset: vec2f, padding: vec2f,
+    sceneDepthOffset: vec2f, panelShift: f32, padding: f32,
 }
 @group(0) @binding(3) var<uniform> screen: Display;
 @group(0) @binding(4) var depthBuffer: texture_depth_2d;

@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 
 /// Minimum and maximum per-axis grid cell counts for a single spatial partition.
 const MIN_PARTITION_CELLS: usize = 8;
-const MAX_PARTITION_CELLS: usize = 96;
+pub const MAX_PARTITION_CELLS: usize = 256;
 
 /// Target triangle ceiling for each partition's static `Shape::Mesh` collider.
-pub const MAX_COLLISION_TRIANGLES_PER_PARTITION: usize = 4096;
+pub const MAX_COLLISION_TRIANGLES_PER_PARTITION: usize = 65_536;
 
 /// Cooked visual (`VIZ3`) and collision (`Shape::Mesh`) payload for one spatial partition.
 #[derive(Debug)]
@@ -663,13 +663,52 @@ fn build_collision_mesh(
                 best = candidate;
             }
         }
+        if best.len() > target_indices {
+            let no_locks = vec![false; raw_local_pos.len()];
+            let candidate = meshopt::simplify_with_attributes_and_locks(
+                &best,
+                pos_adapter,
+                &empty_attrs,
+                &empty_weights,
+                0,
+                &no_locks,
+                target_indices,
+                1.0,
+                SimplifyOptions::None,
+                None,
+            );
+            if !candidate.is_empty() && candidate.len() % 3 == 0 {
+                best = candidate;
+            }
+        }
         best
     };
 
     fix_collinear_xz_triangles(raw_local_pos, &mut col_indices);
 
     col_indices = meshopt::optimize_vertex_cache(&col_indices, raw_local_pos.len());
-    let compacted_pos = meshopt::optimize_vertex_fetch(&mut col_indices, raw_local_pos);
+    let mut compacted_pos = meshopt::optimize_vertex_fetch(&mut col_indices, raw_local_pos);
+    if compacted_pos.len() > world::physics::MAX_MESH_VERTICES {
+        // Fallback simplification if an extreme grid exceeded u16 vertex capacity.
+        let safe_target = ((world::physics::MAX_MESH_VERTICES / 2) * 3).min(col_indices.len());
+        let no_locks = vec![false; raw_local_pos.len()];
+        let candidate = meshopt::simplify_with_attributes_and_locks(
+            raw_indices,
+            pos_adapter,
+            &empty_attrs,
+            &empty_weights,
+            0,
+            &no_locks,
+            safe_target,
+            1.0,
+            SimplifyOptions::None,
+            None,
+        );
+        if !candidate.is_empty() && candidate.len() % 3 == 0 {
+            col_indices = meshopt::optimize_vertex_cache(&candidate, raw_local_pos.len());
+            compacted_pos = meshopt::optimize_vertex_fetch(&mut col_indices, raw_local_pos);
+        }
+    }
 
     // Filter out any degenerate triangles and guarantee outward (+Y) winding.
     let mut valid_tris: Vec<[u32; 3]> = Vec::with_capacity(col_indices.len() / 3);
@@ -945,7 +984,7 @@ mod tests {
             assert_eq!(na, nb);
         }
 
-        // Even at Final resolution (raw 18,432 tris on full partition), collision stays <= 4096 tris.
+        // Even at Final resolution (raw 66,978 tris on full partition), collision stays <= MAX_COLLISION_TRIANGLES_PER_PARTITION.
         for part in &parts {
             assert!(part.collision_triangles.len() <= MAX_COLLISION_TRIANGLES_PER_PARTITION);
             let body = Body {
@@ -1139,5 +1178,153 @@ mod tests {
             part.slot_indices
         );
         assert!(part.slot_indices.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn partition_supports_more_than_96_cells_and_more_than_4096_collision_triangles() {
+        // 128 x 128 cells (> legacy 96 cap) with rugged relief preserves > 4096 collision triangles.
+        let spec_128: TerrainSpec = serde_json::from_value(json!({
+            "id": "dense_128",
+            "seed": 11,
+            "bounds": { "min": [0, 0], "max": [128, 128], "minY": -32, "maxY": 160 },
+            "partitionSize": 128,
+            "resolution": { "minEdge": 1.0, "maxEdge": 1.0, "gridStep": 1.0, "voxelSize": 1.0 },
+            "modifiers": [
+                { "kind": "landform", "primitive": "ridged", "amplitude": 45, "wavelength": 28, "octaves": 5 }
+            ]
+        }))
+        .unwrap();
+        let grid_128 = PartitionGrid::from_spec(&spec_128);
+        let field_128 = TerrainField::evaluate_base(&spec_128).unwrap();
+        let part_128 = build_partition(
+            &spec_128,
+            &grid_128,
+            &field_128,
+            PartitionCoord { x: 0, z: 0 },
+            None,
+            test_encode_color,
+        )
+        .unwrap();
+        assert_eq!(part_128.raw_triangle_count, 128 * 128 * 2);
+        assert!(
+            part_128.collision_triangles.len() > 4096,
+            "expected > 4096 collision tris on 128x128 partition, got {}",
+            part_128.collision_triangles.len()
+        );
+        assert!(part_128.collision_triangles.len() <= MAX_COLLISION_TRIANGLES_PER_PARTITION);
+        Body {
+            kind: BodyKind::Static,
+            shape: Shape::Mesh {
+                vertices: part_128.collision_vertices.clone(),
+                triangles: part_128.collision_triangles.clone(),
+            },
+            surfaces: part_128.collision_surfaces.clone(),
+            triangle_surfaces: part_128.collision_triangle_surfaces.clone(),
+            ..Default::default()
+        }
+        .validate()
+        .expect("128x128 high-density collision mesh must validate");
+
+        // Full 256 x 256 cells (257*257 = 66,049 > u16::MAX visual vertices) uses u32 visual
+        // indices cleanly while simplifying its u16 collision mesh safely under physics limits.
+        let spec_256: TerrainSpec = serde_json::from_value(json!({
+            "id": "dense_256",
+            "seed": 13,
+            "bounds": { "min": [0, 0], "max": [256, 256], "minY": -32, "maxY": 160 },
+            "partitionSize": 256,
+            "resolution": { "minEdge": 1.0, "maxEdge": 1.0, "gridStep": 2.0, "voxelSize": 2.0 },
+            "modifiers": [
+                { "kind": "landform", "primitive": "ridged", "amplitude": 50, "wavelength": 40, "octaves": 4 }
+            ]
+        }))
+        .unwrap();
+        let grid_256 = PartitionGrid::from_spec(&spec_256);
+        let field_256 = TerrainField::evaluate_base(&spec_256).unwrap();
+        let part_256 = build_partition(
+            &spec_256,
+            &grid_256,
+            &field_256,
+            PartitionCoord { x: 0, z: 0 },
+            None,
+            test_encode_color,
+        )
+        .unwrap();
+        assert_eq!(part_256.raw_triangle_count, MAX_PARTITION_CELLS * MAX_PARTITION_CELLS * 2);
+        assert_eq!(
+            part_256.vertex_count,
+            (MAX_PARTITION_CELLS + 1) * (MAX_PARTITION_CELLS + 1)
+        );
+        assert!(part_256.vertex_count > usize::from(u16::MAX));
+        assert!(part_256.collision_vertices.len() <= world::physics::MAX_MESH_VERTICES);
+        assert!(part_256.collision_triangles.len() <= MAX_COLLISION_TRIANGLES_PER_PARTITION);
+        assert!(part_256.collision_triangles.len() > 4096);
+        Body {
+            kind: BodyKind::Static,
+            shape: Shape::Mesh {
+                vertices: part_256.collision_vertices.clone(),
+                triangles: part_256.collision_triangles.clone(),
+            },
+            surfaces: part_256.collision_surfaces.clone(),
+            triangle_surfaces: part_256.collision_triangle_surfaces.clone(),
+            ..Default::default()
+        }
+        .validate()
+        .expect("256x256 partition collision mesh must validate");
+    }
+
+    #[test]
+    fn palette_with_24_materials_selects_top_four_slots_cleanly() {
+        let mats: Vec<serde_json::Value> = (0..24)
+            .map(|i| {
+                json!({
+                    "id": format!("layer_{i:02}"),
+                    "color": format!("#{:02x}{:02x}{:02x}", (i * 10 + 20) % 256, (i * 7 + 50) % 256, (i * 5 + 80) % 256)
+                })
+            })
+            .collect();
+        let spec: TerrainSpec = serde_json::from_value(json!({
+            "id": "rich_24_mats",
+            "bounds": { "min": [0, 0], "max": [64, 64] },
+            "partitionSize": 64,
+            "resolution": "draft",
+            "materials": mats,
+            "modifiers": [
+                { "kind": "landform", "primitive": "flat", "offsetY": 25.0 },
+                {
+                    "kind": "weights",
+                    "rules": [
+                        { "material": "layer_21", "minElevation": 10.0, "strength": 0.95 },
+                        { "material": "layer_23", "minElevation": 20.0, "strength": 0.6 }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        spec.validate().expect("24-material palette validates");
+        let grid = PartitionGrid::from_spec(&spec);
+        let field = TerrainField::evaluate_base(&spec).unwrap();
+        let part = build_partition(
+            &spec,
+            &grid,
+            &field,
+            PartitionCoord { x: 0, z: 0 },
+            None,
+            test_encode_color,
+        )
+        .unwrap();
+        assert!(
+            part.slot_indices.contains(&21) && part.slot_indices.contains(&23),
+            "expected high-index dominant layers 21 and 23 in slot_indices: {:?}",
+            part.slot_indices
+        );
+        let mut project = world::fixtures::example();
+        let mat_id = crate::material::ensure_partition_material_instance(
+            &mut project,
+            &spec.id,
+            &spec,
+            part.slot_indices,
+        )
+        .expect("material instance for 24-material palette succeeds");
+        assert!(world::valid_id(&mat_id));
     }
 }

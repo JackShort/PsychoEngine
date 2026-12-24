@@ -2,6 +2,14 @@
 use super::{Color, Fields, Map, Result, Viewport};
 use serde::{Deserialize, Serialize};
 pub const PROPERTIES: &str = "display visibility position top right bottom left inset width min-width max-width height min-height max-height aspect-ratio padding margin padding-left padding-right padding-top padding-bottom margin-left margin-right margin-top margin-bottom gap row-gap column-gap flex-direction flex-wrap flex flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self grid-template-columns grid-template-rows grid-column grid-row overflow pointer-events z-index background background-color color border border-radius border-width border-color opacity font-size font-family font-weight line-height letter-spacing text-align white-space direction text-transform text-shadow transform transform-origin transition animation";
+pub const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RULES: usize = 16_384;
+pub const MAX_ANIMATIONS: usize = 1024;
+const MAX_KEYFRAMES: usize = 256;
+const MAX_MEDIA_DEPTH: usize = 16;
+const MAX_SELECTOR_PARTS: usize = 32;
+const MAX_DECL_VALUE_LEN: usize = 16_384;
+const MAX_VAR_EXPANSION_LEN: usize = 32_768;
 pub fn property(name: &str) -> bool {
     name.starts_with("--") || PROPERTIES.split_whitespace().any(|p| p == name)
 }
@@ -229,7 +237,7 @@ pub fn declarations(text: &str, mut line: usize) -> Result<Fields> {
         if !identifier(key)
             || !property(key)
             || val.is_empty()
-            || val.len() > 2048
+            || val.len() > MAX_DECL_VALUE_LEN
             || val.contains(['{', '}', '!'])
             || val.contains("url(")
         {
@@ -244,15 +252,15 @@ pub fn declarations(text: &str, mut line: usize) -> Result<Fields> {
 }
 impl Sheet {
     pub fn parse(text: &str) -> Result<Self> {
-        if text.len() > 64 * 1024 {
-            return Err("ui/game.css exceeds 64 KiB".into());
+        if text.len() > MAX_CSS_BYTES {
+            return Err("ui/game.css exceeds 4 MiB".into());
         }
         let mut sheet = Self::default();
         let text = uncomment(text)?;
         sheet
             .parse_at(&text, 1, 0., 1e6, None, [None; 2], 0)
             .map_err(|e| format!("ui/game.css {e}"))?;
-        if sheet.rules.len() > 512 || sheet.frames.len() > 64 {
+        if sheet.rules.len() > MAX_RULES || sheet.frames.len() > MAX_ANIMATIONS {
             return Err("excessive rules or animations".into());
         }
         sheet.rules.sort_by_key(|r| r.priority);
@@ -284,8 +292,8 @@ impl Sheet {
         prefers: [Option<bool>; 2],
         depth: usize,
     ) -> Result<()> {
-        if depth > 3 {
-            return Err("media nesting exceeds three levels".into());
+        if depth > MAX_MEDIA_DEPTH {
+            return Err(format!("media nesting exceeds {MAX_MEDIA_DEPTH} levels"));
         }
         for (header, src, line, first) in blocks(text, base)? {
             if let Some(s) = header.strip_prefix("@media") {
@@ -350,7 +358,7 @@ impl Sheet {
                     frames.push((part, declarations(field, begin)?));
                 }
                 frames.sort_by(|a, b| a.0.total_cmp(&b.0));
-                if frames.len() < 2 || frames.len() > 64 || !identifier(s.trim()) {
+                if frames.len() < 2 || frames.len() > MAX_KEYFRAMES || !identifier(s.trim()) {
                     return Err(format!("line {line} invalid animation"));
                 }
                 self.frames.insert(s.trim().into(), frames);
@@ -359,7 +367,7 @@ impl Sheet {
                 for raw in header.split(',') {
                     let selector = raw.split_whitespace().map(String::from).collect::<Vec<_>>();
                     if selector.is_empty()
-                        || selector.len() > 8
+                        || selector.len() > MAX_SELECTOR_PARTS
                         || !raw.chars().all(|c| {
                             c.is_ascii_alphanumeric() || c.is_whitespace() || "#.-_:*".contains(c)
                         })
@@ -486,7 +494,7 @@ impl Sheet {
                 if k.starts_with("--") {
                     continue;
                 }
-                for _ in 0..12 {
+                for _ in 0..32 {
                     let Some(i) = v.find("var(") else { break };
                     let end = i + 4 + v[i + 4..].find(')').ok_or("unterminated var")?;
                     let key = &v[i + 4..end];
@@ -500,7 +508,7 @@ impl Sheet {
                         .ok_or_else(|| format!("unbound CSS variable {key}"))?
                         .to_string();
                     v.replace_range(i..=end, &content);
-                    if v.len() > 4096 {
+                    if v.len() > MAX_VAR_EXPANSION_LEN {
                         return Err("CSS expansion limit".into());
                     }
                 }

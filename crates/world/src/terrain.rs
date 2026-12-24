@@ -140,8 +140,8 @@ impl Terrain{
     if self.legacy()&&(!self.paths.is_empty()||!self.brushes.is_empty()||self.field.is_some()||self.elevation!=0.||self.water!=Water::River){
         return Err("Use flat, hills or island to edit elevation, paths and water".into())
     }
-    if self.paths.iter().map(|p|p.points.len()).sum::<usize>()>256||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
-        return Err("Paths require at least two points, width 0.48–64 m and at most 256 total points".into())
+    if self.paths.iter().map(|p|p.points.len()).sum::<usize>()>4096||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
+        return Err("Paths require at least two points, width 0.48–64 m and at most 4096 total points".into())
     }
     if self.brushes.len()>128||self.brushes.iter().any(|b|!point(&b.center)||!(0.5..=256.).contains(&b.radius)||!(0.0..=0.99).contains(&b.core)||!(b.add.abs()<=40.)||b.level.is_some_and(|y|!(y.abs()<=40.))){
         return Err("At most 128 terrain brushes, radius 0.5–256 m, core fraction 0–0.99 and height ±40 m".into())

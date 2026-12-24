@@ -24,7 +24,8 @@ pub const TERRAIN_MASTER_ID: &str = "terrain_triplanar";
 
 const INSTANCE_PREFIX: &str = "terrain_mat_";
 /// Maximum `terrain_id` length before shortening so `terrain_mat_{id}_{s0}_{s1}_{s2}_{s3}`
-/// always stays within `world::valid_id`'s 96-character limit (12 prefix + 72 id + 12 suffix).
+/// always stays within `world::valid_id`'s 96-character limit even for 2-digit slot
+/// indices up to `MAX_MATERIALS - 1` (`63`): 12 prefix + 72 id + 12 suffix (`_63_62_61_60`) = 96.
 const MAX_VERBATIM_TERRAIN_ID_LEN: usize = 72;
 
 const TERRAIN_TRIPLANAR_SURFACE_WGSL: &str = r#"var o = oe_surface(p);
@@ -522,7 +523,7 @@ pub fn ensure_partition_material_instance(
         let (surf_id, tex_flag) = resolve_surface_binding(project, mat);
         params.insert(format!("slot{i}"), ParamValue::Text(surf_id));
 
-        scales[i] = (1.0 / mat.triplanar_meters.clamp(0.1, 256.0)).clamp(0.001, 16.0);
+        scales[i] = (1.0 / mat.triplanar_meters.clamp(0.1, 1000.0)).clamp(0.001, 16.0);
         roughness[i] = mat.roughness.clamp(0.0, 1.0);
         metallic[i] = mat.metallic.clamp(0.0, 1.0);
         contrast[i] = mat.height_contrast.clamp(0.0, 1.0);
@@ -820,19 +821,19 @@ mod tests {
         let expected_c0 = world::visual::parse_hex_color(&spec.materials[0].color).unwrap();
         assert_eq!(inst.params["color0"], ParamValue::Vec3(expected_c0));
 
-        // Verify packed parameter buffer layout carries surface slot indices & unbound sentinel 248.
+        // Verify packed parameter buffer layout carries surface slot indices & unbound sentinel 2016.
         let layout = layout_params(&project.materials[TERRAIN_MASTER_ID].params);
         let resolved = resolve(&project, &id_a).expect("instance resolves");
         let packed = pack_instance_params(&layout, &resolved.params, |id| match id {
             "rock_tex" => 11,
-            _ => 248,
+            _ => 2016,
         });
         assert_eq!(packed.len(), layout.vec4_count as usize);
         let slot_row = packed[layout.vec4_count as usize - 1];
-        assert_eq!(slot_row[0].to_bits(), 248);
+        assert_eq!(slot_row[0].to_bits(), 2016);
         assert_eq!(slot_row[1].to_bits(), 11);
-        assert_eq!(slot_row[2].to_bits(), 248);
-        assert_eq!(slot_row[3].to_bits(), 248);
+        assert_eq!(slot_row[2].to_bits(), 2016);
+        assert_eq!(slot_row[3].to_bits(), 2016);
 
         // Non-destructive spec edit updates the existing instance in place.
         spec.materials[0].color = "#336622".to_string();
@@ -896,5 +897,54 @@ mod tests {
         assert!(err.to_string().contains("out of bounds"));
         assert!(!project.materials.contains_key(TERRAIN_MASTER_ID));
         assert!(project.material_instances.is_empty());
+    }
+
+    #[test]
+    fn high_palette_indices_stay_within_valid_id_limit_for_max_length_ids() {
+        let mut project = world::fixtures::example();
+        let mats: Vec<serde_json::Value> = (0..crate::schema::MAX_MATERIALS)
+            .map(|i| {
+                json!({
+                    "id": format!("mat_{i:02}"),
+                    "color": format!("#{:02x}{:02x}{:02x}", (i * 4) % 256, (i * 7 + 40) % 256, (i * 11 + 80) % 256),
+                    "triplanarMeters": if i == 63 { 1000.0 } else { 4.0 }
+                })
+            })
+            .collect();
+
+        // Exact 72-char verbatim terrain ID + worst-case 2-digit slots [60, 61, 62, 63] == 96 chars.
+        let exact_72 = format!("t_{}", "x".repeat(70));
+        assert_eq!(exact_72.len(), MAX_VERBATIM_TERRAIN_ID_LEN);
+        let spec_72: TerrainSpec = serde_json::from_value(json!({
+            "id": exact_72,
+            "bounds": { "min": [-64, -64], "max": [64, 64] },
+            "materials": mats
+        }))
+        .expect("64-material spec parses");
+        spec_72.validate().expect("64-material spec validates");
+
+        let id_72 = ensure_partition_material_instance(&mut project, &exact_72, &spec_72, [60, 61, 62, 63])
+            .expect("72-char terrain id with 2-digit slots creates valid instance");
+        assert_eq!(id_72.len(), 96);
+        assert!(world::valid_id(&id_72));
+
+        // 90-char terrain ID triggers hashed shortening and still stays <= 96 chars with [60, 61, 62, 63].
+        let long_90 = format!("t_{}", "y".repeat(88));
+        assert_eq!(long_90.len(), 90);
+        let spec_90 = TerrainSpec {
+            id: long_90.clone(),
+            ..spec_72
+        };
+        let id_90 = ensure_partition_material_instance(&mut project, &long_90, &spec_90, [60, 61, 62, 63])
+            .expect("90-char terrain id with 2-digit slots creates valid instance");
+        assert!(id_90.len() <= 96);
+        assert!(world::valid_id(&id_90));
+
+        remove_terrain_materials(&mut project, &exact_72);
+        assert!(!project.material_instances.contains_key(&id_72));
+        assert!(project.material_instances.contains_key(&id_90));
+        remove_terrain_materials(&mut project, &long_90);
+        assert!(project.material_instances.is_empty());
+        assert!(!project.materials.contains_key(TERRAIN_MASTER_ID));
     }
 }

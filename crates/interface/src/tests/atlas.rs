@@ -100,16 +100,17 @@ fn gutters_fragmentation_and_invalid_inputs_are_checked_before_drawing() {
     assert!(draw::image_edge([[2048, 1]].into_iter(), draw::MAX_EDGE).unwrap() > draw::EDGE);
     assert!(draw::image_edge([[1024, 2048]; 3].into_iter(), draw::MAX_EDGE).unwrap() >= 3 * 1026);
     assert!(draw::image_edge([[2048, 2048]; 4].into_iter(), draw::MAX_EDGE).is_err());
-    assert!(packet(2049, 1).is_err());
+    assert!(packet(4094, 1).is_ok());
+    assert!(packet(4097, 1).is_err());
     assert!(packet(0, 1).is_err());
     assert!(
-        matches!(package::Package::open(&vec![0;256*1024*1024+1]),Err(e) if e.contains("256 MiB"))
+        matches!(package::Package::open(&vec![0;package::NATIVE_MAX_PACKAGE_BYTES+1]),Err(e) if e.contains("512 MiB"))
     );
 }
 
 #[test]
 fn a_desktop_game_can_carry_more_images_than_a_browser_game() {
-    let names = (0..12).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let names = (0..36).map(|i| format!("p{i}")).collect::<Vec<_>>();
     let source = json!({"jsx":"function view(){return <screen/>}","css":"",
         "images":names.iter().map(|n| (n.clone(), json!(n))).collect::<serde_json::Map<_, _>>()});
     let build = |native| {
@@ -118,10 +119,11 @@ fn a_desktop_game_can_carry_more_images_than_a_browser_game() {
         })
     };
     let error = build(false).unwrap_err();
-    assert!(error.contains("32 MiB") && error.contains("game.budgets.target"), "{error}");
+    assert!(error.contains("128 MiB") && error.contains("game.budgets.target"), "{error}");
     let opened = package::Package::open(&build(true).unwrap()).unwrap();
-    assert_eq!(opened.images.len(), 12);
+    assert_eq!(opened.images.len(), 36);
     assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::NATIVE_MAX_EDGE).is_ok());
+    assert!(draw::image_edge([[4096, 4096]; 4].into_iter(), draw::NATIVE_MAX_EDGE).is_ok());
     assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::MAX_EDGE).is_err());
 }
 

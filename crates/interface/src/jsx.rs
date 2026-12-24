@@ -9,7 +9,8 @@ pub(crate) const FILE: &str = "ui/game.jsx";
 /// so this keeps a runaway file from overflowing the stack. The size of a file
 /// and the number of its elements have no limit of their own. The compiled
 /// code counts towards the size of the package.
-const DEPTH: usize = 32;
+pub const MAX_DEPTH: usize = 128;
+const DEPTH: usize = MAX_DEPTH;
 pub fn transform(src: &str) -> Result<Program> {
     let mut p = Parser {
         s: src.as_bytes(),
@@ -103,7 +104,7 @@ impl Parser<'_> {
         self.err("unterminated string")
     }
     fn code(&mut self, end: bool, depth: usize) -> Result<()> {
-        if depth > 56 {
+        if depth > DEPTH * 2 {
             return self.err("JSX nesting limit");
         }
         let mut start = self.i;
@@ -181,7 +182,7 @@ impl Parser<'_> {
     }
     fn element(&mut self, depth: usize) -> Result<()> {
         if depth > DEPTH {
-            return self.err("JSX elements are nested more than 32 levels deep");
+            return self.err(&format!("JSX elements are nested more than {DEPTH} levels deep"));
         }
         let span = self.location();
         if !self.take("<") {
@@ -340,9 +341,18 @@ fn long_sources_have_no_size_limit() {
 #[test]
 fn deep_nesting_is_refused() {
     let nest = |n: usize| transform(&format!("return {}{}", "<a>".repeat(n), "</a>".repeat(n)));
+    assert!(nest(40).is_ok());
     assert!(nest(DEPTH).is_ok());
-    let error = nest(100_000).unwrap_err();
-    assert!(error.contains("nested more than 32 levels deep"), "{error}");
+    let error = nest(DEPTH + 1).unwrap_err();
+    assert!(
+        error.contains(&format!("nested more than {DEPTH} levels deep")),
+        "{error}"
+    );
+    let huge = nest(100_000).unwrap_err();
+    assert!(
+        huge.contains(&format!("nested more than {DEPTH} levels deep")),
+        "{huge}"
+    );
 }
 #[test]
 fn jsx_nesting() {
