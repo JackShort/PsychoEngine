@@ -77,10 +77,11 @@ Each entry also has `offered`, whether the adapter offers ray queries, and a `re
 
 ### Ray queries on Windows
 
-On Vulkan and Direct3D 12 the player uses ray queries for the probes and the forward pass. Measured on an RTX 4090 Laptop with Windows 11, both pay:
+On Vulkan and Direct3D 12 the player uses ray queries for the probes and the forward pass. Measured on an RTX 4090 Laptop with Windows 11, that is the better default on both:
 
-- The probe update takes a sixth to a third of the walk's time on Vulkan and about half of it or less on Direct3D 12. That saves 0.04 to 0.21 ms a frame.
-- In the forward pass they save the most where many surfaces reflect: 3.6 ms a frame on Vulkan and 1.5 ms on Direct3D 12 in the showcase. In a large scene with hardly any reflections they cost 0.26 ms on Vulkan.
+- The probe update is faster in every scene, by 0.03 to 0.25 ms a frame on Vulkan and by up to 0.12 ms on Direct3D 12.
+- Where many surfaces reflect, a frame is 3.6 ms shorter on Vulkan and 1.6 ms on Direct3D 12 (the showcase).
+- Where hardly any do, it is up to 0.25 ms longer, mainly because a shader that holds a ray query is slower even when it traces nothing. This costs 0 to 0.35 ms in the forward pass at 1440p, and in the glass of the showcase 0.5 ms on Vulkan and 0.9 ms on Direct3D 12.
 - They take up to 45 MiB more of the card's memory, not the gigabytes they take on a Mac.
 - On Direct3D 12 the first frame of the courtyard comes about 0.9 s later. On Vulkan it does not.
 
@@ -355,18 +356,35 @@ The figures of the first table are also from before the forward pass could trace
 
 The two draw the same scene. Held to 30 frames a second, so that both had drawn equally many frames, captures of the reflections fixture and the showcase were 0.01 to 2.3 steps of 255 apart, and at most 0.4 percent of the pixels differed by more than 8 steps.
 
-On Windows 11 with an RTX 4090 Laptop, the desktop renderer drew three scenes at 2560 × 1440 without a window, each variant three times in a process of its own. The figures are medians of the runs at about 2.3 GHz with the camera still, and a slowly moving camera gave the same differences. "Probes only" leaves the forward pass to the walk. With the walk the frame also holds the [pass for glossy surfaces](#a-pass-for-glossy-surfaces), which takes 0.2 to 0.7 ms in the first two scenes. The large scene has 192 placements of 16 models with 79,616 triangles.
+On Windows 11 with an RTX 4090 Laptop, the desktop renderer drew four scenes at 2560 × 1440 without a window. Both ways ran in one process and took turns every 96 frames for eight rounds, with an optimised build. The figures are medians of 32 frames, walk → ray queries, with the camera still, and in the large scene on Direct3D 12 with the camera moving, because the card saved power while it stood still.
 
-| Scene, back end | Probes, walk → ray queries | Forward pass, walk → ray queries | Frame, walk → probes only → both | Card memory, walk → both |
-| --- | --- | --- | --- | --- |
-| Courtyard, Vulkan | 0.28 → 0.07 ms | 3.10 → 2.99 ms | 6.94 → 6.59 → 6.02 ms | 846 → 889 MiB |
-| Courtyard, Direct3D 12 | 0.18 → 0.08 ms | 2.71 → 3.34 ms | 6.66 → 6.45 → 6.57 ms | 990 → 998 MiB |
-| Showcase, Vulkan | 0.12 → 0.04 ms | 5.96 → 3.40 ms | 12.47 → 12.39 → 8.85 ms | 843 → 886 MiB |
-| Showcase, Direct3D 12 | 0.08 → 0.05 ms | 4.60 → 3.73 ms | 10.45 → 10.51 → 8.95 ms | 1,085 → 995 MiB |
-| Large scene, Vulkan | 0.22 → 0.04 ms | 1.94 → 2.20 ms | 5.11 → 4.88 → 5.12 ms | 1,115 → 1,160 MiB |
-| Large scene, Direct3D 12 | about 0.25 → 0.06 ms | not comparable | not comparable | 1,244 → 1,252 MiB |
+| Scene, back end | Probes | Forward pass | Glossy pass, walk only | Glass | Frame | Clock and power |
+| --- | --- | --- | --- | --- | --- | --- |
+| Courtyard, Vulkan | 0.33 → 0.08 ms | 3.22 → 3.26 ms | 0.67 ms | none | 7.56 → 6.59 ms | 2160 → 2010 MHz, 134 → 135 W |
+| Courtyard, Direct3D 12 | 0.19 → 0.08 ms | 2.96 → 3.38 ms | 0.70 ms | none | 6.87 → 6.65 ms | 2160 → 2175 MHz, 132 → 135 W |
+| Showcase, Vulkan | 0.14 → 0.04 ms | 6.35 → 3.74 ms | 0.21 ms | 3.70 → 2.88 ms | 13.22 → 9.59 ms | 2205 → 2130 MHz, 134 → 134 W |
+| Showcase, Direct3D 12 | 0.10 → 0.05 ms | 5.16 → 3.86 ms | 0.22 ms | 3.04 → 3.21 ms | 11.72 → 10.08 ms | 2160 → 2205 MHz, 134 → 134 W |
+| Large scene, Vulkan | 0.21 → 0.04 ms | 2.02 → 2.32 ms | 0.04 ms | none | 5.38 → 5.32 ms | 2280 → 2265 MHz, 133 → 134 W |
+| Large scene, Direct3D 12 | 0.16 → 0.04 ms | 2.15 → 2.21 ms | 0.04 ms | none | 5.36 → 5.27 ms | 2340 → 2340 MHz, 120 → 125 W |
+| Lighting-depth fixture, Vulkan | 0.09 → 0.06 ms | 1.96 → 2.11 ms | 0.04 ms | 0.15 → 0.14 ms | 4.56 → 4.81 ms | 2085 → 2070 MHz, 133 → 132 W |
+| Lighting-depth fixture, Direct3D 12 | 0.07 → 0.06 ms | 1.90 → 2.06 ms | 0.04 ms | 0.13 → 0.15 ms | 4.57 → 4.74 ms | 2205 → 2145 MHz, 136 → 134 W |
 
-The large scene has one run each at full clock on Vulkan. On Direct3D 12 the card never reached it there, and its clock differed from run to run, so only the probes, whose difference is far larger, can be told apart. With the shaders cached, the first frame of the courtyard came after 1.9 to 2.3 s with ray queries and 2.3 to 2.4 s with the walk on Vulkan, and after 5.4 to 5.6 s and 4.3 to 4.8 s on Direct3D 12. In the other scenes it varied more between runs than between variants.
+The large scene has 192 placements of 16 models with 79,616 triangles and hardly any reflections. One lamp of the fixture casts traced shadows. With every surface at roughness 1, so that only this lamp's rays are left in the forward pass, they take 0.1 ms or less either way.
+
+Two things make the forward pass slower with ray queries in some rows:
+
+- **It does work that the walk hands on.** With the walk, glossy surfaces leave their reflection to the [pass for glossy surfaces](#a-pass-for-glossy-surfaces). Without that pass, the walk's forward pass takes 5.55 ms in the courtyard on Vulkan and 4.73 ms on Direct3D 12, against 3.15 and 3.36 ms with ray queries.
+- **The ray query costs time before it traces.** With `shading.meshTracing: false` no ray is traced either way, and the forward pass still takes longer with the ray query in the shader. The table below has these times.
+
+| Nothing traced, walk → ray queries | Vulkan | Direct3D 12 |
+| --- | --- | --- |
+| Courtyard, forward pass | 2.35 → 2.61 ms | 2.37 → 2.61 ms |
+| Showcase, forward pass | 3.27 → 3.28 ms | 3.23 → 3.50 ms |
+| Showcase, glass | 1.97 → 2.44 ms | 1.87 → 2.75 ms |
+| Large scene, forward pass | 2.15 → 2.50 ms | 2.18 → 2.25 ms |
+| Lighting-depth fixture, forward pass | 1.74 → 2.05 ms | 1.99 → 2.17 ms |
+
+In runs of one variant a process, the renderer held 846 → 889 MiB of the card's memory in the courtyard on Vulkan and 990 → 998 MiB on Direct3D 12, 843 → 886 and 1,085 → 995 MiB in the showcase, and 1,115 → 1,160 and 1,244 → 1,252 MiB in the large scene. With the shaders cached, the first frame of the courtyard came after 2.3 to 2.4 s with the walk and 1.9 to 2.3 s with ray queries on Vulkan, and after 4.3 to 4.8 s and 5.4 to 5.6 s on Direct3D 12. In the other scenes it varied more between runs than between variants.
 
 The hardware saves less than the traced share of the pass, which the browser measured at 0.33 to 0.39 ms in the courtyard: each probe ray still walks the box hierarchy in software first, and lights its hit with the sun's shadow, the lamps and the probe field, none of which the ray query replaces. The forward pass does not change, since its traced reflections and lamp shadows still walk. The ray-query row buffer takes 553 KB and 926 KB on top of the walk's rows, which stay in the occluder buffer for the forward pass; the acceleration structures' own memory is not reported. The compact profile, with nothing traced, builds an empty top-level structure and draws without errors.
 
