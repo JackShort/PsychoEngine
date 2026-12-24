@@ -709,7 +709,6 @@ pub struct Simulation {
     recorded: AtomicU8,
     fresh: Vec<Birth>,
     born: Vec<ParticleStateGpu>,
-    frame_seq: u32,
     pub capacity: u32,
     pub count: u32,
     /// An emitter takes the scene's light, so the draw needs the lamps.
@@ -730,7 +729,6 @@ pub struct Held {
     step: f32,
     reset_pending: bool,
     recorded: Option<bool>,
-    frame_seq: u32,
     states: Buffer,
     stats: Buffer,
 }
@@ -968,7 +966,6 @@ impl Simulation {
             recorded: AtomicU8::new(0),
             fresh: Vec::new(),
             born: Vec::new(),
-            frame_seq: 0,
             capacity,
             count: 0,
             scene_lit,
@@ -1023,7 +1020,6 @@ impl Simulation {
             step: self.step,
             reset_pending: self.reset_pending.load(Ordering::Relaxed),
             recorded: decode_recorded(self.recorded.load(Ordering::Relaxed)),
-            frame_seq: self.frame_seq,
             states: copy(e, &self.state_ping[self.ping.load(Ordering::Relaxed)]),
             stats: copy(e, &self.stats),
         }
@@ -1046,7 +1042,6 @@ impl Simulation {
         self.reset_pending.store(held.reset_pending, Ordering::Relaxed);
         self.recorded
             .store(encode_recorded(held.recorded), Ordering::Relaxed);
-        self.frame_seq = held.frame_seq;
         e.copy_buffer_to_buffer(
             &held.states,
             0,
@@ -1380,10 +1375,9 @@ impl Simulation {
             });
             self.tick = state.tick;
             if time_reset {
-                // Nothing of what was drawn before may show, not even in the droplets' seeds.
+                // Nothing of what was drawn before may show.
                 self.reset_pending.store(true, Ordering::Relaxed);
                 self.clock = 0.;
-                self.frame_seq = 0;
                 self.stepped_seconds = clamped_seconds;
                 for s in &mut self.stateful_sites {
                     s.births = Births::default();
@@ -1663,7 +1657,6 @@ impl Simulation {
             }
             self.fresh = fresh;
             let sub_sprite_base = running_sprite;
-            self.frame_seq = self.frame_seq.wrapping_add(1);
             let params = SimStepParamsGpu {
                 dt_time: [
                     dt,
@@ -1680,7 +1673,7 @@ impl Simulation {
                 layout: [
                     sub_sprite_base,
                     self.packed_stateful.len() as u32,
-                    self.frame_seq,
+                    0,
                     (ribbon_points(kernel_now) - ribbon_points(self.clock)) as u32,
                 ],
                 shift: shift.extend(0.).to_array(),
@@ -2546,12 +2539,12 @@ mod tests {
         emitter.simulation.as_mut().unwrap().lifetime = 0.2;
         let script = "return {step(f){return {actors:{sparks:{emitter:{rate:f.tick>=20&&f.tick<26?60:0}}}}}}";
         pulse.scripts.insert(pulse.game.rules.clone(), script.into());
-        let mut run = world::Run::new(&pulse, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
+        let mut pulsing = world::Run::new(&pulse, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
         let mut sim = Simulation::new(&d, &pulse);
         let (mut alive, mut asked) = (vec![], vec![]);
         for t in 1..121 {
-            run.advance(1).unwrap();
-            let (stats, ..) = run_frames(&mut sim, &run.state, t..t + 1, false);
+            pulsing.advance(1).unwrap();
+            let (stats, ..) = run_frames(&mut sim, &pulsing.state, t..t + 1, false);
             alive.extend((stats[0] > 0).then_some(t));
             asked.extend(sim.collides().then_some(t));
         }
@@ -2688,6 +2681,18 @@ mod tests {
         sim_a.enter(0, true, Vec3::ZERO);
         let (_, _, seq_b) = run_frames(&mut sim_a, &run.state, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
+        // So does one whose bursts take their places in another order.
+        sim_a.enter(0, true, Vec3::ZERO);
+        run_frames(&mut sim_a, &run.state, 0..4, false);
+        q.write_buffer(&sim_a.stats, STATS_PER_FRAME_CLEAR_BYTES, bytemuck::bytes_of(&5u32));
+        let (_, _, seq_c) = run_frames(&mut sim_a, &run.state, 4..16, false);
+        let sorted = |sprites: &[SpriteOut]| {
+            let mut all: Vec<_> = sprites.iter().map(|s| bytemuck::cast::<SpriteOut, [u32; 12]>(*s)).collect();
+            all.sort_unstable();
+            all
+        };
+        assert_ne!(seq_a, seq_c);
+        assert_eq!(sorted(&seq_a), sorted(&seq_c));
     }
 
     /// An emitter told to be three times as large and twice as fast, next to one left alone.

@@ -162,7 +162,7 @@ Every view starts from a reconstructed replay and fresh GI state. `gpuSim` parti
 - The start depends on the shot and the frame alone. A frame rendered by itself, after a resume or within the whole film is therefore the same. Consecutive frames go on from each other, so only the first frame of a worker or a shot pays for the whole way.
 - After 480 ticks a cape, a flag or long hair no longer shows how it started, unless its `damping` and `drag` are both 0. Tears in cloth that are older than the start are not there.
 - Films simulate cloth and hair on the CPU and live play uses the GPU, except for cloth that can tear. Cloth and hair move the same in both.
-- Droplets start where and when they do in live play. Their scatter is drawn from another random sequence.
+- Droplets start where and when they do in live play, and scatter in other directions. Every picture of one moment shows the same ones, as long as the pool of an emitter is large enough for them.
 - Particles collide with the scene and not with `depthBuffer`, whose picture would be that of another moment.
 - `reports.<pass>.simulation` in `frames/<frame>.json` gives the `ticks` and `seconds` that a pass or the interface spent on the way. Visibility masks come first in a frame and are not counted.
 

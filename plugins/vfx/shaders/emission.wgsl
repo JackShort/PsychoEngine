@@ -59,7 +59,7 @@ struct ParticleState {
 struct SimStepParams {
     dt_time: vec4f, // x = clamped dt [0, MAX_STEP], y = wall seconds, z = depth_valid (0/1), w = ticks since the newest ribbon point (0, 1]
     counts: vec4u,  // x = primary_count, y = sub_offset, z = sub_capacity, w = reset (0/1)
-    offsets: vec4u, // x = sub_sprite_base, y = emitter_count, z = frame_index, w = ribbon points that this step passes
+    offsets: vec4u, // x = sub_sprite_base, y = emitter_count, z = reserved, w = ribbon points that this step passes
     shift: vec4f,   // xyz = how far the origin of the world moved since the last step
 }
 struct SceneNode {
@@ -789,13 +789,16 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     if trigger_sub{
         let base_cursor=atomicAdd(&stats.subCursor,burst_n);
         atomicAdd(&stats.subSpawned,burst_n);
+        // The order of the bursts in a step is up to the graphics card. Where droplets fly depends
+        // on their particle and on its age alone.
+        let burst=roll_id(rng^u32(age*240.+.5));
         let sub_life=max(.05,em.sub_color.a);
         let sub_r=max(.002,em.sub_cfg.w*size);
         for(var k=0u;k<burst_n;k=k+1u){
             let sub_slot=(base_cursor+k)%sub_cap;
             let state_idx=sim_params.counts.y+sub_slot;
             let spr_idx=sim_params.offsets.x+sub_slot;
-            let s_rng=roll_id((rng+k*747796405u)^(base_cursor+sim_params.offsets.z));
+            let s_rng=roll_id(burst+k*747796405u);
             let jitter=noise3_id(s_rng);
             var launch_dir=impact_n+jitter*.85;
             let l_len=length(launch_dir);
