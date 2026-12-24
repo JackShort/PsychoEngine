@@ -219,6 +219,14 @@ def placed(game):
     work, _, _ = game.run(again, keep=True, size=())
     found = display(work, "again.json")
     assert found["windowMode"] == "windowed" and where(found) == where(left), (left, found)
+    if sys.platform == "darwin":
+        # Away from the middle. The place is that of the frame, not of what is in it.
+        kept.write_text(json.dumps(dict(json.loads(kept.read_text()), at=[140, 90], size=[700, 500])))
+        for _ in range(2):
+            work, _, _ = game.run(again, keep=True, size=())
+            moved = display(work, "again.json")
+            assert where(moved) == ([140*moved["window"]["scaleFactor"], 90*moved["window"]["scaleFactor"]], [700*moved["window"]["scaleFactor"], 500*moved["window"]["scaleFactor"]]), moved
+        kept.write_text(json.dumps(dict(json.loads(kept.read_text()), size=[v/moved["window"]["scaleFactor"] for v in where(left)[1]])))
     # The monitor is gone. The window keeps its size and opens on another one.
     def unplugged(**change):
         kept.write_text(json.dumps(dict(json.loads(kept.read_text()), monitor="gone", at=[90000, 90000], **change)))

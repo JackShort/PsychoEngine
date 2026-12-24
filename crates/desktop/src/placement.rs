@@ -4,7 +4,7 @@ use crate::{display::Display, storage::Store};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winit::{
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, Position},
     event_loop::ActiveEventLoop,
     monitor::MonitorHandle,
     window::{Window, WindowAttributes},
@@ -35,7 +35,7 @@ impl Place {
     fn write(&self) -> String {
         json!({"monitor":self.monitor,"at":self.at,"size":self.size,"maximized":self.maximized}).to_string()
     }
-    /// The size and, in physical pixels, the corner for a new window. No corner leaves it to the system.
+    /// The size and the corner for a new window, the corner in the units of `Monitor`. No corner leaves it to the system.
     fn open(&self, monitors: &[Monitor], usual: [f64; 2]) -> ([f64; 2], Option<[i32; 2]>) {
         let wanted = self.size.unwrap_or(usual);
         // If its monitor is unplugged the window opens in the middle of the first one.
@@ -54,6 +54,7 @@ impl Place {
 
 struct Monitor {
     name: String,
+    /// In physical pixels. A Mac counts all its monitors in logical ones, so there the scale is 1.
     corner: [i32; 2],
     /// Left, top, width and height without the task bar, counted from the corner in logical pixels.
     free: [f64; 4],
@@ -64,14 +65,32 @@ impl Monitor {
         let (corner, size) = (handle.position(), handle.size());
         let scale = handle.scale_factor().max(0.25);
         let free = free(handle).unwrap_or([0., 0., size.width.into(), size.height.into()]);
-        Self { name: name(handle), corner: [corner.x, corner.y], free: free.map(|v| v / scale), scale }
+        let (name, free) = (name(handle), free.map(|v| v / scale));
+        if cfg!(target_os = "macos") {
+            let corner = corner.to_logical::<i32>(scale);
+            return Self { name, corner: [corner.x, corner.y], free, scale: 1. };
+        }
+        Self { name, corner: [corner.x, corner.y], free, scale }
     }
 }
-/// The part that the task bar leaves, in physical pixels. A Mac and the desktops of Linux correct a new window
-/// themselves.
-#[cfg(not(windows))]
+/// The part that the task bar leaves, in physical pixels. The desktops of Linux correct a new window themselves.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn free(_: &MonitorHandle) -> Option<[f64; 4]> {
     None
+}
+/// Without the menu bar and the Dock.
+#[cfg(target_os = "macos")]
+fn free(monitor: &MonitorHandle) -> Option<[f64; 4]> {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::MainThreadMarker;
+    use winit::platform::macos::MonitorHandleExtMacOS;
+    MainThreadMarker::new()?;
+    // SAFETY: AppKit keeps the screens of this list alive, and on the main thread it does not change meanwhile.
+    let screen = unsafe { monitor.ns_screen()?.cast::<NSScreen>().as_ref() }?;
+    let (all, work) = (screen.frame(), screen.visibleFrame());
+    // Its vertical axis points up.
+    let top = all.origin.y + all.size.height - work.origin.y - work.size.height;
+    Some([work.origin.x - all.origin.x, top, work.size.width, work.size.height].map(|v| v * screen.backingScaleFactor()))
 }
 #[cfg(windows)]
 fn free(monitor: &MonitorHandle) -> Option<[f64; 4]> {
@@ -82,6 +101,23 @@ fn free(monitor: &MonitorHandle) -> Option<[f64; 4]> {
     let known = unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } != 0;
     let (all, work) = (info.rcMonitor, info.rcWork);
     known.then(|| [work.left - all.left, work.top - all.top, work.right - work.left, work.bottom - work.top].map(f64::from))
+}
+#[cfg(not(target_os = "macos"))]
+fn position([x, y]: [i32; 2]) -> Position {
+    winit::dpi::PhysicalPosition::new(x, y).into()
+}
+/// A new window takes the corner of its content here, and tells that of its frame later.
+#[cfg(target_os = "macos")]
+fn position([x, y]: [i32; 2]) -> Position {
+    use objc2_app_kit::{NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+    let title = MainThreadMarker::new().map_or(TITLE, |thread| {
+        let content = NSRect::new(NSPoint::new(0., 0.), NSSize::new(640., 480.));
+        // SAFETY: It only calculates.
+        let frame = unsafe { NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, thread) };
+        frame.size.height - content.size.height
+    });
+    winit::dpi::LogicalPosition::new(f64::from(x), f64::from(y) + title).into()
 }
 fn name(monitor: &MonitorHandle) -> String {
     monitor.name().unwrap_or_default()
@@ -111,7 +147,7 @@ impl Placement {
         let (size, at) = place.open(&monitors, size);
         let attributes = sized(attributes, size).with_maximized(place.maximized);
         match at {
-            Some([x, y]) => attributes.with_position(PhysicalPosition::new(x, y)),
+            Some(at) => attributes.with_position(position(at)),
             None => attributes,
         }
     }
