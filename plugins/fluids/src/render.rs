@@ -600,6 +600,16 @@ fn create_compute(
     bgl: &wgpu::BindGroupLayout,
     wgsl: &str,
 ) -> wgpu::ComputePipeline {
+    create_compute_with(d, label, bgl, wgsl, Default::default())
+}
+
+fn create_compute_with(
+    d: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    wgsl: &str,
+    options: wgpu::PipelineCompilationOptions<'_>,
+) -> wgpu::ComputePipeline {
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -614,7 +624,7 @@ fn create_compute(
         layout: Some(&layout),
         module: &module,
         entry_point: Some("cs_main"),
-        compilation_options: Default::default(),
+        compilation_options: options,
         cache: None,
     })
 }
@@ -1651,8 +1661,21 @@ impl DetailGpu {
                 bgl_storage(5, cs, false),
             ],
         });
-        let viscous_pipe =
-            create_compute(d, "pe-fluids.detail.viscous", &viscous_bgl, &shaders::d_viscous());
+        // The native library clears workgroup memory at the start of every workgroup, also in bricks
+        // with nothing to do. On Metal that took 31 ms a tick here, because one variable of more than
+        // 8 KB is cleared about a hundred times slower. This shader can do without: `wg_active` is
+        // written before `workgroupUniformLoad`, and every slot of `U` and `N` is written before the
+        // barrier that comes ahead of their first read. A browser always clears.
+        let viscous_pipe = create_compute_with(
+            d,
+            "pe-fluids.detail.viscous",
+            &viscous_bgl,
+            &shaders::d_viscous(),
+            wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+        );
         let viscous_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-fluids.detail.viscous.bg"),
             layout: &viscous_bgl,

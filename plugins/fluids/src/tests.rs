@@ -1124,7 +1124,12 @@ mod render_tests {
 
         // 6. A film can put a fire or a burst of water back to where it was, or start it again.
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        for preset in [include_str!("data/presets/campfire.json"), include_str!("data/presets/burst.json")] {
+        // Mud also shows that the viscosity reads nothing that an earlier workgroup left behind.
+        for preset in [
+            include_str!("data/presets/campfire.json"),
+            include_str!("data/presets/burst.json"),
+            include_str!("data/presets/mud.json"),
+        ] {
             let mut project = empty_project();
             project.game.plugin_configs.insert("fluids".into(), serde_json::from_str(preset).unwrap());
             let cfg = FluidsConfig::from_project(&project).unwrap().unwrap();
