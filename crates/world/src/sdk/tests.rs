@@ -339,6 +339,64 @@ fn a_seek_never_changes_what_a_call_may_do(){
     table(140_000).unwrap();
     assert!(table(200_000).unwrap_err().contains("StepExceeded"));
 }
+/// The SDK keeps the functions of a context between calls. A script must not notice.
+#[test]
+fn the_functions_of_a_context_carry_nothing_over(){
+    let idle="return {step(f){return {}}}";
+    // Writing to the context lasts for the call, and rows of one call stay apart.
+    let write="c.extra=(c.extra||0)+1;c.draw=()=>5;c.state.n=c.extra+c.draw()";
+    for (batch,script) in [(false,format!("return {{onTick(c){{{write}}}}}")),(true,format!("return {{onBatch(call,rows){{for(const c of rows){{{write}}}}}}}"))]{
+        let mut r=run(&build(idle,&script,batch));
+        r.advance(3).unwrap();
+        for id in ["a","b"]{assert_eq!(r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members[id].bindings["move"].state["n"],6);}
+    }
+    // Functions of several rows side by side, taken off their contexts and in any order.
+    let mut p=build(idle,r#"return {onBatch(call,rows){
+        const adds=rows.map(({write,me})=>v=>write(me,"counter",{n:v}))
+        for(let i=adds.length-1;i>=0;i--)adds[i](i+1)
+        rows.forEach((c,i)=>{const {draw}=c;c.state.n=c.emit===rows[0].emit?1:0;c.state.starts=Math.floor(draw()*1000)})
+    }}"#,true);
+    let sdk=p.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+    assert!(sdk.behaviors["motion"].batch);
+    let mut r=run(&p);
+    r.advance(1).unwrap();
+    let store=r.state.play.as_ref().unwrap().sdk.as_ref().unwrap();
+    let of=|id:&str|(store.members[id].components["counter"]["n"].clone(),store.members[id].bindings["move"].state.clone());
+    let (a,b)=(of("a"),of("b"));
+    assert_eq!((&a.0,&b.0),(&json!(1),&json!(2)));
+    assert_eq!((&a.1["n"],&b.1["n"]),(&json!(1),&json!(0)));
+    assert_ne!(a.1["starts"],b.1["starts"]);
+    // What a script tries to leave on one is refused, and it hears of it.
+    for (set,name) in [("c.change.x=1","x"),("Object.defineProperty(c.draw,'x',{value:1})","x"),("Object.assign(c.span,{note:1})","note"),("delete c.read.name","name"),
+        ("c.query.seen=1","seen"),("c.scene.seen=1","seen")]{
+        let e=run(&build(idle,&format!("return {{onTick(c){{{set}}}}}"),false)).advance(1).unwrap_err();
+        eprintln!("{set}: {e}");
+        assert!(e.contains("TypeError")&&e.contains(name)&&e.contains("onTick"),"{set}: {e}");
+    }
+    // Nobody but the linker writes the name of the place where they are kept.
+    let p=build(idle,"return {onTick(c){__engineKit.reserve(9)}}",false);
+    let e=cook_rules(&sdk::link(&p,&p.scripts[&p.game.rules]).unwrap()).unwrap_err();
+    assert!(e.contains("unsupported gameplay identifier __engineKit"),"{e}");
+}
+#[test]
+fn a_call_takes_the_same_steps_in_a_new_vm(){
+    let game=|rounds:u32|{
+        let mut p=build("return {step(f){return {}}}",&format!("return {{onBatch(call,rows){{let n=0;for(let i=0;i<{rounds};i++)n+=i;for(const c of rows)c.state.n=n%7}}}}"),true);
+        p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().behaviors.get_mut("motion").unwrap().budget=50_000;
+        run(&p)
+    };
+    // The most that a call may do, to the round.
+    let (mut good,mut bad)=(1,50_000);
+    while bad-good>1{let mid=(good+bad)/2;if game(mid).advance(8).is_ok(){good=mid}else{bad=mid}}
+    let mut r=game(good);
+    r.advance(200).unwrap();
+    let digest=r.state.digest();
+    for tick in [190,125,40]{
+        r.seek(tick).unwrap();
+        r.seek(200).unwrap();
+        assert_eq!(r.state.digest(),digest,"back to {tick}");
+    }
+}
 #[test]
 fn world_and_behavior_reservations_are_unique_and_batch_independent(){
     let src = r#"function birth(c) {

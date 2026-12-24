@@ -17,6 +17,8 @@ pub struct Rules {
     module:CompiledModule,
     /// The last call ran out of steps.
     exhausted:bool,
+    /// How many rows the VM has the SDK's functions for.
+    places:usize,
     pub invocations:u64,
     pub evaluated:u64
 }
@@ -45,8 +47,12 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
     let lib_prelude=if cache_calls!=Ok(false){
         "const __engineLibrary=(()=>{const c=Object.create(null),p=Object.create(null);return (k,f)=>{if(Object.hasOwn(c,k))return p[k]?{...c[k]}:c[k];const v=__engineFreeze(f());c[k]=v;const plain=!!v&&typeof v===\"object\"&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length<=256;p[k]=plain;return plain?{...v}:v}})();\n"
     }else{""};
-    let head=format!(r#"{lib_prelude}{}return function(input, frame) {{
-      const api = (() => {{
+    // The functions that the SDK gives to scripts, kept between calls.
+    let (kit,reserve)=if text.contains("__engineKit.run("){
+        (include_str!("sdk/kit.psy"),"      if (typeof input === \"number\") return __engineKit.reserve(input);\n")
+    }else{("","")};
+    let head=format!(r#"{lib_prelude}{}{kit}return function(input, frame) {{
+{reserve}      const api = (() => {{
 "#,names::lock_builtins(text));
     let wrapped=format!(r#"{head}{text}
       }})();
@@ -74,7 +80,7 @@ impl Rules{
     pub fn new(code:&[u8])->Result<Self>{
         let m=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
         let (vm,entry)=Self::start(&m)?;
-        Ok(Self{vm:Some(vm),entry,module:m,exhausted:false,invocations:0,evaluated:0})
+        Ok(Self{vm:Some(vm),entry,module:m,exhausted:false,places:0,invocations:0,evaluated:0})
     }
     fn start(m:&CompiledModule)->Result<(LiveSession,Root)>{
         let mut vm=LiveSession::start_boot_only(&runtime(),&ProgramOptions::new()).map_err(error)?;
@@ -183,7 +189,7 @@ impl OrderPolicy for Rules{
     fn renew(&mut self)->Result<bool>{
         if !std::mem::take(&mut self.exhausted){return Ok(false)}
         let (vm,entry)=Self::start(&self.module)?;
-        self.vm=Some(vm);self.entry=entry;
+        self.vm=Some(vm);self.entry=entry;self.places=0;
         Ok(true)
     }
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
@@ -432,6 +438,7 @@ impl Rules{
         self.transfer_scaled(frame,budget,1,clock,sample)
     }
     fn transfer_scaled(&mut self,frame:&serde_json::Value,budget:u32,_scale:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        self.reserve(frame["rows"].as_array().map_or(0,Vec::len))?;
         let mut l=limits();
         l.max_steps=Some(budget as u64);
         let mut hook=None;
@@ -457,6 +464,20 @@ impl Rules{
         if clock.is_some(){*sample=Some(ScriptTiming::record(stamps))}
         self.invocations+=1;self.evaluated+=1;
         Ok(answer)
+    }
+    /// Make the SDK's functions for a call with so many rows. Its steps count for no call, so
+    /// one takes the same steps whatever this VM ran before.
+    fn reserve(&mut self,rows:usize)->Result<()>{
+        if rows<=self.places{return Ok(())}
+        let want=rows.next_power_of_two();
+        let made=self.enter(&limits(),|c,entry|{
+            let f=c.get_root(entry).ok_or("missing gameplay module")?;
+            let reply=c.call(f,Val::undefined(),&[Val::num(want as f64),Val::bool(false)]).map_err(|e|c.format_val(e))?;
+            Ok(reply.as_f64())
+        })?;
+        // A script without the SDK has none to make.
+        self.places=made.map_or(usize::MAX,|n|n as usize);
+        Ok(())
     }
     /// Evaluate a UI frame whose `game` record has lazy, read-tracked top-level
     /// properties. Only keys actually read by the interface script are marshaled

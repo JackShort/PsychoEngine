@@ -28,7 +28,7 @@ const FORBIDDEN: &[&str] = &[
 const SHARED: &[&str] = &["constructor", "prototype", "__proto__"];
 const LONGEST: usize = 17;
 /// Only the linker may write these. No string can reach them.
-const INTERNAL: &[&str] = &["__engineLibrary", "__engineFreeze"];
+const INTERNAL: &[&str] = &["__engineLibrary", "__engineFreeze", "__engineKit"];
 
 /// The message for a refused name, at a byte of the script.
 pub(crate) fn refused(script: &(impl Source + ?Sized), at: usize, what: &str) -> String {
