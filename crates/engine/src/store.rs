@@ -58,10 +58,14 @@ fn revision(db:&Connection,actor:&str,msg:&str,tree:&Tree,parent:Option<&str>,me
     db.execute("insert into revisions(id,tree,parent,merged,actor,message,created) values(?,?,?,?,?,?,?)",params![rev,tree,parent,merge,actor,msg,now()])?;
     Ok(rev)
 }
+/// The digest of a revision's project tree.
+pub fn tree(db:&Connection,rev:&str)->Result<String>{
+    db.query_row("select tree from revisions where id=?",[rev],|r|r.get(0))
+      .optional()?.with_context(||format!("unknown revision {rev}"))
+}
+pub use pieces::size as tree_size;
 pub fn read(db:&Connection,rev:&str)->Result<Project>{
-    let tree:String=db.query_row("select tree from revisions where id=?",[rev],|r|r.get(0))
-      .optional()?.with_context(||format!("unknown revision {rev}"))?;
-    Ok(serde_json::from_slice(&pieces::load(db,&tree)?)?)
+    Ok(serde_json::from_slice(&pieces::load(db,&tree(db,rev)?)?)?)
 }
 pub fn head(db:&Connection,name:&str)->Result<String>{
     db.query_row("select head from branches where name=?",[name],|r|r.get(0)).optional()?.with_context(||format!("unknown branch {name}"))

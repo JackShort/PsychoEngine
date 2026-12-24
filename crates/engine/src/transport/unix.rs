@@ -21,7 +21,7 @@ pub fn connect(path: &Path, request: &Value) -> Result<Value> {
     protocol::exchange(&mut stream, request)
 }
 
-fn bind(path: &Path) -> Result<UnixListener> {
+pub(super) fn bind(path: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 

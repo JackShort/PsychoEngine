@@ -10,11 +10,34 @@ pub mod protocol;
 mod unix;
 #[cfg(unix)]
 use unix as endpoint;
+#[cfg(unix)]
+pub mod resident;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 use pipe as endpoint;
 pub use protocol::frame;
+#[cfg(unix)]
+thread_local!{
+    /// Who waits for the answer of this thread, in the process that stays.
+    static CALLER:std::cell::RefCell<Option<std::os::unix::net::UnixStream>> =const{std::cell::RefCell::new(None)};
+}
+/// A command that is stopped leaves nothing behind. One that runs in the process that stays
+/// has to look whether its caller still waits.
+pub fn caller_waits()->Result<()>{
+    #[cfg(unix)]
+    CALLER.with_borrow(|caller|{
+        use io::Read;
+        let Some(mut stream)=caller.as_ref()else{return Ok(())};
+        // It sends nothing after its request, so there is an end to read or nothing yet.
+        stream.set_nonblocking(true)?;
+        let gone=matches!(stream.read(&mut [0]),Ok(0));
+        stream.set_nonblocking(false)?;
+        ensure!(!gone,"the caller stopped waiting");
+        Ok(())
+    })?;
+    Ok(())
+}
 pub fn handle(service:&Service,request:&Value)->Value{
     let mut out=json!({"api":world::ENGINE_API,"id":request["id"],"actor":service.actor,"schema":&*registry::DIGEST});
     let response=(||->Result<Value>{

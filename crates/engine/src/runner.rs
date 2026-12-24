@@ -13,6 +13,7 @@ mod qa_check;
 mod qa_playtest;
 mod sweep;
 mod triage;
+pub mod warm;
 mod workers;
 pub(crate) use workers::STACK;
 pub(crate) fn sweep_job(db:&Db,s:&Session,args:&Value,progress:&mut dyn FnMut(usize,usize)->Result<()>)->Result<sweep::Output>{
@@ -49,6 +50,9 @@ impl Saved{
     fn base(&self)->Option<String>{
         self.base_build.clone().or_else(||self.build.clone().filter(|_|self.recording.epochs.is_empty()))
     }
+    fn live(self,revision:String,run:Run)->Live{
+        Live{base_build:self.base(),origin:self.origin,build:self.build,stream:self.stream,revision,run,version:self.version,patches:self.patches}
+    }
 }
 /// Where a fork at tick `t` stands: the revision and build whose program is
 /// active there, and the patches up to it. Shared by run.fork and batch forks.
@@ -63,6 +67,8 @@ fn fork_point(epochs:&[world::Epoch],revision:&str,build:&Option<String>,patches
 const KEEP_FROM:u32=30;
 /// Bytes of kept runs in a project.
 const KEEP_BYTES:u64=128<<20;
+/// Ticks between two looks whether the caller still waits.
+pub(crate) const LOOK:u32=60;
 type Ended=Mark<(Vec<Event>,Vec<Receipt>)>;
 /// Where the end of `r` is kept. The name covers the inputs, the seed, the game and the program.
 fn kept(db:&Db,r:&Recording)->Option<PathBuf>{
@@ -133,10 +139,13 @@ fn source(db:&Db,revision:&str,build:Option<&str>)->Result<(Project,Vec<u8>,Opti
 /// serves the calling thread. Sweep workers read a table captured from it.
 type Loader<'a>=dyn Fn(&str,Option<&str>,u32,u8)->Result<Run>+'a;
 fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
-    move|rev,build,seed,seat|{
-        let (p,code,run)=source(db,rev,build)?;
-        project::begin(&p,&code,run,seed,seat)
-    }
+    move|rev,build,seed,seat|begin(db,rev,build,Some(seed),seat)
+}
+/// Without a seed, the project's own.
+fn begin(db:&Db,rev:&str,build:Option<&str>,seed:Option<u32>,seat:u8)->Result<Run>{
+    if build.is_none()&&let Some(run)=warm::start(&store::tree(&db.sql,rev)?,seed,seat){return Ok(run)}
+    let (p,code,run)=source(db,rev,build)?;
+    project::begin(&p,&code,run,seed.unwrap_or(p.game.seed),seat)
 }
 /// Sees each committed tick of a verifying replay, from 0 to the recorded tick.
 type Observer<'a>=dyn FnMut(&Run)->std::result::Result<(),String>+'a;
@@ -176,8 +185,15 @@ pub fn read_only_live(db:&Db,s:&Session,id:&str)->Result<(String,Option<String>,
     Ok((live.revision,live.build,live.run))
 }
 fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
-    let (rev,old)=saved(db,s,id)?;
-    from_saved(&stored(db),Some(db).filter(|_|!profile),rev,old,profile)
+    let (rev,data)=ledger(db,s,id)?;
+    let old:Saved=serde_json::from_slice(&data)?;
+    if profile{return from_saved(&stored(db),None,rev,old,true)}
+    if let Some(run)=warm::find(db,id,&rev,&data){return Ok(old.live(rev,run))}
+    let since=std::time::Instant::now();
+    let live=from_saved(&stored(db),Some(db),rev,old,false)?;
+    warm::waited(since);
+    warm::hold(db,id,&live,&data);
+    Ok(live)
 }
 /// With `keep`, go on from the end that the project keeps of this run, or replay and keep it.
 fn from_saved(programs:&Loader,keep:Option<&Db>,rev:String,old:Saved,profile:bool)->Result<Live>{
@@ -199,6 +215,7 @@ fn from_saved(programs:&Loader,keep:Option<&Db>,rev:String,old:Saved,profile:boo
     Ok(live)
 }
 fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
+    let since=std::time::Instant::now();
     let rev=resolve(db,s,a)?;
     let build=a.opt("build");
     let recording=a.get("recording").map(|v|serde_json::from_value::<Recording>(v.clone())).transpose()?;
@@ -210,10 +227,11 @@ fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
     let run=if let Some(r)=recording{
         restore(&stored(db),&rev,build,base,&r,false,vec![],None,&mut |_|Ok(()))?
     }else{
-        let (p,code,run)=source(db,&rev,build)?;
-        project::begin(&p,&code,run,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
+        let seed=a.get("seed").map(|_|a.int("seed",0)).transpose()?;
+        begin(db,&rev,build,seed,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
     };
     let patches=run.epochs().iter().map(|e|json!(e)).collect();
+    warm::waited(since);
     Ok(Live{origin:None,build:build.map(str::to_owned),base_build:base.map(str::to_owned),stream:0,revision:rev,run,version:0,patches})
 }
 pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
@@ -222,6 +240,8 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let create=op=="run.start"||op=="run.fork";
     let parent=if op=="run.start"{None}else{Some(a.text("run")?)};
     let mut live=match parent{Some(k)=>resume(db,s,k)?,None=>start(db,s,a)?};
+    // The project of a run with a live patch is not the one that its world opened with.
+    let patched=op=="run.reload"||!live.run.epochs().is_empty();
     let mut extra=json!({});let mut scheduled=None;let first=live.run.receipts.len();let expected=live.version;
     if parent.is_some()&&a.int("expectedTick",u32::MAX)?!=live.run.state.tick{
         return fault("tick_conflict","Read the current run tick before sending another input",json!({"tick":live.run.state.tick,"digest":live.run.state.digest()}))
@@ -243,7 +263,13 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         "run.step"=>{
             let n=a.int("ticks",1)?;
             ensure!((1..=world::MAX_PLAY_TICKS).contains(&n),"steps outside 1..{}", world::MAX_PLAY_TICKS);
-            if let Err(e)=live.run.advance(n){ensure!(live.run.paused_error.is_some(),"{e}")}
+            let end=live.run.state.tick.saturating_add(n);
+            loop{
+                let tick=live.run.state.tick;
+                if let Err(e)=live.run.advance((end-tick).min(LOOK)){ensure!(live.run.paused_error.is_some(),"{e}")}
+                if live.run.state.tick==tick||live.run.state.tick==end||live.run.paused_error.is_some(){break}
+                crate::transport::caller_waits()?;
+            }
         }
         "run.seek"=>{
             let old=live.run.state.tick;
@@ -295,6 +321,7 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let data=serde_json::to_vec(&now)?;
     let result=store::once(&db.sql,&s.actor,op,a,|sql|{
         store::check_active(sql,s)?;
+        crate::transport::caller_waits()?;
         if let Some(run)=parent{
             let (_,current)=saved(db,s,run)?;
             if current.version!=expected{return fault("run_conflict","Run changed while executing",json!({"tick":current.recording.ticks,"retry":"read_then_rebase"}))}
@@ -323,7 +350,10 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         store::event(sql,op,&s.actor,&event)?;
         Ok(result)
     })?;
-    if op!="run.stop"{live.keep(db,&now.recording);}
+    if op!="run.stop"{
+        live.keep(db,&now.recording);
+        if !patched{warm::hold(db,result.text("run")?,&live,&data);}
+    }
     Ok(result)
 }
 fn compare(mut left:Run,mut right:Run)->Result<Value>{

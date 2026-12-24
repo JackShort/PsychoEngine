@@ -178,6 +178,47 @@ mod tests {
         }
     }
     #[test]
+    fn a_parked_run_is_the_one_that_is_read_back() {
+        let mut run = game(1);
+        play(&mut run, 247);
+        let state = run.saved().unwrap();
+        for threads in [1, 16] {
+            crate::parallel::with_threads(threads, || {
+                let mut read = game(threads);
+                read.restore_from(&run.recording(), &state, run.events.clone(), run.receipts.clone()).unwrap();
+                let parked = run.park().unwrap();
+                // Both an opened and a started run leave the parked one as it is.
+                parked.open().unwrap().advance(30).unwrap();
+                let (mut new, mut old) = (parked.start(4, 0).unwrap(), game(threads));
+                old.reset(4, 0).unwrap();
+                let mut here = parked.open().unwrap();
+                let same = |a: &Run, b: &Run, when: &str| {
+                    assert!(a.saved().unwrap() == b.saved().unwrap(), "{when} on {threads} threads");
+                    // Also the VM's counts and its heap.
+                    assert_eq!(a.inspect(), b.inspect(), "{when}");
+                    assert_eq!((json!(a.events), &a.receipts, a.recording()), (json!(b.events), &b.receipts, b.recording()), "{when}");
+                    assert_eq!(a.nearest(246), b.nearest(246), "{when}");
+                };
+                for i in 0..130 {
+                    same(&here, &read, &format!("{i} ticks later"));
+                    play(&mut here, 1);
+                    play(&mut read, 1);
+                }
+                for tick in [120, 300, 40] {
+                    here.seek(tick).unwrap();
+                    read.seek(tick).unwrap();
+                    same(&here, &read, &format!("back at {tick}"));
+                    // The recorded future is still there.
+                    same(&here.park().unwrap().open().unwrap(), &read.park().unwrap().open().unwrap(), "parked there");
+                }
+                same(&new, &old, "at the start");
+                play(&mut new, 70);
+                play(&mut old, 70);
+                same(&new, &old, "from the start");
+            });
+        }
+    }
+    #[test]
     fn a_state_that_does_not_belong_to_the_save_costs_only_the_replay() {
         let mut run = game(1);
         play(&mut run, 60);

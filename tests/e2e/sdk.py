@@ -8,6 +8,75 @@ from engine_fixture import link_folder
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
+def residents(engine):
+    """The processes of this engine that stay between calls on runs."""
+    rows=subprocess.run(["ps","-axo","pid=,command="],capture_output=True,text=True,check=True).stdout.splitlines()
+    return [int(row.split()[0]) for row in rows if row.endswith(f"{engine} __resident")]
+
+def stays_open(c, engine, revision):
+    """Calls on a run give the same with a process that stays, without one, and with one that is killed."""
+    def play(mode):
+        c.env["ENGINE_RESIDENT"]="0" if mode=="none" else "1"
+        rows,calls=[],0
+        def call(op,**args):
+            nonlocal calls
+            calls+=1
+            if mode=="killed" and calls%4==0:
+                for pid in residents(engine):os.kill(pid,9)
+            out=c(op,**args)
+            rows.append([op,out.get("tick"),out.get("digest"),out.get("horizon"),out.get("events"),out.get("state"),out.get("receipts")])
+            return out
+        def put(op,**args):
+            return call(op,requestKey=str(uuid.uuid4()),**args)
+        r=put("run.start",revision=revision,seat=0)["run"]
+        for tick,inp in ((1,dict(record=1,moveX=1)),(61,{})):
+            put("run.input",run=r,expectedTick=0,command=dict(id="move"+str(tick),tick=tick,action="input",input=inp))
+        for tick in range(0,80,8):
+            put("run.step",run=r,expectedTick=tick,ticks=8)
+        call("play.inspect",run=r)
+        put("run.seek",run=r,expectedTick=80,tick=50)
+        put("run.step",run=r,expectedTick=50,ticks=20)
+        fork=put("run.fork",run=r,expectedTick=70,tick=40)["run"]
+        put("run.input",run=fork,expectedTick=40,command=dict(id="escape",action="input",input=dict(moveX=-1)))
+        put("run.step",run=fork,expectedTick=40,ticks=20)
+        put("run.step",run=r,expectedTick=70,ticks=5)
+        return r,rows
+    try:
+        want=play("none")[1]
+        assert not residents(engine)
+        r,rows=play("stays")
+        assert rows==want and len(residents(engine))==1,residents(engine)
+        # Two callers at once: one call with one key counts once, two calls conflict.
+        def both(keys):
+            jobs=[subprocess.Popen([c.binary,"run.step",json.dumps(dict(session=c.session,run=r,expectedTick=tick,ticks=3,requestKey=k))],
+                env=c.env,cwd=root,stdout=subprocess.PIPE,text=True) for k in keys]
+            return [json.loads(job.communicate(timeout=60)[0]) for job in jobs]
+        tick,key=75,str(uuid.uuid4())
+        one,two=both([key,key])
+        # The loser of the race may get the receipt or a conflict, which names the tick too.
+        done=[v for v in (one,two) if "code" not in v]
+        assert done and all(v["tick"]==tick+3 for v in done) and (len(done)==1 or one==two),(one,two)
+        tick+=3
+        out=both([str(uuid.uuid4()),str(uuid.uuid4())])
+        assert sorted(v.get("code","") for v in out)[0]=="" and sum(v.get("code","").endswith("_conflict") for v in out)==1,out
+        assert c("run.inspect",run=r)["tick"]==tick+3
+        # Another session of the same project does not get this run.
+        mine=c.session
+        project=c("session.attach")["project"]
+        c.session=None
+        c.session=c("session.open",project=project,requestKey=str(uuid.uuid4()))["session"]
+        try:
+            c("run.inspect",run=r)
+            raise AssertionError("a run of another session was given out")
+        except RuntimeError as e:
+            assert "different session" in str(e),str(e)
+        c.session=mine
+        assert play("killed")[1]==want
+    finally:
+        for pid in residents(engine):os.kill(pid,9)
+        c.env.pop("ENGINE_RESIDENT",None)
+    print("Worlds that stay open changed nothing",flush=True)
+
 def run(folder, engine, reuse=False, browser=True):
     home=Path(os.environ["ENGINE_HOME"])
     host=[engine,*sorted((home/"target/client").iterdir()),*sorted((home/"web").iterdir())]
@@ -118,6 +187,7 @@ def run(folder, engine, reuse=False, browser=True):
     # Check the rule again as an independently exported build.
     clean=patch([game(json.loads((Path(report["project"])/"game.json").read_text())["play"]),
                  script("rewind",rewind)])
+    if os.name!="nt":stays_open(c,engine,clean)
     job=put("build.create",revision=clean)
     v2=c("job.wait",job=job["id"])
     assert v2["state"]=="succeeded",v2

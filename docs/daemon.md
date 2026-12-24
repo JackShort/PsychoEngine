@@ -20,6 +20,20 @@ pe --socket \\.\pipe\psychoengine-dev session.list
 
 Configure `--root` and `--grants` on the daemon. A client that passes `--socket` together with its own root or a narrowed grant list is refused before it connects. If the daemon runs with `--actor NAME`, clients pass the same `--actor`; a request for another actor is answered with an error.
 
+## A process that stays
+
+A single command such as `pe run.step` ends after its call, and a large world takes seconds to open. So on macOS and Linux, a command on a run that waited half a second or longer for its world starts a process that stays. Later commands on runs go to it by themselves and find the world open. There is nothing to set up, and the answers are the same.
+
+- One process serves all projects and sessions of a user. Another engine binary gets its own, and so does a command with other variables that start with `ENGINE_`, `PSYCHOENGINE_`, `PE_`, `PHYSICS_` or `VFX_`.
+- Each command brings its own actor, `--root`, grants and state folder. The process holds nothing but open worlds. It takes one only if the journal still has the same revision and the same ledger for the run.
+- It keeps up to 16 runs and lets the oldest go first. Large projects reach the limit of about 1 GiB earlier, which is an estimate from the size of their text. With a very large game the process took 750 MB for one run and 1.35 GB for five.
+- It ends five minutes after its last call. `pe daemon` and `pe mcp` close a world that long after its last use too.
+- You can end it at any time. Its number is in `/tmp/pe-<user id>/*.lock`. A command that was waiting runs by itself then, and one that was already saved gives its receipt. A command also runs by itself if the process answers with a general error, such as a folder that it may not read.
+- A command that is stopped while it waits leaves its run as it was, unless the step was already saved.
+- `ENGINE_RESIDENT=0` keeps every command in its own process. `ENGINE_RESIDENT=1` starts the process after quick commands too.
+
+`run.profile`, `run.measure`, `run.sweep`, `run.wait`, `play.bindings` and `state.diff` always run in the command itself.
+
 ## What was checked on Windows
 
 The named pipe ran on Windows 11 on 2026-12-21, with a build made there with MSVC. These passed:
@@ -49,9 +63,9 @@ One connection carries one request and one response. Each is a single line of JS
 - `id` is a string or number and is echoed. `actor` must match the daemon's actor.
 - `schema` is optional in a request. If present and stale, the response carries the `schema_changed` fault so the client can refresh `describe` and `sdk.types`.
 - A failed operation returns `error` instead of `result`, with the same `code` and `message` the CLI prints.
-- A request line may be at most 2 MiB, as may the input of a CLI command. The error for a larger one names the operation that takes the most room and what to do instead. A client reads at most 8 MiB of response.
-- A connection that sends nothing, sends more than 2 MiB or sends something other than JSON gets `{"error":"invalid envelope"}`.
-- The daemon serves 16 connections at once. It drops further connections without answering. A worker gives up on a read or a write after 30 seconds. A client waits up to 720 seconds for the response.
+- A request line may be at most 64 MiB, as may the input of a CLI command. The error for a larger one names the operation that takes the most room and what to do instead. A client reads at most 128 MiB of response.
+- A connection that sends nothing, sends more than 64 MiB or sends something other than JSON gets `{"error":"invalid envelope"}`.
+- The daemon serves 128 connections at once. It drops further connections without answering. A worker gives up on a read or a write after 30 seconds. A client waits up to 720 seconds for the response.
 
 The protocol is `crates/engine/src/transport/protocol.rs`. It is written against `Read + Write` and names no socket and no pipe: `serve` is the daemon half of a connection and `exchange` is the client half. `transport/unix.rs` and `transport/pipe.rs` only bind, accept and connect, then pass their stream to those two functions. The protocol tests run both halves against an in-memory stream, including one byte per read and write, so they need no operating system endpoint.
 

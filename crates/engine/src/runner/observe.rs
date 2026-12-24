@@ -279,6 +279,7 @@ pub(super) fn until(r:&mut Run,a:&Value)->Result<Value>{
         let reason=if matched.is_some(){"matched"}else if r.state.result.is_some(){"run_ended"}
             else if r.paused_error.is_some(){"paused_error"}else if r.state.tick-start>=n{"tick_limit"}else{
                after=r.events.len();
+               if r.state.tick%super::LOOK==0{crate::transport::caller_waits()?;}
                if let Err(e)=r.step(){ensure!(r.paused_error.is_some(),"{e}")}
                continue
             };

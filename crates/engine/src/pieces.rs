@@ -104,6 +104,14 @@ pub fn load(db:&Connection,digest:&str)->Result<Vec<u8>>{
         .with_context(||format!("unknown tree {digest}"))?;
     restore(db,stored)
 }
+/// The length of a tree's text.
+pub fn size(db:&Connection,digest:&str)->Result<u64>{
+    let (length,head):(i64,Vec<u8>)=db.query_row("select length(bytes),substr(bytes,1,?) from trees where digest=?",params![HEAD as i64,digest],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(match <[u8;HEAD]>::try_from(head){
+        Ok([CUT,size@..])=>u64::from_le_bytes(size),
+        _=>length as u64
+    })
+}
 /// Cut the trees that older engines saved whole. Each one is replaced in its
 /// own transaction and only after it reads back the same, so stopping halfway
 /// loses nothing. Returns how many were cut.

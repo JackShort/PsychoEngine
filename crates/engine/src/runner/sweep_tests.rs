@@ -35,6 +35,8 @@ pub(super) struct Lab {
     service: Service,
     session: String,
     keys: Cell<u32>,
+    /// Close the open worlds before each call, as if each came from a process of its own.
+    alone: Cell<bool>,
 }
 impl Drop for Lab {
     fn drop(&mut self) {
@@ -56,7 +58,7 @@ impl Lab {
         let path = root.join("game");
         service.call("project.create", json!({"path":path,"template":"blank","id":"lab","requestKey":"create"}))?;
         let opened = service.call("session.open", json!({"project":path,"requestKey":"open"}))?;
-        let lab = Self { root, service, session: opened.text("session")?.to_string(), keys: Cell::new(0) };
+        let lab = Self { root, service, session: opened.text("session")?.to_string(), keys: Cell::new(0), alone: Cell::new(false) };
         let body = json!({"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.2}});
         let ball = |id: &str, x: f32| json!({"op":"create","id":id,"at":[x,10,0],"components":{"Body":{"terrain":false,"shape":{"type":"sphere","radius":0.2}}}});
         lab.put(
@@ -75,6 +77,9 @@ impl Lab {
     }
     pub(super) fn call(&self, op: &str, mut a: Value) -> Result<Value> {
         a["session"] = json!(self.session);
+        if self.alone.get() {
+            drop(warm::swap(&self.root.join("game"), vec![]));
+        }
         self.service.call(op, a)
     }
     /// A mutation with a fresh request key.
@@ -580,6 +585,147 @@ fn variants_fork_on_either_side_of_a_code_reload() -> Result<()> {
     assert!(error.contains("without module changes"), "{error}");
     Ok(())
 }
+/// Each call of one project finds the world open, each of the other opens it from the journal.
+#[test]
+fn a_world_that_stays_open_gives_what_the_journal_gives() -> Result<()> {
+    let root = |lab: &Lab| lab.root.join("game");
+    let (open, shut) = (Lab::new()?, Lab::new()?);
+    shut.alone.set(true);
+    // The two projects differ in their folders, in their handles, which get names below, and
+    // in what is made of these. `script` counts the work of a replay too.
+    fn plain(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                // It covers the names of the revisions that a live patch went between.
+                if m.get("epochs").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) {
+                    m.remove("integrity");
+                }
+                for k in ["project", "branch", "session", "receipt", "source", "script"] {
+                    m.remove(k);
+                }
+                m.values_mut().for_each(plain);
+            }
+            Value::Array(a) => a.iter_mut().for_each(plain),
+            _ => {}
+        }
+    }
+    let ledger = |lab: &Lab, run: &Value| -> Result<Value> {
+        let db = Db::open(&root(lab), "ada")?;
+        let data = db.sql.query_row("select data from runs where id=?", [run.as_str()], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut data = serde_json::from_slice(&data)?;
+        plain(&mut data);
+        Ok(data)
+    };
+    // Two equal errors prove nothing, so the calls that are refused are listed at the end.
+    let refused = std::cell::RefCell::new(vec![]);
+    // Every call goes to both projects, with the handles that each of them gave.
+    let names = std::cell::RefCell::new(std::collections::BTreeMap::<String, [Value; 2]>::new());
+    let both = |op: &str, a: Value, name: &str| -> Result<Value> {
+        let mut out = vec![];
+        for (i, lab) in [&open, &shut].into_iter().enumerate() {
+            let mut a = a.clone();
+            for v in a.as_object_mut().unwrap().values_mut() {
+                if let Some(known) = v.as_str().and_then(|k| names.borrow().get(k).cloned()) {
+                    *v = known[i].clone();
+                }
+            }
+            let read = matches!(op, "session.attach" | "run.inspect" | "run.events" | "run.query" | "play.inspect" | "play.actors" | "run.recording");
+            let mut answer = if read { lab.call(op, a.clone()) } else { lab.put(op, a.clone()) }
+                .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+            for k in ["run", "snapshot", "revision"] {
+                if !name.is_empty() && let Some(v) = answer.get(k) {
+                    names.borrow_mut().entry(format!("{name}.{k}")).or_default()[i] = v.clone();
+                }
+            }
+            let run = answer.get("run").or(a.get("run")).cloned().unwrap_or_default();
+            plain(&mut answer);
+            let mut text = json!([answer, if run.is_null() { json!(null) } else { ledger(lab, &run)? }]).to_string();
+            for (name, known) in names.borrow().iter() {
+                if let Some(known) = known[i].as_str() {
+                    text = text.replace(known, name);
+                }
+            }
+            out.push((answer, text));
+        }
+        assert_eq!(out[0].1, out[1].1, "{op} {a}");
+        if let Some(error) = out[0].0["error"].as_str() {
+            refused.borrow_mut().push(format!("{op} {a}: {error}"));
+        }
+        Ok(out.swap_remove(0).0)
+    };
+    let step = |run: &str, at: u32, n: u32| both("run.step", json!({"run":run,"expectedTick":at,"ticks":n}), "");
+    let press = |run: &str, at: u32, id: &str, x: f32| {
+        both("run.input", json!({"run":run,"expectedTick":at,"command":{"id":id,"action":"input","input":{"moveX":x}}}), "")
+    };
+    let look = |run: &str| -> Result<()> {
+        for op in ["run.inspect", "run.events", "play.inspect", "play.actors", "run.recording"] {
+            both(op, json!({"run":run}), "")?;
+        }
+        both("run.query", json!({"run":run,"table":"receipts"}), "")?;
+        Ok(())
+    };
+    both("session.attach", json!({}), "old")?;
+    both("run.start", json!({"seat":0,"seed":5}), "a")?;
+    press("a.run", 0, "go", 1.)?;
+    for tick in (0..60).step_by(4) {
+        step("a.run", tick, 4)?;
+    }
+    look("a.run")?;
+    let error = step("a.run", 3, 1)?["error"].to_string();
+    assert!(error.contains("tick_conflict"), "{error}");
+    both("run.snapshot", json!({"run":"a.run","expectedTick":60}), "saved")?;
+    // Back, with the recorded future and then without it.
+    both("run.seek", json!({"run":"a.run","expectedTick":60,"tick":33}), "")?;
+    look("a.run")?;
+    step("a.run", 33, 5)?;
+    press("a.run", 38, "back", -0.5)?;
+    step("a.run", 38, 30)?;
+    look("a.run")?;
+    // A fork goes its own way, and its parent goes on.
+    both("run.fork", json!({"run":"a.run","expectedTick":68,"tick":41}), "b")?;
+    step("b.run", 41, 10)?;
+    step("a.run", 68, 1)?;
+    both("run.fork", json!({"run":"a.run","expectedTick":69,"tick":69,"experiment":true}), "c")?;
+    both("run.intervene", json!({"run":"c.run","expectedTick":69,"changes":{"gravity":[0,9,0]}}), "")?;
+    step("c.run", 69, 6)?;
+    look("c.run")?;
+    both("run.intervene", json!({"run":"c.run","expectedTick":75,"changes":{"state":{"open":false,"sum":0,"held":0,"fail":80}}}), "")?;
+    let failed = step("c.run", 75, 20)?;
+    assert_eq!(failed["failure"]["lastValidTick"], 79);
+    look("c.run")?;
+    both("run.restore", json!({"run":"a.run","expectedTick":69,"snapshot":"saved.snapshot"}), "")?;
+    step("a.run", 60, 9)?;
+    // The project changes between two calls. The run stays with its revision until it is told.
+    let slower = json!({"op":"script.set","id":"walk","source":LOGIC.replace("*6*f.dt", "*3*f.dt")});
+    both("scene.patch", json!({"base":"old.revision","ops":[slower]}), "new")?;
+    step("a.run", 69, 4)?;
+    both("run.start", json!({"seat":0,"seed":5}), "d")?;
+    press("d.run", 0, "go", 1.)?;
+    let opened = both("run.until", json!({"run":"d.run","expectedTick":0,"filter":{"kind":"game.opened"},"maxTicks":39}), "")?;
+    let tick = opened["tick"].as_u64().unwrap() as u32;
+    assert!((1..39).contains(&tick), "{opened}");
+    step("d.run", tick, 40 - tick)?;
+    look("d.run")?;
+    both("run.start", json!({"seat":0,"revision":"old.revision"}), "e")?;
+    step("e.run", 0, 40)?;
+    both("run.reload", json!({"run":"a.run","expectedTick":73,"revision":"new.revision"}), "")?;
+    step("a.run", 73, 4)?;
+    step("a.run", 77, 4)?;
+    look("a.run")?;
+    // Another process moved the run on: the world that is open here is an old one.
+    let old = warm::swap(&root(&open), vec![]);
+    assert!(!old.is_empty());
+    step("d.run", 40, 7)?;
+    drop(warm::swap(&root(&open), old));
+    step("d.run", 47, 7)?;
+    look("d.run")?;
+    both("run.stop", json!({"run":"d.run","expectedTick":54}), "")?;
+    step("d.run", 54, 1)?;
+    let expected = ["tick_conflict", "experimental_run", "fixture stop", "fixture stop", "experimental_run", "unknown, stopped"];
+    let refused = refused.into_inner();
+    assert!(refused.len() == expected.len() && refused.iter().zip(expected).all(|(r, e)| r.contains(e)), "{refused:#?}");
+    Ok(())
+}
 /// run.measure reads its samples during the verifying replay. It must report
 /// exactly what the earlier rebuild, seek and second replay reported.
 #[test]
@@ -753,6 +899,7 @@ fn variants_of_an_experiment_keep_its_interventions_up_to_the_fork() -> Result<(
 #[test]
 fn a_long_run_goes_on_without_a_replay() -> Result<()> {
     let lab = Lab::new()?;
+    lab.alone.set(true);
     let runs = lab.root.join("game/.engine/runs");
     let files = || std::fs::read_dir(&runs).map_or(vec![], |d| d.map(|f| f.unwrap().path()).collect::<Vec<_>>());
     // Everything a call reports, and how often its process ran the script.

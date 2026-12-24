@@ -64,6 +64,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         engine::audio::isolated::serve()?;return Ok(None)
     }
     #[cfg(unix)]
+    if raw.as_slice()==["__resident"]{
+        transport::resident::serve()?;return Ok(None)
+    }
+    #[cfg(unix)]
     if raw.as_slice()==["__pe_activation_guard"]{
         installation::activation_guard()?;
         return Ok(None)
@@ -318,6 +322,9 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             result["path"]=json!(folder);
             Ok(Some(result))
         }
+        #[cfg(unix)]
+        _=>Ok(Some(transport::resident::call(&client,op,data)?)),
+        #[cfg(not(unix))]
         _=>Ok(Some(client.call(op,data)?))
     }
 }
