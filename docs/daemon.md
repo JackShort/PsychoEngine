@@ -53,7 +53,9 @@ The named pipe ran on Windows 11 on 2026-12-21, with a build made there with MSV
 - a project outside the daemon's `--root` being refused
 - `tests/e2e/agent.py --socket --browser` through the pipe
 
-Not checked: that a second Windows account is refused, a daemon and a client at different integrity levels (elevated and not), and the binary cross-compiled from a Mac. To check the second account, start the daemon with the `bat` line above and run the client line as another user. It must fail.
+The process that stays between commands was checked on 2026-12-24. It inherits no handle of its caller, shows no window, leaves the engine free to be built anew, ends when it is alone in a job that it cannot leave, and `Start-Process -Wait` returned after 2.2 s in PowerShell 5.1 and 2.5 s in 7. A command that is stopped leaves its run as it was. `crates/pe/tests/resident.rs` repeats all but the window and PowerShell.
+
+Not checked: that a second Windows account is refused, commands of an elevated prompt, which neither use nor leave such a process, a daemon and a client at different integrity levels (elevated and not), and the binary cross-compiled from a Mac. To check the second account, start the daemon with the `bat` line above and run the client line as another user. It must fail.
 
 ## Protocol
 
