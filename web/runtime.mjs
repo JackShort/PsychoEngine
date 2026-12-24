@@ -1003,6 +1003,7 @@ async function render(data) {
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
+  if(Number.isFinite(data.clusterErrorScale))opts.clusterErrorScale=data.clusterErrorScale
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB
   if(Number.isInteger(data.gpuBudgetMiB))opts.gpuBudgetMiB=data.gpuBudgetMiB
   if(data.shadowAttribution||data.liveEdit?.shadowAttribution)opts.shadowAttribution=true
@@ -1089,7 +1090,7 @@ async function render(data) {
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
-        internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
+        internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,shading:snapshot.shading,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report(),...(restored&&{restored})}})},[gpu.buffer,cpu.buffer])

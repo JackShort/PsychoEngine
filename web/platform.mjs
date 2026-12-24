@@ -4,7 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointe
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
+import {Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -16,7 +16,9 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const profile=['mobile','compact','standard','high','ultra'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const resolveProfile=choice=>['mobile','compact','standard','high','ultra'].includes(choice)?choice:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+let qualityChoice=['auto','mobile','compact','standard','high','ultra'].includes(preferred)?preferred:'auto'
+let profile=resolveProfile(qualityChoice)
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 let outputResolution=outputPreference(preference('game.renderer.outputResolution'))
 const savedAA=preference('game.renderer.antiAliasing')
@@ -24,11 +26,13 @@ let antiAliasing=ANTI_ALIASING_MODES.includes(savedAA)?savedAA:'tsr'
 let renderFeatures={},reportDisplay=false
 const shadowKey='game.renderer.shadowCacheMiB'
 let shadowLimit=shadowCacheBudget(preference(shadowKey))??'auto'
-export function setShadowCacheBudget(value){
+const graphicsKey='game.renderer.graphics'
+const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey))
+export function setShadowCacheBudget(value,persist=true){
   const next=shadowCacheBudget(value)
   if(next===undefined)return false
   shadowLimit=next
-  try{localStorage.setItem(shadowKey,String(next))}catch{}
+  if(persist)try{localStorage.setItem(shadowKey,String(next))}catch{}
   return true
 }
 const currentFrame=()=>presented.at(-1)?.frame??0
@@ -170,19 +174,65 @@ function size(){
 }
 function graphicsDisplay(){
   if(!renderFeatures.spatial||stereo)return {}
+  const extra=typeof graphicsSettings==='object'&&graphicsSettings?{
+    quality:typeof qualityChoice==='string'?qualityChoice:profile,
+    qualityModes:QUALITY_MODES,
+    graphics:graphicsSettings.model(),
+    graphicsOptions:GRAPHICS_OPTIONS,
+    shadowCacheMiB:typeof shadowLimit!=='undefined'?shadowLimit:'auto',
+    vsync:'on',
+    vsyncModes:['on'],
+  }:{}
   return {outputResolution,outputResolutions:view.outputResolutions.slice(),outputSize:[view.resolveWidth,view.resolveHeight],
-    ...(renderFeatures.antiAliasing&&{antiAliasing,antiAliasingModes:ANTI_ALIASING_MODES})}
+    ...(renderFeatures.antiAliasing&&{antiAliasing,antiAliasingModes:ANTI_ALIASING_MODES}),...extra}
 }
-function setGraphics(name,mode){
+function setGraphics(name,mode,persist=true){
   const choices=graphicsDisplay()[name==='outputResolution'?'outputResolutions':'antiAliasingModes']
-  if(!choices?.includes(mode)){sample(errors,'Unavailable '+name+' mode',24);return}
+  if(!choices?.includes(mode)){sample(errors,'Unavailable '+name+' mode',24);return false}
   if(name==='outputResolution'){
     outputResolution=mode
     view=size()
   }else antiAliasing=mode
   resetPresentation()
   reportDisplay=true
-  try{localStorage.setItem('game.renderer.'+name,mode)}catch{}
+  if(persist)try{localStorage.setItem('game.renderer.'+name,mode)}catch{}
+  return true
+}
+function saveGraphics(persist=true){
+  if(!persist||typeof graphicsSettings!=='object'||!graphicsSettings)return
+  const stored=graphicsSettings.toStored()
+  try{
+    if(stored)localStorage.setItem(graphicsKey,stored)
+    else localStorage.removeItem(graphicsKey)
+  }catch{}
+}
+function setQuality(mode,persist=true,keepOverrides=false){
+  if(typeof QUALITY_MODES==='undefined'||!QUALITY_MODES.includes(mode)){
+    sample(errors,'Expected quality auto, mobile, compact, standard, high or ultra',24)
+    return {ok:false,reconnected:false}
+  }
+  qualityChoice=mode
+  if(persist)try{localStorage.setItem('game.renderer.profile',mode)}catch{}
+  if(!keepOverrides&&typeof graphicsSettings==='object'&&graphicsSettings){
+    graphicsSettings.reset()
+    saveGraphics(persist)
+  }
+  const next=resolveProfile(mode)
+  if(next===profile){
+    reportDisplay=true
+    return {ok:true,reconnected:false}
+  }
+  profile=next
+  resolution.retarget(profile,currentFrame())
+  if(typeof cadence==='object'&&cadence?.retarget)cadence.retarget(profile,currentFrame())
+  view=size()
+  reportDisplay=true
+  if(typeof send==='function'){
+    busy=true
+    send('quality',{quality:profile})
+    return {ok:true,reconnected:true}
+  }
+  return {ok:true,reconnected:false}
 }
 // Drop device state and one-shot actions, but keep the interface's queued
 // records. A run boundary clears the menu queue first.
@@ -458,6 +508,18 @@ function command(c,list){
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
     case 'windowMode':setWindowMode(d.mode,list);break
     case 'outputResolution':case 'antiAliasing':setGraphics(c.name,d.mode);break
+    case 'quality':setQuality(d.mode,true,d.keepOverrides===true);break
+    case 'graphics':
+      if(!renderFeatures.spatial){sample(errors,'Spatial graphics settings unavailable',24);break}
+      try{
+        graphicsSettings.applyPatch(d)
+        saveGraphics(true)
+        reportDisplay=true
+      }catch(e){sample(errors,e.message,24)}
+      break
+    case 'vsync':
+      if(d.mode!=='on')sample(errors,'VSync is controlled by the browser',24)
+      break
     case 'frameLimit':
       if(cadence.configure(d.hz,currentFrame())){
         try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
@@ -851,7 +913,7 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
@@ -980,7 +1042,8 @@ function step(time,eyes){
    ...(stereo&&{space:stereo.spaceType,diegetic:diegeticOn,hands:{left:!!stereo.inputs?.left,right:!!stereo.inputs?.right}}),
    ...(xrPendingGesture&&{pending:true}),
  }
- const shading=resolution.shading
+ const compiled=graphicsSettings.compile(resolution.shading)
+ const shading=compiled.shading
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
@@ -998,6 +1061,7 @@ function step(time,eyes){
     ...(shading&&{shading}),
     ...(lookPreview&&{lookPreview}),
     ...(xrHands&&{xrHands}),
+    ...(compiled.clusterErrorScale!==null&&{clusterErrorScale:compiled.clusterErrorScale}),
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false;reportDisplay=false
  return sequence
@@ -1057,11 +1121,136 @@ export async function enterXR(options={}){
 export async function exitXR(){xrPendingGesture=null;await stereo?.stop()}
 export function recenterXR(){return stereo?.recenter()??null}
 export function setXRHands(actors){xrHandActors=Array.isArray(actors)?actors:[]}
+export function displayControl(){
+ return {
+   read(){
+     return {
+       ...windowDisplay(),
+       ...graphicsDisplay(),
+       profile,
+       quality:qualityChoice,
+       qualityModes:QUALITY_MODES,
+       resolution:resolution.mode,
+       scale:view?.scale,
+       relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,
+       frameLimit:cadence.mode,
+       targetHz:cadence.selected,
+       output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},
+       shadowCacheMiB:shadowLimit,
+       vsync:'on',
+       vsyncModes:['on'],
+       ready,
+       busy,
+     }
+   },
+   apply(patch,{persist=false}={}){
+     if(!patch||typeof patch!=='object'||Array.isArray(patch))throw Error('Expected a display settings object')
+     if(!renderFeatures.spatial)throw Error('Spatial graphics settings unavailable')
+     const applied=[]
+     let reconnected=false
+     const resetAll=patch.resetAll===true
+     const gfxKeys=Object.keys(GRAPHICS_OPTIONS)
+     const gfxPatch={}
+     if(patch.reset===true||resetAll)gfxPatch.reset=true
+     for(const k of gfxKeys)if(patch[k]!==undefined)gfxPatch[k]=patch[k]
+     // Validate graphics patch first before mutating display state.
+     if(Object.keys(gfxPatch).length){
+       const probe=new GraphicsSettings(graphicsSettings.model())
+       probe.applyPatch(gfxPatch)
+     }
+     if(resetAll){
+       if(patch.quality===undefined){
+         const r=setQuality('auto',persist,true)
+         if(r.reconnected)reconnected=true
+         applied.push('quality')
+       }
+       if(patch.outputResolution===undefined&&setGraphics('outputResolution','auto',persist))applied.push('outputResolution')
+       if(patch.antiAliasing===undefined&&setGraphics('antiAliasing','tsr',persist))applied.push('antiAliasing')
+       if(patch.resolution===undefined&&resolution.configure('auto',currentFrame())){
+         view.scale=resolution.scale;reportDisplay=true
+         if(persist)try{localStorage.setItem('game.renderer.resolution','auto')}catch{}
+         applied.push('resolution')
+       }
+       if(patch.frameLimit===undefined&&cadence.configure('auto',currentFrame())){
+         if(persist)try{localStorage.setItem('game.renderer.cadence','auto')}catch{}
+         applied.push('frameLimit')
+       }
+       if(patch.shadowCacheMiB===undefined&&setShadowCacheBudget('auto',persist))applied.push('shadowCacheMiB')
+       if(patch.output===undefined&&outputChoice!=='auto'){
+         const prev=outputChoice
+         if(persist)storeOutput('auto')
+         outputChoice='auto';busy=true;reconnected=true
+         const opts={...outputOptions(),output:'auto'}
+         send('output',{output:opts})
+         if(prev!=='auto')applied.push('output')
+       }
+     }
+     if(patch.quality!==undefined){
+       if(!QUALITY_MODES.includes(patch.quality))throw Error('Expected quality auto, mobile, compact, standard, high or ultra')
+       const keep=patch.keepOverrides===true||Object.keys(gfxPatch).length>0
+       const r=setQuality(patch.quality,persist,keep)
+       if(!r.ok)throw Error('Invalid quality mode')
+       if(r.reconnected)reconnected=true
+       applied.push('quality')
+     }
+     if(patch.outputResolution!==undefined){
+       const choices=graphicsDisplay().outputResolutions||[]
+       if(!choices.includes(patch.outputResolution))throw Error('Output resolution unavailable: '+patch.outputResolution)
+       setGraphics('outputResolution',patch.outputResolution,persist)
+       applied.push('outputResolution')
+     }
+     if(patch.antiAliasing!==undefined){
+       const choices=graphicsDisplay().antiAliasingModes||[]
+       if(!choices.includes(patch.antiAliasing))throw Error('Anti-aliasing mode unavailable: '+patch.antiAliasing)
+       setGraphics('antiAliasing',patch.antiAliasing,persist)
+       applied.push('antiAliasing')
+     }
+     if(patch.resolution!==undefined){
+       if(!resolution.configure(patch.resolution,currentFrame()))throw Error('Expected resolution "auto" or a scale between 0.46 and 2')
+       view.scale=resolution.scale
+       reportDisplay=true
+       if(persist)try{localStorage.setItem('game.renderer.resolution',String(patch.resolution))}catch{}
+       applied.push('resolution')
+     }
+     if(patch.frameLimit!==undefined){
+       if(!cadence.configure(patch.frameLimit,currentFrame()))throw Error('Expected frameLimit auto, 30, 40, 60, 90, 120, 144, 165, 240 or 360')
+       if(persist)try{localStorage.setItem('game.renderer.cadence',String(patch.frameLimit))}catch{}
+       applied.push('frameLimit')
+     }
+     if(patch.shadowCacheMiB!==undefined){
+       if(!setShadowCacheBudget(patch.shadowCacheMiB,persist))throw Error('Expected shadowCacheMiB auto or a whole MiB value')
+       reportDisplay=true
+       applied.push('shadowCacheMiB')
+     }
+     if(patch.output!==undefined){
+       if(!['auto','sdr','hdr'].includes(patch.output))throw Error('Expected output auto, sdr or hdr')
+       if(persist)storeOutput(patch.output)
+       if(patch.output!==outputChoice){
+         outputChoice=patch.output
+         const opts={...outputOptions(),output:outputChoice}
+         busy=true;reconnected=true
+         send('output',{output:opts})
+       }
+       applied.push('output')
+     }
+     if(patch.vsync!==undefined&&patch.vsync!=='on'){
+       throw Error('VSync is controlled by the browser (only "on" is supported)')
+     }
+     if(Object.keys(gfxPatch).length){
+       graphicsSettings.applyPatch(gfxPatch)
+       saveGraphics(persist)
+       reportDisplay=true
+       for(const k of Object.keys(gfxPatch))applied.push(k)
+     }
+     return {applied,reconnected,display:this.read()}
+   }
+ }
+}
 export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
-    display:{...windowDisplay(),...graphicsDisplay(),resolution:resolution.mode,scale:view?.scale},
+    display:{...windowDisplay(),...graphicsDisplay(),profile,quality:qualityChoice,resolution:resolution.mode,scale:view?.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'}},
     ...(startupGate&&{startup:{...startupGate.status}}),
     persistence,progress:progress?.progress.status,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,

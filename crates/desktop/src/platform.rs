@@ -889,7 +889,40 @@ impl Platform {
                 if mode != "auto" && !PROFILES.contains(&mode) {
                     self.note("Expected quality auto, mobile, compact, standard, high or ultra");
                 } else {
+                    if d["keepOverrides"] != true {
+                        self.video.reset_graphics();
+                    }
                     self.choose(QUALITY, mode);
+                }
+            }
+            "graphics" => {
+                if self.runtime.planar {
+                    self.note("Spatial graphics settings unavailable");
+                    return;
+                }
+                if let Err(error) = self.video.set_graphics(d) {
+                    self.note(error);
+                }
+            }
+            "vsync" => {
+                if self.runtime.planar {
+                    self.note("Spatial video settings unavailable");
+                    return;
+                }
+                let mode = d["mode"].as_str().unwrap_or_default();
+                let supported = self.runtime.vsync_modes();
+                match self.video.set_vsync(mode, &supported) {
+                    Ok(_) => self.resized(),
+                    Err(error) => self.note(error),
+                }
+            }
+            "shadowCache" => {
+                if self.runtime.planar {
+                    self.note("Spatial video settings unavailable");
+                    return;
+                }
+                if let Err(error) = self.video.set_shadow_cache(&d["mib"]) {
+                    self.note(error);
                 }
             }
             // A test control: the pools follow as if the system had lowered
@@ -1820,6 +1853,8 @@ impl Platform {
         }
         if !self.runtime.planar {
             self.video.describe(&mut model["display"], self.view.size);
+            model["display"]["vsync"] = json!(self.runtime.vsync_mode());
+            model["display"]["vsyncModes"] = json!(self.runtime.vsync_modes());
         }
         if let Some(startup) = loading {
             model["loading"] = startup.progress();
@@ -1827,6 +1862,7 @@ impl Platform {
                 model["loading"]["shaders"] = shaders;
             }
         }
+        let compiled = self.video.compiled(self.resolution.shading().as_ref());
         let args = FrameArgs {
             elapsed: if active { (ms * 0.001).min(0.2) } else { 0. },
             speed: if active { self.speed } else { 0. },
@@ -1845,7 +1881,9 @@ impl Platform {
             look_preview: (playing && self.cursor.locked).then(|| self.input.controls.look_preview).flatten(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
-            shading: self.resolution.shading(),
+            shading: compiled.shading,
+            cluster_error_scale: compiled.cluster_error_scale,
+            shadow_cache_mib: self.video.shadow_cache(),
             target_ms: 1000. / if active { self.cadence.selected } else { 30. },
         };
         let size = Size { ..self.view.size };
@@ -1993,7 +2031,7 @@ impl Platform {
     fn describe_graphics(&self, report: &Value, level: impl serde::Serialize, gpu: impl serde::Serialize, tick: u32) -> Value {
         json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
             "geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
-            "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
+            "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"shading":report["shading"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
             "lampShadows":lamp_shadows(&report["localShadows"]),
             "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
             "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"],"notices":report["notices"]})
@@ -2035,6 +2073,10 @@ impl Platform {
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
         if !self.runtime.planar {
             self.video.describe(&mut report["display"], self.view.size);
+            report["display"]["quality"] = json!(self.runtime.quality.name());
+            report["display"]["profile"] = json!(self.runtime.tier);
+            report["display"]["vsync"] = json!(self.runtime.vsync_mode());
+            report["display"]["vsyncModes"] = json!(self.runtime.vsync_modes());
             report["display"]["resolution"] = self.resolution.mode();
             report["display"]["scale"] = json!(self.view.size.scale);
         }

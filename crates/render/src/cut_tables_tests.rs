@@ -64,7 +64,7 @@ impl Rig {
             replaced = true;
         }
         self.jobs.reset();
-        self.cuts.prepare(&self.q, &self.jobs, -1., false);
+        self.cuts.prepare(&self.q, &self.jobs, -1., false, 1.);
         replaced
     }
     /// Frames until every copy has its rows and no change is on its way.

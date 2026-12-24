@@ -615,11 +615,12 @@ impl Cuts{
             c.valve.follow(share,self.crowd[1],s.frame,self.frame);
         }
     }
-    pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool){
+    pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool,error_scale:f32){
         let begin=crate::timestamp();
         self.frame+=1;
         self.pixels=pixels;
         self.adapt(pixels);
+        let uploaded_scale=(self.valve.scale*error_scale.max(1.)).min(64.);
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
         self.upload.clear();
@@ -639,7 +640,7 @@ impl Cuts{
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
                 control:[self.cap as u32,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
-                span:[entry.nodes[0],entry.nodes[1],entry.capacity,self.valve.scale.to_bits()],
+                span:[entry.nodes[0],entry.nodes[1],entry.capacity,uploaded_scale.to_bits()],
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
@@ -1082,9 +1083,9 @@ impl crate::stream::Resources{
             self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices,Some(&model.joints)))))
     }
     /// `local` are the tags of actors that `Visuals::local_decals` found.
-    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
-        self.instances.prepare_cut(q,pixels);
-        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled,local);}
+    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32],error_scale:f32){
+        self.instances.prepare_cut(q,pixels,error_scale);
+        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled,local,error_scale);}
         self.release();
     }
     /// Let the page pool follow its budget. True when its buffers changed.

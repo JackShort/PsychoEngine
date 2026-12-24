@@ -59,7 +59,7 @@ struct Camera{
     // static backups without changing shadow fidelity or cadence.
     #[serde(rename="shadowCacheMiB")] shadow_cache_mib:Option<u32>,
     #[serde(rename="gpuBudgetMiB")] gpu_budget_mib:Option<u32>,
-    cluster_error:Option<f32>,cluster_depth:bool,
+    cluster_error:Option<f32>,cluster_error_scale:Option<f32>,cluster_depth:bool,
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     near_meters:Option<f32>,far_meters:Option<f32>,
     viewmodel_fov:Option<f32>,viewmodel_near_meters:Option<f32>,viewmodel:Option<bool>,
@@ -97,7 +97,7 @@ struct Camera{
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
-      grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
@@ -1038,6 +1038,9 @@ pub struct Renderer{
    device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
+   cluster_error_scale:f32,
+   #[cfg(not(target_arch="wasm32"))]present_modes:Vec<w::PresentMode>,
+   #[cfg(not(target_arch="wasm32"))]vsync:crate::scalability::Vsync,
    journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,
    /// `Game::renderer_epoch` of the last frame: a loaded save or another level has a new one.
    shown_epoch:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
@@ -1117,6 +1120,8 @@ struct Context{
     output_mode:crate::output::Output,
     #[cfg(not(target_arch="wasm32"))]software:bool,
     #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe,
+    #[cfg(not(target_arch="wasm32"))]present_modes:Vec<w::PresentMode>,
+    #[cfg(not(target_arch="wasm32"))]vsync:crate::scalability::Vsync,
 }
 #[cfg(not(target_arch="wasm32"))]
 impl Context{
@@ -1150,6 +1155,9 @@ pub(crate) struct ConnectOptions{
     display_range:Option<String>,
     /// Fixed HDR headroom: the multiple of SDR white highlights may reach.
     headroom:Option<f32>,
+    /// Swapchain vertical sync preference on desktop: `on`, `adaptive` or `off`.
+    #[cfg_attr(target_arch="wasm32",allow(dead_code))]
+    vsync:Option<String>,
 }
 impl ConnectOptions{
     fn parse(text:Option<String>)->JsResult<Self>{
@@ -1381,12 +1389,35 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          Some(other)=>return Err(err(format!("unknown display range {other}: expected high or standard")))};
       if options.headroom.is_some_and(|h|!(1. ..=world::grading::MAX_HEADROOM).contains(&h)){return Err(err("headroom must be in [1,64]"))}
       let request=crate::output::Request::parse(options.output.as_deref()).map_err(err)?;
+      #[cfg(not(target_arch="wasm32"))]
+      let requested_vsync=match options.vsync.as_deref(){
+         None=>crate::scalability::Vsync::On,
+         Some(mode)=>crate::scalability::Vsync::parse(mode).ok_or_else(||err(format!("unknown vsync mode {mode}: expected on, adaptive or off")))?,
+      };
+      #[cfg(not(target_arch="wasm32"))]
+      let mut present_modes=vec![w::PresentMode::Fifo];
+      #[cfg(not(target_arch="wasm32"))]
+      let mut vsync=crate::scalability::Vsync::On;
       let (config,output_mode)=match &output{
          Some(output)=>{
             #[cfg_attr(not(target_arch="wasm32"),allow(unused_mut))]
             let mut config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
             #[cfg(not(target_arch="wasm32"))]
+            {
+               present_modes=output.get_capabilities(&adapter).present_modes;
+            }
+            #[cfg(not(target_arch="wasm32"))]
             let mut config=native::surface_config(output,&adapter,config);
+            #[cfg(not(target_arch="wasm32"))]
+            {
+               if let Some(pm)=requested_vsync.resolve(&present_modes){
+                  config.present_mode=pm;
+                  vsync=requested_vsync;
+               }else{
+                  config.present_mode=w::PresentMode::Fifo;
+                  vsync=crate::scalability::Vsync::On;
+               }
+            }
             let output_mode=crate::output::Output::configure(output,&adapter,&mut config,request,hint,options.headroom);
             // On the desktop, `Context::present` does it on the window's own thread.
             #[cfg(target_arch="wasm32")]
@@ -1416,7 +1447,9 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       };
       Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode,
          #[cfg(not(target_arch="wasm32"))]software:attempt.software,
-         #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe::new(&adapter,options.graphics_memory_mib)})
+         #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe::new(&adapter,options.graphics_memory_mib),
+         #[cfg(not(target_arch="wasm32"))]present_modes,
+         #[cfg(not(target_arch="wasm32"))]vsync})
 }
 /// Which path the probe rays take, and why, in the report's device.
 #[cfg(not(target_arch="wasm32"))]
@@ -1631,7 +1664,7 @@ impl Plan{
    /// renderer is handed on.
    #[inline(never)]
    fn join(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Box<Programs>,contents:Box<Contents>)->JsResult<Renderer>{
-      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason,whole},resolve,scale,rtt}=self;
+      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]present_modes,#[cfg(not(target_arch="wasm32"))]vsync},choice:Choice{tier,render_budgets,asked,card,source,reason,whole},resolve,scale,rtt}=self;
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
@@ -1667,6 +1700,9 @@ impl Plan{
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
          anti_aliasing:Default::default(),
+         cluster_error_scale:1.,
+         #[cfg(not(target_arch="wasm32"))]present_modes,
+         #[cfg(not(target_arch="wasm32"))]vsync,
          #[cfg(not(target_arch="wasm32"))]capture:None,
          #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
          switching,possible:possible(&game.project,switching),later:None,first:Kinds::default(),ahead:Default::default(),exact,behind:None})
@@ -1695,6 +1731,25 @@ impl Renderer{
       }else{
          self.shadow_attribution.as_ref().map(|live|(live,false))
       }
+   }
+   #[cfg(not(target_arch="wasm32"))]
+   pub fn vsync_modes(&self)->Vec<&'static str>{
+       crate::scalability::Vsync::supported(&self.present_modes)
+   }
+   #[cfg(not(target_arch="wasm32"))]
+   pub fn vsync_mode(&self)->&'static str{
+       self.vsync.name()
+   }
+   #[cfg(not(target_arch="wasm32"))]
+   pub fn set_vsync(&mut self,mode:&str)->Result<&'static str,&'static str>{
+       let parsed=crate::scalability::Vsync::parse(mode).ok_or("Expected vsync on, adaptive or off")?;
+       let present_mode=parsed.resolve(&self.present_modes).ok_or("VSync mode unavailable on this display")?;
+       self.vsync=parsed;
+       if self.config.present_mode!=present_mode{
+           self.config.present_mode=present_mode;
+           if let Some(output)=&self.output{output.configure(&self.device,&self.config);}
+       }
+       Ok(self.vsync.name())
    }
 }
 #[wasm_bindgen]
@@ -1895,6 +1950,14 @@ impl Renderer{
        report["renderTargets"]=self.rtt_report();
        report["customMaterials"]=self.program.custom.report(self.program.surface.custom_resolve_ready());
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
+       #[cfg(not(target_arch="wasm32"))]
+       {
+           report["output"]["vsync"]=json!({"mode":self.vsync.name(),"presentMode":format!("{:?}",self.config.present_mode),"modes":self.vsync_modes()});
+       }
+       #[cfg(target_arch="wasm32")]
+       {
+           report["output"]["vsync"]=json!({"mode":"on","presentMode":"Fifo","modes":["on"]});
+       }
        let proxy_mesh_tracing=self.quality.has(quality::MESH_TRACING)&&r.transport.traced.tree>0;
        let shadow_modes=r.local.plan.shadow_modes_report(proxy_mesh_tracing);
        report["localShadows"]["shadowModes"]=shadow_modes.clone();
@@ -1978,6 +2041,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
+      if camera.cluster_error_scale.is_some_and(|v|!(1.0..=16.0).contains(&v)){return Err(err("clusterErrorScale must be in 1..16"))}
       // The local shadow atlas changes size only here, before any view of
       // this frame binds it. Later views rebuild their groups by stamp.
       if self.steady.local.resize(&self.device,&self.queue){
@@ -1997,13 +2061,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
-      // A tier without lens effects renders as a game with no camera lens.
-      let lens=if offline||!self.tier.lens_effects(){None}else{camera.optics};
-      let resolve_height=self.targets.dimensions()[3] as f32;
-      let optics=match lens{
-          Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
-          None=>Vec4::ZERO,
-      };
       let planes=crate::lens::planes(camera.clip,camera.film_clip,offline,!lenses.is_empty()).map_err(err)?;
       let (near,far,directed_clip)=if let Some([n,z])=planes {
           (n,z,true)
@@ -2087,17 +2144,28 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let center=anchor;
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y+origin.y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
+      self.cluster_error_scale=if offline{1.}else{camera.cluster_error_scale.unwrap_or(1.)};
+      // A tier without lens effects renders as a game with no camera lens.
+      let tier_lens=!offline&&self.tier.lens_effects();
+      let lens_optics=if tier_lens{camera.optics}else{None};
+      let dof_lens=if quality.depth_of_field{lens_optics}else{None};
+      let resolve_height=self.targets.dimensions()[3] as f32;
+      let optics=match dof_lens{
+          Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
+          None=>Vec4::ZERO,
+      };
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
       if !offline && let Some(output)=&self.output{self.output_mode.refresh(output);}
       let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}
+      else if !quality.bloom{display_params[3].z=0.;}
       let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(view,proj,jitter,eye,near,far);
       let clip_changed=(last.clip_planes.x-near).abs()>1e-6||(last.clip_planes.y-far).abs()>1e-4;
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
-          motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)}.with_w(settling(self.generation,jitter_phases)),
+          motion_ctrl:if !tier_lens||stereo||!quality.motion_blur{Vec4::ZERO}else{grade.motion_blur_params(lens_optics)}.with_w(settling(self.generation,jitter_phases)),
           shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip,
@@ -2277,7 +2345,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (Some(v),Some(play))if vis_active&&quality.has(quality::DECALS)=>v.local_decals(&r.world.manifest.visuals,&play.decals),
           _=>vec![],
       };
-      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local);
+      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local,self.cluster_error_scale);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
       if !matches!(f.settings[2],4|12){
@@ -2423,7 +2491,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.prepare_native_plugins(game,camera.seconds,if offline{sim_dt}else{since_last},ticks,alpha,reset,cut,sim_reset,offline,&kept);
       self.prepare_cells(game,alpha);
       self.admit_ground()?;
-      self.grade=grade;self.optics=lens;self.quality=quality;
+      self.grade=grade;self.optics=dof_lens;self.quality=quality;
       if !self.steady.materials.detail_whole(){
           let demand=self.material_demand();
           self.steady.materials.rank_detail(&demand);
@@ -2787,6 +2855,12 @@ impl Renderer{
       up["rcasGain"]=json!((rcas_gain as f64*1000.).round()/1000.);
       let jittered=self.quality.anti_aliasing.temporal()&&(self.frame.lens.y!=0.||self.frame.lens.z!=0.);
       up["jitterPhases"]=json!(if jittered{quality::tsr_jitter_phases(scale)}else{1});
+      report["postProcess"]=json!({
+          "bloom":self.quality.bloom,
+          "motionBlur":!self.quality.offline&&self.tier.lens_effects()&&self.quality.motion_blur,
+          "depthOfField":!self.quality.offline&&self.tier.lens_effects()&&self.quality.depth_of_field,
+      });
+      report["geometry"]=json!({"clusterErrorScale":self.cluster_error_scale});
       report
   }
   /// How streamed ground takes the light of lamps, once that is compiled.

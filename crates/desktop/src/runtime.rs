@@ -145,6 +145,8 @@ pub struct Size {
     /// The main scene's resolve filter. Stored with the target dimensions
     /// so device recovery and HDR output changes reapply the entire setup.
     pub anti_aliasing: &'static str,
+    /// Swapchain vertical sync preference (`on`, `adaptive` or `off`).
+    pub vsync: &'static str,
 }
 
 #[derive(Default)]
@@ -164,8 +166,12 @@ pub struct FrameArgs {
     pub look_preview: Option<render::input::LookPreviewConfig>,
     pub camera: Option<Value>,
     pub reduced_motion: bool,
-    /// Shading that automatic resolution turned off.
+    /// Shading overrides from player graphics settings and automatic relief.
     pub shading: Option<Value>,
+    /// Clustered geometry LOD pixel-error multiplier (`>= 1.0`).
+    pub cluster_error_scale: Option<f32>,
+    /// Optional fixed sun shadow static-cache limit in MiB.
+    pub shadow_cache_mib: Option<u32>,
     /// The interval the pacing policy aims for, in milliseconds.
     pub target_ms: f64,
 }
@@ -2391,7 +2397,7 @@ impl Runtime {
             return Ok(());
         }
         let resolve = Some([s.resolve_width, s.resolve_height]);
-        let options = Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string());
+        let options = Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory, "vsync": s.vsync}).to_string());
         // Only a game with a startup gate knows the loading phase, and only at
         // its start.
         let loading = match (self.interface.clone(), self.startup.as_ref().filter(|_| self.reopening.is_none())) {
@@ -2483,6 +2489,7 @@ impl Runtime {
         let mut resident = None;
         if let Some(r) = next.spatial() {
             r.set_anti_aliasing(self.size.anti_aliasing);
+            let _ = r.set_vsync(self.size.vsync);
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
             }
@@ -3451,16 +3458,34 @@ impl Runtime {
             }
         }
     }
+    /// Supported VSync modes for the active desktop surface.
+    pub fn vsync_modes(&self) -> Vec<&'static str> {
+        match &self.view {
+            Some(View::Spatial(r)) => r.vsync_modes(),
+            _ => vec!["on"],
+        }
+    }
+    /// Active VSync mode on the desktop surface.
+    pub fn vsync_mode(&self) -> &'static str {
+        match &self.view {
+            Some(View::Spatial(r)) => r.vsync_mode(),
+            _ => self.size.vsync,
+        }
+    }
     pub fn resize(&mut self, size: Size) {
         if size == self.size {
             return;
         }
         let change_filter = self.size.anti_aliasing != size.anti_aliasing;
+        let change_vsync = self.size.vsync != size.vsync;
         self.size = size;
         match &mut self.view {
             Some(View::Spatial(r)) => {
                 if change_filter {
                     r.set_anti_aliasing(size.anti_aliasing);
+                }
+                if change_vsync {
+                    let _ = r.set_vsync(size.vsync);
                 }
                 r.resize(
                     size.width,
@@ -3588,6 +3613,12 @@ impl Runtime {
         }
         if let Some(shading) = args.shading {
             opts.insert("shading".into(), shading);
+        }
+        if let Some(scale) = args.cluster_error_scale {
+            opts.insert("clusterErrorScale".into(), json!(scale));
+        }
+        if let Some(mib) = args.shadow_cache_mib {
+            opts.insert("shadowCacheMiB".into(), json!(mib));
         }
         let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size, &missed);
         let split = !views.is_empty();

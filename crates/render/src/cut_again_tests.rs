@@ -36,7 +36,7 @@ fn what_is_hidden_changes_no_detail_of_the_rest() {
     let mut cuts = Cuts::new(&d, &groups, &jobs, &[], false, 3000, false).unwrap().unwrap();
     let source = empty(&d, "source", B::STORAGE | B::COPY_DST, 4096 * 4);
     cuts.install(&q, PAGE, 1000, 8 * LEAF);
-    cuts.prepare(&q, &jobs, -1., false);
+    cuts.prepare(&q, &jobs, -1., false, 1.);
     let frame = crate::lighting::Frame {
         clip: Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1., 0.07),
         screen: vec4(128., 128., 0., 0.),

@@ -76,7 +76,7 @@ impl Rig {
     fn look(&mut self, away: f32, again: bool) -> Look {
         self.jobs.reset();
         self.jobs.submit(0, 0, Mat4::from_translation(vec3(0., 0., -away)));
-        self.cuts.prepare(&self.q, &self.jobs, -1., false);
+        self.cuts.prepare(&self.q, &self.jobs, -1., false, 1.);
         let frame = crate::lighting::Frame {
             clip: Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1., 0.07),
             screen: vec4(2000., 2000., 0., 0.),

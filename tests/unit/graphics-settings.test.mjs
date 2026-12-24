@@ -1,0 +1,238 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import vm from 'node:vm'
+import {
+  Resolution,
+  Cadence,
+  GraphicsSettings,
+  GRAPHICS_OPTIONS,
+  QUALITY_MODES,
+  ANTI_ALIASING_MODES,
+  outputPreference,
+  sceneSize,
+  shadowCacheBudget,
+} from '../../web/resolution.mjs'
+
+const hostSrc = readFileSync(new URL('../../web/platform.mjs', import.meta.url), 'utf8')
+const block = (a, b) => hostSrc.slice(hostSrc.indexOf(a), hostSrc.indexOf(b, hostSrc.indexOf(a)))
+
+function makeHost(saved = new Map()) {
+  const storage = {
+    getItem: k => (saved.has(k) ? saved.get(k) : null),
+    setItem: (k, v) => saved.set(k, String(v)),
+    removeItem: k => saved.delete(k),
+  }
+  const sent = []
+  const ctx = {
+    Resolution,
+    Cadence,
+    GraphicsSettings,
+    GRAPHICS_OPTIONS,
+    QUALITY_MODES,
+    ANTI_ALIASING_MODES,
+    outputPreference,
+    sceneSize,
+    shadowCacheBudget,
+    phone: () => false,
+    outputOptions: () => ({ output: 'auto', displayRange: 'standard' }),
+    storeOutput: mode => {
+      if (!['auto', 'sdr', 'hdr'].includes(mode)) return false
+      storage.setItem('game.renderer.output', mode)
+      return true
+    },
+    localStorage: storage,
+    innerWidth: 1920,
+    innerHeight: 1080,
+    devicePixelRatio: 1,
+    navigator: { hardwareConcurrency: 8 },
+    stereo: null,
+    ready: true,
+    busy: false,
+    telemetry: { output: { mode: 'sdr' } },
+    settings: { scale: 1 },
+    presented: [],
+    getComputedStyle: () => ({}),
+    byId() {},
+    sample: (items, msg) => items.push(msg),
+    errors: [],
+    windowDisplay: () => ({ windowMode: 'windowed', windowModes: ['windowed'], windowPending: false, windowError: null }),
+    send: (op, fields) => sent.push({ op, ...fields }),
+  }
+  const api = vm.runInNewContext(
+    [
+      block('function preference(', 'let worker,game,hud').replace(/\bexport function /g, 'function '),
+      block('function size()', '// Drop device state'),
+      block('function command(', 'function pollDevices('),
+      block('export function displayControl()', 'export function inspect()').replace(/\bexport function /g, 'function '),
+      `let view = size()
+      renderFeatures = { spatial: true, antiAliasing: true }
+      const ctrl = displayControl()
+      ;({
+        ctrl,
+        read: graphicsDisplay,
+        command: (name, data) => command({ kind: 'platform', name, data }),
+        compile: () => graphicsSettings.compile(resolution.shading),
+        get profile() { return profile },
+        get qualityChoice() { return qualityChoice },
+        get view() { return view },
+        get busy() { return busy },
+      })`,
+    ].join('\n'),
+    ctx,
+  )
+  return { api, ctx, sent, saved }
+}
+
+test('GraphicsSettings defaults to auto, validates atomically, compiles relief precedence, and persists', () => {
+  const g = new GraphicsSettings()
+  assert.equal(g.customized, false)
+  assert.equal(g.toStored(), null)
+  assert.deepEqual(g.compile(null), { shading: null, clusterErrorScale: null })
+
+  // Automatic relief passes through when groups are auto.
+  const relief = { meshTracing: false, sunDetail: false, softShadows: false, ambientOcclusion: false }
+  assert.deepEqual(g.compile(relief), { shading: relief, clusterErrorScale: null })
+
+  // Explicit player groups override relief while auto groups still follow relief.
+  g.applyPatch({
+    shadows: 'high',
+    ambientOcclusion: 'low',
+    postProcess: 'low',
+    bloom: true,
+    geometry: 'low',
+    surfaceDetail: 'medium',
+  })
+  assert.equal(g.customized, true)
+  const compiled = g.compile(relief)
+  assert.equal(compiled.clusterErrorScale, 3.0)
+  assert.equal(compiled.shading.meshTracing, false, 'auto reflections still accept relief')
+  assert.equal(compiled.shading.sunDetail, true, 'explicit shadows override relief')
+  assert.equal(compiled.shading.softShadows, true)
+  assert.equal(compiled.shading.ambientOcclusion, true)
+  assert.equal(compiled.shading.ambientOcclusionQuality, 'low')
+  assert.equal(compiled.shading.bloom, true, 'individual bloom toggle overrides postProcess=low')
+  assert.equal(compiled.shading.motionBlur, false)
+  assert.equal(compiled.shading.depthOfField, false)
+  assert.equal(compiled.shading.tsrSharpening, false)
+  assert.equal(compiled.shading.parallax, false)
+  assert.equal(compiled.shading.decals, true)
+
+  // Atomic validation rejects invalid updates without mutating state.
+  const before = g.model()
+  assert.throws(() => g.applyPatch({ shadows: 'low', bogus: 'high' }))
+  assert.throws(() => g.applyPatch({ shadows: 'off' }))
+  assert.throws(() => g.applyPatch({ ambientOcclusion: 'medium' }))
+  assert.throws(() => g.applyPatch({ bloom: 'maybe' }))
+  assert.deepEqual(g.model(), before)
+
+  // Storage round-trip and lenient recovery from corrupted JSON.
+  const stored = g.toStored()
+  assert.deepEqual(GraphicsSettings.fromStored(stored).model(), before)
+  assert.equal(GraphicsSettings.fromStored('{broken').customized, false)
+  assert.equal(GraphicsSettings.fromStored('{"shadows":"low","bad":"nope"}').shadows, 'low')
+
+  // Reset clears all custom groups and can combine with fresh overrides.
+  g.applyPatch({ reset: true, reflections: 'low' })
+  assert.equal(g.shadows, 'auto')
+  assert.equal(g.reflections, 'low')
+  assert.equal(g.compile(null).shading.refraction, false)
+  g.applyPatch({ reset: true })
+  assert.equal(g.customized, false)
+  assert.equal(g.toStored(), null)
+})
+
+test('web player supports command("graphics"), command("quality"), and persists across reload', () => {
+  const saved = new Map()
+  const { api, ctx, sent } = makeHost(saved)
+
+  assert.equal(api.profile, 'standard')
+  assert.equal(api.qualityChoice, 'auto')
+  assert.equal(api.read().graphics.customized, false)
+  assert.deepEqual([...api.read().qualityModes], [...QUALITY_MODES])
+
+  // Player tweaks individual graphics groups -> persisted, no worker reconnect.
+  api.command('graphics', { shadows: 'low', ambientOcclusion: 'off', geometry: 'medium', motionBlur: 'off' })
+  assert.equal(ctx.errors.length, 0)
+  assert.equal(sent.length, 0)
+  assert.equal(api.read().graphics.shadows, 'low')
+  assert.equal(api.read().graphics.ambientOcclusion, 'off')
+  assert.equal(api.read().graphics.geometry, 'medium')
+  assert.equal(api.read().graphics.motionBlur, 'off')
+  assert.equal(api.read().graphics.customized, true)
+  const compiled = api.compile()
+  assert.equal(compiled.clusterErrorScale, 1.75)
+  assert.equal(compiled.shading.localShadowMaps, false)
+  assert.equal(compiled.shading.ambientOcclusion, false)
+  assert.equal(compiled.shading.motionBlur, false)
+
+  // Reboot restores persisted graphics settings cleanly.
+  const reboot = makeHost(saved).api
+  assert.equal(reboot.read().graphics.shadows, 'low')
+  assert.equal(reboot.read().graphics.ambientOcclusion, 'off')
+  assert.equal(reboot.read().graphics.geometry, 'medium')
+  assert.equal(reboot.read().graphics.motionBlur, 'off')
+
+  // Selecting an overall quality tier resets custom graphics overrides (Unreal behavior)
+  // and reconnects the worker with the new profile.
+  api.command('quality', { mode: 'compact' })
+  assert.equal(api.profile, 'compact')
+  assert.equal(api.qualityChoice, 'compact')
+  assert.equal(api.read().graphics.customized, false)
+  assert.equal(saved.get('game.renderer.profile'), 'compact')
+  assert.equal(saved.has('game.renderer.graphics'), false)
+  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'compact' })
+
+  // Invalid commands report clean errors and leave state intact.
+  api.command('quality', { mode: 'extreme' })
+  api.command('graphics', { unknownKey: 'low' })
+  api.command('vsync', { mode: 'off' })
+  assert.equal(ctx.errors.length, 3)
+  assert.equal(api.profile, 'compact')
+})
+
+test('live displayControl applies session-scoped settings without polluting localStorage unless persist=true', () => {
+  const saved = new Map()
+  const { api, sent } = makeHost(saved)
+
+  const res = api.ctrl.apply({
+    shadows: 'low',
+    ambientOcclusion: 'off',
+    antiAliasing: 'fxaa',
+    resolution: 0.75,
+    frameLimit: 60,
+    shadowCacheMiB: 8,
+  })
+  assert.equal(res.reconnected, false)
+  assert.equal(saved.size, 0, 'session-scoped live tweaks must not write to localStorage')
+  assert.equal(res.display.graphics.shadows, 'low')
+  assert.equal(res.display.graphics.ambientOcclusion, 'off')
+  assert.equal(res.display.antiAliasing, 'fxaa')
+  assert.equal(res.display.resolution, 0.75)
+  assert.equal(res.display.frameLimit, 60)
+  assert.equal(res.display.shadowCacheMiB, 8)
+
+  // Quality tier switch in live mode reconnects worker and preserves explicit overrides when sent together.
+  const qRes = api.ctrl.apply({ quality: 'high', shadows: 'medium' })
+  assert.equal(qRes.reconnected, true)
+  assert.equal(qRes.display.profile, 'high')
+  assert.equal(qRes.display.graphics.shadows, 'medium')
+  assert.equal(saved.size, 0)
+  assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'high' })
+
+  // resetAll returns every display and graphics preference to Auto without persisting.
+  const reset = api.ctrl.apply({ resetAll: true })
+  assert.equal(reset.display.quality, 'auto')
+  assert.equal(reset.display.profile, 'standard')
+  assert.equal(reset.display.antiAliasing, 'tsr')
+  assert.equal(reset.display.resolution, 'auto')
+  assert.equal(reset.display.frameLimit, 'auto')
+  assert.equal(reset.display.shadowCacheMiB, 'auto')
+  assert.equal(reset.display.graphics.customized, false)
+  assert.equal(saved.size, 0)
+
+  // Explicit persist: true writes to localStorage.
+  api.ctrl.apply({ shadows: 'low', antiAliasing: 'off' }, { persist: true })
+  assert.equal(saved.get('game.renderer.antiAliasing'), 'off')
+  assert.match(saved.get('game.renderer.graphics'), /"shadows":"low"/)
+})

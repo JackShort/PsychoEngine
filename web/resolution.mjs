@@ -3,6 +3,136 @@
 // budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
 export const ANTI_ALIASING_MODES=Object.freeze(['tsr','fxaa','off'])
+export const QUALITY_MODES=Object.freeze(['auto','mobile','compact','standard','high','ultra'])
+export const GRAPHICS_OPTIONS=Object.freeze({
+  shadows:Object.freeze(['auto','low','medium','high']),
+  ambientOcclusion:Object.freeze(['auto','off','low','high']),
+  reflections:Object.freeze(['auto','low','medium','high']),
+  geometry:Object.freeze(['auto','low','medium','high']),
+  surfaceDetail:Object.freeze(['auto','low','medium','high']),
+  postProcess:Object.freeze(['auto','low','medium','high']),
+  bloom:Object.freeze(['auto','off','on']),
+  motionBlur:Object.freeze(['auto','off','on']),
+  depthOfField:Object.freeze(['auto','off','on']),
+  tsrSharpening:Object.freeze(['auto','off','on']),
+})
+const GRAPHICS_KEYS=Object.freeze(Object.keys(GRAPHICS_OPTIONS))
+const TOGGLE_KEYS=new Set(['bloom','motionBlur','depthOfField','tsrSharpening'])
+export class GraphicsSettings {
+  constructor(initial=null){
+    this.reset()
+    if(initial&&typeof initial==='object')this.load(initial)
+  }
+  reset(){
+    for(const key of GRAPHICS_KEYS)this[key]='auto'
+  }
+  get customized(){
+    return GRAPHICS_KEYS.some(key=>this[key]!=='auto')
+  }
+  load(obj){
+    for(const key of GRAPHICS_KEYS){
+      const v=obj?.[key]
+      if(typeof v==='string'&&GRAPHICS_OPTIONS[key].includes(v))this[key]=v
+    }
+  }
+  static fromStored(text){
+    const g=new GraphicsSettings()
+    if(typeof text!=='string'||!text)return g
+    try{
+      const parsed=JSON.parse(text)
+      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))g.load(parsed)
+    }catch{}
+    return g
+  }
+  toStored(){
+    if(!this.customized)return null
+    const out={}
+    for(const key of GRAPHICS_KEYS)if(this[key]!=='auto')out[key]=this[key]
+    return JSON.stringify(out)
+  }
+  applyPatch(patch){
+    if(!patch||typeof patch!=='object'||Array.isArray(patch))throw Error('Expected a graphics settings object')
+    const next={}
+    for(const key of GRAPHICS_KEYS)next[key]=this[key]
+    if(patch.reset!==undefined){
+      if(typeof patch.reset!=='boolean')throw Error('Expected boolean for graphics.reset')
+      if(patch.reset)for(const key of GRAPHICS_KEYS)next[key]='auto'
+    }
+    for(const [key,raw] of Object.entries(patch)){
+      if(key==='reset')continue
+      const choices=GRAPHICS_OPTIONS[key]
+      if(!choices)throw Error('Unknown graphics setting '+key)
+      let value=raw
+      if(TOGGLE_KEYS.has(key)&&typeof raw==='boolean')value=raw?'on':'off'
+      if(typeof value!=='string'||!choices.includes(value)){
+        throw Error('Expected '+key+' to be '+choices.join(', '))
+      }
+      next[key]=value
+    }
+    for(const key of GRAPHICS_KEYS)this[key]=next[key]
+    return this.model()
+  }
+  model(){
+    const out={}
+    for(const key of GRAPHICS_KEYS)out[key]=this[key]
+    out.customized=this.customized
+    return out
+  }
+  compile(relief=null){
+    const shading={}
+    if(relief&&typeof relief==='object'){
+      for(const [key,value] of Object.entries(relief)){
+        let allow=true
+        if(key==='meshTracing'||key==='glossyPass'||key==='refraction')allow=this.reflections==='auto'
+        else if(key==='sunDetail'||key==='softShadows'||key==='localSoftShadows'||key==='shadowCascades'||key==='localShadowMaps')allow=this.shadows==='auto'
+        else if(key==='ambientOcclusion'||key==='ambientOcclusionQuality')allow=this.ambientOcclusion==='auto'
+        if(allow)shading[key]=value
+      }
+    }
+    if(this.shadows==='low'){
+      shading.shadowCascades=false;shading.sunDetail=false;shading.softShadows=false;shading.localSoftShadows=false;shading.localShadowMaps=false
+    }else if(this.shadows==='medium'){
+      shading.shadowCascades=true;shading.sunDetail=false;shading.softShadows=false;shading.localSoftShadows=false;shading.localShadowMaps=true
+    }else if(this.shadows==='high'){
+      shading.shadowCascades=true;shading.sunDetail=true;shading.softShadows=true;shading.localSoftShadows=true;shading.localShadowMaps=true
+    }
+    if(this.ambientOcclusion==='off'){
+      shading.ambientOcclusion=false
+    }else if(this.ambientOcclusion==='low'){
+      shading.ambientOcclusion=true;shading.ambientOcclusionQuality='low'
+    }else if(this.ambientOcclusion==='high'){
+      shading.ambientOcclusion=true;shading.ambientOcclusionQuality='high'
+    }
+    if(this.reflections==='low'){
+      shading.meshTracing=false;shading.refraction=false
+    }else if(this.reflections==='medium'){
+      shading.meshTracing=false;shading.refraction=true
+    }else if(this.reflections==='high'){
+      shading.meshTracing=true;shading.glossyPass=true;shading.refraction=true
+    }
+    if(this.surfaceDetail==='low'){
+      for(const k of ['parallax','decals','decalMaps','subsurface','strands','layerBlend','wrinkles','anisotropy'])shading[k]=false
+    }else if(this.surfaceDetail==='medium'){
+      for(const k of ['parallax','strands','wrinkles'])shading[k]=false
+      for(const k of ['decals','decalMaps','subsurface','layerBlend','anisotropy'])shading[k]=true
+    }else if(this.surfaceDetail==='high'){
+      for(const k of ['parallax','decals','decalMaps','subsurface','strands','layerBlend','wrinkles','anisotropy'])shading[k]=true
+    }
+    if(this.postProcess==='low'){
+      shading.bloom=false;shading.motionBlur=false;shading.depthOfField=false;shading.tsrSharpening=false
+    }else if(this.postProcess==='medium'){
+      shading.bloom=true;shading.motionBlur=false;shading.depthOfField=false;shading.tsrSharpening=true
+    }else if(this.postProcess==='high'){
+      shading.bloom=true;shading.motionBlur=true;shading.depthOfField=true;shading.tsrSharpening=true
+    }
+    for(const key of TOGGLE_KEYS){
+      if(this[key]==='off')shading[key]=false
+      else if(this[key]==='on')shading[key]=true
+    }
+    const clusterErrorScale=this.geometry==='low'?3.0:this.geometry==='medium'?1.75:this.geometry==='high'?1.0:null
+    return {shading:Object.keys(shading).length?shading:null,clusterErrorScale}
+  }
+}
 const heights=[540,720,900,1080,1440,2160,2880,4320]
 const outputs=['auto',...heights.map(h=>h+'p'),'native']
 export const outputPreference=value=>outputs.includes(value)?value:'auto'
@@ -199,6 +329,24 @@ export class Resolution {
     this.intervals=[]
     this.last=null
     this.relief?.resetWindow()
+  }
+  retarget(profile='standard',frame=0){
+    this.low=profile==='compact'||profile==='mobile'
+    this.ms=1000/(this.low?30:60)
+    this.gpuBudget=this.low?24:12
+    this.memoryBudget=(this.low?192:384)*1048576
+    this.floor=this.low?.58:.66
+    this.start=profile==='mobile'?.66:this.low?.73:.88
+    if(this.mode==='auto')this.scale=this.start
+    this.relief=new QualityController(profile)
+    this.memory=null
+    this.memoryStuck=false
+    this.lastDirection=0
+    this.oscillations=0
+    this.pressureCeiling=null
+    this.stableWindows=0
+    this.lastChangeFrame=frame-1000
+    this.reset(frame)
   }
   configure(mode,frame=0){
     if(mode==='auto'){
@@ -424,6 +572,10 @@ export class Cadence {
     this.history=[]
     this.reset()
     this.configure(preference)
+  }
+  retarget(profile='standard',frame=0){
+    this.base=profile==='compact'||profile==='mobile'?30:60
+    this.reset(frame)
   }
   configure(hz,frame=0){
     if(hz!=='auto'&&![30,40,60,90,120,144,165,240,360].includes(hz))return false

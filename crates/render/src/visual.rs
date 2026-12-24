@@ -4745,7 +4745,7 @@ impl Visuals {
     pub fn handy(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.ahead.pages.iter().copied()
     }
-    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
+    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32],error_scale:f32){
         let need=self.cuts.as_ref().map(Cuts::need);
         self.planner.pages.count(need.as_ref());
         // A lowered ceiling takes effect before the page table snapshot.
@@ -4766,7 +4766,7 @@ impl Visuals {
                 let all=share(&need,true);
                 c.crowd=[if c.has_casters(){share(&pages.demand(Some(c.seen())),false)}else{all},all];
             }
-            c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
+            c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported,error_scale)
         }
     }
     /// Bytes that missing hierarchy pages may take now, how many of them are

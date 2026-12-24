@@ -60,6 +60,10 @@ export function installStudio() {
       .sc-dot.dynamic{background:#ff55cc}
       .sc-foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:10px;color:#8fa6bf}
       .sc-empty{padding:10px 8px;text-align:center;color:#8fa6bf;font-size:11px}
+      .gfx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:6px 10px;width:100%}
+      .gfx-item{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#cfe2f7}
+      .gfx-item select{min-width:84px}
+      .gfx-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;width:100%;padding-bottom:4px;border-bottom:1px solid rgba(255,255,255,.1)}
       .tag{color:#7ee8ff;font-weight:700;margin-right:4px}
       .sep{width:1px;height:16px;background:rgba(255,255,255,.15);margin:0 4px}
       .hoverbar{position:fixed;left:10px;bottom:10px;background:rgba(10,15,24,.88);border:1px solid rgba(120,165,210,.28);
@@ -460,6 +464,118 @@ export function installStudio() {
 
     cacheBox.append(cacheBar, cascadeRow, cascadeMeta, casterWrap, casterFoot)
     topbar.appendChild(cacheBox)
+
+    const gfxBox = document.createElement('div')
+    gfxBox.className = 'row cache hidden'
+    gfxBox.setAttribute('aria-label', 'Graphics settings')
+    gfxBox.dataset.panel = 'graphics'
+    const gfxBtn = mkBtn('Graphics', () => {
+      const open = gfxBox.classList.toggle('hidden') === false
+      gfxBtn.setAttribute('aria-expanded', String(open))
+      gfxBtn.classList.toggle('on', open)
+      if (open) syncGraphicsPanel()
+    })
+    gfxBtn.dataset.action = 'graphics'
+    gfxBtn.setAttribute('aria-expanded', 'false')
+    gfxBtn.classList.add('hidden')
+    modeRow.appendChild(gfxBtn)
+
+    const gfxBar = document.createElement('div')
+    gfxBar.className = 'gfx-bar'
+    const gfxStatus = document.createElement('span')
+    gfxStatus.className = 'tag'
+    const gfxResetBtn = mkBtn('Reset to Auto', () => {
+      try {
+        globalThis.__studioDisplay?.apply?.({ resetAll: true }, { persist: false })
+        syncGraphicsPanel()
+        notify('Graphics reset to Auto (session)')
+      } catch (err) {
+        notify(err.message || 'Reset failed')
+      }
+    }, 'pill sm')
+    gfxResetBtn.dataset.action = 'graphics-reset'
+    gfxBar.append(gfxStatus, gfxResetBtn)
+
+    const gfxGrid = document.createElement('div')
+    gfxGrid.className = 'gfx-grid'
+    const gfxSelects = new Map()
+    const GFX_CONTROLS = [
+      ['quality', 'Quality', () => globalThis.__studioDisplay?.read?.()?.qualityModes || ['auto', 'mobile', 'compact', 'standard', 'high', 'ultra']],
+      ['outputResolution', 'Resolution', () => globalThis.__studioDisplay?.read?.()?.outputResolutions || ['auto', 'native']],
+      ['resolution', 'Render scale', () => ['auto', '0.5', '0.66', '0.75', '0.85', '1']],
+      ['antiAliasing', 'Anti-aliasing', () => globalThis.__studioDisplay?.read?.()?.antiAliasingModes || ['tsr', 'fxaa', 'off']],
+      ['frameLimit', 'Frame cap', () => ['auto', '30', '60', '90', '120', '144']],
+      ['shadows', 'Shadows', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.shadows || ['auto', 'low', 'medium', 'high']],
+      ['ambientOcclusion', 'AO', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.ambientOcclusion || ['auto', 'off', 'low', 'high']],
+      ['reflections', 'Reflections', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.reflections || ['auto', 'low', 'medium', 'high']],
+      ['geometry', 'Geometry LOD', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.geometry || ['auto', 'low', 'medium', 'high']],
+      ['surfaceDetail', 'Surface', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.surfaceDetail || ['auto', 'low', 'medium', 'high']],
+      ['postProcess', 'Post-FX', () => globalThis.__studioDisplay?.read?.()?.graphicsOptions?.postProcess || ['auto', 'low', 'medium', 'high']],
+      ['bloom', 'Bloom', () => ['auto', 'off', 'on']],
+      ['motionBlur', 'Motion blur', () => ['auto', 'off', 'on']],
+      ['depthOfField', 'Depth of field', () => ['auto', 'off', 'on']],
+      ['tsrSharpening', 'TSR sharpen', () => ['auto', 'off', 'on']],
+    ]
+    for (const [key, label] of GFX_CONTROLS) {
+      const wrap = document.createElement('label')
+      wrap.className = 'gfx-item'
+      const span = document.createElement('span')
+      span.textContent = label
+      const sel = document.createElement('select')
+      sel.className = 'pill'
+      sel.dataset.setting = key
+      sel.setAttribute('aria-label', label)
+      sel.onchange = () => {
+        let value = sel.value
+        if (key === 'resolution' && value !== 'auto') value = Number(value)
+        if (key === 'frameLimit' && value !== 'auto') value = Number(value)
+        try {
+          globalThis.__studioDisplay?.apply?.({ [key]: value }, { persist: false })
+          syncGraphicsPanel()
+          notify(`${label} → ${sel.value}`)
+        } catch (err) {
+          notify(err.message || `Failed to update ${label}`)
+          syncGraphicsPanel()
+        }
+        sel.blur()
+      }
+      wrap.append(span, sel)
+      gfxGrid.appendChild(wrap)
+      gfxSelects.set(key, sel)
+    }
+    gfxBox.append(gfxBar, gfxGrid)
+    topbar.appendChild(gfxBox)
+
+    function syncGraphicsPanel() {
+      const ctrl = globalThis.__studioDisplay
+      const d = ctrl?.read?.()
+      if (!d || !d.graphics) {
+        gfxBtn.classList.add('hidden')
+        gfxBox.classList.add('hidden')
+        gfxBtn.classList.remove('on')
+        gfxBtn.setAttribute('aria-expanded', 'false')
+        return
+      }
+      gfxBtn.classList.remove('hidden')
+      const custom = d.graphics.customized ? ' · custom' : ''
+      gfxBtn.textContent = `Graphics · ${d.profile}${custom}`
+      const scalePct = Number.isFinite(d.scale) ? Math.round(d.scale * 100) + '%' : '—'
+      const sizeStr = Array.isArray(d.outputSize) ? `${d.outputSize[0]}×${d.outputSize[1]}` : ''
+      gfxStatus.textContent = `${d.profile} (${d.quality}) · ${sizeStr} @ ${scalePct} · ${d.antiAliasing || 'tsr'}${d.relief ? ` · relief:${d.relief.label}` : ''}`
+      for (const [key, , getChoices] of GFX_CONTROLS) {
+        const sel = gfxSelects.get(key)
+        if (!sel) continue
+        const choices = [...getChoices()]
+        const current = key in d.graphics ? String(d.graphics[key]) : String(d[key] ?? 'auto')
+        if (!choices.includes(current)) choices.push(current)
+        const sig = choices.join('|')
+        if (sel.dataset.sig !== sig) {
+          sel.dataset.sig = sig
+          sel.replaceChildren(...choices.map(c => new Option(c, c)))
+        }
+        if (shadow.activeElement !== sel) sel.value = current
+      }
+    }
     budget.onchange = () => {
       globalThis.__studioShadowCache?.(budget.value)
       edit.resampleShadows?.()
@@ -646,7 +762,10 @@ export function installStudio() {
     }
     new PerformanceObserver(list => {
       const mark = list.getEntriesByName('game-passes').at(-1)
-      if (mark) cacheSample(mark.detail)
+      if (mark) {
+        cacheSample(mark.detail)
+        syncGraphicsPanel()
+      }
     }).observe({type: 'mark', buffered: true})
 
     // Screen-space transform gizmo projection + drag
@@ -1317,6 +1436,7 @@ export function installStudio() {
       renderInspector(st)
       renderHistory(st)
       renderShadowCasters()
+      syncGraphicsPanel()
     }
 
     edit.subscribe(render)

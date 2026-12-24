@@ -239,26 +239,45 @@ A game opens in a window unless `presentation` in `ui/config.json` asks for anot
 
 The [desktop player](native-player.md#moving-the-window-and-switching-modes) remembers successful changes per game. Browsers offer only windowed and fullscreen when the page has permission. Issue the command from a click, tap or key press. A delayed command can lose user activation. Escape or a browser control can exit fullscreen, and reloading the page starts windowed.
 
-### Scene resolution, render scale and anti-aliasing
+### Scene resolution, render scale, graphics settings and anti-aliasing
 
-The official spatial players expose independent settings on `u.game.display`. Read the current model after each change. Hide a selector when its capabilities are missing. The host owns these preferences, so changing them does not add a simulation input or change a recording.
+The official spatial players expose independent display and graphics settings on `u.game.display`. Everything is opt-in: a game that draws no settings menu runs automatically on hardware-detected tiers, adaptive render scaling, and shading relief. Read the current model after each change, and hide a selector when its capabilities are missing or contain only one option. The host owns these preferences, so changing them never adds a simulation input or alters a recording.
 
 | Setting | Model | Command |
 | --- | --- | --- |
+| Quality preset | `quality` (`auto` or tier), `qualityModes` and live `profile` | `command("quality", {mode:"high"})` |
+| Graphics groups | `graphics` (`shadows`, `ambientOcclusion`, `reflections`, `geometry`, `surfaceDetail`, `postProcess`, `bloom`, `motionBlur`, `depthOfField`, `tsrSharpening`, `customized`) and `graphicsOptions` | `command("graphics", {shadows:"medium", motionBlur:"off"})` |
+| Reset graphics | `graphics.customized` | `command("graphics", {reset:true})` |
 | Resolution | `outputResolution`, `outputResolutions` and actual `outputSize` in pixels | `command("outputResolution", {mode:"720p"})` |
 | Render scale | `resolution` for the preference and `scale` for the live fraction | `command("resolution", {scale:0.5})` |
 | Anti-aliasing | `antiAliasing` and `antiAliasingModes` | `command("antiAliasing", {mode:"fxaa"})` |
-| Quality, desktop only | `quality` for the preference and `profile` for the live tier | `command("quality", {mode:"high"})` |
+| Frame limit | `frameLimit` and live `targetHz` | `command("frameLimit", {hz:60})` |
+| VSync (desktop) | `vsync` and `vsyncModes` (`on`, `adaptive`, `off` when supported) | `command("vsync", {mode:"off"})` |
+| HDR output | `output.requested` and live `output.mode` | `command("output", {mode:"hdr"})` |
+| Sun shadow cache | `shadowCacheMiB` (`"auto"` or MiB) | `command("shadowCache", {mib:16})` |
 
-**Resolution** sets the scene output before compositing the UI. The default `auto` follows the profile limits. `native` fits the available surface up to 3840 × 2160. The host also offers heights from 540p through 2160p below the available height. These preserve the viewport aspect ratio. A smaller window temporarily limits the output and retains the selected mode for when the window grows again. Use `outputSize` to label the actual dimensions. The OS window, UI, hit testing and pointer coordinates stay on their original grids.
+**Quality** takes `auto`, `mobile`, `compact`, `standard`, `high` or `ultra` on both desktop and web. `auto` [chooses from the graphics card](graphics-memory.md#the-tier) on desktop or device heuristics in the browser. Changing tiers reconnects the renderer, so the picture is briefly held, and resets custom `graphics` overrides back to `"auto"` (pass `keepOverrides: true` to preserve them).
+
+**Graphics groups** let players tune individual subsystems on the next frame with no renderer reconnect. Every field defaults to `"auto"`, deferring to the active tier and automatic shading relief:
+
+- `shadows` (`auto`, `low`, `medium`, `high`): controls shadow cascades, sun detail cascade, soft sun/local shadow filtering, and local shadow maps.
+- `ambientOcclusion` (`auto`, `off`, `low`, `high`): disables horizon AO or selects 12-tap (`low`) vs 24-tap (`high`) sampling (bounded by Compact/Mobile).
+- `reflections` (`auto`, `low`, `medium`, `high`): controls traced mesh reflections, glossy pass, and glass refraction.
+- `geometry` (`auto`, `low`, `medium`, `high`): scales clustered mesh LOD error (`3.0×`, `1.75×`, `1.0×`).
+- `surfaceDetail` (`auto`, `low`, `medium`, `high`): controls parallax occlusion, decals, subsurface scattering, hair strands, layer blending, wrinkles, and anisotropy.
+- `postProcess` (`auto`, `low`, `medium`, `high`) plus individual toggles `bloom`, `motionBlur`, `depthOfField`, and `tsrSharpening` (`auto`, `off`, `on`, or boolean): individual toggles take precedence over `postProcess` when not `"auto"`.
+
+Explicit per-group overrides take precedence over automatic shading relief while leaving untouched `"auto"` groups free to adapt dynamically. A feature outside the active tier's ceiling (such as mesh tracing on Compact or bokeh DoF on Mobile) is never forced on.
+
+**Resolution** sets the scene output before compositing the UI. The default `auto` follows the profile limits. `native` fits the available surface up to the device limit (16,384 px). The host also offers heights from 540p through 4320p below the available height, preserving viewport aspect ratio. A smaller window temporarily limits the output and retains the selected mode for when the window grows again. Use `outputSize` to label the actual dimensions. The OS window, UI, hit testing and pointer coordinates stay on their original grids.
 
 **Render scale** applies inside that output. At 1280 × 720, `0.5` shades a 640 × 360 scene. Use `"auto"` for adaptive scaling or a numeric fraction from 0.46 through 1. Mobile applies its device budget to the internal grid.
 
 **Anti-aliasing** defaults to `tsr` for temporal reconstruction. `fxaa` smooths edges from the current frame and `off` skips edge filtering. Both spatial modes use bilinear scaling when needed, without projection jitter, sampled history or TSR sharpening. Switching back to TSR resets history. Authored render targets and offline film keep their own sampling settings.
 
-**Quality** takes `auto`, `mobile`, `compact`, `standard`, `high` or `ultra`. `auto` [chooses from the graphics card](graphics-memory.md#the-tier). A change connects a new renderer, so the picture is briefly held.
+**VSync** reconfigures the desktop swapchain immediately without rebuilding pipelines (`on` = FIFO, `adaptive` = FIFO-relaxed when supported, `off` = Immediate or Mailbox when supported). Browsers always composite via VSync and report `vsyncModes: ["on"]`.
 
-Desktop remembers the choices per game. Browser storage is local to the origin. A browser that blocks storage still applies the change to the current session. To check the result in a stock player inspection, compare `display.outputSize` with `metrics.graphics.upscaling.resolve`, `internal` and `mode` after a fresh sample.
+Desktop remembers the choices per game (`game.renderer.*` in the player data folder). Browser storage is local to the origin. A browser that blocks storage still applies the change to the current session. To check the result in a stock player inspection, compare `display` with `metrics.graphics.shading` and `metrics.graphics.upscaling` after a fresh sample.
 
 ### Modifier keys and clicks
 

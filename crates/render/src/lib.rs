@@ -113,6 +113,8 @@ mod light_profiles;
 mod sun_pair;
 mod shadow_attribution;
 mod shadow_cache;
+/// Player- and live-mode-configurable graphics scalability settings.
+pub mod scalability;
 mod quality;mod cascades;mod decals;
 #[doc(hidden)]
 pub mod bends;

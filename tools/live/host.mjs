@@ -635,7 +635,8 @@ for(const name of ['main.mjs','runtime.mjs']){
   const body=original.toString()+'\n'+(name==='runtime.mjs'?hooks:
     'globalThis.__observePage=()=>typeof inspect==="function"?inspect():typeof world==="object"?{phase:world.mode,tick:world.latest,hud:world.hud,audio:{enabled:world.settings.sound}}:{phase:mode,tick:hud?.tick,hud};\n')
   const shadowControl=config.editable?'\nif(typeof setShadowCacheBudget==="function")globalThis.__studioShadowCache=setShadowCacheBudget;\n':''
-  const instrumented=name==='main.mjs'?body+audioHook(manifest)+shadowControl:body
+  const displayControlHook='\nif(typeof displayControl==="function")globalThis.__studioDisplay=displayControl();\n'
+  const instrumented=name==='main.mjs'?body+audioHook(manifest)+shadowControl+displayControlHook:body
   await page.route(server.url+manifest.files[name].path,r=>r.fulfill({body:instrumented,contentType:'text/javascript',headers:{
     'cache-control':'no-store','cross-origin-resource-policy':'same-origin','cross-origin-embedder-policy':'require-corp'}}))
 }
@@ -678,6 +679,10 @@ async function inspect(args,capture){
   if(want.has('audio'))item.audio={...(main.screen?.audio||{unavailable:'No active audio context'}),
     measurement:'Scheduled Web Audio graph. Physical output level and speaker latency are unavailable.'}
   if(want.has('input'))item.input={...item.input,...main.screen?.input,arrivals:main.arrival}
+  if(want.has('display')||want.has('renderer')){
+    const liveDisplay=main.screen?.display??await page.evaluate(()=>globalThis.__studioDisplay?.read?.()??globalThis.__observePage?.()?.display??null)
+    if(liveDisplay)item.display=liveDisplay
+  }
   item.presentation={...main,screen:undefined,arrival:undefined}
   item.phase=main.screen?.phase
   item.viewTick=main.screen?.tick
@@ -1069,6 +1074,51 @@ async function dispatch({op,args:a={},token}){
       },{cmd:a,items:resolvedSelect?resolvedSelect.items:null})
       return {...state,liveBuild,liveRevision}
     }
+    case 'graphics':{
+      const hasPatch=a.patch&&typeof a.patch==='object'&&Object.keys(a.patch).length>0
+      if(!hasPatch){
+        const display=await page.evaluate(()=>globalThis.__studioDisplay?.read?.()??globalThis.__observePage?.()?.display??null)
+        const snap=await worker.evaluate(()=>globalThis.__observeFrame({parts:['renderer'],capture:false})).catch(()=>null)
+        const shading=snap?.renderer?.shading??await page.evaluate(()=>globalThis.__observePage?.()?.metrics?.graphics?.shading??null)
+        return {
+          instance,
+          build:liveBuild,
+          display:display??{},
+          graphics:display?.graphics??{},
+          graphicsOptions:display?.graphicsOptions??{},
+          ...(shading&&{shading,upscaling:shading.upscaling}),
+        }
+      }
+      if(!config.controls)throw Error('Changing live graphics settings requires controls at launch')
+      const beforeFrame=await page.evaluate(()=>globalThis.__surfaceSession?.status?.()?.frame??0)
+      const applied=await page.evaluate(({patch,persist})=>{
+        const ctrl=globalThis.__studioDisplay
+        if(!ctrl)throw Error('Live display control is unavailable on this player')
+        return ctrl.apply(patch,{persist})
+      },{patch:a.patch,persist:!!a.persist})
+      if(applied.reconnected){
+        await page.waitForFunction(()=>{
+          const d=globalThis.__studioDisplay?.read?.()
+          return d&&d.ready&&!d.busy
+        },null,{timeout:120000})
+      }
+      // Wait for at least one rendered frame under the updated settings so
+      // renderer telemetry reflects the applied shading and upscaling state.
+      await page.waitForFunction(target=>(globalThis.__surfaceSession?.status?.()?.frame??0)>target,beforeFrame,{timeout:15000}).catch(()=>{})
+      const snap=await worker.evaluate(()=>globalThis.__observeFrame({parts:['renderer'],capture:false})).catch(()=>null)
+      const display=await page.evaluate(()=>globalThis.__studioDisplay?.read?.()??globalThis.__observePage?.()?.display??null)
+      const shading=snap?.renderer?.shading??await page.evaluate(()=>globalThis.__observePage?.()?.metrics?.graphics?.shading??null)
+      return {
+        instance,
+        build:liveBuild,
+        applied:applied.applied,
+        reconnected:!!applied.reconnected,
+        display:display??{},
+        graphics:display?.graphics??{},
+        graphicsOptions:display?.graphicsOptions??{},
+        ...(shading&&{shading,upscaling:shading.upscaling}),
+      }
+    }
     case 'studioAction':{
       if(!config.controls||!config.editable)throw Error('Live studio broker requires editable and controls at launch')
       return studioBroker.handleAction(a)
@@ -1193,7 +1243,7 @@ const ipc=net.createServer(client=>{
     try{
       const packet=JSON.parse(request)
       // A capture of a new debug view waits for its shaders.
-      if(packet.op==='captureClip'||packet.op==='capture'||packet.op==='selection')client.setTimeout(100000,()=>client.destroy())
+      if(packet.op==='captureClip'||packet.op==='capture'||packet.op==='selection'||packet.op==='graphics')client.setTimeout(100000,()=>client.destroy())
       const result=await dispatch(packet)
       client.end(JSON.stringify({ok:true,instance,build,result})+'\n')
     }catch(e){client.end(JSON.stringify({ok:false,error:String(e).slice(0,1350)})+'\n')}

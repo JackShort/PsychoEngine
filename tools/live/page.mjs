@@ -88,7 +88,7 @@ export function instrument() {
           if(active&&row.detailed){
             const current=globalThis.__observePage?.()
             row.screen={phase:document.body.dataset.phase||current?.phase,tick:current?.tick,input:current?.input,
-              hud:current?.hud,audio:current?.audio,ui:globalThis.__inspectUI?.({})}
+              display:current?.display,hud:current?.hud,audio:current?.audio,ui:globalThis.__inspectUI?.({})}
           }
           requestAnimationFrame(()=>{row.presentedBy=now();count++})
         })

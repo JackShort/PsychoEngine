@@ -2,12 +2,18 @@
 //! the render-scale governor. The scene resolves to this many pixels before
 //! the player composites the interface at the display's resolution.
 use crate::{runtime::Size, storage::Store};
-use render::Renderer;
+use render::{
+    Renderer,
+    scalability::{CompiledGraphics, GraphicsSettings, QUALITY_MODES, Vsync},
+};
 use serde_json::{Value, json};
 
 const OUTPUT: &str = "game.renderer.outputResolution";
 const AA: &str = "game.renderer.antiAliasing";
 const SCALE: &str = "game.renderer.resolution";
+const GRAPHICS: &str = "game.renderer.graphics";
+const VSYNC: &str = "game.renderer.vsync";
+const SHADOW_CACHE: &str = "game.renderer.shadowCacheMiB";
 const MAX_DIM: u32 = 16_384;
 const HEIGHTS: [(&str, u32); 8] = [
     ("540p", 540),
@@ -42,9 +48,31 @@ fn choices(height: u32, current: &str) -> impl Iterator<Item = &'static str> {
         .chain(std::iter::once("native"))
 }
 
+fn parse_shadow_cache(value: &Value) -> Result<Option<u32>, &'static str> {
+    match value {
+        Value::String(s) if s == "auto" => Ok(None),
+        Value::String(s)
+            if (s == "0" || (s.starts_with(|c: char| c.is_ascii_digit() && c != '0') && s.bytes().all(|b| b.is_ascii_digit()))) =>
+        {
+            s.parse::<u32>()
+                .map(Some)
+                .map_err(|_| "Expected shadow cache auto or a whole MiB value")
+        }
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or("Expected shadow cache auto or a whole MiB value"),
+        _ => Err("Expected shadow cache auto or a whole MiB value"),
+    }
+}
+
 pub struct Video {
     output: &'static str,
     aa: &'static str,
+    vsync: &'static str,
+    graphics: GraphicsSettings,
+    shadow_cache: Option<u32>,
     store: Option<Store>,
 }
 
@@ -55,6 +83,18 @@ impl Video {
         let get = |key| store.and_then(|s| s.get(key));
         let output = get(OUTPUT);
         let aa = get(AA);
+        let vsync = get(VSYNC)
+            .as_deref()
+            .and_then(Vsync::parse)
+            .unwrap_or_default()
+            .name();
+        let graphics = get(GRAPHICS)
+            .as_deref()
+            .map(GraphicsSettings::from_stored)
+            .unwrap_or_default();
+        let shadow_cache = get(SHADOW_CACHE)
+            .and_then(|s| parse_shadow_cache(&Value::String(s)).ok())
+            .flatten();
         Self {
             output: choices(u32::MAX, "")
                 .find(|&m| Some(m) == output.as_deref())
@@ -63,6 +103,9 @@ impl Video {
                 .into_iter()
                 .find(|&m| Some(m) == aa.as_deref())
                 .unwrap_or("tsr"),
+            vsync,
+            graphics,
+            shadow_cache,
             store: store.cloned(),
         }
     }
@@ -78,6 +121,12 @@ impl Video {
                 .map_err(|_| "Could not save video preference")?;
         }
         Ok(())
+    }
+
+    fn remove(&self, key: &str) {
+        if let Some(store) = &self.store {
+            store.remove(key);
+        }
     }
 
     pub fn save_scale(&self, value: &str) -> Result<(), &'static str> {
@@ -98,6 +147,72 @@ impl Video {
             .find(|&m| m == requested)
             .ok_or("Anti-aliasing mode unavailable")?;
         self.save(AA, self.aa)
+    }
+
+    #[cfg(test)]
+    pub fn graphics(&self) -> GraphicsSettings {
+        self.graphics
+    }
+
+    pub fn set_graphics(&mut self, patch: &Value) -> Result<(), String> {
+        self.graphics.apply_patch(patch)?;
+        match self.graphics.to_stored() {
+            Some(json) => self.save(GRAPHICS, &json).map_err(str::to_string)?,
+            None => self.remove(GRAPHICS),
+        }
+        Ok(())
+    }
+
+    pub fn reset_graphics(&mut self) {
+        if !self.graphics.is_auto() {
+            self.graphics.reset();
+            self.remove(GRAPHICS);
+        }
+    }
+
+    pub fn compiled(&self, relief: Option<&Value>) -> CompiledGraphics {
+        self.graphics.compile(relief)
+    }
+
+    #[cfg(test)]
+    pub fn vsync(&self) -> &'static str {
+        self.vsync
+    }
+
+    pub fn set_vsync(
+        &mut self,
+        requested: &str,
+        supported: &[&'static str],
+    ) -> Result<&'static str, &'static str> {
+        let Some(parsed) = Vsync::parse(requested) else {
+            return Err("Expected vsync on, adaptive or off");
+        };
+        let mode = parsed.name();
+        if !supported.contains(&mode) {
+            return Err("VSync mode unavailable on this display");
+        }
+        self.vsync = mode;
+        self.save(VSYNC, self.vsync)?;
+        Ok(self.vsync)
+    }
+
+    pub fn shadow_cache(&self) -> Option<u32> {
+        self.shadow_cache
+    }
+
+    pub fn shadow_cache_value(&self) -> Value {
+        match self.shadow_cache {
+            Some(mib) => json!(mib),
+            None => json!("auto"),
+        }
+    }
+
+    pub fn set_shadow_cache(&mut self, value: &Value) -> Result<(), &'static str> {
+        self.shadow_cache = parse_shadow_cache(value)?;
+        match self.shadow_cache {
+            Some(mib) => self.save(SHADOW_CACHE, &mib.to_string()),
+            None => self.save(SHADOW_CACHE, "auto"),
+        }
     }
 
     pub fn size(
@@ -136,6 +251,7 @@ impl Video {
             resolve_height,
             scale,
             anti_aliasing: self.aa,
+            vsync: self.vsync,
         }
     }
 
@@ -147,6 +263,10 @@ impl Video {
         display["outputSize"] = json!([size.resolve_width, size.resolve_height]);
         display["antiAliasing"] = json!(self.aa);
         display["antiAliasingModes"] = json!(Renderer::ANTI_ALIASING_MODES);
+        display["qualityModes"] = json!(QUALITY_MODES);
+        display["graphics"] = self.graphics.model();
+        display["graphicsOptions"] = GraphicsSettings::options();
+        display["shadowCacheMiB"] = self.shadow_cache_value();
     }
 }
 
@@ -282,6 +402,48 @@ mod tests {
             ("1080p", "off", Some(0.5))
         );
         assert_eq!(model(&saved, 1280, 720)["outputSize"], json!([1280, 720]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn graphics_vsync_and_shadow_cache_validate_persist_and_reset() {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-graphics-{}", std::process::id()));
+        let store = Store::new(&dir);
+        store.set(VSYNC, "bogus").unwrap();
+        store.set(GRAPHICS, r#"{"shadows":"low","bad":"x"}"#).unwrap();
+        store.set(SHADOW_CACHE, "16").unwrap();
+
+        let mut video = Video::new(Some(&store));
+        assert_eq!(video.vsync(), "on");
+        assert_eq!(video.shadow_cache(), Some(16));
+        assert_eq!(video.graphics().model()["shadows"], "low");
+        assert_eq!(video.graphics().model()["customized"], true);
+
+        video
+            .set_graphics(&json!({"ambientOcclusion": "off", "geometry": "low", "motionBlur": false}))
+            .unwrap();
+        assert!(video.set_graphics(&json!({"unknown": "low"})).is_err());
+        assert_eq!(video.set_vsync("off", &["on", "off"]), Ok("off"));
+        assert!(video.set_vsync("adaptive", &["on", "off"]).is_err());
+        assert!(video.set_shadow_cache(&json!("auto")).is_ok());
+        assert_eq!(video.shadow_cache(), None);
+        assert!(video.set_shadow_cache(&json!(-1)).is_err());
+
+        let reloaded = Video::new(Some(&store));
+        assert_eq!(reloaded.vsync(), "off");
+        assert_eq!(reloaded.shadow_cache(), None);
+        assert_eq!(reloaded.graphics().model()["ambientOcclusion"], "off");
+        assert_eq!(reloaded.graphics().model()["geometry"], "low");
+        assert_eq!(reloaded.graphics().model()["motionBlur"], "off");
+
+        let mut reset_v = reloaded;
+        reset_v.reset_graphics();
+        assert_eq!(reset_v.graphics().model()["customized"], false);
+        assert!(store.get(GRAPHICS).is_none());
+        let described = model(&reset_v, 1920, 1080);
+        assert_eq!(described["graphics"]["customized"], false);
+        assert_eq!(described["qualityModes"], json!(QUALITY_MODES));
+        assert!(described["graphicsOptions"]["shadows"].is_array());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

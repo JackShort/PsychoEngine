@@ -416,7 +416,7 @@ Where the host only supports composited fullscreen, including Wayland, the short
 
 The window opens again where the player left it, with its size and on the same monitor, also when it was maximized. A full screen opens on that monitor too. If the monitor is gone, the window opens in the middle of the main one. It keeps its size, or as much of it as fits with its title bar beside the task bar, or beside the menu bar and the Dock of a Mac. If the title bar would be out of reach, the window opens in the middle. The player writes this under `game.renderer.window` when the game closes. `--size` opens a window of that size instead, whatever the last run left or the project asks for, and leaves what is kept alone. Wayland tells no program where its window is, so only the size returns there.
 
-Spatial games can also offer [scene resolution, render scale and anti-aliasing](portable-ui.md#scene-resolution-render-scale-and-anti-aliasing). These apply both in a window and in fullscreen. The player remembers the preferences under `game.renderer.outputResolution`, `game.renderer.resolution` and `game.renderer.antiAliasing`. A script without a private data folder leaves the player's preferences alone.
+Spatial games can also offer [scene resolution, render scale, graphics settings, VSync and anti-aliasing](portable-ui.md#scene-resolution-render-scale-graphics-settings-and-anti-aliasing). These apply both in a window and in fullscreen. The player remembers the preferences under `game.renderer.outputResolution`, `game.renderer.resolution`, `game.renderer.antiAliasing`, `game.renderer.graphics`, `game.renderer.vsync`, and `game.renderer.shadowCacheMiB`. A script without a private data folder leaves the player's preferences alone.
 
 ## Checking parity
 

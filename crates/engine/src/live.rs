@@ -71,7 +71,7 @@ impl Host {
         stream.set_write_timeout(Some(Duration::from_secs(4)))?;
         stream.set_read_timeout(Some(Duration::from_secs(if op == "status" {
             3
-        } else if matches!(op, "captureClip" | "capture" | "selection") {
+        } else if matches!(op, "captureClip" | "capture" | "selection" | "graphics") {
             90
         } else {
             20
@@ -212,7 +212,13 @@ fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Re
 fn open(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let build = a.text("build")?;
     if a.get("profile").is_some() {
-        ensure!(matches!(a.text("profile")?, "standard" | "compact"), "expected standard or compact profile");
+        ensure!(
+            matches!(
+                a.text("profile")?,
+                "auto" | "mobile" | "compact" | "standard" | "high" | "ultra"
+            ),
+            "expected auto, mobile, compact, standard, high or ultra profile"
+        );
     }
     jobs::locate(db, build)?;
     // Resolve dependencies before reserving a durable launch request.
@@ -604,6 +610,141 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
     Ok(result)
 }
 
+fn validate_graphics_request(a: &Value) -> Result<(bool, serde_json::Map<String, Value>)> {
+    let mut patch = serde_json::Map::new();
+    let check_level = |name: &str, v: &Value| -> Result<Value> {
+        let s = v
+            .as_str()
+            .with_context(|| format!("expected {name} to be auto, low, medium or high"))?;
+        ensure!(
+            matches!(s, "auto" | "low" | "medium" | "high"),
+            "expected {name} to be auto, low, medium or high"
+        );
+        Ok(json!(s))
+    };
+    let check_toggle = |name: &str, v: &Value| -> Result<Value> {
+        match v {
+            Value::Bool(b) => Ok(json!(if *b { "on" } else { "off" })),
+            Value::String(s) if matches!(s.as_str(), "auto" | "off" | "on") => Ok(json!(s)),
+            _ => bail!("expected {name} to be auto, off or on"),
+        }
+    };
+    if let Some(v) = a.get("quality") {
+        let s = v.as_str().context("expected quality string")?;
+        ensure!(
+            matches!(s, "auto" | "mobile" | "compact" | "standard" | "high" | "ultra"),
+            "expected quality auto, mobile, compact, standard, high or ultra"
+        );
+        patch.insert("quality".into(), json!(s));
+    }
+    if let Some(v) = a.get("outputResolution") {
+        let s = v.as_str().context("expected outputResolution string")?;
+        ensure!(
+            matches!(
+                s,
+                "auto" | "540p" | "720p" | "900p" | "1080p" | "1440p" | "2160p" | "2880p" | "4320p" | "native"
+            ),
+            "expected outputResolution auto, 540p–4320p or native"
+        );
+        patch.insert("outputResolution".into(), json!(s));
+    }
+    if let Some(v) = a.get("resolution") {
+        match v {
+            Value::String(s) if s == "auto" => {
+                patch.insert("resolution".into(), json!("auto"));
+            }
+            Value::Number(n) => {
+                let scale = n.as_f64().context("invalid resolution scale")?;
+                ensure!(
+                    scale.is_finite() && (0.46..=2.0).contains(&scale),
+                    "expected resolution \"auto\" or a scale between 0.46 and 2"
+                );
+                patch.insert("resolution".into(), json!(scale));
+            }
+            _ => bail!("expected resolution \"auto\" or a scale between 0.46 and 2"),
+        }
+    }
+    if let Some(v) = a.get("antiAliasing") {
+        let s = v.as_str().context("expected antiAliasing string")?;
+        ensure!(matches!(s, "tsr" | "fxaa" | "off"), "expected antiAliasing tsr, fxaa or off");
+        patch.insert("antiAliasing".into(), json!(s));
+    }
+    if let Some(v) = a.get("frameLimit") {
+        match v {
+            Value::String(s) if s == "auto" => {
+                patch.insert("frameLimit".into(), json!("auto"));
+            }
+            Value::Number(n) => {
+                let hz = n.as_u64().context("invalid frameLimit")?;
+                ensure!(
+                    matches!(hz, 30 | 40 | 60 | 90 | 120 | 144 | 165 | 240 | 360),
+                    "expected frameLimit auto, 30, 40, 60, 90, 120, 144, 165, 240 or 360"
+                );
+                patch.insert("frameLimit".into(), json!(hz));
+            }
+            _ => bail!("expected frameLimit auto, 30, 40, 60, 90, 120, 144, 165, 240 or 360"),
+        }
+    }
+    if let Some(v) = a.get("output") {
+        let s = v.as_str().context("expected output string")?;
+        ensure!(matches!(s, "auto" | "sdr" | "hdr"), "expected output auto, sdr or hdr");
+        patch.insert("output".into(), json!(s));
+    }
+    if let Some(v) = a.get("shadowCacheMiB") {
+        match v {
+            Value::String(s) if s == "auto" => {
+                patch.insert("shadowCacheMiB".into(), json!("auto"));
+            }
+            Value::Number(n) => {
+                let mib = n
+                    .as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .context("expected shadowCacheMiB auto or a whole MiB value")?;
+                patch.insert("shadowCacheMiB".into(), json!(mib));
+            }
+            _ => bail!("expected shadowCacheMiB auto or a whole MiB value"),
+        }
+    }
+    if let Some(v) = a.get("vsync") {
+        let s = v.as_str().context("expected vsync string")?;
+        ensure!(matches!(s, "on" | "adaptive" | "off"), "expected vsync on, adaptive or off");
+        patch.insert("vsync".into(), json!(s));
+    }
+    for key in ["shadows", "reflections", "geometry", "surfaceDetail", "postProcess"] {
+        if let Some(v) = a.get(key) {
+            patch.insert(key.into(), check_level(key, v)?);
+        }
+    }
+    if let Some(v) = a.get("ambientOcclusion") {
+        let s = v
+            .as_str()
+            .context("expected ambientOcclusion to be auto, off, low or high")?;
+        ensure!(
+            matches!(s, "auto" | "off" | "low" | "high"),
+            "expected ambientOcclusion to be auto, off, low or high"
+        );
+        patch.insert("ambientOcclusion".into(), json!(s));
+    }
+    for key in ["bloom", "motionBlur", "depthOfField", "tsrSharpening"] {
+        if let Some(v) = a.get(key) {
+            patch.insert(key.into(), check_toggle(key, v)?);
+        }
+    }
+    for key in ["keepOverrides", "reset", "resetAll"] {
+        if let Some(v) = a.get(key) {
+            let b = v.as_bool().with_context(|| format!("{key} must be a boolean"))?;
+            if b || key == "keepOverrides" {
+                patch.insert(key.into(), json!(b));
+            }
+        }
+    }
+    if let Some(v) = a.get("persist") {
+        ensure!(v.is_boolean(), "persist must be a boolean");
+    }
+    let mutating = !patch.is_empty();
+    Ok((mutating, patch))
+}
+
 fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
     if a.get("limit").is_some() {
         ensure!(
@@ -628,6 +769,7 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
                             | "input"
                             | "gameplay"
                             | "renderer"
+                            | "display"
                             | "lights"
                             | "shadows"
                             | "memory"
@@ -909,6 +1051,81 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
             }
             Ok(result)
         }
+        "graphics" => {
+            let (mutating, patch) = validate_graphics_request(a)?;
+            if !mutating {
+                let mut result = h.request("graphics", &json!({}))?;
+                result["instance"] = json!(h.instance);
+                result["build"] = result
+                    .opt("build")
+                    .map(|b| json!(b))
+                    .unwrap_or_else(|| json!(h.build));
+                return Ok(result);
+            }
+            s.require("execute")?;
+            if access != "control" || !h.controls {
+                return fault(
+                    "runtime_read_only",
+                    "Changing live graphics settings requires an opted-in control attachment",
+                    json!({}),
+                );
+            }
+            if let Some(req_key) = a.opt("requestKey")
+                && let Some(saved) = store::receipt(&db.sql, &s.actor, name, req_key, a)?
+            {
+                return Ok(saved);
+            }
+            let persist = a.flag("persist");
+            let audit = json!({
+                "instance": h.instance,
+                "build": h.build,
+                "attachment": key,
+                "session": s.id,
+                "patch": patch,
+                "persist": persist,
+                "source": "development graphics"
+            });
+            let start = store::event(&db.sql, "runtime.graphics.request", &s.actor, &audit)?;
+            let mut result = match h.request("graphics", &json!({"patch": patch, "persist": persist})) {
+                Ok(res) => res,
+                Err(err) => {
+                    store::event(
+                        &db.sql,
+                        "runtime.graphics.failed",
+                        &s.actor,
+                        &json!({"request": start, "reason": err.to_string()}),
+                    )?;
+                    return Err(err);
+                }
+            };
+            result["instance"] = json!(h.instance);
+            result["build"] = result
+                .opt("build")
+                .map(|b| json!(b))
+                .unwrap_or_else(|| json!(h.build));
+            if a.opt("requestKey").is_some() {
+                store::once(&db.sql, &s.actor, name, a, |sql| {
+                    let seq = store::event(
+                        sql,
+                        name,
+                        &s.actor,
+                        &json!({"request": start, "applied": result["applied"]}),
+                    )?;
+                    let mut out = result.clone();
+                    out["audit"] = json!(seq);
+                    Ok(out)
+                })
+            } else {
+                let seq = store::event(
+                    &db.sql,
+                    name,
+                    &s.actor,
+                    &json!({"request": start, "applied": result["applied"]}),
+                )?;
+                result["audit"] = json!(seq);
+                Ok(result)
+            }
+        }
         "query" | "ui" | "poll" | "feel" | "window" => inspect(db, &h, op, a),
         "capture" | "trace" => {
             let result = inspect(db, &h, op, a)?;
@@ -1187,4 +1404,57 @@ fn studio_launch_config_gates_broker_ops_on_editable_and_controls() {
     let cfg_ro = studio_launch_config(&db, &s, &host_ro, &json!({}), &dir_path, true).unwrap();
     assert_eq!(cfg_ro["brokerOps"], json!([]));
     assert!(cfg_ro["session"].is_null());
+}
+
+#[test]
+fn runtime_graphics_validation_checks_all_knobs_and_read_vs_write() {
+    let (mutating, patch) = validate_graphics_request(&json!({"attachment": "watch_1"})).unwrap();
+    assert!(!mutating && patch.is_empty());
+
+    let (mutating, patch) = validate_graphics_request(&json!({
+        "attachment": "watch_1",
+        "quality": "high",
+        "outputResolution": "1080p",
+        "resolution": 0.75,
+        "antiAliasing": "fxaa",
+        "frameLimit": 60,
+        "output": "hdr",
+        "shadowCacheMiB": 16,
+        "shadows": "low",
+        "ambientOcclusion": "off",
+        "reflections": "medium",
+        "geometry": "low",
+        "surfaceDetail": "medium",
+        "postProcess": "low",
+        "bloom": true,
+        "motionBlur": "off",
+        "depthOfField": false,
+        "tsrSharpening": "on",
+        "reset": true,
+        "persist": false
+    }))
+    .unwrap();
+    assert!(mutating);
+    assert_eq!(patch["quality"], "high");
+    assert_eq!(patch["bloom"], "on");
+    assert_eq!(patch["depthOfField"], "off");
+    assert_eq!(patch["shadows"], "low");
+    assert!(patch.get("persist").is_none());
+
+    for bad in [
+        json!({"quality": "extreme"}),
+        json!({"outputResolution": "999p"}),
+        json!({"resolution": 0.1}),
+        json!({"antiAliasing": "msaa"}),
+        json!({"frameLimit": 77}),
+        json!({"output": "rec2020"}),
+        json!({"shadowCacheMiB": -1}),
+        json!({"vsync": "triple"}),
+        json!({"shadows": "off"}),
+        json!({"ambientOcclusion": "medium"}),
+        json!({"bloom": "maybe"}),
+        json!({"reset": "yes"}),
+    ] {
+        assert!(validate_graphics_request(&bad).is_err(), "expected failure for {bad}");
+    }
 }

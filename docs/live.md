@@ -6,7 +6,7 @@ The development observer binds to the worker’s own `player.js` module, even wh
 
 The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions to show what a player can do. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
 
-Set `profile` on `runtime.open` to `standard` or `compact` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. Live config/input updates carry separate build and revision fields on the frame stamp.
+Set `profile` on `runtime.open` to `auto`, `mobile`, `compact`, `standard`, `high` or `ultra` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. Live config/input updates carry separate build and revision fields on the frame stamp.
 
 ## Follow an instance
 
@@ -53,11 +53,20 @@ A poll may return fewer than four rows. Use its `next` cursor on the next call. 
 ## Read the observations
 
 - Pair `instance` and `build` with `stamp` and `presentation`. A committed simulation tick, the interpolation between ticks, a submitted GPU frame and the browser's next rendering opportunity are separate observations. A superseded frame may never have been visible. Browser APIs here cannot verify physical scanout.
-- `runtime.query` accepts a `parts` array containing `entities`, `groups`, `physics`, `gameplay`, `events`, `camera`, `input`, `ui`, `audio`, `lights`, `renderer`, `passes` and `memory`. Use `start` and `limit` for pages. Numeric zero is a valid sample. An unavailable measurement has a reason or an absent reading. Timestamp results can arrive after their frame.
+- `runtime.query` accepts a `parts` array containing `entities`, `groups`, `physics`, `gameplay`, `events`, `camera`, `input`, `ui`, `audio`, `lights`, `shadows`, `display`, `renderer`, `passes` and `memory`. Use `start` and `limit` for pages. Numeric zero is a valid sample. An unavailable measurement has a reason or an absent reading. Timestamp results can arrive after their frame.
 - `runtime.capture` retains the drawn image as a private artifact. Read `artifact.id` with `artifact.read` in chunks. For a fixed replay camera, overlays, isolations and depth buffers see [visual diagnostics](visual-diagnostics.md). These inspections have different identities from a live presentation.
 - `runtime.feel` uses a motion and coverage subscription. Follow an entity through key press, first accepted tick, acceleration, braking, rest, pose transitions, visibility and camera obstruction. Sound scheduling is observable without recording physical speaker output.
 - `runtime.window` and `runtime.trace` take a tick-independent frame range or a spike name, center and radius. Pin the same range for later pages. [Performance observations](profiling.md) include render-pass and simulation timings. Browser and GPU clocks are distinct.
 - `runtime.ui` returns the engine interface tree. `ui.reload` requires compatible state and a control attachment. The running interface survives a rejected edit. See [portable UI](portable-ui.md).
+
+## Live graphics & display settings (`runtime.graphics`)
+
+An agent working alongside a developer in live mode can inspect and adjust the running game's graphics and display settings without editing the project or requiring an in-game settings menu:
+
+- **Read current state (any attachment):** `runtime.graphics({attachment})` returns the live `display`, `graphics`, `graphicsOptions`, `shading`, and `upscaling` state.
+- **Change settings live (control attachment):** Pass any combination of `quality` (`auto`, `mobile`, `compact`, `standard`, `high`, `ultra`), `outputResolution`, `resolution` (`"auto"` or `0.46..2`), `antiAliasing` (`tsr`, `fxaa`, `off`), `frameLimit`, `output` (`auto`, `sdr`, `hdr`), `shadowCacheMiB`, `shadows`, `ambientOcclusion`, `reflections`, `geometry`, `surfaceDetail`, `postProcess`, `bloom`, `motionBlur`, `depthOfField`, `tsrSharpening`, `reset` (resets graphics groups), or `resetAll` (resets all display & graphics choices to Auto).
+- **Session-scoped by default:** Live changes apply immediately in the running session without overwriting saved preferences unless `persist: true` is supplied, and never enter simulation state or standalone exports.
+- **F1 Studio sync:** When opened with `editable: true` (for example `pe play --edit`), press **F1** and click **Graphics** next to **Sun cache** to adjust the same live controls interactively. Changes made by an agent via `runtime.graphics` and by the developer in the F1 Studio drawer stay synchronized in the same live window.
 
 ## Inspect the sun shadow cache
 

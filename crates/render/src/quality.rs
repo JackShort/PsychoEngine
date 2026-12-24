@@ -116,6 +116,9 @@ pub const PARALLAX_PIXELS: f32 = 0.5;
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Overrides {
     pub ambient_occlusion: Option<bool>,
+    /// Optional horizon AO sample budget (`"low"` = 12 taps, `"high"` = 24 taps).
+    /// Compact stays at `"low"`.
+    pub ambient_occlusion_quality: Option<AoQuality>,
     pub light_clusters: Option<bool>,
     pub soft_shadows: Option<bool>,
     pub shadow_cascades: Option<bool>,
@@ -143,6 +146,16 @@ pub struct Overrides {
     pub vertex_tangents: Option<bool>,
     pub wrinkles: Option<bool>,
     pub tsr_sharpening: Option<bool>,
+    pub bloom: Option<bool>,
+    pub motion_blur: Option<bool>,
+    pub depth_of_field: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AoQuality {
+    Low,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,6 +183,12 @@ pub struct Quality {
     pub proxy_lamp_visits: u32,
     /// Compact shadow maps take one hardware comparison per lookup.
     pub compact: bool,
+    /// True when horizon AO uses the lower 12-tap sample count.
+    pub ao_low: bool,
+    /// Post-processing pass enables (ignored for offline film frames).
+    pub bloom: bool,
+    pub motion_blur: bool,
+    pub depth_of_field: bool,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -263,13 +282,17 @@ impl Quality {
         } else {
             6.
         };
+        let ao_low = !offline && (compact || request.ambient_occlusion_quality == Some(AoQuality::Low));
         let (slices, steps, reach) = if offline {
             (6., 6., 0.2)
-        } else if compact {
+        } else if ao_low {
             (2., 3., 0.12)
         } else {
             (3., 4., 0.18)
         };
+        let bloom = offline || request.bloom.unwrap_or(true);
+        let motion_blur = !offline && request.motion_blur.unwrap_or(true);
+        let depth_of_field = !offline && request.depth_of_field.unwrap_or(true);
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
         let mut cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
         cascades.detail = features & SUN_DETAIL != 0;
@@ -284,6 +307,10 @@ impl Quality {
             mesh_lamp_visits,
             proxy_lamp_visits,
             compact,
+            ao_low,
+            bloom,
+            motion_blur,
+            depth_of_field,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), glossy],
         }
@@ -320,6 +347,7 @@ impl Quality {
     }
     pub fn report(&self) -> Value {
         json!({"ambientOcclusion":{"enabled":self.has(AMBIENT_OCCLUSION),"method":"horizon",
+            "quality":if self.offline{"film"}else if self.ao_low{"low"}else{"high"},
             "radiusM":self.occlusion[0],"strength":self.occlusion[1],"slices":self.occlusion[2],
             "stepsPerSide":self.occlusion[3],"depthTaps":self.occlusion_taps(),
             "fadeM":[self.occlusion_range[0],self.occlusion_range[1]],"maxFootprintPx":self.occlusion_range[2],
@@ -366,6 +394,7 @@ impl Quality {
                 "appliesTo":"skin with wrinkle maps, each region as far as its blend shapes stretch or compress it"},
             "vertexTangents":{"enabled":self.has(VERTEX_TANGENTS),"bytesPerVertex":std::mem::size_of::<art::visual::ModelVertex>(),
                 "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"},
+            "postProcess":{"bloom":self.bloom,"motionBlur":self.motion_blur,"depthOfField":self.depth_of_field},
             "upscaling":{"mode":self.anti_aliasing.name(),"rcasEnabled":self.anti_aliasing.temporal()&&self.has(TSR_RCAS),
                 "jitterPhasesNative":if self.anti_aliasing.temporal(){8}else{1},"jitterPhasesUpscale":if self.anti_aliasing.temporal(){16}else{1},
                 "appliesTo":match self.anti_aliasing {

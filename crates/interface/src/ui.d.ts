@@ -25,10 +25,68 @@ interface XrDisplayState {
   diegetic?: boolean
   hands?: { left?: boolean, right?: boolean }
 }
+type QualityMode = "auto" | "mobile" | "compact" | "standard" | "high" | "ultra"
+type ScalabilityLevel = "auto" | "low" | "medium" | "high"
+type AoSetting = "auto" | "off" | "low" | "high"
+type ToggleSetting = "auto" | "off" | "on"
+type VsyncMode = "on" | "adaptive" | "off"
+interface GraphicsSettingsState {
+  shadows: ScalabilityLevel
+  ambientOcclusion: AoSetting
+  reflections: ScalabilityLevel
+  geometry: ScalabilityLevel
+  surfaceDetail: ScalabilityLevel
+  postProcess: ScalabilityLevel
+  bloom: ToggleSetting
+  motionBlur: ToggleSetting
+  depthOfField: ToggleSetting
+  tsrSharpening: ToggleSetting
+  customized: boolean
+}
+interface GraphicsSettingsPatch {
+  shadows?: ScalabilityLevel
+  ambientOcclusion?: AoSetting
+  reflections?: ScalabilityLevel
+  geometry?: ScalabilityLevel
+  surfaceDetail?: ScalabilityLevel
+  postProcess?: ScalabilityLevel
+  bloom?: ToggleSetting | boolean
+  motionBlur?: ToggleSetting | boolean
+  depthOfField?: ToggleSetting | boolean
+  tsrSharpening?: ToggleSetting | boolean
+  reset?: boolean
+}
+interface DisplayState {
+  profile?: string
+  quality?: QualityMode | string
+  qualityModes?: readonly QualityMode[]
+  outputResolution?: string
+  outputResolutions?: readonly string[]
+  outputSize?: readonly [number, number]
+  resolution?: "auto" | number
+  scale?: number
+  antiAliasing?: "tsr" | "fxaa" | "off"
+  antiAliasingModes?: readonly ("tsr" | "fxaa" | "off")[]
+  frameLimit?: "auto" | number
+  targetHz?: number
+  output?: Readonly<{ requested: "auto" | "sdr" | "hdr", mode: "sdr" | "hdr" }>
+  vsync?: VsyncMode
+  vsyncModes?: readonly VsyncMode[]
+  shadowCacheMiB?: "auto" | number
+  graphics?: Readonly<GraphicsSettingsState>
+  graphicsOptions?: Readonly<Record<string, readonly string[]>>
+  relief?: Readonly<{ tier: number, label: string, disabled: readonly string[] }> | null
+  windowMode?: "windowed" | "borderless" | "fullscreen"
+  windowModes?: readonly string[]
+  windowPending?: boolean
+  windowError?: string | null
+  xr?: XrDisplayState
+  [field: string]: unknown
+}
 interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<string, unknown>> {
   game: Readonly<{ tick: number, phase: string, title: string, state: Gameplay,
     hud: Record<string, unknown>, outcome?: unknown,
-    display?: Readonly<{ xr?: XrDisplayState, [field: string]: unknown }>,
+    display?: Readonly<DisplayState>,
     /** Whether command("quit") can end the game, and whether the player asked to close it. */
     quit?: Readonly<{ supported: boolean, requested: boolean }>,
     /** In the menu after an error: the tick it stopped at. command("load",{slot:"recovery"}) goes on from there.
@@ -198,6 +256,17 @@ declare function command(name: "xr", data?: {
 }): void
 /** End the game. `hold` keeps the window open for a question, `cancel` answers it with no. */
 declare function command(name: "quit", data?: { hold?: boolean, cancel?: boolean }): void
+/** Configure independent per-category graphics scalability overrides (persisted locally). */
+declare function command(name: "graphics", data: GraphicsSettingsPatch): void
+/** Select overall quality tier (`auto` detects from hardware). Resets custom graphics overrides unless `keepOverrides: true`. */
+declare function command(name: "quality", data: { mode: QualityMode, keepOverrides?: boolean }): void
+declare function command(name: "outputResolution", data: { mode: string }): void
+declare function command(name: "resolution", data: { scale: "auto" | number }): void
+declare function command(name: "antiAliasing", data: { mode: "tsr" | "fxaa" | "off" }): void
+declare function command(name: "frameLimit", data: { hz: "auto" | number }): void
+declare function command(name: "vsync", data: { mode: VsyncMode }): void
+declare function command(name: "output", data: { mode: "auto" | "sdr" | "hdr" }): void
+declare function command(name: "shadowCache", data: { mib: "auto" | number }): void
 declare function command(name: string, data?: Record<string, unknown>): void
 declare function virtualize<T>(id: string, items: T[], rowHeight: number, count: number,
   render: (item: T, index: number) => JSX.Element, overscan?: number,
