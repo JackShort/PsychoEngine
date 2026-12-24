@@ -21,6 +21,10 @@ fn error(d:psychoscript::Diagnostic)->String{
     let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
     format!("{}{at}: {}",d.kind,d.message_lossy())
 }
+/// How deep values may nest on their way into a script and out of it. The reader of
+/// saved state stops at 128 levels, and the state and the tools around a script's
+/// value take some of them.
+pub const MAX_NESTING:usize=100;
 pub const MAX_USER_GAMEPLAY_BYTES:usize=4*1024*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=4*1024*1024+32*1024;
 fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
@@ -121,7 +125,7 @@ fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
 }
 pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
-    if depth>256{return Err("component input exceeds script nesting limit".into())}
+    if depth>MAX_NESTING{return Err(format!("script input is nested deeper than {MAX_NESTING} levels"))}
     use serde_json::Value;
     Ok(match value{
         Value::Null=>Val::null(),Value::Bool(b)=>Val::bool(*b),
@@ -192,6 +196,35 @@ mod tests{
    serde_json::json!({"z":[1,2,3],"a":{"nested":[true,false,null,"ok"]}}),
   ];
   for v in &samples{assert_eq!(crate::json_byte_len(v),v.to_string().len())}
+ }
+ #[test] fn what_a_script_may_return_can_go_back_in_and_into_a_save(){
+  for sdk in [false,true]{
+   let mut p=crate::fixtures::example();
+   p.game.play=Some(serde_json::from_value(if sdk{serde_json::json!({"sdk":{"version":1}})}else{serde_json::json!({})}).unwrap());
+   p.game.terrain=Some(crate::Terrain::default());
+   p.kits.clear();p.game.requirements.clear();
+   p.scene=serde_json::from_value(serde_json::json!({"schema":1,"scene":p.game.scene,"entities":[
+    {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}}]})).unwrap();
+   // The SDK returns the state as `results[0].state`, a bare script as `state`.
+   let around=if sdk{3}else{1};
+   let mut run=|levels:usize|{
+    let src=format!("return {{step(f){{if(f.tick>1)return {{state:f.state}};let v=1;for(let i=1;i<{levels};i++)v=i%2?[v]:{{v}};return {{state:{{v}}}}}}}}");
+    p.scripts.insert(p.game.rules.clone(),src.clone());
+    let code=cook_rules(&crate::sdk::link(&p,&src).unwrap()).unwrap();
+    let mut run=crate::Run::new(&p,&code,1,0).unwrap();
+    run.advance(3)?;
+    let mut later=crate::Run::new(&p,&code,1,0).unwrap();
+    later.resume(&run.saved()?)?;
+    assert_eq!(later.state.digest(),run.state.digest());
+    run.restore(&run.recording())?;
+    later.advance(1)
+   };
+   run(40).unwrap();
+   run(MAX_NESTING-around).unwrap();
+   // One level more is refused by the tick that returns it.
+   let e=run(MAX_NESTING-around+1).unwrap_err();
+   assert!(e.contains("tick 1 stopped")&&e.contains("nested deeper than 100 levels at "),"{e}");
+  }
  }
  #[test] fn roundtrip_arrays_and_validate_detached_records(){
   let code=cook_rules("return {step(f){return f.payload}}").unwrap();
@@ -297,7 +330,7 @@ impl<'a> Detach<'a,'_>{
     fn value(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
         use serde_json::Value;
         self.charge(8,path)?;
-        if depth>512{return Err(at_path("cyclic or excessively nested gameplay result",path))}
+        if depth>MAX_NESTING{return Err(at_path(format!("gameplay result is cyclic or nested deeper than {MAX_NESTING} levels"),path))}
         if let Some(x)=v.as_f64(){
             if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
             let y=canonical_number(x,self.preserve_f32);
