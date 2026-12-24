@@ -157,6 +157,10 @@ impl Resources{
     self.resident.insert(id);
     Ok(())
  }
+ /// Whether a page holds clusters of the models' hierarchies.
+ pub(crate) fn clusters(&self,id:u32)->bool{
+    self.visuals.as_ref().and_then(|v|v.cuts.as_ref()).is_some_and(|c|c.pages.contains(&id))
+ }
  /// Forget pages the model pool let go, right after each change to it.
  pub(crate) fn release(&mut self){
     let Some(v)=&mut self.visuals else{return};

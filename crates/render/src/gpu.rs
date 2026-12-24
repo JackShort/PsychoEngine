@@ -248,7 +248,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
         write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
-   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs=="visual"{&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
+   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs=="visual"||shadow&&vs.starts_with("visual"){&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
    primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
    depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(vis_resolve||(!sky&&!shaded&&!transparent&&!custom_resolve&&!custom_gbuf)),
      depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if vis_resolve{w::CompareFunction::Greater}else if custom_resolve{w::CompareFunction::Always}else if shaded||custom_gbuf{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),

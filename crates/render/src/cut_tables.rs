@@ -178,7 +178,8 @@ impl Cuts {
             .chain(&self.ring)
             .chain(self.skinned_gpu.iter().flat_map(|s| [&s.rest_nodes, &s.bone_ranges, &s.node_bones, &s.skin_meta]))
             .map(|b| b.size() as usize)
-            .sum()
+            .sum::<usize>()
+            + self.casters.as_ref().map_or(0, |c| c.bytes())
     }
     /// One frame's step after the rows of the live cells. True when the tables
     /// were replaced, and copies that found no room may ask again. `at_once`

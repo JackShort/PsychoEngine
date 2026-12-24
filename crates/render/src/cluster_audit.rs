@@ -296,7 +296,7 @@ impl Renderer {
     /// How far the models' clusters are from their pixel error. 1 is as asked.
     #[cfg(not(target_arch="wasm32"))]
     pub fn error_scale(&self)->f32{
-        self.steady.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale)
+        self.steady.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale())
     }
     /// Lower the shared cut output of every clustered domain for a test, or
     /// restore it with no argument. Returns each domain's limit in indices.

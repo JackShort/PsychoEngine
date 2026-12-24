@@ -40,6 +40,9 @@ pub enum CasterLod {
     Fine,
     Coarse,
     Foundation,
+    /// The clusters chosen on the graphics card. The triangles given are
+    /// those of the coarsest choice.
+    Cut,
     Static,
 }
 
@@ -49,6 +52,7 @@ impl CasterLod {
             Self::Fine => "fine",
             Self::Coarse => "coarse",
             Self::Foundation => "foundation",
+            Self::Cut => "cut",
             Self::Static => "static",
         }
     }

@@ -41,6 +41,9 @@ pub mod native;
 pub use level_render::PreparedLevel;
 use serde_json::{json,Value};
 
+/// Timestamp pair of the cut that the sun's cascades draw.
+const CASTER_PAIR:usize=13;
+
 #[derive(Deserialize)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Camera{
@@ -1778,7 +1781,13 @@ impl Renderer{
       }
       self.steady.local.plan.clear();self.steady.distant.invalidate();self.invalidate_live_inspector();
    }
-   pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();self.steady.distant.invalidate();Ok(())}
+   pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{
+      self.steady.world.install(&self.queue,id,data).map_err(err)?;
+      // A page of clusters shows in the next cut, which the sun's casters
+      // follow at their own pace. Lamps cast from what is always resident.
+      if !self.steady.world.clusters(id){self.steady.local.plan.clear();self.steady.distant.invalidate();}
+      Ok(())
+   }
    /// Select the display resolve for the next draw, independently of render
    /// scale and the temporal setting on individual render-to-texture cameras.
    /// Unrecognized values leave the current preference unchanged.
@@ -2025,6 +2034,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
           else if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
       let clip=tr(jitter.x,jitter.y,0.)*proj*view;
+      let look=(proj*view).to_cols_array().map(f32::to_bits);
       let t=game.project.game.terrain();
       let sun=sky.sun;
       let sun_position=sun.truncate();
@@ -2168,6 +2178,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
+      if let Some(v)=&mut r.world.visuals{v.turn_cut(look);}
       let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
@@ -2492,7 +2503,7 @@ impl Renderer{
           "geometry":{"limit":b.geometry_budget,"used":geometry["residentBytes"].as_u64().unwrap_or(0),"allocated":models,
               "evictions":geometry["evictions"].as_u64().unwrap_or(0),"pagesRefused":geometry["deferred"].as_u64().unwrap_or(0),
               "resizes":geometry["resizes"].as_u64().unwrap_or(0),"resizedFrame":p.resized,"resizing":geometry["resizing"].as_bool().unwrap_or(false),
-              "errorScale":r.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale)},
+              "errorScale":r.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale())},
           "shadows":{"limit":b.shadow_pool,"used":shadows,"live":live,"copies":copies,
               "evictions":copying["evictions"].as_u64().unwrap_or(0)},
           "other":{"limit":crate::pools::rest(b,p.card.as_ref(),kept),"used":other},
@@ -2683,6 +2694,8 @@ impl Renderer{
           "bytes":self.targets.signals.indirect.as_ref().map_or(0,|i|i.bytes)+self.targets.ssgi_trace.bytes+self.targets.ssgi.bytes,
       });
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
+      report["sunShadows"]["casterCut"]=json!(self.clock.as_ref().and_then(|c|c.lighting(CASTER_PAIR))
+          .map(|(frame,ms)|json!({"frame":frame,"ms":ms,"source":"timestamp-query","includes":"the choice of clusters that the cascades draw"})));
       let (sw_clusters,sw_indices,hw_clusters,foliage_dense)=self.steady.world.visuals.as_ref()
           .and_then(|m|m.cuts.as_ref())
           .map_or((0,0,0,0),|c|c.sw_stats());
@@ -2771,14 +2784,16 @@ impl Renderer{
                   if ids&&(mp.has_vertex||mp.has_mask){entry.gbuf.coverage_1=true;}
               }
           }
-          let note_shadow=|range:&crate::visual::CustomRange,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
-              let entry=needs.entry(range.master).or_default();
-              if range.masked{entry.gbuf.shadow_cutout=true;}else{entry.gbuf.shadow_opaque=true;}
+          let note_shadow=|master:u32,masked:bool,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
+              let entry=needs.entry(master).or_default();
+              if masked{entry.gbuf.shadow_cutout=true;}else{entry.gbuf.shadow_opaque=true;}
           };
-          for range in vis.custom_shadow_ranges(){note_shadow(range,&mut needs);}
+          for range in vis.custom_shadow_ranges(){note_shadow(range.master,range.masked,&mut needs);}
           for k in 0..crate::cascades::CASCADES{
-              for range in vis.custom_cascade_ranges(k,false){note_shadow(range,&mut needs);}
-              for range in vis.custom_cascade_ranges(k,true){note_shadow(range,&mut needs);}
+              for dynamic in [false,true]{
+                  for range in vis.custom_cascade_ranges(k,dynamic){note_shadow(range.master,range.masked,&mut needs);}
+                  for run in vis.cascade_cuts(k,dynamic).filter(|run|run[0].master!=0){note_shadow(run[0].master,run[0].masked,&mut needs);}
+              }
           }
       }
       let upgraded=self.program.custom.ensure_needs(&self.device,self.program.graph.spec.as_ref(),&needs);
@@ -3074,31 +3089,44 @@ impl Renderer{
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
         if let Some(((v,program),bind))=models{
+            let custom=|master:u32,masked:bool|{
+                let (active,cbind)=p.custom.get(master).zip(bind.custom.get(&master))?;
+                if masked{
+                    active.programs.shadow_cutout(level).zip(cbind.shadow_cutout[level].as_ref())
+                }else{
+                    active.programs.shadow_opaque(level).zip(cbind.shadow_opaque[level].as_ref())
+                }
+            };
             let builtin=v.builtin_cascade_draws(level,dynamic);
             if !builtin.is_empty(){
                 pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-                v.draw_slice(pass,builtin,false);
+                v.draw_slice(pass,builtin,true);
             }
             let custom_ranges=v.custom_cascade_ranges(level,dynamic);
             if !custom_ranges.is_empty(){
                 let draws=v.cascade_draws_slice(level,dynamic);
-                v.bind_model_buffers(pass,false);
+                v.bind_model_buffers(pass,true);
                 for range in custom_ranges{
-                    let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
-                    let pair=if range.masked{
-                        active.programs.shadow_cutout(level).zip(cbind.shadow_cutout[level].as_ref())
-                    }else{
-                        active.programs.shadow_opaque(level).zip(cbind.shadow_opaque[level].as_ref())
-                    };
-                    let Some((pipe,bg))=pair else{continue};
+                    let Some((pipe,bg))=custom(range.master,range.masked)else{continue};
                     pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
                     for item in &draws[range.start..range.end]{
                         pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
                     }
                 }
             }
+            for run in v.cascade_cuts(level,dynamic){
+                let (master,masked)=(run[0].master,run[0].masked);
+                let pair=if master==0{Some((&program.shadow[level],&bind.shadow[level]))}else{custom(master,masked)};
+                let Some((pipe,bg))=pair else{continue};
+                pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                v.draw_cascade_cuts(pass,run);
+            }
         }
     };
+    if let Some(v)=geo.visuals.as_ref(){
+        if v.casts_cuts(){journal.add(Pass::Casters);}
+        v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
+    }
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);

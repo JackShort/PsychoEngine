@@ -779,6 +779,7 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
+            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst, master) in draws {
                 let hm = &self.masters[master];
@@ -3600,6 +3601,83 @@ fn gpu_material_programs_shade_clustered_models() {
     assert!(red[0] > 0.5 && red[0] > red[1] * 3., "the G-buffer program shades its cut, got {red:?}");
     assert!(green[1] > 0.5 && green[1] > green[0] * 3., "the masked program shades its cut, got {green:?}");
     assert!(open[1] < 0.4, "the mask opens its cut, got {open:?}");
+    }
+}
+
+/// A clustered model whose coarse root is a closed square and whose detail is
+/// two bars with a gap between them. Once the detail is on the card, the sun
+/// falls through the gap that the camera sees, also with the camera and the
+/// scene at rest, when the cascades keep their depth.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
+    for custom in [false, true] {
+        let mats = BTreeMap::from([(
+            "white".to_string(),
+            MaterialAsset { surface: Some("var o = oe_surface(p); o.base = vec3f(0.8); return o;".into()), ..Default::default() },
+        )]);
+        let (mut project, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[("blocker", [9.0, -1.2, 11.0, 1.2], 1.0, "white"), ("wall", [-3., -3., 3., 3.], 0.0, "white")],
+        );
+        project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+        for e in &mut project.scene.entities {
+            if e.id == "blocker" {
+                // Away from the origin, so another object's placement shows.
+                e.components.transform = serde_json::from_value(json!({"translation": [-10, 0, 0]})).unwrap();
+            }
+            if let Some(v) = e.components.visual.as_mut().filter(|_| !custom) {
+                v.material = None;
+            }
+        }
+        let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+        let piece = &manifest.visuals.models[0].pieces[0];
+        let (min, max, first, count) = (piece.min, piece.max, piece.first, piece.count);
+        let mut detail = Stream::default();
+        for x in [9.25, 10.55] {
+            push_quad(&mut detail, x, -1.2, x + 0.2, 1.2, 1.0);
+        }
+        let (page, bytes) = art::scene::Geometry { visuals: detail, ..Default::default() }.encode(32, "bars.bin", 0);
+        manifest.pages.push(page);
+        let node = |error, geometry, children| art::refinement::Node { min, max, error, geometry, children };
+        manifest.visuals.hierarchy.push(art::refinement::Group {
+            slot: 0,
+            piece: 0,
+            roots: 1,
+            pixels: 1.25,
+            nodes: vec![node(0.6, [0, first, count], [1, 2]), node(0., [32, 0, 6], [0, 0]), node(0., [32, 6, 6], [0, 0])],
+            ..Default::default()
+        });
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut renderer =
+            crate::Renderer::open_headless(&game, &serde_json::to_string(&manifest).unwrap(), false, 64, 64, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+                .expect("open_headless caster cut");
+        let draw = |r: &mut crate::Renderer, frames| {
+            for _ in 0..frames {
+                assert!(r.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0,0.6,0.8],"strength":3,"jitter":false}"#).expect("draw"));
+                let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        };
+        let at = |r: &crate::Renderer, x, y| crate::render::native::wait(Some(&r.device), r.linear_pixels(x, y, 1, 1)).unwrap()[1];
+        let cut = |r: &crate::Renderer| serde_json::from_str::<Value>(&r.report()).unwrap()["geometry"]["visuals"]["refinement"]["casters"].clone();
+
+        // Without the page both draw the closed root, which hides its shadow.
+        draw(&mut renderer, 12);
+        assert_eq!(cut(&renderer)["triangles"], 2, "{}", cut(&renderer));
+        renderer.page(32, &bytes).unwrap();
+        draw(&mut renderer, 12);
+        // The wall under the gap, then under a bar beside the bar itself.
+        let (open, shaded) = (at(&renderer, 32, 44), at(&renderer, 43, 44));
+        assert!(open > 2. * shaded, "custom {custom}: the sun falls through the gap, got {open} against {shaded}: {}", cut(&renderer));
+        let report = cut(&renderer);
+        assert_eq!(report["triangles"], 4, "{report}");
+        assert_eq!((report["unseenScale"].as_f64(), report["shedDraws"].as_u64()), (Some(4.), Some(0)), "{report}");
+        // At rest nothing is cut again.
+        draw(&mut renderer, 12);
+        let rest = cut(&renderer);
+        assert_eq!((&rest["turn"], &rest["drawn"]), (&report["turn"], &json!(false)), "{rest}");
+        assert_eq!(rest["triangles"], 4, "the kept depth keeps its pages: {rest}");
     }
 }
 

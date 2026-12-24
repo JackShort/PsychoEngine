@@ -945,6 +945,29 @@ pub(crate) struct CustomRange {
     /// Whether clustered placements look so too.
     pub cuts: bool,
 }
+/// A clustered caster of the sun: what draws it and where its cut goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CutDraw {
+    /// The compiled material program, or 0 for the built-in one.
+    pub master: u32,
+    pub masked: bool,
+    job: usize,
+    instance: u32,
+}
+/// The same while its cascades are being gathered.
+struct CutCaster {
+    master: u32,
+    masked: bool,
+    job: usize,
+    /// Its row in the frame's instances.
+    object: u32,
+    matrix: Mat4,
+    wind: bool,
+    /// Indices of its coarsest level, the least it can draw.
+    least: u32,
+    /// The cascades that keep its depth and those that draw it every time.
+    masks: [u8; 2],
+}
 impl CustomRange {
     fn style(&self) -> crate::refinement::Style {
         crate::refinement::Style { program: self.program as u32, master: self.master, masked: self.masked, deferred: self.deferred }
@@ -1305,6 +1328,13 @@ struct Planner {
     sun_frustums: Option<[crate::cascades::Frustum; crate::cascades::CASCADES]>,
     sun_static: [Batch; crate::cascades::CASCADES],
     sun_dynamic: [Batch; crate::cascades::CASCADES],
+    /// Clustered casters of the sun, which draw a cut instead of a batch.
+    cut_casters: Vec<CutCaster>,
+    /// Those that this frame draws, by cascade, kept ones first.
+    cut_draws: [[Vec<CutDraw>; 2]; crate::cascades::CASCADES],
+    casts: Vec<crate::refinement::Cast>,
+    /// See `Cuts::turn`.
+    cut_turn: u64,
     sun_static_hash: [u64; crate::cascades::CASCADES],
     sun_static_count: [u32; crate::cascades::CASCADES],
     sun_dynamic_hash: [u64; crate::cascades::CASCADES],
@@ -1589,6 +1619,10 @@ impl Planner {
             sun_frustums: None,
             sun_static: Default::default(),
             sun_dynamic: Default::default(),
+            cut_casters: vec![],
+            cut_draws: Default::default(),
+            casts: vec![],
+            cut_turn: 0,
             sun_static_hash: [0; crate::cascades::CASCADES],
             sun_static_count: [0; crate::cascades::CASCADES],
             sun_dynamic_hash: [0; crate::cascades::CASCADES],
@@ -1728,6 +1762,7 @@ impl Planner {
             ViewmodelSight::Explicit(views, n) if *n > 0 => Some(Sight::new(&views[..*n])),
             ViewmodelSight::Explicit(_, _) => None,
         };
+        self.cut_casters.clear();
         self.sun_static_hash = [0; crate::cascades::CASCADES];
         self.sun_static_count = [0; crate::cascades::CASCADES];
         self.sun_dynamic_hash = [0; crate::cascades::CASCADES];
@@ -3031,6 +3066,8 @@ impl Planner {
                             self.stats.shadow_triangles += count as usize / 3;
                         }
                     }
+                    // The sun's cascades cut what the camera would cut.
+                    let cut = part.cluster_jobs.get(i).copied().flatten().filter(|_| !has_wpo && !made.clear);
                     if sun_frustums.is_some() && piece_any_sun {
                         let piece_non_wind_dynamic = part_dynamic
                             || piece.skin.is_some()
@@ -3047,6 +3084,8 @@ impl Planner {
                             };
                             let lod = if part.high {
                                 CasterLod::Fine
+                            } else if cut.is_some() {
+                                CasterLod::Cut
                             } else if part.cluster_jobs.get(i).is_some_and(Option::is_some) {
                                 CasterLod::Foundation
                             } else {
@@ -3115,7 +3154,9 @@ impl Planner {
                                 };
                                 // Mix entity tag and piece index so identical instances cannot cancel.
                                 let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
-                                sun_stamps[calm as usize] = (stamp ^ id_mix).max(1);
+                                // The kept depth of a cut follows the camera's detail.
+                                let turn = if cut.is_some() { self.cut_turn.wrapping_mul(0xd6e8_feb8_6659_fd93) } else { 0 };
+                                sun_stamps[calm as usize] = (stamp ^ id_mix ^ turn).max(1);
                             }
                             let sun_stamp = sun_stamps[calm as usize];
                             let item = Pending {
@@ -3130,7 +3171,9 @@ impl Planner {
                                 reach: Vec4::ZERO,
                             };
                             if piece_dynamic {
-                                self.sun_dynamic[k].pending.push(item);
+                                if cut.is_none() {
+                                    self.sun_dynamic[k].pending.push(item);
+                                }
                                 self.sun_dynamic_hash[k] = self.sun_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_dynamic_count[k] += 1;
                                 if wind_moving {
@@ -3158,7 +3201,9 @@ impl Planner {
                                 }
                                 dynamic_mask |= 1u8 << k;
                             } else {
-                                self.sun_static[k].pending.push(item);
+                                if cut.is_none() {
+                                    self.sun_static[k].pending.push(item);
+                                }
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_static_count[k] += 1;
                                 if self.collect_shadow_attribution {
@@ -3183,6 +3228,18 @@ impl Planner {
                         }
                         if static_mask != 0 || dynamic_mask != 0 {
                             self.sun_piece_masks.push((static_mask, dynamic_mask));
+                            if let Some(job) = cut {
+                                self.cut_casters.push(CutCaster {
+                                    master: shadow_master,
+                                    masked: shadow_masked,
+                                    job,
+                                    object: object_row,
+                                    matrix,
+                                    wind: made.wind,
+                                    least: count,
+                                    masks: [static_mask, dynamic_mask],
+                                });
+                            }
                         }
                     }
                 }
@@ -3301,6 +3358,29 @@ impl Planner {
             } else {
                 self.sun_dynamic[k].clear();
                 self.sun_dynamic_attr[k].clear();
+            }
+        }
+        // One row and one cut serve every cascade that a caster is in.
+        self.casts.clear();
+        self.cut_draws.iter_mut().flatten().for_each(Vec::clear);
+        self.cut_casters.sort_by_key(|c| (c.master, c.masked));
+        for c in &self.cut_casters {
+            let drawn = [c.masks[0] & static_drawn_mask, c.masks[1] & dynamic_drawn_mask];
+            if drawn == [0; 2] {
+                continue;
+            }
+            let instance = self.instances.len() as u32;
+            self.instances.push(self.objects[c.object as usize]);
+            self.casts.push(crate::refinement::Cast { job: c.job, instance, matrix: c.matrix, wind: c.wind });
+            for (k, lists) in self.cut_draws.iter_mut().enumerate() {
+                for (list, mask) in lists.iter_mut().zip(drawn) {
+                    if mask >> k & 1 != 0 {
+                        list.push(CutDraw { master: c.master, masked: c.masked, job: c.job, instance });
+                        self.sun_drawn_parts[k] += 1;
+                        self.sun_drawn_draws[k] += 1;
+                        drawn_triangles += c.least as usize / 3;
+                    }
+                }
             }
         }
         self.sun_unique_drawn = self
@@ -4072,6 +4152,9 @@ impl Visuals {
     /// bind groups must be refreshed.
     pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES]) -> bool {
         self.planner.commit_shadow_batches(actions);
+        if let Some(c) = &mut self.cuts {
+            c.cast(&self.device, q, &self.planner.casts, !self.planner.cut_casters.is_empty());
+        }
         let instances = &self.planner.instances;
         let mut reallocated = false;
         if !instances.is_empty() {
@@ -4097,6 +4180,32 @@ impl Visuals {
         self.planner.sun_frustums = Some(frustums);
         self.planner.focus = focus;
         self.planner.pair = pair;
+    }
+    /// Choose the cut that the sun's casters of the next `update` draw from.
+    /// `look` is the camera without its jitter.
+    pub(crate) fn turn_cut(&mut self, look: impl std::hash::Hash) {
+        self.planner.cut_turn = self.cuts.as_mut().map_or(0, |c| c.turn(look));
+    }
+    /// Cut the clustered casters, before the passes that draw them.
+    pub(crate) fn encode_casters(&self, e: &mut wgpu::CommandEncoder, uniform: &Buffer, time: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+        if let Some(c) = &self.cuts {
+            c.encode_casters(&self.device, e, uniform, &self.indices, time);
+        }
+    }
+    /// Whether a cascade of this frame draws clustered casters.
+    pub(crate) fn casts_cuts(&self) -> bool {
+        self.cuts.as_ref().is_some_and(crate::refinement::Cuts::casts)
+    }
+    /// The clustered casters of one cascade, in runs that one pipeline draws.
+    pub(crate) fn cascade_cuts(&self, cascade: usize, dynamic: bool) -> impl Iterator<Item = &[CutDraw]> {
+        self.planner.cut_draws[cascade][usize::from(dynamic)].chunk_by(|a, b| (a.master, a.masked) == (b.master, b.masked))
+    }
+    /// One such run. The caller has set the pipeline.
+    pub(crate) fn draw_cascade_cuts(&self, p: &mut wgpu::RenderPass<'_>, run: &[CutDraw]) {
+        if let Some(c) = &self.cuts {
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            c.draw_casters(p, &self.instance_ids, run.iter().map(|d| (d.job, d.instance)));
+        }
     }
     pub fn set_wind(&mut self, wind: f32, seconds: f32) {
         self.planner.wind = wind;
@@ -4299,7 +4408,9 @@ impl Visuals {
             if let Some(r)=&mut self.residency{
                 let need=c.need();
                 for page in r.trim(&need){c.evict(q,page);self.released.push(page);}
-                c.crowd=r.crowd(&need,c.demand().into_iter().map(|(_,page)|page));
+                let asked=c.demand();
+                let all=r.crowd(&need,asked.iter().map(|a|a.1));
+                c.crowd=[if c.has_casters(){r.crowd(&c.seen(),asked.iter().filter(|a|crate::refinement::for_camera(a.0)).map(|a|a.1))}else{all},all];
             }
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }
@@ -4347,7 +4458,7 @@ impl Visuals {
         if draws.is_empty() {
             return;
         }
-        self.bind_model_buffers(p, false);
+        self.bind_model_buffers(p, true);
         for item in draws {
             for run in self.planner.shadow.near(item, volume) {
                 p.draw_indexed(item.indices.clone(), 0, run);

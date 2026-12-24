@@ -1680,7 +1680,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             module: &module,
             entry_point: Some("visual_near"),
             compilation_options: Default::default(),
-            buffers: &model_vertex_layout,
+            buffers: &model_layouts,
         },
         fragment: Some(w::FragmentState {
             module: &module,
@@ -1843,6 +1843,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             pass.set_pipeline(&shadow_pipe);
             pass.set_bind_group(0, &bind_shadow, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, inst_ids.slice(..));
             pass.draw(0..12, inst_idx..inst_idx + 1);
         } else if mode == 1 {
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {

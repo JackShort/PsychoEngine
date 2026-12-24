@@ -680,6 +680,7 @@ impl SubstrateGpu {
             pass.set_pipeline(&self.shadow_pipe);
             pass.set_bind_group(0, &self.bind_shadow, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
+            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());

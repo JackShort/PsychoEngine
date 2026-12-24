@@ -51,6 +51,8 @@ struct SwQueue {
 @group(0) @binding(11) var<storage,read> floors:array<Floor>;
 @group(0) @binding(12) var<storage,read_write> grants:array<Grant>;
 @group(0) @binding(13) var<storage,read_write> sw_queue:SwQueue;
+// What the camera's own cut last chose, while the sun's casters are cut.
+@group(0) @binding(14) var<storage,read> seen:array<Selection>;
 
 // Counters before the request keys. The Rust side reads the same layout.
 // 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
@@ -65,6 +67,8 @@ const PLACE_ACTIVE:u32=1u;
 const PLACE_PROTOTYPE:u32=2u;
 const PLACE_VIS_ELIGIBLE:u32=4u;
 const PLACE_FOLIAGE:u32=8u;
+// Cut for the sun's cascades. Its upper bits hold `loose`, not an instance.
+const PLACE_CASTER:u32=16u;
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -141,6 +145,11 @@ fn projected(lower:vec4f,box:Box,place:Placement)->f32{
   let oblique=max(1.,distance(box.mid,f.eye.xyz)/max(camera_near(),depth));
   return min(1e6,lower.w*stretch*f.lens.x*oblique/front);
 }
+// The same for what lies outside the view, by its distance alone.
+fn beyond(error:f32,box:Box,place:Placement)->f32{
+  let front=max(camera_near(),distance(box.mid,f.eye.xyz)-length(box.extent));
+  return min(1e6,error*bitcast<f32>(place.control.z)*f.lens.x/front);
+}
 // Conservative projected screen diameter in pixels, or 1e6 if crossing near.
 fn screen_extent_px(box:Box)->f32{
   let depth=(f.clip*vec4f(box.mid,1.)).w;
@@ -212,6 +221,44 @@ fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:
         if error>=px*.62{flags|=PREFETCH;}
         if pages[node.mesh.w].y!=0u{flags|=AVAILABLE;}
       }
+    }
+  }
+  choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
+}
+
+// How many times the pixel limit a caster's surface may be off where the
+// camera does not see it. Only its shadow shows there.
+fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
+// The cut that the sun's cascades draw. A surface that the camera sees opens
+// exactly where the camera's own cut of this frame opens it, so it and the
+// shadow on it come from the same triangles. Every other caster in reach
+// stays, only coarser: nothing is culled here.
+@compute @workgroup_size(64)
+fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=((wg.x+(wg.y*65535u))*64u)+lane;
+  if i>=arrayLength(&nodes){return;}
+  let node=nodes[i];
+  if node.mesh.z==0u{return;}
+  let placement=placements[node.tree.y];
+  var flags=0u;
+  var error=0.;
+  if (placement.control.y&PLACE_ACTIVE)!=0u{
+    flags=ACTIVE|IN_VIEW;
+    let box=world_box(node,placement);
+    let inside=intersects(pressed_box(box,placement));
+    if inside{error=projected(node.lower,box,placement);}else{error=beyond(node.lower.w,box,placement);}
+    if node.mesh.w!=0u{
+      let before=seen[i];
+      var px=pixel_limit(node.upper.w,placement);
+      if !inside||before.reason>=5u{
+        // An exact limit is for what the camera sees.
+        var free=placement;
+        free.control.w=bitcast<u32>(-1.);
+        px=max(px,loose(placement)*pixel_limit(node.upper.w,free));
+      }else if (before.flags&WANTS_DETAIL)!=0u&&f.settings.y==0u{px*=.8;}
+      // A page is asked for once it is wanted and no sooner.
+      if error>=px{flags|=WANTS_DETAIL|PREFETCH;}
+      if pages[node.mesh.w].y!=0u{flags|=AVAILABLE;}
     }
   }
   choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
@@ -334,7 +381,11 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     let low=floors[draw];
     let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
     let reach=max(distance(box.mid,f.eye.xyz)-length(box.extent),.25);
-    let bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
+    var bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
+    // Casters in view are served before all others.
+    let caster=(place.control.y&PLACE_CASTER)!=0u;
+    let inside=!caster||intersects(pressed_box(box,place));
+    if caster{bucket=(bucket>>1u)+select(16u,0u,inside);}
     var mode=bucket<<8u;
     var wanted=total;
     var least=min(total,low.range.y);
@@ -346,11 +397,13 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     if total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
       let before=grants[draw].mode;
       let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
-      let limit=pixel_limit(low.upper.w,place);
+      var limit=pixel_limit(low.upper.w,place);
+      if !inside{limit*=loose(place);}
       for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
         let row=k/4;
         let column=k%4;
-        if projected(vec4f(low.lower.xyz,floors[draw].error[row][column]),box,place)<limit*select(.8,1.,held>=k){
+        let level=floors[draw].error[row][column];
+        if select(beyond(level,box,place),projected(vec4f(low.lower.xyz,level),box,place),inside)<limit*select(.8,1.,held>=k){
           if floors[draw].count[row][column]>total{break;}
           mode|=APEX|(u32(k)<<13u);
           wanted=floors[draw].count[row][column];
@@ -588,7 +641,7 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     let support=supports[j];
     for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
     // Source faces cover sampled interior gaps while a parent is waiting.
-    // They are absent in every ordinary cut and every shadow pass.
+    // They are absent in every ordinary cut.
     for(var k=lane;k<support.y;k+=64u){compacted[span.z+span.y+k]=source[support.x+k];}
   }
 }

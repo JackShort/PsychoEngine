@@ -667,8 +667,8 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
         instance.custom_mat,swayed);
 }
-@vertex fn visual_near(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
-@vertex fn visual_far(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_far,i);}
+@vertex fn visual_near(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
+@vertex fn visual_far(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_far,i);}
 // A card seen edge on stretches one screen axis across many texels. One
 // sample at the mip that axis asks for blurs the mask across the whole card
 // and thin shapes fail the test together. Up to four samples along the long

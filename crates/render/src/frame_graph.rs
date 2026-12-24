@@ -8,6 +8,8 @@ use serde_json::json;
 pub(super) enum Pass {
     #[default]
     Visibility,
+    /// The cut of the sun's clustered casters.
+    Casters,
     Shadow(usize),
     DistantShadows,
     LocalShadows,
@@ -331,6 +333,13 @@ impl Renderer {
                     } else {
                         &["pyramid"]
                     },
+                    &[],
+                    &["draw lists", "cluster feedback"],
+                ),
+                Pass::Casters => out.stage(
+                    "casters",
+                    "compute",
+                    &[],
                     &[],
                     &["draw lists", "cluster feedback"],
                 ),

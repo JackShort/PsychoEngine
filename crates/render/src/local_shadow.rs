@@ -207,8 +207,29 @@ impl Binding {
             let draws = &draws[range.start..range.end];
             match volume {
                 Some(volume) => v.draw_near(pass, draws, volume),
-                None => v.draw_slice(pass, draws, false),
+                None => v.draw_slice(pass, draws, true),
             }
+        }
+    }
+    /// The clustered casters of one sun cascade.
+    fn draw_cuts(&self, pass: &mut w::RenderPass<'_>, v: &crate::visual::Visuals, p: &Programs, cascade: usize, dynamic: bool) {
+        for run in v.cascade_cuts(cascade, dynamic) {
+            let (master, masked) = (run[0].master, run[0].masked);
+            let pair = if master == 0 {
+                p.visuals.as_ref().map(|g| &g.shadow[0]).zip(self.models.as_ref())
+            } else {
+                p.custom.get(master).and_then(|active| {
+                    if masked {
+                        active.programs.shadow_cutout(0).zip(self.custom_cutout.get(&master))
+                    } else {
+                        active.programs.shadow_opaque(0).zip(self.custom_opaque.get(&master))
+                    }
+                })
+            };
+            let Some((pipe, bg)) = pair else { continue };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg, &[]);
+            v.draw_cascade_cuts(pass, run);
         }
     }
     /// Terrain, instances and models for local light shadows.
@@ -250,9 +271,10 @@ impl Binding {
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, builtin, false);
+                v.draw_slice(pass, builtin, true);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
+            self.draw_cuts(pass, v, p, cascade, false);
         }
     }
     /// Dynamic casters of one frustum-culled sun cascade (distant or detail).
@@ -280,9 +302,10 @@ impl Binding {
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, builtin, false);
+                v.draw_slice(pass, builtin, true);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
+            self.draw_cuts(pass, v, p, cascade, true);
         }
     }
     /// Both static and dynamic casters of one frustum-culled sun cascade in one pass.
@@ -310,11 +333,13 @@ impl Binding {
             if !b_static.is_empty() || !b_dyn.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, b_static, false);
-                v.draw_slice(pass, b_dyn, false);
+                v.draw_slice(pass, b_static, true);
+                v.draw_slice(pass, b_dyn, true);
             }
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
             self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
+            self.draw_cuts(pass, v, p, cascade, false);
+            self.draw_cuts(pass, v, p, cascade, true);
         }
     }
 }

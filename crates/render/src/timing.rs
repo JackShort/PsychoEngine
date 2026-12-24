@@ -227,9 +227,9 @@ const LOCAL_QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as
 // transparent pass when it stands alone, the skin filter, the virtual
 // tile feedback gather, volumetric cloud shadow/sky, trace, and resolve,
 // and the visibility buffer compute rasterizer + unpack, then the glossy
-// reflection rays with their filter.
+// reflection rays with their filter, then the cut of the sun's casters.
 // Read them with `lighting`.
-pub(crate) const LIGHTING_PAIRS: usize = 13;
+pub(crate) const LIGHTING_PAIRS: usize = 14;
 const LIGHTING_QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 // Passes 0..4 stay in their original public timeline slots (pairs 11..15);
 // passes 4..MAX_SCREEN_PASSES occupy dedicated pairs after `LIGHTING_PAIRS`

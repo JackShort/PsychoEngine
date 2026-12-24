@@ -11,6 +11,9 @@ use std::{cell::RefCell,collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex}};
 pub(crate) mod rows;
 #[path="cut_tables.rs"]
 mod tables;
+#[path="cut_casters.rs"]
+mod casters;
+pub(crate) use casters::{Cast,for_camera};
 
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
 /// 16 apex draws, 17 floors drawn for lack of room, 18 indices wanted by
@@ -226,6 +229,7 @@ impl SkinnedGpu{
 }
 struct Pipelines{
     classify:w::ComputePipeline,
+    casters:w::ComputePipeline,
     rank:w::ComputePipeline,
     allocate:w::ComputePipeline,
     compact:w::ComputePipeline,
@@ -263,6 +267,36 @@ impl Need{
         narrower
     }
 }
+/// A factor on the pixel limit that follows what a cut asks for.
+struct Valve{
+    scale:f32,
+    /// The frame of the last change.
+    adjusted:u64,
+    /// The last observed frame at which the pool held all that was asked for.
+    roomy:u64,
+    /// The last scale that crowded the pool, and until which frame it is
+    /// not tried again.
+    refused:(f32,u64),
+}
+impl Default for Valve{
+    fn default()->Self{Self{scale:1.,adjusted:0,roomy:0,refused:(0.,0)}}
+}
+impl Valve{
+    /// Widen the limit while the cut wants more than the output or the page
+    /// pool holds, and narrow it back while it uses well under both. Only a
+    /// reading taken after the last change counts, so the lag cannot
+    /// compound. `seen` is the frame of the reading.
+    fn follow(&mut self,output:f32,pool:f32,seen:u64,frame:u64){
+        if seen<self.adjusted{return}
+        if pool<=1.{self.roomy=seen}
+        let lasting=pool<=1.||seen>=self.roomy+2*crate::residency::HOLD;
+        let need=Need{output,pool,settled:lasting&&seen>=self.adjusted+crate::residency::HOLD,
+            refused:if frame<self.refused.1{self.refused.0}else{0.}};
+        let next=need.scale(self.scale);
+        if next>self.scale&&pool>1.{self.refused=(self.scale,frame+REFUSED);}
+        if next!=self.scale{self.scale=next;self.adjusted=frame;}
+    }
+}
 #[derive(Default)]
 struct Readback{
     busy:[bool;PIPELINE_DEPTH],
@@ -278,6 +312,11 @@ struct Readback{
     /// Per page ID, the last observed cut frame that drew from the page,
     /// opened a node on it or held it for prefetch.
     needed:Vec<u64>,
+    /// The same for the camera's own cut, without the sun's casters.
+    seen:Vec<u64>,
+    /// Counters of the last cut of the sun's casters, and its frame.
+    casters:Vec<u32>,
+    cast:u64,
 }
 pub(crate) struct Cuts{
     pub elements:Vec<Element>,
@@ -321,15 +360,10 @@ pub(crate) struct Cuts{
     limited:Option<usize>,
     /// Multiplies the profile pixel limit while the cut wants more than the
     /// shared output holds. Read back, so it lags the frame by a few.
-    pub scale:f32,
-    adjusted:u64,
-    /// What the views need of the page pool, as a share of its budget.
-    pub crowd:f32,
-    /// The last observed frame at which the pool held all that was asked for.
-    roomy:u64,
-    /// The last scale that crowded the pool, and until which frame it is
-    /// not tried again.
-    refused:(f32,u64),
+    valve:Valve,
+    /// What the views need of the page pool, as a share of its budget: the
+    /// camera's cut alone, then with the pages of the sun's casters.
+    pub crowd:[f32;2],
     /// CPU milliseconds of the last `prepare`: placements, the error scale
     /// and skinned poses.
     pub cpu_ms:f32,
@@ -341,6 +375,12 @@ pub(crate) struct Cuts{
     readback:Arc<Mutex<Readback>>,
     upload:Vec<Placement>,
     pub frame:u64,
+    /// The pixel limit of the last `prepare`, negative for the profile's.
+    pixels:f32,
+    /// How many times a page came or moved. One that goes was not in use.
+    version:u64,
+    pace:casters::Pace,
+    casters:Option<casters::Casters>,
 }
 fn stretch(m:Mat4)->f32{
     // Largest eigenvalue of M^T M is bounded by the maximum absolute
@@ -459,7 +499,7 @@ impl Cuts{
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
-        let pipelines=Pipelines{classify:cs(device,&module,"assess"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
+        let pipelines=Pipelines{classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
             compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         // A world whose cells hold every clustered model starts with none.
         let (kept,none)=(B::STORAGE|B::COPY_DST|B::COPY_SRC,(records.is_empty(),[Record::default()],[Floor::default()]));
@@ -476,12 +516,13 @@ impl Cuts{
         let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::COPY_DST,SW_QUEUE_HEADER+start.len()*SW_CLUSTER_BYTES);
         // Request keys per page, then one mark per page the cut needed.
         let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+2*offsets.len())*4);
-        let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
+        // The camera's, then the casters'.
+        let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,2*feedback.size()as usize));
         let skinned_gpu=SkinnedGpu::new(device,groups,&used,jobs,start);
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0),joints(g)))).collect();
         let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
-            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,scale:1.,adjusted:0,crowd:0.,roomy:0,refused:(0.,0),cpu_ms:0.,status,commands,compacted,feedback,
-            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0};
+            sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,feedback,
+            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
     }
@@ -491,6 +532,7 @@ impl Cuts{
         if !self.pages.contains(&page){return}
         self.offsets[page as usize]=[first,1];
         self.extent[page as usize]=length;
+        self.version+=1;
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[first,1u32]));
     }
     /// Withdraw a page. The address write is queued ahead of the next
@@ -514,36 +556,47 @@ impl Cuts{
         let s=self.readback.lock().unwrap();
         crate::residency::Demand{seen:s.frame,needed:s.needed.clone()}
     }
+    /// The same for the camera's cut alone.
+    pub fn seen(&self)->crate::residency::Demand{
+        let s=self.readback.lock().unwrap();
+        crate::residency::Demand{seen:s.frame,needed:s.seen.clone()}
+    }
     /// The page pool grew: a scale it had no room for may fit now.
     #[cfg(not(target_arch="wasm32"))]
-    pub fn forgive(&mut self){self.refused=(0.,0);}
+    pub fn forgive(&mut self){
+        self.valve.refused=(0.,0);
+        if let Some(c)=&mut self.casters{c.valve.refused=(0.,0);}
+    }
     /// Start at the finest scale again, from the next frame on.
     #[cfg(not(target_arch="wasm32"))]
-    pub fn afresh(&mut self){self.forgive();self.scale=1.;self.adjusted=self.frame+1;}
+    pub fn afresh(&mut self){
+        let start=||Valve{adjusted:self.frame+1,..Valve::default()};
+        self.valve=start();
+        if let Some(c)=&mut self.casters{c.valve=start();}
+    }
     /// Buffers were replaced, so the cached bindings are stale.
-    pub fn unbind(&mut self){self.bindings.borrow_mut().clear();}
-    /// Widen the pixel limit while the cut wants more than the output or the
-    /// page pool holds, and narrow it back while it uses well under both.
-    /// Only a reading taken after the last change counts, so the lag cannot
-    /// compound.
+    pub fn unbind(&mut self){
+        self.bindings.borrow_mut().clear();
+        if let Some(c)=&mut self.casters{c.unbind();}
+    }
+    /// The camera's error scale. See `Valve`.
+    pub fn scale(&self)->f32{self.valve.scale}
     fn adapt(&mut self,pixels:f32){
         let s=self.readback.lock().unwrap();
-        if pixels>=0.||s.frame<self.adjusted||s.latest.len()<FIELDS{return}
+        if pixels>=0.||s.latest.len()<FIELDS{return}
         // An output that holds every whole cut cannot fill, however small it is.
         let demand=if self.cap>=self.sizing.whole{0.}else{s.latest[18] as f32};
-        let output=self.cap as f32;
-        if self.crowd<=1.{self.roomy=s.frame}
-        let lasting=self.crowd<=1.||s.frame>=self.roomy+2*crate::residency::HOLD;
-        let need=Need{output:demand/output.max(1.),pool:self.crowd,settled:lasting&&s.frame>=self.adjusted+crate::residency::HOLD,
-            refused:if self.frame<self.refused.1{self.refused.0}else{0.}};
-        let next=need.scale(self.scale);
-        drop(s);
-        if next>self.scale&&self.crowd>1.{self.refused=(self.scale,self.frame+REFUSED);}
-        if next!=self.scale{self.scale=next;self.adjusted=self.frame;}
+        self.valve.follow(demand/(self.cap as f32).max(1.),self.crowd[0],s.frame,self.frame);
+        // The casters give way first. What they still hold at their own limit
+        // is what the camera needs as well.
+        if let Some(c)=self.casters.as_mut().filter(|c|s.cast>=c.valve.adjusted){
+            c.valve.follow(0.,self.crowd[1],s.frame,self.frame);
+        }
     }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool){
         let begin=crate::timestamp();
         self.frame+=1;
+        self.pixels=pixels;
         self.adapt(pixels);
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
@@ -564,7 +617,7 @@ impl Cuts{
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
                 control:[self.cap as u32,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
-                span:[entry.nodes[0],entry.nodes[1],entry.capacity,self.scale.to_bits()],
+                span:[entry.nodes[0],entry.nodes[1],entry.capacity,self.valve.scale.to_bits()],
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
@@ -663,7 +716,9 @@ impl Cuts{
         let reader=self.ring[slot].clone();
         let frame=self.frame;
         let count=self.offsets.len();
-        encoder.copy_buffer_to_buffer(&self.feedback,0,&reader,0,reader.size());
+        encoder.copy_buffer_to_buffer(&self.feedback,0,&reader,0,self.feedback.size());
+        let cast=self.casters.as_ref().map(|c|c.made);
+        if let Some(c)=&self.casters{encoder.copy_buffer_to_buffer(&c.feedback,0,&reader,self.feedback.size(),c.feedback.size());}
         encoder.map_buffer_on_submit(&self.ring[slot],w::MapMode::Read,..,move|ok|{
             let result=if ok.is_ok(){
                 let values=reader.slice(..).get_mapped_range().ok().map(|v|words(&v));
@@ -672,18 +727,29 @@ impl Cuts{
             }else{None};
             let mut s=shared.lock().unwrap();
             s.busy[slot]=false;
-            if let Some(v)=result{
+            if let Some(mut v)=result{
+                let casters=v.split_off(v.len()/2);
                 s.peak=s.peak.max(f32::from_bits(v[8]));
                 s.peak_miss=s.peak_miss.max(f32::from_bits(v[9]));
                 s.misses+=u64::from(v[2]);
                 s.samples+=1;
                 s.cumulative+=u64::from(v[7]);
                 // Every sample counts toward page use, not only the newest.
-                if s.needed.len()<count{s.needed.resize(count,0);}
+                if s.needed.len()<count{s.needed.resize(count,0);s.seen.resize(count,0);}
                 for (page,&mark) in v.iter().skip(FIELDS+count).take(count).enumerate(){
-                    if mark!=0{s.needed[page]=s.needed[page].max(frame);}
+                    if mark!=0{s.needed[page]=s.needed[page].max(frame);s.seen[page]=s.seen[page].max(frame);}
                 }
-                if frame>s.frame{s.frame=frame;s.latest=v;}
+                if cast.is_some(){
+                    for (page,&mark) in casters.iter().skip(FIELDS+count).take(count).enumerate(){
+                        if mark!=0{s.needed[page]=s.needed[page].max(frame);}
+                    }
+                    casters::ask(&mut v,&casters,count);
+                }
+                if frame>s.frame{
+                    s.frame=frame;s.latest=v;
+                    s.cast=cast.unwrap_or(0);
+                    s.casters=if cast.is_some(){casters[..FIELDS].to_vec()}else{vec![]};
+                }
             }else{s.errors+=1}
         });
     }
@@ -738,6 +804,7 @@ impl Cuts{
             "swClusters":v[20],"swIndices":v[21],"hwClusters":v[22],"foliageDenseClusters":v[23]})
     }
     pub fn report(&self)->Value{
+        let casters=self.casters_report();
         let s=self.readback.lock().unwrap();
         json!({"mode":"gpu-indexed-indirect","nodes":self.nodes_end,"placements":self.elements.len(),"room":[self.room.rows,self.room.nodes,self.room.output],"moves":self.moves,"moving":self.moving.is_some(),
             "pages":self.pages.len(),"resident":self.pages.iter().filter(|&&p|self.offsets[p as usize][1]!=0).count(),
@@ -745,8 +812,8 @@ impl Cuts{
             "peakError":s.peak,"peakMissingError":s.peak_miss,"substitutions":s.misses,"invalidRanges":s.cumulative,
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
-            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale,
-            "skinned":self.elements.iter().filter(|e|e.skinned).count(),"skinnedGpu":self.skinned_gpu.is_some(),"cpuMs":self.cpu_ms})
+            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale(),
+            "skinned":self.elements.iter().filter(|e|e.skinned).count(),"skinnedGpu":self.skinned_gpu.is_some(),"casters":casters,"cpuMs":self.cpu_ms})
     }
 }
 
