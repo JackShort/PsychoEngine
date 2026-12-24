@@ -47,7 +47,7 @@ impl NodeTables {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
         Self {
             nodes: empty(d, "cluster bounds, errors and links", kept, count.max(1) * NODE as usize),
-            status: empty(d, "cluster cut decisions", kept, count.max(1) * 16),
+            status: empty(d, "cluster cut decisions", kept, walk::choices(count)),
             sw_queue: empty(d, "sw visbuffer cluster queue", B::STORAGE | B::COPY_DST, SW_QUEUE_HEADER + count.max(1) * SW_CLUSTER_BYTES),
             skin: skinned.then(|| {
                 [
@@ -287,6 +287,7 @@ impl Cuts {
             let held = ledger.row(row);
             self.elements[row] = held.map_or_else(Element::vacant, |(g, span)| Element::new(&groups[g], 0, span));
             self.floor_rows[row] = held.map_or_else(Floor::default, |(g, _)| floor(&groups[g]));
+            self.walk.touch(row);
             q.write_buffer(&self.floors, (row * size_of::<Floor>()) as u64, bytemuck::bytes_of(&self.floor_rows[row]));
         }
         self.nodes_end = ledger.end();

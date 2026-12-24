@@ -2,11 +2,17 @@
 //! The three buffers are copied together before mapping. Diagnostics replay
 //! source spans in the same order in which the GPU packed the index list.
 use super::*;
-use crate::refinement::{APEX, Cuts, Element, FIELDS, FOLIAGE_DENSE, Record, SHED, SW_RASTER, words};
+use crate::refinement::{ACTIVE, APEX, Cuts, Element, FIELDS, FOLIAGE_DENSE, Record, SHED, SW_RASTER, words};
 use std::{collections::BTreeMap,ops::Range};
 
 type Batch=(Range<u32>,Range<u32>);
 const REASON:[&str;9]=["invalid","parent","fallback","leaf","refined","frustum","occluded","descendant","inactive"];
+
+/// What became of a node. The cut does not visit those of placements out of
+/// view, so what is left there of an earlier one counts for nothing.
+fn reason(choice:&[u32])->u32{
+    if choice[0]&ACTIVE==0{8}else{choice[2]}
+}
 
 struct Snapshot {
     feedback: Vec<u32>,
@@ -42,7 +48,7 @@ impl Snapshot {
         let grants=self.grants.chunks_exact(crate::refinement::GRANT/4).map(|g|[g[0],g[1],g[2],g[3],g[7]]).collect::<Vec<_>>();
         if grants.len()<cuts.elements.len(){return Err("Missing output grants".into())}
         let whole=|j:usize|grants[j][3]&(APEX|SHED)==0;
-        let mut counts=[0u32;9];
+        let mut counts=[0u32;8];
         // Evicted pages hand their range to later pages. Two live pages may
         // never share an index, or a cut could draw a stranger's triangles.
         let mut live=cuts.committed.iter().zip(cuts.committed_extent).enumerate().skip(1)
@@ -56,17 +62,15 @@ impl Snapshot {
             if node.mesh[2]==0{continue}
             let [parent,index,extra,packed]=node.tree;
             let draw=&cuts.elements[index as usize];
-            let reason=choice[2];
+            let reason=reason(choice);
+            if (reason==8)!=draw.instance.is_none(){return Err(format!("Cluster at row {i} does not follow its placement"))}
+            if reason==8{continue}
             if reason==0||reason>8{return Err(format!("Invalid cluster reason {reason} at row {i}"))}
             counts[reason as usize]+=1;
-            if draw.instance.is_none(){
-                if reason!=8{return Err(format!("Inactive cluster submitted at row {i}"))}
-                continue
-            }
             // Every active root has an explicit decision. Every refined
             // parent opens *all* its children. Other parents open none.
             let reachable=parent==u32::MAX||self.decisions[parent as usize*4+2]==4;
-            if reason==8||reachable==(reason==7){return Err(format!("Uncovered or duplicate branch at row {i}"))}
+            if reachable==(reason==7){return Err(format!("Uncovered or duplicate branch at row {i}"))}
             let [page,first,n,detail]=node.mesh;
             let resolved=detail!=0&&cuts.committed[detail as usize][1]!=0;
             if (reason==4&&!resolved)||(reason==2&&(detail==0||resolved))||((1..=3).contains(&reason)&&((reason==3)!=(detail==0))){
@@ -163,7 +167,7 @@ impl Snapshot {
             return Err("Cluster output grants exceed or misuse the shared output".into())
         }
         if v[7]!=0||v[10]!=next||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||
-            [v[2],v[12],v[1],v[3],v[4],v[5],v[6]]!=counts[2..]||[v[20],v[21],v[22]]!=[sw_clusters,sw_indices,hw_clusters]{
+            [v[2],v[12],v[1],v[3],v[4],v[5]]!=counts[2..]||[v[20],v[21],v[22]]!=[sw_clusters,sw_indices,hw_clusters]{
             return Err("Indirect command counts disagree with cluster decisions".into())
         }
         let mut all:Vec<Batch>=result.into_iter().map(|(_,_,span)|span).collect();
@@ -216,7 +220,7 @@ impl Renderer {
             let mut decisions=cut.stats(&data.feedback);
             decisions["domain"]=json!(name);
             decisions["supportIndices"]=json!(records.iter().zip(data.decisions.chunks_exact(4))
-                .filter(|(node,v)|node.mesh[2]!=0&&v[2]==2).map(|(node,_)|node.tree[3]>>8).sum::<u32>());
+                .filter(|(node,v)|node.mesh[2]!=0&&reason(v)==2).map(|(node,_)|node.tree[3]>>8).sum::<u32>());
             decisions["gpu"]=cut.report();
             domains.push(decisions);
             capacity+=cut.bytes;
@@ -228,7 +232,8 @@ impl Renderer {
                 let level=packed&255;
                 let support=packed>>8;
                 let item=&cut.elements[command as usize];
-                let active=matches!(v[2],1..=3);
+                let why=reason(v);
+                let active=matches!(why,1..=3);
                 // A placement drawing its apex or shed to its floor draws
                 // only that range, from its first node's workgroup.
                 let grant=data.grants.get(command as usize*crate::refinement::GRANT/4..).unwrap_or(&[]);
@@ -236,12 +241,12 @@ impl Renderer {
                 let floor=(mode&(APEX|SHED)!=0).then(||if mode&SHED==0{"apex"}else{"roots"});
                 let drawn=match floor{
                     Some(_)=>if i as u32==item.nodes[0]{grant.get(if mode&SHED!=0{1}else{0}).copied().unwrap_or(0)}else{0},
-                    None=>if active {indices+if v[2]==2{support}else{0}} else {0},
+                    None=>if active {indices+if why==2{support}else{0}} else {0},
                 };
                 let tally=counts.entry(page).or_default();
                 tally[0]+=1;
                 tally[1]+=active as u32;
-                if v[2]==2{counts.entry(detail).or_default()[2]+=1;}
+                if why==2{counts.entry(detail).or_default()[2]+=1;}
                 let id=count;
                 count+=1;
                 if id<from||rows.len()>=limit{continue}
@@ -250,12 +255,12 @@ impl Renderer {
                     "instance":item.instance,"page":page,"firstIndex":first,"indices":indices,
                     "supportFirst":(support>0).then_some(extra),"supportIndices":support,
                     "drawnIndices":drawn,"floor":floor,
-                    "raster":if floor.is_none()&&v[0]&SW_RASTER!=0&&matches!(v[2],1|3){"software"}else{"hardware"},
+                    "raster":if floor.is_none()&&v[0]&SW_RASTER!=0&&matches!(why,1|3){"software"}else{"hardware"},
                     "foliageDense":v[0]&FOLIAGE_DENSE!=0,
                     "detail":(detail!=0).then_some(detail),"resident":cut.committed[page as usize][1]!=0,
                     "selected":active,"destination":active.then_some(v[3]),"projectedError":f32::from_bits(v[1]),
                     "error":node.lower[3],"bounds":[&node.lower[..3],&node.upper[..3]],
-                    "reason":REASON.get(v[2] as usize).unwrap_or(&"invalid")}));
+                    "reason":REASON.get(why as usize).unwrap_or(&"invalid")}));
             }
             for (&id,&[nodes,drawn,substitutions]) in &counts{
                 let key=data.feedback[FIELDS+id as usize];
@@ -357,7 +362,7 @@ mod tests{
         extent[32]=12;
         let mut feedback=vec![0u32;FIELDS+2*34];
         feedback[0]=2;feedback[1]=1;feedback[10]=12;feedback[12]=2;feedback[13]=1;feedback[18]=12;feedback[19]=32;feedback[22]=2;
-        let snapshot=Snapshot{feedback,commands:vec![12,1,0,0,0],decisions:vec![0,0,4,0, 0,0,3,0, 0,0,3,6],grants:vec![12,3,0,5<<8,0,0,0,0]};
+        let snapshot=Snapshot{feedback,commands:vec![12,1,0,0,0],decisions:vec![ACTIVE,0,4,0, ACTIVE,0,3,0, ACTIVE,0,3,6],grants:vec![12,3,0,5<<8,0,0,0,0]};
         (records,elements,committed,extent,snapshot)
     }
     fn audit(records:&[Record],elements:&[Element],committed:&[[u32;2]],extent:&[u32],s:&Snapshot)->Result<Vec<Batch>,String>{
@@ -425,7 +430,7 @@ mod tests{
         let (records,elements,committed,extent,mut s)=plan();
         // Route leaf 2 (6 indices) to SW visbuffer while leaf 1 (6 indices) stays on HW.
         // Total demand is 12 (HW 6 + SW 6); HW compacted command draws 6 indices.
-        s.decisions=vec![0,0,4,0, 0,0,3,0, SW_RASTER,0,3,0];
+        s.decisions=vec![ACTIVE,0,4,0, ACTIVE,0,3,0, ACTIVE|SW_RASTER,0,3,0];
         s.grants=vec![12,3,0,5<<8,0,0,0,6];
         s.commands=vec![6,1,0,0,0];
         s.feedback[10]=6;s.feedback[18]=12;
@@ -433,7 +438,7 @@ mod tests{
         let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
         assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
         // Route both leaves to SW visbuffer: total demand is 12, HW draws 0, SW draws 12.
-        s.decisions=vec![0,0,4,0, SW_RASTER,0,3,0, SW_RASTER,0,3,0];
+        s.decisions=vec![ACTIVE,0,4,0, ACTIVE|SW_RASTER,0,3,0, ACTIVE|SW_RASTER,0,3,0];
         s.grants=vec![12,3,0,5<<8,0,0,0,12];
         s.commands=vec![0,1,0,0,0];
         s.feedback[10]=0;s.feedback[13]=0;s.feedback[18]=12;

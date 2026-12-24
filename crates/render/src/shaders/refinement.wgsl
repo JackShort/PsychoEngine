@@ -200,9 +200,20 @@ fn sw_bbox_safe(box:Box)->bool{
 fn is_sw_node(flags:u32,reason:u32)->bool{
   return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
 }
+// The node of a lane. Behind the last node the choices hold a list of the
+// blocks of 64 nodes that this cut goes through, see cut_walk.rs. The rest
+// belongs to placements that take no part and chose nothing last time either.
+fn visited(wg:vec3u,lane:u32)->u32{
+  let k=wg.x+wg.y*65535u;
+  let at=arrayLength(&nodes)+k/4u;
+  if at>=arrayLength(&choices){return 0xffffffffu;}
+  let four=choices[at];
+  let block=vec4u(four.flags,four.projected,four.reason,four.destination)[k%4u];
+  return select(block*64u+lane,0xffffffffu,block==0xffffffffu);
+}
 @compute @workgroup_size(64)
 fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
-  let i=((wg.x+(wg.y*65535u))*64u)+lane;
+  let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
@@ -247,7 +258,7 @@ fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
 // stays, only coarser: nothing is culled here.
 @compute @workgroup_size(64)
 fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
-  let i=((wg.x+(wg.y*65535u))*64u)+lane;
+  let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
@@ -262,7 +273,7 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
     if node.mesh.w!=0u{
       let before=seen[i];
       var px=pixel_limit(node.upper.w,placement);
-      if !inside||before.reason>=5u{
+      if !inside||before.reason>=5u||(before.flags&ACTIVE)==0u{
         // An exact limit is for what the camera sees.
         var free=placement;
         free.control.w=bitcast<u32>(-1.);
@@ -316,7 +327,7 @@ fn obscured(box:Box)->bool{
 
 @compute @workgroup_size(64)
 fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
-  let i=((wg.x+(wg.y*65535u))*64u)+lane;
+  let i=visited(wg,lane);
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
   if node.mesh.z==0u{return;}
@@ -346,6 +357,14 @@ fn classification(i:u32,flags:u32)->u32{
   if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
   return select(1u,3u,nodes[i].mesh.w==0u);
 }
+// In a pass of its own, since a placement of many nodes has only 64 lanes in
+// the one that adds them up.
+@compute @workgroup_size(64)
+fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=visited(wg,lane);
+  if i>=arrayLength(&nodes){return;}
+  choices[i].reason=classification(i,choices[i].flags);
+}
 // A segmented exclusive scan produces a stable order. Atomic allocation
 // would change triangle order on every frame, affecting derivatives when
 // sampling normal maps and albedo on small triangles.
@@ -359,7 +378,7 @@ var<workgroup> asked:u32;
 // whose children are open is not drawn itself.
 fn needs_root(i:u32,flags:u32)->bool{
   let open=WANTS_DETAIL|AVAILABLE;
-  return nodes[i].tree.x==0xffffffffu&&(flags&IN_VIEW)!=0u&&(flags&open)!=open;
+  return (flags&IN_VIEW)!=0u&&(flags&open)!=open&&nodes[i].tree.x==0xffffffffu;
 }
 fn level_page(draw:u32,k:i32)->u32{return floors[draw].page[k/4][k%4];}
 fn level_there(draw:u32,k:i32)->bool{
@@ -385,6 +404,11 @@ fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
 }
 fn rank(draw:u32,lane:u32,again:bool){
   let place=placements[draw];
+  // What a placement that takes no part once chose does not count.
+  if (place.control.y&PLACE_ACTIVE)==0u{
+    if lane==0u{grants[draw]=Grant(0u,0u,0u,0u,0u,place.span.x,vec2u(0u));}
+    return;
+  }
   let block=(place.span.y+63u)/64u;
   let a=place.span.x+block*lane;
   let b=min(a+block,place.span.x+place.span.y);
@@ -394,9 +418,9 @@ fn rank(draw:u32,lane:u32,again:bool){
   workgroupBarrier();
   for(var i=a;i<b;i++){
     let flags=choices[i].flags;
-    let reason=classification(i,flags);
-    choices[i].reason=reason;
-    if nodes[i].mesh.z!=0u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
+    let reason=choices[i].reason;
+    // Most nodes lie below a closed one and are no roots.
+    if reason!=7u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
     if reason<=3u{
       if is_sw_node(flags,reason){
         choices[i].destination=0u;
@@ -512,8 +536,10 @@ fn rank(draw:u32,lane:u32,again:bool){
   let priority=workgroupUniformLoad(&asked);
   if priority!=0u{
     for(var i=a;i<b;i++){
+      // The roots are the first nodes.
+      if nodes[i].tree.x!=0xffffffffu{break;}
       let page=nodes[i].mesh.x;
-      if nodes[i].mesh.z==0u||page==0u||nodes[i].tree.x!=0xffffffffu{continue;}
+      if page==0u{continue;}
       let due=priority!=SPARE&&needs_root(i,choices[i].flags);
       request(page,select(SPARE,priority,due));
       if due{mark(page);}
@@ -644,10 +670,12 @@ fn share_out(lane:u32,again:bool){
 // empty launches. Counters gather here and reach the shared feedback once
 // per workgroup instead of once per node.
 const PACKED:u32=64u;
-// First index, count, destination, and for a page with packed triangles one
-// more than where they start. The first index then counts from there.
+// The ranges that this workgroup copies, and how many there are. First index,
+// count, destination, and for a page with packed triangles one more than where
+// they start. The first index then counts from there.
 var<workgroup> spans:array<vec4u,PACKED>;
 var<workgroup> supports:array<vec2u,PACKED>;
+var<workgroup> filled:atomic<u32>;
 var<workgroup> tally:array<atomic<u32>,FIELDS>;
 fn count(field:u32,value:u32){atomicAdd(&tally[field],value);}
 // Settle node i for lane: its counters, residency marks and the ranges it
@@ -657,6 +685,7 @@ fn settle(i:u32,lane:u32){
   // Places between the copies hold what an earlier copy chose there.
   if node.mesh.z==0u{return;}
   let flags=choices[i].flags;
+  if (flags&ACTIVE)==0u{return;}
   let reason=choices[i].reason;
   let error=choices[i].projected;
   let draw=node.tree.y;
@@ -671,7 +700,9 @@ fn settle(i:u32,lane:u32){
     if grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
     }else{
-      spans[lane]=select(vec4u(grant.floor,granted,grant.first,0u),vec4u(0u,granted,grant.first,grant.floor+1u),packed);
+      let slot=atomicAdd(&filled,1u);
+      spans[slot]=select(vec4u(grant.floor,granted,grant.first,0u),vec4u(0u,granted,grant.first,grant.floor+1u),packed);
+      supports[slot]=vec2u(0u);
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);
@@ -720,8 +751,9 @@ fn settle(i:u32,lane:u32){
             count(7u,1u);
           }
         }else{
-          spans[lane]=vec4u(select(node.mesh.y,first,plain),node.mesh.z,offset,select(page.x+1u,0u,plain));
-          supports[lane]=vec2u(node.tree.z,extra);
+          let slot=atomicAdd(&filled,1u);
+          spans[slot]=vec4u(select(node.mesh.y,first,plain),node.mesh.z,offset,select(page.x+1u,0u,plain));
+          supports[slot]=vec2u(node.tree.z,extra);
           count(10u,size);
           count(22u,1u);
           if choices[i].destination==0u{count(13u,1u);}
@@ -751,10 +783,9 @@ fn settle(i:u32,lane:u32){
 }
 @compute @workgroup_size(64)
 fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  let i=(id.x+id.y*65535u)*PACKED+lane;
+  let i=visited(id,lane);
   if lane<FIELDS{atomicStore(&tally[lane],0u);}
-  spans[lane]=vec4u(0u);
-  supports[lane]=vec2u(0u);
+  if lane==0u{atomicStore(&filled,0u);}
   workgroupBarrier();
   if i<arrayLength(&nodes){settle(i,lane);}
   workgroupBarrier();
@@ -766,7 +797,9 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
       else{atomicAdd(&feedback[lane],value);}
     }
   }
-  for(var j=0u;j<PACKED;j++){
+  // Most blocks have few or none.
+  let some=atomicLoad(&filled);
+  for(var j=0u;j<some;j++){
     let span=spans[j];
     let support=supports[j];
     if span.w==0u{

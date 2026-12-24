@@ -32,19 +32,20 @@ pub(crate) fn for_camera(priority: u32) -> bool {
 
 pub(super) struct Casters {
     status: Buffer,
-    grants: Buffer,
+    pub(super) grants: Buffer,
     placements: Buffer,
     /// Laid out as the camera's. It stays as the last cut left it, since the
     /// cascades drawn then are still in use.
     pub(super) feedback: Buffer,
     /// The camera's output twice, for what it sees and for what only shadows
     /// show, and a floor for every placement beside it.
-    compacted: Buffer,
+    pub(super) compacted: Buffer,
     pub(super) valve: Valve,
     /// The frame of the last cut.
     pub(super) made: u64,
     upload: Vec<Placement>,
-    bindings: RefCell<Option<[BindGroup; 4]>>,
+    pub(super) walk: walk::Walk,
+    bindings: RefCell<Option<[BindGroup; 5]>>,
     /// Whether this frame draws a cascade from the cut.
     due: bool,
     /// Frames since anything clustered cast into a cascade.
@@ -68,6 +69,7 @@ impl Casters {
             valve: Valve::default(),
             made: 0,
             upload: vec![],
+            walk: Default::default(),
             bindings: RefCell::new(None),
             due: false,
             idle: 0,
@@ -155,6 +157,7 @@ impl Cuts {
             self.casters = Some(Casters { valve, ..Casters::new(d, self) });
             self.bytes = self.weigh();
         }
+        let places = self.places();
         let c = self.casters.as_mut().unwrap();
         c.idle = if casts.is_empty() { c.idle.saturating_add(1) } else { 0 };
         c.due = due;
@@ -180,6 +183,8 @@ impl Cuts {
             p.control[2] = stretch(cast.matrix).to_bits();
         }
         q.write_buffer(&c.placements, 0, bytemuck::cast_slice(&c.upload));
+        c.walk.plan(c.upload.iter().map(|p| ([p.span[0], p.span[1]], p.control[1] != 0)), places);
+        c.walk.write(q, &c.status, places);
     }
     pub fn has_casters(&self) -> bool {
         self.casters.is_some()
@@ -201,9 +206,10 @@ impl Cuts {
         }
         let p = &self.pipelines;
         let mut cached = c.bindings.borrow_mut();
-        let [assess, rank, allocate, compact] = cached.get_or_insert_with(|| {
+        let [assess, judge, rank, allocate, compact] = cached.get_or_insert_with(|| {
             [
                 group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(14, &self.status)]),
+                group(d, &p.judge, &[buf(1, &self.nodes), buf(4, &c.status)]),
                 group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
                 group(d, &p.allocate, &[buf(2, &c.placements), buf(7, &c.compacted), buf(8, &self.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
                 group(
@@ -224,10 +230,10 @@ impl Cuts {
         });
         e.clear_buffer(&c.feedback, 0, None);
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("cut casters"), timestamp_writes: time });
-        let groups = (self.nodes_end as u32).div_ceil(64);
-        let nodes = (groups.min(65535), groups.div_ceil(65535));
+        let nodes = c.walk.groups();
         for (program, bindings, (x, y)) in [
             (&p.casters, assess, nodes),
+            (&p.judge, judge, nodes),
             (&p.rank, rank, (self.elements.len() as u32, 1)),
             (&p.allocate, allocate, (1, 1)),
             (&p.compact, compact, nodes),

@@ -365,10 +365,13 @@ The memory estimate was 232.0 against 206.2 MiB at that resolution. The clustere
 
 ### Overhead at small scale
 
-The cut's fixed cost was in two places:
+The cut's fixed cost was in three places:
 
 1. **The pack pass** gave each node record a workgroup of 64 lanes, and only the first lane worked. Every node also updated the shared counters with global atomics. Each lane now settles one node, so one workgroup covers 64 records, and the counters add up in workgroup memory and flush once per workgroup. The output, residency marks and counters are unchanged.
 2. **The occlusion pass** tested every node against the pyramid. It now tests only nodes in view that the frustum cut selected or kept. Nodes below a closed node stay culled, so the cut is the same. This change did not measure above one timestamp quantum.
+3. **Placements out of view** had every node visited in every pass of both runs. The CPU now lists the blocks of 64 nodes that belong to placements taking part in the frame, plus those that took part in the last one, whose choices the GPU still has to clear. The list lies behind the last row of the choices buffer, and assessment, the depth test, joint boxes, judging and packing all dispatch by it (`cut_walk.rs`). `a_cut_that_skips_what_is_out_of_view_chooses_as_one_that_visits_all` draws two cuts side by side, one with the list and one without. A placement of many nodes has its nodes judged in a pass of 64 lanes each before `rank` adds them up, and packing loops over the ranges that a block really copies instead of over all 64 places.
+
+In a city of 785,000 node records, 83% of them out of view, the two runs went from 4.0 and 4.6 ms to 3.0 ms a frame on an M3 Max. Those are Metal System Trace times from alternating runs of the native player, with passes that overlap counted by their share.
 
 Burst timings, before and after, against the same scene without the depth cut (`camera.clusterDepth:false`) and the conventional build:
 

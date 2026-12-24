@@ -79,6 +79,8 @@ struct NodeBone {
     min_joint: vec4f, // xyz = bind-pose AABB min, w = bitcast<f32>(joint_u32)
     max_pad: vec4f,   // xyz = bind-pose AABB max, w = 0
 }
+// The choices of the camera's cut, with the list of blocks behind them.
+@group(0) @binding(4) var<storage, read> cluster_choices: array<vec4u>;
 @group(0) @binding(10) var<storage, read_write> cluster_nodes: array<PatchNode>;
 @group(0) @binding(11) var<storage, read> cluster_rest_nodes: array<PatchNode>;
 @group(0) @binding(12) var<storage, read> cluster_bone_ranges: array<vec2u>;
@@ -463,8 +465,13 @@ fn matrix_stretch(m: mat4x4f) -> f32 {
 // error directly from `model_joints` before `refinement.wgsl::assess`.
 @compute @workgroup_size(64)
 fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let i = ((wg.x + (wg.y * 65535u)) * 64u) + lane;
-    if i >= arrayLength(&cluster_nodes) { return; }
+    // As `visited` in refinement.wgsl.
+    let k = wg.x + wg.y * 65535u;
+    let at = arrayLength(&cluster_nodes) + k / 4u;
+    if at >= arrayLength(&cluster_choices) { return; }
+    let block = cluster_choices[at][k % 4u];
+    let i = block * 64u + lane;
+    if block == 0xffffffffu || i >= arrayLength(&cluster_nodes) { return; }
     let rest = cluster_rest_nodes[i];
     let info = cluster_skin_meta[rest.tree.y];
     if info.x == 0u { return; }

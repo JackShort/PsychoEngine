@@ -21,6 +21,106 @@ fn row(slot: u32, from: f32, apex: Vec<Apex>) -> Group {
     Group { slot, nodes: std::iter::once(root).chain(leaves).collect(), roots: 1, pixels: 1.25, apex, ..Default::default() }
 }
 
+fn frame(eye: art::Vec3) -> crate::lighting::Frame {
+    crate::lighting::Frame {
+        clip: Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1., 0.07) * Mat4::from_translation(-eye),
+        eye: eye.extend(1.),
+        screen: vec4(128., 128., 0., 0.),
+        lens: vec4(64., 0., 0., 0.),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_cut_that_skips_what_is_out_of_view_chooses_as_one_that_visits_all() {
+    let Some((d, q)) = gpu() else { return };
+    let simple = vec![Apex { first: LEAF, count: 500, error: 0.001, ..Default::default() }];
+    let groups = [row(0, -4., vec![]), row(1, -9., simple)];
+    // Nine nodes each, so most blocks belong to several.
+    let places = (0..40).map(|n| (n % 5 / 4, Mat4::from_translation(vec3(n as f32 * 9. - 180., 0., -6. - (n % 7) as f32 * 5.)))).collect::<Vec<_>>();
+    let mut jobs = Jobs::default();
+    for (n, (g, _)) in places.iter().enumerate() {
+        jobs.add(*g, n as u32);
+    }
+    let [mut lists, mut all] = [(); 2].map(|_| {
+        let mut c = Cuts::new(&d, &groups, &jobs, &[], false, 3000, false).unwrap().unwrap();
+        c.install(&q, PAGE, 1000, 8 * LEAF);
+        c
+    });
+    let source = upload(&d, "source", B::STORAGE, &(0..8192u32).collect::<Vec<_>>());
+    let depth = d
+        .create_texture(&w::TextureDescriptor {
+            label: Some("tiles"),
+            size: w::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::R32Float,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default());
+    let uniform = upload(&d, "frame", B::UNIFORM | B::COPY_DST, &[frame(vec3(0., 0., 0.))]);
+    let (mut visited, mut drawn, mut shadows) = ([0; 2], 0, 0);
+    for n in 0..24 {
+        // The camera passes along the row. What it sees takes part, and more of it casts.
+        let x = -190. + n as f32 * 17.;
+        let near = |at: &Mat4, reach: f32| (at.w_axis.x - x).abs() < reach;
+        jobs.reset();
+        for (row, (_, at)) in places.iter().enumerate().filter(|(_, p)| near(&p.1, 30.)) {
+            jobs.submit(row, row, *at);
+        }
+        q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame(vec3(x, 1., 0.))));
+        let made = [(&mut lists, false), (&mut all, true)].map(|(c, whole)| {
+            // A row whose nodes are new is visited wherever it stands.
+            for row in (0..places.len()).filter(|_| whole) {
+                c.walk.touch(row);
+                c.casters.iter_mut().for_each(|c| c.walk.touch(row));
+            }
+            c.prepare(&q, &jobs, -1., false, 1.);
+            let casts = places.iter().enumerate().filter(|(_, p)| near(&p.1, 70.));
+            let casts = casts.map(|(job, p)| Cast { job, drawn: n % 3 != 1, matrix: p.1, wind: false }).collect::<Vec<_>>();
+            c.cast(&d, &q, &casts);
+            let blocks = c.walk.blocks().len() + c.casters.as_ref().unwrap().walk.blocks().len();
+            let mut e = d.create_command_encoder(&Default::default());
+            c.encode_casters(&d, &mut e, &uniform, &source, None);
+            let casters = c.casters.as_ref().unwrap();
+            let kept = [&casters.compacted, &casters.feedback, &casters.grants, &c.commands].map(|b| {
+                let copy = empty(&d, "kept", B::COPY_DST | B::COPY_SRC, b.size() as usize);
+                e.copy_buffer_to_buffer(b, 0, &copy, 0, b.size());
+                copy
+            });
+            for again in [false, true] {
+                c.clear(&mut e, again);
+                let mut pass = e.begin_compute_pass(&Default::default());
+                c.encode(&d, &mut pass, &uniform, (&depth, &depth), &source, None, again, 0);
+            }
+            q.submit([e.finish()]);
+            let mut out = kept.map(|b| read::<u32>(&d, &q, &b)).to_vec();
+            out.extend([&c.compacted, &c.feedback, &c.grants, &c.commands].map(|b| read::<u32>(&d, &q, b)));
+            // What lies behind the indices of a cut is left from an earlier one.
+            for k in [0, 4] {
+                let end = out[k + 3].chunks_exact(5).map(|c| c[2] + c[0]).max().unwrap();
+                out[k].truncate(end as usize);
+            }
+            let choices = read::<[u32; 4]>(&d, &q, &c.status);
+            let chosen = c.elements.iter().filter(|e| e.instance.is_some()).flat_map(|e| choices[e.nodes[0] as usize..][..e.nodes[1] as usize].to_vec()).collect::<Vec<_>>();
+            (out, chosen, blocks)
+        });
+        let [(a, a_chosen, few), (b, b_chosen, many)] = made;
+        assert_eq!(a_chosen, b_chosen, "frame {n}");
+        for (k, (a, b)) in a.iter().zip(&b).enumerate() {
+            assert!(a == b, "frame {n}, table {k}: {:?}", a.iter().zip(b).enumerate().find(|(_, (a, b))| a != b));
+        }
+        drawn += b[4].len();
+        shadows += b[0].len();
+        visited = [visited[0] + few, visited[1] + many];
+    }
+    assert!(drawn > 20_000 && shadows > 20_000, "{drawn} {shadows}");
+    assert!(visited[0] * 3 < visited[1] * 2, "{visited:?}");
+}
+
 #[test]
 fn what_is_hidden_changes_no_detail_of_the_rest() {
     let Some((d, q)) = gpu() else { return };
@@ -37,13 +137,7 @@ fn what_is_hidden_changes_no_detail_of_the_rest() {
     let source = empty(&d, "source", B::STORAGE | B::COPY_DST, 4096 * 4);
     cuts.install(&q, PAGE, 1000, 8 * LEAF);
     cuts.prepare(&q, &jobs, -1., false, 1.);
-    let frame = crate::lighting::Frame {
-        clip: Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1., 0.07),
-        screen: vec4(128., 128., 0., 0.),
-        lens: vec4(64., 0., 0., 0.),
-        ..Default::default()
-    };
-    let uniform = upload(&d, "frame", B::UNIFORM, &[frame]);
+    let uniform = upload(&d, "frame", B::UNIFORM, &[frame(vec3(0., 0., 0.))]);
     // A wall right in front of the camera covers the left half of the picture.
     let tiles = |n: u32| {
         let t = d.create_texture(&w::TextureDescriptor {

@@ -13,6 +13,8 @@ pub(crate) mod rows;
 mod tables;
 #[path="cut_casters.rs"]
 mod casters;
+#[path="cut_walk.rs"]
+mod walk;
 pub(crate) use casters::{Cast,for_camera};
 
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
@@ -30,6 +32,7 @@ pub(crate) const SHED:u32=2;
 /// The priority of a page that comes only while there is free room for it.
 pub(crate) const SPARE:u32=1;
 /// Selection flags written by `refinement.wgsl::assess`.
+pub(crate) const ACTIVE:u32=32;
 pub(crate) const SW_RASTER:u32=64;
 pub(crate) const FOLIAGE_DENSE:u32=128;
 const PIPELINE_DEPTH:usize=3;
@@ -239,6 +242,7 @@ impl SkinnedGpu{
 struct Pipelines{
     classify:w::ComputePipeline,
     casters:w::ComputePipeline,
+    judge:w::ComputePipeline,
     rank:w::ComputePipeline,
     allocate:w::ComputePipeline,
     /// The same for the second run of a frame, which keeps what the first chose.
@@ -250,6 +254,7 @@ struct Pipelines{
 struct Bindings{
     depth:w::TextureView,
     classify:BindGroup,
+    judge:BindGroup,
     /// For the first run and the second.
     rank:[BindGroup;2],
     allocate:[BindGroup;2],
@@ -393,6 +398,7 @@ pub(crate) struct Cuts{
     ring:[Buffer;PIPELINE_DEPTH],
     readback:Arc<Mutex<Readback>>,
     upload:Vec<Placement>,
+    walk:walk::Walk,
     pub frame:u64,
     /// The pixel limit of the last `prepare`, negative for the profile's.
     pixels:f32,
@@ -505,7 +511,7 @@ impl Cuts{
         let max_storage=(device_limits.max_storage_buffer_binding_size as u64).min(device_limits.max_buffer_size);
         let nodes_bytes=(records.len() as u64).saturating_mul(std::mem::size_of::<Record>() as u64);
         let compacted_bytes=(output as u64).saturating_mul(4);
-        let status_bytes=(records.len() as u64).saturating_mul(16);
+        let status_bytes=walk::choices(records.len()) as u64;
         let sw_queue_bytes=SW_QUEUE_HEADER as u64+(records.len().max(1) as u64).saturating_mul(SW_CLUSTER_BYTES as u64);
         let need_storage=nodes_bytes.max(compacted_bytes).max(status_bytes).max(sw_queue_bytes);
         if need_storage>max_storage{
@@ -518,7 +524,7 @@ impl Cuts{
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
-        let pipelines=Pipelines{classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
+        let pipelines=Pipelines{classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),judge:cs(device,&module,"judge"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
             rank_again:cs(device,&module,"rank_again"),allocate_again:cs(device,&module,"allocate_again"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         // A world whose cells hold every clustered model starts with none.
         let (kept,none)=(B::STORAGE|B::COPY_DST|B::COPY_SRC,(records.is_empty(),[Record::default()],[Floor::default()]));
@@ -529,7 +535,7 @@ impl Cuts{
         let grants=empty(device,"cluster output grants",kept,lows.len()*GRANT);
         let placements=empty(device,"cluster transforms",B::STORAGE|B::COPY_DST,lows.len()*std::mem::size_of::<Placement>());
         let addresses=upload(device,"verified geometry pages",B::STORAGE|B::COPY_DST,&offsets);
-        let status=empty(device,"cluster cut decisions",kept,start.len()*16);
+        let status=empty(device,"cluster cut decisions",kept,walk::choices(start.len()));
         let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,lows.len()*COMMAND);
         let compacted=tables::output(device,output);
         let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::COPY_DST,SW_QUEUE_HEADER+start.len()*SW_CLUSTER_BYTES);
@@ -541,7 +547,7 @@ impl Cuts{
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0),joints(g)))).collect();
         let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
             sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),crowd:[0.;2],cpu_ms:0.,status,commands,compacted,feedback,
-            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
+            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
         Ok(Some(out))
     }
@@ -644,6 +650,10 @@ impl Cuts{
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
+        // The card also poses the nodes of those that only cast a shadow.
+        let places=self.places();
+        self.walk.plan(self.elements.iter().zip(&jobs.rows).map(|(e,j)|(e.nodes,j.instance.is_some()||e.skinned&&j.joint_base!=0)),places);
+        self.walk.write(q,&self.status,places);
         // Skinned elements pose their node and floor bounds on the GPU from
         // `model_joints` via `pose_skinned_nodes` + `pose_skinned_floors` when
         // `joint_base` is supplied; otherwise fall back to CPU posing.
@@ -672,6 +682,8 @@ impl Cuts{
         self.cpu_ms=(crate::timestamp()-begin) as f32;
     }
 
+    /// Nodes that the table has room for.
+    fn places(&self)->usize{self.nodes.size() as usize/std::mem::size_of::<Record>()}
     /// Empty the counters before a run. The second run of a frame leaves what the
     /// first asked of the shared output, since the depth pass draws all of that.
     pub fn clear(&self,e:&mut w::CommandEncoder,again:bool){
@@ -695,22 +707,20 @@ impl Cuts{
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
+            let judge=group(device,&p.judge,&[buf(1,&self.nodes),buf(4,&self.status)]);
             let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let allocate=[&p.allocate,&p.allocate_again].map(|p|group(device,p,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
                 buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]);
             let skinned=self.skinned_gpu.as_ref().zip(joints).map(|(sk,jbuf)|{(
-                group(device,&sk.pose_nodes,&[buf(5,jbuf),buf(10,&self.nodes),buf(11,&sk.rest_nodes),buf(12,&sk.bone_ranges),buf(13,&sk.node_bones),buf(14,&sk.skin_meta)]),
+                group(device,&sk.pose_nodes,&[buf(5,jbuf),buf(10,&self.nodes),buf(11,&sk.rest_nodes),buf(12,&sk.bone_ranges),buf(13,&sk.node_bones),buf(14,&sk.skin_meta),buf(4,&self.status)]),
                 group(device,&sk.pose_floors,&[buf(10,&self.nodes),buf(14,&sk.skin_meta),buf(15,&self.floors)]),
             )});
-            *cached=Some(Bindings{depth:depth.clone(),classify,rank,allocate,compact,reject,skinned});
+            *cached=Some(Bindings{depth:depth.clone(),classify,judge,rank,allocate,compact,reject,skinned});
         }
         let bindings=cached.as_ref().unwrap();
-        let n=self.nodes_end as u32;
-        // One workgroup per 64 nodes, folded into rows past the 65,535 workgroup dimension limit.
-        let groups=n.div_ceil(64);
-        let (gx,gy)=(groups.min(65535),groups.div_ceil(65535));
+        let (gx,gy)=self.walk.groups();
         if !occlusion
             && let (Some(sk),Some((pose_nodes_bg,pose_floors_bg)))=(&self.skinned_gpu,&bindings.skinned)
         {
@@ -728,6 +738,9 @@ impl Cuts{
             pass.set_pipeline(&p.classify);
             pass.set_bind_group(0,&bindings.classify,&[]);
         }
+        pass.dispatch_workgroups(gx,gy,1);
+        pass.set_pipeline(&p.judge);
+        pass.set_bind_group(0,&bindings.judge,&[]);
         pass.dispatch_workgroups(gx,gy,1);
         let run=usize::from(occlusion);
         pass.set_pipeline([&p.rank,&p.rank_again][run]);
@@ -832,7 +845,8 @@ impl Cuts{
             needed+=usize::from(v.get(FIELDS+self.offsets.len()+page as usize).is_some_and(|&m|m!=0));
         }
         json!({"selected":v[0],"refined":v[1],"substitutions":v[2],
-            "frustum":v[3],"occluded":v[4],"descendants":v[5],"inactive":v[6],"invalidRanges":v[7],
+            "frustum":v[3],"occluded":v[4],"descendants":v[5],
+            "inactive":self.elements.iter().filter(|e|e.instance.is_none()).map(|e|e.nodes[1]).sum::<u32>(),"invalidRanges":v[7],
             "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10]+v[21],"hwIndices":v[10],
             "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
             "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>(),
