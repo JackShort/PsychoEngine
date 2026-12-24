@@ -32,6 +32,8 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe cook [project] --output dist/core
   pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]
     [--profile portable|static-10mib|static-25mib] [--debug-draw]
+    --target native writes a desktop game [--icon PNG] [--app]
+  pe zip [folder] [--output FILE.zip]   Put an exported desktop game into one zip and check it
   pe verify [folder]                 Verify a web player or collection
   pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
@@ -166,6 +168,21 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 return Ok(Some(engine::collection::verify(&dir)?))
             }
             pack::serve(&dir,data.int("port",4178)?.try_into()?)?;Ok(None)
+        }
+        "zip"=>{
+            ensure!(client.socket.is_none()&&data.get("session").is_none(),"use export.zip for a session");
+            ensure!(client.service.allowed.iter().any(|g|g=="execute"),"writing a zip needs execute");
+            let folder=project::canonical(data.opt("path").unwrap_or("dist/native")).context("choose the folder of an exported desktop game")?;
+            let mut output=data.opt("output").map(std::path::absolute).transpose()?;
+            if let Some(root)=&client.service.scope{
+                // The zip lies beside the folder unless it is told where to go.
+                ensure!(folder.starts_with(root)&&folder!=*root,"folder outside service root");
+                if let Some(to)=&mut output{
+                    let inside=to.strip_prefix(root).ok().and_then(Path::to_str).context("output outside service root")?;
+                    *to=project::local(root,inside)?;
+                }
+            }
+            Ok(Some(desktop::archive::write(&folder,output.as_deref())?))
         }
         "fab.accept"=>{
             ensure!(client.socket.is_none(),"record agreement with the local CLI");
@@ -324,6 +341,7 @@ fn register_plugins(){
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_terrain::register_all();
 }
 
 fn main(){

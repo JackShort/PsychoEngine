@@ -242,11 +242,6 @@ fn terrain_surface(
         {
             return Some(trail.material.clone());
         }
-        if let Some(l) = &terrain.landscape
-            && let Some(layer) = l.layer(x, z)
-        {
-            return Some(layer.material.clone());
-        }
         return Some(s.ground.material.clone());
     }
     fallback.map(str::to_owned)

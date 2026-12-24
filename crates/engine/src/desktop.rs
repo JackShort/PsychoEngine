@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod archive;
 pub mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

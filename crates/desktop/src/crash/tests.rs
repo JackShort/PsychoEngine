@@ -28,7 +28,7 @@ fn child() {
         "heap" => {
             // The thread that waits has begun by then.
             std::thread::sleep(std::time::Duration::from_millis(500));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             fault::lock_heap();
             Trial::Fault
         }
@@ -36,6 +36,10 @@ fn child() {
             println!("{}", ended("the device was lost"));
             return;
         }
+        // As a library does that finds an error.
+        #[cfg(unix)]
+        // SAFETY: the end of the program is what was asked for.
+        "abort" => unsafe { libc::abort() },
         other => Trial::parse(other).unwrap(),
     };
     trial.run();
@@ -101,8 +105,10 @@ fn a_panic_leaves_a_readable_report() {
     assert!(text.contains("--crash-test asked for this panic") && dump.is_none(), "{text}");
     assert!(text.contains("\nVersion:       1.4.0-beta.2\n"), "{text}");
     assert!(code.is_some_and(|c| c != 0) && said.contains("--crash-test asked for this panic") && said.contains(SAVED), "{said}");
-    #[cfg(windows)]
-    assert!(text.matches("+0x").count() > 5 && text.contains("System:        Windows 1"), "{text}");
+    #[cfg(any(windows, target_os = "macos"))]
+    assert!(text.matches("+0x").count() > 5 && text.contains(if cfg!(windows) { "System:        Windows 1" } else { "System:        macOS " }), "{text}");
+    #[cfg(target_os = "macos")]
+    symbols(&text);
     #[cfg(windows)]
     assert!(text.lines().find_map(|l| l.strip_prefix("Symbols:")).is_some_and(|id| id.trim().len() > 32 && id.trim().bytes().all(|b| b.is_ascii_hexdigit())), "{text}");
 }
@@ -117,6 +123,40 @@ fn a_failure_that_ends_the_game_in_order_is_reported() {
     complete(&text);
     assert!(text.contains("What happened: the device was lost\n") && !text.contains("Stack") && dump.is_none(), "{text}");
     assert!(code == Some(0) && said.contains("the device was lost\n\nA report was saved on this computer. It has not been sent to anyone.\n"), "{said}");
+}
+/// The ID in a report is the one in the program's file.
+#[cfg(target_os = "macos")]
+fn symbols(text: &str) {
+    let exe = std::env::current_exe().unwrap();
+    let tool = Command::new("dwarfdump").arg("--uuid").arg(&exe).output().unwrap();
+    let id = String::from_utf8(tool.stdout).unwrap().split_whitespace().nth(1).unwrap().replace('-', "");
+    assert!(text.contains(&format!("\nSymbols:       {id} ({})\n", exe.file_name().unwrap().to_str().unwrap())), "{id}\n{text}");
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_fault_leaves_a_report() {
+    for (how, signal, what) in [("fault", libc::SIGSEGV, "access violation writing address 0x8"), ("overflow", 0, "stack overflow"), ("abort", libc::SIGABRT, "the program or a library gave up")] {
+        let begun = std::time::Instant::now();
+        let (text, _, exit, said) = fail(how);
+        complete(&text);
+        symbols(&text);
+        assert!(text.contains(&format!("What happened: {what} (signal ")), "{text}");
+        // The function that failed and its callers, by name because a test's program has names.
+        assert!(text.matches("+0x").count() > 5 && text.contains(if how == "abort" { "5child" } else { "5Trial3run" }), "{text}");
+        assert!(exit.is_none() && said.contains(&format!("The game stopped because of an error: {what}")) && said.contains(SAVED), "{exit:?} {said}");
+        assert!(signal == 0 || text.contains(&format!("(signal {signal}, ")), "{text}");
+        assert!(begun.elapsed() < PATIENCE, "{how} took {:?}", begun.elapsed());
+    }
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fault_with_the_heap_locked_still_leaves_the_text() {
+    let begun = std::time::Instant::now();
+    let (text, _, exit, said) = fail("heap");
+    assert!(begun.elapsed() < PATIENCE * 3, "{:?}", begun.elapsed());
+    assert!(said.contains("The game stopped because of an error: access violation") && said.contains(SAVED), "{said}");
+    complete(&text);
+    assert!(text.matches("+0x").count() > 5 && text.contains("Crash Reports.") && exit.is_none(), "{text}");
 }
 #[cfg(windows)]
 #[test]

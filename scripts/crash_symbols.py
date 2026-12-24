@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Put function names into a crash report of an exported Windows game.
+"""Put function names into a crash report of an exported game.
 
 A report holds the calls as program and offset, because an exported game has
-no symbols. They are in psychoengine_player.pdb, which scripts/native.sh puts
-beside the player. Keep that file for each version you ship.
+no symbols. They are in psychoengine_player.pdb or, for a Mac, in
+psychoengine-player.symbols. scripts/native.sh puts that file beside the
+player. Keep it for each version you ship.
 
-Usage: crash_symbols.py REPORT [--pdb FILE]
+Usage: crash_symbols.py REPORT [--symbols FILE]
 """
 import argparse
+import bisect
 import ctypes as c
 from pathlib import Path
 import re
+import struct
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 0x10000000
+MACH = 0xfeedfacf
 
 
 class Module(c.Structure):
@@ -55,6 +59,38 @@ class Pdb:
         return plain(found.name)
 
 
+class Mach:
+    """The names in a macOS program that still has them. Any computer can read them."""
+    def __init__(self, path):
+        data = path.read_bytes()
+        self.id, self.at, self.names = None, [], []
+        magic, commands = struct.unpack_from("<I12xI", data) if len(data) > 32 else (0, 0)
+        if magic != MACH:
+            raise ValueError(f"{path} is not a program for macOS")
+        base, found, at = 0, [], 32
+        for _ in range(commands):
+            kind, size = struct.unpack_from("<II", data, at)
+            if kind == 0x1b:  # LC_UUID
+                self.id = data[at+8:at+24].hex().upper()
+            elif kind == 0x19 and data[at+8:at+24].rstrip(b"\0") == b"__TEXT":  # LC_SEGMENT_64
+                base, = struct.unpack_from("<Q", data, at+24)
+            elif kind == 2:  # LC_SYMTAB
+                table, count, texts, _ = struct.unpack_from("<4I", data, at+8)
+                for text, what, _, _, value in struct.iter_unpack("<IBBHQ", data[table:table+16*count]):
+                    # Those in a section, without what only a debugger needs.
+                    if what & 0xe == 0xe and not what & 0xe0:
+                        start = texts + text
+                        found.append((value, data[start:data.index(b"\0", start)].decode("utf-8", "replace")))
+            at += size
+        for value, name in sorted(found):
+            self.at.append(value-base)
+            self.names.append(name.removeprefix("_"))
+
+    def name(self, offset):
+        i = bisect.bisect_right(self.at, offset) - 1
+        return plain(self.names[i]) if i >= 0 else None
+
+
 def plain(name):
     """The parts of a Rust name in the order a reader needs. Types it was made for follow at the end."""
     if not re.match(r"_?R[A-Z]", name):
@@ -74,20 +110,22 @@ def plain(name):
     return "::".join(p for p in parts if p) or name
 
 
-def explain(text, pdb):
+def explain(text, symbols):
     """The report with a name after each address in the game's own program."""
-    # The ID ends with a count of the times the PDB was written, which the file itself may not keep.
-    wanted = re.search(r"^Symbols: +([0-9A-F]{32})", text, re.M)
+    # On Windows the ID ends with a count of the times the PDB was written, which the file itself may
+    # not keep. On a Mac the program's name follows, because it has no ending.
+    wanted = re.search(r"^Symbols: +([0-9A-F]{32})[0-9A-F]*(?: \((.+)\))?$", text, re.M)
     if not wanted:
-        raise ValueError("this report names no symbols, so it is not from a Windows game")
-    if wanted[1] != pdb.id:
-        raise ValueError(f"this PDB belongs to another build of the player. The report needs {wanted[1]}, and this is {pdb.id}")
+        raise ValueError("this report names no symbols, so it is not from a game on Windows or macOS")
+    if wanted[1] != symbols.id:
+        raise ValueError(f"these symbols belong to another build of the player. The report needs {wanted[1]}, and this is {symbols.id}")
+    program = re.escape(wanted[2]) if wanted[2] else r".+\.exe"
     out = []
     for line in text.splitlines():
-        call = re.match(r" +(\d+)  .+\.exe\+0x([0-9a-f]+)$", line)
+        call = re.match(rf" +(\d+)  {program}\+0x([0-9a-f]+)$", line)
         if call:
             # A caller's address is the one after its call.
-            name = pdb.name(int(call[2], 16) - (call[1] != "0"))
+            name = symbols.name(int(call[2], 16) - (call[1] != "0"))
             line += "  " + name if name else ""
         out.append(line)
     return "\n".join(out) + "\n"
@@ -96,13 +134,17 @@ def explain(text, pdb):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--pdb", type=Path, default=ROOT / "target/native/psychoengine_player.pdb")
+    kept = "psychoengine_player.pdb" if sys.platform == "win32" else "psychoengine-player.symbols"
+    parser.add_argument("--symbols", "--pdb", type=Path, default=ROOT / "target/native" / kept)
     args = parser.parse_args()
-    if sys.platform != "win32":
+    if not args.symbols.is_file():
+        raise ValueError(f"there is no {args.symbols}. Build the player with scripts/native.sh, or name the file you kept with --symbols")
+    with args.symbols.open("rb") as file:
+        mac = file.read(4) == MACH.to_bytes(4, "little")
+    if not mac and sys.platform != "win32":
         raise ValueError("reading a PDB needs Windows")
-    if not args.pdb.is_file():
-        raise ValueError(f"there is no {args.pdb}. Build the player with scripts/native.sh, or name the PDB you kept with --pdb")
-    sys.stdout.write(explain(args.report.read_text(encoding="utf-8"), Pdb(args.pdb.resolve())))
+    read = Mach if mac else Pdb
+    sys.stdout.write(explain(args.report.read_text(encoding="utf-8"), read(args.symbols.resolve())))
 
 
 if __name__ == "__main__":

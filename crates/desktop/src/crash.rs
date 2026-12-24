@@ -172,7 +172,7 @@ pub fn open() {
     let stem = exe.file_stem().map_or("game".into(), |s| s.to_string_lossy().into_owned());
     set(&crate::storage::data_dir(&stem, None), None, &stem, "unknown, the crash came before it was read".into());
     render::journal::keep(render::journal::Keep { line, card: |text| lock(&FACTS).card = text.into() });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fault::watch();
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
@@ -189,8 +189,18 @@ pub fn open() {
         // error reporting. That may send its report.
         #[cfg(all(windows, panic = "abort"))]
         if first { fault::end(101) } else { fault::wait() }
+        // Elsewhere it aborts by itself. A second failure must not do that
+        // before the first is reported.
+        #[cfg(all(not(windows), panic = "abort"))]
+        if !first {
+            loop {
+                std::thread::park();
+            }
+        }
+        #[cfg(all(target_os = "macos", panic = "abort"))]
+        fault::let_go();
         // This panic can be caught, and another failure may follow.
-        #[cfg(not(all(windows, panic = "abort")))]
+        #[cfg(not(panic = "abort"))]
         if first {
             TAKEN.store(false, Ordering::SeqCst);
         }
@@ -279,18 +289,18 @@ fn write(what: &str, calls: Option<Calls>) -> Option<PathBuf> {
     tidy(&folder);
     Some(path)
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use fault::Calls;
 /// The calls that led to a panic.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 struct Calls(std::backtrace::Backtrace);
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Calls {
     fn here() -> Self {
         Self(std::backtrace::Backtrace::force_capture())
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl fmt::Display for Calls {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&lock(&HIDDEN).clean(&self.0.to_string()))
@@ -314,7 +324,7 @@ fn head(out: &mut impl Write, what: fmt::Arguments) -> io::Result<()> {
     }
     writeln!(out, "Engine:        PsychoEngine {}", env!("CARGO_PKG_VERSION"))?;
     writeln!(out, "System:        {}, {}", System, std::env::consts::ARCH)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     writeln!(out, "Symbols:       {}", fault::Symbols)?;
     writeln!(out, "Graphics card: {}", if card.is_empty() { "none opened" } else { card })?;
     write!(out, "\nLast messages, in seconds after the start\n")?;
@@ -391,6 +401,9 @@ impl fmt::Display for System {
         if let Some([major, minor, build]) = fault::version() {
             return write!(f, "Windows {major}.{minor}.{build}");
         }
+        #[cfg(target_os = "macos")]
+        return fault::Version.fmt(f);
+        #[cfg(not(target_os = "macos"))]
         f.write_str(std::env::consts::OS)
     }
 }
@@ -429,6 +442,9 @@ impl Trial {
 
 #[cfg(windows)]
 #[path = "crash/fault.rs"]
+mod fault;
+#[cfg(target_os = "macos")]
+#[path = "crash/signal.rs"]
 mod fault;
 #[cfg(test)]
 #[path = "crash/tests.rs"]

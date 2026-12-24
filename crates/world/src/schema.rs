@@ -1004,9 +1004,6 @@ impl Project {
         if let Err(e)=self.game.terrain().check_assets(self){
             check(false,"terrain.surface","game.terrain.surfaces",&e)
         }
-        if self.game.terrain().landscape.is_some()&&crate::levels::config(self).is_some_and(|c|c.cells.as_ref().is_some_and(|g|g.terrain.is_some()||g.stream.is_some())){
-            check(false,"terrain.landscape","game.terrain.landscape","Use either a landscape or streamed terrain cells")
-        }
         self.game.environment.check(self,&mut check);
         if let Some(graph)=&self.game.gpu{
             if let Err(message)=graph.check_project(self){check(false,"gpu.program","game.gpu",&message)}
@@ -1215,7 +1212,6 @@ impl Project {
             let graph=self.scene.entities.iter().map(|e|(&e.id,&e.name,&e.parent,&e.tags,&e.components.transform,&e.components.light,&e.components.emitter)).collect::<Vec<_>>();
             fingerprint(&(base,"sceneGraph.v1",graph))
         }else{base};
-        let base=if let Some(l)=&self.game.terrain().landscape{fingerprint(&(base,"landscape.v1",l))}else{base};
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         let base=if self.game.budgets.is_some(){fingerprint(&(base,"budgets.v1",self.budgets()))}else{base};

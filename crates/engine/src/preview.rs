@@ -201,6 +201,18 @@ pub(crate) fn send_diagnose(
     send(db, s, resolved, work, watch)
 }
 
+/// Dispatch a custom compute/authoring operation (such as `mode: "terrain_erode"`)
+/// to the session's warm headless native GPU worker. Returns `Ok(None)` when no
+/// native player binary is available so callers can transparently fall back to CPU.
+pub fn call_native_worker(db: &Db, s: &Session, work: Value) -> Result<Option<Value>> {
+    let resolved = resolve_backend(&json!({ "backend": "auto" }))?;
+    if resolved.backend != Backend::Native {
+        return Ok(None);
+    }
+    let reply = send(db, s, &resolved, work, &mut |_| Ok(()))?;
+    Ok(Some(reply))
+}
+
 fn is_frame_capture(op: &str, a: &Value) -> bool {
     op == "render.capture"
         && [

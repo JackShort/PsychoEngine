@@ -510,6 +510,26 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     if temp.exists(){let _=fs::remove_dir_all(&temp);}
     outcome
 }
+fn beneath_dist(db:&Db,path:&str)->Result<PathBuf>{
+    let input=Path::new(path);
+    let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
+    let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
+    ensure!(!suffix.as_os_str().is_empty(),"choose a subdirectory under dist");
+    project::local(&db.root,relative.to_str().context("invalid path")?)
+}
+/// An exported desktop game as one zip.
+fn export_zip(db:&Db,s:&Session,a:&Value)->Result<Value>{
+    let op="export.zip";
+    if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
+    let folder=beneath_dist(db,a.text("path")?)?;
+    let output=a.opt("output").map(|o|beneath_dist(db,o)).transpose()?;
+    let out=desktop::archive::write(&folder,output.as_deref())?;
+    store::once(&db.sql,&s.actor,op,a,|sql|{
+        store::check_active(sql,s)?;
+        store::event(sql,op,&s.actor,&json!({"sha256":out["sha256"]}))?;
+        Ok(out)
+    })
+}
 /// The same sealed build as `export.web`, beside a desktop player.
 fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let op="export.native";
@@ -526,11 +546,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
         icon:a.opt("icon").map(str::to_string),
         app:a["app"]==true,
     };
-    let input=Path::new(a.text("path")?);
-    let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
-    let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
-    ensure!(!suffix.as_os_str().is_empty(),"choose a subdirectory under dist");
-    let dest=project::local(&db.root,relative.to_str().context("invalid path")?)?;
+    let dest=beneath_dist(db,a.text("path")?)?;
     let parent=dest.parent().context("missing parent")?;
     fs::create_dir_all(parent)?;
     let temp=parent.join(token(&db.sql,"export")?);
@@ -594,6 +610,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         }),
         "export.web"=>export(db,s,a),
         "export.native"=>export_native(db,s,a),
+        "export.zip"=>export_zip(db,s,a),
         "publish.plan"=>{
             let build=a.text("build")?;
             let path=locate(db,build)?;

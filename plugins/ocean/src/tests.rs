@@ -477,51 +477,47 @@ fn shoreline_static_navigation_and_authored_samples_agree() {
 }
 
 #[test]
-fn a_lake_below_a_hole_answers_queries() {
-    let terrain: Terrain = serde_json::from_value(json!({
+fn a_lake_in_void_3d_terrain_answers_queries_and_solid_ground_blocks_underground() {
+    let void_land: Terrain = serde_json::from_value(json!({
+        "form": "void", "water": "dry",
+    }))
+    .unwrap();
+    let solid: Terrain = serde_json::from_value(json!({
         "form": "flat", "elevation": 3, "water": "dry",
-        "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
     }))
     .unwrap();
     let cfg = parse_ocean_config(json!({"bodies":[
         {"id":"pool","kind":"lake","height":0,"center":[0,0],"radius":[30,30]}]}));
     let water = CompiledHydrology::from_physics(&cfg.bodies, &cfg.dry, 0.0, None);
-    let pool = water.sample(&terrain, [0., -1., 0.], 0.).expect("water below the hole");
+    let pool = water.sample(&void_land, [0., -1., 0.], 0.).expect("water in void 3D basin");
     close(pool.depth, 1.);
     assert!(pool.submerged && pool.water_depth.is_none());
-    // The room reaches past the hole. On the ground above it there is no water.
-    let beside = water.sample(&terrain, [20., -1., 0.], 0.).expect("water beside the hole");
+    let beside = water.sample(&void_land, [20., -1., 0.], 0.).expect("water across basin");
     assert!(beside.submerged && beside.water_depth.is_none());
-    assert!(water.sample(&terrain, [20., 3.5, 0.], 0.).is_none(), "bank");
-    let whole = Terrain { landscape: None, ..terrain };
-    assert!(water.sample(&whole, [20., -1., 0.], 0.).is_none(), "soil");
+    assert!(water.sample(&solid, [20., 3.5, 0.], 0.).is_none(), "bank");
+    assert!(water.sample(&solid, [20., -1., 0.], 0.).is_none(), "soil");
 }
 
 #[test]
-fn the_open_sea_goes_on_below_a_hole_and_beside_it() {
-    let land = |holes: Value| -> Terrain {
-        serde_json::from_value(json!({"form": "flat", "elevation": 3, "water": "sea",
-            "landscape": {"cells": 64, "spacing": 1., "holes": holes}}))
-        .unwrap()
-    };
+fn the_open_sea_spans_void_3d_terrain_and_stops_at_solid_ground() {
     let cfg = parse_ocean_config(json!({"spectral": {"wind": [6, 0]}}));
     let state = |terrain: &Terrain| {
         let project = make_project_with(terrain.clone(), Some(cfg.clone()), 0.0);
         OceanState::from_project(&project, cfg.clone(), 7, None).unwrap()
     };
-    let (cut, whole) = (land(json!([{"center": [0, 0], "size": [8, 8]}])), land(json!([])));
-    let open = state(&Terrain { form: Landform::Void, landscape: None, ..cut.clone() });
-    let (cut, whole) = (state(&cut), state(&whole));
-    // In the coast's window and outside it.
+    let open_land: Terrain =
+        serde_json::from_value(json!({"form": "void", "water": "sea"})).unwrap();
+    let solid_land: Terrain =
+        serde_json::from_value(json!({"form": "flat", "elevation": 3, "water": "sea"})).unwrap();
+    let (open, whole) = (state(&open_land), state(&solid_land));
     for x in [0., 20., 90.] {
         let p = Vec3::new(x, -1., 0.);
-        let sea = open.sample(p, 0.).unwrap().height;
-        let room = cut.sample(p, 0.).unwrap_or_else(|| panic!("no sea at {x}"));
-        assert!((room.height - sea).abs() < 1e-5, "{x}: {} {sea}", room.height);
+        let sea = open.sample(p, 0.).unwrap_or_else(|| panic!("no sea at {x}"));
+        assert!(sea.height.is_finite() && sea.height > p.y, "expected sea above {p:?} at {x}, got {}", sea.height);
         assert!(whole.sample(p, 0.).is_none(), "soil at {x}");
     }
-    assert!(cut.sample(Vec3::new(20., 3.5, 0.), 0.).is_none(), "bank");
-    assert!(cut.rest_height(0., 0.).is_some() && cut.rest_height(20., 0.).is_none());
+    assert!(whole.sample(Vec3::new(20., 3.5, 0.), 0.).is_none(), "bank");
+    assert!(open.rest_height(0., 0.).is_some() && whole.rest_height(20., 0.).is_none());
 }
 
 #[test]

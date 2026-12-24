@@ -404,8 +404,8 @@ mod tests {
         assert!(plugin.patch_op_value("create", &json!({}), &mut p).is_none());
 
         // before_terrain_edit returns None before any geometry recipes exist.
-        let brush_step = json!({"value": {"center": [0, 0], "radius": 3, "add": 1}});
-        assert!(plugin.before_terrain_edit(&p, "terrain.brush", &brush_step).is_none());
+        let terrain_step = json!({"value": {"form": "flat", "elevation": 2.0}});
+        assert!(plugin.before_terrain_edit(&p, "terrain.configure", &terrain_step).is_none());
 
         // Generate a conforming deck via patch_op_value.
         let deck_step = json!({
@@ -426,13 +426,11 @@ mod tests {
 
         // before_terrain_edit + direct terrain mutation + after_terrain_edit rebuilds deck.
         let before = plugin
-            .before_terrain_edit(&p, "terrain.brush", &brush_step)
+            .before_terrain_edit(&p, "terrain.configure", &terrain_step)
             .expect("captures terrain before edit");
-        let t = p.game.terrain.as_mut().unwrap();
-        t.brushes.push(serde_json::from_value(brush_step["value"].clone())?);
-        t.changed();
+        p.game.terrain = Some(serde_json::from_value(terrain_step["value"].clone())?);
         let after = plugin
-            .after_terrain_edit(&mut p, "terrain.brush", &brush_step, before)
+            .after_terrain_edit(&mut p, "terrain.configure", &terrain_step, before)
             .expect("handled")?;
         assert_eq!(after["affectedOutputs"], 1);
         assert_ne!(world::fingerprint(p.by_id("deck").unwrap()), raw);

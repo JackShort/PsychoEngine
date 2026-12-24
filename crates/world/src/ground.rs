@@ -23,10 +23,6 @@ pub struct Cover {
     pub tint: String,
     pub min_elevation: f32,
     pub max_elevation: f32,
-    /// A painted landscape layer to grow on. Without one, plants keep to
-    /// unpainted ground.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layer: Option<String>,
 }
 impl Default for Cover {
     fn default() -> Self {
@@ -42,7 +38,6 @@ impl Default for Cover {
             tint: "#ffffff".into(),
             min_elevation: -512.,
             max_elevation: 512.,
-            layer: None,
         }
     }
 }
@@ -158,31 +153,13 @@ impl Surfaces {
     }
 }
 impl crate::Terrain {
-    /// Where the ground names an asset: its surfaces and painted layers.
+    /// Where the ground names an asset: its surfaces.
     pub fn users(&self, id: &str) -> Vec<String> {
-        let mut uses = self.surfaces.as_ref().map(|s| s.users(id)).unwrap_or_default();
-        for l in self.landscape.iter().flat_map(|l| &l.layers) {
-            if l.material == id {
-                uses.push(format!("terrain.landscape.{}", l.id))
-            }
-        }
-        uses
+        self.surfaces.as_ref().map(|s| s.users(id)).unwrap_or_default()
     }
     pub fn check_assets(&self, p: &Project) -> Result<()> {
         if let Some(s) = &self.surfaces {
             s.check_assets(p)?;
-            for c in &s.cover {
-                if let Some(id) = &c.layer
-                    && !self.landscape.iter().flat_map(|l| &l.layers).any(|l| l.id == *id)
-                {
-                    return Err(format!("Cover names the missing landscape layer {id}"));
-                }
-            }
-        }
-        for l in self.landscape.iter().flat_map(|l| &l.layers) {
-            if !p.assets.get(&l.material).is_some_and(|a| a.format == "surface") {
-                return Err(format!("Missing terrain surface {}", l.material));
-            }
         }
         Ok(())
     }

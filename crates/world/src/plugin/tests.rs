@@ -1486,38 +1486,66 @@ fn optional_dependencies_is_active_validate_project_and_water_fallback() {
 }
 
 #[test]
-fn water_queries_reach_a_pool_below_a_hole() {
+fn water_queries_reach_a_pool_below_a_deck_and_skip_dry_ground() {
     let script = r#"
         return {
             step(f) {
                 const at=(x,y)=>({ type: "water", point: [x, y, 0] })
                 return {
-                    state: f.hits.pool !== undefined ? { pool: f.hits.pool, beside: f.hits.beside, bank: f.hits.bank === null } : {},
-                    queries: { pool: at(0,-1), beside: at(20,-1), bank: at(20,4) }
+                    state: f.hits.pool !== undefined ? { pool: f.hits.pool, beside: f.hits.beside, above: f.hits.above } : {},
+                    queries: { pool: at(0,-1), beside: at(20,-1), above: at(20,4) }
                 }
             }
         }
     "#;
+    let code = cook_rules(script).unwrap();
+
+    // On a Void level with a static deck over x=20, water queries reach the pool
+    // both through the opening and under the deck with no height-field floor.
     let mut p = base_scripted_project(script);
     p.game.environment.water_y = 0.;
-    p.game.terrain = Some(
-        serde_json::from_value(json!({
-            "form": "flat", "elevation": 3, "water": "sea",
-            "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
-        }))
-        .unwrap(),
-    );
-    let code = cook_rules(script).unwrap();
+    p.game.terrain = Some(Terrain {
+        form: crate::Landform::Void,
+        water: crate::Water::Sea,
+        ..Default::default()
+    });
+    p.scene.entities.push(crate::Entity {
+        id: "deck".into(),
+        name: "Deck".into(),
+        parent: None,
+        tags: vec![],
+        components: crate::Components {
+            transform: crate::Transform::at(20., 3., 0.),
+            body: Some(Body {
+                kind: BodyKind::Static,
+                shape: Shape::Box { half_extents: [10., 0.25, 10.] },
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    });
     let mut run = Run::new_with_plugins(&p, &code, 7, 0, Arc::new(PluginRegistry::new())).unwrap();
     run.advance(2).unwrap();
     let state = &run.state.play.as_ref().unwrap().state;
-    assert_eq!(state["bank"], json!(true), "{state:?}");
-    // The room below may reach past the hole. In neither place is the ground
-    // above the pool its floor.
     for at in ["pool", "beside"] {
         assert_eq!(state[at]["depth"].as_f64(), Some(1.), "{at} {state:?}");
         assert_eq!(state[at]["waterDepth"], json!(null));
     }
+    assert_eq!(state["above"]["depth"].as_f64(), Some(0.), "{state:?}");
+
+    // On dry height-field ground above water_y, water queries return null.
+    let mut dry = base_scripted_project(script);
+    dry.game.environment.water_y = 0.;
+    dry.game.terrain = Some(Terrain {
+        form: crate::Landform::Flat,
+        elevation: 3.,
+        water: crate::Water::Sea,
+        ..Default::default()
+    });
+    let mut run = Run::new_with_plugins(&dry, &code, 7, 0, Arc::new(PluginRegistry::new())).unwrap();
+    run.advance(2).unwrap();
+    let state = &run.state.play.as_ref().unwrap().state;
+    assert_eq!(state["above"], json!(null), "{state:?}");
 }
 
 #[test]

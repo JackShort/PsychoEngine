@@ -53,6 +53,7 @@ fn register_all_18_plugins() {
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_terrain::register_all();
 }
 
 fn call(root: &Path, session: Option<&str>, op: &str, args: Option<Value>) -> Value {
@@ -177,10 +178,28 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         "models.character",
         "models.assemble",
         "models.cast",
+        // pe-terrain (5)
+        "terrain.plan",
+        "terrain.build",
+        "terrain.inspect",
+        "terrain.remove",
+        "terrain.sample3d",
     ] {
         assert!(
             seen.contains(op),
             "pe api missing Group B compiled plugin command {op}"
+        );
+    }
+    for retired in [
+        "terrain.landscape",
+        "terrain.paint",
+        "terrain.hole",
+        "terrain.brush",
+        "terrain.path",
+    ] {
+        assert!(
+            !seen.contains(retired),
+            "retired legacy 2.5D terrain op {retired} must not appear in pe api"
         );
     }
 

@@ -208,7 +208,6 @@ impl Renderer{
             if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
             r.world.rewind(&self.queue);
             self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
-            if let Some(l)=&mut r.world.land{l.view(&self.queue,&f)}
             let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
             let has_vm_draws=r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_draws());
             if vm_enabled && has_vm_draws && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){

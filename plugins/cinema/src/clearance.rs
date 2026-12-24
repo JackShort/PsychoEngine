@@ -556,32 +556,34 @@ impl Plane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sunken() -> world::Terrain {
-        serde_json::from_value(json!({"form":"flat","elevation":3,
-            "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
-        .unwrap()
-    }
     #[test]
-    fn a_camera_below_a_hole_is_not_buried() {
-        let ground = sunken();
-        let sweep = |a: [f64; 3], b: [f64; 3], radius, facing: [f64; 3]| {
-            terrain(a.into(), b.into(), radius, below(&ground, a.into(), facing.into()), &ground)
-        };
-        // Inside the room, then up through the hole and out over the ground,
-        // and to where the room reaches past the hole.
-        for (a, b) in [([-2., -1., 0.], [2., -1., 0.]), ([0., -1., 0.], [9., 14., 0.]), ([0., -1., 0.], [10., -1., 0.]), ([10., -1., 0.], [16., 2., 0.])] {
-            let s = sweep(a, b, 0.25, b);
+    fn camera_clearance_respects_flat_ground_and_3d_ceiling_slabs() {
+        let ground: world::Terrain =
+            serde_json::from_value(json!({"form":"flat","elevation":3})).unwrap();
+        // Flat ground keeps cameras clear above y = 3, stops downward sweeps, and flags sunk paths.
+        let clear = terrain(DVec3::new(0., 5., 0.), DVec3::new(10., 5., 0.), 0.25, false, &ground);
+        assert!(clear.contact > 1. && clear.clearance > 0., "{} {}", clear.contact, clear.clearance);
+        let down = terrain(DVec3::new(10., 9., 0.), DVec3::new(10., -1., 0.), 0., false, &ground);
+        assert!((down.contact - 0.6).abs() < 0.02, "{}", down.contact);
+        assert!(terrain(DVec3::new(10., 2.5, 0.), DVec3::new(11., 2.5, 0.), 0., false, &ground).clearance < 0.);
+        let near = |x: f64, y: f64| Plane { center: DVec3::new(x, y, 0.), right: DVec3::X * 0.1, up: DVec3::Y * 0.1 };
+        assert!(!near(6., 4.).crosses(false, &ground));
+        assert!(near(6., 2.95).crosses(false, &ground));
+
+        // 3D multi-level ceiling slab at y in [2.5, 3.0], x in [4, 20] leaves an opening at x in [-4, 4].
+        let ceiling = Box3 { lo: DVec3::new(4., 2.5, -10.), hi: DVec3::new(20., 3.0, 10.) };
+        for (a, b) in [
+            ([-2., -1., 0.], [2., -1., 0.]),
+            ([0., -1., 0.], [0., 6., 0.]),
+            ([0., -1., 0.], [10., -1., 0.]),
+        ] {
+            let s = sweep(a.into(), b.into(), ceiling, ceiling, 0.25);
             assert!(s.contact > 1. && s.clearance > 0., "{a:?} {b:?}: {} {}", s.contact, s.clearance);
         }
-        // The ground stops a camera from both sides.
-        let up = sweep([10., -1., 0.], [10., 9., 0.], 0., [0., -1., 0.]);
-        let down = sweep([10., 9., 0.], [10., -1., 0.], 0., [10., -1., 0.]);
-        assert!((up.contact - 0.4).abs() < 0.02 && (down.contact - 0.6).abs() < 0.02, "{} {}", up.contact, down.contact);
-        // A camera that looks up through the soil has sunk into it.
-        assert!(sweep([10., 2.5, 0.], [11., 2.5, 0.], 0., [20., 6., 0.]).clearance < 0.);
-        let near = |x: f64, y: f64| Plane { center: DVec3::new(x, y, 0.), right: DVec3::X * 0.1, up: DVec3::Y * 0.1 };
-        assert!(!near(0., -1.).crosses(true, &ground) && !near(6., -1.).crosses(true, &ground));
-        assert!(near(6., -1.).crosses(false, &ground) && near(6., 2.95).crosses(true, &ground));
+        // Solid ceiling slab stops sweeps from both below and above.
+        let up = sweep(DVec3::new(10., -1., 0.), DVec3::new(10., 9., 0.), ceiling, ceiling, 0.);
+        let down = sweep(DVec3::new(10., 9., 0.), DVec3::new(10., -1., 0.), ceiling, ceiling, 0.);
+        assert!((up.contact - 0.35).abs() < 1e-6 && (down.contact - 0.6).abs() < 1e-6, "{} {}", up.contact, down.contact);
     }
     #[test]
     fn sweep_rounds_the_corners() {

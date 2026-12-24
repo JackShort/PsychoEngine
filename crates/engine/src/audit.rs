@@ -38,7 +38,7 @@ pub fn schema(op: &str, input: &mut Value) {
         "scene.audit" => {
             props["checks"]["items"] = json!({
                 "type": "string",
-                "enum": ["floating", "overlaps", "clearance", "sightlines", "reachability"]
+                "enum": ["floating", "overlaps", "clearance", "sightlines", "reachability", "terrain"]
             });
             props["checks"]["description"] = json!(
                 "Checks to run. Defaults to ['floating','overlaps'] plus any check whose explicit parameter object/array is supplied."
@@ -716,7 +716,7 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
             ensure!(
                 matches!(
                     name,
-                    "floating" | "overlaps" | "clearance" | "sightlines" | "reachability"
+                    "floating" | "overlaps" | "clearance" | "sightlines" | "reachability" | "terrain"
                 ),
                 "unknown scene.audit check '{name}'"
             );
@@ -735,8 +735,11 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
     if a.get("reachability").is_some() {
         requested.insert("reachability".into());
     }
+    if a.get("terrain").is_some() {
+        requested.insert("terrain".into());
+    }
 
-    let (source, tick, level_name, checks_obj, body_count) = if let Some(run) = run {
+    let (source, tick, level_name, mut checks_obj, body_count) = if let Some(run) = run {
         ensure!(
             a.opt("level").is_none(),
             "level selection applies only to authored scene.audit; live runs audit the active level"
@@ -918,6 +921,12 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
         )
     };
 
+    if requested.contains("terrain")
+        && let Some(res) = crate::plugin::global_author_registry().audit_check("terrain", p, a)
+    {
+        checks_obj.insert("terrain".into(), res?);
+    }
+
     let mut issues = Vec::<String>::new();
     let floating_count = checks_obj
         .get("floating")
@@ -1013,6 +1022,24 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
         }
         r["unreachableCount"].as_u64().unwrap_or(0) as usize
     });
+    let terrain_issues = checks_obj.get("terrain").map_or(0, |t| {
+        let mut count = 0usize;
+        if let Some(arr) = t["terrains"].as_array() {
+            for item in arr {
+                let tid = item["id"].as_str().unwrap_or("?");
+                if let Some(list) = item["audit"]["issues"].as_array() {
+                    for iss in list {
+                        if iss["severity"] == "error" {
+                            count += 1;
+                            let msg = iss["message"].as_str().unwrap_or("terrain invariant violated");
+                            issues.push(format!("terrain({tid}): {msg}"));
+                        }
+                    }
+                }
+            }
+        }
+        count
+    });
 
     let ok = issues.is_empty();
     let mut out = json!({
@@ -1028,6 +1055,7 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
             "clearanceBlocked": clearance_blocked,
             "sightlinesBlocked": sightlines_blocked,
             "unreachable": unreachable_count,
+            "terrainIssues": terrain_issues,
             "issueCount": issues.len()
         },
         "checks": Value::Object(checks_obj),

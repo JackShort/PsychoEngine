@@ -909,12 +909,20 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
         "expected volumetric fish forward progress, got {fish_pos:?}"
     );
 
-    // A room below a landscape with a hole: its floor is walkable beside the
-    // hole as well, not the ground above it.
+    // A lower 3D room on a Void baseline with static floor and ceiling slabs:
+    // its floor is walkable via the nav floor rather than any legacy heightfield.
     let mut p = flat_project(Some(json!({})));
-    p.game.terrain.as_mut().unwrap().landscape = Some(
-        serde_json::from_value(json!({"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]})).unwrap(),
-    );
+    p.game.terrain.as_mut().unwrap().form = world::Landform::Void;
+    for (id, y) in [("lower_floor", -3.65), ("upper_slab", 0.0)] {
+        p.scene.entities.push(serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "components": {
+                "Transform": {"translation": [5.0, y, 0.0]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [12.0, 0.25, 12.0]}}
+            }
+        })).unwrap());
+    }
     add_walker(&mut p, "walker", [9.0, -3.1, 0.0], json!({"id": 1, "group": 1}), false, false);
     let stage = Stage::from_project(&p);
     let mut physics = build_physics(&p);
@@ -934,9 +942,9 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
     let at = state.members[1].pos;
     assert!(at[0] < 1.0, "stuck in the room at {at:?}");
 
-    // On a deck 3 m above the ground, and over deep water, the deck is the floor.
-    p.game.terrain.as_mut().unwrap().landscape = None;
-    p.scene.entities.retain(|e| e.id != "walker");
+    // On a deck 3 m above flat ground, the deck is the floor.
+    p.game.terrain.as_mut().unwrap().form = world::Landform::Flat;
+    p.scene.entities.retain(|e| e.id != "walker" && e.id != "lower_floor" && e.id != "upper_slab");
     add_walker(&mut p, "walker", [4.0, 3.3, 0.0], json!({"id": 1, "group": 1}), false, false);
     let stage = Stage::from_project(&p);
     let mut physics = build_physics(&p);

@@ -243,7 +243,6 @@ pub(super) struct Order {
     project: world::Project,
     switching: bool,
     rtt: bool,
-    land: bool,
     lamps: bool,
     manifest: String,
     compact: bool,
@@ -267,14 +266,14 @@ impl Order {
         loading: crate::Loading,
         level: Level,
     ) -> Self {
-        let Basis { project, switching, rtt, land, lamps } = Basis::new(game);
-        Self { project: project.clone(), switching, rtt, land, lamps, manifest: manifest.into(), compact, size, scale, resolve, options, loading, level }
+        let Basis { project, switching, rtt, lamps } = Basis::new(game);
+        Self { project: project.clone(), switching, rtt, lamps, manifest: manifest.into(), compact, size, scale, resolve, options, loading, level }
     }
     /// Open the device, trying one backend after the other. `canvas` gives the
     /// window, once for each try.
     pub fn open(self, canvas: Option<&dyn Fn() -> Canvas>) -> JsResult<Prepared> {
         let attempt = |attempt: &crate::backend::Attempt| {
-            let basis = Basis { project: &self.project, switching: self.switching, rtt: self.rtt, land: self.land, lamps: self.lamps };
+            let basis = Basis { project: &self.project, switching: self.switching, rtt: self.rtt, lamps: self.lamps };
             let [width, height] = self.size;
             wait(
                 None,

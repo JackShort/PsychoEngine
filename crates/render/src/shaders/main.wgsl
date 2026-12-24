@@ -1555,7 +1555,6 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
            ground=mix_ground(ground,variant_tile,amount);
        }
-       /*OE_LAND_PAINT*/
        if layer.y>0u{
            let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
            let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);

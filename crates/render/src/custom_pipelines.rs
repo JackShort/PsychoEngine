@@ -69,7 +69,6 @@ impl GbufEnvKey {
             feedback: self.feedback,
             glossy: false,
             indirect: false,
-            land: false,
         }
     }
 
@@ -148,8 +147,7 @@ impl ForwardEnvKey {
             | (u16::from(s.scatter) << 4)
             | (u16::from(s.feedback) << 5)
             | (u16::from(s.indirect) << 6)
-            | (u16::from(s.land) << 7)
-            | (u16::from(s.glossy) << 8);
+            | (u16::from(s.glossy) << 7);
         let env_bits: u8 = u8::from(self.detail)
             | (u8::from(self.rtt) << 1)
             | (u8::from(self.ray_queries) << 2);

@@ -89,7 +89,7 @@ In a checkout, `warnings` also says when the player's source has changed since i
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
 - **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
 - **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
-- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
+- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export. [Ship it](#ship-it-sign-then-zip) shows where.
 
 ### Read the player's output on Windows
 
@@ -118,7 +118,7 @@ dist/native/
 
 The icon is the only file not taken from the web build. It is listed in the native manifest with its digest like the others.
 
-Keep the whole folder together when you distribute it, including the notices. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
+Keep the whole folder together when you distribute it, including the notices. [`pe zip`](#ship-it-sign-then-zip) makes one file of it. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
 
 The player looks for `content/` beside itself, then in `../Resources/content` so it also works inside a macOS application bundle. It can open another export directly, including a web export, which is useful while developing:
 
@@ -159,6 +159,35 @@ python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc \
 From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil.dll`, which signs the shaders, and the script then requires and copies both. Versions before 1.6 do not work with wgpu.
 
 **Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
+
+## Ship it: sign, then zip
+
+An exported folder becomes one file for players in up to three steps:
+
+```sh
+./pe export ./game --target native --output dist/release
+# Your own signing command goes here, on dist/release/<project-id>.exe
+./pe zip ./game/dist/release
+```
+
+`pe zip` writes `dist/<project-id>-<version>-<platform>.zip`, or the file named with `--output`. In a session, `export.zip` does the same with a `path` and an optional `output` beneath `dist/`.
+
+- **The folder is checked first.** Every file in `content/` has to be the one its manifest names, and there may be no other. A missing, changed or extra file stops it. Files beside `content/`, such as a readme of yours, go in as they are. What a system leaves in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`) stays out and is listed as `skipped`. Links are refused.
+- **Equal folders give equal bytes,** on every system. Names are in a fixed order with `/` between folders, every date is 1 January 1980, and only the player is marked as a program, so it starts after unpacking on macOS and Linux. An update of the engine can change how the zip is compressed.
+- **The zip is checked after writing.** The engine reads every file back from it and compares the SHA-256 with what it read from the folder. Only then does the new zip take its name. Until that moment a zip that is already there stays as it was, also when something fails.
+- **Large games.** Files and zips over 4 GB work, with the zip format's fields for them. Python, .NET and the `tar` of Windows unpacked a game with files of 4.5 and 5.3 GB. FAT32 drives hold no file over 4 GB. Names beyond ASCII are stored as UTF-8.
+
+It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it.
+
+**Signing.** The engine signs nothing and holds no certificate. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
+
+```powershell
+signtool sign /fd SHA256 /tr <your timestamp server> /td SHA256 /a dist\release\<project-id>.exe
+```
+
+On macOS, sign, notarize and staple the `.app` in the same place. Only the program may change: `content/` has to stay as exported. A signature with a timestamp differs each time, so sign once and keep that folder if you need the same zip again.
+
+**No installer.** The zip needs no rights, no setup and no uninstaller, and the game runs from any folder, so the engine makes no installer. Saves live [outside the folder](#saves-and-preferences), so a new version can replace the old one. An installer would add a Start menu entry, an entry for removing the game and updates in place. It would need a tool that writes `.msi`, `.msix` or `setup.exe` files, which Windows does not bring, and in practice a certificate: Windows installs an `.msix` only when it is signed, and warns about an unsigned installer as it does about the game. Stores bring their own installer and take the folder or the zip.
 
 ## Icon, version and company
 
@@ -289,7 +318,7 @@ An exported recording is written to `recordings/` in that folder. To import one,
 
 ## Crash reports
 
-A game that stops on an error writes a report to `crash-reports/` in the folder above. The player's message box names the file. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
+A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
 
 ```text
 Bell Yard stopped because of an error.
@@ -311,25 +340,28 @@ Stack of the main thread, innermost call first
     0  bell-yard.exe+0x29f9a7
 ```
 
-| What fails | macOS and Linux | Windows |
-| --- | --- | --- |
-| A panic in the engine or a plugin | Report | Report |
-| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack |
-| A native fault: an access violation, a stack overflow, an exception in a driver | Only what the system itself keeps | Report and a memory dump, `.dmp` |
+| What fails | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| A panic in the engine or a plugin | Report | Report | Report |
+| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack | Report without a stack |
+| A native fault: an access violation, a stack overflow, an exception in a driver | Report | Report and a memory dump, `.dmp` | Only what the system itself keeps |
+| A call to `abort`, mostly in a library that found an error | Report | Nothing | Only what the system itself keeps |
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. On Windows `scripts/native.sh` puts `psychoengine_player.pdb` beside the player, and it is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses a PDB of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
-./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --pdb psychoengine_player.pdb
+./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
 ```
 
-The dump opens in Visual Studio or WinDbg with the same PDB.
+A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 
-**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game, and with `CRASH_WINDOW=1` also in a window on a desktop nobody sees, where it reads the message box.
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game. On Windows, `CRASH_WINDOW=1` adds a run in a window on a desktop nobody sees, where it reads the message box.
 
-**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case: 101 after a panic, 1 after an error that ends the game in order, and the code of the exception after a native fault. With a console, standard error has the message too.
+**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
+
+**On macOS** the system goes on as usual after the report. It keeps its own crash log of all threads, which the Console app lists under Crash Reports, and shows its own message, which offers to send that log to Apple. A signal that another program sends with `kill` is reported like a fault.
 
 **Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some faults end a program before it can react, and leave no report: a heap that Windows itself finds damaged, a call to `abort` in a library, and an allocation the system refuses. A fault while the heap is locked leaves the text but no dump.
 

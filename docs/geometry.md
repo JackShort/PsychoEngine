@@ -136,7 +136,7 @@ const out = await call("geometry.instance",{
 return {revision:out.revision,accepted:preview.rows[0].accepted}
 ```
 
-Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths and Body clearance. `hole` appears when candidates fell into a hole of the [landscape](terrain.md). Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths` and a query `filter`. `clearance` tests a sphere in metres above each candidate. The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request.
+Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths, Body clearance, and 3D terrain surface/mask/material/region filters (`surface`, `mask`, `material`, `terrainRegion`). Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, and a query `filter`. When a [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`) is present, `geometry.scatter` and `geometry.instance` natively sample multi-level 3D surface columns using `surfaceMode` (`"top"`, `"all"`, `"caveFloor"`, `"ceiling"`), physical erosion masks (`minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`), `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips carved `roadMask > 0.25`). `clearance` tests a sphere in metres above each candidate (or below the soffit for `"ceiling"` hits). The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request.
 
 `geometry.instance` accepts `visual` or `prefab` plus one of `scatter`, `transforms` or `path:{curve,count,scaleWidth}`. Templates may include a Body with uniform per-instance scaling. Outputs have stable IDs such as `grove--7` and use the renderer's shared model slots. The upper bounds are 8,192 placements per call, 16,384 scene entities, 8,192 physics bodies and 16 MiB of expanded templates per recipe. Use shared model assets for detailed scenery.
 
@@ -148,9 +148,9 @@ A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 
 
 | Node `type` | Purpose |
 | --- | --- |
-| `sample` | Generate deterministic candidate points (`mode`: `random`, `grid`, `terrain`, or `spline`) across `bounds`, planar `regions`, or a `spline` (`count` or `spacing`, with `conformTerrain` and `alignNormal`). |
-| `filter` | Prune points by `heightRange`, `minSlopeDegrees` / `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, `includeRegions`, `excludeRegions`, `excludeTags` + `excludeRadius`, `requireTags`, `clearance`, `spacing`, and `density`. |
-| `transform` | Apply deterministic seeded `offset`, `jitterTranslation`, `yawDegrees` / `pitchDegrees` / `rollDegrees`, uniform `scale` range, `alignNormal`, `snapTerrain`, and `addTags`. |
+| `sample` | Generate deterministic candidate points (`mode`: `random`, `grid`, `terrain`, or `spline`) across `bounds`, planar `regions`, or a `spline` (`count` or `spacing`, with `conformTerrain`, `alignNormal`, and 3D terrain `surfaceMode`: `"top"` \| `"all"` \| `"caveFloor"` \| `"ceiling"`). |
+| `filter` | Prune points by `heightRange`, `minSlopeDegrees` / `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, `includeRegions`, `excludeRegions`, `excludeTags` + `excludeRadius`, `requireTags`, `clearance`, `spacing`, `density`, and 3D mesh terrain filters (`surfaceMode`, `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, `avoidRoads`). |
+| `transform` | Apply deterministic seeded `offset`, `jitterTranslation`, `yawDegrees` / `pitchDegrees` / `rollDegrees`, uniform `scale` range, `alignNormal`, `snapTerrain` (layer-preserving with optional `surfaceMode`), and `addTags`. |
 | `merge` | Union multiple point streams in stable node order. |
 | `spawnPrefab` | Instantiate a declared flat or nested `prefab` (with optional per-node `overrides`, `tags`, and `maxInstances`) at each surviving point. |
 

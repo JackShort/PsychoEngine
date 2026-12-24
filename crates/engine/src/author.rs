@@ -656,28 +656,6 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             t.validate().map_err(anyhow::Error::msg)?;
             p.game.terrain=Some(t);
         }
-        "terrain.brush"|"terrain.path"=>{
-            let t=p.game.terrain.as_mut().context("configure the terrain first")?;
-            let v=op.get("value").context("missing terrain edit")?.clone();
-            if key=="terrain.brush"{t.brushes.push(serde_json::from_value(v)?)}
-            else{t.paths.push(serde_json::from_value(v)?)}
-            t.changed();
-            t.validate().map_err(anyhow::Error::msg)?;
-        }
-        "terrain.landscape"=>{
-            let t=p.game.terrain.as_mut().context("configure the terrain first")?;
-            t.landscape=serde_json::from_value(op.get("value").context("provide a landscape value, or null to remove it")?.clone())?;
-            t.validate().map_err(anyhow::Error::msg)?;
-        }
-        "terrain.paint"|"terrain.hole"=>{
-            let t=p.game.terrain.as_mut().context("configure the terrain first")?;
-            let l=t.landscape.as_mut().context("Painted layers and holes need terrain.landscape")?;
-            let v=op.get("value").context("missing terrain edit")?.clone();
-            if key=="terrain.paint"{l.paint.push(serde_json::from_value(v)?)}
-            else{l.holes.push(serde_json::from_value(v)?)}
-            t.changed();
-            t.validate().map_err(anyhow::Error::msg)?;
-        }
         "game.set"=>{
             ensure!(!matches!(op.text("field")?,"id"|"schema"),"project identity and schema need explicit migration");
             let mut next=serde_json::to_value(&p.game)?;
