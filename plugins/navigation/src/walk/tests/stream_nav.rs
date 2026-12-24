@@ -2,10 +2,10 @@
 //! long-range follower tests (migrated from `world::levels::stream::tests`).
 use super::super::{Agents, Config, Mesh, tiles, unwrap_mesh, unwrap_tile};
 use serde_json::json;
-use std::collections::BTreeSet as Set;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet as Set};
+use std::sync::{Arc, Mutex};
 use world::levels::cells::{Address, Cell as StreamCell};
-use world::levels::stream::{Live, Region, World, cooked};
+use world::levels::stream::{Live, Region, Shelf, World, cooked};
 use world::{Navigation, Project, Result, Run, cook_rules, sdk};
 
 const IDLE: &str = "return {step(f){return {}}}";
@@ -999,6 +999,67 @@ fn package_walk_cache_is_optional_deterministic_and_preserves_replays() {
             .digest(),
         expected.digest()
     );
+}
+
+#[derive(Default)]
+struct Kept(Mutex<BTreeMap<String, Vec<u8>>>);
+impl Shelf for Kept {
+    fn find(&self, name: &str) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+    fn keep(&self, name: &str, tile: &[u8]) {
+        self.0.lock().unwrap().insert(name.into(), tile.into());
+    }
+}
+
+#[test]
+fn an_edit_bakes_only_the_tiles_that_it_reaches() {
+    crate::register_sim();
+    let shelf = Arc::new(Kept::default());
+    // Opens a world, compares its 5 x 5 tiles with those of one that keeps none, and
+    // returns how many it had to bake.
+    let bakes = |p: &Project| {
+        let open = || World::new(Arc::new(p.clone())).unwrap();
+        let (kept, alone) = (open().shelved(shelf.clone()), open());
+        for c in (-2..=2).flat_map(|x| (-2..=2).map(move |z| [x, 0, z])) {
+            let [a, b] = [&kept, &alone].map(|w| w.tile(c).unwrap().unwrap().to_json_bytes().unwrap());
+            assert!(a == b, "{c:?}");
+        }
+        assert_eq!(alone.baked(), 25);
+        kept.baked()
+    };
+    let mut p = walker(IDLE, 12);
+    assert_eq!((bakes(&p), bakes(&p)), (25, 0));
+    p.scripts.insert("main".into(), TRAVEL.into());
+    p.game.play.as_mut().unwrap().navigation.as_mut().unwrap().bounds = [-9., -9., 9., 9.];
+    assert_eq!(bakes(&p), 0, "neither goes into a tile");
+
+    // A wall in a corner cell reaches the margin of the cells beside it.
+    let mut wall = p.scene.entities[0].clone();
+    wall.id = "wall".into();
+    wall.components = serde_json::from_value(json!({"Transform":{"translation":[64,1,64]},
+        "Body":{"kind":"static","shape":{"type":"box","halfExtents":[4,1,0.5]}}}))
+    .unwrap();
+    p.scene.entities.push(wall);
+    assert_eq!((bakes(&p), bakes(&p)), (4, 0));
+    p.scene.entities.last_mut().unwrap().components.transform.translation[0] += 0.5;
+    assert_eq!(bakes(&p), 4);
+
+    let edits: [fn(&mut Project); 4] = [
+        |p| p.game.environment.water_y -= 1.,
+        |p| p.game.terrain.as_mut().unwrap().elevation += 0.5,
+        |p| p.game.play.as_mut().unwrap().levels.as_mut().unwrap().cells.as_mut().unwrap().terrain.as_mut().unwrap().seed += 1,
+        |p| p.game.play.as_mut().unwrap().navigation.as_mut().unwrap().profiles.values_mut().for_each(|v| v.radius += 0.1),
+    ];
+    for edit in edits {
+        let mut p = p.clone();
+        edit(&mut p);
+        assert_eq!((bakes(&p), bakes(&p)), (25, 0));
+    }
+    for tile in shelf.0.lock().unwrap().values_mut() {
+        tile.truncate(tile.len() / 2);
+    }
+    assert_eq!((bakes(&p), bakes(&p)), (25, 0), "damaged");
 }
 
 #[test]

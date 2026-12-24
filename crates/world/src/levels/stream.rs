@@ -9,6 +9,8 @@ use cells::{Address, Cell, Grid};
 mod content;
 pub mod cooked;
 pub mod far;
+#[cfg(not(target_arch = "wasm32"))]
+mod kept;
 mod live;
 mod looks;
 pub mod region;
@@ -18,6 +20,8 @@ mod tests;
 mod warm;
 mod world;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use kept::{Shelf, keep_tiles};
 pub use live::{Live, Parked};
 pub(crate) use live::foci as live_foci;
 pub use looks::{Looks, cell_lights, stamped_visuals};

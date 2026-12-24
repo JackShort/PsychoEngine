@@ -93,6 +93,7 @@ impl Service{
         let root=self.path(Path::new(info.text("project")?))?;
         ensure!(root.join(".engine/journal.sqlite").is_file(),"session journal is missing");
         let db=Db::open(&root,&self.actor)?;
+        crate::shelf::keep_tiles(&db.root);
         let mut s=db.session(&self.actor,sid)?;
         s.grants.retain(|cap|self.allowed.contains(cap));
         Ok((db,s))

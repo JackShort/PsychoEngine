@@ -9,7 +9,7 @@ pub type Tile = tiles::Tile;
 #[derive(Default)]
 pub struct Memo {
     tiles: Map<Cell, Arc<Tile>>,
-    pub(super) baked: u64,
+    baked: u64,
 }
 impl Memo {
     pub(super) fn trim(&mut self, around: Cell, keep: u32) {
@@ -24,6 +24,10 @@ impl World {
     // neighbours still need their own walk data when the focus approaches.
     pub(super) fn needs_warm(&self, c: Cell) -> bool {
         !self.cached(c) || config(self).is_some() && !self.memo.lock().unwrap().tiles.contains_key(&c)
+    }
+    /// How many tiles this world baked itself.
+    pub fn baked(&self) -> u64 {
+        self.memo.lock().unwrap().baked
     }
     /// The navigation tile of a cell, when the world configures navigation.
     pub fn tile(&self, c: Cell) -> Result<Option<Arc<Tile>>> {
@@ -129,21 +133,37 @@ impl World {
         } else {
             f32::INFINITY
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let kept = self
+            .shelf
+            .as_ref()
+            .and_then(|shelf| Some((shelf, self.tile_name(c, config, &physics, [y_min, y_max])?)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((shelf, name)) = &kept
+            && let Some(tile) = shelf.find(name).and_then(|bytes| Tile::from_json_bytes(&bytes).ok())
+        {
+            let mut memo = self.memo.lock().unwrap();
+            return Ok(Some(memo.tiles.entry(c).or_insert_with(|| Arc::new(tile)).clone()));
+        }
         let terrain = self.ground(c, 3)?;
-        let tile = Arc::new(
-            tiles::bake_in(
-                config,
-                size,
-                &terrain,
-                self.project.game.environment.water_y,
-                &physics,
-                [y_min, y_max],
-            )
-            .map_err(|e| format!("navigation tile {}: {e}", self.name(c)))?,
-        );
+        let tile = tiles::bake_in(
+            config,
+            size,
+            &terrain,
+            self.project.game.environment.water_y,
+            &physics,
+            [y_min, y_max],
+        )
+        .map_err(|e| format!("navigation tile {}: {e}", self.name(c)))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((shelf, name)) = &kept
+            && let Ok(bytes) = tile.to_json_bytes()
+        {
+            shelf.keep(name, &bytes);
+        }
         let mut memo = self.memo.lock().unwrap();
         memo.baked += 1;
-        Ok(Some(memo.tiles.entry(c).or_insert(tile).clone()))
+        Ok(Some(memo.tiles.entry(c).or_insert_with(|| Arc::new(tile)).clone()))
     }
 }
 

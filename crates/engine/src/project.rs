@@ -193,7 +193,7 @@ pub fn compile(p:&Project)->Result<Vec<u8>>{Ok(check(p)?.0)}
 /// Compile a project and open its world to check it. The run stands at tick 0
 /// with the project's own seed and no player. `begin` takes it on from there.
 pub fn check(p:&Project)->Result<(Vec<u8>,Run)>{
-    p.validate().map_err(anyhow::Error::msg)?;
+    let valid=p.valid().map_err(anyhow::Error::msg)?;
     crate::kit::validate(p)?;
     let module=world::cook_rules(&crate::kit::program(p)?).map_err(anyhow::Error::msg)?;
     // A run opens the first region of a streamed world just as the preflight
@@ -201,9 +201,9 @@ pub fn check(p:&Project)->Result<(Vec<u8>,Run)>{
     let streamed=world::levels::stream::enabled(p);
     let preflight=||world::levels::preflight(p).map_err(anyhow::Error::msg);
     if !streamed{preflight()?;}
-    match run(p,&module,p.game.seed,PLAYER_NONE){
+    match Run::of_valid(valid,&module,p.game.seed,PLAYER_NONE){
         Ok(run)=>Ok((module,run)),
-        Err(e)=>{if streamed{preflight()?;}Err(e)}
+        Err(e)=>{if streamed{preflight()?;}Err(anyhow::Error::msg(e))}
     }
 }
 /// A run at tick 0. A `checked` one of the same project and code is started

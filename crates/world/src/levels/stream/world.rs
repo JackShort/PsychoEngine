@@ -36,6 +36,11 @@ pub struct World {
     /// Shared derived data for every region of this world.
     pub(super) memo: Mutex<content::Memo>,
     pub(super) cooked: cooked::Catalog,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) shelf: Option<Arc<dyn kept::Shelf>>,
+    /// Digests of the terrains of `project`, by address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) terrains: Mutex<Map<usize, blake3::Hash>>,
     pub(super) queue: Mutex<warm::Queue>,
     /// Cached region ground patch by `(origin, span)`. Pure function of catalog.
     pub(super) ground_cache: Mutex<Option<(Cell, u32, Terrain)>>,
@@ -127,6 +132,10 @@ impl World {
             cache: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
             cooked: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shelf: kept::shelf(),
+            #[cfg(not(target_arch = "wasm32"))]
+            terrains: Default::default(),
             queue: Mutex::new(warm::Queue::default()),
             ground_cache: Mutex::new(None),
             quads: Mutex::new(vec![None; QUADS * QUADS]),

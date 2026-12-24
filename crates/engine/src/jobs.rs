@@ -356,6 +356,7 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
 }
 pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     let db=Db::open(root,actor)?;
+    crate::shelf::keep_tiles(&db.root);
     let s=db.session(actor,sid)?;
     s.require("execute")?;
     let (stop,watch)=mpsc::channel();

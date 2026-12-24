@@ -100,6 +100,20 @@ impl Run{
      native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  )->Result<Self>{
      project.validate_with_plugins(&native_plugins)?;
+     Self::of(project,code,seed,seat,tiles,native_plugins)
+ }
+ /// A run of a project that was just validated with the registered plugins.
+ pub fn of_valid(project:Valid,code:&[u8],seed:u32,seat:u8)->Result<Self>{
+     Self::of(project.0,code,seed,seat,&[],std::sync::Arc::new(crate::plugin::global_sim_registry()))
+ }
+ fn of(
+     project:&Project,
+     code:&[u8],
+     seed:u32,
+     seat:u8,
+     tiles:&[u8],
+     native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
+ )->Result<Self>{
      native_plugins.validate_enabled(project.game.plugin_configs.keys())?;
      let template=std::sync::Arc::new(project.clone());
      let source=if !tiles.is_empty() && crate::levels::stream::enabled(project){

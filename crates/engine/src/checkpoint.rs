@@ -42,12 +42,12 @@ impl State {
         self.0 = Vec::new();
     }
 }
-fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = ZlibEncoder::new(Vec::new(), Compression::fast());
     out.write_all(bytes)?;
     Ok(out.finish()?)
 }
-fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     ZlibDecoder::new(bytes).read_to_end(&mut out)?;
     Ok(out)
@@ -102,12 +102,15 @@ impl<L: Serialize> Mark<L> {
         put(path, &[&u32::try_from(ledger.len())?.to_le_bytes(), &ledger[..], &self.state.0].concat())
     }
 }
+/// Count a file as used now.
+pub fn touch(path: &Path) {
+    let _ = fs::File::options().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
+}
 /// Count `names` as used now, then remove the files unused for longest until `limit` bytes
 /// are left. Of files with one time, the last by name go first.
 pub fn trim(folder: &Path, names: &[String], limit: u64) {
-    let now = SystemTime::now();
     for name in names {
-        let _ = fs::File::options().write(true).open(folder.join(name)).and_then(|f| f.set_modified(now));
+        touch(&folder.join(name));
     }
     let _ = crate::preview::prune_dir(folder, usize::MAX, limit, &[]);
 }

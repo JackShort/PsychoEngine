@@ -964,6 +964,9 @@ pub fn valid_id(s:&str)->bool{
     !s.is_empty()&&s.len()<=96&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.chars().all(|c|c.is_ascii_alphanumeric()||"_-.".contains(c))
 }
 pub fn valid_color(s:&str)->bool{s.len()==7&&s.starts_with('#')&&s[1..].chars().all(|v| v.is_ascii_hexdigit())}
+/// A project that `Project::validate` had nothing to say about.
+#[derive(Clone,Copy)]
+pub struct Valid<'a>(pub(crate) &'a Project);
 #[derive(Debug,Serialize,Deserialize,Clone,PartialEq)]
 pub struct Issue{pub rule:String,pub path:String,pub message:String}
 impl Project {
@@ -975,6 +978,8 @@ impl Project {
         let v=self.issues();
         if v.is_empty(){Ok(())}else{Err(serde_json::to_string(&v).unwrap())}
     }
+    /// Proof of `validate` for `Run::of_valid`, which would take as long again to ask.
+    pub fn valid(&self)->Result<Valid<'_>>{self.validate()?;Ok(Valid(self))}
     pub fn validate_with_plugins(&self,registry:&crate::plugin::PluginRegistry)->Result<()>{
         let v=self.issues_with_plugins(registry);
         if v.is_empty(){Ok(())}else{Err(serde_json::to_string(&v).unwrap())}
