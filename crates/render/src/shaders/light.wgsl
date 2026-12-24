@@ -8,7 +8,8 @@
 @group(0) @binding(39) var sun_pair:texture_depth_2d_array;
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
-   // bit 0 = valid, bits 1..15 = ray count, bits 16..31 = age frames.
+   // bit 0 = valid, bits 1..10 = ray count, bits 11..19 = the frame it was
+   // traced in, bits 20..31 = its balance (see probe_balance).
    // Remaining 48 bytes pack 12 SH irradiance + 12 visibility floats as FP16
    // so every probe fits in one 64-byte GPU cache line (2x lower bandwidth).
    pos:vec4u,
@@ -21,8 +22,23 @@ fn probe_pos(p:Probe)->vec3f{
    return vec3f(bitcast<f32>(p.pos.x),bitcast<f32>(p.pos.y),bitcast<f32>(p.pos.z));
 }
 fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
-fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,age:u32)->vec4u{
-   let packed=select(0u,1u,valid>.5)|((rays&0x7FFFu)<<1u)|(min(age,65535u)<<16u);
+// How much more of a probe's light comes from above and below than from the
+// horizon: its mean times (3y*y-1)/2, over its mean. From -.5 to 1, and 0 where
+// it comes from everywhere alike.
+fn probe_balance(p:Probe)->f32{return f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);}
+// What that adds to the mean, for light that falls on a surface facing `n`. Sky
+// and ground change most with height, so of the five second-order terms this one
+// carries nearly all of their light. Without it a bright horizon lit level ground
+// a tenth too much. Shorter normals get less, as from the linear terms.
+fn balance_share(n:vec3f)->f32{return 1.875*n.y*n.y-.625*dot(n,n);}
+// What the linear terms add for a surface facing the light, sideways and upward.
+// The exact number is 2. With less, light from below reaches ground that faces
+// up. Sideways that overshoots beside a lamp or a bright opening, and a little
+// less gave the smaller error in rooms.
+const PROBE_SLOPE=vec2f(1.83,2.);
+fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,frame:u32,balance:f32)->vec4u{
+   let packed=select(0u,1u,valid>.5)|(min(rays,1023u)<<1u)|((frame&511u)<<11u)
+      |(bitcast<u32>(i32(round(clamp(balance,-.5,1.)*2047.)))<<20u);
    return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
 }
 // `kind` is the lamp's packed shape when it shades as one (area.wgsl), or
@@ -323,7 +339,7 @@ fn grid_dir(p:Probe,n:vec3f)->vec3f{
    let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
    let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
    let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
-   return max(vec3f(0.),vec3f(r0,r1.x)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+   return max(vec3f(0.),vec3f(r0,r1.x)*(1.+probe_balance(p)*balance_share(n))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
 // How much of the light at a probe counts `dst` away along `v`. A probe keeps
 // the mean distance to what surrounds it along each half axis, and the mean

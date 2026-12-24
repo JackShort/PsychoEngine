@@ -186,8 +186,9 @@ pub(crate) fn unpack_probes(bytes:&[u8],now:u32)->Vec<f32>{
         let pz=f32::from_bits(u32_at(2));
         let meta=u32_at(3);
         let valid=(meta&1)as f32;
-        let rays=((meta>>1)&0x7FFF)as f32;
-        let age=(now.wrapping_sub(meta>>16)&0xFFFF)as f32;
+        let rays=((meta>>1)&0x3FF)as f32;
+        let age=(now.wrapping_sub(meta>>11)&0x1FF)as f32;
+        let balance=(meta as i32>>20)as f32/2047.;
         let [r0,r1]=f16_pair(4);let [r2,zr]=f16_pair(5);
         let [x0,x1]=f16_pair(6);let [x2,zg]=f16_pair(7);
         let [y0,y1]=f16_pair(8);let [y2,zb]=f16_pair(9);
@@ -196,7 +197,7 @@ pub(crate) fn unpack_probes(bytes:&[u8],now:u32)->Vec<f32>{
         let [p22,m20]=f16_pair(14);let [m21,m22]=f16_pair(15);
         out.extend_from_slice(&[
             r0,r1,r2,1.,
-            x0,x1,x2,0.,
+            x0,x1,x2,balance,
             y0,y1,y2,0.,
             zr,zg,zb,0.,
             px,py,pz,valid,
@@ -1159,7 +1160,7 @@ impl Transport{
         let words:[u32;16]=[
             (100.25+base).to_bits(),(-4.5+base).to_bits(),(-88.75-base).to_bits(),
             // Traced seven and eight frames ago, before the count wrapped.
-            1u32|((48u32+i)<<1)|((65531u32-i)<<16),
+            1u32|((48u32+i)<<1)|((507u32-i)<<11)|(([1023i32,-512][i as usize]as u32)<<20),
             pack(0.5+base,1.0+base),pack(1.5+base,-0.25),
             pack(0.25,-0.5),pack(0.75,0.125),
             pack(-0.125,0.375),pack(0.625,-0.75),
@@ -1169,13 +1170,13 @@ impl Transport{
         ];
         for w in words{gpu.extend_from_slice(&w.to_le_bytes());}
     }
-    let expanded=unpack_probes(&gpu,65535+3);
+    let expanded=unpack_probes(&gpu,512+2);
     assert_eq!(expanded.len(),72);
     for (i,record) in expanded.chunks_exact(36).enumerate(){
         let base=i as f32*10.;
         assert_eq!(&record[..16],&[
             0.5+base,1.0+base,1.5+base,1.,
-            0.25,-0.5,0.75,0.,
+            0.25,-0.5,0.75,[1023.,-512.][i]/2047.,
             -0.125,0.375,0.625,0.,
             -0.25,0.125,-0.75,0.,
         ]);

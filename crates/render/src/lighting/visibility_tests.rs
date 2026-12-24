@@ -155,6 +155,66 @@ fn the_floor_of_a_room_in_a_hole_reads_the_probes_that_see_it() {
 }
 
 #[test]
+fn level_ground_under_a_bright_horizon_gets_the_light_that_falls_on_it() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let light = include_str!("../shaders/light.wgsl");
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        part(light, "struct Probe {", "@group"),
+        part(light, "fn probe_balance(", "// `kind` is"),
+        part(light, "fn grid_dir(", "
+}
+"),
+        "
+}
+",
+        part(trace, "fn probe_ray(", "fn probe_weights("),
+        "const TAU=6.2831853;
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+fn sky(way:u32,r:vec3f)->f32{
+    if way==0u{return select(.9,1.+2.5*exp(-4.*r.y),r.y>0.);}
+    if way==1u{return 1.;}
+    return select(.1,40.,r.y>.9);
+}
+@compute @workgroup_size(1) fn main(){
+    let normals=array(vec3f(0.,1.,0.),vec3f(.5,.8660254,0.),vec3f(1.,0.,0.),vec3f(0.,-1.,0.));
+    for(var way=0u;way<3u;way++){
+        var mean=0.;var x=0.;var y=0.;var high=0.;
+        var exact=vec4f(0.);
+        for(var j=0u;j<4000u;j++){
+            let r=probe_ray(j,4000u,.5,0.);
+            let c=sky(way,r)/4000.;
+            mean+=c;x+=c*r.x;y+=c*r.y;high+=c*(1.5*r.y*r.y-.5);
+            for(var k=0u;k<4u;k++){exact[k]+=4.*c*max(0.,dot(r,normals[k]));}
+        }
+        var p:Probe;
+        p.pos=probe_pack_pos(vec3f(1.,2.,3.),1.,768u,70000u,high/mean);
+        p.sh0=vec4u(pack2x16float(vec2f(mean)),pack2x16float(vec2f(mean,0.)),pack2x16float(vec2f(PROBE_SLOPE.x*x)),pack2x16float(vec2f(PROBE_SLOPE.x*x,0.)));
+        p.sh1=vec4u(pack2x16float(vec2f(PROBE_SLOPE.y*y)),pack2x16float(vec2f(PROBE_SLOPE.y*y,0.)),0u,0u);
+        for(var k=0u;k<4u;k++){
+            out[way*8u+k]=grid_dir(p,normals[k]).x;
+            out[way*8u+4u+k]=exact[k];
+        }
+        out[24]=f32(p.pos.w&0xfffffu);
+    }
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 25);
+    for (way, room) in out[..24].chunks(8).enumerate() {
+        let (read, exact) = room.split_at(4);
+        // Up, a slope and a wall, then a ceiling.
+        let far = if way == 2 { [0.06, 0.06, 0.25] } else { [0.04; 3] };
+        for k in 0..3 {
+            assert!((read[k] / exact[k] - 1.).abs() < far[k], "{way}: {read:?}, exact {exact:?}");
+        }
+        assert!(read[3] >= 0. && (way == 2 || read[3] < exact[3] * 1.08), "{way}: {read:?}, exact {exact:?}");
+    }
+    // The other two fields beside it.
+    assert_eq!(out[24] as u32, 1 | 768 << 1 | (70000 % 512) << 11);
+}
+
+#[test]
 fn a_probe_lights_its_room_up_to_the_corners_and_nothing_past_the_walls() {
     let Some((d, q)) = crate::test_card::device() else { return };
     let light = include_str!("../shaders/light.wgsl");

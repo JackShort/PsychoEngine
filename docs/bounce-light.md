@@ -1,6 +1,6 @@
 # Bounce light
 
-Light that has bounced at least once comes from a field of probes around the camera's focus. Each probe keeps the light arriving from every direction as first-order harmonics, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
+Light that has bounced at least once comes from a field of probes around the camera's focus. Each probe keeps the light arriving from every direction as first-order harmonics with one more number for light from the horizon, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
 
 ## The grids
 
@@ -18,9 +18,28 @@ A probe keeps its record while a grid moves. A step of one cell replaces one pla
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
-A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
+A ray looks for boxes up to 80 m away, and for the ground and everything whose triangles are traced up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
 A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground, and beside an object less than a quarter of the grid's step across. Right beside a red post it would see little else, and would tint the ground for a whole cell.
+
+## Light from the horizon
+
+First-order harmonics know from which side the light comes, but not whether it comes from the horizon or from above and below. They give light from near the horizon too much weight on level ground and too little on walls. The full second order would mend that with five more numbers for each colour. Outdoors one of them carries nearly all of it, because sky and ground change most with height. So each probe keeps that one, as a share of its light and the same for all colours. It takes 12 bits that the count of rays and the age had left over, and the record stays at 64 bytes.
+
+A traced ray used to end after 80 m on [mesh terrain](terrain.md) too. A hill or a valley floor farther away then shone like the sky at the horizon. Both together, against the [path-traced reference](mesh-tracing.md#path-traced-reference). The first number is the difference of the mean, the second the error per pixel, of which 7 to 8 percent on Standard and 9 to 12 on Compact is the reference's own noise:
+
+| View | Standard before | now | Compact before | now |
+| --- | --- | --- | --- | --- |
+| Level ground, one large box | +15%, 18% | +4%, 11% | +13%, 17% | +3%, 12% |
+| Room sunk into it | −6%, 9% | 0%, 7% | 0%, 11% | +4%, 11% |
+| Mesh terrain around a hole | +18%, 22% | +6%, 13% | +11%, 26% | +6%, 23% |
+| The room in the hole | −2%, 8% | +2%, 8% | +5%, 12% | +9%, 13% |
+| Valley of mesh terrain | +26%, 27% | +4%, 9% | −11%, 38% | −23%, 44% |
+| Meadow of mesh terrain | +19%, 19% | +1%, 7% | +26%, 33% | +17%, 25% |
+
+The valley on Compact is darker than before. Its boxes hide too much of the sky, and the surplus made up for a part of that. A resting picture stays as still from one frame to the next. Over some seconds the light of open ground drifts a little more, by 0.9 to 1.6 percent of its mean on Standard instead of 0.7 to 1.3.
+
+At 1280 × 720 on a busy M2 Max, the median of six runs in turn: the light pass takes up to 0.08 ms more, of 3.7 to 4.8. The update of the probes costs the same in the room and on Compact. In a square kilometre of mesh terrain on Standard it goes from 0.32 to 0.45 ms, because rays along the ground go on for longer.
 
 ## Rest and wake
 
@@ -226,11 +245,11 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
-* On open ground the light lies 4 to 19 percent above the reference, more in red than in blue. In a valley of mesh terrain under a sky that is much brighter at the horizon it is 27 percent. First-order harmonics give light from near the horizon too much weight.
+* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, mesh terrain is up to 23 percent off, because rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) there.
 * The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
-* Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
+* Boxes past 80 m block no bounce light, which on Compact is every object. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame, and a box of a lorry's size at 14 m/s about 13,000, or 3,600 on Compact.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
@@ -239,7 +258,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * A cloth, a plant or a skinned model bounces light as a box or a plate of one colour. No light passes through thin fabric to what lies behind it.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
 * A closed room with bright walls rests a little too dark after a cut. In a white hall with one lamp it is 5 percent below the light it reaches when the lamp goes on later. Holding new probes back as well would close that gap, and bring back the swing above.
-* The first-order harmonics blur light from small bright openings.
+* The harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.
 
 ## Inspect it
@@ -254,4 +273,4 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 cargo test --locked -p render lighting
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, also over the edge of a roof, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Four run the shaders' own code on the graphics card: level ground, a slope and a wall under a bright horizon must get the light that falls on them within 4 percent, a probe must light its room up to the corners and nothing past a wall, also over the edge of a roof, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.

@@ -113,8 +113,10 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         i++;
     }
     if traced{
-        let m=mesh_trace(o,d,.009,h.d,f.mesh.w,false);
-        if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);far=h.d;}
+        // Ground may be a mesh too, so traced surfaces count as far as the ground.
+        let end=select(h.d,far,h.d>=range);
+        let m=mesh_trace(o,d,.009,end,f.mesh.w,false);
+        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);far=h.d;}
     }
     // No object lies in range: the ground beyond, or nothing.
     h.d=max(h.d,far);
@@ -257,7 +259,7 @@ const PROBE_LANES=16u;
 const OBJECT_REACH=80.;
 // How far a downward ray looks for the ground.
 const GROUND_REACH=400.;
-struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32,top:vec3f,way:vec3f}
+struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32,high:f32,top:vec3f,way:vec3f}
 var<workgroup> probe_sums:array<ProbeSum,64>;
 // Per probe of the group: where its rays start, and how many it traces
 // this frame or none.
@@ -332,6 +334,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        let w=probe_weights(ray);
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
+       sum.high+=luma(c)*(1.5*ray.y*ray.y-.5);
        if luma(c)>luma(sum.top){sum.top=c;sum.way=ray;}
     }
     probe_sums[local]=sum;
@@ -340,7 +343,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     var all:ProbeSum;
     for(var k=0u;k<PROBE_LANES;k++){
         let s=probe_sums[local+k];
-        all.color+=s.color;all.xx+=s.xx;all.yy+=s.yy;all.zz+=s.zz;
+        all.color+=s.color;all.xx+=s.xx;all.yy+=s.yy;all.zz+=s.zz;all.high+=s.high;
         all.mu+=s.mu;all.mv+=s.mv;all.su+=s.su;all.sv+=s.sv;all.enclosed+=s.enclosed;
         if luma(s.top)>luma(all.top){all.top=s.top;all.way=s.way;}
     }
@@ -365,15 +368,21 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let over=select(0.,1.-min(1.,others*(1.+known*known*.06)/max(1e-6,most)),known<48.);
     all.color-=all.top*over;
     all.xx-=all.top*(all.way.x*over);all.yy-=all.top*(all.way.y*over);all.zz-=all.top*(all.way.z*over);
-    let rad_n=vec4f(all.color*inv,all.zz.r*(1.83*inv));
-    let x_n=vec4f(all.xx*(1.83*inv),all.zz.g*(1.83*inv));
-    let y_n=vec4f(all.yy*(1.83*inv),all.zz.b*(1.83*inv));
+    all.high-=most*(1.5*all.way.y*all.way.y-.5)*over;
+    let slope=PROBE_SLOPE*inv;
+    let rad_n=vec4f(all.color*inv,all.zz.r*slope.x);
+    let x_n=vec4f(all.xx*slope.x,all.zz.g*slope.x);
+    let y_n=vec4f(all.yy*slope.y,all.zz.b*slope.x);
     let plus_n=all.mu/a;let minus_n=all.mv/b;
     let plus2_n=all.su/a;let minus2_n=all.sv/b;
     var probe:Probe;
     // A probe whose rays mostly start inside a closed surface is buried.
     let buried=f32(all.enclosed)>.25*f32(total);
-    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),total,f.counts.w&0xffffu);
+    // The balance is a share of the mean, so mix the light and divide after.
+    let old=luma(vec3f(unpack2x16float(prev.sh0.x),unpack2x16float(prev.sh0.y).x));
+    let high=mix(old*probe_balance(prev),all.high*inv,blend);
+    let balance=high/max(1e-6,mix(old,luma(rad_n.xyz),blend));
+    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),total,f.counts.w,balance);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),

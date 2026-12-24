@@ -121,7 +121,7 @@ Compact traces no triangles. Its rays, and those of Standard for what is not tra
 - [Mesh terrain](terrain.md) is solid for 1.5 m below its surface. A box may bury as little of the ground as possible and pays for what it covers that is no ground, so the mouth of a cave and a room under a hole stay open.
 - Ground whose triangles are traced keeps one box a piece, since no ray would read the others. That leaves 273 boxes in highland on Standard and takes a frame of the processor from 2.4 to 1.4 ms.
 
-The boxes used to come from a grid of 6 cells, 10.7 m each in a piece of ground of 64 m. A wall of 0.35 m became 1.3 m thick, and a room 8 m wide in the ground was solid. Bounce light against the [path-traced reference](#path-traced-reference) with the same boxes, Compact, 600 frames after a cut:
+The boxes used to come from a grid of 6 cells, 10.7 m each in a piece of ground of 64 m. A wall of 0.35 m became 1.3 m thick, and a room 8 m wide in the ground was solid. Bounce light against the [path-traced reference](#path-traced-reference) with the same boxes, Compact, 600 frames after a cut, as measured when the boxes changed:
 
 | View | Before | Now |
 | --- | --- | --- |
@@ -131,7 +131,7 @@ The boxes used to come from a grid of 6 cells, 10.7 m each in a piece of ground 
 | Valley of mesh terrain | −19%, 41% | −11%, 38% |
 | Meadow of mesh terrain | +5%, 33% | +26%, 33% |
 
-The first number is the difference of the mean, the second the error per pixel, of which 9 to 12 percent is the reference's own noise. The meadow is brighter on average because dark patches are gone that hid the [surplus on open ground](bounce-light.md#limits). Highland, a square kilometre of ground, has 5,984 boxes instead of 2,554. Its light update on the graphics card takes 0.120 ms instead of 0.102. Cooking the boxes of its 256 pieces takes 0.9 s of an export of two minutes.
+The first number is the difference of the mean, the second the error per pixel, of which 9 to 12 percent is the reference's own noise. The meadow was brighter on average because dark patches were gone that hid a surplus on open ground, which has [since been mended](bounce-light.md#light-from-the-horizon). Highland, a square kilometre of ground, has 5,984 boxes instead of 2,554. Its light update on the graphics card takes 0.120 ms instead of 0.102. Cooking the boxes of its 256 pieces takes 0.9 s of an export of two minutes.
 
 The boxes are part of the cooked model. A game exported earlier plays as before and keeps its old boxes until it is exported again.
 

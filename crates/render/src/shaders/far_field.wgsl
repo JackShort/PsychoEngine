@@ -63,13 +63,15 @@ struct V {
     @location(7) red: vec4f,
     @location(8) green: vec4f,
     @location(9) blue: vec4f,
+    @location(10) balance: f32,
 }
 // Light from all around a point, for each colour the mean and what a normal
-// adds to it.
+// adds to it, and probe_balance in light.wgsl.
 struct Fill {
     red: vec4f,
     green: vec4f,
     blue: vec4f,
+    balance: f32,
 }
 struct Pixel {
     @location(0) color: vec4f,
@@ -257,6 +259,7 @@ fn far_fill(p: vec3f) -> Fill {
         let low = vec3u(floor(b));
         let share = fract(b);
         var sum = 0.;
+        var bright = 0.;
         for (var j = 0u; j < 8u; j++) {
             let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
             let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
@@ -276,17 +279,21 @@ fn far_fill(p: vec3f) -> Fill {
             o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
             o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
             o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
+            let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
+            o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
+            bright += y;
             sum += w;
         }
         if sum > .001 {
-            return Fill(o.red / sum, o.green / sum, o.blue / sum);
+            return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
         }
         o = Fill();
     }
     return o;
 }
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
-    let about = vec4f(1., n);
+    // As in grid_dir (light.wgsl).
+    let about = vec4f(1. + f.balance * (1.875 * n.y * n.y - .625 * dot(n, n)), n);
     return max(vec3f(0.), vec3f(dot(f.red, about), dot(f.green, about), dot(f.blue, about)));
 }
 fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -> V {
@@ -328,6 +335,7 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
         v.red = fill.red;
         v.green = fill.green;
         v.blue = fill.blue;
+        v.balance = fill.balance;
     }
     return v;
 }
@@ -648,7 +656,7 @@ fn light(v: V, m: Matter) -> Pixel {
     let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
     let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
 
-    let around = far_around(Fill(v.red, v.green, v.blue), v.p, n, n, Vdir, f0, roughness);
+    let around = far_around(Fill(v.red, v.green, v.blue, v.balance), v.p, n, n, Vdir, f0, roughness);
     let ambient_term = (albedo * (1.0 - metallic) * around.diffuse + around.mirror) * ao;
     let emissive_term = max(albedo, vec3f(0.15)) * emission;
 

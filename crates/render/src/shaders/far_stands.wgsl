@@ -43,6 +43,7 @@ struct S {
     @location(9) @interpolate(flat) red: vec4f,
     @location(10) @interpolate(flat) green: vec4f,
     @location(11) @interpolate(flat) blue: vec4f,
+    @location(12) @interpolate(flat) balance: f32,
 }
 // Match origin_phase in global.wgsl.
 fn far_phase(k: vec3f, turns: f32) -> f32 {
@@ -128,6 +129,7 @@ fn stand_card(s: Stand, corner: u32) -> S {
     v.red = fill.red;
     v.green = fill.green;
     v.blue = fill.blue;
+    v.balance = fill.balance;
     return v;
 }
 @vertex fn stand(s: Stand, @builtin(vertex_index) corner: u32) -> S {
@@ -227,7 +229,7 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     let sun = u.direct.rgb * shade;
     let open = mix(1., exp(-roof), .7);
     let f0 = vec3f(.04);
-    let around = far_around(Fill(v.red, v.green, v.blue), v.p, n * mix(1., .44 / 1.56, leaf), n, eye, f0, rough);
+    let around = far_around(Fill(v.red, v.green, v.blue, v.balance), v.p, n * mix(1., .44 / 1.56, leaf), n, eye, f0, rough);
     let bounce = around.diffuse * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
     let a = max(rough * rough, .006);
     var c = albedo * (sun * lambert * .31831 + bounce);
@@ -276,6 +278,7 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     g.red = v.red;
     g.green = v.green;
     g.blue = v.blue;
+    g.balance = v.balance;
     let rest = v.root + rotate(v.turn, (p / color.a + look.centre.xyz) * v.scale.xyz);
     g.p = rest + moved;
     g.n = normalize(rotate(v.turn, normalize(n / v.scale.xyz + vec3f(1e-9))));

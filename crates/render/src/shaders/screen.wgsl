@@ -61,7 +61,9 @@ fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
     let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
     let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
     let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
-    return max(vec3f(0.),vec3f(r0,r1.x)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+    // As in grid_dir (light.wgsl).
+    let balance=f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);
+    return max(vec3f(0.),vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
 // Evaluate the 64-byte FP16 GI probe field as an indoor/local reflection fallback
 // whenever a screen-space reflection ray misses or exits the viewport.
