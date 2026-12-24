@@ -218,7 +218,7 @@ def inspect(client, out, setup, data, pinned):
     compare = client("view.compare", left=single["captures"]["context-color"], right=captures["context-color"])
     assert not compare["conditionsMatch"] and "tick" in compare["mismatches"]
     reject(client, "view.diagnose", "horizon", **pinned, tick=43, requestKey="invalid-tick")
-    reject(client, "view.diagnose", "budget", **pinned, width=2048, height=1920, requestKey="invalid-size")
+    reject(client, "view.diagnose", "budget", **pinned, width=16384, height=16384, requestKey="invalid-size")
     rpc = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
         "name": "view_buffer", "arguments": dict(session=client.session, artifact=buffers["context"]["depth"],
                                                     points=[first, blocked])}}
