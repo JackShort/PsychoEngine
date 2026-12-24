@@ -1029,6 +1029,16 @@ struct Entry {
     lift: Option<f32>,
 }
 
+crate::refill!(Entry { body, pose, force, torque, quiet, target, controller, wheels, frame_motion, lift });
+crate::refill!(Pose {
+    translation, rotation, velocity, angular_velocity, enabled, sleeping, grounded, support, frame, movement, wheels
+});
+crate::refill!(Movement { translation, rotation, displacement, grounded, support, normal, stepped, blocked, hits });
+crate::refill!(Hit {
+    id, sensor, point, normal, distance, fraction, penetration, surface, triangle, part, section, uv, region, bone
+});
+crate::refill!(SharedBody, CharacterMove, Wheel, WheelContact);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {

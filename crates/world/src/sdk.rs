@@ -80,6 +80,7 @@ pub struct Instance{
     pub module:String,pub version:u32,pub state:Value,pub enabled:bool,
     pub streams:Map<String,u32>,pub started:bool,pub active:bool,pub reload:Option<u32>,
 }
+crate::refill!(Member);
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Member{

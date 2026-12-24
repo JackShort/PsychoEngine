@@ -838,6 +838,14 @@ impl Agent {
     }
 }
 
+world::refill!(Agent { goal, track, route, search, board_offset, last, steer, spending });
+world::refill!(Track {
+    status, phase, link, next, navigation_revision, blocked, invalidated, expansions, total_expansions, plans,
+    invalidations, index, points, stuck, hop, handoff
+});
+world::refill!(Steer { sent, stall, give, loose, pressed, crowded, neighbors, nearest, free });
+world::refill!(Phase, Block, Spending, cross::Handoff);
+
 /// The fewest followers worth more than one thread.
 const STEERED: usize = if cfg!(debug_assertions) { 4 } else { 32 };
 /// A follower in a tick.
@@ -900,7 +908,7 @@ pub struct Agents {
     pub(super) tick: u32,
     spent: usize,
     queries: usize,
-    pub(super) followers: BTreeMap<String, Agent>,
+    pub(super) followers: Shared<Agent>,
     /// Coarse routes of followers in a streamed world.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     long: BTreeMap<String, coarse::Plan>,

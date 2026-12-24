@@ -2,39 +2,88 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, btree_map};
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+mod refill;
+pub use refill::Refill;
 
 /// A sorted map that is copied on the first write after a clone. A tick works
 /// on a clone of the whole state, and a world of scenery changes few of its
 /// maps, so a clone that is only read costs nothing.
-#[derive(Clone)]
-pub struct Shared<V>(Arc<BTreeMap<String, V>>);
+///
+/// A map that does change is copied over one that nobody has any more, if there
+/// is one with the same keys. The state before the last one leaves it, so a
+/// crowd that moves needs no new memory in every tick.
+pub struct Shared<V> {
+    map: Arc<BTreeMap<String, V>>,
+    /// Where the clones of a map leave it for each other.
+    spare: Arc<Mutex<Option<BTreeMap<String, V>>>>,
+}
+
+impl<V> Clone for Shared<V> {
+    fn clone(&self) -> Self {
+        Self { map: self.map.clone(), spare: self.spare.clone() }
+    }
+}
+impl<V> Drop for Shared<V> {
+    fn drop(&mut self) {
+        if let Some(map) = Arc::get_mut(&mut self.map)
+            && !map.is_empty()
+            && Arc::strong_count(&self.spare) > 1
+            && let Ok(mut spare) = self.spare.lock()
+        {
+            let old = spare.replace(std::mem::take(map));
+            drop(spare);
+            drop(old);
+        }
+    }
+}
 
 impl<V> Shared<V> {
     /// Whether nobody has written to either since one was cloned from the other.
     pub fn shares(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.map, &other.map)
     }
 }
 impl<V> Default for Shared<V> {
     fn default() -> Self {
-        Self(Arc::default())
+        BTreeMap::new().into()
     }
 }
 impl<V> Deref for Shared<V> {
     type Target = BTreeMap<String, V>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.map
     }
 }
-impl<V: Clone> DerefMut for Shared<V> {
+impl<V: Refill> DerefMut for Shared<V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
+        if Arc::strong_count(&self.map) > 1 {
+            let spare = self.spare.lock().ok().and_then(|mut spare| spare.take());
+            if let Some(mut spare) = spare
+                && over(&mut spare, &self.map)
+            {
+                debug_assert!(spare == *self.map, "a refill left something out");
+                self.map = Arc::new(spare);
+            }
+        }
+        Arc::make_mut(&mut self.map)
     }
+}
+/// Copy a map over another one, if that has the same keys.
+fn over<V: Refill>(map: &mut BTreeMap<String, V>, from: &BTreeMap<String, V>) -> bool {
+    map.len() == from.len()
+        && map.iter_mut().zip(from).all(|((key, value), (k, v))| {
+            let same = key == k;
+            if same {
+                value.refill(v);
+            }
+            same
+        })
 }
 impl<V> From<BTreeMap<String, V>> for Shared<V> {
     fn from(map: BTreeMap<String, V>) -> Self {
-        Self(Arc::new(map))
+        Self { map: Arc::new(map), spare: Arc::default() }
     }
 }
 impl<V> FromIterator<(String, V)> for Shared<V> {
@@ -44,22 +93,22 @@ impl<V> FromIterator<(String, V)> for Shared<V> {
 }
 impl<V: PartialEq> PartialEq for Shared<V> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+        Arc::ptr_eq(&self.map, &other.map) || self.map == other.map
     }
 }
 impl<V: std::fmt::Debug> std::fmt::Debug for Shared<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.map.fmt(f)
     }
 }
 impl<'a, V> IntoIterator for &'a Shared<V> {
     type Item = (&'a String, &'a V);
     type IntoIter = btree_map::Iter<'a, String, V>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.map.iter()
     }
 }
-impl<'a, V: Clone> IntoIterator for &'a mut Shared<V> {
+impl<'a, V: Refill> IntoIterator for &'a mut Shared<V> {
     type Item = (&'a String, &'a mut V);
     type IntoIter = btree_map::IterMut<'a, String, V>;
     fn into_iter(self) -> Self::IntoIter {
@@ -68,7 +117,7 @@ impl<'a, V: Clone> IntoIterator for &'a mut Shared<V> {
 }
 impl<V: Serialize> Serialize for Shared<V> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(s)
+        self.map.serialize(s)
     }
 }
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Shared<V> {
@@ -136,5 +185,81 @@ impl<'a, V> Along<'a, V> {
     pub fn get(&mut self, key: &str) -> Option<&'a V> {
         while self.rest.next_if(|(k, _)| k.as_str() < key).is_some() {}
         self.rest.next_if(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Row {
+        name: String,
+        list: Vec<String>,
+        maybe: Option<String>,
+    }
+    crate::refill!(Row { name, list, maybe });
+    fn row(k: usize) -> Row {
+        let text = |n: usize| "x".repeat(n % 7);
+        Row { name: text(k), list: (0..k % 4).map(|n| text(n + k)).collect(), maybe: (k % 3 > 0).then(|| text(k * 5)) }
+    }
+    fn map(keys: std::ops::Range<usize>, seed: usize) -> BTreeMap<String, Row> {
+        keys.map(|k| (format!("{k:03}"), row(k * seed + seed))).collect()
+    }
+    fn place(map: &Shared<Row>) -> *const Row {
+        map.values().next().unwrap()
+    }
+
+    #[test]
+    fn a_refilled_value_equals_the_other_one() {
+        for a in 0..40 {
+            for b in 0..40 {
+                let mut value = row(a);
+                value.refill(&row(b));
+                assert_eq!(value, row(b));
+            }
+        }
+    }
+    #[test]
+    fn a_write_goes_into_the_map_that_nobody_has_any_more() {
+        let mut now: Shared<Row> = map(0..30, 1).into();
+        let mut places = std::collections::BTreeSet::new();
+        for tick in 0..20 {
+            let mut next = now.clone();
+            next.get_mut("007").unwrap().name = format!("tick {tick}");
+            assert_ne!(now["007"], next["007"]);
+            now = next;
+            places.insert(place(&now));
+        }
+        assert_eq!(places.len(), 2);
+    }
+    #[test]
+    fn a_map_that_somebody_holds_is_never_written_to() {
+        let mut now: Shared<Row> = map(0..30, 1).into();
+        let mut held = vec![];
+        for tick in 0..60 {
+            let mut next = now.clone();
+            next.get_mut("007").unwrap().name = format!("tick {tick}");
+            // Now and then the keys change, so the old map does not fit.
+            if tick % 7 == 3 {
+                next.insert(format!("9{tick}"), row(tick));
+            }
+            if tick % 11 == 5 {
+                next.remove("012");
+            }
+            if tick % 13 == 6 {
+                *next = map(0..30, tick);
+            }
+            if tick % 5 == 0 {
+                held.push((next.clone(), BTreeMap::clone(&next)));
+            }
+            now = next;
+            for (state, then) in &held {
+                assert_eq!(**state, *then);
+            }
+            if tick % 17 == 16 {
+                held.remove(1);
+            }
+        }
     }
 }

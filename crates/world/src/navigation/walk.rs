@@ -487,6 +487,8 @@ pub struct Check {
     pub from_index: usize,
 }
 
+crate::refill!(Goal { profile, to, speed, acceptance, cell, avoid, priority, look_ahead, partial, budget, to_level, exit });
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Goal {

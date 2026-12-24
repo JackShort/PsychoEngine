@@ -15,7 +15,7 @@ use world::navigation::walk::{
 use world::physics::{CharacterMove, GROUND_ID, Hit, PhysicsQuery, QueryFilter, QueryIndex};
 use world::plugin::{PluginRegistry, services::WaterField};
 use world::typed_json::{TypedJson, to_typed_json};
-use world::{BodyKind, Landform, Lent, Physics, Project, Result, Shape, Terrain, Water, valid_id};
+use world::{BodyKind, Landform, Lent, Physics, Project, Result, Shape, Shared, Terrain, Water, valid_id};
 
 pub use world::navigation::walk::{
     Action, Avoidance, Cell, Check, Config, Frame, Goal, Kind, Link, MAX_EXPANSIONS, Mark, Medium,
