@@ -7,7 +7,7 @@ async function loadPlayerBindings(override=null){
 }
 
 const MEDIA_PATTERN=/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/
-const ASSET_PATTERN=/^(world\.json|orders\.psbc|player_bg\.wasm)$/
+const ASSET_PATTERN=/^(world\.json|orders\.psbc|navigation\.tiles|player_bg\.wasm)$/
 const INVITATION_PATTERN=/^(?:peer|spec)_[a-f0-9]{32}$/
 
 export class ReliableTransport{
@@ -1505,6 +1505,11 @@ export class NetworkPeer{
       }
     }
     const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchAsset('orders.psbc')])
+    const scene=JSON.parse(world)
+    // The finished path tiles of a streamed world. Without them it bakes its own, which only
+    // takes longer, so a build that has none is as good.
+    const tiles=scene.game?.play?.levels?.cells?.stream?.budget?.navigationCacheKib>0
+      ?fetchAsset('navigation.tiles').catch(()=>null):null
     const bindings=await loadPlayerBindings(options?.player??null)
     const init=bindings.default
     const Game=bindings.Game
@@ -1521,9 +1526,11 @@ export class NetworkPeer{
     const isProjected=initial.mode==='projected'||initial.handshake?.mode==='projected'
     peer.mode=isProjected?'projected':'lockstep'
     peer.#binaryDelta=options?.binaryDelta!==undefined?Boolean(options.binaryDelta):isProjected
-    peer.#verified=new Game(world,code)
-    peer.game=new Game(world,code)
-    peer.#scene=JSON.parse(world)
+    const walk=await tiles
+    const open=()=>walk?Game.with_navigation(world,code,walk):new Game(world,code)
+    peer.#verified=open()
+    peer.game=open()
+    peer.#scene=scene
     peer.#controllers=Boolean(peer.#scene.game?.play)
     peer.handshake=initial.handshake
     peer.role=initial.role||(initial.seat==null?'spectator':'player')
