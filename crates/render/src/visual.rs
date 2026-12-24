@@ -3267,36 +3267,10 @@ impl Planner {
                 self.marks.push(mark);
             }
         }
-        // Prioritize nearby occluders and emitters under pressure. Preserve
-        // source order within the selected set so probe invalidation is stable.
-        if self.proxies.len() > proxy_limit {
-            self.stats.omitted_proxies = self.proxies.len() - proxy_limit;
-            let mut rank = self
-                .proxies
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let lo = Vec3::from_slice(&p.min);
-                    let hi = Vec3::from_slice(&p.max);
-                    // Covered proxies keep their glow as -1 - glow.
-                    let power = 1. + p.max[3].max(-1. - p.max[3]).min(100.);
-                    (
-                        i,
-                        power * (hi - lo).length_squared()
-                            / (sight.distance_squared((lo + hi) * 0.5) + 1.),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let (kept, _, _) = rank.select_nth_unstable_by(proxy_limit, |a, b| {
-                b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
-            });
-            kept.sort_unstable_by_key(|v| v.0);
-            self.planes.retain(kept);
-            for (dst, &(src, _)) in kept.iter().enumerate() {
-                self.proxies[dst] = self.proxies[src];
-            }
-            self.proxies.truncate(proxy_limit);
-        }
+        // The light picks from all of them: see `Chosen` in lighting.rs. Cut short
+        // here, the list would differ with every step of the camera, and light
+        // probes would start over for boxes that never moved.
+        self.stats.omitted_proxies = self.proxies.len().saturating_sub(proxy_limit);
         self.opaque.compile(&self.objects, &mut self.instances, false);
         self.opaque.join_cuts(&mut self.custom_cuts);
         self.transparent.compile(&self.objects, &mut self.instances, true);

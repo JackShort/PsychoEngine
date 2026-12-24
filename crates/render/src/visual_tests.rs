@@ -355,7 +355,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
 }
 
 #[test]
-fn translucency_sorts_back_to_front_and_proxy_overflow_prioritizes_emission() {
+fn translucency_sorts_back_to_front_and_all_light_boxes_are_handed_on() {
     let p = project(
         json!([{"id":"test","name":"test","components":{"Visual":{"parts":[
             {"kind":"box","opacity":0.72,"translation":[0,0,3],"castsShadow":false},
@@ -382,9 +382,9 @@ fn translucency_sorts_back_to_front_and_proxy_overflow_prioritizes_emission() {
         [-2., 1., 3.]
     );
     assert_eq!(plan.stats.shadow, 2);
-    assert_eq!(plan.proxies.len(), 1);
+    // The light has room for one of them. It gets both and picks by itself.
     assert_eq!(plan.stats.omitted_proxies, 1);
-    assert_eq!(plan.proxies[0].max[3], 80.);
+    assert_eq!(plan.proxies.iter().map(|b| b.max[3]).collect::<Vec<_>>(), [0., 80.]);
 }
 
 #[test]

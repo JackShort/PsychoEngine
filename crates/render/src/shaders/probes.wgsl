@@ -237,7 +237,7 @@ const PROBE_LANES=16u;
 const OBJECT_REACH=80.;
 // How far a downward ray looks for the ground.
 const GROUND_REACH=400.;
-struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32}
+struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32,top:vec3f,way:vec3f}
 var<workgroup> probe_sums:array<ProbeSum,64>;
 // Per probe of the group: where its rays start, and how many it traces
 // this frame or none.
@@ -310,6 +310,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        let w=probe_weights(ray);
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=sq(depth)*w[0];sum.sv+=sq(depth)*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
+       if luma(c)>luma(sum.top){sum.top=c;sum.way=ray;}
     }
     probe_sums[local]=sum;
     workgroupBarrier();
@@ -319,6 +320,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
         let s=probe_sums[local+k];
         all.color+=s.color;all.xx+=s.xx;all.yy+=s.yy;all.zz+=s.zz;
         all.mu+=s.mu;all.mv+=s.mv;all.su+=s.su;all.sv+=s.sv;all.enclosed+=s.enclosed;
+        if luma(s.top)>luma(all.top){all.top=s.top;all.way=s.way;}
     }
     var a=vec3f(.00001);var b=a;
     for(var j=0u;j<total;j++){
@@ -332,6 +334,15 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let held=f32((entry>>18u)&63u);
     let can_reuse=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
     let blend=select(1.,select(select(4./(held+4.),.157,held==62.),.542,held==63.),can_reuse);
+    // One ray in a few dozen that meets the wall behind a lamp would light a whole
+    // street until the mean has grown. It counts for no more than the other rays
+    // together at first, and in full once the probe holds enough samples to place it.
+    let most=luma(all.top);
+    let others=max(0.,luma(all.color)-most);
+    let known=select(0.,held,can_reuse);
+    let over=select(0.,1.-min(1.,others*(1.+known*known*.06)/max(1e-6,most)),known<48.);
+    all.color-=all.top*over;
+    all.xx-=all.top*(all.way.x*over);all.yy-=all.top*(all.way.y*over);all.zz-=all.top*(all.way.z*over);
     let rad_n=vec4f(all.color*inv,all.zz.r*(1.83*inv));
     let x_n=vec4f(all.xx*(1.83*inv),all.zz.g*(1.83*inv));
     let y_n=vec4f(all.yy*(1.83*inv),all.zz.b*(1.83*inv));

@@ -372,6 +372,15 @@ fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
     let weight=tap_weight(biased,n,probe,spatial);
     return vec4f(grid_dir(probe,n)*weight,weight);
 }
+// The share of the last gather's probes that hold light at all. One that has just
+// entered its grid, or that lies inside something solid, holds none.
+var<private> grid_held:f32=0.;
+// How much of a level's answer counts. A point that none of its probes sees is
+// dark. Where they hold no light, that is not known, so the next level answers.
+fn grid_trust(weight:f32,level:u32)->f32{
+   let sees=sat(weight*1000.);
+   return select(max(sees,grid_held),sees,level==1u);
+}
 // The eight probes around a point: slots of the lower and the upper corner,
 // and the place between them.
 struct GridCorners{lo:vec3u,hi:vec3u,w:vec3f}
@@ -387,6 +396,7 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
    let biased=p+n*min(.179,.118*v.spacing.x);
    let c=grid_corners(biased,v);
    var total=vec4f(0.);
+   grid_held=0.;
    // Each X pair shares row and plane weights. Read each probe at its
    // tap so both records need not stay live at the same time.
    for(var j=0u;j<4u;j++){
@@ -394,8 +404,12 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
       let t=select(1.-c.w.yz,c.w.yz,k);
       let spatial=t.x*t.y;
-      total+=irradiance_tap(biased,n,field[grid_at(v,vec3u(c.lo.x,slot))],spatial*(1.-c.w.x));
-      total+=irradiance_tap(biased,n,field[grid_at(v,vec3u(c.hi.x,slot))],spatial*c.w.x);
+      let a=field[grid_at(v,vec3u(c.lo.x,slot))];
+      total+=irradiance_tap(biased,n,a,spatial*(1.-c.w.x));
+      grid_held+=spatial*(1.-c.w.x)*probe_valid(a);
+      let b=field[grid_at(v,vec3u(c.hi.x,slot))];
+      total+=irradiance_tap(biased,n,b,spatial*c.w.x);
+      grid_held+=spatial*c.w.x*probe_valid(b);
    }
    return vec4f(total.xyz/max(.0001,total.w),total.w);
 }
@@ -411,6 +425,7 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    let c=grid_corners(biased,v);
    var along_n=vec4f(0.);
    var along_r=vec3f(0.);
+   grid_held=0.;
    for(var j=0u;j<4u;j++){
       let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
       let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
@@ -420,10 +435,12 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
       let wa=tap_weight(biased,n,a,spatial*(1.-c.w.x));
       along_n+=vec4f(grid_dir(a,n)*wa,wa);
       along_r+=grid_dir(a,r)*wa;
+      grid_held+=spatial*(1.-c.w.x)*probe_valid(a);
       let b=field[grid_at(v,vec3u(c.hi.x,slot))];
       let wb=tap_weight(biased,n,b,spatial*c.w.x);
       along_n+=vec4f(grid_dir(b,n)*wb,wb);
       along_r+=grid_dir(b,r)*wb;
+      grid_held+=spatial*c.w.x*probe_valid(b);
    }
    let inv=1./max(.0001,along_n.w);
    return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
@@ -475,7 +492,7 @@ fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
             let more=1.+rest*keep/max(.001,1.-rest);
             sum.n*=more;sum.r*=more;rest*=1.-keep;
         }
-        let t=rest*share*select(1.,sat(g.weight*1000.),level==1u);
+        let t=rest*share*grid_trust(g.weight,level);
         seen+=t*sat(g.weight*1000.);
         sum.n+=g.n*t;sum.r+=g.r*t;sum.weight=max(sum.weight,g.weight);
         rest-=t;
@@ -497,7 +514,7 @@ fn indirect(p:vec3f,n:vec3f)->vec3f{
             let keep=wide_hidden(seen,g.w);
             sum*=1.+rest*keep/max(.001,1.-rest);rest*=1.-keep;
         }
-        let t=rest*share*select(1.,sat(g.w*1000.),level==1u);
+        let t=rest*share*grid_trust(g.w,level);
         seen+=t*sat(g.w*1000.);
         sum+=g.xyz*t;
         rest-=t;

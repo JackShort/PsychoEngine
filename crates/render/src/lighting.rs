@@ -436,6 +436,60 @@ fn prioritize_proxies(proxies:&[BoxProxy],focus:Vec3,limit:usize)->Vec<usize>{
     out.sort_unstable();
     out
 }
+/// The moving boxes that are traced, when there are more of them than rows.
+#[derive(Default)]
+struct Chosen{
+    all:bool,
+    kept:Vec<usize>,
+    /// Place of each box among the traced ones now and in the frame before,
+    /// `NONE` for one left out. Empty if all of them are in.
+    place:Vec<u32>,before:Vec<u32>,
+    focus:Vec3,limit:usize,
+}
+impl Chosen{
+    const NONE:u32=u32::MAX;
+    /// Metres that the focus moves before the boxes are ranked again. The rows are
+    /// for thousands of boxes, so the ones that would change places are far or tiny.
+    const STEP:f32=4.;
+    fn follow(&mut self,list:&[BoxProxy],focus:Vec3,limit:usize){
+        self.all=list.len()<=limit;
+        if self.all{self.kept.clear();self.place.clear();return}
+        if self.place.len()==list.len()&&self.limit==limit&&self.focus.distance(focus)<=Self::STEP{return}
+        self.kept=prioritize_proxies(list,focus,limit);
+        self.place.clear();self.place.resize(list.len(),Self::NONE);
+        for (to,from) in self.kept.iter().enumerate(){self.place[*from]=to as u32}
+        (self.focus,self.limit)=(focus,limit);
+    }
+    fn pick(&self,list:&[BoxProxy])->Vec<BoxProxy>{
+        if self.all{list.to_vec()}else{self.kept.iter().map(|i|list[*i]).collect()}
+    }
+    fn at(place:&[u32],i:usize)->Option<usize>{
+        if place.is_empty(){Some(i)}else{place.get(i).filter(|v|**v!=Self::NONE).map(|v|*v as usize)}
+    }
+    fn place(&self,i:usize)->Option<usize>{Self::at(&self.place,i)}
+    /// Its place in the frame before and in this one, if it is traced in both.
+    fn both(&self,i:usize)->Option<(usize,usize)>{Self::at(&self.before,i).zip(self.place(i))}
+    fn any(&self,i:usize)->bool{self.place(i).is_some()||Self::at(&self.before,i).is_some()}
+    /// The end of a frame.
+    fn keep(&mut self){self.before.clone_from(&self.place)}
+}
+/// The boxes that only one of two lists has. Things that come and go at several
+/// places of a list leave everything between them as it was.
+fn came_or_went(old:&[BoxProxy],now:&[BoxProxy])->Vec<BoxProxy>{
+    if old.is_empty()||now.is_empty(){return [old,now].concat()}
+    let key=|b:&BoxProxy|bytemuck::cast::<BoxProxy,[u32;12]>(*b);
+    let mut left=std::collections::HashMap::<_,isize>::with_capacity(old.len());
+    for b in old{*left.entry(key(b)).or_default()+=1}
+    let mut out=vec![];
+    for b in now{
+        match left.get_mut(&key(b)){Some(n) if *n>0=>*n-=1,_=>out.push(*b)}
+    }
+    for b in old{
+        let n=left.get_mut(&key(b)).unwrap();
+        if *n>0{*n-=1;out.push(*b)}
+    }
+    out
+}
 /// Maximum traced triangle/instance rows admitted into the occluder buffer.
 pub const TRACED_ROW_BUDGET:usize=crate::traced::VISUAL_ROWS+crate::traced::SCENERY_ROWS;
 /// Uses of the traced geometry in `Frame::mesh`.
@@ -493,7 +547,7 @@ pub struct Transport{
  /// Frames since anything woke a probe, which decides when reflections rest.
  quiet:u32,
  /// Frames left of the extra rays around a lamp that went out.
- glow:u32,seen:Vec<BoxProxy>,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
+ glow:u32,seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
@@ -586,7 +640,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -733,46 +787,32 @@ impl Transport{
     f.domain=vec4(tile_origin[0],tile_origin[1],self.relief.near[0],self.relief.near[1]);
     f.terrain_wide=vec4(self.relief.wide[0],self.relief.wide[1],relief::WIDE_STEP,0.);
     self.place(f,probes_at);
-    let mut statics_rebuilt=false;
+    // The nearest boxes in place of ones that are far for their size. Both are too
+    // small to see in the light, so the probes keep what they hold.
     if !self.statics_all.is_empty()&&self.statics_focus.distance(focus)>8.{
         let kept=prioritize_proxies(&self.statics_all,focus,MAX_STATIC_PROXIES);
         let mut subset:Vec<BoxProxy>=kept.into_iter().map(|i|self.statics_all[i]).collect();
         self.statics.clear();
         flatten(&mut self.statics,&mut subset,0);
         self.statics_focus=focus;
-        statics_rebuilt=true;
     }
-    let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
-    dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
+    let mut raw=Vec::with_capacity(actors.len()+extra.len());
+    raw.extend_from_slice(actors);raw.extend_from_slice(extra);
     // Prioritize dynamic proxies by camera solid angle if static + dynamic ever
     // exceeds the rigid-proxy partition so traced rows at TRACE_BASE can never be overwritten.
     let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
+    self.chosen.follow(&raw,focus,max_dynamic);
+    let mut dynamic=self.chosen.pick(&raw);
     let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
-    let (plane_offset,plane_slice):(usize,&[(usize,BoxProxy)])=if dynamic.len()>max_dynamic{
-        let kept=prioritize_proxies(&dynamic,focus,max_dynamic);
-        let mut remap=vec![usize::MAX;dynamic.len()];
-        let mut filtered=Vec::with_capacity(kept.len());
-        for (new_idx,&old_idx) in kept.iter().enumerate(){
-            remap[old_idx]=new_idx;
-            filtered.push(dynamic[old_idx]);
-        }
-        remapped_planes.extend(planes.iter().filter_map(|&(idx,row)|{
-            let old=offset.checked_add(idx)?;
-            let &new_idx=remap.get(old)?;
-            (new_idx!=usize::MAX).then_some((new_idx,row))
-        }));
-        dynamic=filtered;
+    let (plane_offset,plane_slice):(usize,&[(usize,BoxProxy)])=if self.chosen.all{(offset,planes)}else{
+        remapped_planes.extend(planes.iter().filter_map(|&(idx,row)|Some((self.chosen.place(offset.checked_add(idx)?)?,row))));
         (0,&remapped_planes)
-    }else{
-        (offset,planes)
     };
-    // `prepare` below replaces the tags.
-    let raw=dynamic.clone();
     // Switching the trace changes what every probe sees.
     let trace=traced&&self.traced.tree>0;
     // Taken whatever else changed, or the next frame refreshes every probe again.
     let dirty=std::mem::take(&mut self.traced.dirty);
-    let changed=invalidate||trace!=self.traced.active||dirty||statics_rebuilt;
+    let changed=invalidate||trace!=self.traced.active||dirty;
     self.traced.active=trace;
     f.mesh[0]=rigid::ROWS as u32;
     f.mesh[1]=if trace{self.traced.tree}else{0};
@@ -785,6 +825,7 @@ impl Transport{
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed);
     self.last.clone_from(&dynamic);
+    self.chosen.keep();
     if self.rigid.rows.len() >= 16 {
         flatten_impl::<true>(&mut self.nodes,&mut dynamic,self.rigid.rows.len());
     }else{
@@ -966,9 +1007,14 @@ impl Transport{
         let (a,b)=(&self.seen[k],&raw[i]);
         let far=|x:&[f32;4],y:&[f32;4]|Vec3::from_slice(x).distance_squared(Vec3::from_slice(y))>=0.00036;
         // A plane that turned keeps its box. Its rows compare with last frame's.
-        let turned=old==now&&self.last.len()==now&&self.rigid.changed(&self.last[i],&dynamic[i]);
+        let turned=old==now&&match self.chosen.both(i){
+            Some((was,is))=>self.last.get(was).is_some_and(|v|self.rigid.changed(v,&dynamic[is])),
+            None=>false,
+        };
         if far(&a.min,&b.min)||far(&a.max,&b.max)||a.albedo!=b.albedo||a.max[3]!=b.max[3]||turned{
             let ([lo,hi],[to_lo,to_hi])=(ends(a),ends(b));
+            // Nothing is traced against a box that was left out, wherever it goes.
+            if !self.chosen.any(i){moved.push((k,i));continue}
             // A short way counts as one box around both places.
             if (lo-to_lo).abs().max((hi-to_hi).abs()).max_element()<1.{
                 passing.push([lo.min(to_lo),hi.max(to_hi)]);steps.push(i);
@@ -977,16 +1023,15 @@ impl Transport{
             moved.push((k,i));
         }
     }
-    let gone=&self.seen[head..old-tail];
-    let come=&raw[head..now-tail];
-    boxes.extend(gone.iter().chain(come).map(ends));
+    let replaced=came_or_went(&self.seen[head..old-tail],&raw[head..now-tail]);
+    boxes.extend(replaced.iter().map(ends));
     let stopped=self.going.step(&steps,|k|{
         let i=if k<head{k}else if k>=old-tail{(k as isize+offset)as usize}else{return None};
         (steps.binary_search(&i).is_ok()||moved.binary_search_by_key(&i,|m|m.1).is_err()).then_some(i)
     });
     boxes.extend(stopped.iter().map(|i|ends(&raw[*i])));
     if !changed{
-        if gone.len()+come.len()>CROWD{self.field.wake_all(field::CHANGED)}
+        if replaced.len()>CROWD{self.field.wake_all(field::CHANGED)}
         else{
             wake_boxes(&mut self.field,&boxes,PLACED,sun,floor);
             wake_boxes(&mut self.field,&passing,MOVING,sun,floor);
@@ -1166,6 +1211,44 @@ impl Transport{
     field.follow(Vec3::ZERO);
     wake_lamps(&mut field,&changed);
     assert!(field.awake()>50&&field.awake()<field.count()/3,"{}",field.awake());
+ }
+ #[test]fn boxes_that_are_left_out_change_no_light(){
+    // A street of small things, more than the rows can hold.
+    let all=(0..600).map(|i|{let p=vec3(i as f32*0.5,0.,0.);BoxProxy::bounds(p,p+Vec3::splat(0.4),Vec3::ONE,i+1,0.)}).collect::<Vec<_>>();
+    let mut chosen=Chosen::default();
+    chosen.follow(&all,Vec3::ZERO,200);chosen.keep();
+    assert_eq!(chosen.pick(&all).len(),200);
+    assert_eq!((chosen.both(3),chosen.any(599)),(Some((3,3)),false));
+    // A short way keeps the choice, and a longer one takes the boxes that are near now.
+    let before=chosen.kept.clone();
+    chosen.follow(&all,vec3(3.,0.,0.),200);
+    assert_eq!(chosen.kept,before);
+    chosen.follow(&all,vec3(75.,0.,0.),200);
+    let (was,is)=chosen.both(150).unwrap();
+    assert!(is<was&&chosen.pick(&all)[is].min==all[150].min);
+    assert!(chosen.any(0)&&chosen.place(0).is_none()&&chosen.both(0).is_none());
+    // All of them fit again.
+    chosen.keep();chosen.follow(&all,Vec3::ZERO,600);
+    assert!(chosen.all&&chosen.pick(&all).len()==600&&chosen.place(599)==Some(599));
+ }
+ #[test]fn a_glowing_box_is_chosen_before_a_dark_one(){
+    // Of the same size, and the dark one is nearer.
+    let at=|x:f32,power:f32|BoxProxy::bounds(vec3(x,0.,0.),vec3(x+1.,1.,1.),Vec3::ONE,1,power);
+    let mut covered=at(9.,80.);
+    covered.max[3]=-1.-covered.max[3];
+    for bright in [at(9.,80.),covered]{assert_eq!(prioritize_proxies(&[at(6.,0.),bright],Vec3::ZERO,1),[1])}
+    assert_eq!(prioritize_proxies(&[at(6.,0.),at(9.,0.)],Vec3::ZERO,1),[0]);
+ }
+ #[test]fn boxes_between_two_that_come_or_go_stay(){
+    let all=(0..400).map(|i|BoxProxy::bounds(Vec3::splat(i as f32),Vec3::splat(i as f32+1.),Vec3::ONE,i+1,0.)).collect::<Vec<_>>();
+    // One goes at the front and another comes at the end.
+    let gone=came_or_went(&all[..399],&all[1..]);
+    assert_eq!(gone.iter().map(|b|b.min[0]).collect::<Vec<_>>(),[399.,0.]);
+    // Two of a kind count twice.
+    let twice=[all[0],all[0]];
+    assert_eq!(came_or_went(&twice,&all[..1]).len(),1);
+    assert_eq!(came_or_went(&all[..1],&twice).len(),1);
+    assert!(came_or_went(&all,&all).is_empty());
  }
  #[test]fn foliage_keeps_opacity_and_emission(){
     let mut leaf=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::ONE,8,0.37);

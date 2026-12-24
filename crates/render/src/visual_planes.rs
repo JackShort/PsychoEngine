@@ -56,22 +56,6 @@ impl Rigid {
             albedo: rows[2],
         })
     }
-
-    /// Pressure selection preserves source order. Discard removed leaves
-    /// and translate surviving source indices into their final slots.
-    pub fn retain(&mut self, kept: &[(usize, f32)]) {
-        let mut next = 0;
-        self.0.retain_mut(|(src, _)| {
-            while next < kept.len() && kept[next].0 < *src {
-                next += 1
-            }
-            if next == kept.len() || kept[next].0 != *src {
-                return false;
-            }
-            *src = next;
-            true
-        });
-    }
 }
 
 #[cfg(test)]
@@ -132,24 +116,5 @@ mod tests {
                 }
             }
         }
-    }
-    #[test]
-    fn selected_planes_survive_stable_pressure_selection_with_correct_indices() {
-        let mut set = Rigid::default();
-        let b = Bounds {
-            lo: Vec3::ZERO,
-            hi: Vec3::ONE,
-        };
-        for i in 0..10 {
-            let planes = Rigid::planes(b, Mat4::from_scale(vec3(1. + i as f32, 1., 1.)), &mut BoxProxy::default());
-            set.0.extend(planes.map(|p| (i, p)));
-        }
-        set.retain(&[(0, 0.), (2, 0.), (3, 0.), (8, 0.)]);
-        let got = set
-            .0
-            .iter()
-            .map(|(idx, shape)| (*idx, shape.min[3]))
-            .collect::<Vec<_>>();
-        assert_eq!(got, vec![(1, 1.5), (2, 2.), (3, 4.5)]);
     }
 }

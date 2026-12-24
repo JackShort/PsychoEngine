@@ -14,7 +14,7 @@ Three grids share one buffer. All of them follow the focus, the point the camera
 | Compact: probes | 16 × 8 × 16 | 18 × 10 × 18 | 18 × 8 × 18 |
 | Compact: spacing across, up | 1.65 m, 1.36 m | 6.6 m, 2.63 m | 27 m, 11 m |
 
-A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. The fine one still reaches 3 m below it, into a room under a hole in the ground.
+A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. A coarse or wide probe that holds no light yet says nothing about a point, and the next grid answers in its place. Only one that holds light and does not see the point keeps it dark. The fine one still reaches 3 m below it, into a room under a hole in the ground.
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
@@ -36,7 +36,13 @@ Large objects wake a wide area. When more than eight such areas come up in one g
 
 ### The most rays in a frame
 
-A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever changes. That is what the earlier grids traced in every frame. When more probes are due, they queue. The nearest go first, counted in cells of their own grid, and every frame of waiting moves a probe one cell ahead. So a change arrives a few frames later in place of a longer frame, and no probe waits for ever. Rays beyond the usual number, for new probes and those near lamps, come out of what is left.
+A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever changes. That is what the earlier grids traced in every frame. When more probes are due, they queue. Those that have just entered a grid go first, since they hold no light at all. Then the nearest go first, counted in cells of their own grid, and every frame of waiting moves a probe one cell ahead. So a change arrives a few frames later in place of a longer frame, and no probe waits for ever. Rays beyond the usual number, for new probes and those near lamps, come out of what is left.
+
+A new probe has few rays, and one of them can meet the wall right behind a lamp. While the probe holds few samples, its brightest ray counts for no more than the others together, with more allowed for each sample. Otherwise a whole house front would flash yellow until the mean has settled.
+
+### Scenes with more boxes than rows
+
+Rays test at most 40,960 boxes of models that can move. A scene with more, such as a city, traces the ones that look largest from the focus, with more weight for those that glow. They are chosen again when the focus has gone 4 m. A box that is taken in or left out for that wakes no probe: it is small or far, and nothing in the scene has changed.
 
 After a cut every probe is new. One in eight of the coarse and the wide grid goes first, so that every place has some light almost at once: in the first frame on Standard, in the second on Compact. All probes have light after 17 frames. Until then a probe without light counts as missing, and its neighbours or the next grid answer.
 

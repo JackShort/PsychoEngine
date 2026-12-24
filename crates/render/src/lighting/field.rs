@@ -151,7 +151,10 @@ const EMPTY: u32 = 3;
 /// Marks one probe in eight, on every other cell along each axis.
 const EIGHTH: u8 = 128;
 /// Steps of the order in which due probes get their rays.
-const QUEUE: usize = 320;
+const QUEUE: usize = 380;
+/// Cells by which a probe that has just entered goes ahead of one that holds light.
+/// It enters at the edge of its grid, where it would otherwise come last.
+const ENTERED: usize = 48;
 /// Values past any sample count, for the fixed shares a film blends with.
 const FILM: u32 = 62;
 const FILM_CHANGED: u32 = 63;
@@ -457,7 +460,8 @@ impl Field {
                 usize::from(k == 0)
             } else {
                 let settled = usize::from(n >= URGENT) * 6 + usize::from(n >= rest[k]) * 6;
-                258 + usize::from(cells & !EIGHTH) + settled - usize::from(self.waited[i])
+                let entered = usize::from(n == 0) * ENTERED;
+                258 + ENTERED + usize::from(cells & !EIGHTH) + settled - entered - usize::from(self.waited[i])
             };
             ends[key] += 1;
             self.keys.push(key as u16);
@@ -717,6 +721,20 @@ mod tests {
             // The probes around the focus have the new light after half a
             // second, those they see after a second, and then all of them.
             assert!(keeps[0][0] < 0.13 && keeps[1][1] < 0.08 && keeps[2][2] < 0.08, "{compact} {keeps:?}");
+        }
+    }
+    #[test]
+    fn a_probe_that_enters_gets_its_rays_before_the_others() {
+        // The grids move on while everything around them changes, so that far
+        // more probes are due than a frame has rays for.
+        let mut f = Field::new(false);
+        run(&mut f, Vec3::ZERO, 0..60);
+        for i in 0..40 {
+            f.follow(vec3(i as f32 * 2.5, 0., 0.));
+            f.wake_all(CHANGED);
+            f.schedule(60 + i, 12, false, &[]);
+            assert!(f.list.iter().all(|e| e >> 16 & 3 != EMPTY), "frame {i}");
+            assert_eq!(f.samples.iter().filter(|n| **n == 0).count(), 0, "frame {i}");
         }
     }
     #[test]
