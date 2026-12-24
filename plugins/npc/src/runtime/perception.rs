@@ -421,18 +421,6 @@ fn exposure_with(
     ))
 }
 
-fn exposure(
-    s: &Scope<'_>,
-    id: &str,
-    sample: DVec3,
-    rays: &mut Rays<'_>,
-    stats: &mut Stats,
-) -> Result<f32> {
-    let (level, light_rays) = exposure_with(s, id, sample, &mut |line| rays.first(line))?;
-    stats.light_rays += light_rays;
-    Ok(level)
-}
-
 struct Candidate<'a> {
     id: &'a str,
     generation: u32,
@@ -452,215 +440,92 @@ fn trim_sounds(list: &mut Vec<Heard>, capacity: usize, dropped: &mut u32) {
     *dropped += list.len().saturating_sub(capacity) as u32;
     list.truncate(capacity);
 }
-struct Senses<'a, 'b> {
-    scope: &'b Scope<'a>,
-    rays: Rays<'a>,
-    lights: Map<String, f32>,
-    stats: &'b mut Stats,
-    tick: u32,
+/// One actor that somebody looks for, as it is in this tick.
+struct Mark<'a> {
+    id: &'a str,
+    pose: &'a Presentation,
+    generation: u32,
+    shown: bool,
+    sample: DVec3,
 }
-impl Senses<'_, '_> {
-    fn agent(&mut self, p: &Profile, a: &config::Assignment, state: &mut AgentState) -> Result<()> {
-        let scope = self.scope;
-        let view = &mut state.view;
-        if view.decide {
-            view.heard.clear()
-        }
-        let Some(owner) = scope.pose(&a.id) else {
-            view.sense = false;
-            view.decide = false;
-            view.sense_tick = None;
-            view.visible.clear();
-            view.proximity.clear();
-            view.heard.clear();
-            state.probes.clear();
-            state.pending.clear();
-            return Ok(());
+/// All of them, looked up once for all agents, and a grid over where they are seen.
+struct Marks<'a> {
+    /// In the order of [`NpcPlan::watched`](config::NpcPlan). None is inactive.
+    rows: Vec<Option<Mark<'a>>>,
+    cell: f64,
+    /// By cell, then by row.
+    cells: Vec<([i64; 2], u32)>,
+    /// The furthest that a sample is from the place of its actor.
+    apart: f64,
+}
+/// The fewest targets worth finding by the grid.
+const FEW: usize = 16;
+
+impl<'a> Marks<'a> {
+    fn new(scope: &Scope<'a>, reach: f64) -> Result<Self> {
+        let plan: &'a NpcPlan = scope.plan;
+        let rows = world::parallel::par_try_map_indexed(&plan.watched, 256, |row, id| {
+            let Some(pose) = scope.pose(id) else {
+                return Ok::<_, String>(None);
+            };
+            let offset = scope.plan.config.targets.get(id).map_or([0.; 3], |t| t.offset);
+            Ok(Some(Mark {
+                id: &plan.watched[row],
+                pose,
+                generation: scope.generation(id).ok_or("Inactive observation target")?,
+                shown: pose.visible && pose.opacity > 0.,
+                sample: projected(scope, local(pose, offset)),
+            }))
+        })?;
+        let mut marks = Self {
+            rows,
+            // A few cells across what one agent reaches.
+            cell: (reach / 3.).max(1.),
+            cells: vec![],
+            apart: 0.,
         };
-        let due = |interval: u32| (self.tick - 1) % interval == a.phase % interval;
-        view.sense = due(p.sense_every);
-        view.decide = due(p.decide_every);
-        self.stats.scheduled += usize::from(view.decide);
-        if !view.sense {
-            return Ok(());
+        for (row, mark) in marks.rows.iter().enumerate() {
+            if let Some(m) = mark {
+                let place = projected(scope, vector(m.pose.translation));
+                marks.apart = marks.apart.max((m.sample - place).length());
+                marks.cells.push((marks.cell_of(m.sample), row as u32));
+            }
         }
-        self.stats.sensed += 1;
-        view.sense_tick = Some(self.tick);
-        self.stats.delivered += state.pending.len();
-        view.heard.append(&mut state.pending);
-        trim_sounds(&mut view.heard, p.max_signals, &mut state.dropped_sounds);
-        view.proximity.clear();
-        view.visible.clear();
-        state.probes.clear();
-        let mut log = |probe: Probe| {
-            if state.probes.len() < 64 {
-                state.probes.push(probe)
+        marks.cells.sort_unstable();
+        Ok(marks)
+    }
+    fn cell_of(&self, at: DVec3) -> [i64; 2] {
+        [at.x, at.z].map(|v| (v / self.cell).floor() as i64)
+    }
+    /// Rows that hold every sample within `reach` of `at`, unless they are more than `most`.
+    fn around(&self, at: DVec3, reach: f64, most: usize) -> Option<Vec<&[([i64; 2], u32)]>> {
+        // Distances are compared after rounding.
+        let reach = reach * 1.001 + 0.001;
+        let [x0, z0] = self.cell_of(at - DVec3::splat(reach));
+        let [x1, z1] = self.cell_of(at + DVec3::splat(reach));
+        let mut out = vec![];
+        let mut count = 0;
+        for x in x0..=x1 {
+            let first = self.cells.partition_point(|c| c.0 < [x, z0]);
+            let rest = &self.cells[first..];
+            let strip = &rest[..rest.partition_point(|c| c.0 <= [x, z1])];
+            count += strip.len();
+            if count > most {
+                return None;
             }
-        };
-        let eye = projected(scope, local(owner, p.eye));
-        let forward = if let Some(plane) = scope.game.physics.config().plane {
-            // A default -Z look direction is perpendicular to the side
-            // view. Use local +X until the author supplies a planar axis.
-            let facing = project_plane(plane, vector(p.forward))
-                .try_normalize()
-                .unwrap_or(DVec3::X);
-            project_plane(plane, rotation(owner) * facing)
-                .try_normalize()
-                .unwrap_or(DVec3::X)
-        } else {
-            rotation(owner) * vector(p.forward).normalize()
-        };
-        let min_cos = DVec2::from_angle(f64::from(p.fov).to_radians() * 0.5).x;
-        let mut candidates = vec![];
-        for id in a.targets.iter() {
-            if id == &a.id {
-                continue;
-            }
-            self.stats.targets += 1;
-            let Some(target) = scope.pose(id) else {
-                log(Probe {
-                    id: id.clone(),
-                    status: "inactive".into(),
-                    ..Default::default()
-                });
-                continue;
-            };
-            let generation = scope.generation(id).ok_or("Inactive observation target")?;
-            if p.proximity > 0. {
-                let d = projected(
-                    scope,
-                    vector(target.translation) - vector(owner.translation),
-                )
-                .length();
-                if d <= f64::from(p.proximity) {
-                    view.proximity.push(Near {
-                        id: id.clone(),
-                        generation,
-                        position: target.translation,
-                        distance: d as f32,
-                    })
-                }
-            }
-            if !target.visible || target.opacity <= 0. {
-                log(Probe {
-                    id: id.clone(),
-                    status: "hidden".into(),
-                    ..Default::default()
-                });
-                continue;
-            }
-            let offset = scope
-                .plan
-                .config
-                .targets
-                .get(id)
-                .map_or([0.; 3], |t| t.offset);
-            let sample = projected(scope, local(target, offset));
-            let delta = sample - eye;
-            let distance = delta.length();
-            if p.range <= 0. || distance > f64::from(p.range) {
-                log(Probe {
-                    id: id.clone(),
-                    status: "range".into(),
-                    distance: Some(distance as f32),
-                    ..Default::default()
-                });
-                continue;
-            }
-            let direction = delta.try_normalize().unwrap_or(forward);
-            let cos = direction.dot(forward).clamp(-1., 1.);
-            let angle = zero(
-                DVec2::new(cos, direction.cross(forward).length())
-                    .to_angle()
-                    .to_degrees() as f32,
-            );
-            if p.fov == 0. || cos + 1e-10 < min_cos {
-                log(Probe {
-                    id: id.clone(),
-                    status: "cone".into(),
-                    distance: Some(distance as f32),
-                    angle: Some(angle),
-                    ..Default::default()
-                });
-                continue;
-            }
-            candidates.push(Candidate {
-                id,
-                generation,
-                position: target.translation,
-                sample,
-                distance,
-                angle,
-            });
+            out.push(strip);
         }
-        candidates.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(b.id)));
-        view.proximity
-            .sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
-        view.proximity.truncate(p.max_signals);
-        for c in candidates {
-            let mut probe = Probe {
-                id: c.id.to_owned(),
-                distance: Some(c.distance as f32),
-                angle: Some(c.angle),
-                ..Default::default()
-            };
-            if view.visible.len() >= p.max_signals {
-                probe.status = "capacity".into();
-                log(probe);
-                continue;
-            }
-            if p.occlusion {
-                self.stats.sight_rays += 1;
-                let line = Line::for_actor(p, &a.id, Some(c.id), eye, c.sample);
-                if let Some(hit) = self.rays.first(line)? {
-                    probe.status = "occluded".into();
-                    probe.blocker = Some(hit);
-                    log(probe);
-                    continue;
-                }
-            }
-            let light = if let Some(&level) = self.lights.get(c.id) {
-                level
-            } else {
-                let level = exposure(scope, c.id, c.sample, &mut self.rays, self.stats)?;
-                self.lights.insert(c.id.to_owned(), level);
-                level
-            };
-            let light = if let Some(air) = &scope.plan.sight {
-                let weather = scope.game.weather.as_ref().unwrap_or(&scope.plan.weather);
-                let transmission =
-                    air.visibility_in(position(eye), position(c.sample), self.tick, weather, scope.field);
-                probe.transmittance = Some(transmission);
-                if transmission < 0.02 {
-                    probe.status = "atmosphere".into();
-                    log(probe);
-                    continue;
-                }
-                (light + 2.5 * weather.lightning) * transmission
-            } else {
-                light
-            };
-            probe.exposure = Some(light);
-            if light < p.min_exposure {
-                probe.status = "dark".into();
-                log(probe);
-                continue;
-            }
-            probe.status = "visible".into();
-            log(probe);
-            view.visible.push(Visible {
-                id: c.id.to_owned(),
-                generation: c.generation,
-                position: c.position,
-                sample: position(c.sample),
-                distance: c.distance as f32,
-                angle: c.angle,
-                exposure: light,
-            });
-        }
-        Ok(())
+        Some(out)
     }
 }
+
+/// Probes are kept up to a number. Those beyond it are not even made.
+fn log(probes: &mut Vec<Probe>, probe: impl FnOnce() -> Probe) {
+    if probes.len() < MAX_PROBES {
+        probes.push(probe())
+    }
+}
+const MAX_PROBES: usize = 64;
 
 /// Read-only sensing output for one due agent, committed in canonical order.
 struct AgentPercept<'a> {
@@ -674,9 +539,15 @@ struct AgentPercept<'a> {
     light_queries: Vec<(&'a str, usize)>,
 }
 
-fn sense_agent_readonly<'a>(
+/// How far from its eye an agent can notice anything.
+fn reach(scope: &Scope<'_>, p: &Profile, owner: &Presentation, eye: DVec3, apart: f64) -> f64 {
+    let near = (eye - projected(scope, vector(owner.translation))).length() + apart;
+    f64::from(p.range).max(f64::from(p.proximity) + near)
+}
+fn sense_agent<'a>(
     scope: &Scope<'a>,
-    index: Option<&QueryIndex<'a>>,
+    marks: &Marks<'a>,
+    index: &std::sync::OnceLock<QueryIndex<'a>>,
     tick: u32,
     p: &Profile,
     a: &'a config::Assignment,
@@ -686,14 +557,8 @@ fn sense_agent_readonly<'a>(
     let mut proximity = Vec::new();
     let mut visible = Vec::new();
     let mut probes = Vec::new();
-    let mut targets = 0usize;
     let mut sight_rays = 0usize;
     let mut light_queries: Vec<(&'a str, usize)> = Vec::new();
-    let mut log = |probe: Probe| {
-        if probes.len() < 64 {
-            probes.push(probe);
-        }
-    };
     let eye = projected(scope, local(owner, p.eye));
     let forward = if let Some(plane) = scope.game.physics.config().plane {
         let facing = project_plane(plane, vector(p.forward))
@@ -707,60 +572,41 @@ fn sense_agent_readonly<'a>(
     };
     let min_cos = DVec2::from_angle(f64::from(p.fov).to_radians() * 0.5).x;
     let mut candidates = vec![];
-    for id in a.targets.iter() {
-        if id == &a.id {
-            continue;
+    let me = scope.plan.watched.binary_search(&a.id).map_or(u32::MAX, |row| row as u32);
+    let targets = a.targets.len() - usize::from(a.targets.binary_search(&me).is_ok());
+    let mut look = |row: u32, probes: &mut Vec<Probe>| {
+        if row == me {
+            return;
         }
-        targets += 1;
-        let Some(target) = scope.pose(id) else {
-            log(Probe {
-                id: id.clone(),
-                status: "inactive".into(),
-                ..Default::default()
-            });
-            continue;
+        let named = |status: &str, distance: Option<f64>, angle: Option<f32>| Probe {
+            id: scope.plan.watched[row as usize].clone(),
+            status: status.into(),
+            distance: distance.map(|v| v as f32),
+            angle,
+            ..Default::default()
         };
-        let generation = scope.generation(id).ok_or("Inactive observation target")?;
+        let Some(target) = &marks.rows[row as usize] else {
+            return log(probes, || named("inactive", None, None));
+        };
+        let position = target.pose.translation;
         if p.proximity > 0. {
-            let d = projected(
-                scope,
-                vector(target.translation) - vector(owner.translation),
-            )
-            .length();
+            let d = projected(scope, vector(position) - vector(owner.translation)).length();
             if d <= f64::from(p.proximity) {
                 proximity.push(Near {
-                    id: id.clone(),
-                    generation,
-                    position: target.translation,
+                    id: target.id.to_owned(),
+                    generation: target.generation,
+                    position,
                     distance: d as f32,
                 });
             }
         }
-        if !target.visible || target.opacity <= 0. {
-            log(Probe {
-                id: id.clone(),
-                status: "hidden".into(),
-                ..Default::default()
-            });
-            continue;
+        if !target.shown {
+            return log(probes, || named("hidden", None, None));
         }
-        let offset = scope
-            .plan
-            .config
-            .targets
-            .get(id)
-            .map_or([0.; 3], |t| t.offset);
-        let sample = projected(scope, local(target, offset));
-        let delta = sample - eye;
+        let delta = target.sample - eye;
         let distance = delta.length();
         if p.range <= 0. || distance > f64::from(p.range) {
-            log(Probe {
-                id: id.clone(),
-                status: "range".into(),
-                distance: Some(distance as f32),
-                ..Default::default()
-            });
-            continue;
+            return log(probes, || named("range", Some(distance), None));
         }
         let direction = delta.try_normalize().unwrap_or(forward);
         let cos = direction.dot(forward).clamp(-1., 1.);
@@ -770,32 +616,50 @@ fn sense_agent_readonly<'a>(
                 .to_degrees() as f32,
         );
         if p.fov == 0. || cos + 1e-10 < min_cos {
-            log(Probe {
-                id: id.clone(),
-                status: "cone".into(),
-                distance: Some(distance as f32),
-                angle: Some(angle),
-                ..Default::default()
-            });
-            continue;
+            return log(probes, || named("cone", Some(distance), Some(angle)));
         }
         candidates.push(Candidate {
-            id: id.as_str(),
-            generation,
-            position: target.translation,
-            sample,
+            id: target.id,
+            generation: target.generation,
+            position,
+            sample: target.sample,
             distance,
             angle,
         });
+    };
+    let mut next = 0;
+    while next < a.targets.len() {
+        // Once the probes are full, a target out of reach leaves no trace. The order of the
+        // others does not matter, because they are sorted below.
+        let left = a.targets.len() - next;
+        if probes.len() == MAX_PROBES && left >= FEW {
+            if let Some(strips) = marks.around(eye, reach(scope, p, owner, eye, marks.apart), left) {
+                let from = a.targets[next];
+                let all = a.targets.len() == marks.rows.len();
+                for &(_, row) in strips.into_iter().flatten() {
+                    if row >= from && (all || a.targets.binary_search(&row).is_ok()) {
+                        look(row, &mut probes);
+                    }
+                }
+                break;
+            }
+            a.targets[next..].iter().for_each(|&row| look(row, &mut probes));
+            break;
+        }
+        look(a.targets[next], &mut probes);
+        next += 1;
     }
     candidates.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(b.id)));
     proximity.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
     proximity.truncate(p.max_signals);
     let mut ray_first = |line: Line<'_>| -> Result<Option<String>> {
-        let idx = index.expect("shared query index constructed when occlusion/shadows active");
-        ray_first_indexed(&scope.game.physics, scope.terrain, idx, line)
+        let physics = &scope.game.physics;
+        ray_first_indexed(physics, scope.terrain, index.get_or_init(|| physics.query_index()), line)
     };
     for c in candidates {
+        if visible.len() >= p.max_signals && probes.len() == MAX_PROBES {
+            break;
+        }
         let mut probe = Probe {
             id: c.id.to_owned(),
             distance: Some(c.distance as f32),
@@ -804,7 +668,7 @@ fn sense_agent_readonly<'a>(
         };
         if visible.len() >= p.max_signals {
             probe.status = "capacity".into();
-            log(probe);
+            log(&mut probes, || probe);
             continue;
         }
         if p.occlusion {
@@ -813,7 +677,7 @@ fn sense_agent_readonly<'a>(
             if let Some(hit) = ray_first(line)? {
                 probe.status = "occluded".into();
                 probe.blocker = Some(hit);
-                log(probe);
+                log(&mut probes, || probe);
                 continue;
             }
         }
@@ -832,7 +696,7 @@ fn sense_agent_readonly<'a>(
             probe.transmittance = Some(transmission);
             if transmission < 0.02 {
                 probe.status = "atmosphere".into();
-                log(probe);
+                log(&mut probes, || probe);
                 continue;
             }
             (light + 2.5 * weather.lightning) * transmission
@@ -842,11 +706,11 @@ fn sense_agent_readonly<'a>(
         probe.exposure = Some(light);
         if light < p.min_exposure {
             probe.status = "dark".into();
-            log(probe);
+            log(&mut probes, || probe);
             continue;
         }
         probe.status = "visible".into();
-        log(probe);
+        log(&mut probes, || probe);
         visible.push(Visible {
             id: c.id.to_owned(),
             generation: c.generation,
@@ -868,133 +732,94 @@ fn sense_agent_readonly<'a>(
 }
 
 impl NpcStorage {
-    pub(super) fn observe(&mut self, scope: &Scope<'_>, chunk: usize) -> Result<()> {
-        if world::parallel::configured_threads() > 1 {
-            let tick = self.tick;
-            let mut tasks: Vec<(&Profile, &config::Assignment)> = Vec::new();
-            let mut due_jobs: Vec<(usize, &Profile, &config::Assignment, &Presentation)> =
-                Vec::new();
-            for (name, group) in &scope.plan.groups {
-                let profile = &scope.plan.config.profiles[name];
-                for batch in group.chunks(chunk) {
-                    for assignment in batch {
-                        if !self.agents.contains_key(&assignment.id) {
-                            continue;
-                        }
-                        let task_idx = tasks.len();
-                        tasks.push((profile, assignment));
-                        if let Some(owner) = scope.pose(&assignment.id)
-                            && (tick - 1) % profile.sense_every
-                                == assignment.phase % profile.sense_every
-                        {
-                            due_jobs.push((task_idx, profile, assignment, owner));
-                        }
-                    }
-                }
-            }
-            if due_jobs.len() >= NPC_PARALLEL_THRESHOLD {
-                #[cfg(test)]
-                PERCEPTION_SPLITS.with(|n| n.set(n.get() + 1));
-
-                let needs_index = scope.plan.config.sun.is_some()
-                    || scope.plan.config.lights.values().any(|l| l.shadows)
-                    || due_jobs.iter().any(|(_, p, _, _)| p.occlusion);
-                let shared_index = needs_index.then(|| scope.game.physics.query_index());
-                let index_ref = shared_index.as_ref();
-
-                // Phase A: Read-only parallel sensing across due agents into disjoint slots.
-                let percept_results = world::parallel::par_map_chunks(
-                    &due_jobs,
-                    NPC_PARALLEL_THRESHOLD,
-                    2,
-                    |_, job_chunk| {
-                        let mut local_lights: Map<&str, (f32, usize)> = Map::new();
-                        job_chunk
-                            .iter()
-                            .map(|&(_, profile, assignment, owner)| {
-                                sense_agent_readonly(
-                                    scope,
-                                    index_ref,
-                                    tick,
-                                    profile,
-                                    assignment,
-                                    owner,
-                                    &mut local_lights,
-                                )
-                            })
-                            .collect()
-                    },
-                );
-
-                // Phase B: Deterministic canonical-order commit into AgentState and Stats.
-                let mut due_cursor = 0usize;
-                let mut seen_lights: Set<&str> = Set::new();
-                let mut results_iter = percept_results.into_iter();
-                for (task_idx, (profile, assignment)) in tasks.into_iter().enumerate() {
-                    let state = self
-                        .agents
-                        .get_mut(&assignment.id)
-                        .expect("validated agent in observe");
-                    let view = &mut state.view;
-                    if view.decide {
-                        view.heard.clear();
-                    }
-                    if scope.pose(&assignment.id).is_none() {
-                        view.sense = false;
-                        view.decide = false;
-                        view.sense_tick = None;
-                        view.visible.clear();
-                        view.proximity.clear();
-                        view.heard.clear();
-                        state.probes.clear();
-                        state.pending.clear();
-                        continue;
-                    }
-                    let due = |interval: u32| (tick - 1) % interval == assignment.phase % interval;
-                    view.sense = due(profile.sense_every);
-                    view.decide = due(profile.decide_every);
-                    self.stats.scheduled += usize::from(view.decide);
-                    if !view.sense {
-                        continue;
-                    }
-                    debug_assert_eq!(due_jobs[due_cursor].0, task_idx);
-                    due_cursor += 1;
-                    let percept = results_iter
-                        .next()
-                        .expect("every due agent has a percept slot")?;
-                    self.stats.sensed += 1;
-                    view.sense_tick = Some(tick);
-                    self.stats.delivered += state.pending.len();
-                    view.heard.append(&mut state.pending);
-                    trim_sounds(&mut view.heard, profile.max_signals, &mut state.dropped_sounds);
-                    view.proximity = percept.proximity;
-                    view.visible = percept.visible;
-                    state.probes = percept.probes;
-                    self.stats.targets += percept.targets;
-                    self.stats.sight_rays += percept.sight_rays;
-                    for (target_id, rays) in percept.light_queries {
-                        if seen_lights.insert(target_id) {
-                            self.stats.light_rays += rays;
-                        }
-                    }
-                }
-                return Ok(());
-            }
-        }
-        let mut pass = Senses {
-            scope,
-            rays: Rays::new(scope),
-            lights: Map::new(),
-            stats: &mut self.stats,
-            tick: self.tick,
-        };
+    pub(super) fn observe(&mut self, scope: &Scope<'_>) -> Result<()> {
+        let tick = self.tick;
+        let mut tasks: Vec<(&Profile, &config::Assignment, Option<&Presentation>)> = Vec::new();
+        let mut due_jobs: Vec<(&Profile, &config::Assignment, &Presentation)> = Vec::new();
         for (name, group) in &scope.plan.groups {
             let profile = &scope.plan.config.profiles[name];
-            for batch in group.chunks(chunk) {
-                for assignment in batch {
-                    if let Some(state) = self.agents.get_mut(&assignment.id) {
-                        pass.agent(profile, assignment, state)?;
-                    }
+            for assignment in group {
+                if !self.agents.contains_key(&assignment.id) {
+                    continue;
+                }
+                let owner = scope.pose(&assignment.id);
+                tasks.push((profile, assignment, owner));
+                if let Some(owner) = owner
+                    && (tick - 1) % profile.sense_every == assignment.phase % profile.sense_every
+                {
+                    due_jobs.push((profile, assignment, owner));
+                }
+            }
+        }
+        #[cfg(test)]
+        if world::parallel::worker_count(due_jobs.len(), NPC_PARALLEL_THRESHOLD) > 1 {
+            PERCEPTION_SPLITS.with(|n| n.set(n.get() + 1));
+        }
+        // Read-only sensing across due agents, each into its own slot.
+        let percepts = if due_jobs.is_empty() {
+            vec![]
+        } else {
+            let far = due_jobs.iter().map(|(p, ..)| p.range.max(p.proximity)).fold(0., f32::max);
+            let marks = Marks::new(scope, f64::from(far))?;
+            // One collider tree for all of them, once the first ray needs it.
+            let index = std::sync::OnceLock::new();
+            world::parallel::par_map_chunks(&due_jobs, NPC_PARALLEL_THRESHOLD, 2, |_, jobs| {
+                let mut lights: Map<&str, (f32, usize)> = Map::new();
+                jobs.iter()
+                    .map(|&(profile, assignment, owner)| {
+                        sense_agent(
+                            scope, &marks, &index, tick, profile, assignment, owner, &mut lights,
+                        )
+                    })
+                    .collect()
+            })
+        };
+        // They reach the agents in the order of the plan.
+        let mut percepts = percepts.into_iter();
+        let mut seen_lights: Set<&str> = Set::new();
+        for (profile, assignment, owner) in tasks {
+            let state = self
+                .agents
+                .get_mut(&assignment.id)
+                .expect("validated agent in observe");
+            let view = &mut state.view;
+            if view.decide {
+                view.heard.clear();
+            }
+            if owner.is_none() {
+                view.sense = false;
+                view.decide = false;
+                view.sense_tick = None;
+                view.visible.clear();
+                view.proximity.clear();
+                view.heard.clear();
+                state.probes.clear();
+                state.pending.clear();
+                continue;
+            }
+            let due = |interval: u32| (tick - 1) % interval == assignment.phase % interval;
+            view.sense = due(profile.sense_every);
+            view.decide = due(profile.decide_every);
+            self.stats.scheduled += usize::from(view.decide);
+            if !view.sense {
+                continue;
+            }
+            let percept = percepts
+                .next()
+                .expect("every due agent has a percept slot")?;
+            self.stats.sensed += 1;
+            view.sense_tick = Some(tick);
+            self.stats.delivered += state.pending.len();
+            view.heard.append(&mut state.pending);
+            trim_sounds(&mut view.heard, profile.max_signals, &mut state.dropped_sounds);
+            view.proximity = percept.proximity;
+            view.visible = percept.visible;
+            state.probes = percept.probes;
+            self.stats.targets += percept.targets;
+            self.stats.sight_rays += percept.sight_rays;
+            for (target_id, rays) in percept.light_queries {
+                if seen_lights.insert(target_id) {
+                    self.stats.light_rays += rays;
                 }
             }
         }
@@ -1301,6 +1126,51 @@ mod parallel_perception_tests {
         let stage = Stage::from_project(&p);
         let game = Arcade::start(&p, &stage, p.game.play.as_ref().unwrap()).unwrap();
         (stage, game)
+    }
+
+    /// Nobody can tell whether the grid was used: not from what was noticed, and not from the
+    /// probes or the counts.
+    #[test]
+    fn the_grid_finds_what_a_look_at_every_target_finds() {
+        let (stage, game) = build_crowd_npc_scene(40, 160);
+        let plan = downcast_plan(stage.npc.as_ref().unwrap()).unwrap();
+        let scope =
+            Scope { game: &game, plan, terrain: &stage.terrain, field: None, mesh: None };
+        let mut found = 0;
+        for (range, proximity, fov, max_signals) in
+            [(2.5, 0., 360., 12), (4., 3., 120., 3), (0., 5., 90., 200), (7., 1., 200., 12), (0.5, 0.5, 60., 1)]
+        {
+            let p = Profile {
+                range,
+                proximity,
+                fov,
+                max_signals,
+                eye: [0.2, 0.5, 0.],
+                ..plan.config.profiles["guard"].clone()
+            };
+            let marks = Marks::new(&scope, f64::from(range.max(proximity))).unwrap();
+            // A grid that always holds more than the agent looks for is never used.
+            let mut plain = Marks::new(&scope, 1.).unwrap();
+            plain.cell = 1e30;
+            plain.cells = [[-1, -1], [-1, 0], [0, -1], [0, 0]]
+                .into_iter()
+                .flat_map(|cell| vec![(cell, 0); plain.rows.len() + 1])
+                .collect();
+            for a in &plan.groups["guard"] {
+                let owner = scope.pose(&a.id).unwrap();
+                let sense = |marks| {
+                    let r = sense_agent(
+                        &scope, marks, &Default::default(), 1, &p, a, owner, &mut Map::new(),
+                    )
+                    .unwrap();
+                    found += r.visible.len() + r.proximity.len();
+                    (r.proximity, r.visible, r.probes, r.targets, r.sight_rays, r.light_queries)
+                };
+                let [grid, every] = [&marks, &plain].map(sense);
+                assert_eq!(grid, every, "{} with range {range}", a.id);
+            }
+        }
+        assert!(found > 200, "{found}");
     }
 
     #[test]

@@ -277,7 +277,8 @@ pub fn validate_project_entities(p: &Project) -> Result<()> {
 #[derive(Clone, Debug)]
 pub(super) struct Assignment {
     pub id: String,
-    pub targets: Arc<[String]>,
+    /// Places in [`NpcPlan::watched`], ascending. Neighbours with the same list share it.
+    pub targets: Arc<[u32]>,
     pub phase: u32,
 }
 
@@ -288,14 +289,10 @@ pub struct NpcPlan {
     pub(super) weather: world::climate::Weather,
     pub(super) config: Config,
     pub(super) groups: Map<String, Vec<Assignment>>,
+    /// Every actor that somebody looks for, in order.
+    pub(super) watched: Vec<String>,
     pub(super) policies: Map<String, policy::BoundPolicy>,
     pub(super) spots: Map<String, claims::CompiledSpot>,
-}
-
-fn sorted(keys: &[String]) -> Arc<[String]> {
-    let mut list = keys.to_vec();
-    list.sort();
-    list.into()
 }
 
 impl NpcPlan {
@@ -413,26 +410,38 @@ impl NpcPlan {
             }
         }
         let _ = &mut compiled_policies;
-        let targets: Arc<[String]> = config.targets.keys().cloned().collect::<Vec<_>>().into();
-        let shared = config
-            .profiles
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    if v.targets.is_empty() {
-                        targets.clone()
-                    } else {
-                        sorted(&v.targets)
-                    },
-                )
-            })
-            .collect::<Map<_, _>>();
-        let mut groups = Map::<String, Vec<Assignment>>::new();
+        // An agent without a list of its own has that of its profile, and that one all targets.
+        let everybody = config.targets.keys().cloned().collect::<Vec<_>>();
+        let mut lists: Vec<&Vec<String>> = vec![];
+        let mut assigned = vec![];
         for (id, a) in &config.agents {
             let Some(profile) = config.profiles.get(&a.profile) else {
                 continue;
             };
+            let list = [&a.targets, &profile.targets]
+                .into_iter()
+                .find(|v| !v.is_empty())
+                .unwrap_or(&everybody);
+            if lists.last() != Some(&list) {
+                lists.push(list);
+            }
+            assigned.push((id, a, profile, lists.len() - 1));
+        }
+        let watched = lists.iter().copied().flatten().collect::<Set<_>>();
+        let watched = watched.into_iter().cloned().collect::<Vec<_>>();
+        let lists = lists
+            .into_iter()
+            .map(|list| {
+                let mut places = list
+                    .iter()
+                    .map(|id| watched.binary_search(id).expect("collected above") as u32)
+                    .collect::<Vec<_>>();
+                places.sort_unstable();
+                Arc::<[u32]>::from(places)
+            })
+            .collect::<Vec<_>>();
+        let mut groups = Map::<String, Vec<Assignment>>::new();
+        for (id, a, profile, list) in assigned {
             let phase = a.phase.unwrap_or_else(|| {
                 if profile.stagger {
                     let b = blake3::hash(id.as_bytes());
@@ -441,17 +450,12 @@ impl NpcPlan {
                     0
                 }
             });
-            let list = if a.targets.is_empty() {
-                shared[&a.profile].clone()
-            } else {
-                sorted(&a.targets)
-            };
             groups
                 .entry(a.profile.clone())
                 .or_default()
                 .push(Assignment {
                     id: id.clone(),
-                    targets: list,
+                    targets: lists[list].clone(),
                     phase,
                 });
         }
@@ -461,6 +465,7 @@ impl NpcPlan {
             weather: (&p.game.environment).into(),
             config,
             groups,
+            watched,
             policies: bound_policies,
             spots,
         })

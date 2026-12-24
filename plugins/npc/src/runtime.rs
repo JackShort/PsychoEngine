@@ -198,7 +198,7 @@ pub(crate) struct Scope<'a> {
     field: Option<world::climate::field::Field<'a>>,
     mesh: Option<&'a world::navigation::walk::Mesh>,
 }
-impl Scope<'_> {
+impl<'a> Scope<'a> {
     fn generation(&self, id: &str) -> Option<u32> {
         if let Some(s) = &self.game.sdk {
             Some(s.members.get(id)?.handle.generation)
@@ -210,7 +210,7 @@ impl Scope<'_> {
                 .map_or(Some(1), |level| level.generations.get(id).copied())
         }
     }
-    fn pose(&self, id: &str) -> Option<&Presentation> {
+    fn pose(&self, id: &str) -> Option<&'a Presentation> {
         self.generation(id)?;
         if self.game.physics.pose(id).is_some_and(|p| !p.enabled) {
             return None;
@@ -302,14 +302,15 @@ impl NpcStorage {
         let mut agents = serde_json::Map::new();
         let mut sense = vec![];
         let mut decide = vec![];
-        for (id, state) in &self.agents {
+        let states = self.agents.iter().collect::<Vec<_>>();
+        let views = world::parallel::par_map_indexed(&states, 32, |_, (_, state)| json!(&state.view));
+        for ((id, state), view) in states.into_iter().zip(views) {
             if state.view.sense {
                 sense.push(id)
             }
             if state.view.decide {
                 decide.push(id)
             }
-            let view = json!(&state.view);
             agents.insert(id.clone(), view);
         }
         Ok(json!({"agents":agents,"sense":sense,"decide":decide}))
@@ -352,7 +353,7 @@ impl NpcStorage {
         field: Option<world::climate::field::Field<'_>>,
         mesh: Option<&world::navigation::walk::Mesh>,
     ) -> Result<()> {
-        self.sense_chunks(
+        self.sense_all(
             &Scope {
                 game,
                 plan,
@@ -361,10 +362,9 @@ impl NpcStorage {
                 mesh,
             },
             tick,
-            128,
         )
     }
-    fn sense_chunks(&mut self, s: &Scope<'_>, tick: u32, chunk: usize) -> Result<()> {
+    fn sense_all(&mut self, s: &Scope<'_>, tick: u32) -> Result<()> {
         if self.tick.checked_add(1) != Some(tick) || tick > MAX_PLAY_TICKS {
             return Err("Out-of-order NPC tick".into());
         }
@@ -373,7 +373,7 @@ impl NpcStorage {
         self.sync(s);
         self.prune(s, tick);
         self.prune_claims(s, tick);
-        self.observe(s, chunk)?;
+        self.observe(s)?;
         self.refresh_agent_claims(s);
         self.evaluate_policies(s);
         Ok(())

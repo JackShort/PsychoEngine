@@ -591,7 +591,7 @@ fn behavior_capabilities_guard_access_and_ownership() {
 }
 
 #[test]
-fn dense_staggered_schedule_is_invariant_to_input_order_and_chunk_size() {
+fn dense_staggered_schedule_is_invariant_to_input_order_and_thread_count() {
     let mut cfg = base();
     cfg["profiles"]["observer"] =
         json!({"targets":["player"],"senseEvery":5,"decideEvery":7,"stagger":true});
@@ -626,8 +626,8 @@ fn dense_staggered_schedule_is_invariant_to_input_order_and_chunk_size() {
     let mut sensed = 0;
     let mut decisions = 0;
     for tick in 1..=35 {
-        first.sense_chunks(&left, tick, 1).unwrap();
-        second.sense_chunks(&right, tick, 128).unwrap();
+        world::parallel::with_threads(1, || first.sense_all(&left, tick)).unwrap();
+        world::parallel::with_threads(16, || second.sense_all(&right, tick)).unwrap();
         assert_eq!(first, second);
         assert!(first.stats.scheduled > 0 && first.stats.scheduled < 90);
         sensed += first.stats.sensed;
