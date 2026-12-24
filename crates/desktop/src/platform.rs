@@ -5,6 +5,7 @@ use crate::audio::{
     self, Output,
     mixer::{Library, Mixer, Prefs, audio_config},
 };
+use crate::awake::Screen;
 use crate::bundle::{Bundle, Res};
 use crate::closing::{self, Closing};
 use crate::display::{self, Display};
@@ -270,6 +271,7 @@ pub struct Platform {
     window: Arc<Window>,
     pub display: Display,
     closing: Closing,
+    screen: Screen,
     store: Store,
     data: PathBuf,
     build: String,
@@ -436,6 +438,7 @@ impl Platform {
             runtime,
             display: Display::new(window.clone(), &store, options.window_mode.as_deref(), remember),
             closing: Closing::default(),
+            screen: Screen::new(std::time::Instant::now()),
             store,
             data,
             build,
@@ -1075,6 +1078,7 @@ impl Platform {
         }
     }
     pub fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
+        self.screen.used(std::time::Instant::now(), false);
         if !down {
             self.input.key(code, false);
             self.trace();
@@ -1199,6 +1203,7 @@ impl Platform {
     /// Relative mouse motion from the device, used while the pointer is held.
     pub fn motion(&mut self, dx: f64, dy: f64) {
         if self.cursor.locked && self.in_game() && self.input.controls.look {
+            self.screen.used(std::time::Instant::now(), false);
             self.input.look(dx, dy, Motion::Captured, true);
         }
     }
@@ -1212,6 +1217,7 @@ impl Platform {
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
+        self.screen.used(std::time::Instant::now(), false);
         let held = self.input.modifiers(mods.flags());
         if self.listening() && kind == "pointerdown" && device == "mouse" && held.count() > 0 {
             self.capture_key(&format!("Mouse{button}"), true, mods);
@@ -1341,7 +1347,30 @@ impl Platform {
             self.device(json!({"kind":"disconnect","source":"pad","owner":"platform","index":gone}));
             self.input.hub.drop_pad(gone, &mut self.input.queue);
         }
+        // Without the focus a controller plays another game.
+        if self.focused && list.iter().any(held) {
+            self.screen.used(std::time::Instant::now(), true);
+        }
         self.pads = list;
+    }
+    /// Whether the player looks at the game, so that the display has to stay on.
+    pub fn watched(&self) -> bool {
+        self.focused && !self.hidden && self.screen.watched(std::time::Instant::now(), &self.phase)
+    }
+    /// Whether to tell the system again that somebody is there.
+    pub fn touches(&mut self) -> bool {
+        self.watched() && self.screen.due(std::time::Instant::now())
+    }
+    /// The computer goes to sleep or has slept. The player comes back to a paused game.
+    pub fn slept(&mut self) {
+        // The time away is not a slow frame.
+        self.previous = 0.;
+        self.input.hub.stop();
+        self.reset_input();
+        self.device(json!({"kind":"sleep","owner":"platform"}));
+        if self.phase == "playing" || self.phase == "replay" {
+            self.change("paused");
+        }
     }
 
     /// Apply a live swap from a replacement build folder on disk (native
@@ -1780,10 +1809,15 @@ impl Platform {
         if let Some(startup) = &self.runtime.startup {
             report["startup"] = startup.report();
         }
+        report["display"]["keptOn"] = json!({"now":self.watched(),"times":self.screen.count});
         // Everything before the material wait, whose clock starts at the first frame.
         report["startup"]["launch"] = self.runtime.launch();
         report
     }
+}
+/// Whether somebody holds a button or moves a stick further than a worn one rests.
+fn held(pad: &Pad) -> bool {
+    pad.buttons.iter().any(|level| *level > 0.5) || pad.axes.iter().any(|level| level.abs() > 0.3)
 }
 fn text(v: &Value) -> String {
     match v {

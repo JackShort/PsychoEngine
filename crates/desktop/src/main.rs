@@ -226,6 +226,7 @@ struct Host {
     pass: Instant,
     failure: Option<String>,
     awake: awake::Awake,
+    sleep: system::Sleep,
     /// The game has ended in order. Only the event loop still runs.
     closed: bool,
 }
@@ -555,6 +556,9 @@ impl Host {
             if let Some(command) = step.get("command") {
                 live.shell.command(command);
             }
+            if step["sleep"] == true {
+                live.shell.slept();
+            }
             // The window's close button.
             if step["close"] == true {
                 live.shell.close_requested(true);
@@ -817,7 +821,18 @@ impl ApplicationHandler for Host {
         if self.live.as_ref().is_some_and(|live| live.shell.closes()) {
             return self.close(event_loop);
         }
+        let slept = self.sleep.noticed();
         if let Some(live) = &mut self.live {
+            if slept {
+                live.shell.runtime.times.restart();
+                live.effects.clear();
+                live.shell.slept();
+            }
+            system::watched(live.shell.watched());
+            // Nobody watches a scripted run. It counts, for tests, and leaves the display alone.
+            if live.shell.touches() && self.script.is_none() {
+                awake::touch();
+            }
             if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
                 live.occlude(true);
             }
@@ -876,7 +891,7 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, closed: false };
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), closed: false };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.

@@ -1,9 +1,9 @@
-"""How an exported game closes.
+"""How an exported game closes, and what it does when the computer sleeps.
 
 It quits by its own command, asks before the window closes, and writes the saves that were asked for
 before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
 nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
-dx12 takes the card instead.
+dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping names the parts to run.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
@@ -123,6 +123,26 @@ def closing(game):
     return {k: round(v, 1) for k, v in out.items()}
 
 
+def sleeping(game):
+    """The computer sleeps during play, and the display stays on for a controller."""
+    read = lambda work, name: json.loads((work/name).read_text())
+    slept = [] if WINDOWS else [{"sleep": True}]
+    work, _, _ = game.run([
+        {"wait": {"node": "begin"}}, {"inspect": "menu.json"},
+        {"pad": {"buttons": [0, 0, 0, 1], "axes": [0, 0, 0, 0]}}, {"wait": {"frames": 2}}, {"pad": None}, {"inspect": "pad.json"},
+        *PLAY[1:], {"inspect": "play.json"}, *slept, {"wait": {"phase": "paused"}}, {"wait": {"frames": 3}}, {"inspect": "paused.json"},
+        {"wait": {"ms": 3000}}, platform("resume"), {"wait": {"frames": 1}}, {"inspect": "again.json"}, {"exit": True}],
+        # Suspend, and the message after waking.
+        [dict(until="play.json", ask=[[0x218, 4, 0], [0x218, 0x12, 0]])])
+    menu, pad, play, paused, again = (read(work, n+".json") for n in ("menu", "pad", "play", "paused", "again"))
+    kept = [s["display"]["keptOn"] for s in (menu, pad, play, paused)]
+    assert [k["now"] for k in kept[:3]] == [False, True, True] and kept[0]["times"] == 0 and kept[1]["times"] == 1, kept
+    assert paused["phase"] == "paused" and any(d["kind"] == "sleep" for d in paused["input"]["devices"]), paused["input"]["devices"]
+    # The game takes up at the tick where it stopped. A frame may hold a fifth of a second.
+    assert again["phase"] == "playing" and 0 <= again["tick"]-paused["tick"] <= 24, (paused["tick"], again["tick"])
+    return dict(paused=paused["tick"], again=again["tick"], kept=kept)
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     backend = os.environ.get("LIFECYCLE_BACKEND")
@@ -137,7 +157,8 @@ if __name__ == "__main__":
         proc = subprocess.run([str(p.binary), "export", str(project), "--target", "native", "--output", "dist/native"], capture_output=True, text=True, encoding="utf-8", env=p.env, timeout=600)
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
-        report = dict(closing=closing(game))
+        only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
+        report = {check.__name__: check(game) for check in (closing, sleeping) if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))

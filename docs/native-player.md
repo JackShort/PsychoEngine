@@ -266,6 +266,7 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Clipboard | Copy, cut and paste in a text field use the system clipboard on all three desktop platforms: `NSPasteboard` on macOS (Command+C/X/V), Win32 `CF_UNICODETEXT` via `user32`/`kernel32` on Windows (Ctrl+C/X/V), and Wayland (`wl-copy`/`wl-paste`) with X11 fallback (`xclip`, then `xsel`) under bounded subprocess timeouts on Linux. Headless sessions or Linux machines without a clipboard helper fall back gracefully to a no-op / empty paste. |
 | Touch | Touch points arrive as pointer events. Every finger is a contact of its own, also on two touchscreens at once. |
 | Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. Covering it while the game loads does not stop the loading: shaders still compile and the menu's materials still upload, and the menu waits. On macOS this also holds for a window that opens behind another one, and only a hidden game that has finished loading may enter App Nap. |
+| Screen and sleep | Windows and macOS do not count a controller as somebody at the computer. The player does it for them, for a game in the foreground: every 30 seconds while a controller is used, during a replay, and during play until nothing was touched for 30 minutes, so that a film inside a game is not cut off. No screen saver starts then either. When the computer goes to sleep the game pauses, and it goes on from the same tick. |
 
 ### Journey games
 
@@ -474,7 +475,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
-`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
+`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there, and that the game pauses when Windows says that the computer sleeps. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
 
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
@@ -505,6 +506,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"pad": {"buttons": [1, 0], "axes": [0, 0, 0, 0]}}` | Controller state in the standard layout. `null` disconnects it. |
 | `{"pads": [{"index": 1, "id": "B", "rumble": true, "buttons": [1], "axes": [0, 0, 0, 0]}]}` | Every connected controller. A controller missing from the list is unplugged. `rumble` gives it a motor, so rumble cues count as played. |
 | `{"focus": false}`, `{"visible": false}` | Window focus and visibility. |
+| `{"sleep": true}` | What a computer that goes to sleep does to the game. |
 | `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
 | `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. With `"preview": true`, `"clearPreview": ["name"]` drops the preview of the listed parameters. |
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |

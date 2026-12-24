@@ -2,10 +2,53 @@
 //!
 //! At sign-out and shutdown Windows asks every program with `WM_QUERYENDSESSION` and then says
 //! `WM_ENDSESSION`. It can end the program as soon as that message returns. So the game closes and writes
-//! its saves inside it. macOS ends programs through winit's `exiting`. This does nothing on other systems.
+//! its saves inside it. macOS ends programs through winit's `exiting`.
+//!
+//! Before the computer sleeps and after it wakes Windows sends `WM_POWERBROADCAST`. A computer that only
+//! turns its screen off and rests sends it to programs that ask. Elsewhere [`Sleep`] compares two clocks.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENDING: AtomicBool = AtomicBool::new(false);
+static SLEPT: AtomicBool = AtomicBool::new(false);
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Somebody plays with a controller or watches. Then no screen saver starts.
+pub fn watched(yes: bool) {
+    WATCHED.store(yes, Ordering::SeqCst);
+}
+
+/// Notices that the computer goes to sleep or has slept.
+pub struct Sleep {
+    #[cfg(not(windows))]
+    seen: (std::time::SystemTime, std::time::Instant),
+}
+impl Sleep {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(not(windows))]
+            seen: (std::time::SystemTime::now(), std::time::Instant::now()),
+        }
+    }
+    /// Whether that happened since the last call.
+    pub fn noticed(&mut self) -> bool {
+        #[cfg(not(windows))]
+        {
+            let now = (std::time::SystemTime::now(), std::time::Instant::now());
+            let seen = std::mem::replace(&mut self.seen, now);
+            let wall = now.0.duration_since(seen.0).unwrap_or_default();
+            if missed(wall, now.1.duration_since(seen.1)) {
+                return true;
+            }
+        }
+        SLEPT.swap(false, Ordering::SeqCst)
+    }
+}
+/// The clock on the wall goes on while a Mac or a Linux computer sleeps. The one that programs measure with
+/// does not. Less than this can be a clock that was set right.
+#[cfg(any(test, not(windows)))]
+fn missed(wall: std::time::Duration, ran: std::time::Duration) -> bool {
+    wall.saturating_sub(ran) > std::time::Duration::from_secs(5)
+}
 
 /// Whether the computer shuts down or the player signs out, so that a close request leaves no time to ask.
 pub fn ending() -> bool {
@@ -18,7 +61,10 @@ pub fn listen(_: &winit::window::Window) {}
 /// Read the window's messages before winit does.
 #[cfg(windows)]
 pub fn listen(window: &winit::window::Window) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+    use windows_sys::Win32::{
+        System::Power::RegisterSuspendResumeNotification,
+        UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_WNDPROC, SetWindowLongPtrW},
+    };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
         return;
@@ -29,6 +75,8 @@ pub fn listen(window: &winit::window::Window) {
     unsafe {
         let theirs = SetWindowLongPtrW(handle.hwnd.get() as _, GWLP_WNDPROC, ours as *const () as isize);
         WINIT.store(theirs, Ordering::SeqCst);
+        // It ends with the window.
+        RegisterSuspendResumeNotification(handle.hwnd.get() as _, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 }
 #[cfg(windows)]
@@ -41,7 +89,13 @@ unsafe extern "system" fn received(
     wide: windows_sys::Win32::Foundation::WPARAM,
     long: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDPROC};
+    use windows_sys::Win32::{
+        Graphics::Gdi::SC_SCREENSAVE,
+        UI::WindowsAndMessaging::{
+            CallWindowProcW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+            WM_SYSCOMMAND, WNDPROC,
+        },
+    };
     // SAFETY: Windows gave this pointer for the window, or it is null, which reads as None.
     let theirs: WNDPROC = unsafe { std::mem::transmute(WINIT.load(Ordering::SeqCst)) };
     let pass = |message, wide, long| match theirs {
@@ -58,6 +112,21 @@ unsafe extern "system" fn received(
             pass(WM_CLOSE, 0, 0);
             0
         }
+        WM_POWERBROADCAST if wide == PBT_APMSUSPEND as usize || wide == PBT_APMRESUMEAUTOMATIC as usize => {
+            SLEPT.store(true, Ordering::SeqCst);
+            pass(message, wide, long)
+        }
+        WM_SYSCOMMAND if wide & 0xfff0 == SC_SCREENSAVE as usize && WATCHED.load(Ordering::SeqCst) => 0,
         _ => pass(message, wide, long),
     }
+}
+
+#[test]
+fn only_a_clock_that_ran_on_alone_means_sleep() {
+    use std::time::Duration;
+    let seconds = Duration::from_secs_f64;
+    assert!(!missed(seconds(0.016), seconds(0.016)));
+    // A slow frame, a clock set back and one set right.
+    assert!(!missed(seconds(40.), seconds(40.)) && !missed(seconds(0.), seconds(3.)) && !missed(seconds(2.), seconds(0.02)));
+    assert!(missed(seconds(3600.), seconds(0.02)));
 }
