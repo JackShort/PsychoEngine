@@ -3,7 +3,6 @@
 use super::{Face, Result};
 use fontdue::{Font, Metrics};
 const MAGIC: &[u8] = b"UIRG0001";
-const MAX_GLYPHS: u16 = u16::MAX;
 const MAX_CODEPOINTS: u32 = 262_144;
 const MAX_MASK_EDGE: usize = 4096;
 const MAX_EM: u16 = 256;
@@ -60,8 +59,8 @@ impl Raster {
         }
         let face =
             Face::from_slice(&bytes, 0).ok_or_else(|| format!("invalid font data {name}"))?;
-        if face.number_of_glyphs() > MAX_GLYPHS || face.units_per_em() <= 0 {
-            return Err("font exceeds glyph limit".into());
+        if face.units_per_em() == 0 {
+            return Err(format!("font {name} has no units per em"));
         }
         let font = Font::from_bytes(
             bytes.as_slice(),
@@ -94,7 +93,7 @@ impl Bitmap {
         let codes = word(&mut bytes)?;
         let size = word(&mut bytes)?;
         if !(32..=MAX_EM).contains(&em)
-            || !(1..=MAX_GLYPHS).contains(&count)
+            || count == 0
             || codes > MAX_CODEPOINTS
         {
             return Err("invalid font mask limits".into());
