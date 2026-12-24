@@ -9,10 +9,19 @@ const SIZE: [u32; 2] = [480, 360];
 struct Room {
     stream: art::visual::Stream,
     pieces: Vec<art::visual::Piece>,
+    /// How many of the pieces, from the last, fly along X at a metre a second.
+    flying: usize,
+    /// Lists the faces of a box that look along an axis before those that look
+    /// against it. Both sides of a pane draw in the order of the mesh, and
+    /// only the far one first is right.
+    far_first: bool,
 }
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
     fn boxes(&mut self, finish: art::visual::Finish, boxes: &[(Vec3, Vec3)]) {
+        if boxes.is_empty() {
+            return;
+        }
         self.ring(finish, boxes, 1);
     }
     /// The same boxes `times` around the upright axis, as one piece.
@@ -21,7 +30,7 @@ impl Room {
         for (turn, &(middle, half)) in (0..times).flat_map(|k| boxes.iter().map(move |b| (k, b))) {
             let turn = art::Quat::from_rotation_y(turn as f32 * std::f32::consts::TAU / times as f32);
             for axis in 0..3 {
-                for side in [-1f32, 1.] {
+                for side in if self.far_first { [1., -1f32] } else { [-1., 1.] } {
                     let mut normal = Vec3::ZERO;
                     normal[axis] = side;
                     let (mut across, mut up) = (Vec3::ZERO, Vec3::ZERO);
@@ -45,8 +54,14 @@ impl Room {
         let (page, base) = geometry.encode(0, "base.bin", 0);
         let mut manifest = art::scene::Manifest { version: 1, ..Default::default() };
         manifest.pages.push(page);
-        manifest.visuals.models.push(art::visual::Model { source: "room".into(), pieces: self.pieces, ..Default::default() });
-        manifest.visuals.slots.push(0);
+        let mut still = self.pieces;
+        let flying = still.split_off(still.len() - self.flying);
+        for (source, pieces) in [("room", still), ("flying", flying)] {
+            if !pieces.is_empty() {
+                manifest.visuals.slots.push(manifest.visuals.models.len() as u32);
+                manifest.visuals.models.push(art::visual::Model { source: source.into(), pieces, ..Default::default() });
+            }
+        }
         manifest.labels.insert(2000, "camera".into());
         manifest.labels.insert(2001, "room".into());
         let mut project = world::fixtures::example();
@@ -61,6 +76,17 @@ impl Room {
             {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room"}}}
         ]}))
         .unwrap();
+        if self.flying > 0 {
+            project.game.play = Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0]}})).unwrap());
+            let asset = json!({"format":"model","digest":"abd","source":"flying.glb","license":"fixture"});
+            project.assets.insert("flying".into(), serde_json::from_value(asset).unwrap());
+            project.scene.entities.push(
+                serde_json::from_value(json!({"id":"flying","name":"Flying","components":{"Transform":{"translation":[0,0,0]},
+                    "Body":{"velocity":[1,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.05}},"Visual":{"kind":"model","asset":"flying"}}}))
+                .unwrap(),
+            );
+            manifest.labels.insert(2002, "flying".into());
+        }
         let rules = "return {step(f){return {state:{t:f.tick}}}}";
         project.scripts.insert(project.game.rules.clone(), rules.into());
         let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(rules).unwrap()).unwrap();
@@ -235,4 +261,122 @@ fn a_solid_block_still_bends_the_view() {
     // It leaves no dark ghost where it would be without the block.
     let (ghost, wall) = (with[straight], with[straight + 24]);
     assert!(ghost > wall * 0.5, "{ghost} where the line was, {wall} beside it");
+}
+
+/// A pane between a room with a bright post and lamps on both sides.
+fn pane_room(finish: art::visual::Finish, panes: &[(Vec3, Vec3)], from_behind: bool) -> Room {
+    let mut room = Room { far_first: from_behind, ..Default::default() };
+    room.boxes(paint([0.4, 0.38, 0.35], [0.; 3]), &[(vec3(0., 0.95, 0.), vec3(6., 0.05, 6.))]);
+    room.boxes(paint([0.5, 0.2, 0.15], [0.02; 3]), &[(vec3(0., 3., -4.), vec3(6., 2., 0.05))]);
+    room.boxes(paint([0.15, 0.3, 0.5], [0.02; 3]), &[(vec3(0., 3., 4.), vec3(6., 2., 0.05))]);
+    room.boxes(paint([1.; 3], [3., 2.4, 1.6]), &[(vec3(-0.35, 2., -1.5), vec3(0.04, 1., 0.04)), (vec3(0.5, 2., 1.5), vec3(0.04, 1., 0.04))]);
+    for pane in panes {
+        room.boxes(finish.clone(), &[*pane]);
+    }
+    room
+}
+/// The same view with one face for a pane and with both, and how far apart
+/// they are over the pixels that the glass changes: the mean, and the share of
+/// pixels off by more than a twentieth.
+fn compare(make: &dyn Fn(bool) -> Room, eye: [f32; 3], target: [f32; 3], more: Value, name: &str) -> [f32; 2] {
+    let [bare, one, two] = [(false, false), (true, false), (true, true)].map(|(glass, both)| {
+        crate::visual::BOTH_SIDES.set(both);
+        let shot = shoot(make(glass), eye, target, more.clone(), &format!("pane-{name}-{}", if !glass { "none" } else if both { "two" } else { "one" }));
+        crate::visual::BOTH_SIDES.set(false);
+        shot
+    });
+    assert!(one.light != two.light, "{name}: no pane was found");
+    let (mut seen, mut off, mut sum, mut far) = (0, 0., 0., 0);
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            let [none, one, two] = [&bare, &one, &two].map(|s| s.at(x, y).iter().sum::<f32>() / 3.);
+            if (two - none).abs() > 0.02 * none.max(0.01) || (one - none).abs() > 0.02 * none.max(0.01) {
+                seen += 1;
+                off += (one - two).abs();
+                sum += two;
+                far += ((one - two).abs() > 0.05 * two.max(0.02)) as u32;
+            }
+        }
+    }
+    assert!(seen > 200, "{name}: the glass changes {seen} pixels");
+    let result = [off / sum, far as f32 / seen as f32];
+    println!("{name}: {seen} pixels, off by {:.2} %, {:.2} % of them by more than 5 %", result[0] * 100., result[1] * 100.);
+    result
+}
+const WINDOW: (Vec3, Vec3) = (vec3(0., 2., 0.), vec3(0.9, 0.7, 0.015));
+
+#[test]
+fn one_face_of_a_pane_draws_what_its_two_sides_add_up_to() {
+    let faint = || {
+        let mut finish = glass(AMBER, 0.05);
+        finish.color[3] = 0.4;
+        finish
+    };
+    let cases: [(&str, art::visual::Finish, &[(Vec3, Vec3)], [f32; 3]); 9] = [
+        ("aslant", glass([1.; 3], 0.05), &[WINDOW], [2., 2.2, 0.5]),
+        ("past its edge", glass([1.; 3], 0.05), &[WINDOW], [2.39, 2.1, -0.22]),
+        ("edge on", glass([1.; 3], 0.05), &[WINDOW], [2.4, 2., 0.05]),
+        ("near its rim", glass([1.; 3], 0.05), &[WINDOW], [1.15, 2.3, 0.3]),
+        ("tinted", glass([0.3, 0.6, 0.5], 0.05), &[WINDOW], [0.8, 2., 2.]),
+        ("frosted", glass([0.9, 0.8, 0.6], 0.3), &[WINDOW], [0.8, 2., 2.]),
+        ("fading", faint(), &[WINDOW], [0.8, 2., 2.]),
+        ("three in a row", glass(AMBER, 0.05), &[(vec3(0., 2., -0.5), WINDOW.1), WINDOW, (vec3(0., 2., 0.5), WINDOW.1)], [0.8, 2.1, 2.4]),
+        ("close", glass([1.; 3], 0.05), &[WINDOW], [0.1, 2., 0.4]),
+    ];
+    let mut wrong = vec![];
+    for (name, finish, panes, eye) in cases {
+        let make = |glass: bool| pane_room(finish.clone(), if glass { panes } else { &[] }, eye[2] < 0.);
+        let [mean, far] = compare(&make, eye, [0., 2., 0.], json!({}), name);
+        if mean > 0.01 || far > 0.05 {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Light of the glass from frame to frame, while the camera circles from
+/// before or behind the pane until it stands nearly edge on, or while a bright
+/// post flies past behind it.
+fn film(both: bool, glass_there: bool, orbit: Option<bool>) -> Vec<Vec<f32>> {
+    crate::visual::BOTH_SIDES.set(both);
+    let mut room = pane_room(glass([1.; 3], 0.05), if glass_there { &[WINDOW] } else { &[] }, orbit == Some(true));
+    if orbit.is_none() {
+        room.boxes(paint([1.; 3], [1., 2., 3.]), &[(vec3(-0.6, 2., -0.8), vec3(0.05, 0.5, 0.05))]);
+        room.flying = 1;
+    }
+    let (mut game, mut r) = room.open();
+    let mut film = vec![];
+    for k in -16..32 {
+        let on = k.max(0) as f32 / 32.;
+        let turn = orbit.map_or(0.3, |behind| if behind { std::f32::consts::PI - 1.2 - on * 0.36 } else { 1.2 + on * 0.36 });
+        let eye = [turn.sin() * 2.4, 2.1, turn.cos() * 2.4];
+        if k >= 0 {
+            game.advance(1).unwrap();
+        }
+        assert!(r.draw(&game, &json!({"eye":eye,"target":[0,2,0],"fov":40,"jitter":true}).to_string()).unwrap());
+        if k >= 0 {
+            film.push(r.resolved_now().chunks_exact(4).map(|p| (p[0] + p[1] + p[2]) / 3.).collect());
+        }
+    }
+    crate::visual::BOTH_SIDES.set(false);
+    film
+}
+#[test]
+fn one_face_of_a_pane_moves_like_its_two_sides() {
+    for orbit in [Some(false), Some(true), None] {
+        let [none, two, one] = [(false, false), (true, true), (true, false)].map(|(there, both)| film(both, there, orbit));
+        let off: Vec<f32> = (0..two.len())
+            .map(|k| {
+                let seen: Vec<_> = (0..two[k].len()).filter(|&i| (two[k][i] - none[k][i]).abs() > 0.02 * none[k][i].max(0.01)).collect();
+                assert!(seen.len() > 200, "the glass changes {} pixels", seen.len());
+                seen.iter().map(|&i| (one[k][i] - two[k][i]).abs()).sum::<f32>() / seen.iter().map(|&i| two[k][i]).sum::<f32>()
+            })
+            .collect();
+        let worst = off.iter().copied().fold(0., f32::max);
+        let jump = off.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+        let moved = two.windows(2).map(|w| w[0].iter().zip(&w[1]).filter(|(a, b)| (*a - *b).abs() > 0.1).count()).max().unwrap();
+        println!("orbit {orbit:?}: off by {:.2} % at worst, {:.2} % between two frames; {moved} pixels move", worst * 100., jump * 100.);
+        assert!(moved > 50, "nothing moves");
+        assert!(one != two && worst < 0.01 && jump < 0.004, "orbit {orbit:?}: {off:?}");
+    }
 }

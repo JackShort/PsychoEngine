@@ -299,6 +299,36 @@ struct Volume {
     /// How deep a piece made of glass is. One that a scene turns into glass
     /// has none and goes by its bounds.
     glass: Option<art::visual::glass::Depth>,
+    /// Set for a piece that the level draws as glass and that may be a thin
+    /// pane, see `find_panes`.
+    panes: Option<art::visual::pane::Panes>,
+}
+/// A piece's blend entry holds the depth of its glass up to one quarter. A thin
+/// pane adds this, which leaves the blend flag readable on either side of one
+/// half. `glass_pane` in main.wgsl reads it.
+const PANE: f32 = 0.375;
+#[cfg(test)]
+thread_local! {
+    /// Draws both sides of thin panes, for tests that compare the two ways.
+    pub(crate) static BOTH_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn both_sides() -> bool {
+    BOTH_SIDES.get()
+}
+#[cfg(not(test))]
+const fn both_sides() -> bool {
+    false
+}
+/// Whether every eye is far enough from a pane that none sees a far side whose
+/// near side the camera cuts away.
+fn clear_of(pane: &art::visual::pane::Pane, place: &Mat4, sight: Sight<'_>) -> bool {
+    sight.views().iter().all(|view| {
+        // At the eye a perspective clip matrix holds about the near distance
+        // in z and nothing in w. The corners of the view are cut farther out.
+        let at = view.clip * view.eye.extend(1.);
+        at.w.abs() < 1e-3 && pane.distance(place, view.eye) > at.z.abs() * 3. + 0.05
+    })
 }
 impl Volume {
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -314,6 +344,7 @@ impl Volume {
             coverage: 1.,
             has_low_alpha: false,
             glass: None,
+            panes: None,
         };
         if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
             let indices = &stream.indices[p.first as usize..][..p.count as usize];
@@ -322,6 +353,12 @@ impl Volume {
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
         volume
+    }
+    fn find_panes(&mut self, p: &Piece, shading: world::shading::Shading, stream: &Stream) {
+        if self.panes.is_none() && shading.transmission() > 0. {
+            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+            self.panes = art::visual::pane::Panes::find(&stream.vertices, indices);
+        }
     }
     fn include_alpha(&mut self, stream: &Stream, [first, count]: [u32; 2]) {
         if self.has_low_alpha {
@@ -1398,7 +1435,13 @@ impl Planner {
                     if s.has_slab() {
                         static_slab_pieces += 1;
                     }
+                    models[part.slot].volume[piece_idx].find_panes(piece, s, stream);
                 }
+            }
+        }
+        for (model, gpu) in catalog.models.iter().zip(&mut models) {
+            for (piece, volume) in model.pieces.iter().zip(&mut gpu.volume) {
+                volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream);
             }
         }
         for (model, &[_, reserved]) in catalog.models.iter().zip(&copies) {
@@ -2485,14 +2528,36 @@ impl Planner {
                             }
                         }
                     }
-                    let thickness = if transmission > 0. {
+                    let depth = if transmission > 0. {
                         let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
                         let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
                         let bounds = (size * scale).min_element();
-                        0.25 * gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
+                        gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
                     } else {
                         0.
                     };
+                    // The near side of a thin pane can draw both, since they
+                    // get the same light. A picture on the glass differs from
+                    // side to side, and glass that bends is no flat pane.
+                    let pane = (transmission > 0.
+                        && !both_sides()
+                        && !shading.has_slab()
+                        && !part.viewmodel
+                        && piece.skin.is_none()
+                        && morph == 0
+                        && !has_pres_sim
+                        && custom_mat[0] == 0
+                        && response.texture.is_none()
+                        && response.emissive_map.is_none()
+                        && eff_rtt_slot.is_none())
+                    .then(|| gpu.volume[i].panes.as_ref()?.at(&matrix))
+                    .flatten()
+                    .filter(|p| clear_of(p, &matrix, sight));
+                    let glass = pane.map_or(0.25 * depth, |p| 0.25 * p.depth + PANE);
+                    // Without a texture nothing reads its coordinates. They
+                    // say where on the pane a pixel is, and the repeat along
+                    // which axis the pane is thin.
+                    let (repeat, uv_xform) = pane.map_or((repeat, uv_xform), |p| (p.axis as f32, Vec4::from_array(p.frame())));
                     let wind_cfg = response.wind.filter(|_| {
                         matches!(
                             shading.family,
@@ -2545,7 +2610,7 @@ impl Planner {
                             // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
-                            if response.blend { 1. } else { 0. } + thickness,
+                            if response.blend { 1. } else { 0. } + glass,
                         ),
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),
@@ -3498,6 +3563,8 @@ impl Visuals {
         {
             volume.include_skin(part, &stream, m, range);
             volume.include_alpha(&stream, range);
+            // The recognition looked at the coarse mesh alone.
+            volume.panes = None;
             if let (Some(shapes), Some(span)) = (&mut volume.shapes, &part.detail_morph) {
                 shapes.install(
                     span,

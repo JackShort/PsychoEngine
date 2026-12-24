@@ -588,6 +588,13 @@ fn metal_and_glow(y:f32)->u32{
     o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+    if glass_pane(instance.response.w){
+        // Where on the pane this is, from -1 to 1. The rim is plain glass.
+        let axis=u32(instance.response.z);
+        if abs(v.norm[axis])>PANE_SIDE{
+            o.uv=vec2f(v.pos[(axis+1u)%3u],v.pos[(axis+2u)%3u])*instance.uv_xform.xy+instance.uv_xform.zw;
+        }else{o.data.y-=.375;}
+    }
     o.vertex_mask=select(1.,v.color.a,mask);
     // A negative test level marks a strand and holds how far it has faded in.
     if instance.glow.w<0.{
@@ -2615,6 +2622,12 @@ struct VisPixel{
 @group(1) @binding(0) var scene_color:texture_2d<f32>;
 @group(1) @binding(1) var scene_depth:texture_depth_2d;
 @group(1) @binding(2) var scene_filter:sampler;
+// What a piece's blend entry holds beside its flag at one: how deep its glass
+// is, a quarter for a metre, and from 3/8 on that it is a thin pane.
+const PANE_SIDE:f32=.9;
+fn glass_entry(y:f32)->f32{return y-select(0.,1.,y>.5);}
+fn glass_pane(y:f32)->bool{return glass_entry(y)>=.375;}
+fn glass_extent(y:f32)->f32{let e=glass_entry(y);return 4.*(e-select(0.,.375,e>=.375));}
 fn scene_z(uv:vec2f)->f32{
     let size=vec2f(textureDimensions(scene_depth));
     return textureLoad(scene_depth,vec2i(clamp(uv*size,vec2f(0.),size-1.)),0);
@@ -2771,6 +2784,21 @@ fn see_through(v:Varying)->Veiled{
    let facing=normalize(v.n+vec3f(1e-15));
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
+   // Both broad sides of a thin pane get the same light, since the normal of
+   // the far one is turned to the eye. Where the view passes through both, the
+   // near one draws both. Where it passes the rim, each side draws itself.
+   var thin=glass_pane(v.data.y);
+   if thin{
+       let away=v.p-f.eye.xyz;
+       let far_side=dot(away,v.n)>0.;
+       // The step along the view to the plane of the other side, and how far
+       // that is across the pane in pixels.
+       let step=away*(glass_extent(v.data.y)*length(v.n)/max(abs(dot(away,v.n)),1e-9))*select(1.,-1.,far_side);
+       let plane=cross(px,py);let area=max(dot(plane,plane),1e-30);
+       let other=v.uv+ux*(dot(cross(step,py),plane)/area)+uy*(dot(cross(px,step),plane)/area);
+       thin=all(abs(other)<vec2f(1.));
+       if thin&&far_side{discard;}
+   }
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    on_glass=coating(v.props.w).family==2u;
@@ -2800,16 +2828,22 @@ fn see_through(v:Varying)->Veiled{
    let toward=f.eye.xyz-v.p;
    var blend=alpha;
    // How deep the glass is in metres.
-   let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
-   if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)<=0.{
+   let extent=glass_extent(v.data.y);
+   let refracts=layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u;
+   let near=thin||dot(facing,toward)>0.;
+   // The light of the far side, and how much of the scene it hides.
+   let back=out.color.rgb;
+   var hides=alpha;
+   if refracts{hides*=mix(1.,.01,smoothstep(.01,.05,extent));}
+   if refracts&&!near{
        // The near side of a solid takes the scene straight behind it away in
        // full. What the far side has hidden of it by then would be missing, a
        // dark ghost of anything bright. So the far side adds its light and
        // hides next to nothing.
-       blend=alpha*mix(1.,.01,smoothstep(.01,.05,extent));
+       blend=hides;
        out.color=vec4f(out.color.rgb*(alpha/blend),out.color.a);
    }
-   if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)>0.{
+   if refracts&&near{
        // Smooth glass reflects the opaque scene where a march along the
        // reflected ray finds it, in place of part of its lit surface.
        // shade_surface divided the reflection by the pane's share, so the
@@ -2839,7 +2873,13 @@ fn see_through(v:Varying)->Veiled{
        // The blend multiplies by its alpha and adds the rest of what is
        // behind, so divide by it first.
        blend=1.-(1.-alpha)*through.share;
-       let light=(out.color.rgb*alpha+through.light*(1.-alpha))/max(blend,.02);
+       var light=out.color.rgb*alpha+through.light*(1.-alpha);
+       if thin{
+           // The far side draws first, and the near one lets this much through.
+           light+=(1.-blend)*back*alpha;
+           blend=1.-(1.-blend)*(1.-hides);
+       }
+       light/=max(blend,.02);
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
    if bends&&layer.family!=2u{
@@ -2858,7 +2898,13 @@ fn see_through(v:Varying)->Veiled{
        let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
-   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,alpha),vec4f(length(toward),1.,0.,alpha));
+   var cover=alpha;
+   if thin{
+       cover=1.-sq(1.-alpha);
+       // Two layers of one colour have that colour.
+       if !refracts{blend=cover;}
+   }
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,cover),vec4f(length(toward),1.,0.,cover));
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{
