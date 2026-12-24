@@ -210,6 +210,7 @@ fn rtt_adds_bindings_52_and_53_only_to_forward_shading_entries() {
             "deep_surface",
             "living_surface",
             "transparent",
+            "transparent_held",
             "vis_resolve",
             "diagnostic_shaded",
         ];
