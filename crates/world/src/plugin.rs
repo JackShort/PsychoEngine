@@ -730,6 +730,15 @@ pub trait SimPlugin: Send + Sync + 'static {
         None
     }
     fn init(&self, ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>>;
+    /// The call that starts a run. Override it to reuse what the engine has already prepared for
+    /// the scene, such as the baked walking mesh in `stage.walk`. The default calls [`init`](Self::init).
+    fn init_on_stage(
+        &self,
+        ctx: &InitCtx<'_>,
+        _stage: &crate::Stage,
+    ) -> Result<Box<dyn PluginState>> {
+        self.init(ctx)
+    }
 
     fn pre_physics(&self, _state: &mut dyn PluginState, _ctx: &mut TickCtx<'_>) -> Result<()> {
         Ok(())

@@ -616,6 +616,17 @@ impl Default for NavPluginState {
 impl NavPluginState {
     /// Construct deterministic runtime navigation state from a `Project`, parsed `NavConfig`, and seed.
     pub fn from_project(project: &Project, config: NavConfig, seed: u32) -> Result<Self> {
+        Self::prepare(project, config, seed, None)
+    }
+
+    /// `baked` is the walking mesh the stage of this project already holds. A mesh of another
+    /// configuration, or one that covers streamed cells, is left aside and the scene is baked again.
+    fn prepare(
+        project: &Project,
+        config: NavConfig,
+        seed: u32,
+        baked: Option<&Mesh>,
+    ) -> Result<Self> {
         config.validate()?;
         let terrain = project.game.terrain().clone();
         let water_y = project.game.environment.water_y;
@@ -694,12 +705,33 @@ impl NavPluginState {
                 physics.insert(&entity.id, body, at, q)?;
             }
             world::navigation::walk::register_walk_nav_host(&crate::walk::HOST);
-            let water = static_water_field(project, Some(&physics));
-            let mesh =
-                Mesh::bake_with_water(cfg, &terrain, water_y, &physics, Some(water.as_ref()))?;
+            let ready = match baked {
+                Some(mesh) if mesh.config() == cfg && play.cell_solids == Default::default() => {
+                    crate::walk::unwrap_mesh(mesh)
+                        .is_ok_and(|own| own.tiled.is_none())
+                        .then_some(mesh)
+                }
+                _ => None,
+            };
+            let fresh = match ready {
+                Some(_) => None,
+                None => {
+                    let water = static_water_field(project, Some(&physics));
+                    Some(Mesh::bake_with_water(
+                        cfg,
+                        &terrain,
+                        water_y,
+                        &physics,
+                        Some(water.as_ref()),
+                    )?)
+                }
+            };
+            let mesh = ready
+                .or(fresh.as_ref())
+                .ok_or("play.navigation has no walking mesh")?;
             mesh_revision = Some(mesh.revision().to_string());
             grid = Some(WalkabilityGrid::from_mesh(
-                &mesh,
+                mesh,
                 &terrain,
                 &physics,
                 profile_name,
@@ -1279,6 +1311,17 @@ impl SimPlugin for NavigationPlugin {
         Ok(Box::new(state))
     }
 
+    fn init_on_stage(
+        &self,
+        ctx: &InitCtx<'_>,
+        stage: &world::Stage,
+    ) -> Result<Box<dyn PluginState>> {
+        let config = NavConfig::from_value(ctx.config)?;
+        let baked = stage.walk.as_ref().map_err(Clone::clone)?.as_deref();
+        let state = NavPluginState::prepare(ctx.project, config, ctx.seed, baked)?;
+        Ok(Box::new(state))
+    }
+
     fn pre_physics(&self, state: &mut dyn PluginState, ctx: &mut TickCtx<'_>) -> Result<()> {
         let nav = state
             .as_any_mut()
@@ -1540,6 +1583,64 @@ mod tests {
         let service = qctx.nav().expect("QueryCtx::nav() resolves NavigationPlugin");
         assert!(service.is_walkable(Vec3::new(0.0, 0.0, 0.0)));
         assert!(!service.is_walkable(Vec3::new(2.0, 0.0, 0.0)));
+    }
+
+    /// A run starts with the walking mesh its stage holds. Baking it again doubled the wait.
+    #[test]
+    fn a_run_reuses_the_walking_mesh_of_its_stage() {
+        let scene = |water: f32, cell: f32| {
+            let mut p = blank_project();
+            p.game.play.as_mut().unwrap().navigation = Some(WalkConfig {
+                bounds: [-8.0, -8.0, 8.0, 8.0],
+                cell,
+                profiles: BTreeMap::from([("walk".into(), Default::default())]),
+                links: Vec::new(),
+                blockers: Vec::new(),
+                expansions_per_tick: 768,
+                avoidance: Default::default(),
+                rebake_per_tick: 32,
+            });
+            p.game.environment.water_y = water;
+            p.scene.entities.push(Entity {
+                id: "wall".into(),
+                name: "wall".into(),
+                parent: None,
+                tags: Vec::new(),
+                components: Components {
+                    transform: Transform { translation: [3.0, 1.0, 0.0], ..Default::default() },
+                    body: Some(Body {
+                        kind: BodyKind::Static,
+                        shape: Shape::Box { half_extents: [1.0, 1.0, 1.0] },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            });
+            p
+        };
+        world::navigation::walk::register_walk_nav_host(&crate::walk::HOST);
+        let mut reg = PluginRegistry::new();
+        reg.register(NavigationPlugin).unwrap();
+        let reg = std::sync::Arc::new(reg);
+        let stage = |p: &Project| world::Stage::from_project_with_plugins(p, reg.clone());
+        let start = |p: &Project, stage: &world::Stage| {
+            let ctx = InitCtx { project: p, config: &Value::Null, seed: 7 };
+            let state = NavigationPlugin.init_on_stage(&ctx, stage).unwrap();
+            state.as_any().downcast_ref::<NavPluginState>().unwrap().clone()
+        };
+        let (p, other, coarse) = (scene(-2.0, 0.5), scene(-3.0, 0.5), scene(-2.0, 1.0));
+        let (own, theirs) = (stage(&p), stage(&other));
+        let held = |s: &world::Stage| {
+            Some(s.walk.as_ref().unwrap().as_ref().unwrap().revision().to_string())
+        };
+        // The same state as a run that bakes for itself.
+        let alone = NavPluginState::from_project(&p, NavConfig::default(), 7).unwrap();
+        assert_eq!(start(&p, &own), alone);
+        // The stage's mesh is the one in use.
+        assert_ne!(held(&own), held(&theirs));
+        assert_eq!(start(&p, &theirs).mesh_revision, held(&theirs));
+        // A mesh of another configuration is left aside.
+        assert_eq!(start(&p, &stage(&coarse)), alone);
     }
 
     #[test]

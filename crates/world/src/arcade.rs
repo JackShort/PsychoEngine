@@ -922,7 +922,7 @@ impl Arcade{
             if plugin.is_active(p){
                 let plugin_config=p.game.plugin_configs.get(plugin.id()).unwrap_or(&null_config);
                 let ctx=crate::plugin::InitCtx{project:p,config:plugin_config,seed};
-                let state=plugin.init(&ctx).map_err(|e|format!("plugin {}.init: {e}",plugin.id()))?;
+                let state=plugin.init_on_stage(&ctx,stage).map_err(|e|format!("plugin {}.init: {e}",plugin.id()))?;
                 native_states.insert(plugin.id().to_owned(),state);
             }
         }
