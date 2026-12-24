@@ -131,9 +131,8 @@ def render(book, root=ROOT):
         for path in keys:
             lines.append(f"  [{ref(path)}] {path}")
     lines += ["", "Additional source credits", "=========================",
-              "Taffy credits num-traits for no_std float helpers. Wasmi credits",
-              "dtolnay’s typeid for a TypeId technique. The WebAssembly parser cites",
-              "the validation algorithm in the WebAssembly specification."]
+              "Taffy credits num-traits for no_std float helpers. The WebAssembly parser",
+              "cites the validation algorithm in the WebAssembly specification."]
     lines += ["", "Fonts", "====="]
     for font in sorted(book.data["fonts"], key=lambda f: f["face"]):
         lines += [f"{font['face']}  [{ref(font['notice'])}]", *font["copyright"]]
