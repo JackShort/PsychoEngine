@@ -335,14 +335,14 @@ fn timed_device(mix: &Mixing, rate: f64, size: usize, periods: usize) -> (Vec<f3
     .unwrap()
 }
 /// A desk whose mix plays a held tone of 0.5 on every frame.
-fn tone() -> (Desk, Mixing) {
+fn tone() -> (Desk, Booth) {
     let mut engine = Engine::new(48000., 0.);
     engine.bypass_limiter = true;
     let (mut desk, booth) = desk::open(engine);
     desk.set(Knob::Master, 1., 0);
     desk.start(steady(1, 0));
     desk.send();
-    (desk, booth.spawn())
+    (desk, booth)
 }
 fn steady(id: u64, start: u64) -> Voice {
     let clip = Arc::new(Clip { channels: 1, rate: 48000., frames: 480, data: vec![0.5; 480] });
@@ -427,7 +427,8 @@ fn a_sound_that_comes_late_is_whole_and_a_loop_is_where_it_should_be() {
 
 #[test]
 fn another_device_takes_the_mix_at_its_own_pace_and_the_music_goes_on() {
-    let (mut desk, mix) = tone();
+    let (mut desk, booth) = tone();
+    let mix = booth.spawn();
     let began = Instant::now();
     mix.shared.pace(Pace::Clock);
     for (rate, size) in [(44100., 441), (96000., 700), (48000., 144), (192000., 1920)] {
@@ -466,41 +467,45 @@ fn another_device_takes_the_mix_at_its_own_pace_and_the_music_goes_on() {
 
 #[test]
 fn a_mono_device_hears_both_sides_and_spare_channels_stay_silent() {
-    let (_desk, mix) = tone();
+    let (_desk, mut booth) = tone();
     for (channels, heard) in [(1, vec![0.5]), (2, vec![0.5; 2]), (4, vec![0.5, 0.5, 0., 0.])] {
-        let mut feed = Feed::new(mix.shared.clone(), 48000., channels);
-        mix.shared.pace(Pace::Device);
-        mix.shared.settle();
+        let mut feed = Feed::new(booth.shared.clone(), 48000., channels);
+        booth.shared.pace(Pace::Device);
+        rest(&mut booth);
         let mut out = vec![9f32; 100 * channels];
         feed.fill(&mut out, |v| v);
         assert_eq!(&out[99 * channels..], &heard[..], "{channels} channels");
-        mix.shared.pace(Pace::Held);
+        booth.shared.pace(Pace::Held);
     }
+}
+/// Mix on this thread what is due, until nothing is.
+fn rest(booth: &mut Booth) {
+    while booth.round().is_none() {}
 }
 
 #[test]
 fn leaving_a_run_drops_what_was_mixed_for_it() {
-    let (mut mixer, booth) = small("cut", json!({"ambient":{"preset":"wind"}}));
-    let mix = booth.spawn();
-    let mut feed = Feed::new(mix.shared.clone(), 48000., 2);
-    mix.shared.pace(Pace::Device);
-    let mut wait = |leave: &dyn Fn(&mut Mixer), name: &str| {
+    let (mut mixer, mut booth) = small("cut", json!({"ambient":{"preset":"wind"}}));
+    let mut feed = Feed::new(booth.shared.clone(), 48000., 2);
+    booth.shared.pace(Pace::Device);
+    let mut left = |leave: &dyn Fn(&mut Mixer), name: &str| {
         mixer.scene("menu", 0);
         mixer.scene("playing", 200);
         for _ in 0..20 {
+            rest(&mut booth);
             feed.fill(&mut [0f32; 960], |v| v);
-            std::thread::sleep(Duration::from_millis(3));
         }
-        let before = mix.shared.ring.dropped();
+        rest(&mut booth);
+        let before = booth.shared.ring.dropped();
         leave(&mut mixer);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(mix.shared.ring.dropped() > before, "{name} left the old run in the ring");
+        rest(&mut booth);
+        assert!(booth.shared.ring.dropped() > before, "{name} left the old run in the ring");
     };
-    wait(&|m| m.scene("paused", 200), "a pause");
-    wait(&|m| m.scene("menu", 0), "the menu");
-    wait(&|m| m.scene("playing", 0), "a new run");
-    wait(&|m| m.jump(&[], 100, &Value::Null), "a jump");
-    wait(&|m| m.suspend(), "a hidden window");
+    left(&|m| m.scene("paused", 200), "a pause");
+    left(&|m| m.scene("menu", 0), "the menu");
+    left(&|m| m.scene("playing", 0), "a new run");
+    left(&|m| m.jump(&[], 100, &Value::Null), "a jump");
+    left(&|m| m.suspend(), "a hidden window");
 }
 /// A mixer without files.
 fn small(name: &str, config: Value) -> (Mixer, Booth) {

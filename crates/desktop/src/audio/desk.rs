@@ -535,6 +535,8 @@ pub struct Booth {
     failed: bool,
     /// Where in the ring the run begins that the device should go to.
     cut: Option<usize>,
+    /// When the time began to run without a device, and the frame then.
+    clock: Option<(Instant, u64)>,
 }
 /// Both sides of one engine.
 pub fn open(engine: Engine) -> (Desk, Booth) {
@@ -564,7 +566,7 @@ pub fn open(engine: Engine) -> (Desk, Booth) {
         stream: None,
         report: Report::default(),
     };
-    (desk, Booth { engine, batches, out: news, waiting: VecDeque::new(), shared, reported: 0, failed: false, cut: None })
+    (desk, Booth { engine, batches, out: news, waiting: VecDeque::new(), shared, reported: 0, failed: false, cut: None, clock: None })
 }
 impl Booth {
     /// Take what the game has sent.
@@ -619,17 +621,20 @@ impl Booth {
         self.engine.render(out, channels);
         self.tell();
     }
-    /// Mix on a thread of its own, until `Mixing` is dropped.
+    /// Mix on a thread of its own, until `Mixing` is dropped. It runs when this returns. A busy
+    /// computer can take 100 ms to give a new thread its first turn. A device that found nothing
+    /// meanwhile would have the mix keep further ahead for the rest of the game.
     pub fn spawn(self) -> Mixing {
         let shared = self.shared.clone();
-        let thread = std::thread::Builder::new().name("sound".into()).spawn(move || self.run()).ok();
-        match &thread {
-            Some(t) => drop(shared.thread.set(t.thread().clone())),
-            None => shared.dead.store(true, Relaxed),
+        let (runs, started) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("sound".into()).spawn(move || self.run(runs)).ok();
+        if thread.is_none() {
+            shared.dead.store(true, Relaxed);
         }
+        let _ = started.recv();
         Mixing { shared, thread }
     }
-    fn run(mut self) {
+    fn run(mut self, runs: std::sync::mpsc::Sender<()>) {
         struct Ending(Arc<Shared>);
         impl Drop for Ending {
             fn drop(&mut self) {
@@ -639,45 +644,51 @@ impl Booth {
         let shared = self.shared.clone();
         let _ending = Ending(shared.clone());
         raise_mixing();
-        let (ring, mut part) = (&shared.ring, [0f32; PART * 2]);
-        // When the time began to run without a device, and the frame then.
-        let mut clock = None;
+        let _ = shared.thread.set(std::thread::current());
+        drop(runs);
         while !shared.closing.load(Acquire) {
-            let pace = shared.pace.load(Acquire);
-            let device = pace == Pace::Device as u8;
-            let (due, wait) = if pace == Pace::Clock as u8 {
-                let (since, from) = *clock.get_or_insert((Instant::now(), self.engine.frame));
-                let due = (from + (since.elapsed().as_secs_f64() * shared.rate) as u64).saturating_sub(self.engine.frame);
-                if due as f64 > shared.rate {
-                    // The computer slept. Nothing is owed for that.
-                    clock = None;
-                }
-                (clock.is_some() && due >= PART as u64, 5)
-            } else {
-                clock = None;
-                // Behind a cut, the ring fills up before the device goes there.
-                let mixed = self.cut.map_or(usize::MAX, |cut| ring.written.load(Relaxed).wrapping_sub(cut));
-                let full = ring.len().min(mixed) >= ring.ahead();
-                if self.cut.is_some() && (full || !device) {
-                    ring.skip.store(self.cut.take().unwrap_or_default(), Release);
-                }
-                (device && !full, 50)
-            };
-            if due {
-                let start = Instant::now();
-                self.render(&mut part, 2);
-                ring.longest.fetch_max(start.elapsed().as_micros() as u64, Relaxed);
-                if device {
-                    ring.push(&part);
-                }
-            } else {
-                self.take();
-                self.tell();
-                if self.cut.is_none() {
-                    std::thread::park_timeout(Duration::from_millis(wait));
-                }
+            if let Some(wait) = self.round() {
+                std::thread::park_timeout(wait);
             }
         }
+    }
+    /// Mix one part if one is due. Otherwise only take what the game sent, and say how long
+    /// nothing will be due unless somebody asks.
+    pub(super) fn round(&mut self) -> Option<Duration> {
+        let shared = self.shared.clone();
+        let ring = &shared.ring;
+        let pace = shared.pace.load(Acquire);
+        let device = pace == Pace::Device as u8;
+        let (due, wait) = if pace == Pace::Clock as u8 {
+            let (since, from) = *self.clock.get_or_insert((Instant::now(), self.engine.frame));
+            let due = (from + (since.elapsed().as_secs_f64() * shared.rate) as u64).saturating_sub(self.engine.frame);
+            if due as f64 > shared.rate {
+                // The computer slept. Nothing is owed for that.
+                self.clock = None;
+            }
+            (self.clock.is_some() && due >= PART as u64, 5)
+        } else {
+            self.clock = None;
+            // Behind a cut, the ring fills up before the device goes there.
+            let mixed = self.cut.map_or(usize::MAX, |cut| ring.written.load(Relaxed).wrapping_sub(cut));
+            let full = ring.len().min(mixed) >= ring.ahead();
+            if self.cut.is_some() && (full || !device) {
+                ring.skip.store(self.cut.take().unwrap_or_default(), Release);
+            }
+            (device && !full, 50)
+        };
+        if due {
+            let (start, mut part) = (Instant::now(), [0f32; PART * 2]);
+            self.render(&mut part, 2);
+            ring.longest.fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+            if device {
+                ring.push(&part);
+            }
+            return None;
+        }
+        self.take();
+        self.tell();
+        self.cut.is_none().then(|| Duration::from_millis(wait))
     }
 }
 /// Keeps the booth's thread going.
@@ -752,6 +763,14 @@ mod tests {
             unsafe { GetThreadPriority(GetCurrentThread()) }
         });
         assert_eq!(priority.join().unwrap(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    #[test]
+    fn the_thread_that_mixes_runs_before_a_device_asks_it() {
+        for _ in 0..20 {
+            let (_desk, booth) = shared();
+            assert!(booth.spawn().shared.thread.get().is_some());
+        }
     }
 
     #[test]
