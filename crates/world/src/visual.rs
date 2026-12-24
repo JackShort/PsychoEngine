@@ -36,6 +36,10 @@ pub struct Visual {
     /// Cast shadows without appearing in any view or in bounce light. Inherited by nested `parts`.
     #[serde(skip_serializing_if = "no")]
     pub shadow_only: bool,
+    /// Let projected decals paint this geometry. Turn it off for whatever moves over marked
+    /// ground, so that a footprint or a scorch mark does not climb its feet. Inherited by nested `parts`.
+    #[serde(skip_serializing_if = "yes")]
+    pub receives_decals: bool,
     #[serde(skip_serializing_if = "yes")]
     pub gi: bool,
     #[serde(skip_serializing_if = "yes")]
@@ -145,6 +149,7 @@ impl Default for Visual {
             opacity: 1.,
             casts_shadow: true,
             shadow_only: false,
+            receives_decals: true,
             gi: true,
             visible: true,
             viewmodel: false,

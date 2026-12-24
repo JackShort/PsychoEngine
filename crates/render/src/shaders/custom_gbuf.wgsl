@@ -538,6 +538,8 @@ fn coverage_test(v:Varying){
 const SHADE_PARALLAX=131072u;
 const SHADE_VERTEX_TANGENTS=8388608u;
 const SHADE_VIEWMODEL=2u;
+// Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
+const NO_DECALS=16777216u;
 const DECAL_ROW_WORDS=24u;
 const DECAL_ROWS=4096u;
 const DECAL_SIDE=64u;
@@ -696,7 +698,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         }
     }
     var painted_glow=vec3f(0.);
-    if !custom_unlit&&allow_light&&layer.family!=2u&&f.decal.w!=0u{
+    if !custom_unlit&&allow_light&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
         let paint=decals(v.p,gn,n,base,rough,dx,dy);
         base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
         n=paint.normal;painted_glow=paint.glow;

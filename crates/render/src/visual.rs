@@ -66,6 +66,9 @@ const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4));
 /// primary material slot (`bits 16..19`) and glow/RTT slot (`bits 20..23`).
 pub(crate) const PRIMARY_SLOT_HI_SHIFT: u32 = 16;
 pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
+/// Bit of `Object.custom_mat[2]` that keeps projected decals off a piece.
+/// Match `NO_DECALS` in `main.wgsl` and `custom_gbuf.wgsl`.
+pub(crate) const NO_DECALS: u32 = 1 << 24;
 /// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
 /// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
 /// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
@@ -622,6 +625,7 @@ struct Part {
     local: Mat4,
     casts: bool,
     shadow_only: bool,
+    decals: bool,
     gi: bool,
     viewmodel: bool,
     section_mask: u32,
@@ -718,6 +722,7 @@ impl Root {
         alpha: f32,
         casts: bool,
         shadow_only: bool,
+        decals: bool,
         gi: bool,
         viewmodel: bool,
         viewmodel_shadow: bool,
@@ -737,6 +742,7 @@ impl Root {
         let viewmodel_shadow = viewmodel_shadow || v.viewmodel_shadow;
         let casts = casts && v.casts_shadow;
         let shadow_only = shadow_only || v.shadow_only;
+        let decals = decals && v.receives_decals;
         let gi = gi && v.gi && !shadow_only;
         if v.kind != "group" {
             let slot = slots(v).ok_or("missing visual slot")? as usize;
@@ -823,6 +829,7 @@ impl Root {
                 local,
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
                 shadow_only,
+                decals,
                 gi: if viewmodel { false } else { gi },
                 viewmodel,
                 section_mask: v.section_mask,
@@ -859,7 +866,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, decals, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1324,6 +1331,7 @@ impl Planner {
                     1.,
                     true,
                     false,
+                    true,
                     true,
                     false,
                     false,
@@ -2597,7 +2605,7 @@ impl Planner {
                         meta,
                         custom_mat[2],
                     );
-                    custom_mat[2] = cm2;
+                    custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS };
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),

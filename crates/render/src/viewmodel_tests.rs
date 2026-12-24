@@ -836,3 +836,40 @@ fn shadow_only_parts_cast_without_appearing_or_bouncing_light() {
     assert_eq!(plan.proxies.len(), 1, "a caster gives no bounce light");
     assert_eq!(plan.stats.shadow, 3, "all three cast");
 }
+
+#[test]
+fn receives_decals_reaches_every_nested_piece_and_the_shader() {
+    let p = project(json!([
+        {
+            "id": "ground",
+            "name": "Ground",
+            "components": { "Visual": { "kind": "box", "translation": [0, 0, -2] } }
+        },
+        {
+            "id": "walker",
+            "name": "Walker",
+            "components": {
+                "Visual": {
+                    "kind": "group",
+                    "receivesDecals": false,
+                    "parts": [{ "kind": "box", "translation": [0.2, 0.1, -1] }]
+                }
+            }
+        }
+    ]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    manifest.visuals.slots = vec![0; 2];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &wide_camera(), 0., true, false, 64, None, |_| None);
+    // The walker stands to the right of the ground's middle
+    assert!(plan.instances.len() >= 2);
+    for o in &plan.instances {
+        assert_eq!(o.custom_mat[2] & crate::visual::NO_DECALS != 0, o.current[0][3] > 0.1, "only the walker keeps decals off");
+    }
+    for source in [include_str!("shaders/main.wgsl"), include_str!("shaders/custom_gbuf.wgsl")] {
+        assert!(source.contains(&format!("const NO_DECALS={}u;", crate::visual::NO_DECALS)));
+        assert!(source.contains("(v.custom_mat.z&NO_DECALS)==0u"));
+    }
+}

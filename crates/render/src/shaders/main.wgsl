@@ -1112,6 +1112,8 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
     }
     return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
 }
+// Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
+const NO_DECALS=16777216u;
 // Projected decals. Rows and their grid follow the light clusters in the
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
@@ -1850,7 +1852,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // mesh keeps its own glow.
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
-   if !custom_unlit&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u{
+   if !custom_unlit&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
        let paint=decals(v.p,gn,n,base,rough,dx,dy);
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
