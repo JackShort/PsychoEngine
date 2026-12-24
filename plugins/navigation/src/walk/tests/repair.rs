@@ -138,6 +138,15 @@ fn divided() -> (Terrain, Physics, Mesh) {
 }
 
 #[test]
+fn a_project_with_a_small_body_limit_bakes_the_same_mesh() {
+    let (t, p, m) = divided();
+    let mut small = Physics::with_body_limit(p.config().clone(), 8).unwrap();
+    wall(&mut small, "wall", BodyKind::Static, [0., 1., 0.6], [0.2, 1., 3.4]);
+    walker(&mut small, "walker", -4.25, 3.25);
+    same(shape(&Mesh::bake(&open(), &t, -2., &small).unwrap()), shape(&m));
+}
+
+#[test]
 fn a_walker_reroutes_when_a_wall_is_removed() {
     let (t, p, m) = divided();
     let g = goals(json!({"walker":{"to":[4.25,0,3.25]}}));

@@ -1114,6 +1114,11 @@ impl Physics {
         };
         Ok(Self(state.into()))
     }
+    /// The highest hit limit that a query may ask for: every body, and one
+    /// more to notice when there are too many.
+    pub fn most_hits(&self) -> usize {
+        self.max_bodies().saturating_add(1)
+    }
     pub fn max_bodies(&self) -> usize {
         self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)
     }

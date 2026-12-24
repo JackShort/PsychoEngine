@@ -242,6 +242,9 @@ impl QueryIndex<'_> {
             root.visit(&self.items, region, &mut |&(id, body)| f(id, body));
         }
     }
+    pub fn most_hits(&self) -> usize {
+        self.physics.most_hits()
+    }
     pub fn vertical_faces(
         &self,
         x: f32,

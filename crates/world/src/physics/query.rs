@@ -403,7 +403,7 @@ impl Physics {
         hit_regions: Option<&[hit_region::ActorRegions]>,
         keep: impl Fn(&Hit) -> bool,
     ) -> Result<Vec<Hit>> {
-        let limit_cap = self.max_bodies().saturating_add(1);
+        let limit_cap = self.most_hits();
         if !(1..=limit_cap).contains(&filter.limit)
             || filter
                 .ignore

@@ -733,7 +733,9 @@ impl Context<'_> {
         let r = p.radius + p.padding;
         let floor_y = p.floor_normal();
         let mut filter = p.filter(None);
-        filter.limit = MAX_COLUMN_COLLIDERS + 1;
+        // A project's own body limit may lie below that of a column
+        let index = self.simple.unwrap_or(self.index);
+        filter.limit = (MAX_COLUMN_COLLIDERS + 1).min(index.most_hits());
         let mut candidates = Vec::<(Point, Point, String)>::new();
         {
             let [x, z] = grid.centre(column);
@@ -772,7 +774,7 @@ impl Context<'_> {
                         distance,
                         filter: filter.clone(),
                     };
-                    let hits = self.simple.unwrap_or(self.index).query(t, &q)?;
+                    let hits = index.query(t, &q)?;
                     total_hits += hits.len();
                     if total_hits > MAX_COLUMN_COLLIDERS {
                         return Err(format!(
