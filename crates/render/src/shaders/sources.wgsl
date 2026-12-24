@@ -4,7 +4,7 @@
 @group(0) @binding(13) var<storage,read> nodes:array<OESceneNode>;
 @group(0) @binding(33) var local_depth:texture_depth_2d_array;
 @group(0) @binding(34) var local_filter:sampler_comparison;
-const oe_visit_limit=81920u;
+const oe_visit_limit=196608u;
 fn oe_occluder_count()->u32{return f.counts.y;}
 fn oe_occluder(i:u32)->OESceneNode{return nodes[i];}
 fn oe_face_entries(i:u32)->u32{return f.shadow_slots[i/4u][i%4u];}

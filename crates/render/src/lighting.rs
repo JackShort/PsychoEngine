@@ -341,6 +341,9 @@ pub const MIN_DYNAMIC_PROXIES:usize=2_048;
 /// Maximum static proxies admitted into the static prefix of the occluder
 /// partition while preserving at least `MIN_DYNAMIC_PROXIES * 2` dynamic rows.
 const MAX_STATIC_PROXIES:usize=(rigid::ROWS-MIN_DYNAMIC_PROXIES*2)/2;
+/// Models stand in the bounce light as several boxes a piece until there are
+/// this many. What is left of the budget takes the others, with one box each.
+pub(crate) const SPLIT_PROXIES:usize=40_960;
 /// Dynamic proxy budget available to `Visuals::update` given static proxy
 /// count and per-frame extra boxes. Never drops below `MIN_DYNAMIC_PROXIES`.
 pub fn dynamic_proxy_budget(static_proxies:usize,extra_boxes:usize)->usize{
@@ -779,7 +782,8 @@ impl Transport{
     self.place(f,probes_at);
     // The nearest boxes in place of ones that are far for their size. Both are too
     // small to see in the light, so the probes keep what they hold.
-    if !self.statics_all.is_empty()&&self.statics_focus.distance(focus)>if film{0.}else{8.}{
+    let renewed=!self.statics_all.is_empty()&&self.statics_focus.distance(focus)>if film{0.}else{8.};
+    if renewed{
         let kept=prioritize_proxies(&self.statics_all,focus,MAX_STATIC_PROXIES);
         let subset:Vec<BoxProxy>=kept.into_iter().map(|i|self.statics_all[i]).collect();
         self.statics.clear();
@@ -813,11 +817,10 @@ impl Transport{
     let lit=if relight{self.lit_volumes(lights)}else{None};
     if relight||changed||tiles_shifted{self.assign(q,lights)}
     f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
-    let previous_nodes=(self.nodes.len()+self.rigid.rows.len()).min(rigid::ROWS);
+    let (previous_tree,previous_nodes)=(self.nodes.len(),self.nodes.len()+self.rigid.rows.len());
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
-    self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed,relight);
-    self.tree.follow(&mut self.nodes,&dynamic,self.rigid.rows.len());
+    let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len());
     self.last=dynamic;
     self.chosen.keep();
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
@@ -949,9 +952,12 @@ impl Transport{
     let valid_nodes=self.nodes.len();
     self.nodes.extend_from_slice(&self.rigid.rows);
     debug_assert!(self.nodes.len()<=rigid::ROWS);
-    self.nodes.truncate(rigid::ROWS);
+    // What is no longer in use becomes empty.
     if previous_nodes>self.nodes.len() { self.nodes.resize(previous_nodes,BoxProxy::default()); }
-    if !self.nodes.is_empty(){q.write_buffer(&self.acceleration,0,bytemuck::cast_slice(&self.nodes))}
+    if previous_tree!=valid_nodes||self.rigid.renewed(){written.push(valid_nodes..self.nodes.len())}
+    for rows in written.into_iter().filter(|r|!r.is_empty()){
+        q.write_buffer(&self.acceleration,rows.start as u64*48,bytemuck::cast_slice(&self.nodes[rows]));
+    }
     self.nodes.truncate(valid_nodes);
     if !self.field.list.is_empty(){q.write_buffer(&self.changes,0,bytemuck::cast_slice(&self.field.list))}
  }

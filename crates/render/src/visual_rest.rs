@@ -218,9 +218,11 @@ impl Rest {
         }
     }
 }
-/// The box of a piece in still air and where this wind leans it on average.
+/// The box of a piece in still air and where this wind leans it on average. The
+/// wind is a little different in every frame. Whole steps let the box stay the
+/// same in most of them, and with it the light that meets it.
 pub(super) fn swept(mut still: Bounds, by: art::visual::wind::Wind, wind: f32) -> Bounds {
-    let lean = by.mean_lean(wind);
+    let lean = (by.mean_lean(wind) * 64.).round() / 64.;
     still.union(Bounds { lo: still.lo + lean, hi: still.hi + lean });
     still
 }

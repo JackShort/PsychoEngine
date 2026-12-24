@@ -1911,6 +1911,8 @@ impl Planner {
         mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
     ) {
         let sight = sight.into();
+        // Beyond this a piece is one box, so that all who come later find room for theirs.
+        let split_limit = proxy_limit.min(crate::lighting::SPLIT_PROXIES);
         self.jobs.reset();
         self.instances.clear();
         self.objects.clear();
@@ -2824,7 +2826,7 @@ impl Planner {
                         };
                         let divides = divides && sheet.is_none();
                         // Without room for them now there is none later in this frame either.
-                        let full = self.proxies.len().saturating_add(proxies) > proxy_limit;
+                        let full = self.proxies.len().saturating_add(proxies) > split_limit;
                         let split = if !divides || full && row.is_none() {
                             vec![]
                         } else if let Some(skin) = piece.skin {
@@ -3160,7 +3162,7 @@ impl Planner {
                     let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
-                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= proxy_limit);
+                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
                         let first = self.proxies.len();
                         let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
                         self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));

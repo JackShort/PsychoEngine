@@ -4,11 +4,11 @@
 use super::{BoxProxy, Vec3};
 
 /// Total rows reserved before `TRACE_BASE` for static + dynamic box proxy BVH
-/// nodes and oriented plane records (`81_920 * 48 B = 3.75 MiB`). Fits the full
-/// `art::scene::MAX_PROXIES` (32,768 static proxies -> 65,535 BVH rows) plus a
-/// generous dynamic actor + oriented plane budget without ever overwriting
-/// traced mesh rows.
-pub(super) const ROWS: usize = 81_920;
+/// nodes and oriented plane records (`196_608 * 48 B = 9 MiB`). A forest has
+/// about 55,000 boxes that may move and 16,000 planes, which is 126,000 rows.
+/// Boxes beyond the room are left out by size and distance, so none reaches the
+/// traced rows.
+pub(super) const ROWS: usize = 196_608;
 #[derive(Default)]
 pub(super) struct Records {
     pub rows: Vec<BoxProxy>,
@@ -45,6 +45,10 @@ impl Records {
             self.rows.push(row)
         }
         self.fallbacks = source.len() - self.rows.len();
+    }
+    /// Whether these are other rows than those of the last frame.
+    pub fn renewed(&self) -> bool {
+        bytemuck::cast_slice::<_, u8>(&self.rows) != bytemuck::cast_slice::<_, u8>(&self.previous)
     }
     /// The world box can be identical before and after a rotation. Dirty
     /// nearby probes when a plane moves by roughly two centimetres.
@@ -124,9 +128,9 @@ mod tests {
     #[test]
     fn full_manifest_static_proxies_leave_room_for_dynamic_actors_and_planes() {
         let mut side = Records::default();
-        // 32,768 static proxies (65,535 BVH rows) fit comfortably inside ROWS = 81,920
+        // 32,768 static proxies (65,535 BVH rows) fit comfortably inside ROWS = 196,608
         // alongside dynamic actor BVH rows and oriented planes. Larger manifests (up to
-        // art::scene::MAX_PROXIES = 262,144) are prioritized into <= 38,912 static proxies
+        // art::scene::MAX_PROXIES = 262,144) are prioritized into <= 96,256 static proxies
         // by lighting::prioritize_proxies before reaching rigid::prepare.
         let static_bvh_rows = 2 * 32_768 - 1;
         let mut dynamic = vec![BoxProxy::default(); 512];

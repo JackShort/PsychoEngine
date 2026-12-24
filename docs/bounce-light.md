@@ -87,7 +87,7 @@ A new probe has few rays, and one of them can meet the wall right behind a lamp.
 
 ### Scenes with more boxes than rows
 
-Rays test at most 40,960 boxes of models that can move. A scene with more, such as a city, traces the ones that look largest from the focus, with more weight for those that glow. They are chosen again when the focus has gone 4 m. A film chooses them for every picture. A box that is taken in or left out for that wakes no probe: it is small or far, and nothing in the scene has changed.
+Rays test at most 98,304 boxes of models that can move, and fewer beside the boxes of static scenery. Up to 40,960 of them a piece of a model may stand as several boxes, and after that as one. `omittedProxies` under `geometry.visuals` in `inspect` counts the boxes without room. A scene that has some traces the ones that look largest from the focus, with more weight for those that glow. They are chosen again when the focus has gone 4 m. A film chooses them for every picture. A box that is taken in or left out for that wakes no probe: it is small or far, and nothing in the scene has changed.
 
 After a cut every probe is new. One in eight of the coarse and the wide grid goes first, so that every place has some light almost at once: in the first frame on Standard, in the second on Compact. All probes have light after 17 frames. Until then a probe without light counts as missing, and its neighbours or the next grid answer.
 
