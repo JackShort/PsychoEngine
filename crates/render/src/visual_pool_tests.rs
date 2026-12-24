@@ -187,7 +187,7 @@ fn pages_in_use_are_never_dropped_to_reach_a_smaller_pool() {
 }
 
 #[test]
-fn a_compaction_moves_more_pages_than_one_batch_holds() {
+fn one_step_moves_more_pages_than_one_batch_holds() {
     let pages = pages();
     let all = pages.iter().map(bytes).sum::<usize>();
     let Some(mut rig) = Rig::new(pages, all) else { return };
@@ -195,12 +195,16 @@ fn a_compaction_moves_more_pages_than_one_batch_holds() {
     for page in 32..122 {
         assert!(rig.load(page, 1, &idle));
     }
-    // Every page but the first few is in use, so only those can leave.
+    // Every page is in use but two at the front and two near the end, so the
+    // free space lies at both ends.
     let seen = 100;
-    let need = Demand { seen, needed: (0..200).map(|p| if p < 36 { 0 } else { seen }).collect() };
+    let need = Demand { seen, needed: (0..200).map(|p| if matches!(p, 32 | 33 | 119 | 120) { 0 } else { seen }).collect() };
     rig.r.retarget(all * 97 / 100);
     assert!(!rig.r.trim(&need).is_empty());
-    let moves = rig.r.compact();
+    // One run of all the free space takes every page between those.
+    let (v, i) = rig.r.pool();
+    let held = rig.r.resident().fold([0, 0], |n, (_, e)| [n[0] + e.vertex[1], n[1] + e.index[1]]);
+    let moves = rig.r.gather(v - held[0], i - held[1]);
     assert!(moves.len() > 2 * Relocation::JOBS, "{}", moves.len());
     Relocation::new(&rig.d, (300, 1200)).apply(&rig.d, &rig.q, &rig.vertices, &rig.indices, FIXED, &moves);
     rig.check();

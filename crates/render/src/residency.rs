@@ -37,6 +37,20 @@ impl Pool{
             _=>self.capacity,
         }
     }
+    /// The stretch from one free run to another that holds `n` free elements
+    /// between them and the fewest used ones. A single run that is long enough
+    /// costs nothing. None when there is not that much room in all.
+    pub fn opening(&self,n:u32)->Option<Opening>{
+        let runs=self.free.iter().map(|(&start,&len)|(start,len)).collect::<Vec<_>>();
+        let (mut low,mut free,mut best)=(0,0,None::<Opening>);
+        for &(start,len) in &runs{
+            free+=len;
+            while free>n&&free-runs[low].1>=n{free-=runs[low].1;low+=1;}
+            let (from,to)=(runs[low].0,start+len);
+            if free>=n&&best.is_none_or(|b|to-from-free<b.cost){best=Some(Opening{cost:to-from-free,from,to})}
+        }
+        if n==0{Some(Opening{cost:0,from:0,to:0})}else{best}
+    }
     pub fn alloc(&mut self,n:u32)->Option<u32>{
         if n==0{return Some(0)}
         let (&start,&len)=self.free.iter().find(|entry|*entry.1>=n)?;
@@ -74,6 +88,18 @@ impl Pool{
         Self{free,capacity}
     }
 }
+
+/// Where a pool can open a run, and how many used elements slide for it.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Opening{
+    pub cost:u32,
+    pub from:u32,
+    pub to:u32,
+}
+
+/// How many times its own size a new page may push aside, or evict beyond
+/// what it needs, before the other of the two is the better way.
+const SPREAD:u32=4;
 
 /// Most pages and bytes that one frame may slide while the pool shrinks.
 pub const SLIDE_PAGES:usize=8;
@@ -356,26 +382,27 @@ impl Residency{
         // resident page in place.
         let order=self.candidates(demand);
         let mut trial=(self.vertices.clone(),self.indices.clone(),self.used);
-        let mut take=0;
-        let mut compact=false;
-        loop{
-            if trial.2+bytes<=self.limit{
-                let mut probe=(trial.0.clone(),trial.1.clone());
-                if probe.0.alloc(v).is_some()&&probe.1.alloc(i).is_some(){break}
-                // Enough space, only scattered: sliding the resident pages
-                // together opens one run at the end of each pool.
-                if trial.0.capacity()-trial.0.used_total()>=v&&trial.1.capacity()-trial.1.used_total()>=i{compact=true;break}
+        let (mut take,mut extra)=(0,0);
+        let scattered=loop{
+            let spare=order.get(take);
+            if trial.2+bytes<=self.limit&&let (Some(a),Some(b))=(trial.0.opening(v),trial.1.opening(i)){
+                // Room enough, though maybe scattered. Sliding a few pages
+                // together opens a run. Where many would have to slide, more
+                // pages that no view needs leave instead, up to a point.
+                let near=a.cost<=v.saturating_mul(SPREAD)&&b.cost<=i.saturating_mul(SPREAD);
+                if near||spare.is_none()||extra>=bytes*SPREAD as usize{break a.cost>0||b.cost>0}
+                extra+=self.entries[spare.unwrap()].bytes;
             }
-            let Some(&victim)=order.get(take)else{self.deferred+=1;return None};
-            let e=self.entries[&victim];
+            let Some(victim)=spare else{self.deferred+=1;return None};
+            let e=self.entries[victim];
             trial.0.release(e.vertex[0],e.vertex[1]);
             trial.1.release(e.index[0],e.index[1]);
             trial.2-=e.bytes;
             take+=1;
-        }
+        };
         let evicted=order[..take].to_vec();
         for &p in &evicted{self.remove(p)}
-        let moves=if compact{self.compact()}else{vec![]};
+        let moves=if scattered{self.gather(v,i)}else{vec![]};
         let (a,b)=self.place(v,i).expect("planned allocation");
         if self.evicted.contains(&page){self.returns+=1;}
         self.entries.insert(page,Entry{vertex:[a,v],index:[b,i],bytes,installed:frame});
@@ -384,45 +411,36 @@ impl Residency{
         self.last_evicted.clone_from(&evicted);
         Some(Admission{vertex:a,index:b,evicted,moves})
     }
-    /// Slide every resident page to the lowest free addresses, keeping
-    /// their order in each pool. No destination passes its source. Apply
-    /// the vertex moves in ascending vertex destination and then the index
-    /// moves in ascending index destination: no move then writes a range a
-    /// later move still has to read.
-    pub fn compact(&mut self)->Vec<Move>{
-        let mut by_vertex=self.entries.iter().map(|(&p,e)|(e.vertex[0],p)).collect::<Vec<_>>();
-        let mut by_index=self.entries.iter().map(|(&p,e)|(e.index[0],p)).collect::<Vec<_>>();
-        by_vertex.sort_unstable();
-        by_index.sort_unstable();
-        let mut target=BTreeMap::<u32,[u32;2]>::new();
-        let mut next=0;
-        for (_,p) in by_vertex{
-            target.entry(p).or_default()[0]=next;
-            next+=self.entries[&p].vertex[1];
-        }
-        let used_v=next;
-        next=0;
-        for (_,p) in by_index{
-            target.entry(p).or_default()[1]=next;
-            next+=self.entries[&p].index[1];
-        }
-        let used_i=next;
-        let mut moves=vec![];
-        for (&p,&[v,i]) in &target{
-            let e=self.entries.get_mut(&p).unwrap();
-            if e.vertex[0]!=v||e.index[0]!=i{
-                moves.push(Move{page:p,vertex:[e.vertex[0],v],index:[e.index[0],i],vertices:e.vertex[1],indices:e.index[1]});
-                self.moved_bytes+=e.bytes as u64;
+    /// Open a run of `v` vertices and one of `i` indices, where the free space
+    /// holds them only in pieces. The pages inside the cheapest stretch slide
+    /// to its front, and all others stay. No destination passes its source.
+    /// Apply the vertex moves in ascending vertex destination and then the
+    /// index moves in ascending index destination: no move then writes a range
+    /// a later move still has to read.
+    pub fn gather(&mut self,v:u32,i:u32)->Vec<Move>{
+        let mut moves=BTreeMap::<u32,Move>::new();
+        for (kind,need) in [v,i].into_iter().enumerate(){
+            let pool=if kind==0{&self.vertices}else{&self.indices};
+            let capacity=pool.capacity();
+            let Some(Opening{cost:1..,from,to})=pool.opening(need)else{continue};
+            let run=|e:&Entry|if kind==0{e.vertex}else{e.index};
+            let mut inside=self.entries.iter().filter(|(_,e)|run(e)[1]>0&&(from..to).contains(&run(e)[0])).map(|(&p,e)|(run(e),p)).collect::<Vec<_>>();
+            inside.sort_unstable();
+            let mut next=from;
+            for ([_,n],page) in inside{
+                let e=self.entries.get_mut(&page).unwrap();
+                let m=moves.entry(page).or_insert(Move{page,vertex:[e.vertex[0];2],index:[e.index[0];2],vertices:e.vertex[1],indices:e.index[1]});
+                if kind==0{m.vertex[1]=next;e.vertex[0]=next;}else{m.index[1]=next;e.index[0]=next;}
+                next+=n;
             }
-            e.vertex[0]=v;
-            e.index[0]=i;
+            let mut runs=self.entries.values().map(run).collect::<Vec<_>>();
+            runs.sort_unstable();
+            let pool=if kind==0{&mut self.vertices}else{&mut self.indices};
+            *pool=Pool::holding(capacity,runs.into_iter());
         }
-        self.vertices=Pool::new(self.vertices.capacity());
-        self.vertices.alloc(used_v);
-        self.indices=Pool::new(self.indices.capacity());
-        self.indices.alloc(used_i);
+        self.moved_bytes+=moves.keys().map(|p|self.entries[p].bytes as u64).sum::<u64>();
         self.compactions+=1;
-        moves
+        moves.into_values().collect()
     }
     /// Evict until the resident bytes fit the ceiling or nothing more may
     /// go. Used when a diagnostic lowers the ceiling.
@@ -546,7 +564,7 @@ mod tests{
     }
 
     #[test]
-    fn scattered_space_compacts_in_order_and_opens_one_run(){
+    fn scattered_space_opens_one_run_with_the_fewest_moves(){
         // Five pages of 10 vertices and 30 indices, the pools exactly full.
         let pages=[(10,30);5];
         let mut r=Residency::new(1<<20,40,&pages);
@@ -560,25 +578,62 @@ mod tests{
         r.set_limit(None);
         let a=r.admit(40,20,60,100,&busy).unwrap();
         assert!(a.evicted.is_empty());
-        assert_eq!(a.moves,[
-            Move{page:34,vertex:[20,10],index:[60,30],vertices:10,indices:30},
-            Move{page:36,vertex:[40,20],index:[120,60],vertices:10,indices:30},
-        ]);
-        assert_eq!((a.vertex,a.index),(30,90));
+        // Only the page between the two holes slides. The last one stays.
+        assert_eq!(a.moves,[Move{page:34,vertex:[20,10],index:[60,30],vertices:10,indices:30}]);
+        assert_eq!((a.vertex,a.index),(20,60));
         for m in &a.moves{assert!(m.vertex[1]<=m.vertex[0]&&m.index[1]<=m.index[0]);}
         let mut spans=r.resident().map(|(_,e)|e.vertex).collect::<Vec<_>>();
         spans.sort_unstable();
-        assert_eq!(spans,[[0,10],[10,10],[20,10],[30,20]]);
+        assert_eq!(spans,[[0,10],[10,10],[20,20],[40,10]]);
         assert_eq!(r.report(&busy)["compactions"].as_u64(),Some(1));
-        // Index moves in index order never overwrite a later source even
-        // when the vertex order differs.
-        let mut order=a.moves.clone();
-        order.sort_unstable_by_key(|m|m.index[1]);
-        for (k,m) in order.iter().enumerate(){
-            for later in &order[k+1..]{
-                assert!(m.index[1]+m.indices<=later.index[0]);
+    }
+
+    #[test]
+    fn a_full_pool_moves_little_for_each_page_that_comes_and_goes(){
+        // Pages of many sizes, a tenth of which fit. Each view wants some
+        // that are not there, so nearly every one lands in scattered space.
+        let mut seed=7u32;
+        let mut random=|n:u32|{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>8)%n};
+        let pages=(0..4000).map(|_|{let n=600+random(900);(n,n*3)}).collect::<Vec<_>>();
+        let total=pages.iter().map(|p|p.0 as usize*44+p.1 as usize*4).sum::<usize>();
+        let mut r=Residency::new(total/10,44,&pages);
+        let (mut needed,mut installed,mut moved,mut most)=(vec![0;4100],0u64,0u64,0);
+        for frame in 1..200u64{
+            for _ in 0..20{
+                let k=random(4000);
+                let page=32+k;
+                needed[page as usize]=frame;
+                if r.entry(page).is_some(){continue}
+                let (v,i)=pages[k as usize];
+                let d=Demand{seen:frame,needed:needed.clone()};
+                let before=r.moved_bytes;
+                // What the graphics card holds at each address.
+                let old=r.resident().map(|(&p,e)|(p,*e)).collect::<BTreeMap<_,_>>();
+                let Some(a)=r.admit(page,v,i,frame,&d)else{continue};
+                installed+=r.bytes(v,i) as u64;
+                moved+=r.moved_bytes-before;
+                most=most.max(a.moves.len());
+                // The copies run in order. None may write where a later one
+                // still reads, or where a page lies that stays.
+                for kind in 0..2{
+                    let of=|e:&Entry|if kind==0{e.vertex}else{e.index};
+                    let mut steps=a.moves.iter().map(|m|if kind==0{(m.vertex,m.vertices,m.page)}else{(m.index,m.indices,m.page)}).collect::<Vec<_>>();
+                    steps.sort_unstable_by_key(|m|m.0[1]);
+                    for (n,([from,to],len,page)) in steps.iter().enumerate(){
+                        assert!(to<=from&&of(&old[page])==[*from,*len]&&of(r.entry(*page).unwrap())==[*to,*len]);
+                        assert!(steps[n+1..].iter().all(|later|to+len<=later.0[0]));
+                    }
+                    let mut spans=r.resident().map(|(_,e)|of(e)).collect::<Vec<_>>();
+                    spans.sort_unstable();
+                    assert!(spans.windows(2).all(|w|w[0][0]+w[0][1]<=w[1][0]));
+                }
             }
         }
+        assert!(r.evictions>1000&&r.compactions>100,"{} {}",r.evictions,r.compactions);
+        assert!(moved<installed*2,"{moved} bytes moved for {installed} installed");
+        assert!(most<=16,"{most} of {} pages moved at once",r.resident().count());
+        // The room it leaves free for that is small.
+        assert!(r.used()*100>r.budget*95,"{} of {}",r.used(),r.budget);
     }
 
     #[test]
@@ -675,8 +730,9 @@ mod tests{
         assert_eq!(full.candidates(&d),[32,34]);
         let a=full.admit(40,20,3,100,&d).unwrap();
         assert_eq!(a.evicted,[32,34]);
-        assert_eq!(a.moves,[Move{page:33,vertex:[10,0],index:[3,0],vertices:10,indices:3}]);
-        assert_eq!((a.vertex,a.index),(10,3));
+        // Its indices stay, since each hole already has room for the new ones.
+        assert_eq!(a.moves,[Move{page:33,vertex:[10,0],index:[3,3],vertices:10,indices:3}]);
+        assert_eq!((a.vertex,a.index),(10,0));
         // With 33 and the new page both protected nothing can make room.
         let d=demand(120,&[(33,119),(40,119)]);
         assert!(full.admit(41,10,3,120,&d).is_none());

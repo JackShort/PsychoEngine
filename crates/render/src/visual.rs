@@ -3397,7 +3397,7 @@ pub struct Visuals {
     /// foundation and conventional detail pages, which never move.
     fixed_vertices: usize,
     fixed_indices: usize,
-    /// Created on the first compaction of the pool.
+    /// Created when the first pages of the pool slide.
     relocation: Option<Relocation>,
     /// `relocation` in the making, off the main thread.
     #[cfg(not(target_arch = "wasm32"))]
