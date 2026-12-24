@@ -60,6 +60,15 @@ pub(super) fn tree(root: &Path) -> Result<Files> {
     walk(root, "", &mut files, false)?;
     Ok(files)
 }
+/// The folders of the plugins that the workspace builds. Others may lie beside them.
+fn plugins(manifest: &str) -> impl Iterator<Item = &str> {
+    manifest
+        .lines()
+        .skip_while(|l| !l.starts_with("members"))
+        .take_while(|l| !l.starts_with(']'))
+        .filter_map(|l| l.trim().strip_prefix('"')?.split_once('"').map(|(p, _)| p))
+        .filter(|p| p.starts_with("plugins/"))
+}
 pub(super) fn engine(root: &Path) -> Result<Files> {
     // Never descend into user projects, imported assets, local credentials,
     // exports, actor caches, private recordings or the current target tree.
@@ -69,24 +78,6 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "Cargo.lock",
         "LICENSE",
         "crates",
-        "plugins/ocean",
-        "plugins/atmosphere",
-        "plugins/vfx",
-        "plugins/cloth",
-        "plugins/fluids",
-        "plugins/vegetation",
-        "plugins/audio",
-        "plugins/character-animation",
-        "plugins/vehicles",
-        "plugins/destruction",
-        "plugins/crowds",
-        "plugins/network",
-        "plugins/cinema",
-        "plugins/navigation",
-        "plugins/npc",
-        "plugins/pcg",
-        "plugins/ui",
-        "plugins/importers",
         "assets/favicons/icon-512.png",
         "scripts",
         "tools/forks",
@@ -102,6 +93,9 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "README.md",
         "examples/programs",
     ] {
+        walk(root, part, &mut files, true)?;
+    }
+    for part in plugins(&fs::read_to_string(path(root, "Cargo.toml")?)?) {
         walk(root, part, &mut files, true)?;
     }
     for file in fs::read_dir(path(root, "docs")?)? {
@@ -161,7 +155,7 @@ mod tests {
         let root = ::engine::project::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
         let files = engine(&root)?;
         let mut included = 0;
-        for name in files.keys().filter(|n| n.starts_with("crates/") && n.ends_with(".rs")) {
+        for name in files.keys().filter(|n| (n.starts_with("crates/") || n.starts_with("plugins/")) && n.ends_with(".rs")) {
             let text = fs::read_to_string(path(&root, name)?)?;
             for call in ["include_str!(\"", "include_bytes!(\""] {
                 for file in text.split(call).skip(1).filter_map(|rest| rest.split('"').next()) {

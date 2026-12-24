@@ -145,3 +145,25 @@ fn cache_may_be_absent_but_must_remain_a_local_directory() -> Result<()> {
     }
     Ok(())
 }
+/// Cargo refuses a workspace that lacks one of its members.
+#[test]
+fn a_fork_has_every_crate_of_the_workspace() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let files = source::engine(&root)?;
+    let found = |dir: &str| -> Result<Vec<String>> {
+        let mut names = vec![];
+        for e in fs::read_dir(root.join(dir))? {
+            let name = format!("{dir}/{}/Cargo.toml", e?.file_name().to_string_lossy());
+            if root.join(&name).is_file() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    let manifests = [found("crates")?, found("plugins")?].concat();
+    assert!(manifests.len() > 20, "{manifests:?}");
+    for name in manifests {
+        assert!(files.contains_key(&name), "{name} is missing");
+    }
+    Ok(())
+}
