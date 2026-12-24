@@ -1446,6 +1446,13 @@ fn render_cargo_toml(
     if target == BuildTarget::Web {
         out.push('\n');
         out.push_str(&web_profile());
+        // A game's own plugin runs in every tick as well.
+        for ext in third_party {
+            out.push_str(&format!(
+                "[profile.web.package.{}]\nopt-level = 2\n",
+                toml_string(&ext.package_name)
+            ));
+        }
     }
 
     out

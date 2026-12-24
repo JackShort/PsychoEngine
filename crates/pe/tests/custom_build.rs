@@ -567,6 +567,10 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
     assert_eq!(web_res["ok"], json!(true));
     assert_eq!(web_res["firstPartyPlugins"], json!([]));
     assert_eq!(web_res["thirdPartyPlugins"], json!(["my_custom_plugin"]));
+    // Built for speed, like the engine's own code that runs in every frame.
+    let web_toml = fs::read_to_string(web_out.join("Cargo.toml")).unwrap();
+    let plugin_table = "[profile.web.package.\"my_custom_plugin\"]\nopt-level = 2\n";
+    assert!(web_toml.contains(plugin_table), "{web_toml}");
 
     let mut check_web = Command::new("cargo");
     check_web

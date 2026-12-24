@@ -42,7 +42,7 @@ Read all three totals on a static export. Each counts the entry, one manifest an
 
 The [profiler](profiling.md) charges each observed startup representation at its response size. A separate delivery test lists direct copies, checks both decoders, reconciles the actual responses and compares an independent `delivery.declared` calculation with the measured wire cost. Interpret `initialDirectBytes` only where the explicit response paths are available. A retry or a server without those paths can exceed that forecast.
 
-An export also says whether `initialTransferBytes` meets the Standard budget of 8,000,000 bytes (`standardTarget`) and the Compact one of 6,000,000 (`compactTarget`). The full player alone takes 6.0 MB of that. A game that should meet the Compact budget needs a player of its own with only the plugins it uses, from `pe build --custom PROJECT --target web`: without any plugin that player takes 4.5 MB. The profile `web` in `Cargo.toml` builds the player for size, except for the code that runs in every frame, and custom players take that profile over.
+An export also says whether `initialTransferBytes` meets the Standard budget of 8,000,000 bytes (`standardTarget`) and the Compact one of 6,000,000 (`compactTarget`). The full player alone takes 6.0 MB of that. A game that should meet the Compact budget needs a player of its own with only the plugins it uses, from `pe build --custom PROJECT --target web`: without any plugin that player takes 4.5 MB. The profile `web` in `Cargo.toml` builds the player for size, except for the code that runs in every frame, and custom players take that profile over. They build the plugins from `--add-plugin` for speed too.
 
 ## Browser handoff
 
