@@ -1059,9 +1059,14 @@ fn water_keeps_its_place_when_the_frame_origin_moves() {
     world::fixtures::streamed(proj, source, registry, 180, |run| {
         let state = run.plugin_state("ocean").unwrap().as_any().downcast_ref::<OceanState>().unwrap();
         let [dx, _, dz] = run.frame_shift();
-        // Waves are interpolated between points 1.5 m apart, so they differ by a centimetre. The
-        // last two are in the surf beside the skerry, while the courier is near.
-        let sea = [[60.0, -45.0], [70.0, 30.0], [130.5, -70.0], [-90.0, 50.0], [28.3, 7.2], [24.4, 9.4]].map(|[x, z]| {
+        // The courier leaves the packet behind, whose wake then needs detailed water of its own.
+        let own = state.shores.iter().flatten().any(|shore| shore.owner == "packet" && shore.weight == 1.0);
+        assert!(if own { run.state.tick > 90 } else { run.state.tick < 160 }, "tick {}", run.state.tick);
+        let [x, _, z] = state.hulls["packet"].diag.center;
+        // Waves are interpolated between points 1.5 m apart, so they differ by a centimetre. Two
+        // are in the surf beside the skerry, while the courier is near, and one is in the wake.
+        let wake = [x - dx - 12.0, z - dz];
+        let sea = [[60.0, -45.0], [70.0, 30.0], [130.5, -70.0], [-90.0, 50.0], [28.3, 7.2], [24.4, 9.4], wake].map(|[x, z]| {
             let at = vec3(x + dx, 0.0, z + dz);
             [at.x, state.sample(at, run.state.tick as f32 / 60.0).unwrap().height, at.z]
         });
@@ -1070,6 +1075,62 @@ fn water_keeps_its_place_when_the_frame_origin_moves() {
         places.extend(state.impulses.iter().map(|i| [i.point[0], 0.0, i.point[1]]));
         places
     });
+}
+
+/// Hulls too far from the coast get detailed water of their own, the nearest ones first. The rest
+/// leave no wake, and a hull near the coast changes nothing.
+#[test]
+fn far_hulls_get_detailed_water_of_their_own() {
+    let play = |boats: &[(f32, f32)], ticks: u32| {
+        let cfg = parse_ocean_config(json!({"spectral": {"level": 0, "wind": [6, 0], "fetch": 40000, "seed": 7}}));
+        let bed = Terrain { form: Landform::Flat, water: Water::Dry, elevation: -30.0, ..Default::default() };
+        let mut p = make_project_with(bed, Some(cfg), 0.0);
+        for (i, &(x, speed)) in boats.iter().enumerate() {
+            let e = json!({"id": format!("boat{i}"), "name": "Boat", "components": {"Transform": {"translation": [x, 30, 0]},
+                "Body": {"kind": "dynamic", "mass": 50000, "canSleep": false, "buoyancy": 0, "velocity": [speed, 0, 0],
+                    "shape": {"type": "box", "halfExtents": [8, 3, 2.5]}}, "PluginData": {"ocean.Hull": {"drag": [0, 1.1, 1.05]}}}});
+            p.scene.entities.push(serde_json::from_value(e).unwrap());
+        }
+        p.scene.entities.append(&mut world::fixtures::example().scene.entities);
+        p.game.play.get_or_insert_default();
+        let code = world::cook_rules("return { step(f) { return { state: {} } } }").unwrap();
+        let mut registry = PluginRegistry::new();
+        registry.register(OceanPlugin).unwrap();
+        let mut run = world::Run::new_with_plugins(&p, &code, 17, 0, std::sync::Arc::new(registry)).unwrap();
+        for _ in 0..ticks {
+            run.step().unwrap();
+        }
+        run.plugin_state("ocean").unwrap().as_any().downcast_ref::<OceanState>().unwrap().clone()
+    };
+    let owners = |s: &OceanState| s.shores.clone().map(|shore| shore.map(|shore| shore.owner));
+    let wakes = |s: &OceanState| -> Vec<bool> {
+        let of = |id: &String| s.trail.packets.iter().any(|p| p.impulse > 0.0 && p.owner == crate::trail::owner_key(id));
+        s.hulls.keys().map(of).collect()
+    };
+
+    let near = play(&[(10.0, 5.0)], 60);
+    assert_eq!((owners(&near), wakes(&near)), ([None, None, None], vec![true]));
+    assert_eq!(near.sea_packet[7], [0.0; 4]);
+
+    // One near, one that lies still, and four far ones of which the last is the farthest.
+    let boats = [(10.0, 5.0), (150.0, 0.0), (-300.0, 5.0), (400.0, 5.0), (520.0, 5.0), (700.0, 5.0)];
+    let far = play(&boats, 120);
+    assert_eq!(owners(&far), [Some("boat2".into()), Some("boat3".into()), Some("boat4".into())]);
+    assert_eq!(wakes(&far), [true, false, true, true, true, false]);
+    for shore in far.shores.iter().flatten() {
+        let [x, _, z] = far.hulls[&shore.owner].diag.center;
+        assert!((x - shore.middle[0]).abs().max((z - shore.middle[1]).abs()) < 4.0, "{shore:?} at {x} {z}");
+        assert_eq!(shore.weight, 1.0);
+        assert_eq!(crate::shelf::share(&far.sea_packet, x, z), 1.0);
+    }
+    assert_eq!(crate::shelf::share(&far.sea_packet, 700.0, 0.0), 0.0);
+
+    // A hull that comes to the coast gives its own back.
+    let back = |ticks| play(&[(70.0, -12.0)], ticks).shores[0].clone().map(|shore| (shore.owner, shore.weight));
+    assert_eq!(back(90), Some(("boat0".into(), 1.0)));
+    let closing = back(240).expect("still closing");
+    assert!(closing.0.is_empty() && closing.1 < 1.0 && closing.1 > 0.0, "{closing:?}");
+    assert_eq!(back(480), None);
 }
 
 // ============================================================================
@@ -1333,18 +1394,20 @@ fn validate_wgsl(name: &str, src: &str) {
 fn all_compute_and_common_wgsl_shaders_validate_with_naga() {
     let common = include_str!("../shaders/common.wgsl");
     let with_common = |src: &str| format!("{common}\n{src}");
+    let grids = include_str!("../shaders/coast_grids.wgsl");
+    let with_coast = |src: &str| format!("{common}\n{grids}\n{src}");
 
     let shaders: [(&str, String); 10] = [
         ("common.wgsl", common.to_string()),
         ("fft_rows.wgsl", include_str!("../shaders/fft_rows.wgsl").to_string()),
         ("fft_columns.wgsl", include_str!("../shaders/fft_columns.wgsl").to_string()),
         ("froth.wgsl", include_str!("../shaders/froth.wgsl").to_string()),
-        ("coast_floor.wgsl", include_str!("../shaders/coast_floor.wgsl").to_string()),
-        ("coast_force.wgsl", with_common(include_str!("../shaders/coast_force.wgsl"))),
-        ("coast_step.wgsl", with_common(include_str!("../shaders/coast_step.wgsl"))),
+        ("coast_floor.wgsl", with_coast(include_str!("../shaders/coast_floor.wgsl"))),
+        ("coast_force.wgsl", with_coast(include_str!("../shaders/coast_force.wgsl"))),
+        ("coast_step.wgsl", with_coast(include_str!("../shaders/coast_step.wgsl"))),
         ("coast_finish.wgsl", with_common(include_str!("../shaders/coast_finish.wgsl"))),
         ("spray_clear.wgsl", include_str!("../shaders/spray_clear.wgsl").to_string()),
-        ("spray_flight.wgsl", with_common(include_str!("../shaders/spray_flight.wgsl"))),
+        ("spray_flight.wgsl", with_coast(include_str!("../shaders/spray_flight.wgsl"))),
     ];
 
     for (name, src) in &shaders {

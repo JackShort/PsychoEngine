@@ -17,10 +17,11 @@
 var<workgroup> readings: array<atomic<u32>, 13>;
 
 fn spraySeafloor(p: vec2f) -> f32 {
-    let g = clamp((p - sea[7].xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
+    let at = coastAt(p);
+    let g = clamp((at.xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
     let i = min(vec2u(g), vec2u(254u));
     let a = g - vec2f(i);
-    let j = i.y * 256u + i.x;
+    let j = (u32(at.z) * 256u + i.y) * 256u + i.x;
     return mix(mix(bed[j], bed[j + 1u], a.x), mix(bed[j + 256u], bed[j + 257u], a.x), a.y);
 }
 
@@ -37,7 +38,7 @@ fn sprayRand(n: u32) -> f32 {
 fn sprayLevel(p: vec2f) -> f32 {
     return sea[0].x
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, p).x
-        + coastalSample(coast, oClamp, p - sea[7].xy).x;
+        + coastalSample(coast, oClamp, p).x;
 }
 
 fn sprayWind() -> vec2f {
@@ -130,9 +131,8 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
     }
 
     let wave = wavesSample(fftLong, fftMid, fftShort, oRepeat, p);
-    let near = p - sea[7].xy;
-    let shore = coastalSample(coast, oClamp, near);
-    let coupled = interactionSample(wake, oClamp, near);
+    let shore = coastalSample(coast, oClamp, p);
+    let coupled = interactionSample(wake, oClamp, p);
     let waterY = sea[0].x + wave.x + shore.x;
     let bedY = spraySeafloor(p);
     if (waterY <= bedY + 0.006) { return; }
@@ -145,8 +145,7 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
     if (source == 0u) {
         let steep = length(wave.zw) + 0.048 * max(0.0, wave.y);
         let offshore = smoothstep(0.125, 0.34, steep) * smoothstep(0.015, 0.27, wave.x);
-        let outside = smoothstep(57.5, 63.75, max(abs(near.x + 0.25), abs(near.y + 0.25)));
-        intensity = max(shore.y, outside * offshore);
+        intensity = max(shore.y, coastOpen(p) * offshore);
         intensity *= 0.48 + 0.52 * smoothstep(-0.32, 1.2, vertical);
         if (intensity < 0.035) { return; }
         planar += bearing * (0.55 + 1.6 * intensity) - wave.zw * 1.2 + scatter * 0.78;

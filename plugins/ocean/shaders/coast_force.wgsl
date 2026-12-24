@@ -20,8 +20,9 @@
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let cell = gid.xy;
-    let p = vec2f(cell) * 0.5 - 64.0 + sea[7].xy;
-    let uv = (vec2f(cell) + 0.5) / 256.0;
+    let grid = cell.y / 256u;
+    let p = coastCell(cell);
+    let uv = (vec2f(vec2u(cell.x, cell.y % 256u)) + 0.5) / 256.0;
     let dt = min(0.35, ocean.clock.y);
     let flags = u32(sea[4].y);
     let wind = sea[1].xy * sea[0].z;
@@ -35,7 +36,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (depth < 5.0 && depth > -0.5) {
         for (var i = 0u; i < 8u; i++) {
             let up = uv - bearing * ((f32(i) + 0.5) * 1.75 / 128.0);
-            shift += 1.75 * textureSampleLevel(coastBase, oClamp, up, 0.0).y;
+            shift += 1.75 * textureSampleLevel(coastBase, oClamp, coastRow(coastBase, up, grid), 0.0).y;
         }
         shift *= 1.0 - smoothstep(3.6, 5.0, depth);
         arrival = wavesSample(fftLong, fftMid, fftShort, oRepeat, p + bearing * shift);
@@ -139,10 +140,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let pressureDrift = select(vec2f(0.0), old.yz, old.w < 0.0) * exposed * smoothstep(1.65, 5.0, depth);
     let trail = uv - (drift + jet + pressureDrift) * dt / 128.0;
     let driftFoam = drift + jet + pressureDrift + 0.022 * wind + bearing * clamp(0.42 * shoreH, -0.48, 0.48);
-    let foam = textureSampleLevel(coast, oClamp, uv - driftFoam * dt / 128.0, 0.0).z;
+    let foam = textureSampleLevel(coast, oClamp, coastRow(coast, uv - driftFoam * dt / 128.0, grid), 0.0).z;
     let sand = textureLoad(coast, cell, 0).w;
-    let prop = textureSampleLevel(wake, oClamp, trail, 0.0).z;
-    let past = transport(uv - drift * dt / 128.0, wake, oClamp, false);
+    let prop = textureSampleLevel(wake, oClamp, coastRow(wake, trail, grid), 0.0).z;
+    let past = transport(uv - drift * dt / 128.0, wake, oClamp, grid, false);
     textureStore(coastMemory, cell, vec4f(foam, sand, prop, shift));
     textureStore(coastWaveA, cell, vec4f(quantizeToF16(past), clearance, shade));
 }

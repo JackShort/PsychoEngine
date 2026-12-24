@@ -13,7 +13,7 @@
 
 use crate::OceanPlugin;
 use crate::schema::{DEFAULT_SPRAY_CAPACITY, HYDRO_GPU_BYTES, OceanConfig};
-use crate::sim::OceanState;
+use crate::sim::{OceanState, SHORES};
 use crate::waves;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
@@ -33,6 +33,7 @@ const SLOT_SPRAY_FLIGHT: u32 = 4;
 const SLOT_DRAW: u32 = 5;
 
 const COAST_N: u32 = 256;
+const COAST_GRIDS: u32 = 1 + SHORES as u32;
 const FFT_N: u32 = 128;
 /// The coast's grid may go on by this many cells between two pictures and keep its foam.
 const COAST_SCROLL: u32 = 16;
@@ -57,6 +58,8 @@ const _: () = assert!(size_of::<OceanUniform>() == 96);
 /// Embedded native WGSL sources and linked shader builders for all 14 shaders.
 pub mod shaders {
     pub const COMMON: &str = include_str!("../shaders/common.wgsl");
+    /// Finds the coast's grids. For shaders that bind `sea`.
+    pub const COAST_GRIDS: &str = include_str!("../shaders/coast_grids.wgsl");
     pub const FFT_ROWS: &str = include_str!("../shaders/fft_rows.wgsl");
     pub const FFT_COLUMNS: &str = include_str!("../shaders/fft_columns.wgsl");
     pub const FROTH: &str = include_str!("../shaders/froth.wgsl");
@@ -79,6 +82,10 @@ pub mod shaders {
         out
     }
 
+    pub fn with_coast(src: &str) -> String {
+        with_common(&format!("{COAST_GRIDS}\n{src}"))
+    }
+
     pub fn link_draw_with_common(src: &str) -> String {
         render::link_shader(&with_common(src), true)
     }
@@ -94,15 +101,15 @@ pub mod shaders {
             ("fft_rows.wgsl", FFT_ROWS.to_string()),
             ("fft_columns.wgsl", FFT_COLUMNS.to_string()),
             ("froth.wgsl", FROTH.to_string()),
-            ("coast_floor.wgsl", COAST_FLOOR.to_string()),
-            ("coast_force.wgsl", with_common(COAST_FORCE)),
-            ("coast_step.wgsl", with_common(COAST_STEP)),
+            ("coast_floor.wgsl", with_coast(COAST_FLOOR)),
+            ("coast_force.wgsl", with_coast(COAST_FORCE)),
+            ("coast_step.wgsl", with_coast(COAST_STEP)),
             ("coast_finish.wgsl", with_common(COAST_FINISH)),
             ("spray_clear.wgsl", SPRAY_CLEAR.to_string()),
-            ("spray_flight.wgsl", with_common(SPRAY_FLIGHT)),
+            ("spray_flight.wgsl", with_coast(SPRAY_FLIGHT)),
             ("spray_draw.wgsl", link_draw_with_common(SPRAY_DRAW)),
-            ("surface_draw.wgsl", link_draw_with_common(SURFACE_DRAW)),
-            ("water_film.wgsl", link_draw_with_common(WATER_FILM)),
+            ("surface_draw.wgsl", render::link_shader(&with_coast(SURFACE_DRAW), true)),
+            ("water_film.wgsl", render::link_shader(&with_coast(WATER_FILM), true)),
             ("bounded_water.wgsl", link_bounded_water()),
         ]
     }
@@ -302,11 +309,12 @@ fn create_compute(
     })
 }
 
-/// The ground on the coast's grid around `middle`. A grid that went on by `by` cells keeps what
-/// `bed` has of it.
-fn sample_terrain_bed(bed: &mut Vec<f32>, terrain: &Terrain, middle: [f32; 2], by: Option<[i32; 2]>) {
+/// The ground on a grid of the coast around `middle`. A grid that went on by `by` cells keeps
+/// what `bed` has of it.
+fn sample_terrain_bed(bed: &mut [f32], terrain: &Terrain, middle: [f32; 2], by: Option<[i32; 2]>) {
     let n = COAST_N as i32;
-    let old = std::mem::replace(bed, vec![-10_000.0f32; (n * n) as usize]);
+    let old = bed.to_vec();
+    bed.fill(-10_000.0);
     if !terrain.has_ground() {
         return;
     }
@@ -421,17 +429,29 @@ struct SpectralGpu {
     spray_draw_bg: wgpu::BindGroup,
 
     // Runtime state tracking
-    /// What `bed` holds, the ground it is from and where its grid lies. Grids are counted in half
+    /// How many grids of the coast the textures and `bed` hold.
+    grids: u32,
+    /// What `bed` holds, the ground it is from and where its grids lie. Grids are counted in half
     /// metres from where the level opened.
     bed_cells: Vec<f32>,
     bed_digest: String,
-    bed_grid: [i32; 2],
-    /// The coast's grid and the frame's origin at the last update on the card, and at the next.
-    stepped: ([i32; 2], [f32; 3]),
-    next: ([i32; 2], [f32; 3]),
+    bed_grids: Grids,
+    /// The coast's grids and the frame's origin at the last update on the card, and at the next.
+    stepped: (Grids, [f32; 3]),
+    next: (Grids, [f32; 3]),
     froth_ready: bool,
     history_ready: bool,
     stepped_once: bool,
+}
+
+/// Where the open grids of the coast lie. The first is always open.
+type Grids = [Option<[i32; 2]>; COAST_GRIDS as usize];
+
+/// How far a grid went on, if it is still the same one.
+fn went_on(from: Option<[i32; 2]>, to: Option<[i32; 2]>) -> Option<[i32; 2]> {
+    let (from, to) = (from?, to?);
+    let by = [0, 1].map(|i| to[i].saturating_sub(from[i]));
+    by.iter().all(|by| by.unsigned_abs() <= COAST_SCROLL).then_some(by)
 }
 
 impl SpectralGpu {
@@ -665,7 +685,7 @@ impl SpectralGpu {
             d,
             "pe-ocean.coast_floor",
             &coast_floor_bgl,
-            shaders::COAST_FLOOR,
+            &shaders::with_coast(shaders::COAST_FLOOR),
         );
         let coast_floor_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-ocean.coast_floor.bg"),
@@ -702,7 +722,7 @@ impl SpectralGpu {
             d,
             "pe-ocean.coast_force",
             &coast_force_bgl,
-            &shaders::with_common(shaders::COAST_FORCE),
+            &shaders::with_coast(shaders::COAST_FORCE),
         );
         let coast_force_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-ocean.coast_force.bg"),
@@ -745,7 +765,7 @@ impl SpectralGpu {
             d,
             "pe-ocean.coast_step",
             &coast_step_bgl,
-            &shaders::with_common(shaders::COAST_STEP),
+            &shaders::with_coast(shaders::COAST_STEP),
         );
         let coast_step_bg = [
             d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -858,7 +878,7 @@ impl SpectralGpu {
             d,
             "pe-ocean.spray_flight",
             &spray_flight_bgl,
-            &shaders::with_common(shaders::SPRAY_FLIGHT),
+            &shaders::with_coast(shaders::SPRAY_FLIGHT),
         );
         let spray_flight_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-ocean.spray_flight.bg"),
@@ -905,7 +925,7 @@ impl SpectralGpu {
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&surface_draw_bgl)],
             immediate_size: 0,
         });
-        let surface_draw_src = shaders::link_draw_with_common(shaders::SURFACE_DRAW);
+        let surface_draw_src = render::link_shader(&shaders::with_coast(shaders::SURFACE_DRAW), true);
         let surface_draw_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pe-ocean.surface_draw"),
             source: wgpu::ShaderSource::Wgsl(surface_draw_src.into()),
@@ -974,7 +994,7 @@ impl SpectralGpu {
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&water_film_bgl)],
             immediate_size: 0,
         });
-        let water_film_src = shaders::link_draw_with_common(shaders::WATER_FILM);
+        let water_film_src = render::link_shader(&shaders::with_coast(shaders::WATER_FILM), true);
         let water_film_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pe-ocean.water_film"),
             source: wgpu::ShaderSource::Wgsl(water_film_src.into()),
@@ -1174,7 +1194,8 @@ impl SpectralGpu {
             spray_draw_bg,
             bed_cells: default_bed,
             bed_digest: String::new(),
-            bed_grid: [0; 2],
+            grids: 1,
+            bed_grids: Grids::default(),
             stepped: Default::default(),
             next: Default::default(),
             froth_ready: false,
@@ -1204,6 +1225,62 @@ impl SpectralGpu {
             mapped_at_creation: false,
         });
         self.sea_capacity_bytes = new_size;
+        self.rebind_coast(device, repeat_sampler, clamp_sampler, scene_copy_view);
+    }
+
+    /// Make room for all grids of the coast. The first one keeps what it remembers.
+    fn grow(
+        &mut self,
+        gpu: &GpuCtx<'_>,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+        scene_copy_view: &wgpu::TextureView,
+    ) {
+        self.grids = COAST_GRIDS;
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pe-ocean.grow"),
+        });
+        for (name, texture, view) in [
+            ("pe-ocean.coast", &mut self.coast, &mut self.coast_view),
+            ("pe-ocean.wake", &mut self.wake, &mut self.wake_view),
+            ("pe-ocean.coast_base", &mut self.coast_base, &mut self.coast_base_view),
+            ("pe-ocean.coast_drive", &mut self.coast_drive, &mut self.coast_drive_view),
+            ("pe-ocean.coast_pressure", &mut self.coast_pressure, &mut self.coast_pressure_view),
+            ("pe-ocean.coast_memory", &mut self.coast_memory, &mut self.coast_memory_view),
+            ("pe-ocean.coast_wave_a", &mut self.coast_wave_a, &mut self.coast_wave_a_view),
+            ("pe-ocean.coast_wave_b", &mut self.coast_wave_b, &mut self.coast_wave_b_view),
+            ("pe-ocean.coast_surf_a", &mut self.coast_surf_a, &mut self.coast_surf_a_view),
+            ("pe-ocean.coast_surf_b", &mut self.coast_surf_b, &mut self.coast_surf_b_view),
+        ] {
+            let extent = [COAST_N, COAST_N * COAST_GRIDS];
+            let (tall, tall_view) =
+                create_tex2d(gpu.device, name, extent, texture.format(), texture.usage());
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                tall.as_image_copy(),
+                texture.size(),
+            );
+            (*texture, *view) = (tall, tall_view);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        self.bed_cells = vec![-10_000.0; (COAST_N * COAST_N * COAST_GRIDS) as usize];
+        self.bed_digest.clear();
+        self.bed = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-ocean.bed"),
+            size: self.bed_cells.len() as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.rebind_coast(gpu.device, repeat_sampler, clamp_sampler, scene_copy_view);
+    }
+
+    fn rebind_coast(
+        &mut self,
+        device: &wgpu::Device,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+        scene_copy_view: &wgpu::TextureView,
+    ) {
         self.coast_floor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-ocean.coast_floor.bg"),
             layout: &self.coast_floor_bgl,
@@ -1477,9 +1554,9 @@ impl SpectralGpu {
         );
     }
 
-    /// Move what the coast remembers along with its grid, which went on by `by` cells. The rows
-    /// that come in keep what the edge had: the picture has faded to the open sea there.
-    fn scroll_history(&self, encoder: &mut wgpu::CommandEncoder, by: [i32; 2]) {
+    /// Move what the coast remembers along with its grid `k`, which went on by `by` cells. The
+    /// rows that come in keep what the edge had: the picture has faded to the open sea there.
+    fn scroll_history(&self, encoder: &mut wgpu::CommandEncoder, k: u32, by: [i32; 2]) {
         let size = wgpu::Extent3d {
             width: COAST_N - by[0].unsigned_abs(),
             height: COAST_N - by[1].unsigned_abs(),
@@ -1490,7 +1567,7 @@ impl SpectralGpu {
             mip_level: 0,
             origin: wgpu::Origin3d {
                 x: (sign * by[0]).max(0) as u32,
-                y: (sign * by[1]).max(0) as u32,
+                y: k * COAST_N + (sign * by[1]).max(0) as u32,
                 z: 0,
             },
             aspect: wgpu::TextureAspect::All,
@@ -1503,7 +1580,7 @@ impl SpectralGpu {
         }
     }
 
-    fn zero_history_textures(&self, queue: &wgpu::Queue) {
+    fn zero_history_textures(&self, queue: &wgpu::Queue, k: u32) {
         let zero = vec![0u8; (COAST_N * COAST_N * 8) as usize];
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
@@ -1527,7 +1604,9 @@ impl SpectralGpu {
             &self.coast_surf_a,
             &self.coast_surf_b,
         ] {
-            queue.write_texture(tex.as_image_copy(), &zero, layout, size);
+            let mut part = tex.as_image_copy();
+            part.origin.y = k * COAST_N;
+            queue.write_texture(part, &zero, layout, size);
         }
     }
 }
@@ -1876,11 +1955,17 @@ impl RenderPluginInstance for OceanRenderInstance {
         let tick = o.tick;
         let same_gpu_frame = self.last_gpu_frame == Some(frame.gpu_frame);
         let rewind = self.last_tick.is_some_and(|prev| tick < prev);
-        // The coast's grid lies the same in the world when the origin moves.
+        // The coast's grids lie the same in the world when the origin moves.
         let [x, _, z] = o.frame;
-        let grid = [o.coast[0] - x, o.coast[1] - z].map(|v| (v * 2.0) as i32);
-        let went_on = [0, 1].map(|i| grid[i].saturating_sub(sp.stepped.0[i]));
-        let jumped = went_on.iter().any(|by| by.unsigned_abs() > COAST_SCROLL);
+        let shores = o.shores.iter().map(|shore| shore.as_ref().map(|shore| shore.middle));
+        let middles: Vec<_> = [Some(o.coast)].into_iter().chain(shores).collect();
+        let grids: Grids = std::array::from_fn(|k| {
+            middles[k].map(|at| [at[0] - x, at[1] - z].map(|v| (v * 2.0) as i32))
+        });
+        if sp.grids < COAST_GRIDS && grids[1..].iter().any(Option::is_some) {
+            sp.grow(gpu, &self.repeat_sampler, &self.clamp_sampler, &self.scene_copy_view);
+        }
+        let jumped = went_on(sp.stepped.0[0], grids[0]).is_none();
         // The shore, the foam and the spray go on through a camera cut.
         let reset = frame.restart || rewind || !sp.history_ready || spray_resized || jumped;
         let delta_ticks = if reset {
@@ -1909,25 +1994,31 @@ impl RenderPluginInstance for OceanRenderInstance {
             sp.spray_capacity,
             moved,
         );
-        sp.next = (grid, o.frame);
+        sp.next = (grids, o.frame);
         gpu.queue
             .write_buffer(&sp.sea, 0, bytemuck::cast_slice(&o.sea_packet));
         gpu.queue
             .write_buffer(&sp.modes, 0, bytemuck::cast_slice(&o.modes_packet));
 
         let same_ground = sp.bed_digest == o.terrain_digest;
-        if !same_ground || sp.bed_grid != grid {
-            let by = same_ground.then(|| [0, 1].map(|i| grid[i].saturating_sub(sp.bed_grid[i])));
-            sample_terrain_bed(&mut sp.bed_cells, &o.terrain_snapshot, o.coast, by);
-            gpu.queue
-                .write_buffer(&sp.bed, 0, bytemuck::cast_slice(&sp.bed_cells));
+        for k in 0..grids.len() {
+            let Some(middle) = middles[k] else { continue };
+            if !same_ground || sp.bed_grids[k] != grids[k] {
+                let by = same_ground.then(|| went_on(sp.bed_grids[k], grids[k])).flatten();
+                let from = k * (COAST_N * COAST_N) as usize;
+                let cells = &mut sp.bed_cells[from..][..(COAST_N * COAST_N) as usize];
+                sample_terrain_bed(cells, &o.terrain_snapshot, middle, by);
+                gpu.queue
+                    .write_buffer(&sp.bed, from as u64 * 4, bytemuck::cast_slice(cells));
+            }
+            if reset || went_on(sp.stepped.0[k], grids[k]).is_none() {
+                sp.zero_history_textures(gpu.queue, k as u32);
+            }
+        }
+        if !same_ground {
             sp.bed_digest = o.terrain_digest.clone();
-            sp.bed_grid = grid;
         }
-
-        if reset {
-            sp.zero_history_textures(gpu.queue);
-        }
+        sp.bed_grids = grids;
 
         self.needs_froth = !sp.froth_ready || reset;
         self.needs_reset_history = reset;
@@ -1973,11 +2064,15 @@ impl RenderPluginInstance for OceanRenderInstance {
                     let draw_off = SLOT_DRAW * UNIFORM_STRIDE as u32;
                     let spray_off = SLOT_SPRAY_FLIGHT * UNIFORM_STRIDE as u32;
 
-                    let went_on = [0, 1].map(|i| sp.next.0[i].saturating_sub(sp.stepped.0[i]));
-                    if went_on != [0; 2] && went_on.iter().all(|by| by.unsigned_abs() <= COAST_SCROLL) {
-                        sp.scroll_history(encoder, went_on);
+                    for k in 0..COAST_GRIDS {
+                        let [from, to] = [&sp.stepped, &sp.next].map(|at| at.0[k as usize]);
+                        if let Some(by) = went_on(from, to).filter(|by| *by != [0; 2]) {
+                            sp.scroll_history(encoder, k, by);
+                        }
                     }
                     sp.stepped = sp.next;
+                    let grids = sp.next.0.iter().rposition(Option::is_some).map_or(1, |k| k as u32 + 1);
+                    let rows = COAST_N / 8 * grids;
 
                     // 1. FFT rows
                     {
@@ -2007,7 +2102,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         });
                         pass.set_pipeline(&sp.coast_floor_pipe);
                         pass.set_bind_group(0, &sp.coast_floor_bg, &[]);
-                        pass.dispatch_workgroups(COAST_N / 8, COAST_N / 8, 1);
+                        pass.dispatch_workgroups(COAST_N / 8, rows, 1);
                     }
                     // 4. Coast force -> coastDrive, coastPressure, coastMemory, coastWaveA
                     {
@@ -2017,7 +2112,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         });
                         pass.set_pipeline(&sp.coast_force_pipe);
                         pass.set_bind_group(0, &sp.coast_force_bg, &[draw_off]);
-                        pass.dispatch_workgroups(COAST_N / 8, COAST_N / 8, 1);
+                        pass.dispatch_workgroups(COAST_N / 8, rows, 1);
                     }
                     // 5. Coast step x4 (ping-pong A->B, B->A, A->B, B->A)
                     for step in 0..4u32 {
@@ -2028,7 +2123,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         });
                         pass.set_pipeline(&sp.coast_step_pipe);
                         pass.set_bind_group(0, &sp.coast_step_bg[(step % 2) as usize], &[off]);
-                        pass.dispatch_workgroups(COAST_N / 8, COAST_N / 8, 1);
+                        pass.dispatch_workgroups(COAST_N / 8, rows, 1);
                     }
                     // 6. Coast finish -> coast, wake, coastWaveB (headHistory)
                     {
@@ -2038,7 +2133,7 @@ impl RenderPluginInstance for OceanRenderInstance {
                         });
                         pass.set_pipeline(&sp.coast_finish_pipe);
                         pass.set_bind_group(0, &sp.coast_finish_bg, &[draw_off]);
-                        pass.dispatch_workgroups(COAST_N / 8, COAST_N / 8, 1);
+                        pass.dispatch_workgroups(COAST_N / 8, rows, 1);
                     }
                     // 7. Spray clear counters
                     {

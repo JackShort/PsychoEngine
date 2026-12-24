@@ -20,10 +20,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         textureStore(newWave, cell, textureLoad(oldWave, cell, 0));
         return;
     }
-    let east = min(cell + vec2i(1, 0), vec2i(255));
-    let west = max(cell - vec2i(1, 0), vec2i(0));
-    let north = min(cell + vec2i(0, 1), vec2i(255));
-    let south = max(cell - vec2i(0, 1), vec2i(0));
+    let east = vec2i(min(cell.x + 1, 255), cell.y);
+    let west = vec2i(max(cell.x - 1, 0), cell.y);
+    // The rows of this grid of the coast.
+    let row = cell.y % 256;
+    let start = cell.y - row;
+    let north = vec2i(cell.x, min(cell.y + 1, start + 255));
+    let south = vec2i(cell.x, max(cell.y - 1, start));
     let d = textureLoad(coastDrive, cell, 0);
     let h0 = d.z;
     let src = textureLoad(coastPressure, cell, 0);
@@ -59,8 +62,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         flux *= smoothstep(vec4f(0.0001), vec4f(0.004), face);
         if (cell.x == 0) { flux.y = 0.0; }
         if (cell.x == 255) { flux.x = 0.0; }
-        if (cell.y == 0) { flux.w = 0.0; }
-        if (cell.y == 255) { flux.z = 0.0; }
+        if (row == 0) { flux.w = 0.0; }
+        if (row == 255) { flux.z = 0.0; }
         var level = eta - stepRatio * dot(flux, vec4f(1.0));
         let relax = 1.0 - exp(-10.0 * dt * smoothstep(0.29, 1.25, h0));
         let blend = mix(relax, 1.0, smoothstep(1.20, 1.65, h0));
@@ -96,21 +99,21 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let around = vec4f(qe.x, qw.x, qn.x, qs.x);
     let c2 = 9.81 * clamp(min(vec4f(h0), depthN), vec4f(0.0), vec4f(0.72));
     let laplacian = 4.0 * dot(c2, around - ripple.x);
-    let edge = max(abs(f32(cell.x) - 127.5), abs(f32(cell.y) - 127.5));
+    let edge = max(abs(f32(cell.x) - 127.5), abs(f32(row) - 127.5));
     let damping = 0.62 + 5.0 * smoothstep(106.0, 127.0, edge) + 2.0 * (1.0 - smoothstep(0.0, 0.48, h0));
     if (offshore) {
         var previous = textureLoad(oldSurf, cell, 0);
         if (ocean.params.x == 0u && any(sea[1].zw != vec2f(0.0))) {
-            let uv = (vec2f(cell) + 0.5) / 256.0;
+            let uv = (vec2f(vec2i(cell.x, row)) + 0.5) / 256.0;
             let trace = uv - sea[1].zw * min(0.35, ocean.clock.y) / 128.0;
-            let advected = transport(trace, oldSurf, velocityClamp, true);
+            let advected = transport(trace, oldSurf, velocityClamp, gid.y / 256u, true);
             previous = vec4f(0.0, advected, -1.0);
         }
         let transported = select(vec2f(0.0), previous.yz, previous.w < -0.998);
         let mid = vec2f(1.0, 0.5 * dt);
         let core = vec2f(dot(qe - qw, mid), dot(qn - qs, mid));
         var gradient = core;
-        if (all(cell >= vec2i(2)) && all(cell <= vec2i(253)) && h0 > 4.0) {
+        if (all(vec2i(cell.x, row) >= vec2i(2)) && all(vec2i(cell.x, row) <= vec2i(253)) && h0 > 4.0) {
             let ex = vec2i(2, 0);
             let ez = vec2i(0, 2);
             let dx = textureLoad(oldWave, cell + ex, 0).xy - textureLoad(oldWave, cell - ex, 0).xy;
@@ -129,7 +132,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var hit = 0.0;
     if ((u32(sea[4].y) & 8u) != 0u && sea[5].y > 0.0) {
         let span = max(1u, ocean.ids.y);
-        let p = vec2f(cell) * 0.5 - 64.0 + sea[7].xy;
+        let p = coastCell(gid.xy);
         let imp_count = u32(sea[5].y);
         let imp_off = u32(sea[6].y);
         let imp_tick_off = u32(sea[6].w);

@@ -123,7 +123,7 @@ For a prepared prism that the plane cuts across two complete axes, the wet depth
 
 ## Resolution, timing and limitations
 
-* The 256 × 256 near field has 0.5 m cells from −64 m to 63.5 m in X and Z. In a streamed world it lies around the actor in `cells.focus` and follows in steps of 2 m. The interaction field tapers to open water over its outer band. Refraction uses an integrated incoming wave delay. A discharge solver with one to four bounded substeps drives beach run-up and hydraulic fronts. A separate signed field carries crossing disturbances and pressure wakes. The camera can leave this region. Persistent wakes, shoreline history and rock interactions remain local to the patch.
+* The 256 × 256 near field has 0.5 m cells from −64 m to 63.5 m in X and Z. In a streamed world it lies around the actor in `cells.focus` and follows in steps of 2 m. The interaction field tapers to open water over its outer band. Refraction uses an integrated incoming wave delay. A discharge solver with one to four bounded substeps drives beach run-up and hydraulic fronts. A separate signed field carries crossing disturbances and pressure wakes. The camera can leave this region. Persistent wakes, shoreline history and rock interactions remain local to the patch and to the [further squares](#detailed-water-in-more-than-one-place).
 * The hull channel supplies position, orientation, dimensions and contact. The near-field solver carries pressure head below an immersed hull. Only the exposed fraction contributes to local free-surface displacement and velocity. At the ends this fraction recovers with flow speed. The shader estimates a tapered waterplane and a soft sun shadow from the oriented bounds, including on vessels with custom displacement columns. It cannot recover an exact mesh or mast shadow. A passing hull also covers an existing ripple, which can reappear as the hull clears. Foam and propwash advect independently.
 * The draw shader reads actual directional shadows at displaced water positions. Up to eight local candidates contribute diffuse light and surface glints. Contact foam, wet sand and spray also use scene lighting. Proxy visibility can be an upper bound after 128 hierarchy visits. Late plugin draws do not cast into those maps.
 * The approximate contact shadow follows a tapered bow and a broad stern. At an immersed hull the visible shell limits reflected sky and direct glare. A thin layer of aerated wash can climb steep surfaces in the estimated footprint. The same current carries bubble detail across the waterline. This optical approximation uses the visible scene depth. Other steep geometry overlapping the wet footprint can also pick up the sheen. It adds no force or water volume.
@@ -148,9 +148,21 @@ In deep water the WebGPU solver carries horizontal pressure velocity in the Y an
 
 `coastWaveA.z` holds normalized signed hull clearance. Interpolate first, then apply `smoothstep(0, 1, clearance)` to obtain the exposed fraction. Multiply by the pressure velocity for open-water points inside the untapered region. The shader uses two overlapping, short current traces for foam detail, a separate below-surface scattering term and a pressure-driven foam motion vector. This optical model does not trace individual bubbles.
 
+## Detailed water in more than one place
+
+Up to three more squares of 128 m open where detailed water is needed too far from the first one:
+
+* In a streamed world the actors in `stream.focus` come first, in the order of that list.
+* Moving hulls that leave a wake come next, those nearest to the middle of the first square first. A hull that already has a square counts as 30% nearer and keeps it while it lies still, until another one needs it.
+* What another square covers needs none: a place within 52 m of its middle, along the farther axis.
+
+A square follows its actor in steps of 2 m. It fades in over one second. When it is no longer needed it stays where it is and fades out over four, so that its foam can go. Hulls that get none float on the open waves without a wake, as they do past the first square.
+
+The squares are part of the simulation: `surface()`, buoyancy, shoaling and wakes see the same water as the picture, and saves and digests hold them while one is open. They don't depend on the camera. A game that never opens one keeps its digests, and its textures have room for one square. The first further square makes room for all four, 22,020,096 bytes. An update then costs 458,752 invocations for each square up to the last open one.
+
 ## How the shoreline is computed
 
-The 256 × 256 grid samples a 128 m patch at 0.5 m spacing. Nine RGBA16F textures and one terrain buffer use 4,980,736 bytes. Seven dispatches cost 458,752 invocations per observed update. The final 6.25 m taper to the offshore spectrum. Terrain is fixed while the level is loaded. Tides and registered rock caps can vary during play.
+The 256 × 256 grid samples a 128 m patch at 0.5 m spacing. Ten RGBA16F textures and one terrain buffer use 5,505,024 bytes. Seven dispatches cost 458,752 invocations per observed update. Further squares lie below the first in the same textures. The final 6.25 m taper to the offshore spectrum. Terrain is fixed while the level is loaded. Tides and registered rock caps can vary during play.
 
 A short upwave integration of depth-dependent slowness bends incident crests, and conservation of approximate energy flux increases their amplitude. The solver limits crest height by depth. A local-inertial finite-volume model then moves the wet and dry front, limiting flux by available water and accounting for drag and drainage. The approximation uses one dominant incident bearing and a finite shoaling band. It does not resolve overturning air-water interfaces.
 

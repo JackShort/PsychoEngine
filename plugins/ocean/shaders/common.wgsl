@@ -28,7 +28,7 @@ struct SurfaceLight {
     specular: vec3f,
 }
 
-// Places on the coast's grid are measured from its middle, `sea[7].xy`.
+// Places on a grid of the coast are measured from its middle.
 fn coastUV(p: vec2f) -> vec2f {
     return (p + 64.25) / 128.0;
 }
@@ -36,6 +36,13 @@ fn coastUV(p: vec2f) -> vec2f {
 fn coastFade(p: vec2f) -> f32 {
     let r = abs(p + 0.25);
     return 1.0 - smoothstep(57.5, 63.75, max(r.x, r.y));
+}
+
+// The part of a texture that holds grid `k`. Nothing is read across its edge.
+fn coastRow(source: texture_2d<f32>, uv: vec2f, k: u32) -> vec2f {
+    let grids = textureDimensions(source).y / 256u;
+    if (grids <= 1u) { return uv; }
+    return vec2f(uv.x, (clamp(uv.y, 0.5 / 256.0, 255.5 / 256.0) + f32(k)) / f32(grids));
 }
 
 fn coastDir(d: vec2f) -> vec2f {
@@ -60,16 +67,8 @@ fn wavesSample(
          + textureSampleLevel(fftShort, sam, p / 8.0 + halfTexel, 0.0);
 }
 
-fn coastalSample(coast: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
-    return coastFade(p) * textureSampleLevel(coast, sam, coastUV(p), 0.0);
-}
-
-fn interactionSample(wake: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
-    return coastFade(p) * textureSampleLevel(wake, sam, coastUV(p), 0.0);
-}
-
-fn carryTap(source: texture_2d<f32>, sam: sampler, uv: vec2f, motion: bool) -> vec2f {
-    let tap = textureSampleLevel(source, sam, uv, 0.0);
+fn carryTap(source: texture_2d<f32>, sam: sampler, uv: vec2f, k: u32, motion: bool) -> vec2f {
+    let tap = textureSampleLevel(source, sam, coastRow(source, uv, k), 0.0);
     if (motion) {
         return select(vec2f(0.0), tap.yz, tap.w < -0.9999);
     }
@@ -77,7 +76,7 @@ fn carryTap(source: texture_2d<f32>, sam: sampler, uv: vec2f, motion: bool) -> v
 }
 
 // Nine filtered taps implement separable Catmull-Rom interpolation.
-fn transport(uv: vec2f, source: texture_2d<f32>, sam: sampler, motion: bool) -> vec2f {
+fn transport(uv: vec2f, source: texture_2d<f32>, sam: sampler, k: u32, motion: bool) -> vec2f {
     let cell = uv * 256.0 - 0.5;
     let frac = fract(cell);
     let f2 = frac * frac;
@@ -91,15 +90,15 @@ fn transport(uv: vec2f, source: texture_2d<f32>, sam: sampler, motion: bool) -> 
     let lo = (center - 1.0) / 256.0;
     let mid = (center + c / m) / 256.0;
     let hi = (center + 2.0) / 256.0;
-    let top = a.x * carryTap(source, sam, lo, motion)
-            + m.x * carryTap(source, sam, vec2f(mid.x, lo.y), motion)
-            + d.x * carryTap(source, sam, vec2f(hi.x, lo.y), motion);
-    let row = a.x * carryTap(source, sam, vec2f(lo.x, mid.y), motion)
-            + m.x * carryTap(source, sam, mid, motion)
-            + d.x * carryTap(source, sam, vec2f(hi.x, mid.y), motion);
-    let bot = a.x * carryTap(source, sam, vec2f(lo.x, hi.y), motion)
-            + m.x * carryTap(source, sam, vec2f(mid.x, hi.y), motion)
-            + d.x * carryTap(source, sam, hi, motion);
+    let top = a.x * carryTap(source, sam, lo, k, motion)
+            + m.x * carryTap(source, sam, vec2f(mid.x, lo.y), k, motion)
+            + d.x * carryTap(source, sam, vec2f(hi.x, lo.y), k, motion);
+    let row = a.x * carryTap(source, sam, vec2f(lo.x, mid.y), k, motion)
+            + m.x * carryTap(source, sam, mid, k, motion)
+            + d.x * carryTap(source, sam, vec2f(hi.x, mid.y), k, motion);
+    let bot = a.x * carryTap(source, sam, vec2f(lo.x, hi.y), k, motion)
+            + m.x * carryTap(source, sam, vec2f(mid.x, hi.y), k, motion)
+            + d.x * carryTap(source, sam, hi, k, motion);
     return a.y * top + m.y * row + d.y * bot;
 }
 
@@ -119,11 +118,6 @@ fn interfaceLobe(n: vec3f, v: vec3f, l: vec3f, noL: f32, alpha: f32) -> f32 {
     return min(18.0, dist * visibility * noL * fresnel);
 }
 
-fn washCurrentSample(flow: texture_2d<f32>, sam: sampler, p: vec2f, exposed: f32) -> vec2f {
-    let s = textureSampleLevel(flow, sam, coastUV(p), 0.0);
-    return select(vec2f(0.0), s.yz, s.w < -0.9999) * exposed * coastFade(p);
-}
-
 fn washTrace(seconds: f32) -> vec3f {
     let period = 0.76;
     let t = fract(seconds / period);
@@ -136,23 +130,19 @@ fn entrained(footprint: f32, wash: f32, bubblesAt: f32) -> f32 {
 
 fn washFilmSample(
     color: vec3f,
-    p: vec2f,       // on the coast's grid
     pattern: vec2f, // where bubbles are looked up, which stays when the origin moves
     dh: f32,
     power: f32,
     metres: f32,
-    exposed: f32,
+    flowAt: vec2f,
     totalIncident: vec3f,
     ambient: vec3f,
     seconds: f32,
     drift: vec2f,
     bubbles: texture_2d<f32>,
-    flow: texture_2d<f32>,
     oRepeat: sampler,
-    oClamp: sampler,
 ) -> vec3f {
     let at = pattern - seconds * drift;
-    let flowAt = washCurrentSample(flow, oClamp, p, exposed);
     let trace = washTrace(seconds);
     let a = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.x) * 0.151, 0.0);
     let b = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.y) * 0.151, 0.0);

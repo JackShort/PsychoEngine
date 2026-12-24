@@ -157,7 +157,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
 - A lamp in a cell shines only while the cell is live. Beyond that, only the emission of a stand-in shows where it is. Raise `load` to see lamps from farther away, or put a landmark in the shared scene.
-- Surf, shoaling waves, wakes and the thin water on a beach exist within 64 m of the actor in `cells.focus`. Farther away, also around the actors of `stream.focus`, the sea has its open waves only, in the picture as for what floats. Without a focus actor the 64 m count from the frame origin, so the shore changes when that moves.
+- Surf, shoaling waves, wakes and the thin water on a beach exist in squares that reach 64 m from their middle. One lies around the actor in `cells.focus`. Up to three more open for what is too far from it: first for the actors of `stream.focus`, in their order, then for moving hulls, the nearest first. Anywhere else the sea has its open waves only, in the picture as for what floats, and a hull leaves no wake. Without a focus actor the first square lies around the frame origin, so the shore there changes when that moves.
 - The sea belongs to the layer in which the level opens. Its shore follows the ground of that layer, also of cells that aren't live, and also while the origin is in another layer.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 

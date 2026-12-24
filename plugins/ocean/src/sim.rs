@@ -106,6 +106,34 @@ impl SpectralRuntime {
     }
 }
 
+/// How many squares of detailed water there can be besides `OceanState::coast`.
+pub const SHORES: usize = 3;
+/// Per tick: one opens in a second, and closes in four so that its foam can go.
+const SHORE_OPENS: f32 = 1.0 / 60.0;
+const SHORE_CLOSES: f32 = 1.0 / 240.0;
+
+/// Another 128 m of detailed water. Its place in the list stays the same as long as it is open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shore {
+    pub middle: [f32; 2],
+    /// How much it counts, from 0 to 1.
+    pub weight: f32,
+    /// The actor it follows, none while it closes.
+    pub owner: String,
+}
+
+/// Bring the middle of detailed water to `at`, in steps of 2 m so that its half-metre grid lies
+/// the same in the world after every step.
+fn keep_around(middle: &mut [f32; 2], at: Vec2, frame: Vec2) {
+    if apart_by(at, Vec2::from(*middle)) > 3.0 {
+        *middle = (((at - frame) * 0.5).round() * 2.0 + frame).to_array();
+    }
+}
+
+fn apart_by(a: Vec2, b: Vec2) -> f32 {
+    (a - b).abs().max_element()
+}
+
 /// Complete deterministic runtime state for `pe-ocean`.
 #[derive(Clone, Debug)]
 pub struct OceanState {
@@ -133,6 +161,8 @@ pub struct OceanState {
     /// The middle in XZ of the 128 m where the coast, foam and wakes are worked out. It stays
     /// at the origin unless the world is streamed, and follows `cells.focus` there.
     pub coast: [f32; 2],
+    /// More such squares, for what is too far from the first.
+    pub shores: [Option<Shore>; SHORES],
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub basis: Modes,
@@ -242,6 +272,7 @@ impl OceanState {
             bodies_frame: [0.0; 3],
             dry_frame: [0.0; 3],
             coast: [0.0; 2],
+            shores: Default::default(),
             basis: Modes::EMPTY,
             sea_packet: waves::empty_sea(),
             modes_packet: [[0.0; 4]; 823],
@@ -279,7 +310,9 @@ impl OceanState {
         let imp_off = hull_off + hull_count * 4;
         let rock_off = imp_off + imp_count;
         let imp_tick_off = rock_off + rock_count;
-        let total_words = (imp_tick_off + imp_count).max(waves::SEA_MIN_WORDS);
+        let shore_off = imp_tick_off + imp_count;
+        let shores = self.shores.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
+        let total_words = (shore_off + shores).max(waves::SEA_MIN_WORDS);
 
         self.sea_packet.clear();
         self.sea_packet.resize(total_words, [0.0; 4]);
@@ -297,6 +330,14 @@ impl OceanState {
             imp_tick_off as f32,
         ];
         self.sea_packet[7][..2].copy_from_slice(&self.coast);
+        if shores > 0 {
+            self.sea_packet[7][2..].copy_from_slice(&[shores as f32, shore_off as f32]);
+        }
+        for (i, shore) in self.shores.iter().enumerate() {
+            if let Some(Shore { middle: [x, z], weight, .. }) = shore {
+                self.sea_packet[shore_off + i] = [*x, *z, *weight, 0.0];
+            }
+        }
         self.sea_packet[hull_off..hull_off + hull_count * 4]
             .copy_from_slice(&self.hull_packet[..hull_count * 4]);
         for (i, imp) in self.impulses.iter().enumerate() {
@@ -332,7 +373,10 @@ impl OceanState {
         for frame in [&mut self.frame, &mut self.bodies_frame, &mut self.dry_frame] {
             shift_place(frame, delta);
         }
-        self.coast = (Vec2::from(self.coast) + add.xz()).to_array();
+        let shores = self.shores.iter_mut().flatten().map(|shore| &mut shore.middle);
+        for middle in shores.chain([&mut self.coast]) {
+            *middle = (Vec2::from(*middle) + add.xz()).to_array();
+        }
         self.spectral.level += add.y;
         if let Some(authored) = &mut self.config.spectral {
             authored.level += add.y;
@@ -398,17 +442,73 @@ impl OceanState {
         self.live_ground.as_ref().unwrap_or(&self.terrain_snapshot)
     }
 
-    /// Keep the coast around what the cells of a streamed world follow, in steps of 2 m so that
-    /// its half-metre grid lies the same in the world after every step.
+    /// Keep the coast around what the cells of a streamed world follow.
     fn follow(&mut self, ctx: &TickCtx<'_>) {
-        let Some(region) = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
-            return;
-        };
-        let focus = region.world.grid.focus.as_ref().and_then(|id| ctx.poses.get(id));
-        let at = focus.map_or(Vec2::ZERO, |pose| Vec3::from(pose.translation).xz());
-        if (at - Vec2::from(self.coast)).abs().max_element() > 3.0 {
-            let frame = Vec2::from(self.frame_xz());
-            self.coast = (((at - frame) * 0.5).round() * 2.0 + frame).to_array();
+        let place = |id: &String| Some(Vec3::from(ctx.poses.get(id)?.translation).xz());
+        let frame = Vec2::from(self.frame_xz());
+        let region = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref());
+        if let Some(region) = region {
+            let focus = region.world.grid.focus.as_ref().and_then(place);
+            keep_around(&mut self.coast, focus.unwrap_or(Vec2::ZERO), frame);
+        }
+
+        // Who else needs one: first the other actors that keep cells live, then the hulls that
+        // leave a wake, those nearest to the coast first.
+        let coast = Vec2::from(self.coast);
+        let mut wanted = Vec::new();
+        if let Some(region) = region {
+            let others = region.world.stream.focus.iter().enumerate();
+            wanted.extend(others.filter_map(|(i, id)| Some((0, i as f32, id, place(id)?))));
+        }
+        for (id, hull) in &self.hulls {
+            let owns = self.shores.iter().flatten().any(|shore| shore.owner == *id);
+            let Some(pose) = ctx.physics.pose(id).filter(|pose| pose.enabled) else {
+                continue;
+            };
+            let through = Vec3::from(pose.velocity).xz() - Vec2::from(self.spectral.current);
+            let wake = hydro::emission(hull.diag.immersion, hull.config.wake) > 0.001;
+            let moves = wake && through.length_squared() > 0.25;
+            if moves || owns {
+                let at = Vec3::from(pose.translation).xz();
+                // Two at the same distance must not take it from each other all the time.
+                let away = at.distance(coast) * if owns { 0.7 } else { 1.0 };
+                wanted.push((if moves { 1 } else { 2 }, away, id, at));
+            }
+        }
+        wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(b.2)));
+        let mut picked: Vec<(&String, Vec2)> = Vec::new();
+        for (_, _, id, at) in wanted {
+            // What the detailed water of another covers needs none.
+            let owns = self.shores.iter().flatten().any(|shore| shore.owner == *id);
+            let apart = if owns { 44.0 } else { 52.0 };
+            let others = picked.iter().map(|(_, at)| *at).chain([coast]);
+            if picked.len() < SHORES && others.map(|o| apart_by(o, at)).all(|by| by > apart) {
+                picked.push((id, at));
+            }
+        }
+
+        for slot in &mut self.shores {
+            let Some(shore) = slot else { continue };
+            if let Some(i) = picked.iter().position(|(id, _)| **id == shore.owner) {
+                keep_around(&mut shore.middle, picked.remove(i).1, frame);
+                shore.weight = (shore.weight + SHORE_OPENS).min(1.0);
+            } else {
+                shore.owner.clear();
+                shore.weight -= SHORE_CLOSES;
+                if shore.weight <= 0.0 {
+                    *slot = None;
+                }
+            }
+        }
+        for (id, at) in picked {
+            let closing = |s: &Shore| s.owner.is_empty() && apart_by(s.middle.into(), at) < 44.0;
+            if let Some(shore) = self.shores.iter_mut().flatten().find(|shore| closing(shore)) {
+                shore.owner = id.clone();
+            } else if let Some(slot) = self.shores.iter_mut().find(|slot| slot.is_none()) {
+                let mut shore = Shore { owner: id.clone(), ..Shore::default() };
+                keep_around(&mut shore.middle, at, frame);
+                *slot = Some(shore);
+            }
         }
     }
 
@@ -995,9 +1095,20 @@ impl PluginState for OceanState {
 
         // Only a streamed world has these.
         let frames = [self.frame, self.bodies_frame, self.dry_frame];
-        if frames != [[0.0; 3]; 3] || self.coast != [0.0; 2] {
+        let shores = self.shores.iter().any(Option::is_some);
+        if frames != [[0.0; 3]; 3] || self.coast != [0.0; 2] || shores {
             frames.iter().for_each(|frame| w.f32s(frame));
             w.f32s(&self.coast);
+        }
+        if shores {
+            for shore in &self.shores {
+                w.bool(shore.is_some());
+                if let Some(shore) = shore {
+                    w.f32s(&shore.middle);
+                    w.f32(shore.weight);
+                    w.str(&shore.owner);
+                }
+            }
         }
 
         w.0
@@ -1237,6 +1348,15 @@ impl PluginState for OceanState {
             }
         }
         let coast = if r.pos < r.data.len() { r.f32_array()? } else { [0.0; 2] };
+        let mut shores: [Option<Shore>; SHORES] = Default::default();
+        if r.pos < r.data.len() {
+            for shore in &mut shores {
+                if r.bool()? {
+                    let (middle, weight) = (r.f32_array()?, r.f32()?);
+                    *shore = Some(Shore { middle, weight, owner: r.string(256)? });
+                }
+            }
+        }
         if r.pos != r.data.len() {
             return Err("trailing bytes in pe-ocean snapshot".into());
         }
@@ -1256,6 +1376,7 @@ impl PluginState for OceanState {
         self.rocks = rocks;
         [self.frame, self.bodies_frame, self.dry_frame] = frames;
         self.coast = coast;
+        self.shores = shores;
         self.rebuild_derived(None);
         Ok(())
     }

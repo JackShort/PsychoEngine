@@ -15,10 +15,26 @@ pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
 /// 14 m that a wave came over, and the 3 m that the actor in its middle may be ahead.
 pub const SIGHT: f32 = 82.0;
 
-/// How far a point is from the middle of the detailed water, along the farther axis.
+/// The middles of the detailed water past the first, and how much each one counts.
+fn more(sea: &[Row]) -> &[Row] {
+    let [_, _, count, from] = sea[7];
+    &sea[from as usize..][..count as usize]
+}
+
+/// How much of the detailed water reaches a point: all of it up to 57.5 m from a middle, along
+/// the farther axis, and none past 63.75 m. As in coast_grids.wgsl.
 #[inline]
-pub fn reach(sea: &[Row], x: f32, z: f32) -> f32 {
-    (x - sea[7][0] + 0.25).abs().max((z - sea[7][1] + 0.25).abs())
+pub fn share(sea: &[Row], x: f32, z: f32) -> f32 {
+    let open = |at: &Row| {
+        smooth(57.5, 63.75, (x - at[0] + 0.25).abs().max((z - at[1] + 0.25).abs()))
+    };
+    1.0 - more(sea).iter().fold(open(&sea[7]), |all, at| all * (1.0 - at[2] * (1.0 - open(at))))
+}
+
+/// Whether a hull here leaves a wake.
+pub fn covers(sea: &[Row], x: f32, z: f32) -> bool {
+    let near = |at: &Row| (x - at[0]).abs().max((z - at[1]).abs()) <= 64.0;
+    near(&sea[7]) || more(sea).iter().any(|at| at[2] > 0.0 && near(at))
 }
 
 fn terrain_bed(terrain: &Terrain, level: f32, x: f32, z: f32) -> f32 {
@@ -51,12 +67,7 @@ fn floor(packet: &[Row], terrain: &Terrain, p: [f32; 2]) -> f32 {
 pub fn contact(sea: &[Row], basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (Sample, f32, bool) {
     let level = sea[0][0];
     let shelf = sea[4][1] as u32 & 256 != 0;
-    let outside = reach(sea, x, z);
-    let taper = if shelf {
-        1.0 - smooth(57.5, 63.75, outside)
-    } else {
-        0.0
-    };
+    let taper = if shelf { share(sea, x, z) } else { 0.0 };
     let bottom = if taper > 0.0 {
         floor(sea, terrain, [x, z])
     } else {

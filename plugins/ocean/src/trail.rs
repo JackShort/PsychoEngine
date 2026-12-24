@@ -4,7 +4,7 @@
 //! using the exact Q15 spherical-mean propagator tables in `propagator.rs`.
 
 use crate::propagator::{MEAN, MOMENTUM};
-use crate::shelf::{reach, smooth};
+use crate::shelf::{covers, share, smooth};
 use crate::waves::{Row, Sample, bearing, exp_f32, sqrt_f32};
 
 const GROUP: u32 = 15;
@@ -318,7 +318,7 @@ impl TrailState {
             let [velx, _, velz, b] = sea[base + 1];
             let [fx, _, fz, _] = sea[base + 2];
             let force = sea[base + 3][3].min(3.0);
-            if force <= 0.001 || (x - sea[7][0]).abs().max((z - sea[7][1]).abs()) > 64.0 {
+            if force <= 0.001 || !covers(sea, x, z) {
                 continue;
             }
             let u = velx - cx;
@@ -354,13 +354,11 @@ impl TrailState {
 
     pub fn sample(&self, sea: &[Row], x: f32, z: f32, s: &mut Sample, bottom: f32) {
         let depth = sea[0][0] - bottom;
-        let edge = reach(sea, x, z);
-        if depth <= 1.65 || edge >= 63.75 {
+        let share = share(sea, x, z);
+        if depth <= 1.65 || share <= 0.0 {
             return;
         }
-        let release = exposed(sea, x, z, s.0)
-            * smooth(1.65, 5.0, depth)
-            * (1.0 - smooth(57.5, 63.75, edge));
+        let release = exposed(sea, x, z, s.0) * smooth(1.65, 5.0, depth) * share;
         if release <= 0.001 {
             return;
         }
@@ -437,11 +435,11 @@ impl TrailState {
         fade: &[Factors],
     ) {
         let depth = sea[0][0] - bottom;
-        let edge = reach(sea, x, z);
-        if depth <= 1.65 || edge >= 63.75 {
+        let share = share(sea, x, z);
+        if depth <= 1.65 || share <= 0.0 {
             return;
         }
-        let release = smooth(1.65, 5.0, depth) * (1.0 - smooth(57.5, 63.75, edge));
+        let release = smooth(1.65, 5.0, depth) * share;
         let mut sum = [0.0; 6];
         for &i in &mask.indices {
             if i < self.packets.len() && i < fade.len() {
