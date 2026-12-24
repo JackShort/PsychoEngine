@@ -4,7 +4,7 @@ use std::{borrow::Cow,path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Wr
 use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
 use flate2::{Compression,write::GzEncoder};
-use super::{desktop::{Os,Player},project::{atomic,local,cook_for}};
+use super::{desktop::{Os,Player},project::{atomic,local,cook_for,put,settle}};
 use world::{Project,Release};
 
 #[path="pack_reuse.rs"]
@@ -189,6 +189,7 @@ fn emit_compressed_only(
     stream: &[u8],
     startup: bool,
     limit: Option<u64>,
+    write: Keep,
 ) -> Result<Value> {
     let br_name = format!("{name}.br");
     check_limit(&br_name, stream.len(), limit)?;
@@ -198,7 +199,7 @@ fn emit_compressed_only(
             fs::remove_file(path)?;
         }
     }
-    atomic(local(dir, &br_name)?, stream)?;
+    write(&local(dir, &br_name)?, stream)?;
     Ok(json!({
         "path": name,
         "sha256": sha(data),
@@ -217,13 +218,23 @@ fn emit_compressed_only(
 fn emit(dir:&Path,name:&str,data:&[u8],startup:bool)->Result<Value>{
     emit_with_options(dir,name,data,startup,ExportOptions::default())
 }
+/// How a file of a build reaches the drive.
+type Keep=fn(&Path,&[u8])->Result<()>;
+/// One of the many files that count only once the manifest names them, see `put`.
+fn sealed_later(path:&Path,data:&[u8])->Result<()>{
+    fs::create_dir_all(path.parent().context("no parent")?)?;
+    put(path,data)
+}
 fn emit_with_options(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions)->Result<Value>{
+    emit_by(dir,name,data,startup,options,|path,data|atomic(path,data))
+}
+fn emit_by(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions,write:Keep)->Result<Value>{
    let is_discovery=name.ends_with("/manifest.json")||name=="manifest.json"||name=="index.html";
    let can_only=!is_discovery&&wire::standalone(name,data.len());
    if options.compressed_only&&can_only{
        let stream=wire::stream(name,data)?;
        if stream.len()<data.len(){
-           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes);
+           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes,write);
        }
    }
    let compressed=gz(data)?;
@@ -232,14 +243,14 @@ fn emit_with_options(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportO
    {
        let stream=wire::stream(name,data)?;
        if stream.len()<data.len(){
-           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes);
+           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes,write);
        }
    }
    check_limit(name,data.len(),options.max_file_bytes)?;
    check_limit(&format!("{name}.gz"),compressed.len(),options.max_file_bytes)?;
    let path=local(dir,name)?;
-   atomic(path,data)?;
-   atomic(local(dir,&format!("{name}.gz"))?,&compressed)?;
+   write(&path,data)?;
+   write(&local(dir,&format!("{name}.gz"))?,&compressed)?;
    let mut item=json!({"path":name,"sha256":sha(data),"bytes":data.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"startup":startup,"type":mime(name)});
    // Brotli for large, blocking resources. Retain gzip and the uncompressed
    // representation so a basic static host can still run the same build.
@@ -249,7 +260,7 @@ fn emit_with_options(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportO
            check_limit(&format!("{name}.br"),stream.len(),options.max_file_bytes)?;
            item["brotli"]=json!({"bytes":stream.len(),"sha256":sha(&stream)});
            if wire::direct(name,data.len(),compressed.len(),stream.len()){item["brotli"]["direct"]=json!(1);}
-           atomic(local(dir,&format!("{name}.br"))?,&stream)?;
+           write(&local(dir,&format!("{name}.br"))?,&stream)?;
        }
    }
    Ok(item)
@@ -385,12 +396,20 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
    let adopted=reuse.adopt(dest,&folder,&list,startup)?;
-   // Files that an earlier build could lend go one by one, as they share a folder.
-   let (lent,fresh):(Vec<_>,Vec<_>)=files.iter().filter(|(name,_)|!adopted.contains_key(*name)).partition(|(_,data)|reuse.could_lend(data));
+   // Files that the earlier build has as they are go one by one, as they share a
+   // folder. The rest is made on all threads and reaches the drive together.
+   let left:Vec<_>=files.iter().filter(|(name,_)|!adopted.contains_key(*name)).collect();
+   let same=each(&left,|(name,data)|Ok(reuse.lends(name,data,startup(name))))?;
+   let (lent,fresh):(Vec<_>,Vec<_>)=left.into_iter().zip(same).partition(|(_,same)|*same);
+   let (lent,fresh)=[lent,fresh].map(|l|l.into_iter().map(|(file,_)|file).collect::<Vec<_>>()).into();
    let made=each(&fresh,|(name,data)|{
       let relative=format!("{folder}/{name}");
-      emit_with_options(dest,&relative,data,startup(name),options)
+      emit_by(dest,&relative,data,startup(name),options,sealed_later)
    })?;
+   if let Some(path)=made.last().and_then(|item|item["path"].as_str()){
+      let only=if made.last().is_some_and(|item|item["brotli"]["only"]==1){".br"}else{""};
+      settle(&local(dest,&format!("{path}{only}"))?)?;
+   }
    let mut items:Vec<_>=fresh.into_iter().map(|(name,_)|name).zip(made).collect();
    for (name,data) in lent{
       items.push((name,reuse.emit(dest,name,&format!("{folder}/{name}"),data,startup(name))?));
@@ -461,7 +480,7 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
                wire::stream(&path,&data)?
            };
            if already_only||stream.len()<data.len(){
-               *item=emit_compressed_only(dest,&path,&data,&stream,startup,options.max_file_bytes)?;
+               *item=emit_compressed_only(dest,&path,&data,&stream,startup,options.max_file_bytes,|path,data|atomic(path,data))?;
                compressed_only_files+=1;
                continue;
            }
@@ -1005,6 +1024,27 @@ mod tests {
         }
         for bad in [json!({"deliveryProfile":"unknown"}),json!({"compressedOnly":"false"}),json!({"maxFileBytes":1023})] {
             assert!(ExportOptions::from_args(&bad).is_err());
+        }
+        Ok(())
+    }
+    /// The two ways to write leave the same files, also over ones of an export that broke off.
+    #[test]
+    fn files_that_reach_the_drive_together_are_the_same()->Result<()>{
+        let root=std::env::temp_dir().join(format!("engine-together-{}",std::process::id()));
+        let _guard=Staging(root.clone());
+        let (one,many)=(root.join("one"),root.join("many"));
+        let data=(0..90_000).map(|i|((i*17+i/31)%93) as u8).collect::<Vec<_>>();
+        fs::create_dir_all(&one)?;
+        fs::create_dir_all(many.join("app/scenery"))?;
+        fs::write(many.join("app/scenery/a.mesh"),b"broken off")?;
+        for (startup,compressed_only) in [(true,false),(false,false),(false,true)]{
+            let options=ExportOptions{compressed_only,..Default::default()};
+            let a=emit_with_options(&one,"app/scenery/a.mesh",&data,startup,options)?;
+            assert_eq!(a,emit_by(&many,"app/scenery/a.mesh",&data,startup,options,sealed_later)?);
+            for suffix in ["",".gz",".br"]{
+                let read=|dir:&Path|fs::read(dir.join(format!("app/scenery/a.mesh{suffix}"))).ok();
+                assert_eq!(read(&one),read(&many),"{suffix}");
+            }
         }
         Ok(())
     }

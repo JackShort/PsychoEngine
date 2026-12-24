@@ -61,8 +61,44 @@ fn encode(source: &[u8], quality: i32, standalone: bool) -> Result<Vec<u8>> {
         use_dictionary: !standalone,
         ..Default::default()
     };
+    if source.len() >= 2 * PART && quality < 10 {
+        return encode_parts(source, &settings);
+    }
     let mut stream = Vec::new();
     brotli::BrotliCompress(&mut &source[..], &mut stream, &settings)?;
+    Ok(stream)
+}
+
+/// What one thread compresses of a large file. The foundation of a city has 250 MB.
+const PART: usize = 8 << 20;
+
+/// One ordinary stream, made in parts that all look back at what is before them.
+/// Their number comes from the size alone, so every computer makes the same file.
+fn encode_parts(source: &[u8], settings: &brotli::enc::BrotliEncoderParams) -> Result<Vec<u8>> {
+    use brotli::enc::{
+        BrotliEncoderMaxCompressedSizeMulti, SliceWrapper, StandardAlloc, UnionHasher,
+        compress_multi,
+        threading::{Owned, SendAlloc},
+    };
+    struct Source(Vec<u8>);
+    impl SliceWrapper<u8> for Source {
+        fn slice(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let parts = (source.len() / PART).min(16);
+    let mut stream = vec![0; BrotliEncoderMaxCompressedSizeMulti(source.len(), parts)];
+    let mut hands = (0..parts)
+        .map(|_| SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit))
+        .collect::<Vec<_>>();
+    let bytes = compress_multi(
+        settings,
+        &mut Owned::new(Source(source.to_vec())),
+        &mut stream,
+        &mut hands,
+    )
+    .map_err(|e| anyhow::anyhow!("could not compress {} MB: {e:?}", source.len() >> 20))?;
+    stream.truncate(bytes);
     Ok(stream)
 }
 
@@ -260,6 +296,24 @@ mod tests {
         for name in ["player.js", "interface.mjs", "world.json", "audio.wav"] {
             assert!(!direct(name, 400_000, 100_000, 40_000));
         }
+    }
+
+    /// Records like those of a mesh, large enough for three parts.
+    #[test]
+    fn a_large_file_is_one_stream_made_in_parts() -> Result<()> {
+        let source = (0..(3 * PART + 12_345) / 4)
+            .flat_map(|i| ((i as f32 * 0.01).sin() * 100. + (i % 7) as f32).to_le_bytes())
+            .collect::<Vec<_>>();
+        let stream = encode(&source, 5, true)?;
+        let mut back = Vec::new();
+        brotli::BrotliDecompress(&mut &stream[..], &mut back)?;
+        assert!(back == source);
+        assert_eq!(stream, encode(&source, 5, true)?, "every run makes the same");
+        let mut whole = Vec::new();
+        let settings = brotli::enc::BrotliEncoderParams { quality: 5, lgwin: 22, use_dictionary: false, ..Default::default() };
+        brotli::BrotliCompress(&mut &source[..], &mut whole, &settings)?;
+        assert!(stream.len() < whole.len() * 102 / 100, "{} {}", stream.len(), whole.len());
+        Ok(())
     }
 
     #[test]

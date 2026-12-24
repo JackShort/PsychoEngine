@@ -48,7 +48,7 @@ impl Reuse {
     /// less to recreate than to reopen and hash. In DevImmutable mode we lower
     /// the threshold so unchanged JS/CSS/Wasm/assets are O(1) hardlinked with
     /// zero gzip/brotli re-compression.
-    pub fn could_lend(&self, data: &[u8]) -> bool {
+    fn could_lend(&self, data: &[u8]) -> bool {
         self.previous.as_ref().is_some_and(|p| {
             data.len() >= if p.mode == ReuseMode::DevImmutable { 4_096 } else { 32_768 }
         })
@@ -68,6 +68,9 @@ impl Reuse {
             && m["build"].as_str().is_some_and(|id| item["path"] == format!("app-{id}/{key}"))
             && item["sha256"] == sha(data))
         .then_some(item)
+    }
+    pub fn lends(&self, key: &str, data: &[u8], startup: bool) -> bool {
+        self.entry(key, data, startup).is_some()
     }
     fn count(&mut self, input: usize, output: u64, linked: bool) {
         self.input_bytes += input as u64;
@@ -318,9 +321,11 @@ mod tests {
         assert_eq!(deferred["startup"], false);
         assert!(deferred.get("brotli").is_none());
         assert_eq!(reuse.hits, 1);
+        assert!(reuse.lends(key, &data, true) && !reuse.lends(key, &data, false));
         let edited = scratch()?;
         let mut modified = data;
         modified[100] ^= 1;
+        assert!(!reuse.lends(key, &modified, true));
         let changed = reuse.emit(&edited.0, key, &next, &modified, true)?;
         assert_ne!(changed["sha256"], new["sha256"]);
         assert_eq!(reuse.hits, 1);

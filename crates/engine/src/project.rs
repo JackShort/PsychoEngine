@@ -40,34 +40,46 @@ pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     f.write_all(data.as_ref())?;f.sync_all()?;drop(f);fs::rename(tmp,path)?;
     Ok(())
 }
-/// Write the generated files of a folder that is still being made. Nothing reads
-/// them before the folder is complete, so they get their names at once and reach
-/// the disk together. `atomic` waits for the drive once per file, which took
-/// minutes for a level with twenty thousand detail pages.
+/// Write the generated files of a folder that is still being made, see `put`.
+/// `atomic` waits for the drive once per file, which took minutes for a level
+/// with twenty thousand detail pages.
 pub(crate) fn fresh<B:AsRef<[u8]>+Sync>(files:&[(PathBuf,B)])->Result<()>{
     let folders=files.iter().filter_map(|(path,_)|path.parent()).collect::<std::collections::BTreeSet<_>>();
     for folder in folders{fs::create_dir_all(folder)?;}
-    crate::pack::each(files,|(path,data)|{
-        use std::io::Write;
-        let mut f=match fs::OpenOptions::new().create_new(true).write(true).open(path){
-            Ok(f)=>f,
-            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>return atomic(path,data),
-            Err(e)=>return Err(e).with_context(||format!("write {}",path.display())),
-        };
-        f.write_all(data.as_ref())?;
-        #[cfg(target_os="macos")]
-        {
-            use std::os::fd::AsRawFd;
-            // Hands the file to the drive. `sync_all` would also empty the
-            // drive's own cache, which is needed only once, below.
-            ensure!(unsafe{libc::fsync(f.as_raw_fd())}==0,std::io::Error::last_os_error());
-        }
-        #[cfg(not(target_os="macos"))]
-        f.sync_all()?;
-        Ok(())
-    })?;
+    crate::pack::each(files,|(path,data)|put(path,data))?;
+    files.last().map_or(Ok(()),|(path,_)|settle(path))
+}
+/// Write one of many files that nothing reads before all are there. It gets its
+/// name at once. One call of `settle` after the last file makes them all last.
+/// The folder exists.
+pub(crate) fn put(path:&Path,data:impl AsRef<[u8]>)->Result<()>{
+    use std::io::Write;
+    let mut f=match fs::OpenOptions::new().create_new(true).write(true).open(path){
+        Ok(f)=>f,
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>return atomic(path,data),
+        Err(e)=>return Err(e).with_context(||format!("write {}",path.display())),
+    };
+    f.write_all(data.as_ref())?;
+    hand_over(&f)
+}
+/// Hand a file to the drive. On a Mac `sync_all` would also empty the drive's
+/// own cache, which is needed only once for many files, in `settle`.
+pub(crate) fn hand_over(f:&fs::File)->Result<()>{
     #[cfg(target_os="macos")]
-    if let Some((path,_))=files.last(){fs::File::open(path)?.sync_all()?;}
+    {
+        use std::os::fd::AsRawFd;
+        ensure!(unsafe{libc::fsync(f.as_raw_fd())}==0,std::io::Error::last_os_error());
+    }
+    #[cfg(not(target_os="macos"))]
+    f.sync_all()?;
+    Ok(())
+}
+/// Wait until the drive has all that `hand_over` gave it. `path` is one of the files.
+pub(crate) fn settle(path:&Path)->Result<()>{
+    #[cfg(target_os="macos")]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(target_os="macos"))]
+    let _=path;
     Ok(())
 }
 pub fn save_json(path:impl AsRef<Path>,data:&impl Serialize)->Result<()>{
