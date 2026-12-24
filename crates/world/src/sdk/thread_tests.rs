@@ -327,6 +327,29 @@ fn queries_between_two_ticks_see_the_same_poses() {
 }
 
 #[test]
+fn behaviors_know_when_in_the_tick_an_action_began() {
+    let read = "c.state.n=c.subtick?Math.round(c.subtick.fire*1000):-1;if(c.subtick)c.subtick.fire=0;";
+    let mut p = crowd(6, 0, &format!("return {{onTick(c){{{read}}}}}"));
+    for batch in [false, true] {
+        if batch {
+            p = crowd(6, 0, &format!("return {{onBatch(call,rows){{for(const c of rows){{{read}}}}}}}"));
+            sdk(&mut p).behaviors.get_mut("motion").unwrap().batch = true;
+        }
+        for threads in [1, 3, 16] {
+            with_threads(threads, || {
+                let mut r = run(&p);
+                for (control, seen) in [(json!({"fire":1.0,"subtick":{"fire":0.375}}), 375), (json!({}), -1)] {
+                    r.control(control).unwrap();
+                    r.step().unwrap();
+                    let members = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members;
+                    assert!(members.values().all(|m| m.bindings["move"].state["n"] == seen), "batch {batch}, {threads} threads: {seen}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn measurements_list_the_calls_in_their_order() {
     let p = crowd(10, 0, "return {onTick(c){const done=c.profile?.span?.('work');c.state.n=c.query({limit:3}).rows.length}}");
     let play = |threads| {

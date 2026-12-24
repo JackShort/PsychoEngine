@@ -17,7 +17,7 @@ interface NativePlugin {
 interface Selection { tag?:string, layer?:number, has?:string[], near?:Vec3, min?:Vec3, max?:Vec3, radius?:number, limit?:number, columns?:string[], aggregate?:Record<string,(string|number)[]> }
 interface Aggregate { samples:number, missing:number, sum:number|null, min:number|null, max:number|null, mean:number|null }
 interface SelectionResult { count:number, truncated:boolean, aggregate?:Record<string,Aggregate>, rows:({id:string,ref:Handle,distance:number}&Data)[] }
-interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, hitRegions?:boolean, limit?:number }
+interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, hitRegions?:boolean, limit?:number, subtick?:number }
 interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
 interface SceneRevolved {type:"cylinder"|"cone", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
 type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneRevolved | SceneConvex | {type:"compound", parts:(SceneConvex|SceneRevolved)[]}
@@ -404,7 +404,9 @@ interface Weather {
 /** World timer, message and reload callbacks receive this context. Only step receives the full scene snapshot. */
 interface GameContext extends GameplayCalls, BatchFrame {
   owner:string, version:number, fromVersion:number, state:Data, results:Data, timers:TimerEvent[],
-  due:TimerEvent[], messages:Message[], pressed:Record<string,boolean>, released:Record<string,boolean>, weather:Weather
+  due:TimerEvent[], messages:Message[], pressed:Record<string,boolean>, released:Record<string,boolean>, weather:Weather,
+  /** When in the tick an action began, from 0 to 1. Only there if the platform measured one. */
+  subtick?:Record<string,number>
 }
 interface NpcPolicyCursor {
   policy:string, mode:string, since:number, ticksInMode:number, serial:number,
