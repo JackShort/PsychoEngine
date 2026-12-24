@@ -1,6 +1,6 @@
 # Packed geometry
 
-The graphics card reads the vertices and triangles of models in a packed form, much as Unreal's Nanite does. Nothing has to be turned on. In a city of dense buildings a triangle takes about 38 bytes with its vertices, where it took about 92.
+The graphics card reads the vertices and triangles of models in a packed form. Nothing has to be turned on. In a city of dense buildings a triangle takes about 38 bytes with its vertices, where it took about 92.
 
 ## What stays exact
 
@@ -38,4 +38,4 @@ A city of 13,450 entities with 630 lamps, 21,463 clustered pages and 21 million 
 | All model geometry on the card | 2,176 MB | 1,422 MB |
 | Median frame | 30.4 ms | 29.6 ms |
 
-Of the 142 bits of an average vertex there, 44 are the position, 36 the texture coordinate, 28 the colour, 24 the normal and 10 the tangent. A smooth mesh shares its vertices among more triangles and takes less. Epic's figure for Nanite, about 14 bytes a triangle, is an average over meshes that are mostly of that kind.
+Of the 142 bits of an average vertex there, 44 are the position, 36 the texture coordinate, 28 the colour, 24 the normal and 10 the tangent. A smooth mesh shares its vertices among more triangles and takes less. About 14 bytes a triangle, the figure often given for packed meshes, is an average over meshes that are mostly of that kind.
