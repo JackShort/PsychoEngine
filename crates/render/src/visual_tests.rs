@@ -1634,7 +1634,7 @@ fn clustered_casters_of_kept_shadow_maps_are_told_of_and_take_no_rows() {
 /// All that a frame hands on, to compare two planners.
 pub(super) fn handed_on(plan: &Planner) -> String {
     let batch = |b: &Batch| b.draws.iter().map(|d| (d.indices.clone(), d.instances.clone())).collect::<Vec<_>>();
-    let keys: Vec<_> = plan.shadow_keys.iter().flatten().map(|k| (k.center, k.radius, k.stamp)).collect();
+    let keys: Vec<_> = plan.shadow_keys.iter().flatten().chain(&plan.shadow_movers).map(|k| (k.center, k.radius, k.stamp, k.sway)).collect();
     format!(
         "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         bytemuck::cast_slice::<_, u32>(&plan.instances),
@@ -1642,7 +1642,7 @@ pub(super) fn handed_on(plan: &Planner) -> String {
         plan.planes.0.iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
         [&plan.opaque, &plan.transparent, &plan.shadow].map(batch),
         [&plan.sun_static, &plan.sun_dynamic].map(|b| b.each_ref().map(batch)),
-        [plan.sun_static_hash, plan.sun_dynamic_hash, plan.sun_wind_hash, plan.sun_non_wind_dynamic_hash],
+        [plan.sun_static_hash, plan.sun_static_places, plan.sun_dynamic_hash, plan.sun_wind_hash, plan.sun_non_wind_dynamic_hash],
         (plan.sun_static_count, plan.sun_dynamic_count, &plan.sun_piece_masks, plan.has_wind),
         (plan.stats.submitted, plan.stats.culled, plan.stats.hidden, plan.stats.visible, plan.stats.high),
         (plan.stats.triangles, plan.stats.opaque_triangles, plan.stats.programs, plan.stats.families),
@@ -1658,7 +1658,9 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         {"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[0,5,5]},"Light":{"color":"#ffffff","radius":25,"lumens":1200,"shadow":"map"}}},
         {"id":"tree","name":"Tree","components":{"Driver":{},"Visual":{"kind":"model","asset":"tree"}}},
         {"id":"wall","name":"Wall","components":{"Driver":{},"Visual":{"kind":"model","asset":"wall","translation":[1,0,0]}}},
-        {"id":"shade","name":"Shade","components":{"Driver":{},"Visual":{"kind":"model","asset":"shade","shadowOnly":true}}}
+        {"id":"shade","name":"Shade","components":{"Driver":{},"Visual":{"kind":"model","asset":"shade","shadowOnly":true}}},
+        {"id":"pane","name":"Pane","components":{"Driver":{},"Visual":{"kind":"model","asset":"pane","translation":[0,0,1]}}},
+        {"id":"tinted","name":"Tinted","components":{"Driver":{},"Visual":{"kind":"model","asset":"tinted","translation":[0,0,2]}}}
     ]));
     let mut m = Manifest::default();
     let mut g = Stream::default();
@@ -1668,12 +1670,19 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
     m.visuals.models[0].pieces.push(trunk);
     triangle(&mut m, &mut g, "wall");
     triangle(&mut m, &mut g, "shade");
+    // Clear glass casts no shadow, and tinted glass a part of one.
+    let glass = world::shading::Shading { family: world::shading::Family::Glass, ..Default::default() };
+    for (name, color) in [("pane", [1.; 4]), ("tinted", [0.3, 0.1, 0.1, 1.])] {
+        triangle(&mut m, &mut g, name);
+        let material = &mut m.visuals.models.last_mut().unwrap().pieces[0].material;
+        (material.shading, material.color) = (Some(glass), color);
+    }
     m.visuals.models[0].pieces[0].material.wind = Some(Wind { amplitude: 0.22, flutter: 0.04, frequency: 1.5 });
     m.visuals.models[1].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
     m.visuals.models[1].pieces[0].material.glow = [0.5; 3];
     m.visuals.models[1].detail = Some(Detail { page: 32, threshold: 1., ranges: vec![[0, 3]] });
     m.pages.push(scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
-    m.visuals.slots = vec![0, 1, 2];
+    m.visuals.slots = vec![0, 1, 2, 3, 4];
     let wide = Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.));
     let [mut kept, mut anew] = [(); 2].map(|_| {
         let mut plan = Planner::new(&p, &m, &mut g).unwrap();
@@ -1707,6 +1716,8 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
                 }
             }
             50 => state.emission = 3.,
+            // The page of the tree moves in the index buffer.
+            52 => [&mut kept, &mut anew].map(|p| p.models[0].base = Some(24)).iter().for_each(drop),
             55 => [&mut kept, &mut anew].map(|p| p.set_origin(vec3(64., 0., 0.))).iter().for_each(drop),
             _ => {}
         }
@@ -1728,8 +1739,11 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
         assert_eq!(ready(&anew), 0);
         if frame % 5 == 4 && state.section_mask == u32::MAX {
-            assert_eq!(ready(&kept), 4, "frame {frame}");
-            assert_eq!(kept.stats.submitted, 3, "the shade is not seen");
+            assert_eq!(ready(&kept), 6, "frame {frame}");
+            assert_eq!(kept.stats.submitted, 5, "the shade is not seen");
+            // Clear glass casts nothing until it is tinted.
+            let casters = kept.shadow_keys.as_ref().unwrap().len() + kept.shadow_movers.len();
+            assert_eq!(casters, if frame < 20 { 5 } else { 6 }, "frame {frame}");
         }
     }
     assert!(!kept.planes.0.is_empty());
@@ -1749,7 +1763,7 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         assert_eq!(boxes(&kept), boxes(&anew), "limit {limit}");
         split.push(kept.proxies.len());
     }
-    assert_eq!(split, [3, 3, 3, 3, 4, 4], "one box for each piece, or two for the wall");
+    assert_eq!(split, [5, 5, 5, 5, 6, 6], "one box for each piece, or two for the wall");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
