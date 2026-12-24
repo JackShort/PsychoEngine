@@ -1,12 +1,9 @@
 // The ground of a landscape in a browser (highland.psy, docs/terrain.md).
-// The patches a view draws must stay near one number wherever the camera
-// stands. Seen straight down, a hole must show the floor of the room below
-// it, and painted ground its layer. Along two even camera moves no part of
-// the picture may change in one step far more than in the steps beside it:
-// that is how bounce light, shadows or plants that switch would show. The
-// ground's own shape changes too little between levels to see here. The unit
-// tests in crates/render/src/land.rs measure that. Colours are linear and
-// come without jitter and screen effects.
+// Seen straight down, a hole must show the floor of the room below it, and
+// painted ground its material. Along two even camera moves no part of the
+// picture may change in one step far more than in the steps beside it: that
+// is how bounce light, shadows or a switching mesh would show. Colours are
+// linear and come without jitter and screen effects.
 //
 // node tests/e2e/landscape.mjs EXPORT, where EXPORT holds author.json
 import {strict as check} from 'node:assert'
@@ -27,10 +24,6 @@ const middle=(page,lens)=>page.evaluate(async lens=>{
   const [w,h]=JSON.parse(r.report()).internal.slice(2),n=16
   const px=await r.linearPixels((w-n)>>1,(h-n)>>1,n,n)
   return [0,1,2].map(k=>{let s=0;for(let i=k;i<px.length;i+=3)s+=px[i];return s*3/px.length})
-},{...plain,...lens})
-const land=(page,lens)=>page.evaluate(async lens=>{
-  await draw({...lens,cut:true,seconds:g.tick()/60},2)
-  return JSON.parse(r.report()).geometry.landscape
 },{...plain,...lens})
 
 // The largest change of a 32 pixel block in one step, over its change in the
@@ -62,28 +55,12 @@ const move=(page,{from,to,look,steps})=>page.evaluate(async({from,to,look,steps,
 const results={}
 await fixture(async page=>{
   await page.evaluate(async()=>{for(const p of meta.pages.slice(1))await load(p.id);g.advance(60)})
-  // Outward views from the valley floor, a flank, high above and the far corner.
-  const views={
-    valley:{eye:[0,-2,60],target:[6,-4,0],fov:60},flank:{eye:[300,150,300],target:[360,110,180],fov:55},
-    slope:{eye:[500,160,200],target:[620,190,40],fov:55},high:{eye:[0,900,900],target:[225,0,-450],fov:55},
-    corner:{eye:[1900,700,1900],target:[1000,300,1000],fov:55},
-  }
-  results.patches={}
-  for(const [name,lens] of Object.entries(views)){
-    const report=await land(page,lens)
-    check.equal(report.sideMetres,4096)
-    check.ok(report.groundTriangles===report.patches*2048,name)
-    results.patches[name]=report.patches
-  }
-  const counts=Object.values(results.patches)
-  check.ok(Math.min(...counts)>10&&Math.max(...counts)<=200,JSON.stringify(results.patches))
-
   const down=(x,z)=>({eye:[x,10,z+.01],target:[x,-20,z],fov:30})
   const [room,sand,grass]=[await middle(page,down(22,14)),await middle(page,down(-29,-10)),await middle(page,down(60,40))]
   Object.assign(results,{room,sand,grass})
   check.ok(room[0]>1.5*room[1],`the room's brown floor shows through the hole: ${room}`)
   check.ok(sand[0]>sand[1]&&sand[1]>sand[2],`painted sand: ${sand}`)
-  check.ok(grass[1]>1.2*grass[0],`unpainted grass: ${grass}`)
+  check.ok(grass[1]>1.2*grass[0],`grass: ${grass}`)
 
   results.moves={
     along:await move(page,{from:[300,150,300],to:[300,150,270],look:[60,-40,-120],steps:30}),

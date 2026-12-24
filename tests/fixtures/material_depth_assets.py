@@ -6,7 +6,7 @@ wrinkle maps for
 tests/fixtures/shading.assets, a decal surface with its glow for
 tests/fixtures/lighting-depth.assets, and a surface whose normal map tilts
 every normal one way for tests/fixtures/normal-frames.assets, and the grass,
-rock, sand, snow and grass blades of tests/fixtures/highland.assets. Output is deterministic, so running
+rock, sand and snow of tests/fixtures/highland.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
 
 python3 -B tests/fixtures/material_depth_assets.py
@@ -368,25 +368,6 @@ def ground_surface(seed, low, high, bump, rough, n=128):
     return archive.getvalue()
 
 
-def blades(n=128):
-    """Eight tapered grass blades standing on the lower edge, cut out."""
-    def pixel(x, y):
-        up = (n - 1 - y) / (n - 1)
-        for k in range(8):
-            h = zlib.crc32(bytes([k, 7]))
-            root, lean, tall = (k + 0.5) / 8, ((h & 255) / 255 - 0.5) * 0.12, 0.62 + (h >> 8 & 255) / 255 * 0.36
-            if up < tall and abs(x / n - root - lean * up * up) < 0.034 * (1 - up / tall) + 0.004:
-                shade = 0.72 + 0.28 * up
-                return (142 * shade, 186 * shade, 66 * shade, 255)
-        return (120, 158, 56, 0)
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-        info = zipfile.ZipInfo("blades_basecolor.png", date_time=(2026, 1, 1, 0, 0, 0))
-        info.compress_type, info.create_system = zipfile.ZIP_DEFLATED, 3
-        z.writestr(info, png(n, n, pixel))
-    return archive.getvalue()
-
-
 def decal_glow(n=64):
     """A green ring on black."""
     def pixel(x, y):
@@ -443,8 +424,6 @@ def main():
             ("sand", (150, 126, 88), (196, 172, 128), 3, 235), ("snow", (206, 214, 226), (246, 249, 252), 2, 150)]):
         (highland / f"{name}.zip").write_bytes(ground_surface(seed, low, high, bump, rough))
         entries.append(dict(id=name, file=f"{name}.zip", settings=dict(kind="surface"), **NOTICE))
-    (highland / "blades.zip").write_bytes(blades())
-    entries.append(dict(id="blades", file="blades.zip", settings=dict(kind="surface"), **NOTICE))
     (highland / "assets.json").write_text(json.dumps(entries, indent=2) + "\n", newline="\n")
 
 

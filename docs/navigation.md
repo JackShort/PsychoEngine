@@ -303,7 +303,7 @@ The larger share of a repair tick is followers planning again through the change
 
 ### Large landscapes
 
-The cost of a bake follows the number of cells. These are one `navigation.inspect` each, bake included, on `tests/fixtures/highland.psy`, a landscape of 4,096 m with almost every cell walkable. Processor time was read on a busy machine.
+The cost of a bake follows the number of cells. These are one `navigation.inspect` each, bake included, on `tests/fixtures/highland.psy` when it still was a landscape of 4,096 m with almost every cell walkable. Processor time was read on a busy machine.
 
 | Side of `bounds` | `cell` | Cells | Processor time | Peak memory |
 | --- | --- | --- | --- | --- |
