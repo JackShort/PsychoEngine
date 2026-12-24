@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 
 /// Minimum strands grown from card width when `Spec::strands == 0`.
 const MIN_DENSITY_STRANDS: f32 = 200.;
-/// Overflow-safe upper bound for density-derived strand counts (matches UE5 hero grooms).
+/// Overflow-safe upper bound for density-derived strand counts.
 pub const MAX_DENSITY_STRANDS: u32 = 1_000_000;
-/// Maximum straight base segments per strand (matches UE5 Groom curve point resolution).
+/// Maximum straight base segments per strand.
 pub const MAX_STRAND_SEGMENTS: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
