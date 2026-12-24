@@ -568,6 +568,28 @@ fn bind_rig(p: &mut crate::Project) -> crate::visual::evaluator::Rig {
     rig
 }
 
+#[test]
+fn ragdolls_and_hit_regions_share_one_copy_of_a_bound_model() {
+    use crate::physics::animated::{Catalog, prepare};
+    let (mut p, _) = linked_project();
+    bind_rig(&mut p);
+    let mut second = p.game.play.as_ref().unwrap().physics.ragdolls[0].clone();
+    second.actor = "actor2".into();
+    p.game.play.as_mut().unwrap().physics.ragdolls.push(second);
+    let actor = p.scene.entities.iter_mut().find(|e| e.id == "actor").unwrap();
+    actor.components.visual.as_mut().unwrap().clip = None;
+    let mut entity = actor.clone();
+    entity.id = "actor2".into();
+    p.scene.entities.push(entity);
+    let mut bound = Default::default();
+    let models = prepare(&p, &mut bound).unwrap();
+    assert_eq!((models.len(), bound.len()), (2, 1));
+    assert_eq!(std::sync::Arc::strong_count(&bound["rig"]), 3);
+    let _catalog = Catalog::prepare(&p, bound.clone()).unwrap();
+    // Its own cache, the clone above and at least one posed actor.
+    assert!(std::sync::Arc::strong_count(&bound["rig"]) > 4);
+}
+
 /// Walks along +X at 1.2 m/s, 0.3 m up so no foot starts in the ground,
 /// turned to face the walk, and falls on tick 20.
 const WALKING: &str = r#"function step(f){

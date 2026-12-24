@@ -15,8 +15,7 @@ use std::sync::Arc;
 
 /// One linked ragdoll actor's model, checked when the stage is built.
 pub(crate) struct Model {
-    rig: Rig,
-    keys: Tracks,
+    asset: Arc<BoundAsset>,
     anchor: placement::Anchor,
     direct: bool,
     fit: Mat4,
@@ -30,7 +29,7 @@ pub(crate) struct Model {
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Model")
-            .field("rigNodes", &self.rig.nodes.len())
+            .field("rigNodes", &self.asset.rig.nodes.len())
             .field("nodes", &self.nodes)
             .finish()
     }
@@ -38,8 +37,12 @@ impl std::fmt::Debug for Model {
 
 pub(crate) type Models = BTreeMap<String, Arc<Model>>;
 
-/// Models for the linked ragdoll actors that have a pose binding.
-pub(crate) fn prepare(p: &Project) -> Result<Models> {
+/// Models that were read once for all their placements.
+pub(crate) type Bound = BTreeMap<String, Arc<BoundAsset>>;
+
+/// Models for the linked ragdoll actors that have a pose binding. `bound`
+/// keeps what was read for [`Catalog::prepare`].
+pub(crate) fn prepare(p: &Project, bound: &mut Bound) -> Result<Models> {
     let mut models = Models::new();
     let Some(play) = p.game.play.as_ref() else {
         return Ok(models);
@@ -56,25 +59,17 @@ pub(crate) fn prepare(p: &Project) -> Result<Models> {
         let Some(id) = visual.asset.as_deref() else {
             continue;
         };
-        let Some(source) = p.assets.get(id) else {
+        let loaded = load_bound_asset(p, id, bound, &mut total);
+        let Some(asset) = loaded.map_err(|e| fail(format!("model {id}: {e}")))? else {
             continue;
         };
-        if source
-            .settings
-            .get(crate::visual::bones::asset::FIELD)
-            .is_none()
-        {
-            continue;
-        }
-        let (rig, keys, correction) =
-            crate::visual::bones::binding(source, &mut total)
-                .map_err(|e| fail(format!("model {id}: {e}")))?;
+        let rig = &asset.rig;
         let anchor = placement::Anchor::new(p, entity).map_err(fail)?;
         let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
         let fit = placement::fit(
             placement::local(Mat4::IDENTITY, visual),
             visual.size,
-            correction.as_ref(),
+            asset.correction.as_ref(),
         );
         if !fit.is_finite() {
             return Err(fail(format!("model {id} has a nonfinite placement")));
@@ -97,8 +92,7 @@ pub(crate) fn prepare(p: &Project) -> Result<Models> {
             })
             .collect::<Result<Vec<_>>>()?;
         let model = Model {
-            rig,
-            keys,
+            asset,
             anchor,
             direct,
             fit,
@@ -133,7 +127,7 @@ impl Model {
         };
         let model = parent * self.fit;
         let (clip, animation, looping, _) = placement::select(
-            &self.rig,
+            &self.asset.rig,
             state,
             self.direct,
             source.is_some(),
@@ -150,7 +144,7 @@ impl Model {
             speed: self.speed,
             model,
         };
-        self.rig.controlled(&self.keys, playback, &mut pose);
+        self.asset.rig.controlled(&self.asset.keys, playback, &mut pose);
         self.nodes
             .iter()
             .map(|&n| {
@@ -167,7 +161,7 @@ impl Model {
 }
 
 /// Decoded pose binding shared across all scene actors referencing the same model asset.
-struct BoundAsset {
+pub(crate) struct BoundAsset {
     rig: Rig,
     keys: Tracks,
     correction: Option<[f32; 16]>,
@@ -306,7 +300,7 @@ fn anchor_from_entities(
 fn load_bound_asset(
     project: &Project,
     id: &str,
-    cache: &mut BTreeMap<String, Arc<BoundAsset>>,
+    cache: &mut Bound,
     total: &mut usize,
 ) -> Result<Option<Arc<BoundAsset>>> {
     if let Some(existing) = cache.get(id) {
@@ -341,8 +335,8 @@ fn load_bound_asset(
 
 impl Catalog {
     /// Prepare bound animated actors and hit-region bindings for a project stage.
-    pub(crate) fn prepare(p: &Project) -> Result<Self> {
-        Self::prepare_with_cache(p, &p.scene.entities, p.game.terrain(), BTreeMap::new())
+    pub(crate) fn prepare(p: &Project, bound: Bound) -> Result<Self> {
+        Self::prepare_with_cache(p, &p.scene.entities, p.game.terrain(), bound)
     }
 
     /// Refresh actor and hit-region bindings after a streamed region shift,
@@ -360,7 +354,7 @@ impl Catalog {
         project: &Project,
         entities: &[Entity],
         terrain: &Terrain,
-        mut assets: BTreeMap<String, Arc<BoundAsset>>,
+        mut assets: Bound,
     ) -> Result<Self> {
         let by_id: BTreeMap<&str, &Entity> =
             entities.iter().map(|e| (e.id.as_str(), e)).collect();
