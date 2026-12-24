@@ -44,7 +44,7 @@ impl Node {
 
 impl Tree {
     /// What a player sees, by node. With `reach`, also what scrolling would bring into sight.
-    fn shown(&self, reach: bool) -> Vec<bool> {
+    pub(crate) fn shown(&self, reach: bool) -> Vec<bool> {
         let mut scrolled = vec![false; self.nodes.len()];
         let mut shown = Vec::with_capacity(self.nodes.len());
         for (i, n) in self.nodes.iter().enumerate() {

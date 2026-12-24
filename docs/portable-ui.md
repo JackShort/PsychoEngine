@@ -427,7 +427,7 @@ Style the two ends with `:dragging` and `:dragover`. `ui.drag` and `ui.over` hol
 
 ### Directional focus in grids
 
-Tab order is linear. Mark a container `spatial` and the arrows and the D-pad move by position among the focusable elements inside it: the nearest one in that direction, preferring the same row or column. Groups nest. From the edge of an inner group, focus continues into the group around it, which is how a bag and an equipment column sit side by side. Up and Down past the outermost group continue in tab order. Left and Right stop at its edge. Tab is unchanged.
+Tab order is linear. It includes what is scrolled out of sight: Tab, the arrows and the D-pad scroll the next element into view and focus it. Mark a container `spatial` and the arrows and the D-pad move by position among the focusable elements inside it: the nearest one in that direction, preferring the same row or column. Groups nest. From the edge of an inner group, focus continues into the group around it, which is how a bag and an equipment column sit side by side. Up and Down past the outermost group continue in tab order. Left and Right stop at its edge. Tab is unchanged.
 
 ```jsx
 <panel id="bag" spatial style={{display:"grid",gridTemplateColumns:"repeat(4,72px)",gap:6}}>

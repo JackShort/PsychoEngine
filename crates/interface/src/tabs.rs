@@ -256,15 +256,20 @@ impl Router {
         let outer = *groups.last()?;
         let origin = from.bounds.intersect(from.clip);
         let across = direction.perp().abs();
-        let stops = t.tabs();
+        let stops = t.stops();
+        // What is out of sight counts where a box around the focus scrolls to it.
+        // Elsewhere it would lie behind or beyond what the player sees.
+        let near = |n: &Node| {
+            n.visible || t.reveal(&n.id).is_some_and(|moves| moves.iter().all(|(i, _)| chain.contains(i)))
+        };
         // Try the nearest group first, then each group that contains it.
         for group in groups {
             let mut best: Option<(f32, &Node)> = None;
             for n in stops
                 .iter()
-                .filter(|n| n.id != from.id && t.ancestors(&n.id).contains(&group))
+                .filter(|n| n.id != from.id && t.ancestors(&n.id).contains(&group) && near(n))
             {
-                let b = n.bounds.intersect(n.clip);
+                let b = if n.visible { n.bounds.intersect(n.clip) } else { n.bounds };
                 let delta = b.center() - origin.center();
                 let along = delta.dot(direction);
                 if along < 0.5 {

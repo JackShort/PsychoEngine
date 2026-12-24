@@ -793,14 +793,62 @@ impl Tree {
             viewport: view_logical,
         }
     }
+    /// What Tab stops at, in its order, and is in sight.
     pub fn tabs(&self) -> Vec<&Node> {
+        self.tab_order(&self.shown(false))
+    }
+    /// What Tab stops at, in its order, with all that scrolling brings into sight.
+    pub fn stops(&self) -> Vec<&Node> {
+        let mut nodes = self.tab_order(&self.shown(true));
+        nodes.retain(|n| n.visible || self.reveal(&n.id).is_some());
+        nodes
+    }
+    fn tab_order(&self, shown: &[bool]) -> Vec<&Node> {
         let mut nodes = self
             .nodes
             .iter()
-            .filter(|n| self.in_scope(n) && n.focusable && !n.disabled && n.visible && n.tab >= 0)
+            .zip(shown)
+            .filter(|(n, shown)| self.in_scope(n) && n.focusable && !n.disabled && **shown && n.tab >= 0)
+            .map(|(n, _)| n)
             .collect::<Vec<_>>();
         nodes.sort_by_key(|n| if n.tab == 0 { i32::MAX } else { n.tab });
         nodes
+    }
+    /// The boxes that have to scroll to show a node, each with its new offset.
+    /// `None` if the node stays out of sight all the same.
+    pub(crate) fn reveal(&self, id: &str) -> Option<Vec<(usize, f32)>> {
+        let chain = self.ancestors(id);
+        let mut inner = &self.nodes[*chain.first()?];
+        let mut moves = vec![];
+        // Where the node lies once the boxes inside the present one have scrolled.
+        let mut place = inner.local.transformed(inner.matrix);
+        for &i in &chain[1..] {
+            // These have a place of their own, whatever holds them.
+            if inner.world_root || ["surface", "listOf"].iter().any(|key| inner.props.get(*key).is_some()) {
+                break;
+            }
+            let n = &self.nodes[i];
+            if n.paint.clip {
+                if n.paint.scrollable && n.matrix.matrix2.determinant().abs() > 1e-8 {
+                    let row = place.transformed(n.matrix.inverse());
+                    let (above, below) = (row.y - n.content.y, row.hi().y - n.content.hi().y);
+                    let by = if above < 0. || row.height > n.content.height { above } else { below.max(0.) };
+                    let to = (n.scroll + by).clamp(0., n.scroll_limit);
+                    if (to - n.scroll).abs() > 0.01 {
+                        let step = n.matrix.transform_vector2(Vec2::new(0., n.scroll - to));
+                        place.x += step.x;
+                        place.y += step.y;
+                        moves.push((i, to));
+                    }
+                }
+                if place.intersect(n.local.transformed(n.matrix)).area() <= 0. {
+                    return None;
+                }
+            }
+            inner = n;
+        }
+        let rest = if inner.panel.is_some() { inner.panel_clip } else { inner.clip };
+        (place.intersect(rest).area() > 0.).then_some(moves)
     }
     #[inline(never)]
     fn mount_self(
@@ -1676,7 +1724,7 @@ impl Tree {
         "focus":input.focus,"capture":input.capture,"contacts":input.contacts,"hover":input.hover,"drag":input.drag,"rayHit":input.ray_hit,
         "diegetic":self.diegetic.as_ref().map(|d|json!({"center":d.spec.center,"orientation":d.spec.orientation,"width":d.spec.width,"height":d.spec.height,"curvatureRadius":d.radius,"segments":d.strips.len(),"depth":d.spec.depth})),
         "total":nodes.len(),"rows":rows,"start":start,
-        "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.tabs().iter().map(|n|&n.id).collect::<Vec<_>>(),
+        "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.stops().iter().map(|n|&n.id).collect::<Vec<_>>(),
         "readingOrder":semantics.iter().map(|v|&v["id"]).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
     }
 }

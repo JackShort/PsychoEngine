@@ -481,6 +481,19 @@ impl Router {
         {
             return Err(format!("unfocusable node {id}"));
         }
+        self.enter(t, id, e)
+    }
+    /// Focus a stop of [`Tree::stops`], and scroll it into sight if it isn't.
+    fn visit(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
+        for (i, to) in t.reveal(id).unwrap_or_default() {
+            let n = &t.nodes[i];
+            self.input.scroll.insert(n.id.clone(), to);
+            let delta = (to - n.scroll) * t.viewport.scale;
+            self.send(t, &n.id, "scroll", e, json!({"offset":to,"delta":delta}));
+        }
+        self.enter(t, id, e)
+    }
+    fn enter(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
         if id != self.input.focus {
             self.input.composing.clear();
             self.input.column = None;
@@ -495,7 +508,7 @@ impl Router {
         Ok(())
     }
     fn traverse(&mut self, t: &Tree, e: &Value, back: bool) -> Result<()> {
-        let tabs = t.tabs();
+        let tabs = t.stops();
         if tabs.is_empty() {
             return Ok(());
         }
@@ -510,7 +523,7 @@ impl Router {
                 }
             },
         );
-        self.focus(t, &tabs[i].id, e)
+        self.visit(t, &tabs[i].id, e)
     }
     fn press(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
         let n = t.get(id).ok_or_else(|| format!("unknown node {id}"))?;
@@ -681,7 +694,7 @@ impl Router {
                     _ if directed.is_some() => {
                         let to = directed.unwrap();
                         if to != focused {
-                            self.focus(t, &to, e)?
+                            self.visit(t, &to, e)?
                         }
                     }
                     "Tab" | "Next" | "DPadDown" | "DPadRight" => {

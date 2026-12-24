@@ -428,6 +428,13 @@ impl Surface {
                 if self.commands.len() + raised.len() <= MAX_COMMANDS {
                     self.commands.extend(raised)
                 }
+                // Focus went to something out of sight. Lay it out where it
+                // scrolls to, because the next key may already press it.
+                if self.tree.get(&self.router.input.focus).is_some_and(|n| !n.visible) {
+                    let model = self.model.clone();
+                    self.update(&model, self.requested_view.clone(), self.last_ms, self.last_matrix)?;
+                    self.needs_view = true;
+                }
                 routed
             }
         }

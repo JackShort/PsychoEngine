@@ -62,6 +62,33 @@ fn what_is_out_of_sight_can_be_scrolled_to_and_pressed() {
     assert!(row(&s, "row9")["outside"].is_null() && row(&s, "row0")["outside"] == true);
     tick(&mut s, 3., json!({"type":"activate","node":"row9","source":"accessibility"}));
     assert_eq!(s.state["picked"], "row9");
+    // Tab gets there without a reader, but not to the menu beside the screen.
+    let mut s = settings();
+    assert_eq!(s.router.input.focus, "music");
+    let rows = (0..12).map(|i| format!("row{i}")).collect::<Vec<_>>();
+    let stops = ["music", "visitor"].into_iter().chain(rows.iter().map(|r| r.as_str())).collect::<Vec<_>>();
+    assert_eq!(s.inspect(0, 64, false)["tabOrder"], json!(stops));
+    let inside = |s: &Surface, id: &str| {
+        let [row, view] = [id, "scroller"].map(|id| s.tree.get(id).unwrap().bounds);
+        row.y > view.y - 0.1 && row.hi().y < view.hi().y + 0.1
+    };
+    for (i, id) in stops.iter().chain(&stops[..1]).enumerate().skip(1) {
+        tick(&mut s, i as f32, json!({"type":"tab"}));
+        assert_eq!(s.router.input.focus, *id);
+        assert!(!id.starts_with("row") || inside(&s, id), "{id}");
+    }
+    for (i, id) in stops.iter().rev().enumerate() {
+        tick(&mut s, 20. + i as f32, json!({"type":"key","key":"Tab","shift":true}));
+        assert_eq!(s.router.input.focus, *id);
+        assert!(!id.starts_with("row") || inside(&s, id), "{id}");
+    }
+    assert_eq!(s.tree.get("scroller").unwrap().scroll, 0.);
+    // A press right after counts, before the next picture.
+    s.event(&json!({"type":"focus","node":"row2"})).unwrap();
+    s.event(&json!({"type":"tab"})).unwrap();
+    s.event(&json!({"type":"key","key":"Enter"})).unwrap();
+    tick(&mut s, 40., Value::Null);
+    assert_eq!(s.state["picked"], "row3");
 }
 
 #[test]

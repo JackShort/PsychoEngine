@@ -330,4 +330,28 @@ fn spatial_groups_move_by_direction_and_leave_at_their_edges() {
     assert_eq!(focus(&s), "s6");
     key(&mut s, "Tab");
     assert_eq!(focus(&s), "s7");
+    // With room for two rows only, the third and fourth scroll into sight. The button below comes
+    // after them, and from there the way back up leads to a row in sight.
+    let doc = json!({"jsx":r#"
+        function view(u){return <screen><panel id="all" spatial>
+          <panel id="grid" spatial>{Array.from({length:12},(_,i)=><button id={"s"+i} key={i}>{i}</button>)}</panel>
+          <button id="under">Under</button>
+        </panel></screen>}
+        function handle(e,s){}
+    "#,"css":"#all{flex-direction:column;gap:4px}#under{height:50px;width:200px}
+      #grid{display:grid;grid-template-columns:repeat(3,50px);gap:4px;height:104px;overflow:auto}#grid button{height:50px}"});
+    let mut s = Surface::load(&build(&doc)).unwrap();
+    tick(&mut s, 0., Value::Null);
+    for (keys, to, scroll) in [
+        (&["DPadRight", "DPadDown"][..], "s4", 0.),
+        (&["DPadDown"], "s7", 54.),
+        (&["DPadDown"], "s10", 108.),
+        (&["DPadDown"], "under", 108.),
+        (&["DPadUp"], "s9", 108.),
+        (&["DPadUp", "DPadUp"], "s3", 54.),
+        (&["DPadUp"], "s0", 0.),
+    ] {
+        assert_eq!(walk(&mut s, keys), to);
+        assert_eq!(s.tree.get("grid").unwrap().scroll, scroll, "{to}");
+    }
 }
