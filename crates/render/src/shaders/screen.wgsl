@@ -802,14 +802,23 @@ fn ycocg_to_rgb(c:vec3f)->vec3f{
     let t=c.x-c.z;
     return max(vec3f(0.),vec3f(t+c.y,c.x+c.z,t-c.y));
 }
+// What the display multiplies a colour by. temporal() compares colours as they will be
+// shown: its tolerances are shares of display white, and in a night scene that is
+// brightened six times they would otherwise hide half the light of a wall.
+var<private> taa_gain:f32=1.;
+fn auto_gain()->f32{return select(1.,clamp(exposure_read.state.x,.01,64.),f.display[4].z>.5);}
+fn shown_gain()->f32{
+    let balance=max(f.display[0].r,max(f.display[0].g,f.display[0].b));
+    return clamp(f.grade.y*select(1.,balance,balance>0.)*auto_gain(),.01,256.);
+}
 fn taa_tonemap(c:vec3f)->vec3f{
-    let p=max(vec3f(0.),c);
+    let p=max(vec3f(0.),c)*taa_gain;
     let m=max(p.r,max(p.g,p.b));
     return p/(1.+m);
 }
 fn taa_untonemap(c:vec3f)->vec3f{
     let m=max(c.r,max(c.g,c.b));
-    return c/max(1e-4,1.-m);
+    return c/(max(1e-4,1.-m)*taa_gain);
 }
 fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let center=.5*(aabb_max+aabb_min);
@@ -967,6 +976,7 @@ fn marks(d:vec4f)->u32{
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
+    taa_gain=shown_gain();
     let px=1./f.screen.xy;
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
@@ -1303,7 +1313,9 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         // while it was there, and a shadow leaves replaced history right beside
         // it. Look only where the clamp would change anything.
         let beyond=max(lo_y-hist_y,hist_y-hi_y);
-        if hold>0.&&!moves&&max(beyond.x,max(beyond.y,beyond.z))>.004{
+        let off_by=max(beyond.x,max(beyond.y,beyond.z));
+        if hold>0.&&!moves&&off_by>.002{
+            let held=hold;
             let o=inv*max(1.5,1.5/scale);
             // One missed slat can mark a single tap. A moving edge or
             // receding shadow leaves several marks in the same footprint.
@@ -1329,6 +1341,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
                 }
                 hold*=smoothstep(.6,.9,both);
             }
+            // Gradual, or light that changes on a smooth wall shows where it passed the limit.
+            hold=mix(held,hold,smoothstep(.002,.008,off_by));
         }
     }
     // A detail that this jitter phase missed is missing from the depth too. Where the
@@ -2010,10 +2024,9 @@ fn soft_bloom(uv:vec2f)->vec3f{
     }
     var hdr=focused;
     if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}
-    let auto_gain=select(1.,clamp(exposure_read.state.x,.01,64.),f.display[4].z>.5);
     let r=dot(uv-.5,uv-.5);
     let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
-    let color=grained(display_rgb(hdr*auto_gain,r),grain);
+    let color=grained(display_rgb(hdr*auto_gain(),r),grain);
     return vec4f(color,1.);
 }
 // 64-bin log2 luminance histogram ([-8, +8] EV) sampled at half resolution.

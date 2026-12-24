@@ -686,6 +686,7 @@ mod tests {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
+        let exposure = gpu::empty(&d, "tsr exposure", w::BufferUsages::STORAGE, 272);
         let uniform = gpu::empty(&d, "tsr frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
 
         // Spatial AA has no prior frame or motion bindings. Off must be an
@@ -748,10 +749,12 @@ mod tests {
                     gpu::tex(2, &motion.view),
                     gpu::sample(4, &sampler),
                     gpu::tex(5, &hist[1 - i].view),
+                    gpu::buf(15, &exposure),
                 ])
             });
             let mut last_idx = 0usize;
             for (step, (frame, img_px, mv_px)) in frames.iter().enumerate() {
+                let frame = &Frame { grade: art::vec4(0., 1., 0., 0.), ..*frame };
                 let idx = step % 2;
                 last_idx = idx;
                 q.write_buffer(&uniform, 0, bytemuck::bytes_of(frame));

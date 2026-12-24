@@ -521,6 +521,7 @@ impl RttSlot {
                         tex(2, &motion.view),
                         sample(4, &p.sampler),
                         tex(5, &hist[1 - i].view),
+                        buf(15, &r.exposure),
                     ],
                 )
             });

@@ -1967,7 +1967,9 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
             f.inv_clip = inverse;
             f.camera_dir = direction.extend(0.);
             f.settings[1] = u32::from(cut);
+            f.grade.y = 1.;
             let params = upload(&d, "temporal frame", w::BufferUsages::UNIFORM, &[f]);
+            let exposure = empty(&d, "temporal exposure", w::BufferUsages::STORAGE, 272);
             let bind = group(
                 &d,
                 &pipe,
@@ -1977,6 +1979,7 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
                     tex(2, &vectors.view),
                     sample(4, &sampler),
                     tex(5, &history.view),
+                    buf(15, &exposure),
                 ],
             );
             let mut cmd = d.create_command_encoder(&Default::default());

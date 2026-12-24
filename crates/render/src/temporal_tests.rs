@@ -59,6 +59,9 @@ struct Bench {
     pipe: w::RenderPipeline,
     sampler: w::Sampler,
     uniform: w::Buffer,
+    exposure: w::Buffer,
+    /// What the display multiplies the picture by.
+    gain: f32,
 }
 impl Bench {
     fn new() -> Option<Self> {
@@ -71,7 +74,8 @@ impl Bench {
             ..Default::default()
         });
         let uniform = gpu::empty(&d, "temporal frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
-        Some(Self { d, q, pipe, sampler, uniform })
+        let exposure = gpu::empty(&d, "temporal exposure", w::BufferUsages::STORAGE, 272);
+        Some(Self { d, q, pipe, sampler, uniform, exposure, gain: 1. })
     }
     fn write(&self, image: &Image, pixels: &[[f32; 4]]) {
         let raw: Vec<u8> = pixels.iter().flatten().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
@@ -142,6 +146,7 @@ impl Bench {
                 gpu::tex(2, &motion.view),
                 gpu::sample(4, &self.sampler),
                 gpu::tex(5, &history[1 - i].view),
+                gpu::buf(15, &self.exposure),
             ])
         });
         let (near, far) = (0.07, 490.);
@@ -184,6 +189,7 @@ impl Bench {
                 counts: [0, 0, 0, n],
                 settings: [0, u32::from(n == 0), 0, 0],
                 aux: vec4(0., 0., last.0.x, last.0.y),
+                grade: vec4(0., self.gain, 0., 0.),
                 motion_ctrl: vec4(0., 0., 0., if n < phases { 1. / (n + 1) as f32 } else { 0. }),
                 ..Default::default()
             };
@@ -428,6 +434,30 @@ fn a_soft_shadow_that_comes_to_rest_does_not_trail() {
     }
 }
 
+#[test]
+fn changing_light_draws_no_outlines_on_a_night_wall() {
+    let Some(mut bench) = Bench::new() else { return };
+    // The display brightens the picture by this much. The filter took a tenth of what
+    // it shows for equal, and where the light had changed by more the wall jumped.
+    bench.gain = 6.3;
+    for scale in [1., 0.66] {
+        let wall = |p: Vec2, n: u32| {
+            let t = (n.saturating_sub(20) as f32 / 30.).min(1.);
+            vec3(0.022, 0.019, 0.009) * (1. + 0.6 * t * (-p.distance_squared(vec2(90., 50.)) / 1800.).exp())
+        };
+        let frames = bench.film(scale, 64, |p, n| (wall(p, n), GROUND, Vec2::ZERO), |n| n >= 20);
+        let (mut step, mut late) = (0f32, 0f32);
+        for (frame, n) in frames.iter().zip(20..) {
+            let off: Vec<f32> = pixels().map(|(i, p)| frame[i] / shown(wall(p, n)) - 1.).collect();
+            for (i, _) in pixels().filter(|(_, p)| p.x > 4. && p.x < OUT[0] as f32 - 8. && p.y > 4. && p.y < OUT[1] as f32 - 4.) {
+                step = step.max((off[i + 4] - off[i]).abs());
+                late = late.max(off[i].abs());
+            }
+        }
+        eprintln!("scale {scale}: the light is {:.1} percent off, and {:.1} within 4 pixels", late * 100., step * 100.);
+        assert!(step < 0.02, "scale {scale}: a step of {:.1} percent within 4 pixels", step * 100.);
+    }
+}
 #[test]
 fn the_bars_of_a_still_grille_do_not_flash() {
     let Some(bench) = Bench::new() else { return };

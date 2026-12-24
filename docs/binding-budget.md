@@ -33,7 +33,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
 | Image formation `compose_lit` (separated SSR + SSGI) | 15 | 3 | 5 | 0 | 3 | 44,032 B |
 | Screen-space GI `ssgi_half` / `ssgi_filter` | 6 / 2 | 1 / 0 | 0 | 1 | 1 | 8,560 B |
-| Temporal super-resolution `temporal` (TSR) | 3 | 1 | 0 | 0 | 1 | 8,560 B |
+| Temporal super-resolution `temporal` (TSR) | 3 | 1 | 1 | 0 | 1 | 8,560 B |
 | Medium `inject_medium` / `integrate_medium` | 5 / 1 | 3 / 0 | 3 / 0 | 1 | 3 / 1 | 44,032 B / 8,560 B |
 | Contact shadows `contact_half` / `contact_filter` | 3 / 1 | 1 / 0 | 0 | 1 | 1 / 0 | 8,560 B / 0 B |
 | Display transfer `present` | 5 | 1 | 1 | 0 | 1 | 8,560 B |
