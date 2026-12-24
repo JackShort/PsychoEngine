@@ -1041,7 +1041,7 @@ pub fn compile_master_shader(
     })
 }
 
-/// Whether the `surface` hook of a translucent master shifts the opaque scene behind it.
+/// Whether the `surface` hook of a translucent master shifts what lies behind it.
 pub fn surface_bends_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
     mat.blend == crate::materials::BlendMode::Translucent
         && (mat.surface.as_deref()).is_some_and(|src| hook_calls(project, src, None, &["oe_bend_scene"]))

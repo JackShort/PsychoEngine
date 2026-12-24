@@ -2876,6 +2876,8 @@ impl Renderer{
       i:usize,
       base_scene:Option<&BindGroup>,
       custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      from:(usize,u32),
+      to:(usize,u32),
   ){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some(((m,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
@@ -2883,7 +2885,10 @@ impl Renderer{
       if draws.is_empty(){return}
       m.bind_model_buffers(pass,true);
       let mut active_master:Option<u32>=None;
-      for draw in draws{
+      for (k,draw) in draws.iter().enumerate().skip(from.0){
+          if k>to.0||(k==to.0&&to.1<=draw.instances.start){break}
+          let instances=if k==from.0{from.1.max(draw.instances.start)}else{draw.instances.start}..if k==to.0{to.1}else{draw.instances.end};
+          if instances.is_empty(){continue}
           let eff=if draw.custom_master!=0
               &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend()).is_some()
               &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
@@ -2909,7 +2914,53 @@ impl Renderer{
               }
               active_master=Some(eff);
           }
-          pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
+          pass.draw_indexed(draw.indices.clone(),0,instances);
+      }
+  }
+  /// Copies the picture so far for the glass and the bending surfaces that draw over it.
+  fn copy_scene(e:&mut w::CommandEncoder,p:&Programs,color:&Image,scene:&Image,levels:&[(w::TextureView,BindGroup)],frosted:bool){
+      e.copy_texture_to_texture(color.texture.as_image_copy(),scene.texture.as_image_copy(),
+          w::Extent3d{width:color.width,height:color.height,depth_or_array_layers:1});
+      // Rough glass reads a blurred scene. Each level is a small pass.
+      if frosted{
+          for (view,source) in levels{
+              let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+              pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+          }
+      }
+  }
+  /// Draws the transparent surfaces from back to front. With `scene`, a copy of the picture and its
+  /// blurred levels, the pass stops before each surface that bends what lies behind it and
+  /// takes that copy anew.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn record_transparent(
+      &self,
+      e:&mut w::CommandEncoder,
+      i:usize,
+      targets:[&Image;4],
+      scene:Option<(&Image,&[(w::TextureView,BindGroup)])>,
+      base_scene:Option<&BindGroup>,
+      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
+      timer:Option<w::RenderPassTimestampWrites<'_>>,
+  ){
+      let [color,motion,veil,depth]=targets;
+      let Some(m)=self.steady.world.visuals.as_ref()else{return};
+      let draws=m.transparent_draws_slice();
+      let custom=&self.steady.custom_materials;
+      let stops=if scene.is_some(){opaque::copy_stops(draws,|master|custom.bends_scene(master))}else{vec![]};
+      for k in 0..=stops.len(){
+          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,m.frosted());}
+          let from=if k==0{(0,0)}else{stops[k-1]};
+          let to=stops.get(k).copied().unwrap_or((draws.len(),0));
+          let timestamp_writes=timer.as_ref().map(|t|w::RenderPassTimestampWrites{query_set:t.query_set,
+              beginning_of_pass_write_index:t.beginning_of_pass_write_index.filter(|_|k==0),
+              end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==stops.len())})
+              .filter(|t|t.beginning_of_pass_write_index.is_some()||t.end_of_pass_write_index.is_some());
+          let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
+              timestamp_writes,
+              color_attachments:&opaque::transparent_attachments(color,motion,veil,k>0),
+              depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+          self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,from,to);
       }
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
@@ -3351,25 +3402,14 @@ impl Renderer{
                     pass.set_pipeline(filter);pass.set_bind_group(0,inputs,&[]);pass.draw(0..3,0..1);
                 }
                 if refract{
-                    e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
-                        w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
                     journal.add(Pass::Refraction);
-                    // Rough glass reads a blurred scene. Each level is a small pass.
-                    if m.frosted(){
-                        for (view,source) in &v.scene_levels{
-                            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
-                            pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
-                        }
-                    }
+                    Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.frosted());
                 }
                 if through{
                 v.veiled.set(true);
                 if !refract{journal.add(Pass::Transparent);}
-                let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
-                    timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
-                    color_attachments:&v.transparent_attachments(),
-                    depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
-                self.record_transparent_models(&mut pass,i,v.refract.as_ref(),&v.custom_refract);
+                self.record_transparent(e,i,[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
+                    v.refract.as_ref(),&v.custom_refract,render(crate::timing::Timer::lighting_pair(4)));
                 }
             }
         }

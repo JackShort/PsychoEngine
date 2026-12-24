@@ -2921,8 +2921,9 @@ fn see_through(v:Varying)->Veiled{
        let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
        // A surface in front of this one is not behind it.
        let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
-       // The difference between the two views is added, as for glass, so what
-       // is drawn in between stays. The blend needs some alpha to add it with.
+       // The copy was taken right before this surface, so `straight` is what
+       // the blend finds here, smoke and glass included, and the shifted view
+       // takes its place. The blend needs some alpha to add it with.
        let share=.98;
        blend=1.-(1.-alpha)*share;
        let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;

@@ -56,7 +56,7 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     flags
 }
 
-/// The surface shifts the opaque scene behind it, so its transparent pass binds a copy of the scene.
+/// The surface shifts what lies behind it, so the picture is copied right before it draws.
 pub(crate) const BENDS_SCENE: u32 = 64;
 
 /// What the `surface` hook of a master takes from the opaque scene behind it.
@@ -281,6 +281,11 @@ impl CustomMaterials {
         };
         out.refresh(project);
         out
+    }
+
+    /// Whether the surface of `master` shifts what lies behind it.
+    pub(crate) fn bends_scene(&self, master: u32) -> bool {
+        self.scene_readers.get(&master).is_some_and(|reads| reads & BENDS_SCENE != 0)
     }
 
     /// Refreshes master indices, parameter layouts, row counts, and terrain

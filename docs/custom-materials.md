@@ -503,7 +503,7 @@ All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `verte
 | | `oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f` | `Both` | Rotates `uv` counter-clockwise by `angle` radians. |
 | | `oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32` | `Both` | Clamped linear remap from `[in_lo, in_hi]` to `[out_lo, out_hi]`. |
 | **Scene** | `oe_depth_fade(metres: f32) -> f32` | `Fragment only` | `0` where a translucent surface touches the opaque scene behind it, rising to `1` once the scene lies `metres` farther away along the view axis. Always `1` in an opaque or masked material, in the first-person layer and in a bake. See [Soft edges](#soft-edges-near-the-scene). |
-| | `oe_bend_scene(metres: vec2f)` | `Fragment only` | Shows the opaque scene behind a translucent surface shifted by `metres`, measured at the surface to the right and up in the view. Does nothing in an opaque or masked material, in the first-person layer, in a bake or with `refraction: false`. See [Bending the scene](#bending-the-scene). |
+| | `oe_bend_scene(metres: vec2f)` | `Fragment only` | Shows what lies behind a translucent surface, smoke and glass included, shifted by `metres`, measured at the surface to the right and up in the view. Does nothing in an opaque or masked material, in the first-person layer, in a bake or with `refraction: false`. See [Bending the scene](#bending-the-scene). |
 | **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | `Fragment only` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
 | | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | `Fragment only` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
 
@@ -541,7 +541,7 @@ o.opacity = 0.0;
 return o;
 ```
 
-The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. As with [glass](lighting-depth.md#refraction), the frame draws its transparent surfaces in a second pass over a copy of the opaque scene, so other transparent surfaces and particles are not shifted. `family: "glass"` bends the view by its own index of refraction and ignores the call.
+The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. The frame stops before each such surface and copies the picture so far, so transparent surfaces behind it shift along with the scene and those in front of it stay where they are. Particles draw later and are not shifted. Each bending surface in view costs one copy of the picture and one more render pass. `family: "glass"` bends the view by its own index of refraction and ignores the call.
 
 ### Bounded loops and `// oe:repeat`
 

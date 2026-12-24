@@ -353,8 +353,21 @@ pub(super) fn transparent_attachments<'a>(
     color: &'a Image,
     motion: &'a Image,
     veil: &'a Image,
+    keep_veil: bool,
 ) -> [Option<w::RenderPassColorAttachment<'a>>; 3] {
-    [attach(&color.view, true), attach(&motion.view, true), attach(&veil.view, false)]
+    [attach(&color.view, true), attach(&motion.view, true), attach(&veil.view, keep_veil)]
+}
+
+/// Where the transparent pass stops for a new copy of the picture, as a draw and an instance of
+/// it: before each surface that bends what lies behind it. The copy then holds the smoke and glass
+/// drawn so far, and the surface shifts them along with the opaque scene. The first copy is there
+/// before the pass begins.
+pub(super) fn copy_stops(draws: &[crate::visual::Draw], bends: impl Fn(u32) -> bool) -> Vec<(usize, u32)> {
+    let mut stops = vec![];
+    for (k, draw) in draws.iter().enumerate().filter(|(_, d)| d.custom_master != 0 && bends(d.custom_master)) {
+        stops.extend(draw.instances.clone().skip(usize::from(k == 0)).map(|at| (k, at)));
+    }
+    stops
 }
 
 impl Targets {
@@ -368,9 +381,6 @@ impl Targets {
         keep_indirect: bool,
     ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
         forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter, keep_indirect)
-    }
-    pub(super) fn transparent_attachments(&self) -> [Option<w::RenderPassColorAttachment<'_>>; 3] {
-        transparent_attachments(&self.color, &self.motion, &self.veil)
     }
 }
 

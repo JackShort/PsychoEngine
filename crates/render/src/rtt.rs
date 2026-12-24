@@ -1340,46 +1340,19 @@ impl Renderer {
                         pass.draw(0..3, 0..1);
                     }
                     if refract {
-                        e.copy_texture_to_texture(
-                            slot.color.texture.as_image_copy(),
-                            slot.scene.texture.as_image_copy(),
-                            w::Extent3d {
-                                width: slot.color.width,
-                                height: slot.color.height,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        if m.frosted() {
-                            for (view, source) in &slot.scene_levels {
-                                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                                    label: Some("rtt refraction scene level"),
-                                    color_attachments: &[attach(view, false)],
-                                    ..Default::default()
-                                });
-                                pass.set_pipeline(&p.scene_mip);
-                                pass.set_bind_group(0, source, &[]);
-                                pass.draw(0..3, 0..1);
-                            }
-                        }
+                        Self::copy_scene(e, p, &slot.color, &slot.scene, &slot.scene_levels, m.frosted());
                     }
                     if through {
                         slot.veiled.set(true);
-                        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                            label: Some("rtt transparent"),
-                            timestamp_writes: None,
-                            color_attachments: &opaque::transparent_attachments(
-                                &slot.color,
-                                &slot.motion,
-                                &slot.veil,
-                            ),
-                            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                                view: &slot.depth.view,
-                                depth_ops: None,
-                                stencil_ops: None,
-                            }),
-                            ..Default::default()
-                        });
-                        self.record_transparent_models(&mut pass, probe_idx, slot.refract.as_ref(), &slot.custom_refract);
+                        self.record_transparent(
+                            e,
+                            probe_idx,
+                            [&slot.color, &slot.motion, &slot.veil, &slot.depth],
+                            refract.then_some((&slot.scene, &slot.scene_levels[..])),
+                            slot.refract.as_ref(),
+                            &slot.custom_refract,
+                            None,
+                        );
                         veil_drawn = true;
                     }
                 }

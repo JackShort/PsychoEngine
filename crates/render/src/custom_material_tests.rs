@@ -2888,6 +2888,48 @@ fn gpu_translucent_surface_bends_the_opaque_scene() {
     }
 }
 
+/// A bending surface shifts the smoke behind it together with the scene behind the smoke, and a
+/// second one shifts what the first made of it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_bends_the_smoke_behind_it() {
+    let draw = |waves: usize, bend: f32| {
+        let mut mats = BTreeMap::new();
+        let mut add = |name: &str, blend, body: &str| {
+            let surface = Some(format!("var o = oe_surface(p); {body} return o;"));
+            mats.insert(name.to_string(), MaterialAsset { blend, two_sided: true, unlit: true, surface, ..Default::default() });
+        };
+        // Bright stripes that would show through as light and dark ghosts, behind smoke that hides them.
+        add("wall", BlendMode::Opaque, "o.base = vec3f(select(0.0, 1.0, fract(p.position.x * 2.0) > 0.5));");
+        add("smoke", BlendMode::Translucent, "o.base = vec3f(select(0.1, 0.4, p.position.x > 0.0)); o.opacity = 1.0;");
+        add("wave", BlendMode::Translucent, &format!("oe_bend_scene(vec2f({bend:.3}, 0.0)); o.opacity = 0.0;"));
+        let mut quads = vec![("wall", [-3., -3., 3., 3.], 0., "wall"), ("smoke", [-2., -2., 2., 2.], 0.3, "smoke")];
+        quads.extend([("near", [-1., -1., 1., 1.], 0.5, "wave"), ("nearer", [-1., -1., 1., 1.], 0.6, "wave")].into_iter().take(waves));
+        let (p, manifest_text, base, code) = headless_quad_fixture(mats, BTreeMap::new(), &quads);
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        assert!(r.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"shading":{"refraction":true}}"#).unwrap());
+        // Above the grass, which grows along the middle.
+        let row = crate::render::native::wait(Some(&r.device), r.linear_pixels(40, 40, 48, 1)).unwrap();
+        row.chunks(3).map(|p| p[1]).collect::<Vec<f32>>()
+    };
+    let still = draw(1, 0.);
+    let (dark, light) = (still[0], still[47]);
+    assert!(light > dark * 2., "{dark} {light}");
+    // The edge in the smoke stands at the middle of the row. A shift to the right brings it left.
+    let edge = |row: &[f32]| {
+        for v in row {
+            assert!((v / dark - 1.).abs() < 0.05 || (v / light - 1.).abs() < 0.05 || (*v > dark && *v < light), "the wall shows through: {row:?}");
+        }
+        row.iter().position(|v| *v > (dark + light) * 0.5).unwrap()
+    };
+    let [none, one, two] = [edge(&still), edge(&draw(1, 0.2)), edge(&draw(2, 0.2))];
+    // A fifth of a metre is 7.8 pixels at the first wave and 8.1 at the second.
+    println!("edge {none} {one} {two}");
+    assert!(none.abs_diff(24) <= 1 && (none - one).abs_diff(8) <= 1 && (none - two).abs_diff(16) <= 2, "{none} {one} {two}");
+}
+
 /// Phase 2A-5: >64 distinct programmable Masters (68 Masters) compile and
 /// render cleanly with no 64-material cap.
 #[cfg(not(target_arch = "wasm32"))]
