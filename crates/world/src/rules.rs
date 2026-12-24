@@ -7,6 +7,7 @@ pub use program::{Program,Source};
 #[cfg(any(feature="compiler",test))]
 pub(crate) use names::with_stack;
 mod timing;
+mod reply;
 pub use timing::ScriptTiming;
 pub(crate) mod values;
 pub use values::FrameActors;
@@ -153,6 +154,11 @@ pub trait OrderPolicy{
         frame["actors"]=actors.json()?;
         self.frame_with_scale(&frame,scale)
     }
+    /// The same, with the reply as a `T`. `json` reads one that comes as JSON.
+    #[doc(hidden)]
+    fn step_with_actors<T:serde::de::DeserializeOwned>(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32,json:fn(serde_json::Value)->Result<T>)->Result<T>{
+        json(self.frame_with_actors(frame,actors,scale)?)
+    }
 }
 pub(crate) fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
@@ -195,10 +201,19 @@ impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
         let s=scale.clamp(1,64);
-        self.transfer_scaled(frame,None,250_000u32.saturating_mul(s),None,&mut None)
+        self.transfer_scaled(frame,None,250_000u32.saturating_mul(s),None,&mut None,whole)
     }
     fn frame_with_actors(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32)->Result<serde_json::Value>{
-        self.transfer_scaled(&frame,Some(actors),250_000u32.saturating_mul(scale.clamp(1,64)),None,&mut None)
+        self.transfer_scaled(&frame,Some(actors),250_000u32.saturating_mul(scale.clamp(1,64)),None,&mut None,whole)
+    }
+    fn step_with_actors<T:serde::de::DeserializeOwned>(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32,json:fn(serde_json::Value)->Result<T>)->Result<T>{
+        let budget=250_000u32.saturating_mul(scale.clamp(1,64));
+        // A reply that cannot be read directly is JSON first, which says what is wrong with it.
+        let answer=self.transfer_scaled(&frame,Some(actors),budget,None,&mut None,|c,v|match reply::read(c,v){
+            Some(made)=>Ok(Ok(made)),
+            None=>whole(c,v).map(Err),
+        })?;
+        answer.or_else(json)
     }
     fn retained(&self)->usize{self.heap_bytes()}
     fn renew(&mut self)->Result<bool>{
@@ -292,6 +307,10 @@ mod tests{
   let err=Rules::new(&bad_key).unwrap().frame(&serde_json::json!({})).unwrap_err();
   assert!(err.contains("invalid result field name"),"{err}");
  }
+}
+fn whole<'a>(c:&mut HostCtx<'a>,v:Val<'a>)->Result<serde_json::Value>{
+    let mut room=usize::MAX;
+    detached(c,v,&mut room,0,"gameplay result overflow")
 }
 /// Bound both the result size and nesting depth. Quantization strips the
 /// last platform-dependent digits of script trigonometric functions.
@@ -450,9 +469,10 @@ impl Rules{
         self.transfer(frame,budget,None,&mut None)
     }
     fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        self.transfer_scaled(frame,None,budget,clock,sample)
+        self.transfer_scaled(frame,None,budget,clock,sample,whole)
     }
-    fn transfer_scaled(&mut self,frame:&serde_json::Value,actors:Option<&dyn FrameActors>,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+    fn transfer_scaled<T>(&mut self,frame:&serde_json::Value,actors:Option<&dyn FrameActors>,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
+        read:impl for<'a> FnOnce(&mut HostCtx<'a>,Val<'a>)->Result<T>)->Result<T>{
         self.reserve(frame["rows"].as_array().map_or(0,Vec::len))?;
         let mut l=limits();
         l.max_steps=Some(budget as u64);
@@ -480,8 +500,7 @@ impl Rules{
                 c.format_val(e)
             })?;
             mark(3);
-            let mut result_cap=usize::MAX;
-            let value=detached(c,reply,&mut result_cap,0,"gameplay result overflow")?;
+            let value=read(c,reply)?;
             mark(4);
             Ok(value)
         }).map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;

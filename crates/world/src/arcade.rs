@@ -10,6 +10,8 @@ mod bends;
 mod decals;
 mod haptics;
 mod rows;
+#[cfg(test)]
+mod reply_tests;
 mod seats;
 pub mod xr;
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
@@ -731,6 +733,15 @@ struct Changes{
     debug:Option<Value>,
     progress:Option<Value>,
 }
+impl Changes{
+    fn from_json(mut data:Value)->Result<Self>{
+        // Reading a value from a value builds all of it again, so these two move.
+        let [state,ui]=["state","ui"].map(|k|data.get_mut(k).map(Value::take).filter(|v|!v.is_null()));
+        let mut changes:Self=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        (changes.state,changes.ui)=(state,ui);
+        Ok(changes)
+    }
+}
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finish{win:bool,reason:String}
@@ -781,7 +792,7 @@ pub(super) fn deserialize_nullable<'de,T:Deserialize<'de>,D:serde::Deserializer<
 struct Change{
     navigate:Option<crate::navigation::walk::Goal>,
     light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
-    animation:Option<crate::visual::AnimationChange>,
+    animation:Option<Box<crate::visual::AnimationChange>>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
     visible:Option<bool>,section_mask:Option<u32>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
     emission:Option<f32>,opacity:Option<f32>,
@@ -1524,7 +1535,7 @@ impl Arcade{
         if let Some(edits)=c.materials{crate::visual::apply_material_edits(&mut pose.materials,edits)?}
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
-        pose.animate(c.clip,c.seconds,c.animation)?;
+        pose.animate(c.clip,c.seconds,c.animation.map(|a|*a))?;
         if let Some(v)=c.visible{pose.visible=v}
         #[cfg(not(fault = "section_mask_ignore_write"))]
         if let Some(v)=c.section_mask{pose.section_mask=v}
@@ -1626,7 +1637,7 @@ impl Arcade{
         if let Some(edits)=c.materials{crate::visual::apply_material_edits(&mut pose.materials,edits)?}
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
-        pose.animate(c.clip,c.seconds,c.animation)?;
+        pose.animate(c.clip,c.seconds,c.animation.map(|a|*a))?;
         if let Some(v)=c.visible{pose.visible=v}
         #[cfg(not(fault = "section_mask_ignore_write"))]
         if let Some(v)=c.section_mask{pose.section_mask=v}
@@ -1955,23 +1966,20 @@ impl State{
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
-        let mut data=if locks.has("scripts"){drop(rows);json!({})}else if stage.plan.is_some(){
+        let answer=if locks.has("scripts"){drop(rows);Ok(Changes::default())}else if stage.plan.is_some(){
             drop(rows);
-            crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
+            Err(crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?)
         }else{
-            let data=rules.frame_with_actors(view,&rows,vm_scale)?;
+            let changes=rules.step_with_actors(view,&rows,vm_scale,Changes::from_json)?;
             drop(rows);
-            data
+            Ok(changes)
         };
         game.telemetry.record_receiving(receiving);
         temp.measure(2);
         if locks.has("physics")&&!locks.has("scripts"){
             game.physics.consume_paused_contacts();
         }
-        // Reading a value from a value builds all of it again, so these two move.
-        let [state,ui]=["state","ui"].map(|k|data.get_mut(k).map(Value::take).filter(|v|!v.is_null()));
-        let mut changes:Changes=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
-        (changes.state,changes.ui)=(state,ui);
+        let mut changes=answer.or_else(Changes::from_json)?;
         for (k,v) in std::mem::take(&mut changes.params){
             game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
         }
