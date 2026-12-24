@@ -208,6 +208,7 @@ fn some(n:u32)->vec3f{var h=n*747796405u+2891336453u;h=(h^(h>>16u))*277803737u;l
     found[id.x]=out;
 }";
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        card_turn::take();
         let instance = wgpu::Instance::default();
         match wait(instance.request_adapter(&Default::default())) {
             Ok(adapter) => Some(wait(adapter.request_device(&Default::default())).unwrap()),

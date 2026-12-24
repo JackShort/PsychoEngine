@@ -16,6 +16,7 @@ fn card() -> Option<(&'static Gpu, MutexGuard<'static, ()>)> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     static TURN: Mutex<()> = Mutex::new(());
     let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    card_turn::take();
     let gpu = GPU.get_or_init(|| Gpu::open().map_err(|e| eprintln!("skipped, no graphics card: {e}")).ok()).as_ref()?;
     Some((gpu, turn))
 }
