@@ -240,7 +240,9 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
         let points = corners(indices, stream);
         let m = &piece.material;
         let normals: Vec<Vec3> = indices.chunks_exact(3).map(|t| t.iter().map(|&i| normal(stream.vertices[i as usize].normal)).sum()).collect();
-        let solid = if solid == Some(true) { vec![true; points.len()] } else { solids(&points, &normals) };
+        // Mesh terrain is a sheet with solid ground below it.
+        let solid =
+            if m.vertex_layers.is_some() || solid == Some(true) { vec![true; points.len()] } else { solids(&points, &normals) };
         let (material, glow) = if imported {
             let base = Vec3::from_slice(&m.color[..3]) * (1. - m.metallic * 0.25);
             let emitted = Vec3::from_array(m.glow) * Vec3::from_array(m.emissive_average.unwrap_or([1.; 3]));

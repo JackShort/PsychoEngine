@@ -448,25 +448,31 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
 }
 // Light past the wide grid, about two directions: that of the probes at its
 // edge, which stand in the open or on the ground. They stand too far away to
-// test what they see from there.
+// test what they see from there. Where they are all inside a mountain, the
+// probes one step towards the camera answer, as the air there is open.
 struct LightEdge{n:vec3f,r:vec3f}
 fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
    let v=grid_view(2u);
    if v.ready{
       let half=(.5*(vec3f(v.dims.xyz)-1.)-vec3f(1.,.75,1.))*v.spacing;
       let centre=f.grid_reach[2].xyz;
-      let c=grid_corners(clamp(p,centre-half,centre+half),v);
-      var along_n=vec4f(0.);
-      var along_r=vec3f(0.);
-      for(var j=0u;j<8u;j++){
-         let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
-         let t=select(1.-c.w,c.w,k);
-         let probe=field[grid_at(v,select(c.lo,c.hi,k))];
-         let w=t.x*t.y*t.z*probe_valid(probe);
-         along_n+=vec4f(grid_dir(probe,n)*w,w);
-         along_r+=grid_dir(probe,r)*w;
+      let out=p-centre;
+      let fit=half/max(abs(out),vec3f(.001));
+      let step=min(1.,min(fit.x,min(fit.y,fit.z)))-v.spacing.x/max(.001,length(out));
+      for(var i=0u;i<2u;i++){
+         let c=grid_corners(centre+select(clamp(out,-half,half),out*max(0.,step),i>0u),v);
+         var along_n=vec4f(0.);
+         var along_r=vec3f(0.);
+         for(var j=0u;j<8u;j++){
+            let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+            let t=select(1.-c.w,c.w,k);
+            let probe=field[grid_at(v,select(c.lo,c.hi,k))];
+            let w=t.x*t.y*t.z*probe_valid(probe);
+            along_n+=vec4f(grid_dir(probe,n)*w,w);
+            along_r+=grid_dir(probe,r)*w;
+         }
+         if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
       }
-      if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
    }
    return LightEdge(environment_diffuse(n),environment_diffuse(r));
 }
@@ -477,6 +483,7 @@ fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
 // them outside. There the coarse probes that see the point answer, even at
 // the edge of their grid.
 // Probes that a point cannot see still weigh .00032 together: see tap_weight.
+// Buried ones weigh nothing, and the next level answers for all eight.
 fn wide_hidden(seen:f32,weight:f32)->f32{return sat(seen*10.)*(1.-sat(weight*1000.-.33));}
 fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
     var sum=LightPair(vec3f(0.),vec3f(0.),0.);

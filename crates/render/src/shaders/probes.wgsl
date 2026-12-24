@@ -169,6 +169,12 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        }
        i++;
     }
+    // Deep in a mountain the rays of a wide probe end before they meet its
+    // slopes. A look straight up tells that it is buried.
+    if traced&&valid>0.&&step_size>15.{
+       let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
+       if m.t<1e4&&!m.front{valid=0.;}
+    }
     return vec4f(q,valid);
 }
 fn bounce(p:vec3f,n:vec3f)->vec3f{

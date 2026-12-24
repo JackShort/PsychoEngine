@@ -248,36 +248,42 @@ fn far_fill(p: vec3f) -> Fill {
     let size = u.grid_size.xyz;
     let step = vec3f(u.grid.w, u.grid_mid.w, u.grid.w);
     let half = (.5 * (vec3f(size) - 1.) - vec3f(1., .75, 1.)) * step;
-    let at = (clamp(p, u.grid_mid.xyz - half, u.grid_mid.xyz + half) - u.grid.xyz) / step;
-    let b = clamp(at, vec3f(0.), vec3f(size) - 1.001);
-    let low = vec3u(floor(b));
-    let share = fract(b);
-    var sum = 0.;
-    for (var j = 0u; j < 8u; j++) {
-        let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
-        let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
-        let slot = select(c, c - size, c >= size);
-        let probe = far_probes[u.grid_size.w + slot.x + size.x * (slot.z + slot.y * size.z)];
-        if (probe[0].w & 1u) == 0u {
-            continue;
+    let out = p - u.grid_mid.xyz;
+    let fit = half / max(abs(out), vec3f(.001));
+    let back = min(1., min(fit.x, min(fit.y, fit.z))) - step.x / max(.001, length(out));
+    for (var i = 0u; i < 2u; i++) {
+        let at = u.grid_mid.xyz + select(clamp(out, -half, half), out * max(0., back), i > 0u);
+        let b = clamp((at - u.grid.xyz) / step, vec3f(0.), vec3f(size) - 1.001);
+        let low = vec3u(floor(b));
+        let share = fract(b);
+        var sum = 0.;
+        for (var j = 0u; j < 8u; j++) {
+            let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
+            let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
+            let slot = select(c, c - size, c >= size);
+            let probe = far_probes[u.grid_size.w + slot.x + size.x * (slot.z + slot.y * size.z)];
+            if (probe[0].w & 1u) == 0u {
+                continue;
+            }
+            let t = select(1. - share, share, k);
+            let w = t.x * t.y * t.z;
+            let m0 = unpack2x16float(probe[1].x);
+            let m1 = unpack2x16float(probe[1].y);
+            let x0 = unpack2x16float(probe[1].z);
+            let x1 = unpack2x16float(probe[1].w);
+            let y0 = unpack2x16float(probe[2].x);
+            let y1 = unpack2x16float(probe[2].y);
+            o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
+            o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
+            o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
+            sum += w;
         }
-        let t = select(1. - share, share, k);
-        let w = t.x * t.y * t.z;
-        let m0 = unpack2x16float(probe[1].x);
-        let m1 = unpack2x16float(probe[1].y);
-        let x0 = unpack2x16float(probe[1].z);
-        let x1 = unpack2x16float(probe[1].w);
-        let y0 = unpack2x16float(probe[2].x);
-        let y1 = unpack2x16float(probe[2].y);
-        o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
-        o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
-        o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
-        sum += w;
+        if sum > .001 {
+            return Fill(o.red / sum, o.green / sum, o.blue / sum);
+        }
+        o = Fill();
     }
-    if sum <= .001 {
-        return Fill();
-    }
-    return Fill(o.red / sum, o.green / sum, o.blue / sum);
+    return o;
 }
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
     let about = vec4f(1., n);

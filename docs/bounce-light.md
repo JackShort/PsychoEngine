@@ -14,7 +14,7 @@ Three grids share one buffer. All of them follow the focus, the point the camera
 | Compact: probes | 16 × 8 × 16 | 18 × 10 × 18 | 18 × 8 × 18 |
 | Compact: spacing across, up | 1.65 m, 1.36 m | 6.6 m, 2.63 m | 27 m, 11 m |
 
-A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. A coarse or wide probe that holds no light yet says nothing about a point, and the next grid answers in its place. Only one that holds light and does not see the point keeps it dark. The fine one still reaches 3 m below it, into a room under a hole in the ground.
+A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. A coarse or wide probe that holds no light yet, or is buried as on a steep slope, says nothing about a point, and the next grid answers in its place. Past the wide grid the edge is then read again one step nearer to its centre. Only one that holds light and does not see the point keeps it dark. The fine one still reaches 3 m below it, into a room under a hole in the ground.
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
@@ -136,6 +136,8 @@ Three rules keep light out of closed rooms:
 
 A probe inside a wall has no light to give, so it must not count. It is marked as buried when more than a quarter of its rays end on the inner side of a [solid surface](mesh-tracing.md#design). Walls without an underside used to be open sheets, and the probes in them stayed valid and black. The floor and the walls beside them had a dark line 10 cm wide: 3 cm from such a wall the floor had 0.024 instead of 0.15.
 
+The same goes for probes below [mesh terrain](terrain.md). They used to count, which drew dark bands where a slope bends. Deep in a mountain the rays of a wide probe end before they meet its slopes. So one more ray goes straight up, and a probe is buried if it meets the ground from below.
+
 In a closed hall with a roof 0.3 m thick, the light by day and by night should be the same. It differed by 1.7 percent on average and by 40 in the worst thousandth of the pixels on Standard. Now that is 0.03 and 0.7 percent. On Compact, whose cells are a third larger, it goes from 1.9 and 64 percent to 1.2 and 24.
 
 Mean light in a room 16 m wide with walls 0.3 m thick, against the [path-traced reference](mesh-tracing.md#path-traced-reference) at 512 paths a pixel. Error is the summed difference over the reference's light, and includes the reference's own noise of 4 to 12 percent.
@@ -224,7 +226,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
-* On open ground the light lies 4 to 19 percent above the reference, more in red than in blue.
+* On open ground the light lies 4 to 19 percent above the reference, more in red than in blue. In a valley of mesh terrain under a sky that is much brighter at the horizon it is 27 percent. First-order harmonics give light from near the horizon too much weight.
 * The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
