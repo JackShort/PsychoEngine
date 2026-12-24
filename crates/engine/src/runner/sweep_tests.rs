@@ -47,7 +47,7 @@ impl Lab {
     pub(super) fn new() -> Result<Self> {
         let root = std::env::temp_dir().join(store::token(&rusqlite::Connection::open_in_memory()?, "engine_sweep")?);
         std::fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = crate::project::canonical(&root)?;
         let service = Service {
             actor: "ada".into(),
             allowed: GRANTS.iter().filter(|g| !matches!(**g, "acquire" | "native")).map(|g| g.to_string()).collect(),
