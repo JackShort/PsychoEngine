@@ -60,8 +60,10 @@ fn cs_main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_id) l: ve
     for (var j = 0u; j < 7u; j++) {
         let i = lane + 256u * j;
         if (i < 1728u) {
+            // Only the columns that `B` was written for, which are all that the last step reads.
+            let x = i % 12u;
             let y = (i / 12u) % 12u;
-            if (y > 1u && y < 10u) {
+            if (x > 1u && x < 10u && y > 1u && y < 10u) {
                 A[i] = 0.0625 * (B[i - 24u] + B[i + 24u]) + 0.25 * (B[i - 12u] + B[i + 12u]) + 0.375 * B[i];
             }
         }

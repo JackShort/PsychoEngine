@@ -102,7 +102,7 @@ Whole-frame GPU time on an Apple M2 Max, from timestamp queries. Each value is t
 
 The detailed layer therefore added 1.0 to 4.4 ms on Standard and 1.5 to 2.6 ms on Compact. At 1080p on Standard these demo scenes were already slower than 60 frames per second without it. Mud costs most, because its viscosity needs extra solver passes.
 
-The desktop player on a Mac needs about as long as the browser. One tick of the campfire's simulation took 3.4 ms there and 2.7 ms in the browser, on a busy machine.
+The desktop player on a Mac needs about as long as the browser. One tick of the campfire's simulation took 3.0 ms there and 2.7 ms in the browser, on a busy machine.
 
 **Projects that use Fluids without `detail` also pay a little.** The engine can skip an unused draw pass, but not a compute pass, so those passes start and stop at once. In the older fire and flood scenes this took about 0.6 ms on Compact, and between 0 and 1.2 ms on Standard, where runs varied by about as much.
 

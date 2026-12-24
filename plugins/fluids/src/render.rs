@@ -1898,7 +1898,10 @@ impl DetailGpu {
                 bgl_storage_tex2d(4, cs),
             ],
         });
-        let skin_pipe = create_compute(d, "pe-fluids.detail.skin", &skin_bgl, &shaders::d_skin());
+        // Not cleared, as with viscous: `A` is filled first, `B` is written in the columns that the
+        // next step reads, and each is written before the barrier ahead of that step.
+        let skin_pipe = create_compute_with(d, "pe-fluids.detail.skin", &skin_bgl, &shaders::d_skin(),
+            wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() });
         let skin_a_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-fluids.detail.skinA.bg"),
             layout: &skin_bgl,
