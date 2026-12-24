@@ -32,6 +32,10 @@ pub(crate) fn figure() -> (Rig, Vec<Key>) {
 }
 /// Pack every channel with the same bits. A single key becomes a still track.
 pub(crate) fn pack(rig: &Rig, keys: &[Key], count: u8) -> (Rig, Vec<u32>) {
+    pack_with(rig, keys, &[count])
+}
+/// The same with bits for every moving track of each segment in turn.
+fn pack_with(rig: &Rig, keys: &[Key], counts: &[u8]) -> (Rig, Vec<u32>) {
     let mut draft = Draft { steps: 40, ..Default::default() };
     for c in &rig.clips[0].channels {
         let own = &keys[c.first as usize..][..c.count as usize];
@@ -44,7 +48,8 @@ pub(crate) fn pack(rig: &Rig, keys: &[Key], count: u8) -> (Rig, Vec<u32>) {
         }
     }
     draft.sort();
-    let words = draft.write(&vec![count; draft.moving.len() * draft.segments()]);
+    let all = draft.moving.len() * draft.segments();
+    let words = draft.write(&(0..all).map(|i| counts[i % counts.len()]).collect::<Vec<_>>());
     let clip = Clip { name: "move".into(), length: rig.clips[0].length, channels: vec![] };
     let nodes = rig.nodes.iter().map(|n| Node { parent: n.parent, rest: n.rest, ..Default::default() }).collect();
     let out = Rig { nodes, clips: vec![clip], packed: vec![[0, words.len() as u32]], morphs: rig.morphs.clone(), ..Default::default() };
@@ -81,6 +86,31 @@ fn packed_tracks_follow_the_keys_and_more_bits_follow_them_closer() {
     }
     assert!(worst.windows(2).all(|w| w[1] < w[0] * 0.3), "{worst:?}");
     assert!(worst[3] < 2e-5, "{worst:?}");
+}
+
+/// Every track may hold still in the last segment, which then has no samples,
+/// and samples may end exactly at a word with a still track behind them.
+#[test]
+fn a_clip_may_end_in_tracks_without_bits() {
+    let (rig, keys) = figure();
+    let moving = rig.clips[0].channels.iter().filter(|c| c.count > 1).count();
+    let last = |t: f32, counts: &[u8]| {
+        let (small, words) = pack_with(&rig, &keys, counts);
+        let source = Keys { exact: &[], packed: &words };
+        small.validate(source).unwrap();
+        let mut pose = Pose::default();
+        small.sample(source, Some(0), t, false, &mut pose);
+        assert!(pose.world.iter().all(|m| m.is_finite()), "{t} {counts:?}");
+    };
+    for bits in 0..=8 {
+        // The first track of the last segment has `bits`, the others none.
+        let mut counts = vec![8; moving * 3];
+        counts[moving * 2..].fill(0);
+        counts[moving * 2] = bits;
+        for k in 0..=160 {
+            last(k as f32 / 120., &counts);
+        }
+    }
 }
 
 /// The bits are the same on every system, in WebAssembly and at any number of

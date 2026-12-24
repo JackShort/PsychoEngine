@@ -108,6 +108,11 @@ fn half(words: &[u32], i: usize) -> u32 {
 }
 #[inline(always)]
 fn bits(words: &[u32], at: usize, count: u32) -> u32 {
+    // A track that holds still for a segment has no bits. At the end of the
+    // last segment there may be no second word to read either.
+    if count == 0 {
+        return 0;
+    }
     let i = at >> 5;
     let pair = words[i] as u64 | (words[i + 1] as u64) << 32;
     (pair >> (at & 31)) as u32 & ((1 << count) - 1)
