@@ -1016,6 +1016,17 @@ fn parse_vec3(v: &Value) -> Result<[f64; 3]> {
     Ok(out)
 }
 
+/// The count after `all` more visits. Past the limit it stays there, so a script that catches the
+/// error can't go on with a smaller query.
+fn visited(visits: &mut u32, all: usize) -> Result<u32> {
+    let after = visits.saturating_add(u32::try_from(all).unwrap_or(u32::MAX));
+    if after > MAX_VISITS {
+        *visits = MAX_VISITS + 1;
+        return Err("query visit budget".into());
+    }
+    Ok(after)
+}
+
 fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value) -> Result<Val<'a>> {
     let map = filter
         .as_object()
@@ -1216,9 +1227,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         .ok_or("missing SDK plan for query")?;
     // Every query counts all visible actors, however few of them it looks at.
     let (before, all) = (scene.world.visits, scene.world.visible.len());
-    if before.saturating_add(all as u32) > MAX_VISITS {
-        return Err("query visit budget".into());
-    }
+    let after = visited(&mut scene.world.visits, all)?;
     let some = region.and_then(|(lo, hi)| scene.places.within(lo, hi));
     let mut found: Vec<(usize, f64)> = Vec::new();
     for i in 0..some.as_ref().map_or(all, Vec::len) {
@@ -1289,7 +1298,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         }
         found.push((idx, distance));
     }
-    scene.world.visits = before + all as u32;
+    scene.world.visits = after;
     let total = found.len();
     scene.world.matched = scene.world.matched.saturating_add(total as u32);
     let take = total.min(limit);
@@ -1692,4 +1701,18 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
 
 pub(crate) fn host() -> HostFunction {
     HostFunction::direct(|cx, args| invoke(cx, args).map_err(|e| cx.error(&e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_query_follows_one_past_the_visit_limit() {
+        let mut visits = MAX_VISITS - 5;
+        assert_eq!(visited(&mut visits, 5), Ok(MAX_VISITS));
+        assert!(visited(&mut visits, 6).is_err());
+        assert!(visited(&mut visits, 1).is_err() && visited(&mut visits, 0).is_err());
+        assert!(visits > MAX_VISITS, "the call fails as a whole as well");
+    }
 }
