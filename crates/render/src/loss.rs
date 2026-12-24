@@ -62,7 +62,9 @@ fn a_loss_has_a_reason_that_people_can_read() {
     }
     assert_eq!(words(0x887a_0002), None);
 }
-/// On Windows' own renderer, so that no graphics card takes part.
+/// On Windows' own renderer, so that no graphics card takes part. A program has only one device for each
+/// adapter, and this takes it from every test in it. Where a card is, no other test uses this renderer. On a
+/// PC without one they all would, and then this test needs a program of its own.
 #[test]
 fn a_removed_device_says_so() {
     let instance = w::Instance::new(w::InstanceDescriptor { backends: w::Backends::DX12, ..w::InstanceDescriptor::new_without_display_handle() });
