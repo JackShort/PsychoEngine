@@ -29,6 +29,7 @@ mod progress;
 mod relief;
 mod route;
 mod runtime;
+mod saving;
 mod screen_reader;
 mod storage;
 mod system;

@@ -313,7 +313,7 @@ def windowed(p, folder, binary):
         {"tap": "Escape"},
         {"wait": {"phase": "paused"}}, {"wait": {"node": "save"}},
         {"record": "at-save.json"},
-        {"press": "save"}, {"wait": {"frames": 10}},
+        {"press": "save"}, {"wait": {"ms": 1500}},
         {"inspect": "paused.json"},
         {"exit": True}]
     (work/"script.json").write_text(json.dumps(steps))

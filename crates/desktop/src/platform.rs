@@ -14,6 +14,7 @@ use crate::journal::Journal;
 use crate::pacing::{Cadence, Memory, Resolution};
 use crate::progress::{Keeper, Progress};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
+use crate::saving::{Job, Saving};
 use crate::screen_reader::ScreenReader;
 use crate::storage::{Recovery, Saves, Store, state_build};
 use crate::video::Video;
@@ -327,9 +328,7 @@ pub struct Platform {
     played: bool,
     /// Runs that keep nothing have none.
     journal: Option<Journal>,
-    saves: Saves,
-    /// Writes the state of the last save.
-    state_writer: Option<std::thread::JoinHandle<()>>,
+    saving: Saving,
     /// What the player keeps from one run to the next.
     progress: Keeper,
     persistence: Value,
@@ -532,8 +531,7 @@ impl Platform {
             resumed: None,
             played: false,
             journal,
-            saves,
-            state_writer: None,
+            saving: Saving::new(saves),
             progress,
             persistence,
             recoveries: VecDeque::new(),
@@ -752,7 +750,7 @@ impl Platform {
     }
     /// The export folder for recordings. The page downloads them instead.
     fn download(&mut self, slot: &str) {
-        let result = self.saves.recording(slot).and_then(|data| {
+        let result = self.saving.saves().recording(slot).and_then(|data| {
             let ticks = serde_json::from_str::<Value>(&data).map_err(|e| e.to_string())?["ticks"].as_u64().unwrap_or(0);
             let folder = self.data.join("recordings");
             std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
@@ -792,7 +790,7 @@ impl Platform {
                 }
             })
             .and_then(|_| std::fs::read_to_string(path).map_err(|e| e.to_string()))
-            .and_then(|text| self.saves.import_recording(&text));
+            .and_then(|text| self.saving.saves().import_recording(&text));
         match result {
             Ok(item) => self.restore("", Some(item), if replay { "replay" } else { "load" }, true),
             Err(e) => self.persistence["error"] = json!(e),
@@ -963,7 +961,7 @@ impl Platform {
                 let continues = self.phase == "menu" && slot == "local";
                 let kept = self.recovery.take_if(|r| slot == "recovery" || continues && r.continues);
                 if kept.is_some() {
-                    self.saves.recovery_taken();
+                    self.saving.saves().recovery_taken();
                 }
                 let item = kept.map(|r| {
                     let mut item = r.item;
@@ -972,10 +970,16 @@ impl Platform {
                 });
                 match item {
                     Some(item) => self.restore("recovery", Some(item), "load", false),
-                    None => self.restore(&slot, self.saves.openable(&slot), "load", false),
+                    None => {
+                        let item = self.saving.saves().openable(&slot);
+                        self.restore(&slot, item, "load", false);
+                    }
                 }
             }
-            "replay" => self.restore(&slot, self.saves.openable(&slot), "replay", false),
+            "replay" => {
+                let item = self.saving.saves().openable(&slot);
+                self.restore(&slot, item, "replay", false);
+            }
             "exportRecording" => self.download(&slot),
             "importRecording" => {
                 self.import = Some(d["replay"] == true);
@@ -1063,6 +1067,8 @@ impl Platform {
         if let Some(journal) = &mut self.journal {
             journal.restart();
             if id == "menu" {
+                // A save that was asked for just before may still wait, and until then only the journal has the run.
+                drop(self.saving.saves());
                 journal.end();
             }
         }
@@ -1078,21 +1084,21 @@ impl Platform {
             _ => "playing",
         });
     }
-    /// Pack and write the state of a save beside the game, one after the other.
-    fn write_state(&mut self, slot: &str, status: &Value, kept: Option<render::KeptSave>) {
-        let (Some(file), Some(kept)) = (self.saves.state_file(slot, status), kept) else { return };
-        let (before, build) = (self.state_writer.take(), self.build.clone());
-        let work = move || {
-            if let Some(before) = before {
-                let _ = before.join();
+    /// Tell the player of the saves that now lie on the disk.
+    fn saved(&mut self) {
+        for written in self.saving.written() {
+            match written.status {
+                Ok(status) if written.slot == "local" => {
+                    self.slot_available = true;
+                    self.last_saved = written.tick;
+                    self.persistence = status;
+                    if let (Some(_), Some(now)) = (&self.recovery, written.recovery) {
+                        self.recovery = now;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.persistence["error"] = json!(e),
             }
-            file.write(&kept.state(&state_build(&build)));
-        };
-        self.state_writer = std::thread::Builder::new().name("state of a save".into()).spawn(work).ok();
-    }
-    fn state_written(&mut self) {
-        if let Some(writer) = self.state_writer.take() {
-            let _ = writer.join();
         }
     }
     /// Pass on what the game wants stored, and give it a newer document if there is one.
@@ -1130,30 +1136,19 @@ impl Platform {
             },
             Op::Save(slot) => {
                 let s = self.runtime.checkpoint(true);
-                let data = json!({"id":slot,"tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,
-                    "camera":self.camera,"nextId":self.next_id});
-                match self.saves.commit(&slot, &data) {
-                    Ok(status) => {
-                        self.write_state(&slot, &status, s.kept);
-                        if slot == "local" {
-                            self.slot_available = true;
-                            self.last_saved = json!(s.tick);
-                            self.persistence = status;
-                            // It may be of another run than the recovery, or further on.
-                            if self.recovery.is_some() {
-                                self.recovery = self.saves.recovery();
-                            }
-                        }
-                    }
-                    Err(e) => self.persistence["error"] = json!(e),
-                }
+                let mut data = json!({"id":slot,"tick":s.tick,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
+                data["record"] = Value::String(s.record);
+                let build = self.build.clone();
+                let state = s.kept.map(|kept| Box::new(move || kept.state(&state_build(&build))) as Box<_>);
+                // It may be of another run than the recovery, or further on.
+                let recovery = slot == "local" && self.recovery.is_some();
+                self.saving.save(Job { slot, data, state, recovery });
             }
             Op::Restore { slot, mode, item, external } => {
                 let load = mode == "load";
                 let interface = item["interface"].as_str().filter(|_| load && item["build"] == self.build.as_str());
                 let record = item["record"].as_str().unwrap_or_default();
-                self.state_written();
-                let state = if external { vec![] } else { self.saves.state(&slot, &item) };
+                let state = if external { vec![] } else { self.saving.saves().state(&slot, &item) };
                 // Only a state asks for the build, and nothing should wait for that without one.
                 let build = if state.is_empty() { String::new() } else { state_build(&self.build) };
                 match self.runtime.restore(record, &state, &build, mode == "replay", interface) {
@@ -1187,8 +1182,10 @@ impl Platform {
                         } else if external {
                             self.persistence["error"] = json!("This recording is from another version of the game and does not fit this one.");
                         } else {
-                            self.saves.refuse(&slot, &item);
-                            *lock(&self.other_saves) = self.saves.others();
+                            let mut saves = self.saving.saves();
+                            saves.refuse(&slot, &item);
+                            *lock(&self.other_saves) = saves.others();
+                            drop(saves);
                             self.slot_available &= slot != "local";
                         }
                     }
@@ -1519,11 +1516,11 @@ impl Platform {
         }
         closing::write(|| {
             self.keep_progress(true);
-            self.state_written();
+            drop(self.saving.saves());
         });
         if self.phase != "failure" {
             if self.played {
-                self.saves.recovery_seen();
+                self.saving.saves().recovery_seen();
             }
             if let Some(journal) = &mut self.journal {
                 journal.end();
@@ -1766,6 +1763,7 @@ impl Platform {
                 self.run(op);
             }
         }
+        self.saved();
         self.read_aloud();
         if self.ready && self.hidden {
             let before = self.runtime.game.tick();
@@ -1960,7 +1958,7 @@ impl Platform {
             return;
         }
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
-        let kept = self.saves.keep_recovery(&data, self.resumed);
+        let kept = self.saving.saves().keep_recovery(&data, self.resumed);
         if let Some(journal) = self.journal.as_mut().filter(|_| kept.is_ok_and(|s| s["mode"] == "persistent")) {
             journal.end();
         }
@@ -1991,6 +1989,9 @@ impl Platform {
             "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"],"notices":report["notices"]})
     }
     pub fn inspect(&mut self) -> Value {
+        // A script saves and looks at once.
+        drop(self.saving.saves());
+        self.saved();
         // Whoever asks wants the picture on screen, not that of up to 31 frames ago.
         if self.telemetry["frame"].is_u64() && let Some(report) = self.runtime.graphics() {
             let tick = self.runtime.game.tick();
