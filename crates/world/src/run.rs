@@ -3,6 +3,7 @@ mod reload;
 mod numbers;
 mod kept;
 mod tape;
+mod seen;
 pub use kept::Kept;
 pub use tape::Tape;
 pub use numbers::portable_numbers;
@@ -24,7 +25,10 @@ pub const OTHER_VERSION:&str="other_version";
 pub struct Recording{
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub epochs:Vec<Epoch>,
     pub version:u32,pub simulation:String,pub seed:u32,pub seat:u8,
-    pub inputs:Vec<Command>,pub ticks:u32,pub digest:String,pub integrity:String,
+    pub inputs:Vec<Command>,pub ticks:u32,pub digest:String,
+    /// `State::seen` at the last tick. Recordings from before it lack it.
+    #[serde(default,skip_serializing_if="String::is_empty")]pub seen:String,
+    pub integrity:String,
 }
 #[derive(Clone)]
 struct Snapshot {state:State,event_count:usize,receipt_count:usize}
@@ -295,8 +299,14 @@ impl Run{
     self.advance(tick-self.state.tick)
  }
  pub fn recording(&self)->Recording{
-   let mut r=Recording{inputs:self.inputs.values().flatten().cloned().collect(),..self.frame(self.state.digest())};
+   let mut r=Recording{inputs:self.inputs.values().flatten().cloned().collect(),..self.frame(self.state.digest(),self.state.seen())};
    r.integrity=fingerprint(&r);r
+ }
+ /// Whether this run gives just this recording, which may be older than `seen`.
+ fn recorded(&self,r:&Recording)->bool{
+   let mut now=self.recording();
+   if r.seen.is_empty(){now.seen.clear();now.integrity.clear();now.integrity=fingerprint(&now);}
+   now==*r
  }
  pub fn restore(&mut self,r:&Recording)->Result<()>{self.restore_observed(r,&mut |_|Ok(()))}
  /// Restore while a read-only observer sees every committed tick from 0 to the recorded
@@ -308,11 +318,13 @@ impl Run{
     let end=r.ticks.min(fresh.state.limit);
     while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
     fresh.state.invariant()?;
-    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    if !fresh.recorded(r){return Err("recording_mismatch".into())}
     *self=fresh; Ok(())
  }
  /// Restore what any version of this game recorded, if its inputs lead to the same state here.
- /// The digest covers the whole state, so an equal one proves that the run can go on. The
+ /// The digest covers the whole state, so an equal one proves that the run can go on. Another
+ /// engine may keep other things in its state, so an equal `State::seen` is enough as well:
+ /// the player finds all as it was, and the run goes on from what this engine replayed. The
  /// identity can't: it changes with every script, and an engine may move bodies in another
  /// way under the same one. A save that does not fit gives `OTHER_VERSION`.
  pub fn restore_across(&mut self,r:&Recording)->Result<()>{
@@ -325,7 +337,8 @@ impl Run{
     while fresh.state.tick<r.ticks.min(fresh.state.limit)&&fresh.state.result.is_none(){fresh.step().map_err(other)?;}
     fresh.state.invariant().map_err(other)?;
     let now=fresh.recording();
-    if now.ticks!=r.ticks||now.digest!=r.digest||now.inputs!=r.inputs||now.seat!=r.seat{
+    let equal=now.digest==r.digest||(!r.seen.is_empty()&&now.seen==r.seen);
+    if now.ticks!=r.ticks||!equal||now.inputs!=r.inputs||now.seat!=r.seat{
         return Err(format!("{OTHER_VERSION}: the same inputs lead to another state here"))
     }
     *self=fresh; Ok(())
@@ -336,7 +349,7 @@ impl Run{
     let r=&*r.as_written();
     let mut fresh=self.loaded(r)?;
     fresh.resume(saved)?;
-    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    if !fresh.recorded(r){return Err("recording_mismatch".into())}
     fresh.events=events;fresh.receipts=receipts;
     if let Some(snap)=fresh.cache.back_mut(){(snap.event_count,snap.receipt_count)=(fresh.events.len(),fresh.receipts.len());}
     *self=fresh; Ok(())

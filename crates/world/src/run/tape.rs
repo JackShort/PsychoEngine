@@ -107,9 +107,9 @@ fn halves(empty: &Recording) -> (String, String) {
 }
 impl Run {
     /// The text of `recording`, and its checksum. The cost hardly grows with the run, because
-    /// only the end is new. `digest` is that of the state.
-    pub(super) fn text(&self, digest: String) -> (String, String) {
-        let (head, tail) = halves(&self.frame(digest));
+    /// only the end is new. `digest` and `seen` are those of the state.
+    pub(super) fn text(&self, digest: String, seen: String) -> (String, String) {
+        let (head, tail) = halves(&self.frame(digest, seen));
         let (mut text, hash) = self.inputs.text(&head, &tail);
         let sum = hash.to_hex().to_string();
         text.insert_str(text.len() - "\"}".len(), &sum);
@@ -117,10 +117,10 @@ impl Run {
     }
     /// The recording as JSON, the same bytes as `recording` gives.
     pub fn recording_text(&self) -> String {
-        self.text(self.state.digest()).0
+        self.text(self.state.digest(), self.state.seen()).0
     }
     /// A recording without its inputs and checksum.
-    pub(super) fn frame(&self, digest: String) -> Recording {
+    pub(super) fn frame(&self, digest: String, seen: String) -> Recording {
         Recording {
             epochs: self.epochs(),
             version: ENGINE_API,
@@ -130,6 +130,7 @@ impl Run {
             inputs: vec![],
             ticks: self.state.tick,
             digest,
+            seen,
             integrity: String::new(),
         }
     }
@@ -137,7 +138,7 @@ impl Run {
     pub(super) fn write_inputs(&mut self) {
         let tick = self.state.tick;
         // A live edit changes the head. Such a run is hashed anew for each recording.
-        let empty = self.inputs.unwritten().then(|| self.frame(String::new()));
+        let empty = self.inputs.unwritten().then(|| self.frame(String::new(), String::new()));
         self.inputs.write(tick, || halves(&empty.expect("a frame")).0);
     }
 }
@@ -167,7 +168,7 @@ mod tests {
             let plain = run.recording();
             let text = run.recording_text();
             assert_eq!(text, serde_json::to_string(&plain).unwrap());
-            assert_eq!(run.text(plain.digest.clone()).1, plain.integrity);
+            assert_eq!(run.text(plain.digest.clone(), plain.seen.clone()).1, plain.integrity);
             plain
         };
         same(&run);

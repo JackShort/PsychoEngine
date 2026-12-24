@@ -116,9 +116,22 @@ fn run(p:&Project)->Run{
     assert!(error.starts_with(crate::OTHER_VERSION),"{error}");
     assert_eq!(new.recording(),whole.recording());
     // The same reason if only the engine changed and the identity did not.
+    let seal=|r:&mut crate::Recording|{r.integrity.clear();r.integrity=crate::fingerprint(r)};
     let mut moved=whole.recording();
-    moved.digest=save.digest.clone();moved.integrity.clear();moved.integrity=crate::fingerprint(&moved);
+    moved.digest=save.digest.clone();moved.seen=save.seen.clone();seal(&mut moved);
     assert!(new.restore_across(&moved).unwrap_err().starts_with(crate::OTHER_VERSION));
+    // An engine that only keeps something else in its state leaves the player where they were.
+    moved.seen=whole.recording().seen;seal(&mut moved);
+    new.reset(1,0).unwrap();
+    new.restore_across(&moved).unwrap();
+    assert_eq!(new.recording(),whole.recording());
+    // Within one version the whole state must be the same.
+    assert_eq!(new.restore(&moved),Err("recording_mismatch".into()));
+    // A recording from before the second digest.
+    let mut old=whole.recording();
+    old.seen.clear();seal(&mut old);
+    assert!(!serde_json::to_string(&old).unwrap().contains("seen"));
+    for open in [crate::Run::restore,crate::Run::restore_across]{open(&mut new,&old).unwrap();}
     moved.seed+=1;
     assert_eq!(new.restore_across(&moved),Err("damaged_recording".into()));
 }

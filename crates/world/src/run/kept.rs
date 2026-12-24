@@ -83,7 +83,7 @@ impl Run {
     pub fn keep(&self) -> Result<Kept> {
         let state = self.saved()?;
         let cut = state.iter().position(|b| *b == b'\n').unwrap_or(state.len());
-        let (recording, integrity) = self.text(crate::digest(&state[..cut]));
+        let (recording, integrity) = self.text(crate::digest(&state[..cut]), self.state.seen());
         Ok(Kept { recording, integrity, state, events: serde_json::to_vec(&self.events).map_err(|e| e.to_string())?, room: self.room() })
     }
     /// Open a save. With the state that this build kept for it, that takes no replay. Without
