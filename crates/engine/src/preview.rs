@@ -1338,12 +1338,15 @@ mod tests {
                 Ok(n)
             }
         }
-        let patience = Patience {
-            silence: Duration::from_secs(1),
-            stall: Duration::from_millis(500),
-            line: 2 << 20,
-        };
-        for (pause, says, gone) in [(0, "larger than 2 MB. Ask for fewer", false), (5, "stopped responding", true)] {
+        // A busy computer may need long for the fast one, so its time never runs out here.
+        for (pause, stall, says, gone) in
+            [(0, 600_000, "larger than 2 MB. Ask for fewer", false), (5, 500, "stopped responding", true)]
+        {
+            let patience = Patience {
+                silence: Duration::from_secs(1),
+                stall: Duration::from_millis(stall),
+                line: 2 << 20,
+            };
             let mut lost = false;
             let e = follow(Endless(pause), &patience, &mut lost, &mut |_| Ok(())).unwrap_err();
             assert!(e.to_string().contains(says) && lost == gone, "{e}");
