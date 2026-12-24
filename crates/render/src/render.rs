@@ -706,9 +706,13 @@ impl Targets{
  /// What a glossy ray lights its hits with.
  fn glossy_scene<'a>(p:&'a Programs,r:&'a Persistent)->Vec<w::BindGroupEntry<'a>>{
     let t=&r.transport;
-    vec![buf(0,&r.uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
+    #[allow(unused_mut)]
+    let mut list=vec![buf(0,&r.uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
         buf(28,&t.lights),buf(29,&t.cluster_words),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),tex(37,&r.distant.image.view),
-        tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())]
+        tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())];
+    #[cfg(not(target_arch="wasm32"))]
+    if p.glossy.as_ref().is_some_and(|g|g.ray_queries) && let Some(h)=&t.hardware{list.extend(h.entries())}
+    list
  }
  /// The targets of the glossy reflection pass, which a film and a compact
  /// picture never ask for. Returns whether the pass can run.
@@ -1465,6 +1469,7 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       if !transport.hardware.as_ref().is_some_and(|h|h.failed()){return false}
       transport.hardware=None;
       program.update=crate::ray_query::probe_pipeline(device);
+      program.glossy=program.glossy.take().map(|g|crate::glossy::Programs::new(device,g.keep));
       if program.surface.ray_queries{
           let want_resolve=program.custom.deferred_opaque_masters()>0||program.surface.custom_resolve_ready();
           program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),program.signals,program.forward,program.detail,program.rtt,program.held(),want_resolve);
@@ -1637,7 +1642,7 @@ impl Plan{
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
-         .with_indirect(!compact).with_glossy(!compact&&crate::glossy::pays(&context.device));
+         .with_indirect(!compact).with_glossy(!compact);
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
@@ -2505,6 +2510,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       {
          if let Some(h)=&self.steady.transport.hardware{let _=h.build(&self.queue);}
          if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
+            // Its groups belong to the pipelines from before.
+            let glossy=self.frame.occlusion_range.w>0.;
+            for targets in std::iter::once(&mut self.targets).chain(self.subs.iter_mut().map(|s|&mut s.targets)){
+               targets.glossy=None;
+               if glossy{targets.ensure_glossy(&self.device,&self.program,&self.steady);}
+            }
             self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
             self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
             self.rebind_subs();
@@ -2806,6 +2817,7 @@ impl Renderer{
       let mesh=&mut report["meshTracing"];
       mesh["glossyPass"]["drawn"]=json!(self.frame.occlusion_range.w>0.);
       mesh["glossyPass"]["targetBytes"]=json!(self.targets.glossy_bytes());
+      mesh["glossyPass"]["rayQueries"]=json!(self.program.glossy.as_ref().is_some_and(|g|g.ray_queries));
       if let Some((frame,ms))=pass(12){mesh["glossyPass"]["timing"]=json!({"frame":frame,"computeMs":ms,"source":"timestamp-query"});}
       mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
       mesh["scene"]=crate::traced::summary_with_refits(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref(),traced.tlas_refits);

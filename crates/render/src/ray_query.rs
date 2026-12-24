@@ -322,6 +322,20 @@ pub fn forward_module_and_build<T>(d: &w::Device, src: &str, build: impl Fn(&w::
     }
 }
 
+/// The trace of the pass for glossy surfaces, through ray queries where the
+/// forward pass has them, and whether it is. If it fails, only this one walks.
+pub fn glossy_pipeline(d: &w::Device, source: &str, walk: impl FnOnce() -> w::ComputePipeline) -> (w::ComputePipeline, bool) {
+    if !forward_enabled(d) || forced(Step::Pipeline) {
+        return (walk(), false);
+    }
+    let linked = crate::gpu::shader_source::link_ray_query(source);
+    let (pipeline, failure) = caught(d, || {
+        let module = crate::gpu::module(d, "glossy reflections with ray queries", linked);
+        crate::gpu::cs(d, &module, "glossy_trace")
+    });
+    if failure.is_none() { (pipeline, true) } else { (walk(), false) }
+}
+
 /// Compile a per-Master custom material shader module and build its pipelines,
 /// recording exact module compile timings and falling back to the software walk
 /// if fragment-stage ray queries fail on an adapter.

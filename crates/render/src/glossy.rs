@@ -13,24 +13,6 @@ use wgpu as w;
 /// surfaces have changed over at half as much again: see `opaque::GLOSSY_HELD`.
 pub const SMOOTH: f32 = 0.08;
 
-/// Whether the pass is worth having on a device. Where the forward pass
-/// traces in hardware a frame takes as long without it, so nothing of the
-/// pass exists there. See docs/mesh-tracing.md.
-pub fn pays(d: &w::Device) -> bool {
-    #[cfg(test)]
-    if tests::ASKED.get() {
-        return true;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    return !crate::ray_query::forward_enabled(d);
-    // Browsers have no ray queries.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = d;
-        true
-    }
-}
-
 const NOTE: &str = include_str!("shaders/surface_note.wgsl");
 
 /// Where the forward pass keeps what this one needs of a pixel: a note of its
@@ -72,6 +54,8 @@ fn specular_at(px:vec2i)->Specular{
 
 pub struct Programs {
     pub keep: Keep,
+    /// The trace asks the card's ray queries and not the walk.
+    pub ray_queries: bool,
     trace: w::ComputePipeline,
     filter: w::ComputePipeline,
     settle: w::ComputePipeline,
@@ -82,7 +66,12 @@ impl Programs {
     pub fn new(d: &w::Device, keep: Keep) -> Self {
         let source = source(keep);
         let plain = crate::gpu::shader(d, "glossy reflections", &source, true);
-        let trace = crate::gpu::cs(d, &plain, "glossy_trace");
+        let walk = || crate::gpu::cs(d, &plain, "glossy_trace");
+        #[cfg(not(target_arch = "wasm32"))]
+        let (trace, ray_queries) = crate::ray_query::glossy_pipeline(d, &source, walk);
+        // Browsers have no ray queries.
+        #[cfg(target_arch = "wasm32")]
+        let (trace, ray_queries) = (walk(), false);
         let filter = crate::gpu::cs(d, &plain, "glossy_filter");
         let settle = crate::gpu::cs(d, &plain, "glossy_settle");
         let smooth = d.create_sampler(&w::SamplerDescriptor {
@@ -92,7 +81,7 @@ impl Programs {
             ..Default::default()
         });
         let apply = crate::gpu::render(d, &plain, "glossy_apply".into(), create_apply);
-        Self { keep, trace, filter, settle, smooth, apply }
+        Self { keep, ray_queries, trace, filter, settle, smooth, apply }
     }
 }
 /// Adds to the opaque colour and leaves its alpha, the ambient share, alone.

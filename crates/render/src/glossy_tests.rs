@@ -4,10 +4,6 @@ use art::{Vec3, vec2, vec3};
 use serde_json::{Value, json};
 
 const SIZE: [u32; 2] = [320, 180];
-thread_local! {
-    /// Tests run the pass on every card, also where it does not pay.
-    pub static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 /// A metal floor of the given roughness in front of a tall glowing wall, red
 /// on the left and blue on the right.
@@ -84,7 +80,6 @@ struct Shot {
 fn shoot(roughness: f32, eye: [f32; 3], target: [f32; 3], frames: u32, more: Value) -> Shot {
     let (game, manifest, base) = scene(roughness);
     let level = Level { base, coarse: None };
-    ASKED.set(true);
     let mut r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
     let mut options = json!({"eye":eye,"target":target,"fov":50});
     options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -151,8 +146,7 @@ fn a_glossy_floor_matches_the_path_traced_reference() {
     for roughness in [0.1, 0.2, 0.3] {
         let (game, manifest, base) = scene(roughness);
         let level = Level { base, coarse: None };
-        ASKED.set(true);
-    let mut r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
+        let mut r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
         let options = json!({"eye":EYE,"target":DOWN,"fov":50}).to_string();
         for _ in 0..40 {
             assert!(r.draw(&game, &options).unwrap());
@@ -195,7 +189,6 @@ fn a_mirror_keeps_its_ray_per_pixel() {
 fn skin_and_virtual_tiles_change_nothing_about_a_reflection() {
     let options = json!({"eye":EYE,"target":DOWN,"fov":50}).to_string();
     let open = |(game, manifest, base): &(Game, String, Vec<u8>)| {
-        ASKED.set(true);
         let level = Level { base: base.clone(), coarse: None };
         Renderer::open_headless(game, manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless")
     };
@@ -223,19 +216,14 @@ fn skin_and_virtual_tiles_change_nothing_about_a_reflection() {
         }
     }
 }
-/// Hardware rays in the forward pass are as fast, so nothing is held there.
+/// All cards share the look. One that traces the forward pass in hardware does so here too.
 #[test]
-fn a_card_that_traces_the_forward_pass_holds_nothing_of_the_pass() {
-    ASKED.set(false);
-    let (game, manifest, base) = scene(0.2);
-    let level = Level { base, coarse: None };
-    let mut r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
-    assert!(r.draw(&game, &json!({"eye":EYE,"target":DOWN,"fov":50}).to_string()).unwrap());
-    let report: Value = serde_json::from_str(&r.report()).unwrap();
-    let traced = report["device"]["rayQueryPath"]["stages"].as_array().is_some_and(|s| s.contains(&json!("reflections")));
-    let pass = &report["shading"]["meshTracing"]["glossyPass"];
+fn every_card_has_the_pass() {
+    let shot = shoot(0.2, EYE, DOWN, 1, json!({}));
+    let traced = shot.report["device"]["rayQueryPath"]["stages"].as_array().is_some_and(|s| s.contains(&json!("reflections")));
+    let pass = &shot.report["shading"]["meshTracing"]["glossyPass"];
     println!("forward rays in hardware: {traced}, {pass}");
-    assert_eq!((pass["drawn"] == true, pass["targetBytes"] != 0), (!traced, !traced));
+    assert_eq!((&pass["drawn"], &pass["rayQueries"], pass["targetBytes"] != 0), (&json!(true), &json!(traced), true));
 }
 #[test]
 fn the_same_frames_give_the_same_picture() {

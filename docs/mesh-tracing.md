@@ -18,7 +18,7 @@ As with the other [lighting depth](lighting-depth.md) features, the member can o
 | `enabled` | The last draw traced meshes: tracing was requested and the level holds traced rows. |
 | `probeVisits`, `reflectionReachM`, `reflectionRoughness`, `reflectionVisits`, `lampVisits` | The profile values in the settings table below. |
 | `scene` | What the level holds: `instances`, `dynamicInstances`, `models`, `triangles`, `texturedTriangles`, `tlasRefits`, `rows`, `capacityRows`, `bytes`, `buildMs`, `cookedTrees` (model trees fitted from a plan in the package), `coveredScenery`, `refusedTriangles` and `rowBudget`. `unavailable` says why there is nothing to trace. |
-| `glossyPass` | `enabled` by the profile and the draw, `fromRoughness`, whether the last frame has `drawn` it, and the `targetBytes` it holds. |
+| `glossyPass` | `enabled` by the profile and the draw, `fromRoughness`, whether the last frame has `drawn` it, the `targetBytes` it holds, and whether its rays are `rayQueries`. |
 | `timing` | `indirectMs` of the indirect pass, which holds every probe and box reflection update, and `forwardMs` of the forward pass, which holds the traced reflections, with the frame they were measured on. Neither is the tracing alone: compare a draw with `meshTracing: false`. |
 
 ## Design
@@ -195,7 +195,7 @@ A ray per pixel along a narrowed cone is noisy on rough metal and makes its refl
 
 A last draw puts the result in place of the sky and probe reflection that the forward pass wrote, at full resolution and before skin, glass and fog volumes. Where rays hit nothing, the sky and the probes stay. From roughness 0.3 the probes take over gradually, as before.
 
-A graphics card that traces the forward pass with ray queries needs as long with this pass as without it, so nothing of it is created there. Elsewhere these keep a ray per pixel: surfaces under roughness 0.08 (from there to 0.12 a growing share of 2 × 2 pixel blocks changes over, so that a roughness texture shows no edge), clear coats, glass, hair, skin, foliage, brushed metal and held equipment; films, the compact profile, diagnostic views and pictures drawn into a texture; and any frame whose `gpuBudgetMiB` has no room for the targets, which take 10 bytes a pixel, 35 MiB at 1440p. The notes take 4 more bytes a pixel in the forward pass. A world with skin keeps them in the skin light instead, which only skin pixels use. With skin and virtual tiles together a sample has no room for the separated specular light that the pass replaces, so there the skin light holds that, and the notes have their 4 bytes (`Keep` in `glossy.rs`).
+Every graphics card has the pass, so rough metal looks the same everywhere. One that traces the forward pass with ray queries traces this one with them too. These keep a ray per pixel: surfaces under roughness 0.08 (from there to 0.12 a growing share of 2 × 2 pixel blocks changes over, so that a roughness texture shows no edge), clear coats, glass, hair, skin, foliage, brushed metal and held equipment; films, the compact profile, diagnostic views and pictures drawn into a texture; and any frame whose `gpuBudgetMiB` has no room for the targets, which take 10 bytes a pixel, 35 MiB at 1440p. The notes take 4 more bytes a pixel in the forward pass. A world with skin keeps them in the skin light instead, which only skin pixels use. With skin and virtual tiles together a sample has no room for the separated specular light that the pass replaces, so there the skin light holds that, and the notes have their 4 bytes (`Keep` in `glossy.rs`).
 
 `glossy_tests.rs` compares a metal floor in front of a wall that is red on the left and blue on the right with the path-traced reference. Linear light beside the place where the wall changes, red on its left and blue on its right:
 
@@ -216,7 +216,7 @@ GPU time of a whole frame in Chromium 151 on Windows with an RTX 4090 Laptop at 
 
 The card ran at its power limit of about 135 W, so it lowers its clock when the pass runs, and the frame times contain that. The runs closest in clock, 1 to 4 percent apart, differ by 0.05, 1.3, 0.9 and 0.9 ms in the order of the table. In the showcase the gain is as small as the scatter between runs. An earlier measurement of the single steps gave the rays about two thirds of the compute time.
 
-The desktop renderer with the software walk, measured before the third probe grid, gained 0.7 to 2.3 ms a frame, and with skin in the picture 0.8 to 2.1 ms. With ray queries the frame time stayed the same (−0.1 to +0.1 ms), which is why such a card does without the pass. `shading.meshTracing.glossyPass.timing` in the renderer report has the time of the three compute steps.
+The desktop renderer with the software walk, measured before the third probe grid, gained 0.7 to 2.3 ms a frame, and with skin in the picture 0.8 to 2.1 ms. With ray queries in the forward pass and the walk in this one, the frame time stayed the same (−0.1 to +0.1 ms). Such cards therefore did without the pass until 24 December 2026, and rough metal reflected like a mirror there. `shading.meshTracing.glossyPass.timing` in the renderer report has the time of the three compute steps.
 
 ## Lamp shadows
 
@@ -396,7 +396,7 @@ The large scene has 192 placements of 16 models with 79,616 triangles and hardly
 
 Two things make the forward pass slower with ray queries in some rows:
 
-- **It does work that the walk hands on.** With the walk, glossy surfaces leave their reflection to the [pass for glossy surfaces](#a-pass-for-glossy-surfaces). Without that pass, the walk's forward pass takes 5.55 ms in the courtyard on Vulkan and 4.73 ms on Direct3D 12, against 3.15 and 3.36 ms with ray queries.
+- **It did work that the walk hands on.** At the time of these measurements, cards with ray queries had no pass for glossy surfaces. With the walk, glossy surfaces leave their reflection to the [pass for glossy surfaces](#a-pass-for-glossy-surfaces). Without that pass, the walk's forward pass takes 5.55 ms in the courtyard on Vulkan and 4.73 ms on Direct3D 12, against 3.15 and 3.36 ms with ray queries.
 - **The ray query costs time before it traces.** With `shading.meshTracing: false` no ray is traced either way, and the forward pass still takes longer with the ray query in the shader. The table below has these times.
 
 | Nothing traced, walk → ray queries | Vulkan | Direct3D 12 |
