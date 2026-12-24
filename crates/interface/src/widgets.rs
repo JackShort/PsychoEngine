@@ -91,6 +91,10 @@ impl Node {
         };
         Some(r.change(to))
     }
+    pub(super) fn range_set(&self, value: f64) -> Option<Value> {
+        let r = self.scale_control()?;
+        Some(r.change(value))
+    }
     pub(super) fn range_at(&self, p: Vec2) -> Option<Value> {
         let point = if let Some(panel) = &self.panel {
             panel.unproject(p)?
@@ -132,6 +136,7 @@ impl Node {
         row["min"] = json!(r.min);
         row["max"] = json!(r.max);
         row["value"] = json!(r.value);
+        row["step"] = json!(r.step);
         row["orientation"] = json!(if r.vertical { "vertical" } else { "horizontal" });
     }
 }

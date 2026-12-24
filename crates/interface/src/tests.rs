@@ -7,6 +7,7 @@ mod groups;
 mod interaction;
 mod paint;
 mod panels;
+mod reader;
 mod rich;
 mod select;
 mod settings;

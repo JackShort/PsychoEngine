@@ -534,6 +534,27 @@ impl Router {
         self.send(t, id, "press", e, detail);
         Ok(())
     }
+    /// Give a slider a number or a field its whole text at once, as a screen reader or voice control does.
+    fn assign(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
+        let n = t.get(id).ok_or_else(|| format!("unknown node {id}"))?;
+        if n.editable() {
+            let text = e["value"].as_str().ok_or("a field takes text")?;
+            self.focus(t, id, e)?;
+            self.input.composing.clear();
+            let length = Content::new(&self.editing_value(t, id), None).len();
+            self.input.selections.insert(
+                id.into(),
+                Selection { anchor: 0, caret: length, upstream: false },
+            );
+            let text = editing::clean(text, n.multiline());
+            return self.edit(t, &json!({"text":text,"source":e["source"]}), id, if text.is_empty() { "Delete" } else { "text" });
+        }
+        let value = e["value"].as_f64().filter(|v| v.is_finite()).ok_or("a slider takes a finite number")?;
+        let change = n.range_set(value).ok_or_else(|| format!("{id} takes no value"))?;
+        self.focus(t, id, e)?;
+        self.send(t, id, "change", e, change);
+        Ok(())
+    }
     pub fn route(&mut self, t: &Tree, e: &Value, hot: &Fields) -> Result<bool> {
         self.route_point(t, e, hot, None)
     }
@@ -582,6 +603,7 @@ impl Router {
         match kind {
             "activate" => self.press(t, node, e)?,
             "focus" => self.focus(t, node, e)?,
+            "value" => self.assign(t, node, e)?,
             "tab" => self.traverse(t, e, e["reverse"] == true)?,
             "key" | "keydown" | "gamepad" => {
                 let key = match key(e, "key") {

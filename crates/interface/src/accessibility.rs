@@ -43,17 +43,38 @@ impl Node {
 }
 
 impl Tree {
+    /// What a player sees, by node. With `reach`, also what scrolling would bring into sight.
+    fn shown(&self, reach: bool) -> Vec<bool> {
+        let mut scrolled = vec![false; self.nodes.len()];
+        let mut shown = Vec::with_capacity(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            if reach && let Some(p) = n.parent {
+                scrolled[i] = shown[p] && !n.world_root && (scrolled[p] || self.nodes[p].paint.scrollable);
+            }
+            shown.push(n.visible || scrolled[i] && n.paint.visible && n.alpha > 0.001 && n.bounds.area() > 0.);
+        }
+        shown
+    }
     pub(super) fn accessibility(&self) -> Vec<Value> {
+        // Only a screen reader's own adapter wants the last three things: what is scrolled out of
+        // sight, which row holds which, and where the letters of a field are.
+        let reader = self.viewport.screen_reader;
+        let shown = self.shown(reader);
+        let mut holders: Vec<Option<usize>> = Vec::with_capacity(self.nodes.len());
         let mut rows = Vec::new();
         let mut covered = Vec::with_capacity(self.nodes.len());
         for (index, n) in self.nodes.iter().enumerate() {
             let fold = n.parent.is_some_and(|j| covered[j]);
             covered.push(fold || n.text_control());
-            if !n.visible
+            let holder = n.parent.and_then(|j| holders[j]);
+            holders.push(holder);
+            let scrolls = reader && n.paint.scrollable && n.scroll_limit > 0.5;
+            if !shown[index]
                 || n.semantic_hidden
                 || !self.in_scope(n)
                 || (fold && !n.action() && n.attr("aria-live").is_none())
                 || (!n.action()
+                    && !scrolls
                     && n.role == "group"
                     && n.semantic_name().is_empty()
                     && n.attr("aria-live").is_none())
@@ -64,11 +85,11 @@ impl Tree {
             if n.text_control() && n.attr("aria-label").is_none() && n.attr("label").is_none() {
                 // Descendants of a text button jointly name one control. They
                 // never add a second focus target to the accessibility layer.
-                for child in &self.nodes[index + 1..] {
+                for (at, child) in self.nodes.iter().enumerate().skip(index + 1) {
                     if child.parent.is_none_or(|p| p < index) {
                         break;
                     }
-                    if !child.visible || child.semantic_hidden || child.action() {
+                    if !shown[at] || child.semantic_hidden || child.action() {
                         continue;
                     }
                     let part = child.semantic_name().trim();
@@ -90,6 +111,24 @@ impl Tree {
                 "interactive":n.action(),"live":live,"bounds":n.bounds.intersect(n.clip).scale(self.viewport.scale)});
             if n.paint.text.rtl {
                 row["rtl"] = json!(true)
+            }
+            if reader {
+                holders[index] = Some(index);
+                row["focusable"] = json!(n.focusable);
+                if let Some(holder) = holder {
+                    row["parent"] = json!(self.nodes[holder].id)
+                }
+                if !n.visible {
+                    row["outside"] = json!(true);
+                    row["bounds"] = json!(n.bounds.scale(self.viewport.scale));
+                }
+                if scrolls {
+                    let scale = self.viewport.scale;
+                    row["scroll"] = json!({"offset":n.scroll*scale,"limit":n.scroll_limit*scale})
+                }
+                if let Some(field) = &n.field {
+                    row["lines"] = field.lines(n, self.viewport.scale)
+                }
             }
             if n.flag("modal") || n.tag == "dialog" {
                 row["modal"] = json!(true)

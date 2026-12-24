@@ -606,6 +606,34 @@ impl Field {
         json!({"anchor":self.selection.anchor,"caret":self.selection.caret,"length":self.length,
             "utf16":{"anchor":self.utf16.anchor,"caret":self.utf16.caret},"composing":self.composing()})
     }
+    /// The lines in sight, for a program that points at the text: the first and last caret position, the
+    /// box on the screen and where in it each position lies, from 0 to 1. A preview that is being composed
+    /// has none, because its letters are not in the value yet.
+    pub fn lines(&self, node: &Node, scale: f32) -> Value {
+        if self.composing() {
+            return json!([]);
+        }
+        let mut out = vec![];
+        for row in &self.rows {
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &x in &row.stops {
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+            let line = Box2 { x: lo, y: row.y, width: (hi - lo).max(1.), height: self.line };
+            if line.intersect(node.content).area() <= 0. {
+                continue;
+            }
+            let bounds = match &node.panel {
+                Some(p) => p.bounds(line, node.matrix),
+                None => line.transformed(node.matrix),
+            };
+            // Four digits place a letter within a tenth of a pixel on the widest screens.
+            let stops = row.stops.iter().map(|x| ((x - lo) / line.width * 1e4).round() / 1e4).collect::<Vec<_>>();
+            out.push(json!({"from":row.from,"to":row.to,"bounds":bounds.scale(scale),"stops":stops}));
+        }
+        json!(out)
+    }
     pub fn inspect(&self, node: &Node) -> Value {
         let project = |b: Box2| {
             if let Some(p) = &node.panel {

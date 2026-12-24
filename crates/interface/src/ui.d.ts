@@ -13,6 +13,8 @@ interface Viewport {
   theme: string
   reducedMotion: boolean
   contrast: boolean
+  /** Set while a screen reader listens to the desktop player on Windows. */
+  screenReader?: boolean
   variables: Record<string, string>
 }
 interface XrDisplayState {

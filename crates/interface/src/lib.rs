@@ -50,6 +50,9 @@ pub struct Viewport {
     pub theme: String,
     pub reduced_motion: bool,
     pub contrast: bool,
+    /// A program that reads the screen aloud asks for this interface. Its rows then say more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub screen_reader: bool,
     pub variables: Fields,
 }
 impl Default for Viewport {
@@ -67,6 +70,7 @@ impl Default for Viewport {
             theme: String::new(),
             reduced_motion: false,
             contrast: false,
+            screen_reader: false,
             variables: Fields::new(),
         }
     }

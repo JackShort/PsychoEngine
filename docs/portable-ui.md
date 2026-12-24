@@ -151,6 +151,10 @@ A contact owns its capture by pointer `id` until release or cancellation. Up to 
 
 With `runtime.ui({attachment,details:true})`, compare `ui.readingOrder`, the active scope and the actual platform `ui.mirror`. The canvas is the only page tab stop. While editing, the browser hands text composition to one labeled, programmatically focused field and hides the other copy from accessibility tools. Outside composition, compare `ui.mirror.entry.utf16` with the focused row's `selection.utf16`. A physical screen reader or gamepad requires separate hardware testing.
 
+On Windows, the desktop player hands the same list to screen readers, magnifiers and voice control. [How that works](native-player.md#screen-readers) also says what is missing on other systems. While such a program listens, `u.viewport.screenReader` is `true`, so a game can keep a message longer or leave out a time limit. The browser never tells a page, so the field is missing there.
+
+Besides the events of devices, a `value` event sets a slider or a whole field at once: `{type:"value", node:"music", value:70}` or `{type:"value", node:"visitor", value:"Ada"}`. The slider rounds to its step and calls `onChange`. The field takes the focus and calls `onInput`.
+
 ### Quitting and the close button
 
 `u.game.quit.supported` says whether the game can close itself. It is true in the desktop player and false on a page, where a menu leaves the entry out. `command("quit")` then ends the game. A page that is asked anyway only notes an error.
