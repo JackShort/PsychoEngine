@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -55,6 +56,14 @@ def crate(base, payload):
 
 
 class Fixtures(unittest.TestCase):
+    def test_every_workspace_package_is_known(self):
+        # A package missing here stops every desktop player build at its notices.
+        found = {}
+        for member in tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]:
+            manifest = f"{member}/Cargo.toml"
+            found[tomllib.loads((ROOT / manifest).read_text())["package"]["name"]] = manifest
+        self.assertEqual(release.WORKSPACE_MANIFESTS, found)
+
     def test_checked_archive_and_unpacked_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             pkg, pin = crate(Path(tmp), {"LICENSE-MIT": b"Original\n", "NOTICE": b"Author\n",
