@@ -127,7 +127,8 @@ mod tests {
         // The setting is no answer where it is already made.
         p.game.budgets = Some(serde_json::from_value(json!({"target": "native"})).unwrap());
         let found = warning(&p, &files).unwrap().unwrap();
-        assert!(row(&found, "rock")["message"].as_str().unwrap().contains("16384 pages"), "{found}");
+        let pages = format!("{} pages", Limits::for_project(&p).detail_pages);
+        assert!(row(&found, "rock")["message"].as_str().unwrap().contains(&pages), "{found}");
         assert!(!row(&found, "rock")["hint"].as_str().unwrap().contains("game.budgets.target"), "{found}");
     }
 }
