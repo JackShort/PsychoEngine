@@ -2277,6 +2277,8 @@ mod inertia_tests;
 mod lock_tests;
 #[path = "joint_tests.rs"]
 mod joint_tests;
+#[path = "joint_load_tests.rs"]
+mod joint_load_tests;
 #[path = "joint_break_tests.rs"]
 mod joint_break_tests;
 #[path = "ragdoll_tests.rs"]

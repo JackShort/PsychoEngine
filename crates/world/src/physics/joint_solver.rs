@@ -9,6 +9,7 @@
 //! - Four row modes (`Rigid`, `Limit`, `Motor`, `Spring`) with bias-free post-position
 //!   relaxation (`use_bias = false`) that skips motors and springs.
 
+use super::joint_tree::JointTree;
 use super::joints::{self, Frames};
 use super::motion::rotation_delta;
 use super::solver_types::*;
@@ -55,6 +56,11 @@ impl JointPasses {
         change <= self.settled * self.settled
     }
 }
+
+/// Joints that have not settled after this many passes are solved exactly where
+/// they form trees. Most machines and ragdolls settle earlier, and then passes
+/// cost less.
+const PASSES_BEFORE_TREES: usize = 4;
 
 /// Constraint mode of a single 1-DOF [`JointRow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +404,35 @@ impl JointRow {
         }
     }
 
+    /// The same row with its bodies at other places.
+    pub fn between(mut self, pair: LocalPair) -> Self {
+        self.pair = pair;
+        self
+    }
+
+    /// Whether the row acts on its bodies and none of its bounds holds it.
+    #[inline]
+    pub fn pushes(&self, use_bias: bool) -> bool {
+        self.axis.eff_mass > 0.0
+            && match self.kind {
+                RowKind::Rigid => true,
+                RowKind::Limit => self.impulse != 0.0,
+                RowKind::Motor | RowKind::Spring => {
+                    use_bias && self.min < self.impulse && self.impulse < self.max
+                }
+            }
+    }
+
+    /// The speed that the row aims for before the bodies move.
+    #[inline]
+    pub fn target(&self, inv_h: f64) -> f64 {
+        if self.kind == RowKind::Limit && self.slack > 0.0 {
+            -self.limit_sign * self.slack * inv_h
+        } else {
+            self.bias
+        }
+    }
+
     #[inline]
     fn can_warm_start(&self) -> bool {
         match self.kind {
@@ -412,15 +447,25 @@ impl JointRow {
 #[derive(Clone, Debug, Default)]
 pub(super) struct JointWorkspace {
     pub rows: Vec<JointRow>,
+    tree: JointTree,
+    /// Whether the passes took long since this island came here.
+    stubborn: bool,
 }
 
 impl JointWorkspace {
     pub fn new() -> Self {
-        Self { rows: Vec::new() }
+        Self::default()
     }
 
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.rows.capacity() * size_of::<JointRow>() + self.tree.bytes()
+    }
+
+    /// Make ready for another island.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.stubborn = false;
     }
 
     /// Rebuild rows for every joint state in `states` for the current substep.
@@ -446,13 +491,19 @@ impl JointWorkspace {
         dt: f64,
         is_first_substep: bool,
     ) {
-        self.rows.clear();
+        self.begin(bodies);
         for state in states.iter_mut() {
             let joint = joint_at(state.joint_index);
             let a = &bodies[state.pair.0 as usize];
             let b = &bodies[state.pair.1 as usize];
             build_substep_rows(joint, state, a, b, h, dt, is_first_substep, &mut self.rows);
         }
+    }
+
+    /// Forget the rows of the last substep. New ones see the bodies as they are.
+    pub fn begin(&mut self, bodies: &[SolverBody]) {
+        self.rows.clear();
+        self.tree.restart(bodies);
     }
 
     /// Apply warm-start impulses for all built rows.
@@ -478,25 +529,58 @@ impl JointWorkspace {
         solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, use_bias, forward);
     }
 
-    /// The same, and return the largest change.
-    pub fn solve_dir_measured(
+    /// The way back of pass number `pass` before the bodies move. Returns its
+    /// largest change, or zero if nothing is left to do for these joints.
+    /// `alone` tells that no contact touches their bodies.
+    pub fn solve_back(
         &mut self,
         bodies: &mut [SolverBody],
         inv_h: f64,
-        use_bias: bool,
-        forward: bool,
+        pass: usize,
+        passes: &JointPasses,
+        alone: bool,
     ) -> f64 {
-        solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, use_bias, forward)
+        let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, false);
+        if !passes.settled(change) && self.solve_trees(bodies, inv_h, true, pass, alone) {
+            return 0.0;
+        }
+        change
     }
 
     /// Relax the joints after the bodies have moved.
-    pub fn relax(&mut self, bodies: &mut [SolverBody], inv_h: f64, passes: &JointPasses) {
-        for _ in 0..passes.relax {
+    pub fn relax(
+        &mut self,
+        bodies: &mut [SolverBody],
+        inv_h: f64,
+        passes: &JointPasses,
+        alone: bool,
+    ) {
+        for pass in 0..passes.relax {
             self.solve_dir(bodies, inv_h, false, false);
-            if passes.settled(self.solve_dir_measured(bodies, inv_h, false, true)) {
+            let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true);
+            if passes.settled(change) || self.solve_trees(bodies, inv_h, false, pass, alone) {
                 break;
             }
         }
+    }
+
+    /// Whether the passes take long enough to solve trees exactly.
+    pub fn due(&mut self, pass: usize) -> bool {
+        self.stubborn |= pass + 1 >= PASSES_BEFORE_TREES;
+        self.stubborn
+    }
+
+    /// Solve the joints that form trees exactly if the passes take long.
+    /// Returns whether that left nothing to do.
+    pub fn solve_trees(
+        &mut self,
+        bodies: &mut [SolverBody],
+        inv_h: f64,
+        bias: bool,
+        pass: usize,
+        alone: bool,
+    ) -> bool {
+        self.due(pass) && self.tree.solve(&mut self.rows, bodies, inv_h, bias) && alone
     }
 
     /// Commit solved substep impulses back into every active [`JointState`].

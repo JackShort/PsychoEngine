@@ -403,16 +403,47 @@ fn a_long_heavy_chain_keeps_its_joints_closed() {
 }
 
 #[test]
-fn more_iterations_hold_a_heavy_chain_closer() {
-    let widest = |iterations| {
-        let mut w = heavy_chain(iterations);
-        (0..120).fold(0., |widest, _| {
-            run(&mut w, &void(), 1);
-            (0..17).map(|i| gap(&w, i)).fold(widest, f64::max)
-        })
-    };
-    let [one, four, sixteen] = [1, 4, 16].map(widest);
-    assert!(one > 2. * four && four > 2. * sixteen, "{one} {four} {sixteen}");
+fn a_heavy_chain_needs_only_one_iteration() {
+    let mut w = heavy_chain(1);
+    for _ in 0..120 {
+        run(&mut w, &void(), 1);
+        let widest = (0..17).map(|i| gap(&w, i)).fold(0., f64::max);
+        assert!(widest < 0.0001, "{widest}");
+    }
+}
+
+#[test]
+fn more_iterations_keep_a_net_at_rest() {
+    // Joints in a net close many loops, so its passes have to settle.
+    let name = |i: usize, j: usize| format!("knot{i}{j}");
+    let mut joints = vec![];
+    for i in 0..4 {
+        for j in 0..4 {
+            let x = 0.3 * j as f32;
+            if i == 0 {
+                joints.push(link(&name(i, j), "pin", [0., 0.3, 0.], [x, 0., 0.], JointKind::Ball));
+            } else {
+                joints.push(link(&name(i, j), &name(i - 1, j), [0., 0.15, 0.], [0., -0.15, 0.], JointKind::Ball));
+            }
+            if j > 0 {
+                joints.push(link(&name(i, j), &name(i, j - 1), [-0.15, 0., 0.], [0.15, 0., 0.], JointKind::Ball));
+            }
+        }
+    }
+    let mut w = Physics::new(PhysicsConfig { joints, iterations: 32, ..Default::default() }).unwrap();
+    put(&mut w, "pin", solid(sphere(0.05)), [0.; 3]);
+    for i in 0..4 {
+        for j in 0..4 {
+            let knot = Body { group: 1, can_sleep: false, ..body(sphere(0.05)) };
+            put(&mut w, &name(i, j), knot, [0.3 * j as f32, -0.3 - 0.3 * i as f32, 0.]);
+        }
+    }
+    for _ in 0..600 {
+        run(&mut w, &void(), 1);
+        for (id, pose) in w.poses() {
+            assert!(vec(pose.velocity).length() < 0.01, "{id}: {:?}", pose.velocity);
+        }
+    }
 }
 
 /// A mechanism using every joint kind, built in either insertion order.

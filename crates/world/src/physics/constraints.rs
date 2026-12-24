@@ -14,6 +14,7 @@
 use super::contact_solver::{ContactConstraint, ContactPoint};
 use super::graph::{COLOR_COUNT, ColorGraph};
 use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
+use super::joint_tree;
 use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
 use super::wide::{self, WIDE_LANES, WideColorBatch, WideContact1};
 use super::*;
@@ -219,7 +220,7 @@ impl Scratch {
                 joint_ws,
                 touch_indices,
             } = r;
-            of(moving) + of(contacts) + of(joint_states) + of(&joint_ws.rows) + of(touch_indices)
+            of(moving) + of(contacts) + of(joint_states) + joint_ws.bytes() + of(touch_indices)
         }
         fn joint_batch(b: &JointColorBatch) -> usize {
             of(&b.rows) + of(&b.groups)
@@ -1244,7 +1245,7 @@ impl<'a> TickPass<'_, '_, 'a> {
                     }
                 }
                 if run_joints {
-                    change = joint_ws.solve_dir_measured(moving, inv_h, true, false);
+                    change = joint_ws.solve_back(moving, inv_h, p, &self.scene.joint_passes, contacts.is_empty());
                 }
                 if done {
                     break;
@@ -1288,7 +1289,7 @@ impl<'a> TickPass<'_, '_, 'a> {
 
             // 7. Bias-free velocity relaxation (symmetric pass).
             if !joint_ws.rows.is_empty() {
-                joint_ws.relax(moving, inv_h, &self.scene.joint_passes);
+                joint_ws.relax(moving, inv_h, &self.scene.joint_passes, contacts.is_empty());
             }
             for c in contacts.iter_mut().rev() {
                 c.solve(moving, inv_h, false);
@@ -1738,6 +1739,44 @@ impl JointColorBatch {
     }
 }
 
+/// The exact solve of coloured joints runs on one thread, so it takes turns with
+/// this many passes.
+const PASSES_PER_TREE_SOLVE: usize = 4;
+
+/// Solve coloured joints that form trees exactly if the passes take long. The
+/// trees need all rows side by side, so `ws` holds a copy for each substep.
+fn solve_colored_trees(
+    ws: &mut JointWorkspace,
+    batches: &mut [JointColorBatch],
+    overflow: &mut JointColorBatch,
+    bodies: &mut [SolverBody],
+    inv_h: f64,
+    bias: bool,
+    pass: usize,
+) {
+    if !ws.due(pass) || (pass + 1) % PASSES_PER_TREE_SOLVE != 0 {
+        return;
+    }
+    if ws.rows.is_empty() {
+        for batch in batches.iter().chain([&*overflow]) {
+            for (range, pair, _) in &batch.groups {
+                let rows = &batch.rows[range.clone()];
+                ws.rows.extend(rows.iter().map(|row| row.between(*pair)));
+            }
+        }
+    } else {
+        let rows = batches.iter().chain([&*overflow]).flat_map(|batch| &batch.rows);
+        for (copy, row) in ws.rows.iter_mut().zip(rows) {
+            copy.impulse = row.impulse;
+        }
+    }
+    ws.solve_trees(bodies, inv_h, bias, pass, false);
+    let rows = batches.iter_mut().chain([overflow]).flat_map(|batch| &mut batch.rows);
+    for (row, copy) in rows.zip(&ws.rows) {
+        row.impulse = copy.impulse;
+    }
+}
+
 /// Deterministic Box3D graph-colored 4-wide SoA solver for large connected islands.
 ///
 /// Always executes on the outer thread (outside `IN_PARALLEL_SCOPE`) so every
@@ -1927,7 +1966,11 @@ fn solve_large_island(
 
     // Build deterministic ColorGraph once for the tick (independent of `threads()`).
     let body_count = rows.moving.len();
-    let use_colored_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
+    // Joints without loops can be solved exactly. If nothing touches them, that
+    // leaves no passes for the threads to share.
+    let many_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
+    let trees = many_joints && joint_tree::no_loops(joint_pairs, &rows.moving);
+    let use_colored_joints = many_joints && !(trees && touch_count == 0);
     {
         let moving_ref: &[SolverBody] = &rows.moving;
         let is_dynamic = |idx: u32| moving_ref[idx as usize].dynamic;
@@ -2109,6 +2152,7 @@ fn solve_large_island(
                 joint_overflow.clear();
             }
 
+            rows.joint_ws.begin(&rows.moving);
             for batch in &joint_batches[..active_joint_colors] {
                 batch.warm_start(&mut rows.moving, use_parallel);
             }
@@ -2194,8 +2238,12 @@ fn solve_large_island(
                         let joints = batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel);
                         change = change.max(joints);
                     }
+                    if trees && !scene.joint_passes.settled(change) {
+                        let batches = &mut joint_batches[..active_joint_colors];
+                        solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, true, p);
+                    }
                 } else {
-                    change = rows.joint_ws.solve_dir_measured(&mut rows.moving, inv_h, true, false);
+                    change = rows.joint_ws.solve_back(&mut rows.moving, inv_h, p, &scene.joint_passes, touch_count == 0);
                 }
             }
             if done {
@@ -2334,7 +2382,7 @@ fn solve_large_island(
         // 5. Bias-free velocity relaxation (`use_bias = false`): joints + reverse color sweep.
         if has_joint_rows {
             if use_colored_joints {
-                for _ in 0..scene.joint_passes.relax {
+                for pass in 0..scene.joint_passes.relax {
                     joint_overflow.solve::<false>(&mut rows.moving, inv_h, false, false, false);
                     for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
                         batch.solve::<false>(&mut rows.moving, inv_h, false, false, use_parallel);
@@ -2347,9 +2395,13 @@ fn solve_large_island(
                     if scene.joint_passes.settled(change) {
                         break;
                     }
+                    if trees {
+                        let batches = &mut joint_batches[..active_joint_colors];
+                        solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, false, pass);
+                    }
                 }
             } else {
-                rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes);
+                rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes, touch_count == 0);
             }
         }
         for &idx in overflow_contacts.iter().rev() {
@@ -3057,7 +3109,7 @@ pub(super) fn step_substep(
                         }
                     }
                     if run_joints {
-                        change = rows.joint_ws.solve_dir_measured(&mut rows.moving, inv_h, true, false);
+                        change = rows.joint_ws.solve_back(&mut rows.moving, inv_h, p, &scene.joint_passes, rows.contacts.is_empty());
                     }
                     if done {
                         break;
@@ -3160,7 +3212,7 @@ pub(super) fn step_substep(
 
                 // Bias-free velocity relaxation (symmetric pass).
                 if !rows.joint_ws.rows.is_empty() {
-                    rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes);
+                    rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes, rows.contacts.is_empty());
                 }
                 for c in rows.contacts.iter_mut().rev() {
                     c.solve(&mut rows.moving, inv_h, false);

@@ -689,7 +689,7 @@ fn solve_local_impact<'a>(
         c.record_substep_impulse();
     }
     if !joint_ws.rows.is_empty() {
-        joint_ws.relax(&mut moving, 0.0, &scene.joint_passes);
+        joint_ws.relax(&mut moving, 0.0, &scene.joint_passes, contacts.is_empty());
     }
 
     for sb in &moving {
