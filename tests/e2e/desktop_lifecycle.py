@@ -151,7 +151,7 @@ class Game:
 def saves(game):
     """The tick of each slot on the disk."""
     slots = {}
-    for file in (game.data/"storage").glob("*.save-v1.*"):
+    for file in (game.data/"storage").glob("*.save-v1.*.json"):
         packet = json.loads(file.read_text())
         # Two marks beside them hold only the number of a save.
         if isinstance(packet, dict) and "record" in packet:

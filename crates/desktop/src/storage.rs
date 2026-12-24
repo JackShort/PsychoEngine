@@ -18,10 +18,8 @@ use std::{
 pub(crate) const LIMIT: usize = 512 * 1024 * 1024;
 /// The largest packed state that is kept beside a recording.
 const STATE_LIMIT: usize = 64 * 1024 * 1024;
-// The player's save and load are to call these four, so for now only the tests do.
 /// The build that a kept state belongs to: the game's, and this very program. A player that
 /// was built again may keep its number and move bodies in another way.
-#[allow(dead_code)]
 pub fn state_build(build: &str) -> String {
     static PROGRAM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let program = PROGRAM.get_or_init(|| {
@@ -118,9 +116,7 @@ fn replace(path: &Path, value: &[u8]) -> std::io::Result<()> {
 
 /// Where the state of one written generation goes. It can be packed and written on another
 /// thread. `Run::open` finds out by itself if it does not belong to the recording.
-#[allow(dead_code)]
 pub struct StateFile(PathBuf);
-#[allow(dead_code)]
 impl StateFile {
     /// Without room there is none. The recording beside it is complete without it.
     pub fn write(&self, state: &[u8]) -> bool {
@@ -371,13 +367,11 @@ impl Saves {
     }
     /// Where the state belongs that the run had when `item` was written. `item` is what `open`
     /// or `commit` gave. One that only lives in memory has no place.
-    #[allow(dead_code)]
     pub fn state_file(&self, name: &str, item: &Value) -> Option<StateFile> {
         let index = item["index"].as_u64().filter(|i| *i <= 1 && valid_slot(name))?;
         Some(StateFile(self.store.file(&format!("{}{index}.{name}", self.prefix), ".state")))
     }
     /// The state kept beside a save of this version, or nothing. `Run::open` takes both.
-    #[allow(dead_code)]
     pub fn state(&self, name: &str, item: &Value) -> Vec<u8> {
         let file = self.state_file(name, item).filter(|_| item["from"].is_null());
         let file = file.filter(|f| fs::metadata(&f.0).is_ok_and(|m| m.len() < STATE_LIMIT as u64));

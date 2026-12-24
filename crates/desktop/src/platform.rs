@@ -15,7 +15,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::progress::{Keeper, Progress};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::screen_reader::ScreenReader;
-use crate::storage::{Recovery, Saves, Store};
+use crate::storage::{Recovery, Saves, Store, state_build};
 use crate::video::Video;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
@@ -328,6 +328,8 @@ pub struct Platform {
     /// Runs that keep nothing have none.
     journal: Option<Journal>,
     saves: Saves,
+    /// Writes the state of the last save.
+    state_writer: Option<std::thread::JoinHandle<()>>,
     /// What the player keeps from one run to the next.
     progress: Keeper,
     persistence: Value,
@@ -471,6 +473,9 @@ impl Platform {
         let stored = saves.open("local").filter(|_| saves.openable("local").is_some_and(|item| item["from"].is_null()));
         let other_saves = Arc::new(Mutex::new(vec![]));
         if remember {
+            // It reads the whole program once, which the first save or load should not wait for.
+            let game_build = build.clone();
+            std::thread::spawn(move || state_build(&game_build));
             let (saves, found) = (Saves::new(&game_id, &build, &world.simulation, store.clone()), other_saves.clone());
             std::thread::spawn(move || {
                 let rows = saves.others();
@@ -528,6 +533,7 @@ impl Platform {
             played: false,
             journal,
             saves,
+            state_writer: None,
             progress,
             persistence,
             recoveries: VecDeque::new(),
@@ -1072,6 +1078,23 @@ impl Platform {
             _ => "playing",
         });
     }
+    /// Pack and write the state of a save beside the game, one after the other.
+    fn write_state(&mut self, slot: &str, status: &Value, kept: Option<render::KeptSave>) {
+        let (Some(file), Some(kept)) = (self.saves.state_file(slot, status), kept) else { return };
+        let (before, build) = (self.state_writer.take(), self.build.clone());
+        let work = move || {
+            if let Some(before) = before {
+                let _ = before.join();
+            }
+            file.write(&kept.state(&state_build(&build)));
+        };
+        self.state_writer = std::thread::Builder::new().name("state of a save".into()).spawn(work).ok();
+    }
+    fn state_written(&mut self) {
+        if let Some(writer) = self.state_writer.take() {
+            let _ = writer.join();
+        }
+    }
     /// Pass on what the game wants stored, and give it a newer document if there is one.
     fn keep_progress(&mut self, now: bool) {
         let write = self.runtime.game.take_progress().and_then(|text| serde_json::from_str(&text).ok());
@@ -1106,11 +1129,12 @@ impl Platform {
                 Err(reason) => self.note(reason),
             },
             Op::Save(slot) => {
-                let s = self.runtime.checkpoint();
+                let s = self.runtime.checkpoint(true);
                 let data = json!({"id":slot,"tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,
                     "camera":self.camera,"nextId":self.next_id});
                 match self.saves.commit(&slot, &data) {
                     Ok(status) => {
+                        self.write_state(&slot, &status, s.kept);
                         if slot == "local" {
                             self.slot_available = true;
                             self.last_saved = json!(s.tick);
@@ -1128,7 +1152,11 @@ impl Platform {
                 let load = mode == "load";
                 let interface = item["interface"].as_str().filter(|_| load && item["build"] == self.build.as_str());
                 let record = item["record"].as_str().unwrap_or_default();
-                match self.runtime.restore(record, mode == "replay", interface) {
+                self.state_written();
+                let state = if external { vec![] } else { self.saves.state(&slot, &item) };
+                // Only a state asks for the build, and nothing should wait for that without one.
+                let build = if state.is_empty() { String::new() } else { state_build(&self.build) };
+                match self.runtime.restore(record, &state, &build, mode == "replay", interface) {
                     Ok(until) => {
                         let document = self.progress.start(true, external);
                         self.hand_progress(document);
@@ -1489,7 +1517,10 @@ impl Platform {
                 }
             });
         }
-        closing::write(|| self.keep_progress(true));
+        closing::write(|| {
+            self.keep_progress(true);
+            self.state_written();
+        });
         if self.phase != "failure" {
             if self.played {
                 self.saves.recovery_seen();
@@ -1923,7 +1954,7 @@ impl Platform {
         if self.presented.is_empty() {
             return;
         }
-        let s = self.runtime.checkpoint();
+        let s = self.runtime.checkpoint(false);
         // Nothing was played, and an earlier error may have left something.
         if s.tick == 0 {
             return;

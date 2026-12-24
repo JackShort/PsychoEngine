@@ -176,6 +176,8 @@ pub struct FrameOut {
 pub struct Snapshot {
     pub tick: u32,
     pub record: String,
+    /// The state at this tick, so that this build opens the save at once.
+    pub kept: Option<render::KeptSave>,
     pub hud: Value,
     pub interface: Option<String>,
 }
@@ -3671,10 +3673,14 @@ impl Runtime {
             views,
         }))
     }
-    pub fn checkpoint(&self) -> Snapshot {
+    /// A recovery does without the `state`. It is written when something has failed, and asks
+    /// the game for as little as possible.
+    pub fn checkpoint(&self, state: bool) -> Snapshot {
+        let kept = if state { self.game.keep().ok() } else { None };
         Snapshot {
             tick: self.game.tick(),
-            record: self.game.save(),
+            record: kept.as_ref().map_or_else(|| self.game.save(), |kept| kept.record()),
+            kept,
             hud: parse(&self.game.hud()),
             interface: self.interface_state(),
         }
@@ -3743,8 +3749,9 @@ impl Runtime {
         Ok(self.game.tick())
     }
     /// Returns the tick the recording reaches. With `rewind` the game is
-    /// left at tick zero so the recording can be watched.
-    pub fn restore(&mut self, record: &str, rewind: bool, interface: Option<&str>) -> Res<u32> {
+    /// left at tick zero so the recording can be watched. `state` is what `build` kept beside
+    /// the recording. An empty one costs a replay.
+    pub fn restore(&mut self, record: &str, state: &[u8], build: &str, rewind: bool, interface: Option<&str>) -> Res<u32> {
         let mut until = 0;
         let has_ui = self.interface.is_some();
         let mut commit = |view: &mut View| -> Res<()> {
@@ -3759,7 +3766,7 @@ impl Runtime {
         };
         self.navigate(
             |next| {
-                next.restore_save(record)?;
+                next.open_save(record, state, build)?;
                 until = next.tick();
                 if rewind {
                     next.seek(0)?;
