@@ -1029,7 +1029,13 @@ async function render(data) {
 }
 function checkpoint(id) {
   if (!g) return
-  send('snapshot',{id,tick:g.tick(),record:g.save(),hud:JSON.parse(g.hud()),interface:interfacePack?renderer.interface_snapshot():null})
+  // The state lets this build open the save at once. A recovery save does without: it is
+  // written when something has failed, and asks the game for as little as possible.
+  let kept,state
+  if(id!=='recovery')try{kept=g.keep();state=kept.state(manifest.build)}catch{}
+  const record=kept?.record()??g.save()
+  kept?.free()
+  send('snapshot',{id,tick:g.tick(),record,state,hud:JSON.parse(g.hud()),interface:interfacePack?renderer.interface_snapshot():null})
 }
 function changed() {
   armActive=false
@@ -1120,7 +1126,7 @@ async function handle(data) {
       try {
         let until
         await navigate(next=>{
-          next.restoreSave(data.record)
+          next.openSave(data.record,data.state??new Uint8Array(),manifest.build)
           until=next.tick()
           if(data.rewind)next.seek(0)
         },()=>{

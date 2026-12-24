@@ -200,6 +200,16 @@ impl Game{
         Ok(())
     }
 }
+/// What a save holds, taken at one tick.
+#[wasm_bindgen]
+pub struct KeptSave(world::Kept);
+#[wasm_bindgen]
+impl KeptSave{
+    pub fn record(&self)->String{serde_json::to_string(&self.0.recording).unwrap()}
+    /// The packed state for `openSave`. It needs the game no longer, so the desktop player
+    /// makes it on another thread.
+    pub fn state(&self,build:&str)->Vec<u8>{self.0.pack(build)}
+}
 #[wasm_bindgen]
 impl Game{
     #[wasm_bindgen(constructor)]
@@ -413,6 +423,16 @@ impl Game{
         let r:Recording=world::parse_json(text).map_err(|e|err(format!("{}: {e}",world::OTHER_VERSION)))?;
         self.run.restore_across(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()
     }
+    /// Open a save with the state that this build kept for it, if there is one. Returns whether
+    /// that spared the replay. See `Run::open`.
+    #[wasm_bindgen(js_name=openSave)]
+    pub fn open_save(&mut self,text:&str,state:&[u8],build:&str)->JsResult<bool>{
+        let r:Recording=world::parse_json(text).map_err(|e|err(format!("{}: {e}",world::OTHER_VERSION)))?;
+        let spared=self.run.open(&r,state,build).map_err(err)?;
+        self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()?;Ok(spared)
+    }
+    /// The recording and the state at its end, for a save that opens at once.
+    pub fn keep(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep().map_err(err)?))}
     pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}
     /// Configured simulation/geometry/particle budgets alongside live and peak usage for F1 telemetry.

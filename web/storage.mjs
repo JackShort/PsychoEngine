@@ -13,6 +13,50 @@ function checksum(text){
 function parse(raw){
    try{return typeof raw==='string'&&raw.length<limit?JSON.parse(raw):null}catch{return null}
 }
+// The states that saves of this version open from without a replay. They are binary and lie in
+// IndexedDB, so they never take room from the recordings. Without it, or without room in it,
+// a save opens by replay. `Run::open` finds out by itself if a state does not belong.
+const largest=64*1024*1024
+export class States {
+  constructor(saves,factory=()=>globalThis.indexedDB){this.saves=saves;this.factory=factory}
+  open(){
+    return this.database??=new Promise(resolve=>{
+      try{
+        const request=this.factory().open('game.states',1)
+        request.onupgradeneeded=()=>request.result.createObjectStore('slots')
+        request.onsuccess=()=>resolve(request.result)
+        request.onerror=request.onblocked=()=>resolve(null)
+      }catch{resolve(null)}
+    })
+  }
+  async ask(mode,work){
+    const db=await this.open()
+    if(!db)return null
+    return new Promise(resolve=>{
+      try{
+        const change=db.transaction('slots',mode),request=work(change.objectStore('slots'))
+        change.oncomplete=()=>resolve(request.result)
+        change.onabort=change.onerror=()=>resolve(null)
+      }catch{resolve(null)}
+    })
+  }
+  key(name,item){return [0,1].includes(item?.index)&&!item.from?this.saves.prefix+item.index+'.'+name:null}
+  // `item` is what `saves.commit` returned.
+  async keep(name,item,state){
+    const key=this.key(name,item)
+    if(!key)return false
+    if(state?.length<largest&&await this.ask('readwrite',slots=>slots.put(state,key))!==null)return true
+    await this.ask('readwrite',slots=>slots.delete(key))
+    return false
+  }
+  async read(name,item){
+    const key=this.key(name,item)
+    // A database that never answers must not keep a save from opening.
+    const late=new Promise(resolve=>setTimeout(resolve,1000))
+    const state=key&&await Promise.race([this.ask('readonly',slots=>slots.get(key)),late])
+    return state instanceof Uint8Array?state:null
+  }
+}
 // One written generation of a slot.
 const mark=(simulation,slot,item)=>simulation+'.'+item.generation+'.'+slot
 export class Saves {
@@ -77,7 +121,7 @@ export class Saves {
       if(stored?.hash!==hash||stored.generation!==generation)throw Error('Incomplete save')
       storage.setItem(pointer,JSON.stringify({index,generation,hash}))
       this.memory.delete(name)
-      return {mode:'persistent',slot:name,tick,generation}
+      return {mode:'persistent',slot:name,tick,generation,index}
     }catch{
       // Keep the last committed disk generation readable after a quota
       // failure or interruption, with the new value available in this tab.

@@ -276,15 +276,17 @@ async function readSlots(){
   updateSlots()
   await readForeign()
 }
-async function store({id:slot,record,hud:state}){
+async function store({id:slot,record,state:kept,hud:state}){
   if(!Object.hasOwn(slotNames,slot)||!game)return
-  const item={record,ticks:state.tick,ended:!!state.outcome,date:Date.now(),slot},key=prefix()+slot
+  const item={record,ticks:state.tick,ended:!!state.outcome,date:Date.now(),slot,state:kept},key=prefix()+slot
   records.set(slot,item)
   updateSlots()
-  const persisted=await transact(key,item)
+  // The state only spares a replay. Without room for both, the recording goes alone.
+  const {state:_,...plain}=item
+  const persisted=await transact(key,item)||await transact(key,plain)
   if(records.get(slot)!==item)return
   if(persisted)storage.remove(key)
-  const saved=persisted||storage.write(key,item)
+  const saved=persisted||storage.write(key,plain)
   if(slot==='manual')notice(saved?'Game saved':'Storage unavailable. Download the save before leaving.',4000)
   if(slot==='last'&&saved&&(records.get('auto')?.date??0)<=item.date){
     records.delete('auto')
@@ -358,7 +360,7 @@ function start(item,watch=false){
   operation={id,item,watch,previous:mode}
   wait(item?watch?'Opening replay':'Restoring game':'Starting')
   gesture(!watch)
-  if(item)post('restore',{record:item.record,id})
+  if(item)post('restore',{record:item.record,state:item.state,id})
   else post('reset',{id,seed:game.seed,seat:0})
 }
 function opened(id){

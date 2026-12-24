@@ -1,5 +1,5 @@
 import {strict as check} from 'node:assert'
-import {Saves} from '../../web/storage.mjs'
+import {Saves,States} from '../../web/storage.mjs'
 
 class Disk {
   entries=new Map()
@@ -80,6 +80,47 @@ check.throws(()=>reload().commit('invalid/slot',sample(27)))
   check.deepEqual(old.others().at(-1),{slot:'local',reason:'damaged'})
   check.deepEqual(next.others()[1],{slot:'local',reason:'damaged'})
   check.deepEqual(denied.others(),[])
+}
+// The state of a save lies beside its own generation, and its loss costs only the replay.
+{
+  const kept=new Map(),later=f=>setTimeout(f,0)
+  let full=false
+  const factory=()=>({open(){
+    const open={result:{createObjectStore(){},transaction(){
+      const change={},request={}
+      const run=work=>()=>{if(full&&work.write)return change.onabort();request.result=work.call();change.oncomplete()}
+      const queue=(call,write)=>{later(run({call,write}));return request}
+      change.objectStore=()=>({put:(v,k)=>queue(()=>{kept.set(k,v);return k},true),get:k=>queue(()=>kept.get(k)),delete:k=>queue(()=>{kept.delete(k)})})
+      return change
+    }}}
+    later(()=>{open.onupgradeneeded();open.onsuccess()})
+    return open
+  }})
+  const disk=new Disk(),saves=new Saves('g','b','binaryA',()=>disk),states=new States(saves,factory)
+  const save=async(tick,name='local')=>{
+    const status=saves.commit(name,sample(tick)),item=saves.open(name)
+    check.equal(status.index,item.index)
+    return [item,await states.keep(name,status,new Uint8Array([tick]))]
+  }
+  const [first,one]=await save(4),[second,two]=await save(9)
+  check(one&&two)
+  check.deepEqual([...await states.read('local',first)],[4])
+  check.deepEqual([...await states.read('local',second)],[9])
+  full=true
+  const [third,three]=await save(12)
+  check.equal(three,false)
+  check.equal(await states.read('local',third),null)
+  check.equal(new Saves('g','b','binaryA',()=>disk).open('local').tick,12)
+  // A save that only this tab holds, and a browser without a database.
+  check.equal(await states.keep('local',{tick:3},new Uint8Array(1)),false)
+  const none=new States(saves,()=>{throw Error('denied')})
+  check.equal(await none.keep('local',second,new Uint8Array(1)),false)
+  check.equal(await none.read('local',second),null)
+  const silent=new States(saves,()=>({open:()=>({})}))
+  check.equal(await silent.read('local',second),null)
+  // Nor is the state of another version ever read.
+  const next=new Saves('g','c','binaryB',()=>disk)
+  check.equal(await new States(next,factory).read('local',next.openable('local')),null)
 }
 // Lifted 128 MiB recording import limit accepts recordings larger than the old 16 MiB cap.
 {

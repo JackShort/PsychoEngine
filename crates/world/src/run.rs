@@ -1,6 +1,8 @@
 use crate::*;
 mod reload;
 mod numbers;
+mod kept;
+pub use kept::Kept;
 pub use numbers::portable_numbers;
 mod hud;
 #[path="run/levels.rs"]mod level_runtime;
@@ -299,9 +301,10 @@ impl Run{
     }
     self.advance(tick-self.state.tick)
  }
- pub fn recording(&self)->Recording{
+ pub fn recording(&self)->Recording{self.recorded(self.state.digest())}
+ fn recorded(&self,digest:String)->Recording{
    let mut r=Recording{epochs:self.epochs(),version:ENGINE_API,simulation:self.simulation.clone(),seed:self.initial.seed,seat:self.initial.player,
-     inputs:self.inputs.values().flatten().cloned().collect(),ticks:self.state.tick,digest:self.state.digest(),integrity:String::new()};
+     inputs:self.inputs.values().flatten().cloned().collect(),ticks:self.state.tick,digest,integrity:String::new()};
    r.integrity=fingerprint(&r);r
  }
  pub fn restore(&mut self,r:&Recording)->Result<()>{self.restore_observed(r,&mut |_|Ok(()))}

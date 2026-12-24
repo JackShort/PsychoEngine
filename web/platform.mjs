@@ -2,7 +2,7 @@
 // layout, typography, animation, semantic actions and all visible game UI.
 import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
-import {Saves} from './storage.mjs'
+import {Saves,States} from './storage.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
@@ -37,7 +37,7 @@ function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence
 let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
-let saves,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
+let saves,states,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
 let speed=1,nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
@@ -403,14 +403,18 @@ function download(name){
 }
 function restore(item,mode,external=false,slot=''){
   if(!item||restoring)return
-  restoring={slot,item,external}
+  const request=restoring={slot,item,external}
   // A load initiated in the menu may still carry its trusted click. An
   // active surface must relinquish ownership before replacing the world.
   if(mode!=='load'||cursor.active)cursor.release()
   persistence.error=null
   const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,external}
-  send('restore',{id:mode,record:item.record,rewind:mode==='replay',restoredView,
-    interface:mode==='load'&&item.build===build?item.interface:undefined})
+  const open=state=>{
+    if(restoring===request)send('restore',{id:mode,record:item.record,state,rewind:mode==='replay',restoredView,
+      interface:mode==='load'&&item.build===build?item.interface:undefined})
+  }
+  if(external)open()
+  else states.read(slot,item).then(open)
 }
 function importRecording(replay){
   const picker=document.createElement('input')
@@ -766,6 +770,7 @@ function receive({data:d}){
       menuCamera=cameras[presentation.openingCamera]||Object.values(cameras)[0]
       camera=baseCamera=cameras[presentation.camera]
       saves=new Saves(game.id,build,d.simulation)
+      states=new States(saves)
       const openable=saves.openable('local'),storedSave=openable?.from?null:openable
       otherSaves=saves.others()
       slotAvailable=!!storedSave
@@ -838,6 +843,7 @@ function receive({data:d}){
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
       try{
         const status=saves.commit(d.id,d)
+        states.keep(d.id,status,d.state)
         if(d.id==='local'){slotAvailable=true;lastSaved=d.tick;persistence=status}
       }catch(e){persistence={...persistence,error:e.message}}
       break

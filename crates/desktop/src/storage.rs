@@ -13,6 +13,24 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 512 * 1024 * 1024;
+/// The largest packed state that is kept beside a recording.
+const STATE_LIMIT: usize = 64 * 1024 * 1024;
+// The player's save and load are to call these four, so for now only the tests do.
+/// The build that a kept state belongs to: the game's, and this very program. A player that
+/// was built again may keep its number and move bodies in another way.
+#[allow(dead_code)]
+pub fn state_build(build: &str) -> String {
+    static PROGRAM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let program = PROGRAM.get_or_init(|| {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        std::io::copy(&mut fs::File::open(std::env::current_exe().ok()?).ok()?, &mut hash).ok()?;
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    });
+    // Without a program to read, no other run may take the state.
+    let own = || format!("process {}", std::process::id());
+    format!("{build} {}", program.clone().unwrap_or_else(own))
+}
 /// The most saves of other versions that a menu is told of.
 const OTHERS: usize = 32;
 
@@ -54,7 +72,10 @@ impl Store {
         }
     }
     fn path(&self, key: &str) -> PathBuf {
-        let mut name = String::with_capacity(key.len() + 5);
+        self.file(key, ".json")
+    }
+    fn file(&self, key: &str, end: &str) -> PathBuf {
+        let mut name = String::with_capacity(key.len() + 6);
         for b in key.bytes() {
             if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
                 name.push(b as char);
@@ -62,7 +83,7 @@ impl Store {
                 name.push_str(&format!("%{b:02X}"));
             }
         }
-        self.folder.join(name + ".json")
+        self.folder.join(name + end)
     }
     pub fn get(&self, key: &str) -> Option<String> {
         let path = self.path(key);
@@ -71,13 +92,7 @@ impl Store {
             .flatten()
     }
     pub fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
-        let path = self.path(key);
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, value)?;
-        fs::rename(&temp, &path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
-        })
+        replace(&self.path(key), value.as_bytes())
     }
     pub fn remove(&self, key: &str) {
         let _ = fs::remove_file(self.path(key));
@@ -86,6 +101,32 @@ impl Store {
     pub fn keys(&self, prefix: &str) -> Vec<String> {
         let files = fs::read_dir(&self.folder).into_iter().flatten().flatten();
         files.filter_map(|f| key_of(f.file_name().to_str()?)).filter(|k| k.starts_with(prefix)).collect()
+    }
+}
+
+/// The file appears complete or not at all.
+fn replace(path: &Path, value: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let done = fs::write(&temp, value).and_then(|()| fs::rename(&temp, path));
+    done.inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Where the state of one written generation goes. It can be packed and written on another
+/// thread. `Run::open` finds out by itself if it does not belong to the recording.
+#[allow(dead_code)]
+pub struct StateFile(PathBuf);
+#[allow(dead_code)]
+impl StateFile {
+    /// Without room there is none. The recording beside it is complete without it.
+    pub fn write(&self, state: &[u8]) -> bool {
+        let done = state.len() < STATE_LIMIT && replace(&self.0, state).is_ok();
+        if !done {
+            let _ = fs::remove_file(&self.0);
+        }
+        done
     }
 }
 
@@ -233,7 +274,7 @@ impl Saves {
         if !self.usable(&item) {
             return Err("This recording does not match the game".into());
         }
-        let written = (|| -> Option<u64> {
+        let written = (|| -> Option<(u64, u64)> {
             let pointer = format!("{}head.{name}", self.prefix);
             let head = parse(self.store.get(&pointer)).unwrap_or(Value::Null);
             let active = match &previous {
@@ -264,12 +305,12 @@ impl Saves {
             self.store
                 .set(&pointer, &json!({"index":index,"generation":generation,"hash":hash}).to_string())
                 .ok()?;
-            Some(generation)
+            Some((generation, index))
         })();
         Ok(match written {
-            Some(generation) => {
+            Some((generation, index)) => {
                 self.memory.remove(name);
-                json!({"mode":"persistent","slot":name,"tick":tick,"generation":generation})
+                json!({"mode":"persistent","slot":name,"tick":tick,"generation":generation,"index":index})
             }
             None => {
                 // Keep the last committed generation readable after a full
@@ -299,6 +340,20 @@ impl Saves {
         found.sort_by_key(|v| (std::cmp::Reverse(v["tick"].as_u64()), v["slot"].to_string(), v["build"].to_string()));
         found.truncate(OTHERS);
         found
+    }
+    /// Where the state belongs that the run had when `item` was written. `item` is what `open`
+    /// or `commit` gave. One that only lives in memory has no place.
+    #[allow(dead_code)]
+    pub fn state_file(&self, name: &str, item: &Value) -> Option<StateFile> {
+        let index = item["index"].as_u64().filter(|i| *i <= 1 && valid_slot(name))?;
+        Some(StateFile(self.store.file(&format!("{}{index}.{name}", self.prefix), ".state")))
+    }
+    /// The state kept beside a save of this version, or nothing. `Run::open` takes both.
+    #[allow(dead_code)]
+    pub fn state(&self, name: &str, item: &Value) -> Vec<u8> {
+        let file = self.state_file(name, item).filter(|_| item["from"].is_null());
+        let file = file.filter(|f| fs::metadata(&f.0).is_ok_and(|m| m.len() < STATE_LIMIT as u64));
+        file.and_then(|f| fs::read(f.0).ok()).unwrap_or_default()
     }
     /// What `load` tries for a slot: the save of this version, or else the longest one that
     /// another version wrote there. `from` names the identity that wrote it. Only a replay
@@ -426,6 +481,31 @@ mod tests {
         assert!(Saves::new("game", "build", "other", store).open("local").is_none());
         assert!(saves.import_recording(&record(7)).is_ok());
         assert!(saves.import_recording("{}").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_state_lies_beside_its_own_generation() {
+        let dir = scratch("states");
+        let mut saves = Saves::new("game", "build", "sim", Store::new(&dir));
+        let mut save = |tick: u64| {
+            let status = saves.commit("local", &json!({"tick":tick,"record":record(tick)})).unwrap();
+            assert!(saves.state_file("local", &status).unwrap().write(&[tick as u8; 9]));
+            saves.open("local").unwrap()
+        };
+        let (first, second) = (save(4), save(9));
+        let saves = Saves::new("game", "build", "sim", Store::new(&dir));
+        assert_eq!(saves.state("local", &first), [4; 9]);
+        assert_eq!(saves.state("local", &second), [9; 9]);
+        assert!(state_build("a") == state_build("a") && state_build("a") != state_build("b"));
+        // It is no save, and the state of another version is never read.
+        assert!(saves.others().is_empty());
+        let other = Saves::new("game", "next", "newer", Store::new(&dir));
+        assert!(other.state("local", &other.openable("local").unwrap()).is_empty());
+        // Without room the older state goes as well, and the recording stays.
+        assert!(!saves.state_file("local", &second).unwrap().write(&vec![0; STATE_LIMIT]));
+        assert!(saves.state("local", &second).is_empty());
+        assert_eq!(saves.open("local").unwrap()["tick"], 9);
+        assert!(saves.state_file("local", &json!({"tick":9})).is_none());
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
