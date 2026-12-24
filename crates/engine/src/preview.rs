@@ -249,10 +249,13 @@ impl Drop for Scratch {
 struct Patience {
     silence: Duration,
     stall: Duration,
+    /// Longest line in bytes. No client of the daemon could take a longer answer.
+    line: usize,
 }
 const PATIENCE: Patience = Patience {
     silence: Duration::from_secs(60),
     stall: Duration::from_secs(240),
+    line: crate::transport::protocol::RESPONSE_LIMIT as usize,
 };
 /// Hears what a capture is doing, about once a second. An error stops it.
 type Watch<'a> = &'a mut dyn FnMut(&Value) -> Result<()>;
@@ -264,18 +267,50 @@ fn place(progress: &Value) -> String {
         _ => phase.into(),
     }
 }
+/// Read one line of any length, up to what `patience` allows, so that a worker
+/// that never ends its line cannot hold the caller. False is a closed socket.
+fn hear(from: &mut impl BufRead, line: &mut Vec<u8>, patience: &Patience) -> io::Result<bool> {
+    line.clear();
+    let start = Instant::now();
+    loop {
+        let part = match from.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            part => part?,
+        };
+        if part.is_empty() {
+            return Ok(false);
+        }
+        let end = part.iter().position(|b| *b == b'\n');
+        let n = end.map_or(part.len(), |at| at + 1);
+        if line.len() + n > patience.line {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        line.extend_from_slice(&part[..n]);
+        from.consume(n);
+        if end.is_some() {
+            return Ok(true);
+        }
+        if start.elapsed() > patience.stall {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+}
 /// Read progress lines up to the result. Returning early drops the socket,
 /// which tells the worker to stop. `lost` is set when the worker is gone.
 fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch) -> Result<Value> {
     let mut lines = BufReader::new(socket);
-    let mut line = String::new();
+    let mut line = vec![];
     let mut progress = json!({"phase":"load"});
     let mut steps = 0;
     let mut moved = Instant::now();
     loop {
-        line.clear();
-        match lines.by_ref().take(512 * 1024).read_line(&mut line) {
-            Ok(_) if line.ends_with('\n') => {}
+        match hear(&mut lines, &mut line, patience) {
+            Ok(true) => {}
+            // The worker is well and stops this answer once the socket closes.
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => bail!(
+                "The preview's answer is larger than {} MB. Ask for fewer frames, views or points at once.",
+                patience.line >> 20
+            ),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -288,7 +323,7 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
                     place(&progress)
                 )
             }
-            // End of file, a reset connection or a cut line.
+            // End of file or a reset connection.
             _ => {
                 *lost = true;
                 bail!(
@@ -297,7 +332,7 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
                 )
             }
         }
-        let message: Value = serde_json::from_str(&line)
+        let message: Value = serde_json::from_slice(&line)
             .context("Preview host interrupted. Retry the same request.")?;
         let Some(count) = message["steps"].as_u64() else {
             if let Some(e) = message.opt("error") {
@@ -1211,6 +1246,7 @@ mod tests {
         let patience = Patience {
             silence: Duration::from_secs(1),
             stall: Duration::from_millis(90),
+            line: 1 << 20,
         };
         let run = |rows: Vec<(u64, &'static str)>, stop: u64| {
             let (mut lost, mut heard) = (false, vec![]);
@@ -1255,6 +1291,64 @@ mod tests {
                 .unwrap_err()
                 .contains("No WebGPU")
         );
+    }
+
+    /// What a clip says that reads 128 points in every frame.
+    fn long_answer() -> Value {
+        let points: Vec<_> = (0..128)
+            .map(|i| json!({"pixel":[i * 9, i * 5],"depth":12.345678 + i as f64,"entity":format!("wall-{i}"),
+                "normal":[0.12345678, 0.98765432, -0.1],"color":[0.25, 0.5, 0.75],"material":"painted-plaster"}))
+            .collect();
+        let frames: Vec<_> = (0..60).map(|i| json!({"frame":i,"points":points})).collect();
+        json!({"frames":frames})
+    }
+
+    #[test]
+    fn a_long_answer_arrives_whole_and_an_endless_one_says_so() -> Result<()> {
+        use crate::browser::ipc;
+        let answer = long_answer();
+        assert!(answer.to_string().len() > 1 << 20);
+        // Over the connection of a real worker, after a line of progress.
+        let key = store::token(&rusqlite::Connection::open_in_memory()?, "preview")?;
+        let dir = ipc::directory(&key);
+        store::private_dir(&dir)?;
+        let _dir = Scratch(dir.clone());
+        let listener = ipc::Listener::bind(dir.join("gpu"))?;
+        let says = answer.to_string();
+        let worker = thread::spawn(move || {
+            let mut socket = listener.incoming().next().unwrap().unwrap();
+            writeln!(socket, r#"{{"steps":1,"progress":{{"phase":"frames"}}}}"#).unwrap();
+            writeln!(socket, "{says}").unwrap();
+            let _ = socket.read(&mut [0]);
+        });
+        let socket = ipc::Stream::connect(dir.join("gpu"))?;
+        socket.set_read_timeout(Some(PATIENCE.silence))?;
+        let mut lost = false;
+        assert_eq!(follow(socket, &PATIENCE, &mut lost, &mut |_| Ok(()))?, answer);
+        assert!(!lost);
+        worker.join().unwrap();
+
+        // A line without an end, fast and slow.
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(self.0));
+                let n = if self.0 == 0 { out.len() } else { 1 };
+                out[..n].fill(b' ');
+                Ok(n)
+            }
+        }
+        let patience = Patience {
+            silence: Duration::from_secs(1),
+            stall: Duration::from_millis(500),
+            line: 2 << 20,
+        };
+        for (pause, says, gone) in [(0, "larger than 2 MB. Ask for fewer", false), (5, "stopped responding", true)] {
+            let mut lost = false;
+            let e = follow(Endless(pause), &patience, &mut lost, &mut |_| Ok(())).unwrap_err();
+            assert!(e.to_string().contains(says) && lost == gone, "{e}");
+        }
+        Ok(())
     }
 
     struct TempProject(PathBuf);
