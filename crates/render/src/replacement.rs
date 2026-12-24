@@ -719,7 +719,7 @@ impl Renderer {
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
-            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
+            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water, &t.veil);
             Ok((steady, bind, select, dust, native_plugins))
         })();
         let validation_error = validation.pop().await;

@@ -342,6 +342,7 @@ impl ParticleSystemHandle for VfxParticleSystem {
             buf(1, &self.effects.buffer),
             tex(3, ctx.noise),
             sample(4, ctx.tile_sampler),
+            tex(6, ctx.veil),
             tex(22, ctx.sky_refl),
             sample(23, ctx.tile_sampler),
         ];
@@ -772,6 +773,8 @@ mod tests {
         profiles: TextureView,
         depth: TextureView,
         water: TextureView,
+        veil: w::Texture,
+        veil_view: TextureView,
         surfaces: [w::Texture; 2],
         maps: [TextureView; 2],
     }
@@ -801,12 +804,13 @@ mod tests {
                 })
             };
             let surfaces = ["colour", "response"].map(|n| texture(n, TextureFormat::Rgba8Unorm, 2, 8));
+            let veil = texture("veil", TextureFormat::Rg16Float, 1, 64);
             let frame = std::mem::size_of::<::render::lighting::Frame>();
             Self {
                 uniform: gpu::empty(device, "frame", Usage::UNIFORM | Usage::COPY_DST, frame),
                 storage: gpu::empty(device, "records", Usage::STORAGE | Usage::COPY_DST, 256),
                 tables: gpu::empty(device, "tables", Usage::UNIFORM | Usage::COPY_DST, 65536),
-                layers: gpu::empty(device, "layers", Usage::UNIFORM | Usage::COPY_DST, 248 * 16),
+                layers: gpu::empty(device, "layers", Usage::UNIFORM | Usage::COPY_DST, 65536),
                 noise: gpu::grain_map(device, queue),
                 tile_sampler: device.create_sampler(&gpu::tile_sampler()),
                 shadow_filter: device.create_sampler(&w::SamplerDescriptor {
@@ -821,6 +825,8 @@ mod tests {
                 profiles: view(&texture("local profiles", TextureFormat::Rgba8Unorm, 2, 4)),
                 depth: view(&texture("depth", gpu::DEPTH, 1, 64)),
                 water: view(&texture("water", HDR, 1, 64)),
+                veil_view: view(&veil),
+                veil,
                 maps: [view(&surfaces[0]), view(&surfaces[1])],
                 surfaces,
             }
@@ -841,6 +847,7 @@ mod tests {
                 local_tables: &self.tables,
                 depth: &self.depth,
                 water: &self.water,
+                veil: &self.veil_view,
                 surfaces: ::render::particles::SurfaceMaps {
                     maps: [&self.maps[0], &self.maps[1]],
                     layers: &self.layers,
@@ -1052,6 +1059,37 @@ mod tests {
                 assert!(close(at(31), [0., 1., 0.]), "{label}: overlap {:?}", at(31));
                 assert!(close(at(48), [0., 1., 0.]), "{label}: near card {:?}", at(48));
                 assert!(close(at(1), [0., 0., 0.]), "{label}: beside them {:?}", at(1));
+            }
+        }
+    }
+
+    /// A white card 10 m from the eye, with glass or smoke over the whole picture. What hangs
+    /// before the card hides it by its opacity, and what hangs behind it does not.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_stay_behind_the_smoke_in_front_of_them() {
+        const EDGE: u32 = Studio::EDGE;
+        let Some(studio) = Studio::new(Vec3::Z * 10., Vec3::Y) else { return };
+        let still = cards(1, 4.);
+        // Metres times opacity, and opacity, as half floats.
+        for (name, veil, left) in [
+            ("nothing", [0u16, 0], 1.),
+            ("dense, 5 m", [0x4500, 0x3c00], 0.),
+            ("half, 5 m", [0x4100, 0x3800], 0.5),
+            ("dense, 20 m", [0x4d00, 0x3c00], 1.),
+            ("dense, 10 m", [0x4900, 0x3c00], 0.5),
+        ] {
+            studio.queue.write_texture(
+                studio.rig.veil.as_image_copy(),
+                bytemuck::cast_slice(&vec![veil; (EDGE * EDGE) as usize]),
+                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(EDGE * 4), rows_per_image: Some(EDGE) },
+                w::Extent3d { width: EDGE, height: EDGE, depth_or_array_layers: 1 },
+            );
+            for gpu_sim in [false, true] {
+                let config = world::particles::Config { gpu_sim, ..still.clone() };
+                let picture = studio.shoot(&[("card", [0.; 3], "#ffffff", &config)], 1);
+                let seen = picture[((EDGE / 2) * EDGE + EDGE / 2) as usize * 4];
+                assert!((seen - left).abs() < 0.03, "{name}, gpu_sim {gpu_sim}: {seen}");
             }
         }
     }

@@ -667,7 +667,7 @@ impl Targets{
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
- pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image)->Option<ParticleGroups>{
+ pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image,veil:&Image)->Option<ParticleGroups>{
     let ctx=crate::particles::DustBindCtx{
         uniform:&r.uniform,
         noise:&r.noise,
@@ -683,6 +683,7 @@ impl Targets{
         local_tables:&r.local.tables,
         depth:&depth.view,
         water:&water.view,
+        veil:&veil.view,
         surfaces:crate::particles::SurfaceMaps{
             maps:[&r.materials.maps[0],&r.materials.maps[1]],
             layers:&r.materials.settings,
@@ -782,7 +783,7 @@ impl Targets{
     self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace);
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r));}
-    self.dust=Self::dust_group(d,p,r,&self.depth,&self.water);
+    self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
     self.custom_generation=p.custom.generation();
@@ -872,11 +873,12 @@ impl Targets{
     (scene,scene_levels)
  }
  fn veil(d:&Device,width:u32,height:u32)->Image{Image::new(d,"transparent veil",width,height,opaque::VEILED[2])}
- fn ensure_veil(&mut self,d:&Device,p:&Programs){
+ fn ensure_veil(&mut self,d:&Device,p:&Programs,r:&Persistent){
     if self.veil.width!=self.color.width||self.veil.height!=self.color.height{
         self.veil=Self::veil(d,self.color.width,self.color.height);
         let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
         self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
+        self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
     }
  }
  fn ensure_glass(&mut self,d:&Device,p:&Programs){
@@ -992,7 +994,7 @@ impl Targets{
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
     let veil=Self::veil(d,1,1);
     let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi,&veil);
-    let dust=Self::dust_group(d,p,r,&depth,&water);
+    let dust=Self::dust_group(d,p,r,&depth,&water,&veil);
     let spatial=group(d,&p.spatial,&[buf(0,u),tex(1,&custom.result(&water).view),sample(4,&p.sampler)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
@@ -2214,8 +2216,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       let refractive=quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive());
       if r.world.visuals.as_ref().is_some_and(|m|!m.transparent_draws_slice().is_empty()){
-          self.targets.ensure_veil(&self.device,&self.program);
-          for sub in &mut self.subs{sub.ensure_veil(&self.device,&self.program);}
+          self.targets.ensure_veil(&self.device,&self.program,r);
+          for sub in &mut self.subs{sub.ensure_veil(&self.device,&self.program,r);}
       }
       if refractive{
           self.targets.ensure_glass(&self.device,&self.program);

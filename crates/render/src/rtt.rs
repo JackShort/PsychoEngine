@@ -486,7 +486,7 @@ impl RttSlot {
             .view;
         let veil = Targets::veil(d, 1, 1);
         let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy, &veil);
-        let dust = Targets::dust_group(d, p, r, &depth, &water);
+        let dust = Targets::dust_group(d, p, r, &depth, &water, &veil);
         let blit_water = group(
             d,
             &p.rtt_blit,
@@ -570,13 +570,14 @@ impl RttSlot {
         }
     }
 
-    pub(super) fn ensure_veil(&mut self, d: &Device, p: &Programs) {
+    pub(super) fn ensure_veil(&mut self, d: &Device, p: &Programs, r: &Persistent) {
         if self.veil.width != self.color.width || self.veil.height != self.color.height {
             self.veil = Targets::veil(d, self.color.width, self.color.height);
             let indirect = self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref());
             let indirect_view = &indirect.expect("rtt indirect gbuf or fallback").view;
             self.compose_indirect =
                 Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
+            self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         }
     }
 
@@ -642,7 +643,7 @@ impl RttSlot {
             .expect("rtt indirect gbuf or fallback")
             .view;
         self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
-        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
+        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
@@ -925,7 +926,7 @@ impl Renderer {
             if self.steady.world.visuals.as_ref().is_some_and(|m| !m.transparent_draws_slice().is_empty())
                 && let Some(s) = slot.as_mut()
             {
-                s.ensure_veil(&self.device, &self.program);
+                s.ensure_veil(&self.device, &self.program, &self.steady);
             }
             if refractive
                 && let Some(s) = slot.as_mut()

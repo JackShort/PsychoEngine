@@ -8,6 +8,9 @@ struct Sprite {pos:vec4f, color:vec4f, shape:vec4f}
 // The composed scene. Its alpha is negative on first-person meshes, which have no scene depth.
 @group(0) @binding(5) var composed:texture_2d<f32>;
 @group(0) @binding(4) var tile:sampler;
+// What transparent surfaces hide of the picture: their mean distance in metres
+// times their share of the pixel, and that share. Zero without any.
+@group(0) @binding(6) var veil:texture_2d<f32>;
 // Added to a sprite type whose emitter sets `sceneLight`. The sprite keeps its shape
 // and takes the response of lit dust, and lamps, in place of its own brightness.
 const SCENE_LIT:u32=8u;
@@ -135,6 +138,15 @@ fn billboard(v:u32,i:u32)->Billboard{
 // Distance from a sprite to the scene behind it, along the view axis, as a share of
 // the depth over which it fades. Zero or less puts the sprite behind the scene.
 fn clearance(space:f32,v:Billboard)->f32{return space/(.035+.55*v.origin.w);}
+// Share of a sprite that smoke and glass in front of it leave in view. They are drawn
+// before it. A sprite in the middle of them is half in front.
+fn unveiled(v:Billboard)->f32{
+    let front=textureLoad(veil,vec2i(v.pos.xy),0).xy;
+    if front.y<.004{return 1.;}
+    let gap=distance(v.origin.xyz,f.eye.xyz)-front.x/front.y;
+    let soft=.05+.5*v.origin.w;
+    return 1.-sat(front.y)*smoothstep(-soft,soft,gap);
+}
 @fragment fn dust(v:Billboard)->@location(0) vec4f{
     let depth=textureLoad(opaque,vec2i(v.pos.xy),0);
     let t=v.local;
@@ -152,13 +164,13 @@ fn clearance(space:f32,v:Billboard)->f32{return space/(.035+.55*v.origin.w);}
             let ring=abs(length(t)-.6);
             a*=(1.-smoothstep(.107,.34,ring))*smoothstep(-.645,-.344,t.y);
         }
-        return vec4f(v.rgba.rgb,sat(a));
+        return vec4f(v.rgba.rgb,sat(a)*unveiled(v));
     }
     if depth>=v.pos.z{discard;}
     // Convert Reverse-Z depth at a fixed screen point to distance along the view axis.
     let seen=sat(clearance(camera_axial(depth)-1./v.pos.w,v));
     let c=surface(v);
-    return vec4f(c.rgb,sat(c.a*seen));
+    return vec4f(c.rgb,sat(c.a*seen)*unveiled(v));
 }
 struct Layered{
     @location(0) light:vec4f,
@@ -182,7 +194,7 @@ struct Layered{
     let mesh=textureLoad(composed,here,0).w<0.;
     let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
     let c=surface(v);
-    let a=sat(c.a);
+    let a=sat(c.a)*unveiled(v);
     // Ground that a sprite sinks into fades it and is no outline. Only what stands
     // clear in front counts as hiding it.
     if mesh{return Layered(vec4f(0.),vec4f(a));}
