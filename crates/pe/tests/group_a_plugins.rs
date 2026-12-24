@@ -435,9 +435,9 @@ fn a_script_sees_the_same_sea_after_a_resume() {
         for from in [119, last - 1, last, last + 1, 479] {
             let mut resumed = open();
             resumed.resume(&saved[from]).unwrap();
-            for tick in from + 1..(from + 5).min(600) {
+            for (tick, digest) in digests.iter().enumerate().take(from + 5).skip(from + 1) {
                 resumed.step().unwrap();
-                assert_eq!(resumed.state.digest(), digests[tick], "streamed: {streamed}, tick {tick} after a resume at {from}");
+                assert_eq!(&resumed.state.digest(), digest, "streamed: {streamed}, tick {tick} after a resume at {from}");
             }
         }
     }
