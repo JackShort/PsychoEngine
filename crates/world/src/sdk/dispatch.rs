@@ -1,4 +1,5 @@
 use super::*;
+use super::frame::{Bound,Frame,Module,Row};
 use crate::Scratch;
 
 /// Minimum pending contact events before parallelizing SDK contact projection.
@@ -18,6 +19,8 @@ fn lap(_:&'static str){}
 struct Turn<'a>{
     plan:&'a Plan,stage:&'a Stage,tick:u32,seed:u32,
     messages:Map<String,Vec<Envelope>>,due:Map<String,Vec<Timer>>,
+    /// The keys of the timers that still run, by owner.
+    timers:Map<String,Vec<String>>,
     contacts:Map<String,Vec<Value>>,frozen:Value,free:Map<String,Vec<Handle>>,
     all_visible:world_view::Visible,markers:Map<String,Value>,
     remaining:u32,bytes:usize,
@@ -25,11 +28,11 @@ struct Turn<'a>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reply{
-    pub output:Value,pub results:Vec<Row>,pub visits:u32,pub matched:u32,
+    pub output:Value,pub results:Vec<Returned>,pub visits:u32,pub matched:u32,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Row{
+pub(super) struct Returned{
     pub owner:String,pub state:Value,pub commands:Vec<Value>,pub streams:Map<String,u32>,
 }
 impl Reply{
@@ -66,6 +69,8 @@ impl<'a> Turn<'a>{
                 true
             });
         }
+        let mut timers=Map::<String,Vec<String>>::new();
+        for (key,timer) in &store.timers{timers.entry(timer.owner.clone()).or_default().push(key.clone());}
         let mut contacts=Map::<String,Vec<Value>>::new();
         let pending=game.physics.pending_contacts();
         let build_contact=|c:&crate::physics::ContactEvent|->Vec<(String,Value)>{
@@ -153,40 +158,30 @@ impl<'a> Turn<'a>{
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
-        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
+        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free,all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
     }
-    fn row(&self,store:&Storage,owner:&str)->Result<Value>{
-        let timers=store.timers.values().filter(|t|t.owner==owner).collect::<Vec<_>>();
+    fn row<'r>(&'r self,store:&'r Storage,owner:&'r str)->Result<Row<'r>>{
         let key=crate::digest(owner.as_bytes());
         let entropy=crate::sim::mix(u32::from_str_radix(&key[..8],16).unwrap_or(1)^self.seed);
-        let mut row=json!({
-            "owner":owner,"entropy":entropy,"due":self.due.get(owner).map_or(&[][..],Vec::as_slice),
-            "timers":timers,"messages":self.messages.get(owner).map_or(&[][..],Vec::as_slice),
-            "results":store.results.get(owner).cloned().unwrap_or_else(||json!({}))
-        });
-        if let Some((id,k))=owner.split_once('/'){
-            let inst=store.instance(owner).ok_or("invalid bound behavior")?;
-            let binding=&self.stage.actors[id].bindings[k];
-            let module=&self.plan.config.behaviors[&binding.module];
-            if module.read.contains("Level"){row["level"]=self.frozen["level"].clone();}
-            if module.read.contains("Npc") && let Some(view)=self.frozen["npc"]["agents"].get(id){row["npc"]=view.clone();}
-            row["me"]=json!(store.members[id].handle);
-            row["id"]=json!(id);row["binding"]=json!(k);
-            row["params"]=module.params.value(&format!("{owner}.params"),&binding.params)?;
-            row["state"]=inst.state.clone();
-            row["version"]=json!(module.version);
-            row["fromVersion"]=json!(inst.version);
-            row["started"]=json!(inst.started);row["active"]=json!(inst.active);
-            row["enabled"]=json!(inst.enabled);row["scheduled"]=json!(self.tick.saturating_sub(1)%module.interval==0);
-            row["contacts"]=json!(self.contacts.get(id).map_or(&[][..],Vec::as_slice));
-            row["markers"]=self.markers.get(id).cloned().unwrap_or_else(||json!([]));
-            row["streams"]=json!(inst.streams);
-        }else{
-            row["state"]=Value::Null;
-            row["streams"]=json!(store.streams);
-            row["fromVersion"]=json!(store.version);row["version"]=json!(self.plan.config.version);
-        }
-        Ok(row)
+        let row=Row{
+            owner,entropy,due:self.due.get(owner).map_or(&[],Vec::as_slice),
+            timers:self.timers.get(owner).into_iter().flatten().map(|key|&store.timers[key]).collect(),
+            messages:self.messages.get(owner).map_or(&[],Vec::as_slice),results:store.results.get(owner),
+            state:&self.frozen["state"],version:self.plan.config.version,from_version:store.version,streams:&store.streams,bound:None,
+        };
+        let Some((id,k))=owner.split_once('/') else{return Ok(row)};
+        let inst=store.instance(owner).ok_or("invalid bound behavior")?;
+        let binding=&self.stage.actors[id].bindings[k];
+        let module=&self.plan.config.behaviors[&binding.module];
+        Ok(Row{state:&inst.state,version:module.version,from_version:inst.version,streams:&inst.streams,bound:Some(Bound{
+            level:module.read.contains("Level").then(||&self.frozen["level"]),
+            npc:self.frozen["npc"]["agents"].get(id).filter(|_|module.read.contains("Npc")),
+            me:&store.members[id].handle,id,binding:k,
+            params:module.params.value(&format!("{owner}.params"),&binding.params)?,
+            started:inst.started,active:inst.active,enabled:inst.enabled,
+            scheduled:self.tick.saturating_sub(1)%module.interval==0,
+            contacts:self.contacts.get(id).map_or(&[],Vec::as_slice),markers:self.markers.get(id),
+        }),..row})
     }
     fn scope(&self,module:&str)->world_view::WorldScope{
         let sg=self.plan.config.uses_scene_graph();
@@ -218,67 +213,39 @@ impl<'a> Turn<'a>{
             }
         }
     }
-    fn frame(&mut self,store:&Storage,module:&str,owners:&[String],mode:&str)->Result<Value>{
-        let (mut frame,rows)=if module=="world"{
-            let mut f=if self.plan.config.behaviors.is_empty(){
-                // Only the root runs, so the prepared view can be moved intact.
-                self.frozen.take()
-            }else{self.frozen.clone()};
-            let world_state=f.as_object_mut().and_then(|o|o.remove("state")).unwrap_or(Value::Null);
-            let mut rows=Vec::with_capacity(owners.len());
-            let mut state_slot=Some(world_state);
-            for k in owners{
-                let mut r=self.row(store,k)?;
-                if !k.contains('/'){
-                    r["state"]=state_slot.take().unwrap_or_else(||self.frozen["state"].clone());
-                }
-                rows.push(r);
-            }
-            (f,rows)
+    fn frame<'r>(&'r self,store:&'r Storage,module:&'r str,owners:&'r [String],mode:&'r str)->Result<Frame<'r>>{
+        // Read-phase row assembly is pure over immutable `&Turn` and `&Storage`;
+        // parallelize large batched behavior frames and commit in exact owner order.
+        let rows=if owners.len()>=SDK_ROW_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+            crate::parallel::par_try_map_indexed(owners,SDK_ROW_PARALLEL_THRESHOLD,|i,_|self.row(store,&owners[i]))?
         }else{
-            // Read-phase row assembly is pure over immutable `&Turn` and `&Storage`;
-            // parallelize large batched behavior frames and commit in exact owner order.
-            let rows=if owners.len()>=SDK_ROW_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
-                crate::parallel::par_try_map_indexed(owners,SDK_ROW_PARALLEL_THRESHOLD,|_,k|self.row(store,k))?
-            }else{
-                owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?
-            };
-            let spec=&self.plan.config.behaviors[module];
-            let sg=self.plan.config.uses_scene_graph();
-            let mut frame=json!({"module":module,"batch":spec.batch,"hooks":spec.hooks,"free":{}});
-            if sg{frame["sceneGraph"]=json!(true);}
-            for pool in &spec.spawn{frame["free"][pool]=json!(self.free.get(pool).map_or(&[][..],Vec::as_slice))}
-            for name in ["tick","seat","seed","dt","input","pressed","released","weather"]{frame[name]=self.frozen[name].clone()}
-            if let Some(values)=self.frozen.get("soundParameters"){frame["soundParameters"]=values.clone()}
-            if let Some(rows)=self.frozen.get("soundCursors"){frame["soundCursors"]=rows.clone()}
-            if let Some(rows)=self.frozen.get("joints"){frame["joints"]=rows.clone()}
-            if let Some(rows)=self.frozen.get("nativePlugins") && !spec.plugins.is_empty(){
-                let filtered:serde_json::Map<String,Value>=rows
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k,_)|spec.plugins.contains(*k))
-                    .map(|(k,v)|(k.clone(),v.clone()))
-                    .collect();
-                if !filtered.is_empty(){frame["nativePlugins"]=Value::Object(filtered);}
-            }
-            (frame,rows)
+            owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?
         };
-        frame["mode"]=json!(mode);
-        frame["rows"]=Value::Array(rows);
-        Ok(frame)
+        if module=="world"{
+            let mut shared=self.frozen.as_object().into_iter().flatten().map(|(k,v)|(k.as_str(),v)).collect::<Vec<_>>();
+            // It stands in the row. The last field takes its place, so scripts see the order they always have.
+            if let Some(at)=shared.iter().position(|(k,_)|*k=="state"){shared.swap_remove(at);}
+            return Ok(Frame{module:None,shared,plugins:Default::default(),mode,rows})
+        }
+        let spec=&self.plan.config.behaviors[module];
+        let view=|name|self.frozen.get(name).map(|v|(name,v));
+        let mut shared=Vec::with_capacity(12);
+        shared.extend(view("sceneGraph"));
+        shared.extend(["tick","seat","seed","dt","input","pressed","released","weather"].map(|name|(name,&self.frozen[name])));
+        shared.extend(["soundParameters","soundCursors","joints"].into_iter().filter_map(view));
+        let plugins=self.frozen.get("nativePlugins").and_then(Value::as_object).into_iter().flatten()
+            .filter(|(k,_)|spec.plugins.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
+        let free=spec.spawn.iter().map(|pool|(pool.as_str(),self.free.get(pool).map_or(&[][..],Vec::as_slice))).collect();
+        Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,free}),shared,plugins,mode,rows})
     }
     /// One entry into the VM, with what the script may see of the scene and the world.
     #[allow(clippy::too_many_arguments)]
-    fn call(&self,module:&str,mode:&str,view:&Value,steps:u32,mut scope:world_view::WorldScope,rules:&mut impl OrderPolicy,temp:&mut Scratch,timings:&mut Option<crate::rules::ScriptTiming>)->Result<(Result<Value>,scene::Meter,world_view::ReadReport)>{
+    fn call(&self,module:&str,mode:&str,view:&Value,frame:&Frame<'_>,steps:u32,mut scope:world_view::WorldScope,rules:&mut impl OrderPolicy,temp:&mut Scratch,timings:&mut Option<crate::rules::ScriptTiming>)->Result<(Result<Value>,scene::Meter,world_view::ReadReport)>{
         scope.byte_budget=self.bytes;
         scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,scope)?;
         lap("begin");
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
-        let result=temp.profile.metrics.measure(module,view,temp.clock,||match clock{
-            Some(now)=>rules.timed_frame(view,steps,now,timings),
-            None=>rules.bounded(view,steps)
-        });
+        let result=temp.profile.metrics.measure(module,view,temp.clock,||rules.call(frame,steps,clock,timings));
         #[cfg(test)]
         super::tests::measure_tests::vm(*timings);
         lap("vm");
@@ -297,18 +264,17 @@ impl<'a> Turn<'a>{
         lap("between calls");
         let world_scope=self.scope(module);
         lap("scope");
-        let view=self.frame(store,module,owners,mode)?;
+        let frame=self.frame(store,module,owners,mode)?;
         lap("frame");
-        let bytes=crate::json_byte_len(&view);
-        self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
+        let view=if temp.profile.capture||temp.profile.metrics.enabled{frame.json()?}else{Value::Null};
         // A retained-byte reading walks the entire reachable graph. Keep it
         // off both the normal play and the browser marker-only paths.
         let heap=temp.profile.capture.then(||rules.retained());
         let start=time();
-        lap("frame size");
+        lap("frame for tools");
         let mut timings=None;
         let used=scene::used()?;
-        let mut answer=self.call(module,mode,&view,budget,world_scope,rules,temp,&mut timings)?;
+        let mut answer=self.call(module,mode,&view,&frame,budget,world_scope,rules,temp,&mut timings)?;
         // The first call to use a library loads it, and a seek starts a new VM, so the same
         // call may need more steps in a replay. Only what it needs with its libraries loaded
         // counts: load them with a call that has steps to spare, then make the call again.
@@ -316,14 +282,14 @@ impl<'a> Turn<'a>{
         // takes long to stop, and its budget has room for a table.
         if answer.0.is_err()&&budget<=crate::rules::LOADING_STEPS&&!self.plan.config.libraries.is_empty()&&rules.renew()?{
             scene::rewind(&used)?;
-            let loaded=self.call(module,mode,&view,budget.saturating_add(crate::rules::LOADING_STEPS),self.scope(module),rules,temp,&mut timings)?;
+            let loaded=self.call(module,mode,&view,&frame,budget.saturating_add(crate::rules::LOADING_STEPS),self.scope(module),rules,temp,&mut timings)?;
             scene::rewind(&used)?;
-            if loaded.0.is_ok(){answer=self.call(module,mode,&view,budget,self.scope(module),rules,temp,&mut timings)?;}
+            if loaded.0.is_ok(){answer=self.call(module,mode,&view,&frame,budget,self.scope(module),rules,temp,&mut timings)?;}
         }
         let (result,queries,reads)=answer;
         self.bytes=self.bytes.saturating_sub(reads.read_bytes);
-        let total_in_bytes=bytes+reads.read_bytes;
         let stop=time();
+        let total_in_bytes=if view.is_null(){0}else{crate::json_byte_len(&view)}+reads.read_bytes;
         if let Some(before_heap)=heap{
             temp.profile.call(profile::Invocation{
                 module,budget,elapsed:clock.map(|_|stop-start),host:start-before,timings,
@@ -362,7 +328,7 @@ impl<'a> Turn<'a>{
         }
         Ok(output)
     }
-    fn invoke(&mut self,store:&Storage,mode:&str,targets:&Set<String>,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<(Value,Vec<Row>)>{
+    fn invoke(&mut self,store:&Storage,mode:&str,targets:&Set<String>,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<(Value,Vec<Returned>)>{
         let mut out=json!({});let mut replies=vec![];
         if mode!="destroy"{
             let reply=self.execute(store,mode,"world",&["world".into()],rules,temp)?;

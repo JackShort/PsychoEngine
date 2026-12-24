@@ -137,6 +137,41 @@ impl Rules{
 impl Rules{
     pub(crate) fn in_script(&mut self,f:impl FnOnce(&mut HostCtx<'_>)->Result<()>){self.enter(&limits(),|c,_|f(c)).unwrap()}
 }
+/// What a call hands to its script.
+#[doc(hidden)]
+pub trait CallFrame{
+    /// How many owners the call is for, if it comes from the SDK.
+    fn rows(&self)->Option<usize>;
+    fn owns(&self,id:&str)->bool;
+    fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>;
+    fn json(&self)->Result<serde_json::Value>;
+}
+impl CallFrame for serde_json::Value{
+    fn rows(&self)->Option<usize>{self["rows"].as_array().map(Vec::len)}
+    fn owns(&self,id:&str)->bool{self["rows"].as_array().is_some_and(|rows|rows.iter().any(|r|r["owner"]==id))}
+    fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>{component(c,self,0)}
+    fn json(&self)->Result<serde_json::Value>{Ok(self.clone())}
+}
+/// A frame whose empty `actors` are written from the world.
+struct WithActors<'f>(&'f serde_json::Value,&'f dyn FrameActors);
+impl CallFrame for WithActors<'_>{
+    fn rows(&self)->Option<usize>{self.0.rows()}
+    fn owns(&self,id:&str)->bool{self.0.owns(id)}
+    fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>{
+        let serde_json::Value::Object(fields)=self.0 else{return self.0.write(c)};
+        let arg=c.object_with_capacity(fields.len());
+        for (key,value) in fields{
+            let v=if key=="actors"{self.1.write(c,1)?}else{component(c,value,1)?};
+            set(c,arg,key,v)?;
+        }
+        Ok(arg)
+    }
+    fn json(&self)->Result<serde_json::Value>{
+        let mut frame=self.0.clone();
+        frame["actors"]=self.1.json()?;
+        Ok(frame)
+    }
+}
 /// Common boundary for the real rule module and a native reference implementation in tests.
 pub trait OrderPolicy{
     fn retained(&self)->usize{0}
@@ -146,6 +181,12 @@ pub trait OrderPolicy{
         self.bounded(view,budget)
     }
     fn bounded(&mut self,view:&serde_json::Value,_budget:u32)->Result<serde_json::Value>{self.frame(view)}
+    /// The same for a frame that need not become JSON.
+    #[doc(hidden)]
+    fn call(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        let view=frame.json()?;
+        match clock{Some(now)=>self.timed_frame(&view,budget,now,sample),None=>self.bounded(&view,budget)}
+    }
     fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,_scale:u32)->Result<serde_json::Value>{self.frame(frame)}
     /// A frame whose empty `actors` are filled in here.
@@ -201,15 +242,15 @@ impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
         let s=scale.clamp(1,64);
-        self.transfer_scaled(frame,None,250_000u32.saturating_mul(s),None,&mut None,whole)
+        self.transfer(frame,250_000u32.saturating_mul(s),None,&mut None,whole)
     }
     fn frame_with_actors(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32)->Result<serde_json::Value>{
-        self.transfer_scaled(&frame,Some(actors),250_000u32.saturating_mul(scale.clamp(1,64)),None,&mut None,whole)
+        self.transfer(&WithActors(&frame,actors),250_000u32.saturating_mul(scale.clamp(1,64)),None,&mut None,whole)
     }
     fn step_with_actors<T:serde::de::DeserializeOwned>(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32,json:fn(serde_json::Value)->Result<T>)->Result<T>{
         let budget=250_000u32.saturating_mul(scale.clamp(1,64));
         // A reply that cannot be read directly is JSON first, which says what is wrong with it.
-        let answer=self.transfer_scaled(&frame,Some(actors),budget,None,&mut None,|c,v|match reply::read(c,v){
+        let answer=self.transfer(&WithActors(&frame,actors),budget,None,&mut None,|c,v|match reply::read(c,v){
             Some(made)=>Ok(Ok(made)),
             None=>whole(c,v).map(Err),
         })?;
@@ -223,7 +264,10 @@ impl OrderPolicy for Rules{
         Ok(true)
     }
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        self.transfer(view,budget,Some(clock),sample)
+        self.transfer(view,budget,Some(clock),sample,whole)
+    }
+    fn call(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        self.transfer(frame,budget,clock,sample,whole)
     }
     fn bounded(&mut self,view:&serde_json::Value,budget:u32)->Result<serde_json::Value>{self.update(view,budget)}
 }
@@ -452,28 +496,25 @@ impl<'a> Detach<'a,'_>{
 // The linked SDK marks the active callback on its private call object.
 // Consult it only on failure and trust only declared handlers and owners
 // from this invocation. No game or script state is taken from the marker.
-fn failed_hook<'a>(c:&mut HostCtx<'a>,arg:Val<'a>,frame:&serde_json::Value)->Option<String>{
-    let rows=frame["rows"].as_array()?;
+fn failed_hook<'a>(c:&mut HostCtx<'a>,arg:Val<'a>,frame:&dyn CallFrame)->Option<String>{
+    let rows=frame.rows()?;
     let value=c.get(arg,"__handler").ok()?;
     let hook=c.text(value)?.into_owned();
     if hook!="step"&&!crate::sdk::HOOKS.contains(&hook.as_str()){return None}
     let binding=c.get(arg,"__binding").ok().and_then(|v|c.text(v).map(|s|s.into_owned()));
-    let owner=binding.filter(|id|rows.iter().any(|r|r["owner"]==*id));
+    let owner=binding.filter(|id|frame.owns(id));
     Some(match owner{
-        Some(id) if rows.len()>1=>format!("handler {hook}, binding {id}"),
+        Some(id) if rows>1=>format!("handler {hook}, binding {id}"),
         _=>format!("handler {hook}"),
     })
 }
 impl Rules{
     fn update(&mut self,frame:&serde_json::Value,budget:u32)->Result<serde_json::Value>{
-        self.transfer(frame,budget,None,&mut None)
+        self.transfer(frame,budget,None,&mut None,whole)
     }
-    fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        self.transfer_scaled(frame,None,budget,clock,sample,whole)
-    }
-    fn transfer_scaled<T>(&mut self,frame:&serde_json::Value,actors:Option<&dyn FrameActors>,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
+    fn transfer<T>(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,
         read:impl for<'a> FnOnce(&mut HostCtx<'a>,Val<'a>)->Result<T>)->Result<T>{
-        self.reserve(frame["rows"].as_array().map_or(0,Vec::len))?;
+        self.reserve(frame.rows().unwrap_or(0))?;
         let mut l=limits();
         l.max_steps=Some(budget as u64);
         let mut hook=None;
@@ -483,17 +524,7 @@ impl Rules{
         let answer=self.enter(&l,|c,entry|->Result<_>{
             let f=c.get_root(entry).ok_or("missing gameplay module")?;
             mark(1);
-            let arg=match(actors,frame){
-                (Some(actors),serde_json::Value::Object(fields))=>{
-                    let arg=c.object_with_capacity(fields.len());
-                    for (key,value) in fields{
-                        let v=if key=="actors"{actors.write(c,1)?}else{component(c,value,1)?};
-                        set(c,arg,key,v)?;
-                    }
-                    arg
-                }
-                _=>component(c,frame,0)?,
-            };
+            let arg=frame.write(c)?;
             mark(2);
             let reply=c.call(f,Val::undefined(),&[arg,Val::bool(true)]).map_err(|e|{
                 hook=failed_hook(c,arg,frame);

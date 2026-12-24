@@ -6,6 +6,7 @@ pub use projection::{ActorView,ViewMode,Projection};
 #[cfg(test)]mod tests;
 pub use schema::Schema;
 mod dispatch;
+mod frame;
 mod commit;
 mod profile;
 pub(crate) mod library;

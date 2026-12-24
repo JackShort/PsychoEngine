@@ -2,7 +2,7 @@
 //! transaction is discarded in full on any error.
 use super::*;
 use crate::{Pos,BodyKind,physics::PhysicsQuery};
-use dispatch::Row;
+use dispatch::Returned;
 fn target(c:&Value)->Result<Handle>{
     serde_json::from_value(c["target"].clone()).map_err(|_|"expected a typed entity reference".into())
 }
@@ -12,7 +12,7 @@ fn key(c:&Value)->Result<&str>{
 fn value<T:serde::de::DeserializeOwned>(v:&Value)->Result<T>{
     serde_json::from_value(v.clone()).map_err(|e|e.to_string())
 }
-pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Row])->Result<Set<String>>{
+pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Returned])->Result<Set<String>>{
     let mut retired=Set::new();
     let mut active=Set::new();
     // Gather finalizers only for generations present at the read barrier.
@@ -551,7 +551,7 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
             }
         }
     }
-fn update(&mut self,r:&mut Row,reload:bool)->Result<()>{
+fn update(&mut self,r:&mut Returned,reload:bool)->Result<()>{
         if r.streams.len()>32||!r.streams.keys().all(|k|valid_id(k)){return Err("invalid stream name or count".into())}
         if r.owner=="world"{
             if !r.state.is_object(){return Err("world state must be an object".into())}
@@ -580,7 +580,7 @@ fn update(&mut self,r:&mut Row,reload:bool)->Result<()>{
         let script=self.module(owner).map_or(self.plan.game_script.as_str(),|b|b.script.as_str());
         profile.reject_proposal(module,script,owner,command);
     }
-    pub fn apply(&mut self,mut rows:Vec<Row>,reload:bool,profile:&mut Profiler)->Result<()>{
+    pub fn apply(&mut self,mut rows:Vec<Returned>,reload:bool,profile:&mut Profiler)->Result<()>{
         // All handler snapshots are from the same barrier. No effect can alter
         // the state seen by a later handler or its activation flags this tick.
         for row in &mut rows{
