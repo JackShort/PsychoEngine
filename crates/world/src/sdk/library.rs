@@ -56,6 +56,33 @@ pub(crate) fn freeze_host() -> HostFunction {
     })
 }
 
+/// What a VM has loaded. Which libraries it has must never decide whether a call passes, so a call
+/// of the SDK does not load any. It stops there, the VM loads the library in an entry of its own,
+/// whose steps count for no call, and the call is made again.
+#[derive(Default)]
+pub(crate) struct Loading {
+    /// Whether the call that runs may not load libraries itself.
+    pub apart: bool,
+    /// The one that stopped it.
+    pub missing: Option<String>,
+    /// Those that had their entry. One that throws while loading does so again in each call.
+    pub tried: HashSet<String>,
+}
+pub(crate) fn missing_host() -> HostFunction {
+    HostFunction::direct(|cx, args| {
+        let name = args.get(0);
+        let name = cx.format_val(name);
+        let stop = cx.with_data_mut(|loading: &mut Loading| {
+            let stop = loading.apart && !loading.tried.contains(&name);
+            if stop {
+                loading.missing.get_or_insert(name);
+            }
+            stop
+        });
+        Ok(Val::bool(stop == Some(true)))
+    })
+}
+
 #[cfg(any(feature = "compiler", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LibraryKind {
@@ -1258,6 +1285,15 @@ mod tests {
             classify("const inner = useLibrary('cart'); return { next() { return inner.next() } }"),
             LibraryKind::Stateful
         );
+        // The same through a function that no call in the source runs
+        for hidden in [
+            "const b = {valueOf() { return useLibrary('cart').n }}; const n = 1 + b; return {n}",
+            "const b = {'toString': () => useLibrary('cart').n}; const n = `${b}`; return {n}",
+            "function valueOf() { return useLibrary('cart').n } const n = 1 * {valueOf}; return {n}",
+            "function f() { return useLibrary('cart').n } const n = [{toString: f}] + ''; return {n}",
+        ] {
+            assert_eq!(classify(hidden), LibraryKind::Stateful, "{hidden}");
+        }
         // Top-level Map / Set (not frozen by Object.freeze)
         assert_eq!(
             classify("const m = new Map(); return { set(k,v){ m.set(k,v) } }"),

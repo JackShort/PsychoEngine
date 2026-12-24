@@ -44,7 +44,7 @@ fn same(p: &Project, ticks: u32) -> (Result<String>, [usize; 2]) {
         let more = play(threads);
         assert_eq!((&more.0, &more.1), (&one.0, &one.1), "{threads} threads");
         assert!(more.3[0] > 0, "no call ran ahead");
-        if one.0.is_ok() && p.game.play.as_ref().unwrap().sdk.as_ref().unwrap().libraries.is_empty() {
+        if one.0.is_ok() {
             assert_eq!(more.2, one.2, "calls with {threads} threads");
         }
         tries = more.3;
@@ -153,23 +153,150 @@ fn a_call_needs_the_same_steps_on_every_thread() {
     }
 }
 
+/// One actor needs the libraries one by one, then all actors need all in one call. What a VM has loaded
+/// depends on the calls that it made.
+fn tables(budget: u32, library: &str) -> Project {
+    let mut p = crowd(9, 0, r#"return {onTick(c){
+        const i=Number(c.id.slice(5)),lib=[()=>useLibrary("one"),()=>useLibrary("two"),()=>useLibrary("three")]
+        if(c.tick<4&&i)return
+        let n=0
+        for(const k of c.tick<4?[c.tick%3]:[2,0,1])try{n+=lib[k]().rows.length}catch(e){n+=e.message.length}
+        c.scene(Array.from({length:40},()=>({type:"terrain",point:[0,0]})))
+        for(let k=0;k<c.tick*100;k++)n+=k%3
+        c.state.n=n
+    }}"#);
+    for name in ["one", "two", "three"] {
+        p.scripts.insert(name.into(), library.into());
+        sdk(&mut p).libraries.insert(name.into(), name.into());
+    }
+    sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = budget;
+    p.game.budgets = serde_json::from_value(json!({"target": "web"})).unwrap();
+    p
+}
 #[test]
-fn a_large_budget_that_a_library_uses_up_ends_the_same() {
-    // The first call loads the table and has too few steps left. It is not made again.
-    let mut p = crowd(9, 0, "return {onTick(c){if(c.tick<2&&c.id!=='unit-00')return;const t=useLibrary('table').rows;let n=t.length;for(let i=0;i<c.tick*8000;i++)n+=i%3;c.state.n=n}}");
-    p.scripts.insert("table".into(), "const rows=Array.from({length:30000},(_,i)=>i*2); return {rows}".into());
-    sdk(&mut p).libraries.insert("table".into(), "table".into());
-    sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 310_000;
-    let play = |threads, ticks| {
-        with_threads(threads, || {
-            let mut r = run(&p);
-            (r.advance(ticks), r.state.digest())
-        })
-    };
-    let one = play(1, 40);
-    let e = one.0.as_ref().unwrap_err();
-    assert!(e.contains("ran more than 310000 steps") && !e.contains("tick 1 "), "{e}");
-    assert_eq!(play(16, 40), one);
+fn what_a_vm_has_loaded_never_decides_whether_a_call_passes() {
+    // With 100,000 rows a library takes about 215,000 steps to load. A game with these budgets
+    // allows 300,000 more than the largest one.
+    let rows = |n: u32| format!("const rows=Array.from({{length:{n}}},(_,i)=>i*2); return {{rows}}");
+    let throws = "const rows=Array.from({length:3000},(_,i)=>i*2); const x=rows.none.length; return {rows}";
+    let endless = "const rows=(()=>{while(true){}})(); return {rows}";
+    let long = "library two did not load: StepExceeded: The program ran more than 550000 steps.";
+    for (budget, library, stops) in [
+        (250_000, rows(100_000), None),
+        (50_000, rows(100_000), None),
+        (400_000, rows(200_000), None),
+        (50_000, throws.into(), None),
+        (50_000, rows(300_000), Some(long)),
+        (50_000, endless.into(), Some(long)),
+    ] {
+        let p = tables(budget, &library);
+        let play = |threads: usize, seeks: &[u32]| {
+            with_threads(threads, || {
+                let mut r = run(&p);
+                let mut end = r.advance(24).map(|_| ());
+                for tick in seeks {
+                    r.seek(*tick).unwrap();
+                    end = r.seek(24).map(|_| ());
+                }
+                (end.map_err(|e| e.to_string()), r.state.digest())
+            })
+        };
+        let one = play(1, &[]);
+        match stops {
+            None => assert_eq!(one.0, Ok(()), "budget {budget}, {library}"),
+            Some(e) => assert!(one.0.as_ref().unwrap_err().ends_with(e), "{:?}", one.0),
+        }
+        for threads in [3, 16] {
+            assert_eq!(play(threads, &[]), one, "budget {budget}, {library}, {threads} threads");
+        }
+        if stops.is_none() {
+            measure_tests::keep(&format!("libraries-{budget}-{}", library.len()), &p);
+            for threads in [1, 16] {
+                assert_eq!(play(threads, &[21, 13, 2]), one, "budget {budget}, {library}, seek with {threads} threads");
+            }
+        }
+    }
+}
+/// A library that uses another one while it loads. Each of the two is below its limit, together
+/// they are above any. It must not matter whether a VM has the inner one already.
+#[test]
+fn a_library_inside_a_library_counts_for_nobody_else() {
+    let inner = "const rows=Array.from({length:240000},(_,i)=>i*2); return {n:rows.length}";
+    let work = "const rows=Array.from({length:60000},(_,i)=>i*2);";
+    for outer in [
+        format!("const b=useLibrary('inner'); {work} return {{n:rows.length+b.n}}"),
+        // Runs a function that nobody calls.
+        format!("const b={{valueOf:()=>useLibrary('inner').n}}; {work} const n=rows.length+b; return {{n}}"),
+    ] {
+        // The first actor may ask for the inner library before anybody needs both.
+        let play = |first: bool, threads: usize, seek: bool| {
+            let mut p = crowd(9, 0, &format!(r#"return {{onTick(c){{
+                if({first}&&c.tick===1&&c.id==="unit-00")useLibrary("inner")
+                if(c.tick>1)c.state.n=useLibrary("outer").n
+            }}}}"#));
+            sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 250_000;
+            p.game.budgets = serde_json::from_value(json!({"target": "web"})).unwrap();
+            for (name, script) in [("inner", inner), ("outer", &outer)] {
+                p.scripts.insert(name.into(), script.into());
+                sdk(&mut p).libraries.insert(name.into(), name.into());
+            }
+            with_threads(threads, || {
+                let mut r = run(&p);
+                r.advance(2).map_err(|e| e.to_string())?;
+                if seek {
+                    r.seek(1).unwrap();
+                    r.seek(2).map_err(|e| e.to_string())?;
+                }
+                let store = r.state.play.as_ref().unwrap().sdk.as_ref().unwrap();
+                Ok::<_, String>(store.members.values().flat_map(|m| m.bindings.values().map(|b| b.state["n"].clone())).collect::<Vec<_>>())
+            })
+        };
+        let all = Ok(vec![json!(300_000); 9]);
+        for (first, threads, seek) in [(false, 1, false), (true, 1, false), (false, 16, false), (true, 16, false), (true, 1, true), (true, 16, true)] {
+            assert_eq!(play(first, threads, seek), all, "{outer}, inner first: {first}, {threads} threads, seek: {seek}");
+        }
+    }
+}
+/// Two libraries that need each other end with an error, and with the same one everywhere.
+#[test]
+fn libraries_that_need_each_other_say_so() {
+    for [one, two] in [
+        ["const b=useLibrary('two'); return {n:1}", "const a=useLibrary('one'); return {n:2}"],
+        ["const b={valueOf:()=>useLibrary('two').n}; const n=b+1; return {n}", "const a={valueOf:()=>useLibrary('one').n}; const n=a+1; return {n}"],
+    ] {
+        let play = |threads: usize| {
+            let mut p = crowd(24, 0, r#"return {onTick(c){c.state.n=useLibrary(+c.id.slice(5)%2?"one":"two").n}}"#);
+            for (name, script) in [("one", one), ("two", two)] {
+                p.scripts.insert(name.into(), script.into());
+                sdk(&mut p).libraries.insert(name.into(), name.into());
+            }
+            with_threads(threads, || run(&p).advance(2).map(|_| ()).unwrap_err().to_string())
+        };
+        let first = play(1);
+        assert!(first.contains("Maximum call stack") || first.contains("ran more than 50000 steps"), "{first}");
+        assert_eq!([play(3), play(16)], [first.clone(), first]);
+    }
+}
+/// A script may catch what stops it and go on, but nothing of that call counts.
+#[test]
+fn a_call_that_waits_for_a_library_leaves_nothing_behind() {
+    for wait in ["while(true){}", "c.counter('lost');c.spawn('copy');return"] {
+        let mut p = crowd(6, 9, &format!(r#"return {{onTick(c){{
+            let t; try{{t=useLibrary("one")}}catch(e){{{wait}}}
+            c.counter("made"); if(c.tick===2)c.spawn("copy"); c.state.n=t.rows.length
+        }}}}"#));
+        p.scripts.insert("one".into(), "const rows=Array.from({length:3000},(_,i)=>i*2); return {rows}".into());
+        sdk(&mut p).libraries.insert("one".into(), "one".into());
+        let play = |threads| {
+            with_threads(threads, || {
+                let mut r = run(&p);
+                r.advance(4).unwrap();
+                r.state.digest()
+            })
+        };
+        let one = play(1);
+        assert_eq!([play(3), play(16)], [one.clone(), one], "{wait}");
+    }
 }
 
 #[test]

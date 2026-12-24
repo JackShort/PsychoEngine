@@ -6,6 +6,10 @@
 //! behind an accessor. So the code that runs while loading may only build plain
 //! data. Anything else gives the library a fresh scope on every call, which is
 //! always right and only slower.
+//!
+//! For the same reason a cached library never loads another one while it loads.
+//! The steps of the other one would count for it, but only in a VM that does not
+//! have that one yet.
 
 use crate::rules::with_stack;
 use oxc_allocator::Allocator;
@@ -226,6 +230,8 @@ impl<'a> Visit<'a> for Load<'_, 'a> {
     fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
         // Freezing follows plain named properties only.
         self.stateful |= p.kind != PropertyKind::Init || p.computed;
+        // `"" + object` runs these, and no call is to be seen.
+        self.stateful |= p.key.static_name().is_some_and(|k| matches!(k.as_str(), Some("toString" | "valueOf")));
         walk::walk_object_property(self, p);
     }
     fn visit_reg_exp_literal(&mut self, _: &RegExpLiteral<'a>) {

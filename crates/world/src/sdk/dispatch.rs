@@ -309,26 +309,36 @@ impl<'a> Turn<'a>{
         lap("end");
         Ok((answer,timings))
     }
-    /// The first call to use a library loads it, and a seek starts a new VM, so the same
-    /// call may need more steps in a replay. Only what it needs with its libraries loaded
-    /// counts: load them with a call that has steps to spare, then make the call again.
-    /// A call with a larger budget than that is not repeated. An endless loop in it already
-    /// takes long to stop, and its budget has room for a table.
+    /// Make a call again as often as it stops for a library that this VM has not loaded. Nothing
+    /// of the attempts before counts, so the call does the same in any VM.
     fn settle(&self,call:&Call<'_>,budget:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
         let used=scene::used()?;
-        let mut answer=self.enter(call,budget,rules,seen)?;
-        if answer.0.0.is_err()&&budget<=crate::rules::LOADING_STEPS&&!self.plan.config.libraries.is_empty()&&rules.renew()?{
+        let (before,mut needed)=(seen.len(),vec![]);
+        loop{
+            let mut answer=self.enter(call,budget,rules,seen)?;
+            let Some(name)=rules.missing()else{return Ok(answer)};
             scene::rewind(&used)?;
-            let loaded=self.enter(call,budget.saturating_add(crate::rules::LOADING_STEPS),rules,seen)?;
-            scene::rewind(&used)?;
-            if loaded.0.0.is_ok(){answer=self.enter(call,budget,rules,seen)?;}
+            seen.truncate(before);
+            needed.push(name);
+            if let Err(e)=rules.load(&needed,self.loading_steps()){
+                answer.0.0=Err(e);
+                return Ok(answer)
+            }
         }
-        Ok(answer)
+    }
+    /// What the world script may spend in a step.
+    fn world_budget(&self)->u32{
+        // It grows with the project's budgets, as it does without the SDK.
+        250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale())
+    }
+    /// How many steps a library may take to load. It does not matter which script asks for it, since
+    /// the others find it loaded. The largest budget of the game is allowed, because an endless loop
+    /// may take that long anyway, and some more for games with small budgets.
+    fn loading_steps(&self)->u32{
+        self.plan.config.behaviors.values().map(|b|b.budget).fold(self.world_budget(),u32::max).saturating_add(300_000)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
-        // The world script grows with the project's budgets, as it does without the SDK.
-        let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
-        let budget=self.plan.config.behaviors.get(module).map_or(world_budget,|b|b.budget);
+        let budget=self.plan.config.behaviors.get(module).map_or_else(||self.world_budget(),|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
@@ -424,12 +434,7 @@ impl<'a> Turn<'a>{
         // A full profile weighs the one VM before and after each call.
         if temp.profile.capture||!many(calls.len()){return Ok(None)}
         let Some(crew)=rules.lend()else{return Ok(None)};
-        let mut paused=crew.paused();
-        // A call with a large budget is not repeated, see `settle`. Whether it passes can depend on the
-        // libraries that its VM has loaded, so these calls share one VM.
-        if !self.plan.config.libraries.is_empty(){
-            paused.extend(self.plan.config.behaviors.iter().filter(|(_,b)|b.budget>crate::rules::LOADING_STEPS).map(|(name,_)|name.clone()));
-        }
+        let paused=crew.paused();
         let tried=calls.iter().filter(|(name,_)|!paused.contains(*name)).enumerate().map(|(at,(name,owners))|(at,*name,*owners)).collect::<Vec<_>>();
         let failed=AtomicUsize::new(usize::MAX);
         let made=if many(tried.len()){

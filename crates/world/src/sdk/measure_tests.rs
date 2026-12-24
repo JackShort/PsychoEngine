@@ -107,11 +107,23 @@ fn scene(count: usize, kind: &str, batch: bool) -> Project {
     p
 }
 
+/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, to run it
+/// in WebAssembly as well.
+pub(super) fn keep(name: &str, p: &Project) {
+    let Some(out) = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from) else { return };
+    let code = cook_rules(&crate::sdk::link(p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let digest = crate::parallel::with_threads(16, || {
+        let mut run = Run::new(p, &code, 21, 0).unwrap();
+        run.advance(24).unwrap();
+        run.state.digest()
+    });
+    for (kind, bytes) in [("json", serde_json::to_vec(p).unwrap()), ("psbc", code), ("digest", digest.into_bytes())] {
+        std::fs::write(out.join(format!("{name}.{kind}")), bytes).unwrap();
+    }
+}
 /// Every kind of call ends in the same state on any number of threads, one behavior a call or many.
-/// `CALL_OUT` names a folder that gets the games and their digests, to run them in WebAssembly as well.
 #[test]
 fn calls_end_the_same_on_any_number_of_threads() {
-    let out = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from);
     for (kind, _) in KINDS {
         for batch in [false, true] {
             let p = scene(40, kind, batch);
@@ -138,16 +150,7 @@ fn calls_end_the_same_on_any_number_of_threads() {
                     "{kind} batch {batch} on {threads} threads"
                 );
             }
-            if let Some(out) = &out {
-                let name = format!("{kind}-{}", if batch { "batch" } else { "single" });
-                std::fs::write(
-                    out.join(format!("{name}.json")),
-                    serde_json::to_vec(&p).unwrap(),
-                )
-                .unwrap();
-                std::fs::write(out.join(format!("{name}.psbc")), &code).unwrap();
-                std::fs::write(out.join(format!("{name}.digest")), digest).unwrap();
-            }
+            keep(&format!("{kind}-{}", if batch { "batch" } else { "single" }), &p);
         }
     }
 }

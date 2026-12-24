@@ -349,10 +349,11 @@ fn a_seek_never_changes_what_a_call_may_do(){
         let mut p=build("return {step(f){return {}}}","return {onTick(c){c.state.n=useLibrary('table').rows.length}}",false);
         p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().libraries.insert("table".into(),"table".into());
         p.scripts.insert("table".into(),format!("const rows=Array.from({{length:{rows}}},(_,i)=>i*2); return {{rows}}"));
+        p.game.budgets=serde_json::from_value(json!({"target":"web"})).unwrap();
         run(&p).advance(2)
     };
-    table(140_000).unwrap();
-    assert!(table(200_000).unwrap_err().contains("StepExceeded"));
+    table(240_000).unwrap();
+    assert!(table(300_000).unwrap_err().contains("StepExceeded"));
 }
 /// The SDK keeps the functions of a context between calls. A script must not notice.
 #[test]
