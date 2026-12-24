@@ -32,7 +32,7 @@ fn count_left_out(w: &Physics) -> usize {
     w.poses().filter(|(id, _)| left_out(w, id)).count()
 }
 fn link(a: &str, b: &str, kind: JointKind) -> Joint {
-    Joint { id: Some(format!("{a}.{b}")), a: a.into(), b: b.into(), anchor_a: [0.; 3], anchor_b: [0.; 3], kind, contacts: false }
+    Joint { id: Some(format!("{a}.{b}")), a: a.into(), b: b.into(), anchor_a: [0.; 3], anchor_b: [0.; 3], kind, contacts: false, ..Joint::default() }
 }
 
 /// Many separate groups of every kind around a ball that never stops. The IDs

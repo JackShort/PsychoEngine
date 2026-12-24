@@ -547,6 +547,34 @@ pub struct Joint {
     pub kind: JointKind,
     #[serde(default)]
     pub contacts: bool,
+    /// When false, the joint is suspended without removing it or disabling its bodies.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Optional linear constraint force limit in newtons. Exceeding it disables the joint
+    /// and emits a deterministic `joint.break` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub break_force: Option<f32>,
+    /// Optional angular constraint torque limit in N·m. Exceeding it disables the joint
+    /// and emits a deterministic `joint.break` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub break_torque: Option<f32>,
+}
+
+impl Default for Joint {
+    fn default() -> Self {
+        Self {
+            id: None,
+            a: String::new(),
+            b: String::new(),
+            anchor_a: [0.; 3],
+            anchor_b: [0.; 3],
+            kind: JointKind::default(),
+            contacts: false,
+            enabled: true,
+            break_force: None,
+            break_torque: None,
+        }
+    }
 }
 
 impl Joint {
@@ -561,6 +589,13 @@ impl Joint {
             return Err(
                 "Joint requires different body IDs, a valid optional id and local anchors within ±1000 m".into(),
             );
+        }
+        if self.break_force.is_some_and(|v| !v.is_finite() || v <= 0. || v > MAX_FORCE)
+            || self.break_torque.is_some_and(|v| !v.is_finite() || v <= 0. || v > MAX_FORCE)
+        {
+            return Err(format!(
+                "Joint breakForce and breakTorque must be positive finite values up to {MAX_FORCE}"
+            ));
         }
         let axis = |v: [f32; 3]| bounded(v, 1.) && (vec(v).length_squared() - 1.).abs() < 0.001;
         let range = |r: Option<[f32; 2]>, most: f32| {
@@ -803,6 +838,15 @@ pub enum BodyAction {
     /// Attach this dynamic or kinematic body to a moving reference frame (`Some(id)`),
     /// or return it to world space (`None`), preserving world velocity.
     Frame(Option<String>),
+    /// Update collision layer, mask, and/or non-colliding group at runtime.
+    CollisionFilter {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<u32>,
+    },
     Enabled(bool),
     Wake,
 }
@@ -856,6 +900,41 @@ pub struct ContactEvent {
     pub normal: [f32; 3],
     pub penetration: f32,
     pub impulse: f32,
+    /// Total tangential friction impulse magnitude delivered across the tick in N·s.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tangent_impulse: f32,
+    /// Pre-solve closing speed along the contact normal in m/s (non-negative).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub closing_speed: f32,
+    /// Pre-solve tangential relative speed at the deepest contact point in m/s.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tangent_speed: f32,
+    /// Zero-based compound part index on body `a`, when `a` is a compound shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_a: Option<u16>,
+    /// Zero-based compound part index on body `b`, when `b` is a compound shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_b: Option<u16>,
+    /// Resolved physical surface identifier on body `a`, if authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_a: Option<String>,
+    /// Resolved physical surface identifier on body `b` (or `@terrain`), if authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_b: Option<String>,
+}
+
+/// Deterministic record of a joint that exceeded its `breakForce` or `breakTorque`
+/// threshold during the most recent physics tick.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JointBreakEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub index: usize,
+    pub a: String,
+    pub b: String,
+    pub force: f32,
+    pub torque: f32,
 }
 
 /// One persisted contact point in a warm-start manifold.
@@ -957,6 +1036,9 @@ struct Snapshot {
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
     cell_owners: BTreeMap<String,String>,
     events: Vec<ContactEvent>,
+    /// Joints broken during the most recent physics tick, in joint index order.
+    #[serde(default, rename = "brokenJoints", skip_serializing_if = "Vec::is_empty")]
+    broken_joints: Vec<JointBreakEvent>,
     /// The last solve's impulse on each joint as a world linear and angular
     /// vector, in joint order. It seeds the next tick's first solve, so a
     /// restored checkpoint continues exactly like the uninterrupted run.
@@ -1162,6 +1244,9 @@ impl Physics {
     pub fn events(&self) -> &[ContactEvent] {
         &self.0.events
     }
+    pub fn broken_joints(&self) -> &[JointBreakEvent] {
+        &self.0.broken_joints
+    }
     #[allow(dead_code)]
     pub(crate) fn contact_impulses(&self) -> &[CachedManifold] {
         &self.0.contact_impulses
@@ -1294,13 +1379,16 @@ impl Physics {
         } else {
             None
         };
-        let is_enabled_action = matches!(action, BodyAction::Enabled(_));
+        let is_enabled_action = matches!(
+            action,
+            BodyAction::Enabled(_) | BodyAction::CollisionFilter { .. }
+        );
         let is_teleport_or_rot = matches!(
             action,
             BodyAction::Teleport { .. } | BodyAction::Rotation(_)
         );
-        if matches!(action, BodyAction::Frame(_)) {
-            // The body may join another group.
+        if matches!(action, BodyAction::Frame(_) | BodyAction::CollisionFilter { .. }) {
+            // The body may join another group or collide with new neighbours.
             self.0.forget();
         }
         let (entry, config) = self.0.touch(id).ok_or_else(|| format!("Unknown body {id}"))?;
@@ -1414,7 +1502,9 @@ impl Physics {
             groups.refresh();
             let done = solver::step(state, Some(groups), Some(watch), terrain, water_y, tick, &moves, &wheels, water)?;
             if let solver::Done::Tick(found) = done {
-                if let Some(found) = found {
+                if !self.0.broken_joints.is_empty() {
+                    self.0.forget();
+                } else if let Some(found) = found {
                     *self.0.parts().1 = Some(found);
                 }
                 return Ok(());
@@ -1426,6 +1516,12 @@ impl Physics {
 
 fn zero(x: f32) -> f32 {
     if x == 0. { 0. } else { x }
+}
+fn default_true() -> bool {
+    true
+}
+fn is_true(x: &bool) -> bool {
+    *x
 }
 fn identity() -> [f32; 4] {
     IDENTITY

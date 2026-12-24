@@ -200,7 +200,7 @@ fn mesh_uv(body: &Body, other: Collider, tri: u32, world_point: V) -> Option<[f3
     Some([u, v])
 }
 
-fn body_surface(body: &Body, triangle: Option<u32>, part: Option<u32>) -> Option<String> {
+pub(super) fn body_surface(body: &Body, triangle: Option<u32>, part: Option<u32>) -> Option<String> {
     if let Some(t) = triangle {
         if let Some(idx) = body.triangle_surfaces.get(t as usize).copied()
             && idx != NO_SURFACE
@@ -218,7 +218,7 @@ fn body_surface(body: &Body, triangle: Option<u32>, part: Option<u32>) -> Option
     body.surface.clone()
 }
 
-fn terrain_surface(
+pub(super) fn terrain_surface(
     terrain: &Terrain,
     fallback: Option<&str>,
     point: V,

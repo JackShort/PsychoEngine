@@ -12,7 +12,7 @@ fn at_rest(t: &Terrain) -> Physics {
     put(&mut w, "lift", Body { kind: BodyKind::Kinematic, ..body(cube(1., 0.1, 1.)) }, [12., 1., 0.]);
     put(&mut w, "rider", Body { frame: Some("lift".into()), ..body(cube(0.2, 0.2, 0.2)) }, [12., 1.31, 0.]);
     put(&mut w, "zone", Body { sensor: true, ..solid(cube(1., 1., 1.)) }, [0., 0.5, 0.]);
-    let rope = Joint { id: Some("rope".into()), a: "weight".into(), b: "hook".into(), anchor_a: [0.; 3], anchor_b: [0.; 3], kind: JointKind::Rope { length: 1. }, contacts: false };
+    let rope = Joint { id: Some("rope".into()), a: "weight".into(), b: "hook".into(), anchor_a: [0.; 3], anchor_b: [0.; 3], kind: JointKind::Rope { length: 1. }, contacts: false, ..Joint::default() };
     w.add_joint(rope).unwrap();
     settled(w, t)
 }

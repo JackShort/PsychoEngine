@@ -160,6 +160,17 @@ struct LargeIslandScratch {
     non_active_dirty: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct TouchResult {
+    pair: Pair,
+    contact: Contact,
+    feature: geometry::Feature,
+    impulse: f64,
+    tangent_impulse: f64,
+    closing_speed: f64,
+    tangent_speed: f64,
+}
+
 /// Reusable scratch memory kept on the calling thread between ticks.
 /// Carries zero simulation state: every tick refills all buffers from scratch.
 #[derive(Default)]
@@ -184,7 +195,7 @@ pub(super) struct Scratch {
     large_island_indices: Vec<usize>,
     large_scratch: LargeIslandScratch,
     check_rows: Vec<JointRow>,
-    touch_results: Vec<Option<(Pair, Contact, f64)>>,
+    touch_results: Vec<Option<TouchResult>>,
     exported: Vec<Option<CachedManifold>>,
     dormant_manifolds: Vec<CachedManifold>,
     /// Per-active-island state held across drift in the per-substep path.
@@ -815,15 +826,20 @@ fn classify_dormant_islands(
                 ref patch,
                 ..
             } = patches[touch.patch as usize];
-            if let Some(c) = patch.deepest()
+            if let Some((c, feat)) = patch.deepest_feature()
                 && c.gap <= MARGIN
             {
+                let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
                 unseen.push((
                     pair,
                     Observation {
                         contact: c,
+                        feature: feat,
                         sensor: false,
                         impulse: 0.0,
+                        tangent_impulse: 0.0,
+                        closing_speed: vn,
+                        tangent_speed: vt,
                     },
                 ));
                 let [a, b] = bodies
@@ -874,15 +890,20 @@ fn collect_touches(
         let pair @ (i, j) = *pair;
         let sensor = bodies[i].body.sensor || bodies[j].body.sensor;
         if sensor {
-            if let Some(c) = patch.deepest()
+            if let Some((c, feat)) = patch.deepest_feature()
                 && c.gap <= MARGIN
             {
+                let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
                 unseen.push((
                     pair,
                     Observation {
                         contact: c,
+                        feature: feat,
                         sensor: true,
                         impulse: 0.0,
+                        tangent_impulse: 0.0,
+                        closing_speed: vn,
+                        tangent_speed: vt,
                     },
                 ));
             } else if allow_deferred_checks {
@@ -893,15 +914,20 @@ fn collect_touches(
 
         let any_dynamic = bodies[i].dynamic() || bodies[j].dynamic();
         if !any_dynamic {
-            if let Some(c) = patch.deepest()
+            if let Some((c, feat)) = patch.deepest_feature()
                 && c.gap <= MARGIN
             {
+                let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
                 unseen.push((
                     pair,
                     Observation {
                         contact: c,
+                        feature: feat,
                         sensor: false,
                         impulse: 0.0,
+                        tangent_impulse: 0.0,
+                        closing_speed: vn,
+                        tangent_speed: vt,
                     },
                 ));
                 let [a, b] = bodies
@@ -988,16 +1014,20 @@ fn collect_touches(
 fn merge_observations(
     seen: &mut Observations,
     unseen: &mut Vec<(Pair, Observation)>,
-    touch_results: &mut [Option<(Pair, Contact, f64)>],
+    touch_results: &mut [Option<TouchResult>],
 ) -> Result<()> {
     for item in touch_results.iter_mut() {
-        if let Some((pair, contact, impulse)) = item.take() {
+        if let Some(tr) = item.take() {
             unseen.push((
-                pair,
+                tr.pair,
                 Observation {
-                    contact,
+                    contact: tr.contact,
+                    feature: tr.feature,
                     sensor: false,
-                    impulse,
+                    impulse: tr.impulse,
+                    tangent_impulse: tr.tangent_impulse,
+                    closing_speed: tr.closing_speed,
+                    tangent_speed: tr.tangent_speed,
                 },
             ));
         }
@@ -1009,8 +1039,14 @@ fn merge_observations(
     for (pair, obs) in unseen.drain(..) {
         match seen.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
             Ok(k) => {
-                seen.0[k].1.deepen(obs.contact);
+                seen.0[k].1.deepen(
+                    obs.contact,
+                    obs.feature,
+                    obs.closing_speed,
+                    obs.tangent_speed,
+                );
                 seen.0[k].1.impulse += obs.impulse;
+                seen.0[k].1.tangent_impulse += obs.tangent_impulse;
             }
             Err(k) => seen.0.insert(k, (pair, obs)),
         }
@@ -1023,7 +1059,7 @@ struct TickPass<'s, 'sc, 'a> {
     scene: &'s Scene<'sc>,
     bodies: SyncMutPtr<Rigid<'a>>,
     impulses: SyncMutPtr<[V; 2]>,
-    touch_results: SyncMutPtr<Option<(Pair, Contact, f64)>>,
+    touch_results: SyncMutPtr<Option<TouchResult>>,
     exported: SyncMutPtr<Option<CachedManifold>>,
     patches: &'s [Witnessed],
     touches: &'s [Touch],
@@ -1301,11 +1337,20 @@ impl<'a> TickPass<'_, '_, 'a> {
             if !c.any_touched() {
                 continue;
             }
-            if let Some(contact) = c.deepest_touched(moving) {
+            if let Some((contact, feature, closing_speed, tangent_speed)) =
+                c.deepest_touched_detail(moving)
+            {
                 // SAFETY: Each touch belongs exclusively to this island.
                 unsafe {
-                    *self.touch_results.add(t_idx as usize) =
-                        Some((c.global_pair, contact, c.total_event_impulse()));
+                    *self.touch_results.add(t_idx as usize) = Some(TouchResult {
+                        pair: c.global_pair,
+                        contact,
+                        feature,
+                        impulse: c.total_event_impulse(),
+                        tangent_impulse: c.total_tangent_impulse(),
+                        closing_speed,
+                        tangent_speed,
+                    });
                 }
             }
             c.check_supports(moving, |body_g, sup_g, n| {
@@ -1679,7 +1724,7 @@ fn solve_large_island(
     scene: &Scene,
     bodies: &mut [Rigid],
     impulses: &mut [[V; 2]],
-    touch_results: &mut [Option<(Pair, Contact, f64)>],
+    touch_results: &mut [Option<TouchResult>],
     exported: &mut [Option<CachedManifold>],
     patches: &[Witnessed],
     touches: &[Touch],
@@ -2392,11 +2437,20 @@ fn solve_large_island(
             let touch = &touches[t_idx as usize];
             let a = &moving_ref[c.pair.0 as usize];
             let b = &moving_ref[c.pair.1 as usize];
-            if let Some(contact) = c.deepest_touched(moving_ref) {
+            if let Some((contact, feature, closing_speed, tangent_speed)) =
+                c.deepest_touched_detail(moving_ref)
+            {
                 // SAFETY: Every `k` maps to a distinct `t_idx` owned exclusively by this island.
                 unsafe {
-                    *results_ptr.add(t_idx as usize) =
-                        Some((c.global_pair, contact, c.total_event_impulse()));
+                    *results_ptr.add(t_idx as usize) = Some(TouchResult {
+                        pair: c.global_pair,
+                        contact,
+                        feature,
+                        impulse: c.total_event_impulse(),
+                        tangent_impulse: c.total_tangent_impulse(),
+                        closing_speed,
+                        tangent_speed,
+                    });
                 }
             }
             let manifold = if body_still(a) && body_still(b) {
@@ -2724,20 +2778,22 @@ pub(super) fn step_tick(
     }
 
     // Re-check deferred sensor and moving kinematic-static candidate pairs at end-of-tick poses.
-    for &pair in &memory.scratch.pending_sensors {
+    for &pair @ (i, j) in &memory.scratch.pending_sensors {
         let patch = scene.patch_at(bodies, pair, MARGIN);
-        if let Some(c) = patch.deepest()
+        if let Some((c, feat)) = patch.deepest_feature()
             && c.gap <= MARGIN
         {
-            seen.record(pair, c, true)?;
+            let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
+            seen.record(pair, c, feat, true, vn, vt)?;
         }
     }
     for &pair @ (i, j) in &memory.scratch.pending_kinematic {
         let patch = scene.patch_at(bodies, pair, MARGIN);
-        if let Some(c) = patch.deepest()
+        if let Some((c, feat)) = patch.deepest_feature()
             && c.gap <= MARGIN
         {
-            seen.record(pair, c, false)?;
+            let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
+            seen.record(pair, c, feat, false, vn, vt)?;
             let [a, b] = bodies
                 .get_disjoint_mut([i, j])
                 .expect("distinct validated body indices");
@@ -3081,11 +3137,20 @@ pub(super) fn step_substep(
                     if !c.any_touched() {
                         continue;
                     }
-                    if let Some(contact) = c.deepest_touched(&rows.moving) {
+                    if let Some((contact, feature, closing_speed, tangent_speed)) =
+                        c.deepest_touched_detail(&rows.moving)
+                    {
                         // SAFETY: Each touch belongs exclusively to this island.
                         unsafe {
-                            *results_ptr.add(t_idx as usize) =
-                                Some((c.global_pair, contact, c.total_event_impulse()));
+                            *results_ptr.add(t_idx as usize) = Some(TouchResult {
+                                pair: c.global_pair,
+                                contact,
+                                feature,
+                                impulse: c.total_event_impulse(),
+                                tangent_impulse: c.total_tangent_impulse(),
+                                closing_speed,
+                                tangent_speed,
+                            });
                         }
                     }
                     c.check_supports(&rows.moving, |body_g, sup_g, n| {
@@ -3157,10 +3222,11 @@ pub(super) fn step_substep(
                 continue;
             }
             let patch = scene.patch_at(bodies, pair, MARGIN);
-            if let Some(c) = patch.deepest()
+            if let Some((c, feat)) = patch.deepest_feature()
                 && c.gap <= MARGIN
             {
-                seen.record(pair, c, sensor)?;
+                let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], c);
+                seen.record(pair, c, feat, sensor, vn, vt)?;
                 if !sensor {
                     let [a, b] = bodies
                         .get_disjoint_mut([i, j])

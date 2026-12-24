@@ -627,16 +627,38 @@ impl FrameTraj {
 #[derive(Clone, Copy)]
 struct Observation {
     contact: Contact,
+    feature: geometry::Feature,
     sensor: bool,
     impulse: f64,
+    tangent_impulse: f64,
+    closing_speed: f64,
+    tangent_speed: f64,
 }
 
 impl Observation {
-    fn deepen(&mut self, contact: Contact) {
+    fn deepen(&mut self, contact: Contact, feature: geometry::Feature, closing_speed: f64, tangent_speed: f64) {
         if contact.gap < self.contact.gap {
             self.contact = contact;
+            self.feature = feature;
+        }
+        if closing_speed > self.closing_speed {
+            self.closing_speed = closing_speed;
+        }
+        if tangent_speed > self.tangent_speed {
+            self.tangent_speed = tangent_speed;
         }
     }
+}
+
+/// Helper computing pre-solve `(closing_speed, tangent_speed)` between two rigid bodies at `c`.
+pub(super) fn relative_contact_speeds(a: &Rigid, b: &Rigid, c: Contact) -> (f64, f64) {
+    let va = a.v + a.w.cross(c.p - a.p);
+    let vb = b.v + b.w.cross(c.p - b.p);
+    let rel = va - vb;
+    let vn = rel.dot(c.n);
+    let closing = (-vn).max(0.0);
+    let vt = (rel - c.n * vn).length();
+    (closing, vt)
 }
 
 /// The touching pairs of a tick in pair order.
@@ -656,17 +678,29 @@ struct Notes {
 }
 
 impl Observations {
-    fn record(&mut self, pair: Pair, contact: Contact, sensor: bool) -> Result<()> {
+    fn record(
+        &mut self,
+        pair: Pair,
+        contact: Contact,
+        feature: geometry::Feature,
+        sensor: bool,
+        closing_speed: f64,
+        tangent_speed: f64,
+    ) -> Result<()> {
         match self.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
-            Ok(k) => self.0[k].1.deepen(contact),
+            Ok(k) => self.0[k].1.deepen(contact, feature, closing_speed, tangent_speed),
             Err(k) => self.0.insert(
                 k,
                 (
                     pair,
                     Observation {
                         contact,
+                        feature,
                         sensor,
                         impulse: 0.,
+                        tangent_impulse: 0.,
+                        closing_speed,
+                        tangent_speed,
                     },
                 ),
             ),
@@ -686,6 +720,9 @@ impl Observations {
                 || !c.n.is_finite()
                 || !c.gap.is_finite()
                 || !obs.impulse.is_finite()
+                || !obs.tangent_impulse.is_finite()
+                || !obs.closing_speed.is_finite()
+                || !obs.tangent_speed.is_finite()
             {
                 return Err(format!("Nonfinite contact {}/{}", bodies[i].id, bodies[j].id));
             }
@@ -697,6 +734,8 @@ impl Observations {
     fn events(
         &self,
         bodies: &[Rigid],
+        terrain: &Terrain,
+        config: &PhysicsConfig,
         previous: Vec<ContactEvent>,
         mut notes: Option<&mut Notes>,
     ) -> Vec<ContactEvent> {
@@ -733,6 +772,9 @@ impl Observations {
                 phase: ContactPhase::End,
                 impulse: 0.,
                 penetration: 0.,
+                tangent_impulse: 0.,
+                closing_speed: 0.,
+                tangent_speed: 0.,
                 ..old
             }
         };
@@ -745,6 +787,27 @@ impl Observations {
                 events.push(ended(old, &mut notes));
             }
             let c = obs.contact;
+            let part_a = obs.feature.part_a().map(|p| p as u16);
+            let part_b = obs.feature.part().map(|p| p as u16);
+            let surface_a = query::body_surface(
+                bodies[i].body,
+                obs.feature.triangle_a(),
+                obs.feature.part_a(),
+            );
+            let surface_b = if j == end {
+                query::terrain_surface(
+                    terrain,
+                    config.terrain_surface.as_deref(),
+                    c.p,
+                    c.n,
+                )
+            } else {
+                query::body_surface(
+                    bodies[j].body,
+                    obs.feature.triangle(),
+                    obs.feature.part(),
+                )
+            };
             let mut event = ContactEvent {
                 a: String::new(),
                 b: String::new(),
@@ -754,6 +817,13 @@ impl Observations {
                 normal: vector(c.n),
                 penetration: snap((-c.gap).max(0.), 1048576.),
                 impulse: snap(obs.impulse, 1048576.),
+                tangent_impulse: snap(obs.tangent_impulse, 1048576.),
+                closing_speed: snap(obs.closing_speed, 1048576.),
+                tangent_speed: snap(obs.tangent_speed, 1048576.),
+                part_a,
+                part_b,
+                surface_a,
+                surface_b,
             };
             let old = previous.next_if(|e| e.a == a && e.b == b);
             if let Some(notes) = &mut notes {
@@ -1675,8 +1745,18 @@ pub(super) fn step(
     let list: Vec<u32> =
         shared.map_or_else(|| (0..entries.len() as u32).collect(), |p| p.bodies.clone());
     let joints: Vec<u32> = shared.map_or_else(
-        || (0..config.joints.len() as u32).collect(),
-        |p| p.joints.clone(),
+        || {
+            (0..config.joints.len() as u32)
+                .filter(|&j| config.joints[j as usize].enabled)
+                .collect()
+        },
+        |p| {
+            p.joints
+                .iter()
+                .copied()
+                .filter(|&j| config.joints[j as usize].enabled)
+                .collect()
+        },
     );
     let mut kept = KEPT.take();
     let mut bodies = recycle(std::mem::take(&mut kept.bodies));
@@ -1971,6 +2051,28 @@ pub(super) fn step(
         }
         joint_impulses.push(stored);
     }
+    let inv_h = 1.0 / scene.h;
+    let mut broken = Vec::new();
+    for (&joint_idx, impulse) in joints.iter().zip(&joint_impulses) {
+        let j = &config.joints[joint_idx as usize];
+        if j.break_force.is_none() && j.break_torque.is_none() {
+            continue;
+        }
+        let force = vec([impulse[0], impulse[1], impulse[2]]).length() * inv_h;
+        let torque = vec([impulse[3], impulse[4], impulse[5]]).length() * inv_h;
+        let over_force = j.break_force.is_some_and(|lim| force > f64::from(lim));
+        let over_torque = j.break_torque.is_some_and(|lim| torque > f64::from(lim));
+        if over_force || over_torque {
+            broken.push(JointBreakEvent {
+                id: j.id.clone(),
+                index: joint_idx as usize,
+                a: j.a.clone(),
+                b: j.b.clone(),
+                force: snap(force, 1048576.),
+                torque: snap(torque, 1048576.),
+            });
+        }
+    }
 
     let outputs = crate::parallel::par_try_map_indexed(
         &entries,
@@ -2017,7 +2119,7 @@ pub(super) fn step(
         Some(part) => part.take_events(&mut world.events),
         None => std::mem::take(&mut world.events),
     };
-    let events = seen.events(&bodies, previous, notes.as_mut());
+    let events = seen.events(&bodies, terrain, config, previous, notes.as_mut());
     let prev_manifolds = match shared {
         Some(part) => part.take_manifolds(&mut world.contact_impulses),
         None => std::mem::take(&mut world.contact_impulses),
@@ -2108,6 +2210,9 @@ pub(super) fn step(
     if let Some(part) = part {
         part.age = part.age.saturating_add(1);
         part.each_mut(&mut world.bodies, publish);
+        if world.joint_impulses.len() != world.config.joints.len() {
+            world.joint_impulses.resize(world.config.joints.len(), [0.; 6]);
+        }
         for (joint, impulse) in joints.into_iter().zip(joint_impulses) {
             world.joint_impulses[joint as usize] = impulse;
         }
@@ -2126,7 +2231,15 @@ pub(super) fn step(
         world.bodies.values_mut().for_each(publish);
         world.events = events;
         world.contact_impulses = contact_impulses;
-        world.joint_impulses = joint_impulses;
+        if world.config.joints.is_empty() {
+            world.joint_impulses.clear();
+        } else {
+            world.joint_impulses.resize(world.config.joints.len(), [0.; 6]);
+            world.joint_impulses.fill([0.; 6]);
+            for (joint, impulse) in joints.into_iter().zip(joint_impulses) {
+                world.joint_impulses[joint as usize] = impulse;
+            }
+        }
         if let Some(found) = &mut found {
             if let Some(notes) = notes {
                 found.own(notes.owners);
@@ -2155,6 +2268,23 @@ pub(super) fn step(
                 if now_still {
                     let resting = geometry::Collider::from_entry(entry).bounds().grow(spec);
                     cache.update_mobile(i, resting, V::ZERO);
+                }
+            }
+        }
+    }
+    world.broken_joints = broken;
+    if !world.broken_joints.is_empty() {
+        found = None;
+        for brk in &world.broken_joints {
+            world.config.joints[brk.index].enabled = false;
+            if let Some(slot) = world.joint_impulses.get_mut(brk.index) {
+                *slot = [0.; 6];
+            }
+            for id in [&brk.a, &brk.b] {
+                if let Some(entry) = world.bodies.get_mut(id) {
+                    entry.quiet = 0;
+                    entry.lift = None;
+                    entry.pose.sleeping = false;
                 }
             }
         }

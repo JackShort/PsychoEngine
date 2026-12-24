@@ -104,6 +104,28 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         }
     };
     use BodyAction::*;
+    if let CollisionFilter { layer, mask, group } = action {
+        if layer == Some(0) {
+            return Err("Collision layer must be nonzero".into());
+        }
+        let mut next = (*entry.body).clone();
+        if let Some(l) = layer {
+            next.layer = l;
+        }
+        if let Some(m) = mask {
+            next.mask = m;
+        }
+        if let Some(g) = group {
+            next.group = g;
+        }
+        if next != *entry.body {
+            entry.body = SharedBody::new(next)?;
+        }
+        entry.quiet = 0;
+        entry.lift = None;
+        entry.pose.sleeping = false;
+        return Ok(());
+    }
     match action {
         MassProperties(patch) => return mass::apply(entry,patch,plane),
         Velocity(v) => {
@@ -227,6 +249,7 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
             }
             pose.frame = frame;
         }
+        CollisionFilter { .. } => unreachable!(),
         Enabled(enabled) => {
             pose.enabled = enabled;
             pose.movement = None;

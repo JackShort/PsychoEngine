@@ -516,6 +516,13 @@ impl Groups {
             normal: [0.; 3],
             penetration: 0.,
             impulse: 0.,
+            tangent_impulse: 0.,
+            closing_speed: 0.,
+            tangent_speed: 0.,
+            part_a: None,
+            part_b: None,
+            surface_a: None,
+            surface_b: None,
         };
         self.events.iter().map(|&k| std::mem::replace(&mut all[k as usize], empty())).collect()
     }

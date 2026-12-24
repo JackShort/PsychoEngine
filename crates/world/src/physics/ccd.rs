@@ -11,7 +11,7 @@
 //!   local sensor occlusion (`hit.fraction <= local_fraction + 1e-10`), and
 //!   joint-coupled local rigid impact resolution.
 use super::contact_solver::ContactConstraint;
-use super::geometry::{self, Bounds, Cast, Contact, Patch, surface};
+use super::geometry::{self, Bounds, Cast, Patch, surface};
 use super::joint_solver::{JointState, JointWorkspace};
 use super::solver_types::{SLOP, SolverBody};
 use super::*;
@@ -269,7 +269,7 @@ struct IslandDone {
     members: Vec<MemberState>,
     member_swept: Vec<Bounds>,
     swept_bounds: Bounds,
-    observations: Vec<(Pair, Contact, bool, f64)>,
+    observations: Vec<(Pair, Observation)>,
     supports: Vec<(usize, usize, f64)>,
 }
 
@@ -443,7 +443,7 @@ fn solve_local_impact<'a>(
     local_members: &mut [Rigid<'a>],
     t_elapsed: f64,
     allow_escalate: bool,
-    local_observations: &mut Vec<(Pair, Contact, bool, f64)>,
+    local_observations: &mut Vec<(Pair, Observation)>,
     local_supports: &mut Vec<(usize, usize, f64)>,
 ) -> Result<Option<Pair>> {
     let terrain_idx = base_bodies.len() - 1;
@@ -537,16 +537,40 @@ fn solve_local_impact<'a>(
             lookup(j, island_id, body_island, island, local_members, &cache)
         };
         let patch = patch_pair(scene, a, b, is_terrain, MARGIN);
-        let Some(c) = patch.deepest() else {
+        let Some((c, feat)) = patch.deepest_feature() else {
             continue;
         };
         let sensor = a.body.sensor || b.body.sensor;
         if sensor {
-            local_observations.push((pair, c, true, 0.0));
+            let (vn, vt) = relative_contact_speeds(a, b, c);
+            local_observations.push((
+                pair,
+                Observation {
+                    contact: c,
+                    feature: feat,
+                    sensor: true,
+                    impulse: 0.0,
+                    tangent_impulse: 0.0,
+                    closing_speed: vn,
+                    tangent_speed: vt,
+                },
+            ));
             continue;
         }
         if !a.dynamic() && !b.dynamic() {
-            local_observations.push((pair, c, false, 0.0));
+            let (vn, vt) = relative_contact_speeds(a, b, c);
+            local_observations.push((
+                pair,
+                Observation {
+                    contact: c,
+                    feature: feat,
+                    sensor: false,
+                    impulse: 0.0,
+                    tangent_impulse: 0.0,
+                    closing_speed: vn,
+                    tangent_speed: vt,
+                },
+            ));
             continue;
         }
         let i_outside_dyn = body_island[i] != island_id && a.dynamic();
@@ -692,8 +716,21 @@ fn solve_local_impact<'a>(
         if !c.any_touched() {
             continue;
         }
-        if let Some(contact) = c.deepest_touched(&moving) {
-            local_observations.push((c.global_pair, contact, false, c.total_event_impulse()));
+        if let Some((contact, feature, closing_speed, tangent_speed)) =
+            c.deepest_touched_detail(&moving)
+        {
+            local_observations.push((
+                c.global_pair,
+                Observation {
+                    contact,
+                    feature,
+                    sensor: false,
+                    impulse: c.total_event_impulse(),
+                    tangent_impulse: c.total_tangent_impulse(),
+                    closing_speed,
+                    tangent_speed,
+                },
+            ));
         }
         c.check_supports(&moving, |body_g, sup_g, n| {
             let up = moving
@@ -729,7 +766,7 @@ fn advance_island(
         .map(|&m| base_bodies[m].clone())
         .collect();
     let mut member_swept: Vec<Option<Bounds>> = vec![None; island.members.len()];
-    let mut local_observations: Vec<(Pair, Contact, bool, f64)> = Vec::new();
+    let mut local_observations: Vec<(Pair, Observation)> = Vec::new();
     let mut local_supports: Vec<(usize, usize, f64)> = Vec::new();
 
     let mut t_elapsed = 0.0;
@@ -742,7 +779,19 @@ fn advance_island(
             local_fraction = island.init_fraction;
             for &(pair, hit, sensor) in &island.init_passthroughs {
                 if hit.fraction <= local_fraction + 1e-10 {
-                    local_observations.push((pair, hit.contact, sensor, 0.0));
+                    let (vn, vt) = relative_contact_speeds(&base_bodies[pair.0], &base_bodies[pair.1], hit.contact);
+                    local_observations.push((
+                        pair,
+                        Observation {
+                            contact: hit.contact,
+                            feature: hit.feature,
+                            sensor,
+                            impulse: 0.0,
+                            tangent_impulse: 0.0,
+                            closing_speed: vn,
+                            tangent_speed: vt,
+                        },
+                    ));
                 }
             }
         } else {
@@ -870,7 +919,19 @@ fn advance_island(
 
                 for (pair, hit, sensor) in local_passthroughs {
                     if hit.fraction <= local_fraction + 1e-10 {
-                        local_observations.push((pair, hit.contact, sensor, 0.0));
+                        let (vn, vt) = relative_contact_speeds(&base_bodies[pair.0], &base_bodies[pair.1], hit.contact);
+                        local_observations.push((
+                            pair,
+                            Observation {
+                                contact: hit.contact,
+                                feature: hit.feature,
+                                sensor,
+                                impulse: 0.0,
+                                tangent_impulse: 0.0,
+                                closing_speed: vn,
+                                tangent_speed: vt,
+                            },
+                        ));
                     }
                 }
             }
@@ -1068,7 +1129,8 @@ pub(super) fn travel_islands(
     // Fast exit: no solid CCD impacts anywhere in the scene.
     if solid_hits.is_empty() {
         for h in passthrough_hits {
-            seen.record(h.pair, h.cast.contact, h.sensor)?;
+            let (vn, vt) = relative_contact_speeds(&bodies[h.pair.0], &bodies[h.pair.1], h.cast.contact);
+            seen.record(h.pair, h.cast.contact, h.cast.feature, h.sensor, vn, vt)?;
         }
         return scene.drift_all(bodies, dt);
     }
@@ -1363,7 +1425,8 @@ pub(super) fn travel_islands(
     for h in passthrough_hits {
         let (i, j) = h.pair;
         if final_body_island[i] == u32::MAX && final_body_island[j] == u32::MAX {
-            seen.record(h.pair, h.cast.contact, h.sensor)?;
+            let (vn, vt) = relative_contact_speeds(&bodies[i], &bodies[j], h.cast.contact);
+            seen.record(h.pair, h.cast.contact, h.cast.feature, h.sensor, vn, vt)?;
         }
     }
 
@@ -1380,23 +1443,19 @@ pub(super) fn travel_islands(
             r.quiet = ms.quiet;
             r.up = ms.up;
         }
-        for (pair, contact, sensor, impulse) in done.observations {
+        for (pair, obs) in done.observations {
             match seen.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
                 Ok(k) => {
-                    seen.0[k].1.deepen(contact);
-                    seen.0[k].1.impulse += impulse;
+                    seen.0[k].1.deepen(
+                        obs.contact,
+                        obs.feature,
+                        obs.closing_speed,
+                        obs.tangent_speed,
+                    );
+                    seen.0[k].1.impulse += obs.impulse;
+                    seen.0[k].1.tangent_impulse += obs.tangent_impulse;
                 }
-                Err(k) => seen.0.insert(
-                    k,
-                    (
-                        pair,
-                        Observation {
-                            contact,
-                            sensor,
-                            impulse,
-                        },
-                    ),
-                ),
+                Err(k) => seen.0.insert(k, (pair, obs)),
             }
         }
         for (body_g, sup_g, y) in done.supports {

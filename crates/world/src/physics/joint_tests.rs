@@ -13,6 +13,7 @@ fn link(a: &str, b: &str, anchor_a: [f32; 3], anchor_b: [f32; 3], kind: JointKin
         anchor_b,
         kind,
         contacts: false,
+        ..Joint::default()
     }
 }
 fn world(gravity: [f32; 3], joints: Vec<Joint>) -> Physics {
@@ -705,4 +706,202 @@ fn more_than_4096_joints_validate_add_step_and_roundtrip() {
     let restored: Physics = serde_json::from_slice(&wire).unwrap();
     assert_eq!(restored.config().joints.len(), initial + 1);
     assert_eq!(restored, w);
+}
+
+#[test]
+fn runtime_joint_lifecycle_enable_anchors_and_remove() {
+    let mut w = world([0., -9.81, 0.], vec![]);
+    put(&mut w, "pin", solid(sphere(0.05)), [0., 3., 0.]);
+    put(&mut w, "bob", body(sphere(0.15)), [0., 2., 0.]);
+
+    // Dynamically create a named ball joint via gameplay edit API.
+    w.apply_joint_edit(
+        "tether",
+        &serde_json::json!({
+            "a": "bob",
+            "b": "pin",
+            "anchorA": [0., 1., 0.],
+            "anchorB": [0., 0., 0.],
+            "kind": { "type": "ball" }
+        }),
+    )
+    .unwrap();
+    assert_eq!(w.joint_index("tether"), Some(0));
+    run(&mut w, &void(), 30);
+    near(w.pose("bob").unwrap().translation[1], 2.0, 0.02);
+
+    // Shift anchorA closer so the bob rises toward the pin.
+    w.apply_joint_edit("tether", &serde_json::json!({ "anchorA": [0., 0.5, 0.] }))
+        .unwrap();
+    run(&mut w, &void(), 45);
+    near(w.pose("bob").unwrap().translation[1], 2.5, 0.03);
+
+    // Suspend the joint without removing it — bob falls freely under gravity.
+    w.apply_joint_edit("tether", &serde_json::json!({ "enabled": false }))
+        .unwrap();
+    assert!(!w.named_joints()["tether"].enabled);
+    let y_before = w.pose("bob").unwrap().translation[1];
+    let mut copy: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    run(&mut w, &void(), 25);
+    run(&mut copy, &void(), 25);
+    assert_eq!(w, copy);
+    assert!(w.pose("bob").unwrap().translation[1] < y_before - 0.5);
+
+    // Remove the joint via null.
+    w.apply_joint_edit("tether", &serde_json::Value::Null).unwrap();
+    assert_eq!(w.joint_index("tether"), None);
+    assert!(w.config().joints.is_empty());
+}
+
+#[test]
+fn breakable_joint_breaks_under_force_and_replays_deterministically() {
+    let mut hinge_joint = link("weight", "hook", [0., 0.5, 0.], [0.; 3], JointKind::Ball);
+    hinge_joint.id = Some("cord".into());
+    hinge_joint.break_force = Some(25.0);
+    let mut w = world([0., -9.81, 0.], vec![hinge_joint]);
+    put(&mut w, "hook", solid(sphere(0.05)), [0., 4., 0.]);
+    // 5 kg mass exerts ~49 N > 25 N break_force.
+    put(
+        &mut w,
+        "weight",
+        Body {
+            mass: 5.0,
+            ..body(sphere(0.15))
+        },
+        [0., 3.5, 0.],
+    );
+    let mut copy: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    let mut broke_at = None;
+    for t in 1..=30u32 {
+        w.step_at(&void(), 0., t).unwrap();
+        copy.step_at(&void(), 0., t).unwrap();
+        assert_eq!(w, copy);
+        if !w.broken_joints().is_empty() {
+            broke_at = Some((t, w.broken_joints().to_vec()));
+            // Checkpoint immediately on break tick and verify next tick clears it identically.
+            let mut restored: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+            assert_eq!(restored, w);
+            w.step_at(&void(), 0., t + 1).unwrap();
+            restored.step_at(&void(), 0., t + 1).unwrap();
+            assert_eq!(restored, w);
+            assert!(w.broken_joints().is_empty());
+            break;
+        }
+    }
+    let (_, events) = broke_at.expect("breakable joint should snap under 49 N load");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id.as_deref(), Some("cord"));
+    assert!(events[0].force > 25.0);
+    assert!(!w.config().joints[0].enabled);
+    // Weight now falls freely.
+    let y_now = w.pose("weight").unwrap().translation[1];
+    run(&mut w, &void(), 30);
+    assert!(w.pose("weight").unwrap().translation[1] < y_now - 0.8);
+}
+
+#[test]
+fn runtime_collision_filter_updates_group_and_replays() {
+    let mut w = world([0., -9.81, 0.], vec![]);
+    let floor = Body {
+        kind: BodyKind::Static,
+        ..body(cube(3., 0.1, 3.))
+    };
+    put(&mut w, "floor", floor, [0., -0.1, 0.]);
+    put(&mut w, "base", Body { group: 7, ..body(sphere(0.25)) }, [0., 0.25, 0.]);
+    put(&mut w, "drop", Body { group: 7, ..body(sphere(0.25)) }, [0., 1.0, 0.]);
+    // Same group -> passes right through base to the floor.
+    run(&mut w, &void(), 60);
+    near(w.pose("drop").unwrap().translation[1], 0.25, 0.01);
+
+    // Move drop back up and change its group so it collides with base.
+    w.apply(
+        "drop",
+        BodyAction::Teleport {
+            translation: [0., 1.0, 0.],
+            rotation: IDENTITY,
+        },
+    )
+    .unwrap();
+    w.apply("drop", BodyAction::Velocity([0.; 3])).unwrap();
+    w.apply(
+        "drop",
+        BodyAction::CollisionFilter {
+            layer: None,
+            mask: None,
+            group: Some(8),
+        },
+    )
+    .unwrap();
+    let mut copy: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    run(&mut w, &void(), 60);
+    run(&mut copy, &void(), 60);
+    assert_eq!(w, copy);
+    // Rests on top of base (~0.75 m) instead of falling to 0.25 m.
+    assert!(w.pose("drop").unwrap().translation[1] > 0.65);
+}
+
+#[test]
+fn rich_contact_events_report_compound_parts_surfaces_and_speeds() {
+    let mut w = world([0., -9.81, 0.], vec![]);
+    let floor = Body {
+        kind: BodyKind::Static,
+        friction: 0.9,
+        surface: Some("oil".into()),
+        ..body(cube(4., 0.1, 4.))
+    };
+    put(&mut w, "floor", floor, [0., -0.1, 0.]);
+
+    // Two stacked convex boxes in one compound body: part 0 (bottom, "steel") and part 1 (top, "wood").
+    let box_hull = |y0: f32, y1: f32| Shape::Convex {
+        vertices: vec![
+            [-0.15, y0, -0.15],
+            [0.15, y0, -0.15],
+            [0.15, y0, 0.15],
+            [-0.15, y0, 0.15],
+            [-0.15, y1, -0.15],
+            [0.15, y1, -0.15],
+            [0.15, y1, 0.15],
+            [-0.15, y1, 0.15],
+        ],
+        triangles: vec![
+            [0, 1, 2], [0, 2, 3],
+            [4, 6, 5], [4, 7, 6],
+            [0, 4, 5], [0, 5, 1],
+            [1, 5, 6], [1, 6, 2],
+            [2, 6, 7], [2, 7, 3],
+            [3, 7, 4], [3, 4, 0],
+        ],
+    };
+    let blade = Body {
+        shape: Shape::Compound {
+            parts: vec![box_hull(-0.2, 0.0), box_hull(0.0, 0.2)],
+        },
+        friction: 0.9,
+        surface: Some("default".into()),
+        part_surfaces: vec![Some("steel".into()), Some("wood".into())],
+        velocity: [4.0, -3.0, 0.0],
+        ..Default::default()
+    };
+    put(&mut w, "blade", blade, [0., 0.25, 0.]);
+
+    let mut hit = None;
+    for t in 1..=20u32 {
+        w.step_at(&void(), 0., t).unwrap();
+        if let Some(ev) = w.events().iter().find(|e| e.a == "blade" && e.b == "floor" && e.phase == ContactPhase::Begin) {
+            hit = Some(ev.clone());
+            // Verify checkpoint roundtrip preserves every rich contact field.
+            let wire = serde_json::to_vec(&w).unwrap();
+            let restored: Physics = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(restored, w);
+            break;
+        }
+    }
+    let ev = hit.expect("blade compound should strike floor");
+    assert_eq!(ev.part_a, Some(0));
+    assert_eq!(ev.surface_a.as_deref(), Some("steel"));
+    assert_eq!(ev.surface_b.as_deref(), Some("oil"));
+    assert!(ev.impulse > 0.5, "expected positive normal impulse, got {}", ev.impulse);
+    assert!(ev.tangent_impulse > 0.1, "expected positive tangential friction impulse, got {}", ev.tangent_impulse);
+    assert!(ev.closing_speed > 1.5, "expected positive closing speed, got {}", ev.closing_speed);
+    assert!(ev.tangent_speed > 1.5, "expected positive tangent speed, got {}", ev.tangent_speed);
 }

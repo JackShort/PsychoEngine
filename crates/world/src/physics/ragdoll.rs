@@ -841,6 +841,7 @@ impl Ragdoll {
                     anchor_b: local(qp, s.start - pp),
                     kind,
                     contacts: false,
+                    ..Joint::default()
                 });
                 joints[joints.len() - 1].validate()?;
             }

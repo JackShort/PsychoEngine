@@ -22,7 +22,7 @@ fn harbor() -> (Physics, Terrain) {
         let anchor = format!("{id}_anchor");
         put(&mut w, &anchor, solid(cube(0.1, 0.1, 0.1)), [x, -2.9, 0.]);
         put(&mut w, id, floats(sphere(0.25), 2.), [x, -2.7, 0.]);
-        let rope = Joint { id: Some(id.into()), a: id.into(), b: anchor, anchor_a: [0.; 3], anchor_b: [0.; 3], kind: JointKind::Rope { length }, contacts: false };
+        let rope = Joint { id: Some(id.into()), a: id.into(), b: anchor, anchor_a: [0.; 3], anchor_b: [0.; 3], kind: JointKind::Rope { length }, contacts: false, ..Joint::default() };
         w.add_joint(rope).unwrap();
     }
     (w, t)

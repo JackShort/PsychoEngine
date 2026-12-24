@@ -494,6 +494,7 @@ fn joint_world(kind: JointKind) -> Physics {
         anchor_b: [0.; 3],
         kind,
         contacts: false,
+        ..Joint::default()
     };
     let mut w = Physics::new(PhysicsConfig {
         joints: vec![joint],
@@ -1941,6 +1942,7 @@ fn motor_torque_budget_and_local_joint_anchors() {
         anchor_b: [0., 0.5, 0.],
         kind: JointKind::Ball,
         contacts: false,
+        ..Joint::default()
     };
     let mut w = Physics::new(PhysicsConfig {
         joints: vec![joint],

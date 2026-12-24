@@ -50,6 +50,8 @@ pub(super) struct ContactPoint {
     pub rb0: V,
     /// Deterministic warm-start feature key (`Feature::key(slot)`).
     pub feature: u64,
+    /// Structured compound-part and mesh-triangle metadata for rich contact events.
+    pub feature_info: geometry::Feature,
     /// Signed separation at `p0` (positive = separated, negative = penetrating).
     pub base_sep: f64,
     /// Accumulated non-negative substep normal impulse.
@@ -62,8 +64,12 @@ pub(super) struct ContactPoint {
     pub roll_impulse: [f64; 2],
     /// Sum of substep normal impulses across the tick for `ContactEvent.impulse`.
     pub accumulated_event_impulse: f64,
+    /// Sum of substep tangential friction impulse magnitudes across the tick.
+    pub accumulated_tangent_impulse: f64,
     /// Pre-solve closing speed `vn0` at tick start for post-relaxation restitution.
     pub initial_vn: f64,
+    /// Pre-solve tangential relative speed at tick start for rich contact events.
+    pub initial_vt: f64,
     /// Guards restitution so it fires at most once per impact.
     pub bounced: bool,
     /// True if `base_sep <= MARGIN` or the point reached `sep <= MARGIN` or
@@ -113,13 +119,16 @@ impl Default for ContactPoint {
             ra0: V::ZERO,
             rb0: V::ZERO,
             feature: 0,
+            feature_info: geometry::Feature::NONE,
             base_sep: 0.0,
             normal_impulse: 0.0,
             tangent_impulse: [0.0; 2],
             twist_impulse: 0.0,
             roll_impulse: [0.0; 2],
             accumulated_event_impulse: 0.0,
+            accumulated_tangent_impulse: 0.0,
             initial_vn: 0.0,
+            initial_vt: 0.0,
             bounced: false,
             touched: false,
             ra_n: V::ZERO,
@@ -355,17 +364,23 @@ impl ContactConstraint {
                 ra0,
                 rb0,
                 feature: feat.key(slot as u8),
+                feature_info: feat,
                 base_sep,
                 normal_impulse: 0.0,
                 tangent_impulse: [0.0; 2],
                 accumulated_event_impulse: 0.0,
+                accumulated_tangent_impulse: 0.0,
                 initial_vn: 0.0,
+                initial_vt: 0.0,
                 bounced: false,
                 touched: c.gap <= MARGIN,
                 ..ContactPoint::default()
             };
             cp.compute_jacobians(a, b, ra0, rb0, plane);
             cp.initial_vn = cp.normal_speed(a, b);
+            let vt0 = cp.t.dot(a.v - b.v) + cp.ra_t.dot(a.w) - cp.rb_t.dot(b.w);
+            let vt1 = cp.u.dot(a.v - b.v) + cp.ra_u.dot(a.w) - cp.rb_u.dot(b.w);
+            cp.initial_vt = (vt0 * vt0 + vt1 * vt1).sqrt();
             points[count] = cp;
             count += 1;
         }
@@ -1057,6 +1072,8 @@ impl ContactConstraint {
         for i in 0..self.count {
             let cp = &mut self.points[i];
             cp.accumulated_event_impulse += cp.normal_impulse;
+            let [t0, t1] = cp.tangent_impulse;
+            cp.accumulated_tangent_impulse += (t0 * t0 + t1 * t1).sqrt();
         }
     }
 
@@ -1065,6 +1082,14 @@ impl ContactConstraint {
         self.points[..self.count]
             .iter()
             .map(|cp| cp.accumulated_event_impulse)
+            .sum()
+    }
+
+    /// Total tangential friction impulse magnitude delivered across all substeps of this tick.
+    pub(super) fn total_tangent_impulse(&self) -> f64 {
+        self.points[..self.count]
+            .iter()
+            .map(|cp| cp.accumulated_tangent_impulse)
             .sum()
     }
 
@@ -1154,12 +1179,17 @@ impl ContactConstraint {
     }
 
     /// Deepest touched contact witness for `ContactEvent` observation reporting.
-    pub(super) fn deepest_touched(&self, bodies: &[SolverBody]) -> Option<geometry::Contact> {
+    /// Return the deepest touched contact along with its feature metadata and
+    /// pre-solve closing and tangential relative speeds.
+    pub(super) fn deepest_touched_detail(
+        &self,
+        bodies: &[SolverBody],
+    ) -> Option<(geometry::Contact, geometry::Feature, f64, f64)> {
         let a = &bodies[self.pair.0 as usize];
         let b = &bodies[self.pair.1 as usize];
         let a_orig = a.origin();
         let b_orig = b.origin();
-        let mut best: Option<geometry::Contact> = None;
+        let mut best: Option<(geometry::Contact, geometry::Feature, f64, f64)> = None;
         for cp in &self.points[..self.count] {
             if !cp.touched {
                 continue;
@@ -1168,17 +1198,27 @@ impl ContactConstraint {
             let rb = b.q * cp.local_rb;
             let sep_end = cp.base_sep + cp.n.dot((a.dp + ra - cp.ra0) - (b.dp + rb - cp.rb0));
             let gap = cp.base_sep.min(sep_end);
-            if best.is_none_or(|old| gap < old.gap) {
+            if best.is_none_or(|(old, ..)| gap < old.gap) {
                 let pa = a_orig + a.q * cp.local_a;
                 let pb = b_orig + b.q * cp.local_b;
-                best = Some(geometry::Contact {
-                    p: 0.5 * (pa + pb),
-                    n: cp.n,
-                    gap,
-                });
+                best = Some((
+                    geometry::Contact {
+                        p: 0.5 * (pa + pb),
+                        n: cp.n,
+                        gap,
+                    },
+                    cp.feature_info,
+                    (-cp.initial_vn).max(0.0),
+                    cp.initial_vt.max(0.0),
+                ));
             }
         }
         best
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn deepest_touched(&self, bodies: &[SolverBody]) -> Option<geometry::Contact> {
+        self.deepest_touched_detail(bodies).map(|(c, ..)| c)
     }
 
     /// Report support contacts where `cp.touched && vn <= 0.10`, invoking

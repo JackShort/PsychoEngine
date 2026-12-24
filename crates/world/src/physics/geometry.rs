@@ -334,6 +334,8 @@ impl Contact {
 /// Uses `u32::MAX` as sentinel so `Feature` stays 8 bytes and `Copy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Feature {
+    part_a: u32,
+    triangle_a: u32,
     part: u32,
     triangle: u32,
 }
@@ -344,9 +346,19 @@ impl Default for Feature {
 }
 impl Feature {
     pub const NONE: Self = Self {
+        part_a: u32::MAX,
+        triangle_a: u32::MAX,
         part: u32::MAX,
         triangle: u32::MAX,
     };
+    pub fn with_triangle_a(mut self, index: usize) -> Self {
+        self.triangle_a = index as u32;
+        self
+    }
+    pub fn with_part_a(mut self, index: usize) -> Self {
+        self.part_a = index as u32;
+        self
+    }
     pub fn with_triangle(mut self, index: usize) -> Self {
         self.triangle = index as u32;
         self
@@ -354,6 +366,12 @@ impl Feature {
     pub fn with_part(mut self, index: usize) -> Self {
         self.part = index as u32;
         self
+    }
+    pub fn triangle_a(self) -> Option<u32> {
+        (self.triangle_a != u32::MAX).then_some(self.triangle_a)
+    }
+    pub fn part_a(self) -> Option<u32> {
+        (self.part_a != u32::MAX).then_some(self.part_a)
     }
     pub fn triangle(self) -> Option<u32> {
         (self.triangle != u32::MAX).then_some(self.triangle)
@@ -1024,7 +1042,7 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
                     margin,
                     &mut patch,
                     true,
-                    Feature::NONE,
+                    Feature::NONE.with_triangle_a(index),
                 );
             });
         }

@@ -38,7 +38,9 @@ interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, for
 interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
 type BodyAction = {type:"massProperties",value:MassProperties} | {type:"velocity"|"angularVelocity"|"impulse"|"angularImpulse"|"force"|"torque", value:Vec3}
   | {type:"rotation", value:Quat} | {type:"teleport"|"kinematicTarget", value:{translation:Vec3,rotation:Quat}}
-  | {type:"moveAndSlide", value:CharacterMove} | {type:"frame", value:string|null} | {type:"enabled", value:boolean} | {type:"wake"}
+  | {type:"moveAndSlide", value:CharacterMove} | {type:"frame", value:string|null}
+  | {type:"collisionFilter", value:{layer?:number, mask?:number, group?:number}}
+  | {type:"enabled", value:boolean} | {type:"wake"}
   | {type:"impulseAt",value:{point:Vec3,impulse:Vec3}} | {type:"forceAt",value:{point:Vec3,force:Vec3}}
   | {type:"wheel",value:WheelAction}
 interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, frame?:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
@@ -350,12 +352,21 @@ interface ActorChange {
 }
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
 interface Message { name:string, source:string, target:string, sender:Handle|null, data:unknown, tick:number, sequence:number }
-interface Contact { a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean, point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number }
+interface Contact {
+  a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean,
+  point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number,
+  tangentImpulse?:number, closingSpeed?:number, tangentSpeed?:number,
+  partA?:number, partB?:number, surfaceA?:string, surfaceB?:string
+}
 /** A named physics joint at tick start. Angles are radians and lengths metres. */
-interface JointReading { separation:number, angle?:number, travel?:number, swing?:number, twist?:number }
+interface JointReading { separation:number, enabled?:boolean, angle?:number, travel?:number, swing?:number, twist?:number }
 interface JointSpring { stiffness?:number, damping?:number, rest?:number, maxForce?:number }
-/** Fields of the joint's kind to replace. null removes an optional field. The kind itself cannot change. */
+/** Deterministic record of a joint that exceeded its breakForce or breakTorque threshold on the prior tick. */
+interface JointBreakEvent { id?:string, index:number, a:string, b:string, force:number, torque:number }
+/** Fields to create, update, enable/disable, or break-configure a named joint. Pass null in changes.joints to remove. */
 interface JointChange {
+  a?:string, b?:string, anchorA?:Vec3, anchorB?:Vec3, kind?:Data, contacts?:boolean,
+  enabled?:boolean, breakForce?:number|null, breakTorque?:number|null,
   motorSpeed?:number, maxTorque?:number, maxForce?:number, limits?:[number,number]|null, spring?:JointSpring|null,
   swing?:number, twist?:[number,number]|null, target?:Quat|null, distance?:number, length?:number
 }
@@ -455,7 +466,7 @@ interface RenderTargetChange {
 }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
-  joints?:Record<string,JointReading>,
+  joints?:Record<string,JointReading>, jointBreaks?:JointBreakEvent[],
   params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
 }
@@ -524,13 +535,15 @@ interface RuntimeDecalSpec {
   id?:string, translation?:Vec3, rotation?:Quat, size:Vec3, color?:DecalColor,
   opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number, metallic?:number,
   normal?:number, emission?:number, texture?:string, emissive?:string,
-  attach?:string, ttlTicks?:number, fadeTicks?:number
+  attach?:string, bone?:string, targetOnly?:boolean, localSpace?:boolean,
+  ttlTicks?:number, fadeTicks?:number
 }
 interface RuntimeDecalPatch {
   translation?:Vec3, rotation?:Quat, size?:Vec3, color?:DecalColor,
   opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number|null, metallic?:number|null,
   normal?:number, emission?:number, texture?:string|null, emissive?:string|null,
-  attach?:string|null, ttlTicks?:number|null, fadeTicks?:number|null
+  attach?:string|null, bone?:string|null, targetOnly?:boolean, localSpace?:boolean,
+  ttlTicks?:number|null, fadeTicks?:number|null
 }
 interface DecalChanges {
   clear?:boolean, remove?:string[], spawn?:RuntimeDecalSpec[], set?:Record<string,RuntimeDecalPatch>
@@ -553,7 +566,7 @@ interface BendPatch {
 /** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 8 at once. */
 interface BendChanges { clear?:boolean, remove?:string[], set?:Record<string,BendPatch> }
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
+  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null,
   materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
   decals?:DecalChanges|null, bends?:BendChanges|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},

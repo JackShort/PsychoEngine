@@ -1109,6 +1109,7 @@ mod tests {
                             anchor_b: [0., 0.35, 0.],
                             kind,
                             contacts: false,
+                            ..Joint::default()
                         });
                         prev = id;
                     }

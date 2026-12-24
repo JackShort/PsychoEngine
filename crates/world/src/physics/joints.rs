@@ -70,11 +70,13 @@ pub(super) struct Cone {
 }
 
 /// Where a joint currently sits. Angles are radians and lengths metres.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JointReading {
     /// Distance between the two anchors.
     pub separation: f32,
+    #[serde(skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +85,19 @@ pub struct JointReading {
     pub swing: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub twist: Option<f32>,
+}
+
+impl Default for JointReading {
+    fn default() -> Self {
+        Self {
+            separation: 0.,
+            enabled: true,
+            angle: None,
+            travel: None,
+            swing: None,
+            twist: None,
+        }
+    }
 }
 
 impl Physics {
@@ -100,6 +115,7 @@ impl Physics {
             - qb * vec(joint.anchor_b);
         let mut reading = JointReading {
             separation: delta.length() as f32,
+            enabled: joint.enabled,
             ..Default::default()
         };
         match joint.kind {
@@ -170,6 +186,140 @@ impl Physics {
         self.rouse(index);
         Ok(index)
     }
+    /// Remove a joint by index, waking both endpoints and preserving remaining impulses.
+    pub fn remove_joint(&mut self, index: usize) -> Result<Joint> {
+        let old = self
+            .0
+            .config
+            .joints
+            .get(index)
+            .ok_or_else(|| format!("Unknown joint {index}"))?;
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!(
+                "joint {index}: immutable cell collision owned by {owner}"
+            ));
+        }
+        let removed = self.0.config.joints.remove(index);
+        if index < self.0.joint_impulses.len() {
+            self.0.joint_impulses.remove(index);
+        }
+        for id in [&removed.a, &removed.b] {
+            if let Some(entry) = self.0.bodies.get_mut(id) {
+                entry.quiet = 0;
+                entry.lift = None;
+                entry.pose.sleeping = false;
+            }
+        }
+        Ok(removed)
+    }
+    /// Remove a named joint by ID.
+    pub fn remove_joint_by_id(&mut self, id: &str) -> Result<Joint> {
+        let index = self
+            .joint_index(id)
+            .ok_or_else(|| format!("Unknown joint {id}"))?;
+        self.remove_joint(index)
+    }
+    /// Suspend or re-enable a joint without removing it or disabling its endpoints.
+    pub fn set_joint_enabled(&mut self, index: usize, enabled: bool) -> Result<()> {
+        let old = self
+            .0
+            .config
+            .joints
+            .get(index)
+            .ok_or_else(|| format!("Unknown joint {index}"))?;
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!(
+                "joint {index}: immutable cell collision owned by {owner}"
+            ));
+        }
+        if old.enabled == enabled {
+            return Ok(());
+        }
+        // Enabling/disabling changes group connectivity and contact exclusions.
+        self.0.config.joints[index].enabled = enabled;
+        if let Some(stored) = self.0.joint_impulses.get_mut(index) {
+            *stored = [0.; 6];
+        }
+        self.rouse(index);
+        Ok(())
+    }
+    /// Update a joint's local attachment anchors on bodies A and B.
+    pub fn set_joint_anchors(
+        &mut self,
+        index: usize,
+        anchor_a: [f32; 3],
+        anchor_b: [f32; 3],
+    ) -> Result<()> {
+        let old = self
+            .0
+            .config
+            .joints
+            .get(index)
+            .ok_or_else(|| format!("Unknown joint {index}"))?;
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!(
+                "joint {index}: immutable cell collision owned by {owner}"
+            ));
+        }
+        let mut config = PhysicsConfig {
+            joints: vec![Joint {
+                anchor_a,
+                anchor_b,
+                ..old.clone()
+            }],
+            ..Default::default()
+        };
+        self.check_joint(&config.joints[0])?;
+        checkpoint::config(&mut config);
+        let next = config.joints.remove(0);
+        if self.0.config.joints[index] == next {
+            return Ok(());
+        }
+        let state = self.0.touch_joint(index);
+        state.config.joints[index] = next;
+        if let Some(stored) = state.joint_impulses.get_mut(index) {
+            *stored = [0.; 6];
+        }
+        self.rouse(index);
+        Ok(())
+    }
+    /// Update optional break force (N) and break torque (N·m) thresholds on a joint.
+    pub fn set_joint_break(
+        &mut self,
+        index: usize,
+        break_force: Option<f32>,
+        break_torque: Option<f32>,
+    ) -> Result<()> {
+        let old = self
+            .0
+            .config
+            .joints
+            .get(index)
+            .ok_or_else(|| format!("Unknown joint {index}"))?;
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!(
+                "joint {index}: immutable cell collision owned by {owner}"
+            ));
+        }
+        let mut config = PhysicsConfig {
+            joints: vec![Joint {
+                break_force,
+                break_torque,
+                ..old.clone()
+            }],
+            ..Default::default()
+        };
+        self.check_joint(&config.joints[0])?;
+        checkpoint::config(&mut config);
+        let next = config.joints.remove(0);
+        if self.0.config.joints[index] == next {
+            return Ok(());
+        }
+        let state = self.0.touch_joint(index);
+        state.config.joints[index] = next;
+        self.rouse(index);
+        Ok(())
+    }
     /// Replace a joint's kind while keeping its bodies and anchors: a motor
     /// speed, limits, a spring or its target. The remembered load survives
     /// unless the kind itself changes.
@@ -207,23 +357,134 @@ impl Physics {
         checkpoint::config(&mut config);
         Ok(config.joints.remove(0))
     }
-    /// Merge fields into a named joint's kind, as gameplay scripts do:
-    /// `{"motorSpeed": 2}` or `{"spring": {"stiffness": 40, "damping": 4}}`.
+    /// Apply a gameplay joint command for named joint `id`:
+    /// - `null` removes the named joint.
+    /// - An object with `a` and `b` when `id` does not exist creates a new named joint.
+    /// - Otherwise tunes an existing joint's properties (`enabled`, `anchorA`, `anchorB`,
+    ///   `contacts`, `breakForce`, `breakTorque`, `kind`) and/or merges fields into its `kind`.
+    pub fn apply_joint_edit(&mut self, id: &str, edit: &serde_json::Value) -> Result<()> {
+        if edit.is_null() {
+            self.remove_joint_by_id(id)?;
+            return Ok(());
+        }
+        if self.joint_index(id).is_none()
+            && let Some(obj) = edit.as_object()
+            && obj.contains_key("a")
+            && obj.contains_key("b")
+        {
+            let mut spec = obj.clone();
+            if let Some(existing) = spec.get("id")
+                && existing.as_str() != Some(id)
+            {
+                return Err(format!("Joint spec id does not match key {id}"));
+            }
+            spec.insert("id".into(), serde_json::Value::String(id.into()));
+            let joint: Joint =
+                serde_json::from_value(serde_json::Value::Object(spec)).map_err(|e| e.to_string())?;
+            self.add_joint(joint)?;
+            return Ok(());
+        }
+        self.tune(id, edit)
+    }
+    /// Merge fields into a named joint's properties or `kind`, as gameplay scripts do:
+    /// `{"motorSpeed": 2}`, `{"spring": {"stiffness": 40, "damping": 4}}`,
+    /// or `{"enabled": false, "anchorA": [0, 0.2, 0], "breakForce": 800}`.
     pub fn tune(&mut self, id: &str, patch: &serde_json::Value) -> Result<()> {
         let index = self.joint_index(id).ok_or_else(|| format!("Unknown joint {id}"))?;
-        let mut kind = serde_json::to_value(&self.0.config.joints[index].kind).map_err(|e| e.to_string())?;
-        let (Some(fields), Some(edits)) = (kind.as_object_mut(), patch.as_object()) else {
-            return Err("A joint change is an object of kind fields".into());
+        let old = self.0.config.joints[index].clone();
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!("joint {index}: immutable cell collision owned by {owner}"));
+        }
+        let Some(edits) = patch.as_object() else {
+            return Err("A joint change is an object of joint or kind fields".into());
         };
+        let mut next = old.clone();
+        let mut explicit_kind: Option<JointKind> = None;
+        let mut kind_edits = serde_json::Map::new();
         for (key, value) in edits {
-            if value.is_null() {
-                fields.remove(key);
-            } else {
-                fields.insert(key.clone(), value.clone());
+            match key.as_str() {
+                "enabled" => {
+                    next.enabled = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                }
+                "contacts" => {
+                    next.contacts = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                }
+                "anchorA" => {
+                    next.anchor_a = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                }
+                "anchorB" => {
+                    next.anchor_b = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                }
+                "breakForce" => {
+                    next.break_force = if value.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?)
+                    };
+                }
+                "breakTorque" => {
+                    next.break_torque = if value.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?)
+                    };
+                }
+                "kind" => {
+                    explicit_kind = Some(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?);
+                }
+                _ => {
+                    kind_edits.insert(key.clone(), value.clone());
+                }
             }
         }
-        let kind = serde_json::from_value(kind).map_err(|e| e.to_string())?;
-        self.retune(index, kind)
+        if explicit_kind.is_some() && !kind_edits.is_empty() {
+            return Err("Specify either `kind` or individual kind fields, not both".into());
+        }
+        if let Some(kind) = explicit_kind {
+            next.kind = kind;
+        } else if !kind_edits.is_empty() {
+            let mut kind = serde_json::to_value(&next.kind).map_err(|e| e.to_string())?;
+            let fields = kind
+                .as_object_mut()
+                .ok_or("A joint change is an object of kind fields")?;
+            for (key, value) in kind_edits {
+                if value.is_null() {
+                    fields.remove(&key);
+                } else {
+                    fields.insert(key, value);
+                }
+            }
+            next.kind = serde_json::from_value(kind).map_err(|e| e.to_string())?;
+        }
+        let mut config = PhysicsConfig {
+            joints: vec![next],
+            ..Default::default()
+        };
+        self.check_joint(&config.joints[0])?;
+        checkpoint::config(&mut config);
+        let next = config.joints.remove(0);
+        if self.0.config.joints[index] == next {
+            return Ok(());
+        }
+        let connectivity_changed = old.enabled != next.enabled || old.contacts != next.contacts;
+        let reset_impulse = std::mem::discriminant(&old.kind) != std::mem::discriminant(&next.kind)
+            || old.anchor_a != next.anchor_a
+            || old.anchor_b != next.anchor_b
+            || old.enabled != next.enabled;
+        if connectivity_changed {
+            self.0.config.joints[index] = next;
+            if reset_impulse && let Some(stored) = self.0.joint_impulses.get_mut(index) {
+                *stored = [0.; 6];
+            }
+        } else {
+            let state = self.0.touch_joint(index);
+            state.config.joints[index] = next;
+            if reset_impulse && let Some(stored) = state.joint_impulses.get_mut(index) {
+                *stored = [0.; 6];
+            }
+        }
+        self.rouse(index);
+        Ok(())
     }
 }
 

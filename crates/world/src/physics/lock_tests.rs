@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 fn link(a: &str, b: &str, anchor_a: [f32; 3], anchor_b: [f32; 3], kind: JointKind) -> Joint {
-    Joint { id: Some(format!("{a}-{b}")), a: a.into(), b: b.into(), anchor_a, anchor_b, kind, contacts: false }
+    Joint { id: Some(format!("{a}-{b}")), a: a.into(), b: b.into(), anchor_a, anchor_b, kind, contacts: false, ..Joint::default() }
 }
 
 fn locks(actors: &[&str]) -> crate::Locks {

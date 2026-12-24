@@ -116,6 +116,7 @@ fn net(n: usize) -> Physics {
         anchor_b: [0.; 3],
         kind: JointKind::Rope { length },
         contacts: false,
+        ..Joint::default()
     };
     let mut ropes = vec![];
     for x in 0..side {
@@ -254,6 +255,7 @@ fn chains(n: usize) -> Physics {
                 anchor_b: if l == 0 { [0.; 3] } else { [0., -0.15, 0.] },
                 kind: JointKind::Ball,
                 contacts: false,
+                ..Joint::default()
             });
         }
     }
@@ -292,6 +294,7 @@ fn machines(n: usize) -> Physics {
             anchor_b,
             kind,
             contacts: false,
+            ..Joint::default()
         };
         let drive = if u % 2 == 0 { 0.8 } else { -0.8 };
         joints.push(joint("slide", "base", [0.; 3], [0., 0.3, 0.], JointKind::Slider {

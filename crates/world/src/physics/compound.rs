@@ -63,6 +63,7 @@ pub(super) fn vertical(c: Collider, bounds: Bounds, mut visit: impl FnMut(V, V))
 
 pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
     let mut patch = Patch::default();
+    let source_compound = matches!(a.shape, Shape::Compound { .. });
     let target_compound = matches!(b.shape, Shape::Compound { .. });
     let right = b.members().map(|v| (v, v.bounds())).collect::<Vec<_>>();
     let mut interior = None;
@@ -74,11 +75,14 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
             }
             let sub = super::contacts(x, y, margin);
             for (&c, &base) in sub.contacts().iter().zip(sub.features()) {
-                let feature = if target_compound {
+                let mut feature = if target_compound {
                     base.with_part(j)
                 } else {
                     base
                 };
+                if source_compound {
+                    feature = feature.with_part_a(i);
+                }
                 if a.exposes(i, c.flipped()) && b.exposes(j, c) {
                     patch.add_feature(c, feature)
                 } else if c.gap <= EPS

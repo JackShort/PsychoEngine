@@ -1312,6 +1312,8 @@ impl Arcade{
         frame["actors"]=Value::Object(actors);
         let joints=self.physics.named_joints();
         if !joints.is_empty(){frame["joints"]=json!(joints)}
+        let broken=self.physics.broken_joints();
+        if !broken.is_empty(){frame["jointBreaks"]=json!(broken)}
         if !self.sounds.is_empty(){frame["soundCursors"]=self.sounds.snapshot()}
         let bank=stage.sound_bank.as_ref().map_err(Clone::clone)?;
         if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
@@ -2125,7 +2127,7 @@ impl State{
         }
         game.propagate_transforms(stage,&snapped)?;
         if !locks.has("physics"){
-            for(id,edit)in std::mem::take(&mut changes.joints){game.physics.tune(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
+            for(id,edit)in std::mem::take(&mut changes.joints){game.physics.apply_joint_edit(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
             if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(stage,tick,&locks)?;}
         }
         temp.measure(3);
@@ -2155,6 +2157,9 @@ impl State{
                     (false,ContactPhase::Begin)=>"contact.begin",(false,_)=>"contact.end",
                 };
                 step.events.push(Event::new(tick,kind,&json!([&c.a,&c.b]).to_string()))
+            }
+            for brk in game.physics.broken_joints(){
+                step.events.push(Event::new(tick,"joint.break",&json!(brk).to_string()));
             }
         }
         temp.mark(crate::sdk::Cut::Physics);
@@ -2825,6 +2830,9 @@ mod tests{
         "{decals:{spawn:[{size:[0,1,1]}]}}",
         "{decals:{spawn:[{size:[1,1,1],shape:'star'}]}}",
         "{decals:{spawn:[{size:[1,1,1],attach:'nobody'}]}}",
+        "{decals:{spawn:[{size:[1,1,1],bone:'Chest'}]}}",
+        "{decals:{spawn:[{size:[1,1,1],targetOnly:true}]}}",
+        "{decals:{spawn:[{size:[1,1,1],localSpace:true}]}}",
         "{decals:{spawn:[{size:[1,1,1],ttlTicks:0}]}}",
         "{decals:{set:{missing:{opacity:0.5}}}}",
         "{decals:{spawn:Array.from({length:4097},()=>({size:[1,1,1]}))}}",
@@ -2834,6 +2842,69 @@ mod tests{
         assert!(t.step().is_err(),"expected error for {bad}");
         assert_eq!(t.state.digest(),d);
     }
+
+    // Bone-attached, targetOnly, and localSpace runtime decals round-trip and replay bit-for-bit.
+    let mut skinned=start(r##"return {step(f){
+        if(f.tick===1)return {decals:{spawn:[
+            {id:"char",translation:[0,0.1,0],size:[0.4,0.2,0.4],color:"#220808",attach:"mover",bone:"Chest",targetOnly:true,localSpace:true}
+        ]}}
+        if(f.tick===2)return {decals:{set:{char:{bone:null,localSpace:false}}}}
+        return {}
+    }}"##);
+    skinned.step().unwrap();
+    let ch=&skinned.state.play.as_ref().unwrap().decals.items["char"];
+    assert_eq!(ch.bone.as_deref(),Some("Chest"));
+    assert!(ch.target_only && ch.local_space);
+    let snap=skinned.recording();
+    skinned.step().unwrap();
+    let ch2=&skinned.state.play.as_ref().unwrap().decals.items["char"];
+    assert!(ch2.bone.is_none() && ch2.target_only && !ch2.local_space);
+    let dig=skinned.state.digest();
+    skinned.restore(&snap).unwrap();skinned.step().unwrap();
+    assert_eq!(skinned.state.digest(),dig);
+ }
+ #[test]fn scripted_runtime_joints_break_events_and_collision_filter_replay(){
+    let mut p=crate::fixtures::example();
+    p.scene.entities.push(crate::Entity{
+        id:"pin".into(),name:"Pin".into(),tags:vec![],parent:None,
+        components:crate::Components{
+            transform:crate::Transform{translation:[0.,4.,0.],..Default::default()},
+            body:Some(crate::Body{kind:crate::BodyKind::Static,shape:crate::Shape::Sphere{radius:0.05},..Default::default()}),
+            ..Default::default()
+        }
+    });
+    p.scene.entities.push(crate::Entity{
+        id:"bob".into(),name:"Bob".into(),tags:vec![],parent:None,
+        components:crate::Components{
+            transform:crate::Transform{translation:[0.,3.5,0.],..Default::default()},
+            body:Some(crate::Body{kind:crate::BodyKind::Dynamic,mass:5.,shape:crate::Shape::Sphere{radius:0.15},..Default::default()}),
+            ..Default::default()
+        }
+    });
+    p.game.rules="game".into();
+    p.kits.clear();p.game.requirements.clear();
+    let src=r#"return {step(f){
+        const s={...(f.state||{})}
+        if(f.jointBreaks&&f.jointBreaks.length){s.broke=(s.broke||0)+f.jointBreaks.length}
+        if(f.tick===1){
+            return {
+                state:s,
+                joints:{cord:{a:"bob",b:"pin",anchorA:[0,0.5,0],anchorB:[0,0,0],breakForce:25,kind:{type:"ball"}}},
+                actors:{bob:{actions:[{type:"collisionFilter",value:{group:9}}]}}
+            }
+        }
+        return {state:s}
+    }}"#;
+    p.scripts.insert("game".into(),src.into());
+    p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,-9.81,0]}})).unwrap());
+    let mut r=Run::new(&p,&cook_rules(src).unwrap(),1,0).unwrap();
+    r.advance(20).unwrap();
+    assert!(r.events.iter().any(|e|e.kind=="joint.break"),"expected joint.break event in run.events");
+    assert_eq!(r.state.play.as_ref().unwrap().state["broke"],json!(1));
+    assert_eq!(r.state.play.as_ref().unwrap().physics.body("bob").unwrap().group,9);
+    let dig=r.state.digest();
+    r.seek(0).unwrap();r.advance(20).unwrap();
+    assert_eq!(r.state.digest(),dig);
  }
  #[test]fn render_targets_runtime_interpolation_refresh_and_replay(){
     let src=r#"return {step(f){

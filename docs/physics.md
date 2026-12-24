@@ -133,11 +133,12 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 | `moveAndSlide` | Character request below | Sweep a solid kinematic body through the scene |
 | `wheel` | Suspension request below | Apply one wheel’s forces to a solid dynamic chassis |
 | `enabled` | Boolean | Disable or re-enable the body. Disabling clears pending drives and forces. |
+| `collisionFilter` | `{"layer":2,"mask":7,"group":4}` (all optional) | Update collision layer (nonzero), mask, and/or non-colliding group at runtime. |
 | `wake` | Omit `value` | Clear the sleep timer |
 
 `play.actors` exposes the authoritative position, rotation, velocities, `enabled`, `sleeping`, `grounded` and `support`. Static bodies participate in contacts and queries but default to exclusion from the gameplay input map. Set `Driver.receive` to true to read one every tick.
 
-`play.inspect.contacts` and the next script frame’s `contacts` contain one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`. Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick.
+`play.inspect.contacts` and the next script frame’s `contacts` contain one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
 
@@ -229,7 +230,12 @@ Limits are one-sided stops. A body reaches a stop without bouncing, and a motor 
 
 Jointed bodies sleep as a group once all are quiet, provided the group contains a supported or immovable body. A moving kinematic partner or a retuned joint wakes them. Jointed bodies sleep on a slightly looser test than free ones: a limb also counts as quiet when its spin moves no point on it faster than 2.5 cm/s. A jointed body inside the contact skin is allowed to close the remaining gap, so limbs settle onto a surface instead of hovering at the skin's edge. Worlds without joints step exactly as before.
 
-The gameplay frame lists named joints under `joints`. Each has `separation`, the distance between its two anchors, and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to retune them. A change merges fields into the joint's kind and `null` removes an optional field.
+The gameplay frame lists named joints under `joints`. Each has `separation`, the distance between its two anchors, optional `enabled` (when `false`), and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to create, retune, suspend, or remove named joints at runtime:
+
+- Setting `joints.<id>` to an existing joint patch merges `kind` fields (`motorSpeed`, `limits`, `spring`, `target`, etc.) and optional joint-level fields (`enabled`, `anchorA`, `anchorB`, `contacts`, `breakForce`, `breakTorque`, or full `kind`). Setting an optional field to `null` clears it.
+- Setting `joints.<id>` to an object containing `a` and `b` when `<id>` does not exist creates a new named joint dynamically.
+- Setting `joints.<id>` to `null` removes that named joint.
+- Setting `breakForce` (N) and/or `breakTorque` (N·m) on a joint automatically disables the joint (`enabled: false`) when solved constraint force or torque exceeds the limit, waking both endpoints, delivering `f.jointBreaks` (`[{id, index, a, b, force, torque}]`) on the next frame, and emitting a deterministic `joint.break` event in `run.events`.
 
 ```js
 function step(f) {
@@ -242,7 +248,7 @@ function step(f) {
 }
 ```
 
-Components use `c.joint(id)` to read and `c.tuneJoint(id, change)` to write. A write needs Body write permission and one component may write a joint per tick. A tick accepts 256 joint changes. `Physics::add_joint`, `retune`, `tune`, `joint_reading` and `named_joints` are the Rust equivalents.
+Components use `c.joint(id)` to read and `c.tuneJoint(id, change)`, `c.addJoint(id, spec)`, and `c.removeJoint(id)` to mutate joints. A write needs Body write permission and one component may write a joint per tick. A tick accepts 256 joint changes. `Physics::add_joint`, `remove_joint`, `remove_joint_by_id`, `set_joint_enabled`, `set_joint_anchors`, `set_joint_break`, `retune`, `tune`, `apply_joint_edit`, `joint_reading`, `named_joints` and `broken_joints` are the Rust equivalents.
 
 ## Ragdolls
 

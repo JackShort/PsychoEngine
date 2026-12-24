@@ -95,6 +95,9 @@ impl State {
     /// Take a tick in which nothing happens, if this is one. Returns the
     /// bodies and pairs that a full tick would have visited.
     pub(super) fn skip(&mut self, terrain: &Terrain, water_y: f32, water_tick: Option<u32>) -> Option<usize> {
+        if !self.data.broken_joints.is_empty() {
+            return None;
+        }
         if !self.resume(terrain, water_y, water_tick.is_some()) {
             return None;
         }
@@ -160,10 +163,28 @@ impl Entry {
 impl ContactEvent {
     /// Whether the next event of the same pair says the same.
     pub(super) fn stays(&self, next: &Self) -> bool {
-        (self.phase, self.sensor) == (next.phase, next.sensor)
+        (self.phase, self.sensor, self.part_a, self.part_b)
+            == (next.phase, next.sensor, next.part_a, next.part_b)
+            && self.surface_a == next.surface_a
+            && self.surface_b == next.surface_b
             && same(self.point, next.point)
             && same(self.normal, next.normal)
-            && same([self.penetration, self.impulse], [next.penetration, next.impulse])
+            && same(
+                [
+                    self.penetration,
+                    self.impulse,
+                    self.tangent_impulse,
+                    self.closing_speed,
+                    self.tangent_speed,
+                ],
+                [
+                    next.penetration,
+                    next.impulse,
+                    next.tangent_impulse,
+                    next.closing_speed,
+                    next.tangent_speed,
+                ],
+            )
     }
 }
 

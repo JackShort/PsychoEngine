@@ -1624,6 +1624,7 @@ mod tests {
             anchor_b,
             kind,
             contacts: false,
+            ..Joint::default()
         }
     }
 

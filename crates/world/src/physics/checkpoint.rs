@@ -59,6 +59,8 @@ pub(super) fn config(c: &mut PhysicsConfig) {
     for j in &mut c.joints {
         j.anchor_a = j.anchor_a.map(zero);
         j.anchor_b = j.anchor_b.map(zero);
+        j.break_force = j.break_force.map(zero);
+        j.break_torque = j.break_torque.map(zero);
         let soft = |s: &mut Option<Spring>| {
             if let Some(s) = s {
                 for x in [&mut s.stiffness, &mut s.damping, &mut s.rest, &mut s.max_force] {
@@ -236,6 +238,13 @@ impl TryFrom<Snapshot> for Physics {
             e.point = e.point.map(zero);
             e.impulse = zero(e.impulse);
             e.penetration = zero(e.penetration);
+            e.tangent_impulse = zero(e.tangent_impulse);
+            e.closing_speed = zero(e.closing_speed);
+            e.tangent_speed = zero(e.tangent_speed);
+        }
+        for b in &mut data.broken_joints {
+            b.force = zero(b.force);
+            b.torque = zero(b.torque);
         }
         let p = Self(data.into());
         p.validate()?;
@@ -377,15 +386,36 @@ impl Physics {
                 || (e.b != GROUND_ID && e.a >= e.b)
                 || e.sensor != sensor
                 || (e.sensor && e.impulse != 0.)
-                || (e.phase == ContactPhase::End && (e.impulse != 0. || e.penetration != 0.))
+                || (e.phase == ContactPhase::End
+                    && (e.impulse != 0.
+                        || e.penetration != 0.
+                        || e.tangent_impulse != 0.
+                        || e.closing_speed != 0.
+                        || e.tangent_speed != 0.))
                 || !bounded(e.point, 2. * MAX_POSITION)
                 || !(0.999..=1.001).contains(&vec(e.normal).length_squared())
                 || !(0.0..=f32::MAX).contains(&e.impulse)
                 || !(0.0..=f32::MAX).contains(&e.penetration)
+                || !(0.0..=f32::MAX).contains(&e.tangent_impulse)
+                || !(0.0..=f32::MAX).contains(&e.closing_speed)
+                || !(0.0..=f32::MAX).contains(&e.tangent_speed)
+                || e.surface_a.as_deref().is_some_and(|s| !valid_surface(s))
+                || e.surface_b.as_deref().is_some_and(|s| !valid_surface(s))
             {
                 return Err("Invalid contact state".into());
             }
             previous = Some(key);
+        }
+        for brk in &self.0.broken_joints {
+            if brk.index >= self.0.config.joints.len()
+                || brk.id.as_deref().is_some_and(|id| !valid_id(id))
+                || !valid_id(&brk.a)
+                || !valid_id(&brk.b)
+                || !(0.0..=f32::MAX).contains(&brk.force)
+                || !(0.0..=f32::MAX).contains(&brk.torque)
+            {
+                return Err("Invalid broken joint event".into());
+            }
         }
         let mut prev_impulse = None;
         for m in &self.0.contact_impulses {

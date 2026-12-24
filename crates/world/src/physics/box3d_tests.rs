@@ -128,6 +128,7 @@ fn heavy_chain(links: usize) -> Physics {
             },
             kind: JointKind::Ball,
             contacts: false,
+            ..Joint::default()
         });
     }
     let mut w = Physics::new(PhysicsConfig {
@@ -1392,6 +1393,7 @@ fn jointed_ccd_sub_island_respects_joints_and_slow_ccd_stays_clean() {
             anchor_b: [0.0, -0.5, 0.0],
             kind: JointKind::Ball,
             contacts: false,
+            ..Joint::default()
         }],
         ..Default::default()
     })
@@ -1976,6 +1978,7 @@ fn sleeping_body_wakes_when_static_floor_disabled_or_removed() {
                     spring: None,
                 },
                 contacts: false,
+                ..Joint::default()
             }],
             ..Default::default()
         })
@@ -2136,6 +2139,7 @@ fn partial_awake_sprung_joint_mechanisms_match_checkpoint_bit_for_bit() {
                     spring: None,
                 },
                 contacts: false,
+                ..Joint::default()
             });
             joints.push(Joint {
                 id: None,
@@ -2157,6 +2161,7 @@ fn partial_awake_sprung_joint_mechanisms_match_checkpoint_bit_for_bit() {
                     }),
                 },
                 contacts: false,
+                ..Joint::default()
             });
         }
         let mut w = Physics::new(PhysicsConfig {
