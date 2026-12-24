@@ -40,7 +40,7 @@ fn box_mesh(h: Vec3) -> (Vec<[f32; 3]>, Vec<[u16; 3]>) {
 }
 
 fn around<'a>(state: &'a State, terrain: Option<&'a Terrain>) -> Surroundings<'a> {
-    Surroundings { state, alpha: 1., terrain, owners: &|_| [Some("cape"), Some("hero")] }
+    Surroundings { state, alpha: 1., terrain, owners: &|_| [Some("cape"), Some("hero")], bones: &|_, _, _, _| None }
 }
 
 /// A cloth on the processor alone.
@@ -242,7 +242,7 @@ fn the_card_and_the_processor_meet_the_same_world() {
             let turn = Quat::from_rotation_y(i as f32 * 0.02);
             put(&mut state, "crate", &body(block(0.25, 0.2, 0.2)), by + vec3(-0.25, 0.5, -0.6 + i as f32 * 0.006), turn);
             put(&mut state, "ball", &body(Shape::Sphere { radius: 0.2 }), by + vec3(0.3, 0.5, -0.4), Quat::IDENTITY);
-            let world = Surroundings { state: &state, alpha: 1., terrain: (jump == Vec3::ZERO).then_some(&ground), owners: &|_| [None; 2] };
+            let world = Surroundings { state: &state, alpha: 1., terrain: (jump == Vec3::ZERO).then_some(&ground), owners: &|_| [None; 2], bones: &|_, _, _, _| None };
             for ((sim, deltas), offline) in [(&mut card, false), (&mut still, true)] {
                 sim.begin_frame();
                 sim.set_origin(by);
@@ -295,7 +295,7 @@ fn what_the_world_costs() {
     let mut cost = [[f64::MAX; 2]; 2];
     for round in 0..12 {
         for (v, (sim, deltas)) in variants.iter_mut().enumerate() {
-            let world = Surroundings { state: &state, alpha: 1., terrain: Some(&ground), owners: &|_| [None; 2] };
+            let world = Surroundings { state: &state, alpha: 1., terrain: Some(&ground), owners: &|_| [None; 2], bones: &|_, _, _, _| None };
             let world = if v == 0 { surroundings::nothing() } else { world };
             sim.begin_frame();
             for i in 0..CAPES {

@@ -221,14 +221,18 @@ All live cloth and hair of a scene share 256 MiB, or what one buffer of the grap
 | `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. |
 | `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
 | `colliders` | none | Up to 64 `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
+| `limbs` | true | Whether the limbs of the wearer push the cloth. |
 
 Cloth also meets the world without any setting: it rests on boxes, slides down slopes and is pushed by what moves. It meets **the bodies of the physics world and the ground, not what is drawn**. A chair that is only a model lets a cape through. Give it a [body](physics.md), static and with a simple shape. Then:
 
 - Spheres, capsules, boxes, cylinders, cones and convex solids count as they are, and a compound by its parts. A body of triangles counts as ground: cloth lies on top of it and passes through its walls and undersides. Make a wall that cloth should hang against from boxes.
 - Each cloth meets the 16 bodies or parts nearest to its pins, and only what it can reach from there. Sensors, bodies in a flat game (`plane`) and a body that surrounds the pins don't count.
-- The body of the cloth's own actor doesn't count either, because a cape hangs inside the capsule of its wearer. Use `colliders` for the wearer's shape.
+- The body of the cloth's own actor doesn't count either, because a cape hangs inside the capsule of its wearer. The limbs of the wearer push it instead.
 - Only the points of the coarse mesh touch. Something thinner than its triangles, like a spike, pokes through. More `coarseTriangles` help.
+- Cloth doesn't meet itself or other cloth.
 - The ground below a cloth is a grid of 24 by 24 heights, so a step or a kerb gets a slope about an eighth of the cloth's length wide.
+
+The wearer's limbs need no setting either. Each bone that moves at least 12 vertices of a skinned mesh gets a capsule along them, as wide as the middle of the limb, and follows the animation. A cloth meets the 24 largest: those of its own model, and of every model that the same actor moves, whether the cape is a part of the character or an entity below it. Other cloth and hair don't count. In a cape that is a skinned part of the character's own model, a limb gets thinner where the cape rests closer than that, and one that the cape runs through at rest is left out. Add `colliders` for shapes that no bone moves, like a backpack, and set `limbs:false` if a cape should pass through its wearer. `limbs` in the report counts them.
 
 Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the processor and 0.06 ms on an RTX 4090 Laptop GPU. A scene without cloth looks nothing up. Hair meets only its own `colliders`.
 

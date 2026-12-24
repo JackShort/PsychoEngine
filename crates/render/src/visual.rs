@@ -1806,11 +1806,13 @@ impl Planner {
                     .iter()
                     .enumerate()
                     .map(move |(part_index, part)| crate::gpu_sim::PartDiscovery {
+                        id: &root.id,
                         root_index,
                         part_index,
                         model_slot: part.slot,
                         viewmodel: part.viewmodel,
                         part_shading: part.finish.shading,
+                        local: part.local,
                     })
             })
             .collect();
@@ -2045,14 +2047,14 @@ impl Planner {
         let gathers = false;
         let skipped = {
             let (sim, all) = (&self.pres_sim, !advancing || self.sim_obstacles);
-            move |root: usize| !all && !sim.moves_root(root)
+            move |root: usize| !all && !sim.needs_pose(root)
         };
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
         let shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
-            if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
+            if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
             let stand = self.ready.stand(root_index).unwrap_or_else(|| root.stand(seconds, &mut lookup));
@@ -4438,13 +4440,19 @@ impl Visuals {
             let dt = if frame.sim_reset { 0.0 } else { frame.sim_dt };
             let roots = &frame.roots;
             let owners = |i: usize| roots.get(i).map_or([None; 2], |r| [Some(&*r.id), r.controller.as_deref()]);
+            let bones = |root: usize, part: usize, skin: usize, joint: usize| {
+                let root = roots.get(root).filter(|r| !r.hidden)?;
+                let part = root.parts.get(part)?;
+                let skinned = part.pose.joints.get(part.pose.starts.get(skin)? + joint)?;
+                Some(root.last_parent * part.local * *skinned)
+            };
             frame.pres_sim.prepare_and_upload(
                 q,
                 &self.deltas,
                 frame.wind,
                 dt,
                 frame.sim_offline,
-                &crate::gpu_sim::Surroundings { state, alpha, terrain, owners: &owners },
+                &crate::gpu_sim::Surroundings { state, alpha, terrain, owners: &owners, bones: &bones },
             );
         }
     }

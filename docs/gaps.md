@@ -176,13 +176,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
   - **Measure.** `measure_flocks_beside_stopped_followers` in `plugins/navigation/src/walk/tests/travel.rs` prints these scenes. Use at least 256 layouts for a door scene, compare layout by layout, and run them in threads.
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
 
-### Live cloth that meets the world
-
-*Owner: Claude (Windows), in progress. Medium to large. About [`liveCloth` and `liveGroom`](cloth.md), which only the picture shows. All of this comes from reading the code on 24 December. Nothing has been run yet.*
-
-- **Limbs don't push cloth.** The colliders follow one bone, the one that moves most of the piece (`detect_dominant_bone`), so a leg walks through a cape and an arm through a sleeve. *Plan:* capsules for each bone, from the character's [hit regions](hit-regions.md) where it has them and fitted to the skin otherwise, moved over the frame as today's colliders are.
-- **Not planned here:** cloth that meets itself or another garment. Nothing does that today.
-
 ### Speed of rigid bodies
 
 - **Nets and large piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: keeping each joint's inverted matrix for a substep, if that still gains something.* An island ends its passes over joints once they change little, and joints without loops are solved exactly if that takes more than three passes. Each ragdoll of a pile now runs its passes on its own until it has settled, and in a large island the threads share the ragdolls. Medians of 9 rounds in turns on a Windows laptop with other builds running: `7d2f91e9`, the state before this change, and this state, in ms a tick. Compare within a row only:

@@ -530,5 +530,5 @@ impl<'w, 'a> Gather<'w, 'a> {
 pub(super) fn nothing<'a>() -> Surroundings<'a> {
     static STATE: std::sync::LazyLock<world::State> =
         std::sync::LazyLock::new(|| world::State { tick: 0, limit: 0, seed: 0, player: 0, result: None, play: None, orders: 0 });
-    Surroundings { state: &STATE, alpha: 1., terrain: None, owners: &|_| [None; 2] }
+    Surroundings { state: &STATE, alpha: 1., terrain: None, owners: &|_| [None; 2], bones: &|_, _, _, _| None }
 }

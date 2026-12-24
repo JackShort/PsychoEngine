@@ -5,6 +5,7 @@
 //! solvers (`XpbdClothSim`, `HairStrandGroomSim`) and the WebGPU compute runner (`GpuXpbdRunner`
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
 pub mod cloth_wrap;
+mod limbs;
 mod stand_in;
 mod surroundings;
 use cloth_wrap::When;
@@ -265,6 +266,12 @@ impl XpbdClothSim {
     /// Move the colliders over the next frame, or put them there at once.
     fn set_colliders(&mut self, now: Vec<ClothCollider>, at_once: bool) {
         self.colliders_before = std::mem::replace(&mut self.colliders, now);
+        // A limb that was nowhere comes from no direction.
+        for (before, now) in self.colliders_before.iter_mut().zip(&self.colliders) {
+            if matches!(before, ClothCollider::Sphere { radius, .. } if *radius == 0.) {
+                *before = *now;
+            }
+        }
         if at_once {
             self.colliders_before.clear();
         }
@@ -2390,6 +2397,9 @@ enum EntryRef {
     Groom(usize),
 }
 
+/// A collider that touches nothing.
+const NOWHERE: ClothCollider = ClothCollider::Sphere { center: vec3(0., -1e6, 0.), radius: 0. };
+
 struct ClothEntry {
     /// The model's name, for messages.
     model: Arc<str>,
@@ -2397,6 +2407,8 @@ struct ClothEntry {
     stand_in: stand_in::StandIn,
     base_wind: Vec3,
     local_colliders: Vec<ClothCollider>,
+    /// Behind the local colliders in the lists of the simulation.
+    limbs: Vec<limbs::Limb>,
     reach: surroundings::Reach,
     root_index: usize,
     coarse: cloth_wrap::Surface,
@@ -3185,6 +3197,8 @@ pub struct PresentationSim {
     reserved_fine: Vec<cloth_wrap::Reserved>,
     /// Fine cloth meshes without room, which stay at rest.
     stiff_fine: usize,
+    /// Roots whose limbs push a cloth.
+    wearers: BTreeSet<usize>,
     /// How many pieces of a model stay still although they were to move: (model, what, why).
     stiff: BTreeMap<(Arc<str>, &'static str, &'static str), usize>,
     /// Bytes that all live cloth and hair may take in `Visuals::deltas`.
@@ -3287,6 +3301,8 @@ impl PresentationSim {
             .collect();
         // Models whose settings ask for motion: what keeps some of their pieces still.
         let mut still = BTreeMap::new();
+        // Cloths that limbs may push, with the part that each belongs to.
+        let mut worn = vec![];
 
         for part in parts {
             let Some(model) = catalog.models.get(part.model_slot) else {
@@ -3389,6 +3405,10 @@ impl PresentationSim {
                         high_lod: false,
                     };
                     let cloth = sim.push_cloth_entry(name(), key, ext, cloth_params.wind, cloth_cols, dominant_bone);
+                    let wants = |v: &Value| v.get("limbs").and_then(Value::as_bool) != Some(false);
+                    if asset_cloth_setting(project, &model.source).is_none_or(wants) {
+                        worn.push((cloth, part));
+                    }
                     // The fine mesh arrives later and needs its place now.
                     if let Some(detail) = &model.detail
                         && let Some(&[_, corners]) = detail.ranges.get(piece_idx)
@@ -3410,6 +3430,7 @@ impl PresentationSim {
                 }
             }
         }
+        sim.find_limbs(&worn, project, catalog, &clustered, parts, stream);
         // A model that moves in part is as its author made it: a cape with stiff buckles.
         still.retain(|(name, what, _), _| match *what {
             "hair" => sim.grooms.iter().all(|e| e.model != *name),
@@ -3419,6 +3440,53 @@ impl PresentationSim {
             *sim.stiff.entry(key).or_insert(0) += pieces;
         }
         sim
+    }
+
+    /// Fit capsules to the skin of whoever wears each cloth: the other pieces of its root, and of
+    /// all that the same actor moves.
+    fn find_limbs(
+        &mut self,
+        worn: &[(usize, &PartDiscovery)],
+        project: &world::Project,
+        catalog: &art::visual::Catalog,
+        clustered: &BTreeSet<(usize, usize)>,
+        parts: &[PartDiscovery],
+        stream: &art::visual::Stream,
+    ) {
+        let mut fitted: BTreeMap<usize, Vec<limbs::Shape>> = BTreeMap::new();
+        for &(cloth, own) in worn {
+            let entry = &mut self.cloth[cloth];
+            let wearer = limbs::wearer(project, own.id);
+            let skinned = |p: &PartDiscovery| catalog.models.get(p.model_slot).is_some_and(|m| !m.rig.skins.is_empty());
+            let same = |p: &PartDiscovery| wearer.is_some_and(|w| p.id == w || limbs::wearer(project, p.id) == Some(w));
+            let near = |p: &&PartDiscovery| !p.viewmodel && skinned(p) && (p.root_index == own.root_index || same(p));
+            for part in parts.iter().filter(near) {
+                let model = &catalog.models[part.model_slot];
+                let shapes = fitted.entry(part.model_slot).or_insert_with(|| {
+                    let still = |&(i, piece): &(usize, &art::visual::Piece)| {
+                        let clustered = clustered.contains(&(part.model_slot, i));
+                        piece.tress.is_none() && is_auto_cloth_piece(project, model, part.part_shading, piece, clustered, false).is_none()
+                    };
+                    limbs::fit(&stream.vertices, &stream.indices, model.pieces.iter().enumerate().filter(still).map(|(_, p)| p))
+                });
+                // Two skins of one root share their pose at bind.
+                let to = (part.root_index == own.root_index && entry.dominant_bone.is_some()).then(|| own.local.inverse() * part.local);
+                entry.limbs.extend(shapes.iter().filter_map(|shape| {
+                    let mut shape = *shape;
+                    if let Some(to) = to {
+                        let sim = &entry.sim;
+                        let free = (0..sim.rest_positions.len()).filter(|&i| sim.inv_masses[i] > 0.).map(|i| sim.rest_positions[i]);
+                        let fits = limbs::beneath(shape.capsule.transform(to), free, sim.params.thickness)?;
+                        shape.capsule = fits.transform(to.inverse());
+                    }
+                    Some(limbs::Limb { root: part.root_index, part: part.part_index, shape })
+                }));
+            }
+            limbs::keep_largest(&mut entry.limbs);
+            // The buffers take their size from this list.
+            entry.sim.colliders.extend(entry.limbs.iter().map(|l| l.shape.capsule));
+            self.wearers.extend(entry.limbs.iter().map(|l| l.root));
+        }
     }
 
     fn stays_stiff(&mut self, model: &Arc<str>, what: &'static str, why: &'static str) {
@@ -3443,6 +3511,7 @@ impl PresentationSim {
             sim: ext.sim,
             base_wind,
             local_colliders,
+            limbs: vec![],
             coarse: cloth_wrap::Surface::new(ext.wrap, ext.unique[0], 0),
             fine: None,
             travel: ext.travel,
@@ -4050,6 +4119,10 @@ impl PresentationSim {
         self.film.as_ref().is_some_and(|f| f.advance)
     }
 
+    pub fn needs_pose(&self, root_index: usize) -> bool {
+        self.moves_root(root_index) || self.wearers.contains(&root_index)
+    }
+
     pub fn moves_root(&self, root_index: usize) -> bool {
         let at = |root_index| SimPieceKey { root_index, part_index: 0, piece_index: 0, high_lod: false };
         self.lookup.range(at(root_index)..at(root_index + 1)).next().is_some()
@@ -4187,11 +4260,21 @@ impl PresentationSim {
             }
             let eff_wind = entry.base_wind + scene_wind;
             entry.sim.params.wind = eff_wind;
-            let world_cols: Vec<ClothCollider> = entry
+            // What a film goes on from has limbs too.
+            let held = film.and_then(|f| film_held_cloth(f, i));
+            let mut world_cols: Vec<ClothCollider> = entry
                 .local_colliders
                 .iter()
                 .map(|c| c.transform(entry.pending_root))
                 .collect();
+            for limb in &entry.limbs {
+                let now = (around.bones)(limb.root, limb.part, limb.shape.skin, limb.shape.joint);
+                let now = now.filter(Mat4::is_finite).map(|m| limb.shape.capsule.transform(m));
+                // One that is hidden for a while stays where it was.
+                let last = || held.map_or(&entry.sim.colliders, |h| &h.0.colliders).get(world_cols.len()).copied();
+                let last = || last().filter(|_| entry.initialized || held.is_some());
+                world_cols.push(now.or_else(last).unwrap_or(NOWHERE));
+            }
             let use_gpu = !offline
                 && entry.sim.params.max_stretch_ratio.is_none()
                 && runner.is_some()
@@ -4230,7 +4313,7 @@ impl PresentationSim {
                     surface.write(q, deltas, When::Before, &entry.sim, entry.last_root, &mut self.cpu_scratch);
                 }
                 // What moves from here is the tick before, not the last picture.
-                if let Some((held, from)) = film.and_then(|f| film_held_cloth(f, i)) {
+                if let Some((held, from)) = held {
                     entry.sim.resume(held);
                     entry.sim.shift(origin - from);
                 }
@@ -4425,6 +4508,7 @@ impl PresentationSim {
             "vertices": cloth_verts + groom_verts,
             "fineVertices": fine_verts,
             "stiffFine": self.stiff_fine,
+            "limbs": self.cloth.iter().map(|e| e.limbs.len()).sum::<usize>(),
             "stiff": self.stiff.iter().map(|((model, what, why), pieces)| json!({"model": &**model, "what": what, "why": why, "pieces": pieces})).collect::<Vec<_>>(),
             "limit": self.bank_limit,
             "tears": tears,
@@ -4552,6 +4636,10 @@ impl PresentationSimHandle for PresentationSim {
 
     fn moves_root(&self, root_index: usize) -> bool {
         PresentationSim::moves_root(self, root_index)
+    }
+
+    fn needs_pose(&self, root_index: usize) -> bool {
+        PresentationSim::needs_pose(self, root_index)
     }
 
     fn hold(&self) -> Held {

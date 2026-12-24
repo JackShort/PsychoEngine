@@ -56,12 +56,16 @@ impl SheetBox {
 }
 
 /// Placed model-part summary inspected by [`PresentationSim::discover`].
-pub struct PartDiscovery {
+pub struct PartDiscovery<'a> {
+    /// The entity that shows it.
+    pub id: &'a str,
     pub root_index: usize,
     pub part_index: usize,
     pub model_slot: usize,
     pub viewmodel: bool,
     pub part_shading: Option<world::shading::Shading>,
+    /// Where it stands in its root.
+    pub local: Mat4,
 }
 
 /// Opaque snapshot of all live cloth and hair state at one tick of a cinema film.
@@ -117,6 +121,8 @@ pub struct Surroundings<'a> {
     pub terrain: Option<&'a world::Terrain>,
     /// The entity of a drawn root and the one that moves it.
     pub owners: &'a dyn Fn(usize) -> [Option<&'a str>; 2],
+    /// What takes the skin of a drawn part from bind to the world, by root, part, skin and joint.
+    pub bones: &'a dyn Fn(usize, usize, usize, usize) -> Option<Mat4>,
 }
 
 /// Live presentation-only cloth & hair-strand groom simulation instance owned by `pe-cloth`.
@@ -160,6 +166,8 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn set_origin(&mut self, origin: Vec3);
     fn advancing(&self) -> bool;
     fn moves_root(&self, root_index: usize) -> bool;
+    /// Whether the simulation needs the pose of this root, for the root's own pieces or its limbs.
+    fn needs_pose(&self, root_index: usize) -> bool;
     fn hold(&self) -> Held;
     fn epoch(&self) -> u32;
     fn active_draws(&self) -> usize;
@@ -392,6 +400,10 @@ impl PresentationSim {
         self.inner.as_ref().is_some_and(|s| s.moves_root(root_index))
     }
 
+    pub fn needs_pose(&self, root_index: usize) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.needs_pose(root_index))
+    }
+
     pub fn hold(&self) -> Held {
         self.inner
             .as_ref()
@@ -459,6 +471,7 @@ impl PresentationSim {
             "fineVertices": 0,
             "stiffFine": 0,
             "stiff": [],
+            "limbs": 0,
             "limit": 0,
             "tears": 0,
             "bytes": 0,
