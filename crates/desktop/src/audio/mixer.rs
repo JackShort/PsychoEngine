@@ -1177,6 +1177,7 @@ impl Mixer {
     /// is all that happened before. Nothing of it sounds again, and what the
     /// game does from here is new, even where it has been before. Continuous
     /// sounds join where the game now has them.
+    #[cfg(test)]
     pub fn jump(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
         self.with(|m, e| m.go(e, events, tick, acoustics))
     }
