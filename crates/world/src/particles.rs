@@ -717,6 +717,18 @@ pub struct BirthSample {
 }
 
 impl EmitterTrail {
+    /// Whether `record` can have left this at `tick`. A trail from a file has to pass, because
+    /// everything after it counts on the order of the samples.
+    pub(crate) fn fits(&self, tick: u32) -> bool {
+        let last = self.samples.last();
+        self.samples.len() <= MAX_TRAIL_SAMPLES
+            && self.samples.is_sorted_by(|a, b| a.tick <= b.tick && a.births <= b.births)
+            && last.is_none_or(|s| s.tick <= tick && s.births <= self.total_births)
+            && self.last_tick <= tick
+            && self.peak_tick <= tick
+            && (0. ..=MAX_RATE).contains(&self.last_rate)
+            && (0. ..=1.).contains(&self.carry)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -1150,6 +1162,20 @@ fn whole(births: f64) -> u32 {
     (births + 1e-9).floor() as u32
 }
 impl RateLog {
+    /// See [`EmitterTrail::fits`].
+    fn fits(&self, tick: u32) -> bool {
+        let most = f64::from(MAX_RATE) / f64::from(crate::HZ) * 2.;
+        let fine = |s: &RateStep| {
+            (0. ..=f64::from(u32::MAX)).contains(&s.births) && (0. ..=most).contains(&s.rate) && whole(s.births) >= s.burst
+        };
+        let bursts = self.steps.iter().filter(|s| s.burst > 0).count();
+        self.steps.len() + bursts <= MAX_RATE_STEPS + 2
+            && self.steps.iter().all(fine)
+            && self.steps.first().is_some_and(|s| whole(s.births) - s.burst >= self.base)
+            && self.steps.iter().skip(1).all(|s| s.from <= f64::from(tick))
+            && self.steps.is_sorted_by(|a, b| a.from < b.from && a.births <= b.births - f64::from(b.burst) + 1e-6)
+            && self.peak <= tick
+    }
     /// An emitter that ran at `rate` until `tick`, with the same birth times and ordinals as
     /// `Config::window`. The clock given to that function runs one tick ahead of the trails'.
     fn steady(rate: f32, tick: u32, c: &Config) -> Self {
@@ -1343,6 +1369,17 @@ impl PartialEq for Ledger {
     }
 }
 impl Ledger {
+    /// See [`EmitterTrail::fits`].
+    pub(crate) fn fits(&self, tick: u32) -> bool {
+        self.seen.is_none_or(|seen| seen <= tick)
+            && self.entries.values().all(|e| {
+                e.life <= tick
+                    && match &e.history {
+                        History::Local(log) => log.fits(tick),
+                        History::World(trail) => trail.fits(tick),
+                    }
+            })
+    }
     /// Every emitter of `tick` was recorded.
     pub(crate) fn recorded(&mut self, tick: u32) {
         self.seen = Some(tick);
@@ -2052,6 +2089,7 @@ mod tests {
             let rate = if tick % 2 == 1 { 60. } else { 0. };
             trail.record(tick, o, [0., 0., 0., 1.], o, [0., 0., 0., 1.], rate, Scale::default(), o, 1., true, &c);
             assert!(trail.samples.len() <= MAX_TRAIL_SAMPLES);
+            assert!(trail.fits(trail.last_tick));
             if tick > 0 {
                 log.record(tick, rate, Scale::default(), &c);
                 let all: Vec<_> = log.runs(0, u32::MAX >> 1).collect();

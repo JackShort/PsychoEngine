@@ -436,6 +436,14 @@ impl Storage{
     pub fn resolve(&self,h:&Handle)->Result<&Member>{
         self.members.get(&h.id).filter(|a|a.handle==*h).ok_or_else(||format!("stale_reference {}#{} in {}",h.id,h.generation,h.world))
     }
+    /// Whether every member is an actor of this scene, with its own scripts. A state from a file
+    /// has to pass, because a step looks them up without asking.
+    pub(crate) fn fits(&self,stage:&crate::arcade::Stage)->bool{
+        let Some(plan)=&stage.plan else{return false};
+        self.generations.values().all(|g|*g<u32::MAX)&&plan.pools.values().flatten().all(|id|self.generations.contains_key(id))&&
+        self.members.iter().all(|(id,m)|m.handle.id==*id&&self.generations.contains_key(id)&&stage.actors.get(id).is_some_and(|a|
+            m.bindings.iter().all(|(k,b)|a.bindings.contains_key(k)&&plan.config.behaviors.contains_key(&b.module))))
+    }
     /// Spawn a newly loaded streamed cell entity into SDK storage with a strictly monotonic generation.
     pub(crate) fn spawn_stream_member(&mut self, plan: &Plan, id: &str, d: &Driver, tick: u32) -> Result<()> {
         if self.members.contains_key(id) {

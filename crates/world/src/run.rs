@@ -385,13 +385,20 @@ impl Run{
         live.restore_from_snapshots(&play.native_states.snapshot_map())?;
         play.native_states=live;
     }
-    if let Some(play)=&mut next.play{play.emission=serde_json::from_slice(emission).map_err(|e|e.to_string())?;}
+    if let Some(play)=&mut next.play{
+        play.emission=serde_json::from_slice(emission).map_err(|e|e.to_string())?;
+        // The digest leaves the births out, and nothing after this doubts them.
+        let written=serde_json::to_vec(&play.emission).map_err(|e|e.to_string())?==emission;
+        if !written||!play.emission.fits(next.tick)||!play.emitter_trails.values().all(|t|t.fits(next.tick)){return Err("the births of particles do not fit the state".into())}
+    }
     next.invariant()?;
     if serde_json::to_vec(&next).map_err(|e|e.to_string())?!=state{return Err("the state does not survive a round trip".into())}
     self.rewind_rules(None)?;
     self.horizon=self.horizon.max(next.tick);self.state=next;
     self.loading=None;self.cache.clear();self.events.clear();self.receipts.clear();self.paused_error=None;
     self.sync_level()?;self.state.refresh_plugins(&self.nav)?;
+    if let (Some(store),Some(stage))=(self.state.play.as_ref().and_then(|p|p.sdk.as_ref()),self.nav.stage.as_deref())
+        &&!store.fits(stage){return Err("the scripts of the state are not those of the scene".into())}
     // So going back to a tick soon after this one does not need the state again.
     self.cache.push_back(Snapshot{state:self.state.clone(),event_count:0,receipt_count:0});
     Ok(())
