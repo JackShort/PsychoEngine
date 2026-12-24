@@ -98,15 +98,16 @@ const server=http.createServer(async(req,res)=>{
   }catch(e){res.writeHead(500);res.end(String(e.message))}
 })
 const messages=createInterface({input:process.stdin,crlfDelay:Infinity})
-let browser,origin,page,setup,errors=[]
+let launch,browser,origin,page,setup,opening,errors=[]
 const emit=data=>process.stdout.write(JSON.stringify(data)+'\n')
 async function close(){
+  await launch?.catch(()=>{})
   if(browser)await browser.close().catch(()=>{})
   if(server.listening){server.closeAllConnections();server.close()}
 }
 process.stdin.once('end',()=>{if(browser)void close()})
 process.once('SIGTERM',()=>close().finally(()=>process.exit(1)))
-async function start(opts){
+async function open(opts){
   if(setup||manifest.build!==opts.build)throw Error('wrong or repeated film setup')
   opts.delayMs=delayMs
   setup=opts
@@ -117,8 +118,9 @@ async function start(opts){
   // which hangs up. A request filter of the browser automation would copy
   // every stripe, and does not see popups, worker sockets or WebRTC.
   const own=new URL(origin).host
-  browser=await openGPU({args:['--proxy-server='+own,'--proxy-bypass-list=<-loopback>;'+own,
+  launch=openGPU({args:['--proxy-server='+own,'--proxy-bypass-list=<-loopback>;'+own,
     '--webrtc-ip-handling-policy=disable_non_proxied_udp']})
+  browser=await launch
   page=await browser.newPage({viewport:{width:64,height:64},serviceWorkers:'block'})
   page.on('console',msg=>{if(msg.type()==='error'&&errors.length<4)errors.push(msg.text().slice(0,3000))})
   page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
@@ -127,17 +129,27 @@ async function start(opts){
   await page.goto(origin+'/'+key+'/')
   await page.evaluate(installTiles)
   await page.evaluate(installInterface)
-  const report=await page.evaluate(async opts=>{
-    const api=await import(new URL('runtime.mjs',document.baseURI).href)
-    window.film=api
-    return api.start(opts,window.filmVerified)
+  await page.evaluate(async opts=>{
+    window.film=await import(new URL('runtime.mjs',document.baseURI).href)
+    window.film.open(opts)
   },opts)
+}
+async function start(opts){
+  if(!opening)throw Error('the film page is not open')
+  await opening
+  const report=await page.evaluate(opts=>window.film.start(opts,window.filmVerified),opts)
   return {...report,browser:browser.version(),reserveGiB,sampleDelayMs:delayMs}
 }
 try{
   for await(const line of messages){
     const msg=JSON.parse(line)
     if(msg.op==='close')break
+    if(msg.op==='open'){
+      // No reply. The caller goes on with the take, and `start` tells of a failure.
+      opening=open(msg)
+      opening.catch(()=>{})
+      continue
+    }
     let report
     if(msg.op==='start')report=await start(msg)
     else{

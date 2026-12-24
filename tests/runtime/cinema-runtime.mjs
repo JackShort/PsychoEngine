@@ -2,7 +2,7 @@
 import init,* as player from './player.js'
 import {pipelineBatch} from './pipelines.mjs'
 const {Game,Renderer}=player
-let g,r,settings,scene,wasm,tiles,settled,host
+let g,r,settings,scene,wasm,tiles,settled,host,opened
 // Tell the worker that a step has finished, never that one has begun or been
 // queued. Only this and written blocks extend its deadline after the replay.
 const finished=()=>{window.filmStep().catch(()=>{})}
@@ -52,8 +52,7 @@ async function finish(graph,prefix,sky){
     let offset=0
     do{offset=r.backgroundSlice(bytes,offset)}while(offset)
   }
-  for(const m of graph.materials||[])
-    r.materials(await read(prefix+'materials/'+m.slot+'-'+(m.detailEdge??512)+'.mat'))
+  await maps(graph.materials||[],prefix)
   for(const p of graph.pages)
     if(p.id!==0)r.page(p.id,await read(prefix+'scenery/'+p.name+'.mesh'))
   const report=JSON.parse(r.report())
@@ -66,6 +65,27 @@ async function finish(graph,prefix,sky){
       throw Error('incomplete film materials')
   }
   return {geometryPages:graph.pages.length,materials:graph.materials?.length||0}
+}
+// Decoding a map takes far longer than reading or uploading it, so that runs in the decode
+// workers. The maps go to the renderer in their own order.
+async function maps(materials,prefix){
+  const waiting=[]
+  // The player of an older build takes no decoded maps. Where the texture pool is too small for
+  // all detail, the renderer picks the levels of an undecoded map itself.
+  const ahead=!!r.filmMaterial&&!r.materialGoals().length
+  const load=async m=>{
+    const bytes=await read(prefix+'materials/'+m.slot+'-'+(m.detailEdge??512)+'.mat')
+    return ahead?decode({bytes,format:r.virtualFormat()},[bytes.buffer]):bytes
+  }
+  for(let next=0;next<materials.length||waiting.length;){
+    while(next<materials.length&&waiting.length<2*DECODERS){
+      waiting.push(load(materials[next++]))
+      // The one in turn tells of a failure.
+      waiting.at(-1).catch(()=>{})
+    }
+    const bytes=await waiting.shift()
+    if(ahead)r.filmMaterial(bytes);else r.materials(bytes)
+  }
 }
 // Bring the game to `tick`, from the native state before it if that is much closer than
 // what the game has. After one that does not lead to the take, none is used again. `seen`
@@ -148,7 +168,13 @@ export async function send(bytes){
   const req=await fetch('readback',{method:'POST',body:new Blob([bytes]),mode:'same-origin',redirect:'error'})
   if(!req.ok)throw Error('readback failed: '+await req.text())
 }
-export async function start(config,onVerified){
+// Load the build. The caller does so while it still replays the take.
+export function open(config){
+  opened=load(config)
+  // `start` tells of a failure.
+  opened.catch(()=>{})
+}
+async function load(config){
   settings=config
   run=undefined
   paths.clear()
@@ -158,7 +184,7 @@ export async function start(config,onVerified){
     read('scenery/foundation.mesh'),init({module_or_path:module})
   ])
   wasm=runtime
-  const {width,height,shadows,recording}=config
+  const {width,height,shadows}=config
   scene=JSON.parse(world)
   const graph=JSON.parse(meta)
   levels=active=finishCells=undefined
@@ -179,6 +205,12 @@ export async function start(config,onVerified){
   r.filmStart(shadows)
   const report=JSON.parse(r.report())
   if(report.internal.some((n,i)=>n!==[width,height,width,height][i]))throw Error('requested resolution unavailable')
+  return {graph,report,residency}
+}
+export async function start(config,onVerified){
+  const {graph,report,residency}=await opened
+  Object.assign(settings,config)
+  const {width,height,shadows,recording}=settings
   // The end of the take shows that this browser agrees with the native replay and its
   // states. Every sample then compares its own tick.
   states=config.states?.count?config.states:undefined
@@ -251,9 +283,10 @@ async function simulate(group,message,report){
 // Decoding a page takes far longer than finding or uploading its tiles, so it
 // runs in the player's decode workers.
 const decoders=[]
+const DECODERS=Math.min(8,Math.max(2,navigator.hardwareConcurrency>>1))
 let module,jobs=0
-function decodePage(bytes,mask,format){
-  if(decoders.length<4){
+function decode(work,transfer){
+  if(decoders.length<DECODERS){
     const worker=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
     const waiting=new Map()
     worker.onmessage=({data})=>{
@@ -262,7 +295,7 @@ function decodePage(bytes,mask,format){
       if(data.error)job.reject(Error(data.error));else job.resolve(data.tile)
     }
     worker.onerror=event=>{
-      for(const job of waiting.values())job.reject(Error('texture page decoder failed: '+event.message))
+      for(const job of waiting.values())job.reject(Error('texture decoder failed: '+event.message))
       waiting.clear()
     }
     worker.postMessage({module})
@@ -271,9 +304,10 @@ function decodePage(bytes,mask,format){
   const id=++jobs,{worker,waiting}=decoders[id%decoders.length]
   return new Promise((resolve,reject)=>{
     waiting.set(id,{resolve,reject})
-    worker.postMessage({id,bytes,virtual:{mask,format}},[bytes.buffer])
+    worker.postMessage({id,...work},transfer)
   })
 }
+const decodePage=(bytes,mask,format)=>decode({bytes,virtual:{mask,format}},[bytes.buffer])
 // Load the virtual texture tiles that the samples between two cuts want, and
 // show those alone. What an earlier frame left in the cache stays hidden, so a
 // picture never depends on the frame before it or on a resumed worker. Finding

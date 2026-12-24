@@ -56,6 +56,7 @@ pub(super) struct Worker {
     root: PathBuf,
     build: PathBuf,
     client: PathBuf,
+    open: Value,
     setup: Option<(Value, Value)>,
     budget: u64,
     batch: u64,
@@ -66,7 +67,8 @@ pub(super) struct Worker {
     told: lead::Told,
 }
 impl Worker {
-    pub fn new(db: &Db, build: &Path, client: &Path) -> Result<Self> {
+    /// Start a browser that loads the build of `plan`. The first request waits for it.
+    pub fn new(db: &Db, build: &Path, client: &Path, plan: &Plan) -> Result<Self> {
         let root = engine::project::canonical(pack::root())?;
         let work = project::local(
             &db.root,
@@ -83,14 +85,18 @@ impl Worker {
             .transpose()?
             .unwrap_or(2048);
         ensure!(mib >= 1, "ENGINE_CINEMA_BROWSER_MIB must be at least 1");
+        let s = &plan.settings;
+        let open = json!({"op":"open","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
+            "rays":s.rays,"tileSize":s.tile_size});
         let (process, results) = Self::spawn(&root, build, client, &work)?;
-        Ok(Self {
+        let mut worker = Self {
             process,
             results,
             work,
             root,
             build: build.to_owned(),
             client: client.to_owned(),
+            open,
             setup: None,
             budget: mib << 20,
             batch: 0,
@@ -98,7 +104,15 @@ impl Worker {
             batches: 1,
             simulates: false,
             told: lead::Told::default(),
-        })
+        };
+        worker.send(&worker.open.clone())?;
+        Ok(worker)
+    }
+    fn send(&mut self, message: &Value) -> Result<()> {
+        let stdin = self.process.stdin.as_mut().context("film worker stopped")?;
+        serde_json::to_writer(&mut *stdin, message)?;
+        stdin.write_all(b"\n")?;
+        Ok(stdin.flush()?)
     }
     fn spawn(
         root: &Path,
@@ -183,6 +197,7 @@ impl Worker {
             self.stop();
             (self.process, self.results) =
                 Self::spawn(&self.root, &self.build, &self.client, &self.work)?;
+            self.send(&self.open.clone())?;
             self.batch = 0;
             self.batches += 1;
             let actual = self.rpc(&setup, check)?;
@@ -203,10 +218,7 @@ impl Worker {
     }
     fn rpc(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         check()?;
-        let stdin = self.process.stdin.as_mut().context("film worker stopped")?;
-        serde_json::to_writer(&mut *stdin, message)?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
+        self.send(message)?;
         let mut last_progress = Instant::now();
         let (mut verified, mut steps) = (0, 0);
         loop {

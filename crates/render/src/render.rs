@@ -1728,6 +1728,14 @@ impl Renderer{
       self.material_ready(rebind);
       Ok(())
    }
+   /// `materials` for a map that a decode worker prepared. The colours of traced light stay those
+   /// of the coarse maps, as with the undecoded map, so a film shows the same with either.
+   #[wasm_bindgen(js_name=filmMaterial)]
+   pub fn film_material(&mut self,data:&[u8])->JsResult<()>{
+      let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
+      self.material_ready(rebind);
+      Ok(())
+   }
    /// The tile cache now exists: bind it where the stand-in was.
    pub(crate) fn tiles_ready(&mut self){
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());

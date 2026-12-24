@@ -40,7 +40,6 @@ pub(super) fn attest(
     take: &Take,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
-    let s = &plan.settings;
     // Preserve exact command number tokens across the browser bridge. The
     // replay integrity covers the serialized input, including 1.0 versus 1.
     let input_text = plan
@@ -49,8 +48,7 @@ pub(super) fn attest(
         .iter()
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let request=json!({"op":"start","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
-        "rays":s.rays,"tileSize":s.tile_size,"recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes(),
+    let request=json!({"op":"start","recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes(),
         "states":worker.lay_out(take)?});
     let device=worker.request(&request,check)?;
     ensure!(
@@ -166,6 +164,8 @@ pub(super) fn execute_detailed(
         runner == plan.renderer,
         "renderer or mixer changed, make a fresh plan"
     );
+    // The browser opens and loads the build while the take is replayed here.
+    let mut worker = worker::Worker::new(db, &app, &client, plan)?;
     let take = pinned_take(db, &app, plan, &p, &code)?;
     let seq = &plan.sequence;
     let director = Director {
@@ -180,7 +180,6 @@ pub(super) fn execute_detailed(
     let mut files = json!({});
     let mut receipts = json!({});
     progress.stage("start")?;
-    let mut worker = worker::Worker::new(db, &app, &client)?;
     let device = attest(&mut worker, plan, &take, &mut || progress.pulse())?;
     let ids = records::ids(&p, &app, &plan.build, &take)?;
     files["ids.json"] = json_file(&dir, "ids.json", &ids)?;
