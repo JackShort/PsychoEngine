@@ -3,6 +3,7 @@ pub mod parallel;
 pub mod typed_json;
 pub mod controls;
 pub mod schema;
+pub mod places;
 pub mod budgets;
 pub mod state_size;
 pub use budgets::{

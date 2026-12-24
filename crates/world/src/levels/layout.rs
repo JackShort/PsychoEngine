@@ -260,6 +260,7 @@ impl Layout {
             prefabs: Map::new(),
             prefab_trees: Map::new(),
             recipes: Map::new(),
+            places: Default::default(),
         };
         Ok(Project {
             game,

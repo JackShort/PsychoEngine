@@ -1369,6 +1369,7 @@ mod tests {
                 retired_armies: (),
             },
             scene: Scene {
+                places: Default::default(),
                 schema: ENGINE_API,
                 scene: "main".into(),
                 entities: vec![Entity {

@@ -232,7 +232,6 @@ What a solution needs, read from the code and not tried:
 - **Calls between the engine and scripts.** *Owner: Claude (Windows), in progress.* Each call of a script module builds its rows as JSON, the script engine turns them into its own values, and the answer comes back the same way (`crates/world/src/sdk/dispatch.rs`). With 1,000 active behaviours that should cost a third of what it does now, with the same digests, saves and error texts. *Large, measured first.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 - **The sound of the desktop player waits for the game.** *Owner: Claude (Windows), in progress.* The output callback in `crates/desktop/src/audio/mod.rs` takes the lock that the mixer holds on the game's thread while it changes voices. If that takes longer than a period, or the system pauses the game's thread meanwhile, there is a gap in the sound. How often that happens is being measured. *Medium.*
-- **Finding an entity by its ID walks the whole scene.** *Owner: Claude (Windows), in progress.* `Project::by_id` compares every entity until one fits, and validation, cooking and `Navigation::cook` call it for every parent of every entity. In a debug build a chain of 4,096 entities takes 47 s to cook. *Small.*
 
 ## Custom builds
 

@@ -235,6 +235,8 @@ pub struct Scene {
     pub prefab_trees: BTreeMap<String, PrefabTree>,
     pub recipes: BTreeMap<String, serde_json::Value>,
     pub instances: BTreeMap<String, Instance>,
+    /// Finds entities by ID. No part of the scene's data.
+    pub places: crate::places::Places,
 }
 
 #[derive(Serialize)]
@@ -334,6 +336,7 @@ impl<'de> Deserialize<'de> for Scene {
             prefab_trees,
             recipes: wire.recipes,
             instances: wire.instances,
+            places: Default::default(),
         })
     }
 }
@@ -964,7 +967,7 @@ pub fn valid_color(s:&str)->bool{s.len()==7&&s.starts_with('#')&&s[1..].chars().
 #[derive(Debug,Serialize,Deserialize,Clone,PartialEq)]
 pub struct Issue{pub rule:String,pub path:String,pub message:String}
 impl Project {
-    pub fn by_id(&self,id:&str)->Option<&Entity> {self.scene.entities.iter().find(|e|e.id==id)}
+    pub fn by_id(&self,id:&str)->Option<&Entity> {self.scene.places.find(&self.scene.entities,id)}
     pub fn budgets(&self)->crate::ResolvedBudgets{
         self.game.budgets.as_ref().and_then(|b|b.resolve().ok()).unwrap_or_default()
     }
@@ -1060,17 +1063,23 @@ impl Project {
         let mut render_targets=0usize;
         let mut bends=0usize;
         let mut driven=BTreeSet::new();
+        // Entities with nothing wrong from them up to their root.
+        let mut settled=BTreeSet::new();
         for e in &self.scene.entities {
             let id=&e.id;
             check(valid_id(id)&&ids.insert(id),"entity.id",id,"Invalid or repeated ID");
             let mut parent=e.parent.as_ref(); let mut seen=BTreeSet::new();
             seen.insert(id);
-            while let Some(p)=parent {
-                if !seen.insert(p){check(false,"transform.cycle",id,"Parent cycle detected");break;}
-                let Some(pe)=self.by_id(p) else {check(false,"parent.missing",id,"Parent does not exist");break};
-                check(pe.components.transform.scale==[1.;3],"transform.parent_scale",id,"Parent must have unit scale");
+            let mut sound=true;
+            while let Some(p)=parent.filter(|p|!settled.contains(p)) {
+                if !seen.insert(p){check(false,"transform.cycle",id,"Parent cycle detected");sound=false;break;}
+                let Some(pe)=self.by_id(p) else {check(false,"parent.missing",id,"Parent does not exist");sound=false;break};
+                let unit=pe.components.transform.scale==[1.;3];
+                check(unit,"transform.parent_scale",id,"Parent must have unit scale");
+                sound&=unit;
                 parent=pe.parent.as_ref();
             }
+            if sound{seen.remove(id);settled.append(&mut seen);}
             let c=&e.components;
             let tr=&c.transform;
             check(tr.translation.iter().all(|t| t.is_finite())&&tr.scale.iter().all(|v| v.is_finite()&&*v>0.)&&(tr.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001,"transform.bounds",id,"Invalid position, scale or rotation quaternion");
@@ -1214,10 +1223,9 @@ impl Project {
         use glam::{Vec3,Quat};
         let mut v=Vec3::from_array(e.components.transform.translation);
         let mut current=e;
-        let mut seen=BTreeSet::new();
-        seen.insert(current.id.as_str());
-        while let Some(parent)=current.parent.as_ref().and_then(|id|self.by_id(id)){
-            if !seen.insert(parent.id.as_str()){break}
+        // No way up is longer than the scene, unless it is a loop.
+        for _ in 0..self.scene.entities.len(){
+            let Some(parent)=current.parent.as_ref().and_then(|id|self.by_id(id)) else{break};
             let tr=&parent.components.transform;
             v=Vec3::from_array(tr.translation)+Quat::from_array(tr.rotation).normalize()*v;
             current=parent;

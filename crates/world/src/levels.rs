@@ -388,7 +388,15 @@ pub(crate) fn scoped_with_plugins(
     plugins: Arc<crate::plugin::PluginRegistry>,
 ) -> Result<(Project, Navigation)> {
     let config = config(p).ok_or("project has no levels")?;
-    let layout = Layout::new(p, config)?;
+    scoped_in(p, config, &Layout::new(p, config)?, id, plugins)
+}
+fn scoped_in(
+    p: &Project,
+    config: &Config,
+    layout: &Layout,
+    id: &str,
+    plugins: Arc<crate::plugin::PluginRegistry>,
+) -> Result<(Project, Navigation)> {
     let active = layout.project(p, config, id)?;
     let mut nav = Navigation::cook_with_plugins(&active, plugins);
     let stage = nav
@@ -467,7 +475,9 @@ pub(crate) fn load_with_plugins(
         }
         return stream::region::arcade_with_seed(&active, nav, live, seed);
     }
-    let (active, nav) = scoped_with_plugins(p, id, plugins)?;
+    opened(scoped_with_plugins(p, id, plugins)?, seed)
+}
+fn opened((active, nav): (Project, Navigation), seed: u32) -> Result<(Arcade, Navigation)> {
     let stage = nav.stage.as_deref().ok_or("missing level stage")?;
     let game = Arcade::start_with_seed(
         &active,
@@ -485,8 +495,12 @@ pub fn preflight(p: &Project) -> Result<()> {
         return load(p, &c.initial).map(|_| ()).map_err(|e| format!("game.play.levels.cells.stream: {e}"));
     }
     if let Some(c) = config(p) {
+        // Who owns what is the same for every level.
+        let layout = Layout::new(p, c)?;
+        let plugins = Arc::new(crate::plugin::global_sim_registry());
         for name in c.scenes.keys().filter(|k| **k != c.initial) {
-            load(p, name).map_err(|e| format!("game.play.levels.scenes.{name}: {e}"))?;
+            let scoped = scoped_in(p, c, &layout, name, plugins.clone());
+            scoped.and_then(|s| opened(s, p.game.seed)).map_err(|e| format!("game.play.levels.scenes.{name}: {e}"))?;
         }
     }
     Ok(())

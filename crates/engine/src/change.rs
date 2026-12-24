@@ -83,7 +83,7 @@ pub fn diff(a:&Project,b:&Project)->Result<Vec<Value>>{
             scene:Scene{
                 entities:scene.entities.iter().filter(|e|entities.get(&*e.id)!=Some(e)).cloned().collect(),
                 schema:scene.schema,scene:scene.scene.clone(),prefabs:scene.prefabs.clone(),prefab_trees:scene.prefab_trees.clone(),
-                recipes:scene.recipes.clone(),instances:scene.instances.clone(),
+                recipes:scene.recipes.clone(),instances:scene.instances.clone(),places:Default::default(),
             },
             assets:p.assets.iter().filter(|(k,v)|other.assets.get(*k)!=Some(v)).map(|(k,v)|(k.clone(),v.clone())).collect(),
             game:p.game.clone(),ui:p.ui.clone(),routes:p.routes.clone(),kits:p.kits.clone(),scripts:p.scripts.clone(),documents:p.documents.clone(),

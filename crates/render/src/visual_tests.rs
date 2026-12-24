@@ -4007,3 +4007,20 @@ fn visual_geometry_budget_checks_fixed_plus_largest_clustered_page() {
     assert!(check_visual_geometry_budget(60_000, 60_000, (50_000, 150_000), 100_000, 300_000).is_err());
     assert!(check_visual_geometry_budget(20_000, 200_000, (50_000, 150_000), 100_000, 300_000).is_err());
 }
+
+#[test]
+fn a_part_moves_only_with_something_above_it_however_deep_it_lies() {
+    for n in [3, 40, 4096] {
+        let mut p = world::fixtures::example();
+        p.scene.entities = (0..n).map(|i| {
+            serde_json::from_value(serde_json::json!({"id": format!("n{i}"), "name": "Link", "components": {"Transform": {}}})).unwrap()
+        }).collect();
+        for i in 1..n {
+            p.scene.entities[i].parent = Some(format!("n{}", i - 1));
+        }
+        let moves = |p: &Project| movable(p.scene.entities.last().unwrap(), |id| p.by_id(id));
+        assert!(!moves(&p), "{n}");
+        p.scene.entities[0].components.driver = Some(Default::default());
+        assert!(moves(&p), "{n}");
+    }
+}

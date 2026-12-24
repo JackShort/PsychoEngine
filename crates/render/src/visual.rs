@@ -705,10 +705,11 @@ struct Part {
     /// value of `Planner::traced_sent` then.
     told: Option<(u64, bool)>,
 }
+/// Whether anything from an entity up to its root moves it. The way up has an
+/// end: `placement::Anchor` refuses a loop first.
 fn movable<'a>(entity: &'a world::Entity, by_id: impl Fn(&str) -> Option<&'a world::Entity>) -> bool {
     let mut current = Some(entity);
-    for _ in 0..=32 {
-        let Some(e) = current else { return false };
+    while let Some(e) = current {
         if e.components.driver.is_some() {
             return true;
         }
@@ -719,7 +720,7 @@ fn movable<'a>(entity: &'a world::Entity, by_id: impl Fn(&str) -> Option<&'a wor
         }
         current = e.parent.as_deref().and_then(&by_id);
     }
-    true
+    false
 }
 struct Root {
     id: String,

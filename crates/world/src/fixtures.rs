@@ -25,6 +25,7 @@ pub fn example()->Project{
             retired_armies:(),
         },
         scene:Scene{
+            places:Default::default(),
             schema:ENGINE_API,
             scene:"main".into(),
             entities:vec![Entity{
