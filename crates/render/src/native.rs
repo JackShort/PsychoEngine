@@ -1286,6 +1286,23 @@ mod headless_tests {
         assert!(renderer.program.lighting == module && !renderer.steady.rtt.has_targets());
     }
 
+    /// A frame that needs a pipeline waits for the one in progress and its own,
+    /// not for all that the thread was to compile first.
+    #[test]
+    fn a_pipeline_that_a_frame_needs_comes_before_the_others() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        let held = renderer.program.held();
+        let left = Kinds::MODELS.without(held);
+        let last = left.iter().last().unwrap();
+        assert!(left.iter().count() > 3, "too few are left to tell: {left:?}");
+        renderer.later = later::Later::start(&renderer.device, &renderer.program, left, Kinds::default());
+        renderer.admit_kinds(Kinds::one(last)).expect("admit_kinds");
+        let new = renderer.program.held().without(held);
+        assert!(new.has(last) && new.iter().count() <= 2, "waited for {new:?}");
+    }
+
     /// The thread for the old shader may be deep inside the driver when a scene
     /// brings another one. Frames go on, and the thread for the new one follows.
     #[test]

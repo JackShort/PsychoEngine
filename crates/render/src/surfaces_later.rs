@@ -62,7 +62,7 @@ pub(super) struct Later{
 }
 #[cfg(not(target_arch="wasm32"))]
 impl Later{
-    fn start(d:&Device,p:&Programs,kinds:Kinds,first:Kinds)->Option<Self>{
+    pub(super) fn start(d:&Device,p:&Programs,kinds:Kinds,first:Kinds)->Option<Self>{
         let (send,ready)=std::sync::mpsc::channel();
         let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first=Arc::new(std::sync::atomic::AtomicU16::new(first.bits()));
@@ -398,8 +398,10 @@ impl Renderer{
         if missing(&self.program).is_empty(){return Ok(())}
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=self.later.take_if(|l|l.module==self.program.lighting){
-            // Wait for the thread to finish them, if it can.
+            // Wait for the thread to finish them, if it can, before all it has left.
+            later.first.store(missing(&self.program).bits(),std::sync::atomic::Ordering::Relaxed);
             while !missing(&self.program).is_empty()&&let Ok((kind,made))=later.ready.recv(){self.store(kind,made);}
+            later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);
             self.later=Some(later);
         }
         let wanted=missing(&self.program);
