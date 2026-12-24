@@ -904,6 +904,16 @@ fn skyscraper_bakes_ten_stacked_floors_and_high_altitude_surfaces() {
         )
         .unwrap();
     assert_eq!(sky["reachable"], true, "{sky}");
+
+    // Whatever the heights round to, the search for floors ends at the lowest one.
+    let cfg: Config = parse(json!({"bounds":[-1,-1,1,1],"cell":1.0}));
+    for i in 0..300 {
+        let mut p = Physics::default();
+        wall(&mut p, "low", BodyKind::Static, [0., 0.25 + 0.0041 * i as f32, 0.], [1., 0.25, 1.]);
+        wall(&mut p, "high", BodyKind::Static, [0., 5.21 + 0.031 * i as f32, 0.], [1., 0.25, 1.]);
+        let mesh = Mesh::bake(&cfg, &t, -100., &p).unwrap();
+        assert!(mesh.layers["walk"].columns.iter().all(|c| c.len() == 2), "{i}");
+    }
 }
 
 #[test]

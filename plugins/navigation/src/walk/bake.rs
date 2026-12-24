@@ -768,6 +768,9 @@ impl Context<'_> {
                 loop {
                     let span = (top - y_lo).max(1.0);
                     let distance = span.min(RAY_CHUNK);
+                    // The end of the ray does not tell: rounding can leave it above the bottom,
+                    // time after time.
+                    let last = span <= RAY_CHUNK;
                     let q = PhysicsQuery::Ray {
                         origin: [x, top, z],
                         direction: [0., -1., 0.],
@@ -784,7 +787,7 @@ impl Context<'_> {
                     for h in hits {
                         candidates.push((h.point, h.normal, h.id));
                     }
-                    if top - distance <= y_lo {
+                    if last {
                         break;
                     }
                     top = (top - distance + 1.0).max(y_lo);
