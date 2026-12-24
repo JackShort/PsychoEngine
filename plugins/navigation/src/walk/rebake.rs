@@ -108,7 +108,7 @@ fn blank() -> Span {
         support: Arc::from(""),
         poly: u32::MAX,
         first_edge: 0,
-        edges: vec![],
+        edges: Default::default(),
     }
 }
 fn removed() -> Link {

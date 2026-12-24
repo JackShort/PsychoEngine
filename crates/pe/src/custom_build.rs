@@ -1445,7 +1445,7 @@ fn render_cargo_toml(
 
     if target == BuildTarget::Web {
         out.push('\n');
-        out.push_str(&web_profile());
+        out.push_str(&web_profile(first_party));
         // A game's own plugin runs in every tick as well.
         for ext in third_party {
             out.push_str(&format!(
@@ -1458,13 +1458,16 @@ fn render_cargo_toml(
     out
 }
 
-/// The sections of the engine's own workspace that say how the browser player is built.
-fn web_profile() -> String {
+/// The sections of the engine's own workspace that say how the browser player is built, without
+/// those of plugins that aren't in this one.
+fn web_profile(plugins: &[PluginCatalogEntry]) -> String {
     let mut inside = false;
     let mut out = String::new();
     for line in include_str!("../../../Cargo.toml").lines() {
         if line.starts_with('[') {
+            let plugin = line.strip_prefix("[profile.web.package.").map(|v| v.trim_end_matches(']')).filter(|v| v.starts_with("pe-"));
             inside = line.starts_with("[profile.web]") || line.starts_with("[profile.web.");
+            inside &= plugin.is_none_or(|name| plugins.iter().any(|p| p.crate_name == name));
         }
         if inside && !line.is_empty() && !line.starts_with('#') {
             out.push_str(line);
@@ -2673,7 +2676,11 @@ mod tests {
         assert!(web_toml.contains("codegen-units = 1"));
         assert!(!web_toml.contains("engine = {"));
         assert!(!web_toml.contains("pe-vfx"));
+        assert!(!web_toml.contains("pe-navigation"));
         assert!(!web_toml.contains("crates/interface"));
+        let navigation = *lookup_catalog("navigation").unwrap();
+        let web_nav_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[navigation], &[]);
+        assert!(web_nav_toml.contains("[profile.web.package.pe-navigation]\nopt-level = \"s\""));
 
         let ui = *lookup_catalog("ui").unwrap();
         let web_ui_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[ui], &[]);

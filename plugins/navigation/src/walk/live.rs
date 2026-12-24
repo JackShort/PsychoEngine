@@ -561,7 +561,7 @@ impl Mesh {
                     } else {
                         json!({"id":k,"polygon":l.poly_of(k as Cell),"foot":cell.at,"normal":cell.normal,
                        "support":cell.support.as_ref(),"blocked":v.blocked(cell.at,cell.at,None)?,
-                       "edges":cell.edges})
+                       "edges":cell.edges[..]})
                     }
                 }
             })

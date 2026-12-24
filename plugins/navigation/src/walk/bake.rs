@@ -112,8 +112,11 @@ pub(super) struct Span {
     pub support: Arc<str>,
     pub poly: u32,
     pub first_edge: u32,
-    pub edges: Vec<Edge>,
+    pub edges: Edges,
 }
+/// The steps out of a span. A region has hundreds of thousands of spans, and nearly all of them
+/// have the eight steps of a flat floor, so these lie in the span itself.
+pub(super) type Edges = smallvec::SmallVec<[Edge; 8]>;
 impl Span {
     pub fn dead(&self) -> bool {
         self.column == usize::MAX
@@ -719,7 +722,7 @@ impl Context<'_> {
                     support: Arc::from(support),
                     poly: u32::MAX,
                     first_edge: 0,
-                    edges: vec![],
+                    edges: Edges::new(),
                 });
                 layer.columns[column].push(slot);
             }

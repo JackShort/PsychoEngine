@@ -6,7 +6,7 @@
 //! and supports incremental updates from the previous region mesh that are
 //! bit-identical to a fresh assembly.
 use super::*;
-use bake::{Grid, Layer, LazyMerge, Span, Stats};
+use bake::{Edges, Grid, Layer, LazyMerge, Span, Stats};
 use graph::Edge;
 
 /// Spans in an assembled region, across profiles.
@@ -26,6 +26,8 @@ const DIRS: [(i32, i32); 8] = [
     (1, -1),
     (-1, -1),
 ];
+/// `DIRS` in the order of the columns that they lead to, so that the steps come out sorted.
+const BY_COLUMN: [usize; 8] = [7, 3, 6, 1, 0, 5, 2, 4];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) enum PackedTarget {
@@ -434,6 +436,8 @@ pub struct Tiled {
     pub once: BTreeSet<([i32; 3], [i32; 3])>,
     /// Span ranges of each cell per profile.
     pub ranges: BTreeMap<String, Vec<([i32; 3], u32, u32)>>,
+    /// Per profile and sorted, the only spans that can have steps out of their cell.
+    pub touched: BTreeMap<String, Vec<u32>>,
     pub exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
 }
 impl std::fmt::Debug for Tiled {
@@ -534,7 +538,7 @@ fn unpack_tile_local(
             support: packed.supports[packed.support_idx[i] as usize].clone(),
             poly: u32::MAX,
             first_edge: 0,
-            edges: Vec::with_capacity(packed.mask[i].count_ones() as usize),
+            edges: Edges::new(),
         });
     }
 
@@ -548,10 +552,11 @@ fn unpack_tile_local(
         let uz = (lcol / k) as i32;
         let a_at = local_ats[i];
         let edges = &mut layer.spans[(base + i as u32) as usize].edges;
-        for (bit, &(dx, dz)) in DIRS.iter().enumerate() {
+        for bit in BY_COLUMN {
             if bits & (1u8 << bit) == 0 {
                 continue;
             }
+            let (dx, dz) = DIRS[bit];
             let nx = (ux + dx) as u32;
             let nz = (uz + dz) as u32;
             let v_local = col_first[(nz * k + nx) as usize];
@@ -967,6 +972,7 @@ pub fn assemble_in(
     let mut joined = BTreeSet::new();
     let mut once = BTreeSet::new();
     let mut ranges = BTreeMap::new();
+    let mut touches = BTreeMap::new();
     let mut total = 0;
 
     for (name, profile) in &config.profiles {
@@ -1029,6 +1035,7 @@ pub fn assemble_in(
         )?;
         layers.insert(name.clone(), layer);
         ranges.insert(name.clone(), range);
+        touches.insert(name.clone(), touched);
     }
 
     let digests = tiles.iter().map(|(c, t)| (c, &t.digest)).collect::<Vec<_>>();
@@ -1048,6 +1055,7 @@ pub fn assemble_in(
             joined,
             once,
             ranges,
+            touched: touches,
             exists,
         })),
     })
@@ -1100,6 +1108,7 @@ pub fn update_in(
     let mut joined = BTreeSet::new();
     let mut once = BTreeSet::new();
     let mut ranges = BTreeMap::new();
+    let mut touches = BTreeMap::new();
     let mut total = 0;
 
     for (name, profile) in &config.profiles {
@@ -1119,6 +1128,7 @@ pub fn update_in(
                 "a streamed region exceeds {MAX_TILED} walk spans. Lower cells.stream budget.maxLive or raise navigation.cell"
             ));
         }
+        let prev_touched = prev_tiled.touched.get(name).map_or(&[][..], |v| v);
         let prev_w = prev_layer.grid.width;
         let same_grid = prev_x0 == x0 && prev_z0 == z0 && prev_w == grid.width;
         let mut layer = Layer {
@@ -1161,6 +1171,9 @@ pub fn update_in(
                 } else {
                     cell_offset(*c, origin, size)
                 };
+                let moved = |v: u32| (i64::from(v) + delta) as u32;
+                let first = prev_touched.partition_point(|&s| s < old_base);
+                let mut touched = prev_touched[first..].iter().copied().peekable();
                 for i in 0..len as usize {
                     let prev_s = &prev_layer.spans[old_base as usize + i];
                     let column = if same_grid {
@@ -1181,26 +1194,16 @@ pub fn update_in(
                         let lat = packed.local_at(i, k, tile.margin, tile.grid_min, tile.spacing);
                         [lat[0] + off[0], lat[1] + off[1], lat[2] + off[2]]
                     };
-                    let edges = if delta == 0
-                        && prev_s.edges.iter().all(|e| intra_cell_edge(e, old_base, old_end))
-                    {
-                        prev_s.edges.clone()
-                    } else {
-                        let mut out = Vec::with_capacity(prev_s.edges.len());
-                        for e in &prev_s.edges {
-                            if intra_cell_edge(e, old_base, old_end) {
-                                out.push(Edge {
-                                    to: (i64::from(e.to) + delta) as u32,
-                                    cost: e.cost,
-                                    link: None,
-                                    sides: e.sides.map(|[a, b]| {
-                                        [(i64::from(a) + delta) as u32, (i64::from(b) + delta) as u32]
-                                    }),
-                                });
-                            }
+                    let mut edges = Edges::from_slice(&prev_s.edges);
+                    if touched.next_if_eq(&(old_base + i as u32)).is_some() {
+                        edges.retain(|e| intra_cell_edge(e, old_base, old_end));
+                    }
+                    if delta != 0 {
+                        for e in &mut edges {
+                            e.to = moved(e.to);
+                            e.sides = e.sides.map(|v| v.map(moved));
                         }
-                        out
-                    };
+                    }
                     let span_id = new_base + i as u32;
                     layer.columns[column].push(span_id);
                     layer.spans.push(Span {
@@ -1239,6 +1242,7 @@ pub fn update_in(
         )?;
         layers.insert(name.clone(), layer);
         ranges.insert(name.clone(), range);
+        touches.insert(name.clone(), touched);
     }
 
     let digests = tiles.iter().map(|(c, t)| (c, &t.digest)).collect::<Vec<_>>();
@@ -1258,6 +1262,7 @@ pub fn update_in(
             joined,
             once,
             ranges,
+            touched: touches,
             exists,
         })),
     })

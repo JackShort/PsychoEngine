@@ -256,7 +256,7 @@ fn two_tiles(c: &Config, t: &Terrain, p: &Physics) -> Mesh {
     // The second cell may also arrive later.
     let first = join(&tiles[..1]);
     let grown = tiles::update_in(&first, c, 4, [0; 3], [0; 3], -2., None, &tiles, exists.clone()).unwrap();
-    let edges = |m: &Mesh| m.layers["walk"].spans.iter().map(|s| json!(s.edges)).collect::<Vec<_>>();
+    let edges = |m: &Mesh| m.layers["walk"].spans.iter().map(|s| json!(s.edges[..])).collect::<Vec<_>>();
     assert_eq!(edges(&mesh), edges(&grown));
     mesh
 }
