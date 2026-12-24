@@ -838,8 +838,8 @@ struct Root {
     parts: Vec<Part>,
     /// How it looked in the last frame, when that can be told from numbers.
     look: Option<rest::Look>,
-    /// Since it is hidden, the value of `Planner::traced_sent` at the start.
-    hidden: Option<u64>,
+    /// Whether nothing of it shows, and so none of its decals.
+    hidden: bool,
     /// Whether a part shows the pieces of a broken model, and whether it is
     /// broken now.
     breaks: bool,
@@ -863,7 +863,7 @@ impl Root {
             home: None,
             parts: vec![],
             look: None,
-            hidden: None,
+            hidden: false,
             breaks: false,
             broken: false,
             last_parent: fallback,
@@ -1952,6 +1952,7 @@ impl Planner {
             let stand = self.ready.stand(root_index).unwrap_or_else(|| root.stand(seconds, &mut lookup));
             root.last_parent = stand.parent;
             let absent = root.absent(&stand);
+            root.hidden = absent;
             let ready::Stand { state, parent, driven } = stand;
             let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
@@ -4302,7 +4303,7 @@ impl Visuals {
         bone: Option<&str>,
     ) -> Option<crate::decals::Attachment> {
         let root = self.planner.roots.iter().find(|r| r.id == actor_id)?;
-        let visible = root.hidden.is_none();
+        let visible = !root.hidden;
         let primary = root.parts.iter().find(|p| p.primary).or_else(|| root.parts.first());
         let mesh_world = primary.map_or(root.last_parent, |p| root.last_parent * p.local);
         let Some(bone_name) = bone else {

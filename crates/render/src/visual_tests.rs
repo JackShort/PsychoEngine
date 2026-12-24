@@ -1746,6 +1746,7 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             assert_eq!(plan.stats.high, usize::from(frame >= 45 && view.px > 1.), "frame {frame}");
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        assert!(kept.roots.iter().all(|r| r.hidden != state.visible), "decals go with the actor, frame {frame}");
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
         assert_eq!(ready(&anew), 0);
         if frame % 5 == 4 && state.section_mask == u32::MAX {
