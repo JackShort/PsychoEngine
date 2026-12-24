@@ -381,7 +381,7 @@ fn multi_part_falling_lumps_use_compound_convex_colliders() {
 }
 
 #[test]
-fn chaos_style_fields_anchors_propagation_removal_and_partial_repair() {
+fn fields_anchors_propagation_removal_and_partial_repair() {
     let call = |t: &mut Town, method: &str, args: Value| {
         t.with(|s, ctx| command(&mut s.wrecks, method, &args, ctx)).unwrap().unwrap()
     };

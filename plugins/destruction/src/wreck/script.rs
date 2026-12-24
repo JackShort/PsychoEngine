@@ -60,7 +60,7 @@ pub fn methods() -> Vec<ScriptMethodDesc> {
         ),
         ScriptMethodDesc::command(
             "applyField",
-            "Apply an immediate or scheduled Chaos-style spatial field (strain, impulse, radialVelocity, crumble, anchor, releaseAnchor, wake, sleep, repair) across one or all breakable models.",
+            "Apply an immediate or scheduled spatial field (strain, impulse, radialVelocity, crumble, anchor, releaseAnchor, wake, sleep, repair) across one or all breakable models.",
             json!({"type": "object", "properties": {
                 "target": entity,
                 "shape": {"type": "string", "enum": ["uniform", "sphere", "box", "slab", "cylinder", "ray"]},
@@ -119,7 +119,7 @@ pub fn methods() -> Vec<ScriptMethodDesc> {
         ),
         ScriptMethodDesc::command(
             "cacheRecord",
-            "Start or stop recording a deterministic Chaos-style destruction cache track for a breakable entity.",
+            "Start or stop recording a deterministic destruction cache track for a breakable entity.",
             json!({"type": "object", "required": ["target"], "properties": {
                 "target": entity, "name": {"type": "string"}, "stop": {"type": "boolean"}
             }}),

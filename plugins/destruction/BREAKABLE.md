@@ -2,7 +2,7 @@
 
 Give the engine a finished building and it breaks: hits knock pieces out of it, what loses its support comes down, floors crush what they land on, and heaps of rubble stay. The model may have any number of triangles and uses [clustered detail](../../docs/clustered-geometry.md) before and after it breaks.
 
-This is the counterpart of a Geometry Collection in Unreal Engine. The pieces are made ahead of time, but the finished model stays on screen until the first piece comes off. An untouched building therefore costs what it did before.
+The pieces are made ahead of time, but the finished model stays on screen until the first piece comes off. An untouched building therefore costs what it did before.
 
 ## Cut a model
 
@@ -25,7 +25,7 @@ It makes the asset `office.broken` beside `office` and attaches it to every enti
 | `pattern` | `voronoi` | Fracture pattern: `voronoi`, `masonry` (running-bond bricks), `directional` (wood/beam splinters), `clustered` (dense focal zones), `radial` (concentric spiderweb rings), or `planar` (exact custom slicing planes). |
 | `levels` | `0` | Multi-level clustering depth (`0` to `4`). Higher levels group touching pieces into nested parent clusters that break apart along coarse seams first and shatter into finer children on secondary impacts. |
 | `clusterScale` | `2.5` | Spatial growth factor per cluster hierarchy level. |
-| `ops` | `[]` | Procedural Dataflow-style modifier stack (`anchor`, `unbreakable`, `material`, `joinStrength`, `weakPlane`, `cluster`) evaluated after cutting. |
+| `ops` | `[]` | Procedural modifier stack (`anchor`, `unbreakable`, `material`, `joinStrength`, `weakPlane`, `cluster`) evaluated after cutting. |
 | `paint`, `uv` | | Vertex color and texture place of the faces inside a break. |
 | `rubble` | `0.5` | Share of the crushed material that stays as heaps. `0` leaves none. |
 | `seed` | `1` | Another number makes other pieces. |
@@ -58,7 +58,7 @@ A part without a `form` has that of its parent. Parts with the form `whole`, suc
 | `impactScale` | auto | Optional damage-per-excess-impulse multiplier for collision fracturing. |
 | `impactRadius` | auto | Optional impact radius (m) for collision damage. |
 | `debris` | `true` | Automatically emit GPU cosmetic shards, dust, and water-entry splashes on breaks. |
-| `propagation` | `0` | Chaos-style strain propagation factor (`0` to `4`) across neighboring standing joins. |
+| `propagation` | `0` | Strain propagation factor (`0` to `4`) across neighboring standing joins. |
 | `clusterStrength` | `1.8` | Intra-cluster join strength multiplier per hierarchy level. |
 | `removeAfterTicks` | `0` | Optional sleep-removal delay (ticks) after which resting chunks crumble into rubble heaps. |
 | `clusterGroup` | | Optional Cluster Union group name welding adjacent breakable entities into one shared structural load graph. |
@@ -72,9 +72,9 @@ const {health, falling} = stone.condition({target: "office"})
 ```
 
 - `strike` damages everything breakable within `radius` of `point`. Add `target` to hit only one building, which then takes all of the damage however little of it is near. With `to`, the blow runs along a line, for a rail or a beam. `impulse` in newton seconds throws the pieces. Without it they fly just clear of the wall.
-- `applyField` / `cancelField` / `fields` apply immediate or scheduled Chaos-style spatial fields (`uniform`, `sphere`, `box`, `slab`, `cylinder`, `ray` with `none`/`linear`/`quadratic` falloff) in modes `strain`, `impulse`, `radialVelocity`, `crumble`, `anchor`, `releaseAnchor`, `wake`, `sleep`, and clearance-checked partial `repair`.
+- `applyField` / `cancelField` / `fields` apply immediate or scheduled spatial fields (`uniform`, `sphere`, `box`, `slab`, `cylinder`, `ray` with `none`/`linear`/`quadratic` falloff) in modes `strain`, `impulse`, `radialVelocity`, `crumble`, `anchor`, `releaseAnchor`, `wake`, `sleep`, and clearance-checked partial `repair`.
 - `union` / `unweld` / `unions` dynamically weld or detach multiple breakable entities in a shared Cross-Entity Cluster Union so support and collapse propagate across entity seams.
-- `cacheRecord` / `cachePlay` / `cacheSeek` / `cacheStop` / `cacheLoad` / `cacheExport` / `caches` record deterministic Chaos-style destruction cache tracks and replay or scrub them forward/backward with zero rigid-body physics overhead.
+- `cacheRecord` / `cachePlay` / `cacheSeek` / `cacheStop` / `cacheLoad` / `cacheExport` / `caches` record deterministic destruction cache tracks and replay or scrub them forward/backward with zero rigid-body physics overhead.
 - `inspectBreakable` inspects live structural load ratios (`force / strength`), piece states, cluster hierarchy IDs, active lump colliders, and ready-to-render `debugLines` for `debug-draw` overlays without mutating intact models.
 - `condition` returns `health`, `most`, `standing`, `pieces`, `moving`, `top` in metres above the entity, `broken` and `falling`.
 - `collapse` brings a building down at once. `repair` makes it whole again.

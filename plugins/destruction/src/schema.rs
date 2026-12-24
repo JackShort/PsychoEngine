@@ -1169,7 +1169,7 @@ pub struct BreakableComponent {
     /// Make what still stands solid. An authored Body keeps its layers and is replaced once a
     /// piece is gone.
     pub collision: bool,
-    /// Automatically damage this model from strong physics collisions (matches UE Chaos default).
+    /// Automatically damage this model from strong physics collisions.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub impact_damage: bool,
     /// Optional minimum normal impulse (N·s) for automatic collision damage. When unset, scales

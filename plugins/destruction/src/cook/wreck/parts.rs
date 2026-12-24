@@ -213,7 +213,7 @@ pub(super) fn gather(
     }
 }
 
-/// Multi-level hierarchical clustering over connected pieces (UE Geometry Collection hierarchy).
+/// Multi-level hierarchical clustering over connected pieces.
 /// Returns `(per_part_cluster_ids, join_levels, cluster_counts_per_level)`.
 pub(super) fn cluster(
     parts: &[Part],

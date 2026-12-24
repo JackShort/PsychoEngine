@@ -237,7 +237,7 @@ impl Wreck {
             reach += t.pitch * 0.5;
         }
         self.unsure = true;
-        // Optional Chaos-style strain propagation across adjacent standing joins.
+        // Optional strain propagation across adjacent standing joins.
         let prop = s.def.traits.propagation;
         if prop > 0.0 {
             let mut extra = vec![0f32; t.parts.len()];
@@ -956,7 +956,7 @@ impl Wrecks {
     /// Before the solver runs: tick scheduled fields, solve Cluster Unions & local structural
     /// support, and give new lumps their physics bodies.
     pub fn before(&mut self, ctx: &mut TickCtx<'_>, most: usize) -> Result<()> {
-        // Tick active scheduled Chaos-style spatial fields in deterministic ID order.
+        // Tick active scheduled spatial fields in deterministic ID order.
         if !self.fields.is_empty() {
             let due: Vec<ScheduledField> = self
                 .fields
@@ -1018,7 +1018,7 @@ impl Wrecks {
     }
 
     /// Convert strong external physics collisions into localized structural damage on both intact
-    /// and broken breakable models (matching UE Chaos `bEnableDamageFromCollision`).
+    /// and broken breakable models.
     fn external_impacts(&mut self, ctx: &TickCtx<'_>, min_impact_floor: f32) {
         let events = ctx.physics.events();
         if self.defs.is_empty() || events.is_empty() {
@@ -1273,7 +1273,7 @@ impl Wrecks {
         Ok(())
     }
 
-    /// Submit an immediate or scheduled Chaos-style spatial field against one or all breakable
+    /// Submit an immediate or scheduled spatial field against one or all breakable
     /// entities. Returns `(affected_or_field_id, effective_tick)`.
     pub fn submit_field(
         &mut self,
@@ -1315,7 +1315,7 @@ impl Wrecks {
         &self.fields
     }
 
-    /// Apply one tick of a Chaos-style spatial field immediately.
+    /// Apply one tick of a spatial field immediately.
     fn apply_field_now(
         &mut self,
         ctx: &mut TickCtx<'_>,
@@ -1677,9 +1677,8 @@ impl Wrecks {
         }
         Ok(total_affected)
     }
-    /// Live structural, strain, cluster, and collision hull inspection for `debug-draw` overlays
-    /// (Chaos `ConnectionGraph` / `Strain` / `Collision` debug parity). Works on intact and broken
-    /// models without mutating state.
+    /// Live structural, strain, cluster, and collision hull inspection for `debug-draw` overlays.
+    /// Works on intact and broken models without mutating state.
     pub(super) fn inspect(&self, id: &str, args: &serde_json::Value, ctx: &world::plugin::QueryCtx<'_>) -> serde_json::Value {
         use serde_json::json;
         let Some(def) = self.defs.get(id) else {

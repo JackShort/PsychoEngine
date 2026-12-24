@@ -1,4 +1,4 @@
-//! Deterministic Destruction Cache (Chaos Cache equivalent): record breakable simulations into
+//! Deterministic destruction cache: record breakable simulations into
 //! compact sparse tracks and play them back or scrub forward/backward at arbitrary speed with zero
 //! rigid-body physics overhead.
 use super::*;

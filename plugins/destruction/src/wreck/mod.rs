@@ -325,7 +325,7 @@ impl Log {
     }
 }
 
-/// Spatial shape of a Chaos-style runtime field on breakable models.
+/// Spatial shape of a runtime field on breakable models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FieldShape {
@@ -364,7 +364,7 @@ pub enum FieldMode {
     Repair,
 }
 
-/// Immediate or scheduled Chaos-style spatial field targeting one or all breakable entities.
+/// Immediate or scheduled spatial field targeting one or all breakable entities.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Field {

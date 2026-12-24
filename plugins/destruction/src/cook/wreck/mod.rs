@@ -155,8 +155,8 @@ impl Region {
     }
 }
 
-/// Non-destructive composable modifier applied during `destruction.breakable` (PsychoEngine's
-/// deterministic JSON equivalent of UE Dataflow graph nodes).
+/// Non-destructive composable modifier applied during `destruction.breakable`.
+/// The same modifiers in the same order always give the same model.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Modifier {
@@ -236,7 +236,7 @@ pub struct Recipe {
     /// Fracture pattern (voronoi, masonry, directional, clustered, radial, planar).
     #[serde(default)]
     pub pattern: Pattern,
-    /// Ordered non-destructive Dataflow-style modifiers (anchors, weak seams, material overrides, clusters).
+    /// Ordered non-destructive modifiers (anchors, weak seams, material overrides, clusters).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<Modifier>,
     /// Paint of the faces of a break. The paint of the wall itself if unset.
@@ -752,7 +752,7 @@ pub fn cut(data: &Imported, recipe: &Recipe) -> Result<Wreck> {
     let mut join_strengths = vec![1.0f32; joins.len()];
     let mut effective_levels = recipe.levels;
 
-    // Apply ordered Dataflow-style modifiers (`recipe.ops`).
+    // Apply ordered modifiers (`recipe.ops`).
     for op in &recipe.ops {
         let matches = |i: usize, region: &Option<Region>, mat_filter: &Option<String>, parts: &[parts::Part], part_mat: &[u16], palette: &[String]| {
             let c = (parts[i].lo + parts[i].hi) * 0.5;
