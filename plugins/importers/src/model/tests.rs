@@ -47,6 +47,8 @@ mod obj;
 mod compressed;
 #[path = "ktx_tests.rs"]
 mod ktx2;
+#[path = "nesting_tests.rs"]
+mod nesting;
 #[path = "usd_tests.rs"]
 mod usd;
 

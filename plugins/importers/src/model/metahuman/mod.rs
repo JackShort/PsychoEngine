@@ -18,7 +18,7 @@ mod scan;
 mod skeleton;
 mod textures;
 #[cfg(test)]
-mod fbx_writer;
+pub(crate) mod fbx_writer;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]

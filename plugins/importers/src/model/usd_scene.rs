@@ -36,9 +36,6 @@ const MAX_LINKS: usize = 8;
 const MAX_OPS: usize = 64;
 const MAX_INFLUENCES: usize = 64;
 const NONE: u32 = u32::MAX;
-/// The text parser recurses once per nested prim, variant or dictionary, up
-/// to its own limit of 256. This stack holds that on any calling thread.
-const STACK: usize = 32 << 20;
 
 /// One line, without the source excerpt a parse error carries.
 fn fail(error: impl std::fmt::Display) -> anyhow::Error {
@@ -2458,16 +2455,6 @@ impl<'a> Scene<'a> {
 
 impl Source {
     pub(super) fn read_usd(&mut self, files: &Files, file: &str, settings: &Value) -> Result<()> {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(STACK)
-                .spawn_scoped(scope, || self.read_stage(files, file, settings))
-                .context("the USD reader could not start")?
-                .join()
-                .map_err(|_| anyhow::anyhow!("the USD reader stopped unexpectedly"))?
-        })
-    }
-    fn read_stage(&mut self, files: &Files, file: &str, settings: &Value) -> Result<()> {
         let stage = open(files, file)?;
         let root = stage.prim(sdf::Path::abs_root()).map_err(fail)?;
         let up = root

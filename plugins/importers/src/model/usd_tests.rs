@@ -687,7 +687,7 @@ fn malformed_stages_are_rejected_with_reasons() {
     assert!(text(nest(260)).contains("more than 256 deep"));
     assert!(text(nest(4000)).contains("nested more than 256 deep"));
     // Nesting inside the parser's limit is read on the importer's own stack,
-    // whatever thread calls it.
+    // whatever thread calls it. So is everything after the parser.
     let deep = format!(
         "#usda 1.0\n(\n    customLayerData = {{\n{}int leaf = 1\n{}    }}\n)\n{}",
         "dictionary d = {\n".repeat(200),
@@ -955,7 +955,7 @@ fn damaged_layers_never_panic() {
                     damaged[b..b + count].copy_from_slice(&piece);
                 }
             }
-            // The reader runs on its own thread, so a panic there arrives as
+            // The importer runs on its own thread, so a panic there arrives as
             // this error rather than failing the test. A release build aborts.
             if let Err(error) = convert(name, &damaged, &json!({"allNodes":true})) {
                 assert!(!format!("{error:#}").contains("stopped unexpectedly"), "{name}: {error:#}");

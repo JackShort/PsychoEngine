@@ -1350,7 +1350,25 @@ fn weights(
 fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     convert_with_limit(file, bytes, settings, world::budgets::UNLIMITED_BYTES)
 }
+/// Room for a whole import, whatever thread asks for one. The readers follow
+/// the nesting of a file: the USD text parser takes a call per prim, variant
+/// or dictionary, up to its own limit of 256, and FBX nodes go 512 deep. What
+/// builds the model has long functions, with up to 70 KiB in a single call
+/// where nothing is optimized.
+const STACK: usize = 32 << 20;
+
 fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("model import".into())
+            .stack_size(STACK)
+            .spawn_scoped(scope, || convert_here(file, bytes, settings, max_file_bytes))
+            .context("the model importer could not start")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("the model importer stopped unexpectedly"))?
+    })
+}
+fn convert_here(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
     surfaces::texture_edge(settings)?;
     let lightmaps = lightmap::requested(settings)?;
     for values in settings["materials"].as_object().into_iter().flat_map(|m|m.values()) {
