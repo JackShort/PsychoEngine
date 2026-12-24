@@ -6,7 +6,7 @@
 struct SourceBlock {
     indices: vec4u, // first admission, one past end, birth count, output index
     schedule: vec4u, // demand period, slots/period, seed, sprite type
-    trail: vec4u, // first trail sample, sample count (0 = local space), reserved, reserved
+    trail: vec4u, // first trail sample, sample count (0 = local space), then as bits of an f32: size spread, speed away from the upright axis
     origin: vec4f, // world xyz, seconds/birth
     volume: vec4f, // spawn half extent, phase
     velocity: vec4f, // mean, lifetime
@@ -115,6 +115,15 @@ fn roll_id(v:u32)->u32{
 }
 fn noise3_id(v:u32)->vec3f{
     return vec3f(vec3u(roll_id(v),roll_id(v+1u),roll_id(v+2u))>>vec3u(8u))*(2./16777216.)-1.;
+}
+// Where in the birth volume a particle starts, as shares of its half extents, and which way is
+// outward from the upright axis there (zero when it is not pushed outward).
+struct Birth{place:vec3f,away:vec3f}
+fn birth_draw(n:vec3f,outward:f32)->Birth{
+    if outward==0.{return Birth(n,vec3f(0.));}
+    let a=n.x*3.14159265;
+    let way=vec3f(cos(a),0.,sin(a));
+    return Birth(way*sqrt(.5+.5*n.z)+vec3f(0.,n.y,0.),way*outward);
 }
 fn q_nlerp(a:vec4f,b:vec4f,t:f32)->vec4f{
     let b_aligned=select(b,-b,dot(a,b)<0.);
@@ -391,6 +400,14 @@ fn find_emitter_for_primary(gid:u32)->u32{
     return 0u;
 }
 
+// Three draws of a particle that no other of its attributes uses.
+fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,life:f32,seed:u32,spin:f32)->Simulated{
+    let draw=.5+.5*noise3_id(seed+12u);
+    let angle=(2.*draw.x-1.)*s.play.z+spin*age;
+    return Simulated(vec4f(center,radius),color,vec4f(f32(kind),angle,draw.y,sheet_frame(s,age,life,draw.z)));
+}
+// Random size of a particle around one. `Birth::size` in emission.rs draws the same.
+fn size_draw(seed:u32,spread:f32)->f32{return 1.+spread*noise3_id(seed+9u).x;}
 fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
     let clip=f.clip*vec4f(center,1.);
     let margin=radius*max(1.,aspect)*2.*f.lens.x/max(f.screen.xy,vec2f(1.));
@@ -451,6 +468,7 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
     var v0:vec3f;
     var tint_color:vec4f;
     var size=1.;
+    let birth_at=birth_draw(noise3_id(seed),bitcast<f32>(src.trail.w));
     if src.trail.y>=2u{
         let first=src.trail.x;
         let count=src.trail.y;
@@ -477,13 +495,13 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         let emit_pos=mix(s0.pos_time.xyz,s1.pos_time.xyz,frac);
         let emit_rot=q_nlerp(s0.rot,s1.rot,frac);
         size=bitcast<f32>(s1.counts.y);
-        start=emit_pos+quat_rotate(emit_rot,noise3_id(seed)*src.volume.xyz*size);
-        v0=quat_rotate(emit_rot,src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz)*bitcast<f32>(s1.counts.z);
+        start=emit_pos+quat_rotate(emit_rot,birth_at.place*src.volume.xyz*size);
+        v0=quat_rotate(emit_rot,src.velocity.xyz+birth_at.away+noise3_id(seed+3u)*src.spread.xyz)*bitcast<f32>(s1.counts.z);
         tint_color=mix(s0.color,s1.color,frac);
     }else{
         age=(f32(src.indices.z-1u-birth)+src.volume.w)*src.origin.w;
-        v0=src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz;
-        start=src.origin.xyz+noise3_id(seed)*src.volume.xyz;
+        v0=src.velocity.xyz+birth_at.away+noise3_id(seed+3u)*src.spread.xyz;
+        start=src.origin.xyz+birth_at.place*src.volume.xyz;
         tint_color=src.color;
     }
     let relative=sat(age/src.velocity.w);
@@ -526,11 +544,17 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         }
     }
     let center=vec3f(lateral.x,y,lateral.y);
-    let radius=mix(src.size.x,src.size.y,relative)*size;
-    let fade=smoothstep(0.,.035,relative)*(1.-smoothstep(.66,1.,relative));
+    let radius=mix(src.size.x,src.size.y,relative)*size*size_draw(seed,bitcast<f32>(src.trail.z));
+    let row=src.schedule.w>>SHEET_SHIFT;
+    var fade=smoothstep(0.,.035,relative)*(1.-smoothstep(.66,1.,relative));
+    var reach=max(1.,src.size.z);
+    if row>0u{
+        fade=sheet_fade(sheets.at[row-1u],relative);
+        reach=sheets.at[row-1u].play.w;
+    }
     let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
-    let margin=radius*max(1.,src.size.z)*2.*f.lens.x/f.screen.xy;
+    let margin=radius*reach*2.*f.lens.x/f.screen.xy;
     atomicAdd(&stats.evaluated,1u);
     var visible=clip.w>max(camera_near(),radius)&&clip.z>=0.&&clip.z<=clip.w&&
         all(abs(clip.xy)<vec2f(clip.w)+margin)&&opacity>.001;
@@ -543,6 +567,10 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         return;
     }
     atomicAdd(&stats.inView,1u);
+    if row>0u{
+        sprites[dst]=sheet_sprite(sheets.at[row-1u],src.schedule.w,center,radius,vec4f(tint_color.rgb,opacity),age,src.velocity.w,seed,src.size.w);
+        return;
+    }
     let angle=rand*TAU+src.size.w*age;
     sprites[dst]=Simulated(vec4f(center,radius),vec4f(tint_color.rgb,opacity),
                             vec4f(f32(src.schedule.w),angle,rand,src.size.z));
@@ -799,7 +827,9 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     st.prev_pos_size=vec4f(prev_p,radius);
     state_out[pid]=st;
 
-    let fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
+    let row=em.slot_info.w>>SHEET_SHIFT;
+    var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
+    if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
     let shown=select(0.,1.,alive&&enabled);
     let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
@@ -873,6 +903,17 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             vec4f(st.color_alpha.rgb,opacity),
             vec4f(7.+lit,half_d.x,half_d.y,half_d.z),
         );
+        return;
+    }
+
+    if row>0u{
+        let sheet=sheets.at[row-1u];
+        if !sprite_visible(pos,radius,sheet.play.w,opacity){
+            sprites[sprite_base]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+            return;
+        }
+        atomicAdd(&stats.inView,1u);
+        sprites[sprite_base]=sheet_sprite(sheet,em.slot_info.w,pos,radius,vec4f(st.color_alpha.rgb,opacity),age,life,rng,em.size_spin.w);
         return;
     }
 

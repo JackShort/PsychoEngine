@@ -325,6 +325,22 @@ pub fn write_program(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+/// Bind a new macOS bundle to its files with a signature that names nobody. The player brings one
+/// that covers the bare program, and macOS takes a bundle with only that for a damaged one. Equal
+/// bundles get equal signatures. Answers with a warning when this one could not have it.
+pub fn seal(app: &Path) -> Option<String> {
+    let why = if cfg!(target_os = "macos") {
+        let run = std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(app).stdin(std::process::Stdio::null()).output();
+        match run {
+            Ok(out) if out.status.success() => return None,
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => format!("codesign: {e}"),
+        }
+    } else {
+        "only a Mac can do that".into()
+    };
+    Some(format!("the application bundle is not sealed. macOS can call a downloaded copy damaged until you sign it. Reason: {why}"))
+}
 /// A Mac or Linux program needs a permission bit that Windows cannot store.
 pub fn check_host(target: Target) -> Result<()> {
     ensure!(cfg!(unix) || target.os == Os::Windows, "a {target} export needs file permissions that Windows does not keep. Export it on macOS or Linux");

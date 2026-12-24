@@ -2231,6 +2231,8 @@ fn cached_character_queries_include_pending_kinematic_targets() {
 mod memory_tests;
 #[path = "rest_tests.rs"]
 mod rest_tests;
+#[path = "level_tests.rs"]
+mod level_tests;
 #[path="mass_tests.rs"]
 mod mass_tests;
 #[path = "inertia_tests.rs"]

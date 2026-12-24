@@ -424,7 +424,7 @@ fn proxies_of(content: &Content, shown: impl Fn(usize) -> bool) -> (Vec<f32>, Ve
                 }
             };
             frames.push((at, rot));
-            let Some(v) = e.components.visual.as_ref().filter(|v| v.visible) else { continue };
+            let Some(v) = e.components.visual.as_ref().filter(|v| v.visible && !v.shadow_only) else { continue };
             let scale = Vec3::from_array(t.scale) * Vec3::from_array(v.scale);
             let centre = at + rot * Vec3::from_array(v.translation);
             let r = rot * Quat::from_array(v.rotation).normalize();

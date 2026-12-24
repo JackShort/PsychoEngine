@@ -50,6 +50,7 @@ pub struct CompiledMasterShader {
     pub vertex_depth_dispatch: String,
     pub vertex_shadow_dispatch: String,
     pub scene_gap: &'static str,
+    pub scene_bend: &'static str,
 }
 
 impl CompiledMasterShader {
@@ -64,6 +65,7 @@ impl CompiledMasterShader {
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", self.scene_gap)
+            .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", self.scene_bend)
     }
 }
 
@@ -342,7 +344,14 @@ var<private> oe_scene_gap: f32 = 1e9;
 fn oe_depth_fade(metres: f32) -> f32 {
     return clamp(oe_scene_gap / max(metres, 1e-4), 0.0, 1.0);
 }
+var<private> oe_scene_bend: vec2f = vec2f(0.0);
+fn oe_bend_scene(metres: vec2f) {
+    oe_scene_bend = metres;
+}
 "#;
+
+/// Hands the shift that the surface asked for to the `transparent` entry point.
+const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;";
 
 const MAIN_SAMPLE_WGSL: &str = r#"
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
@@ -363,6 +372,7 @@ const BAKE_SAMPLE_WGSL: &str = r#"
 fn oe_depth_fade(metres: f32) -> f32 {
     return 1.0;
 }
+fn oe_bend_scene(metres: vec2f) {}
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     let du = dpdx(uv);
     let dv = dpdy(uv);
@@ -1027,12 +1037,19 @@ pub fn compile_master_shader(
         vertex_depth_dispatch,
         vertex_shadow_dispatch,
         scene_gap: if bindings.surface_reads_scene { SCENE_GAP_WGSL } else { "" },
+        scene_bend: if surface_bends_scene(project, mat) { SCENE_BEND_WGSL } else { "" },
     })
 }
 
 /// Whether the `surface` hook of a master material reads the opaque scene behind it.
 pub fn surface_reads_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
     (mat.surface.as_deref()).is_some_and(|src| hook_calls(project, src, None, &["oe_depth_fade"]))
+}
+
+/// Whether the `surface` hook of a translucent master shifts the opaque scene behind it.
+pub fn surface_bends_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
+    mat.blend == crate::materials::BlendMode::Translucent
+        && (mat.surface.as_deref()).is_some_and(|src| hook_calls(project, src, None, &["oe_bend_scene"]))
 }
 
 /// Whether `hook`, or a material function that it reaches, calls one of `names`. `emitted` limits
@@ -1309,6 +1326,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", SCENE_GAP_WGSL)
+        .replace("/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", SCENE_BEND_WGSL)
 }
 
 /// Generates a complete, self-contained WGSL module for baking a material
@@ -1479,6 +1497,7 @@ mod validator {
 fn oe_depth_fade(metres: f32) -> f32 {
     return clamp(1.0 / max(metres, 1e-4), 0.0, 1.0);
 }
+fn oe_bend_scene(metres: vec2f) {}
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     let du = dpdx(uv);
     let dv = dpdy(uv);
@@ -1516,7 +1535,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         "oe_remap",
     ];
 
-    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bump_height", "oe_depth_fade", "oe_sample", "oe_triplanar"];
+    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bend_scene", "oe_bump_height", "oe_depth_fade", "oe_sample", "oe_triplanar"];
 
     const MAX_USER_LOCALS: usize = 64;
     const MAX_BLOCK_DEPTH: usize = 16;

@@ -69,7 +69,7 @@ impl Renderer {
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }
-        let fx = crate::particles::Effects::new(d, project, self.compact);
+        let fx = crate::particles::Effects::new(d, project, self.compact, &materials);
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {

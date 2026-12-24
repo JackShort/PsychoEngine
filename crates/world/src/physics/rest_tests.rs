@@ -144,9 +144,9 @@ fn one_changed_height_ends_the_rest() {
     let mut calm = Physics::new(PhysicsConfig::default()).unwrap();
     put(&mut calm, "box", body(cube(0.25, 0.25, 0.25)), [0., 0.26, 0.]);
     let calm = settled(calm, &flat);
-    assert!(calm.clone().0.skip(&flat.clone(), None).is_some());
+    assert!(calm.clone().0.skip(&flat.clone(), 0., None).is_some());
     for (name, t, moves) in [("under the box", field(8 * 17 + 8, 20), true), ("in a corner", field(288, 20), false)] {
-        assert!(calm.clone().0.skip(&t, None).is_none(), "{name} went unnoticed");
+        assert!(calm.clone().0.skip(&t, 0., None).is_none(), "{name} went unnoticed");
         let mut w = calm.clone();
         for tick in 0..60 {
             step_both(&mut w, &t, &format!("{name}, tick {tick}"));

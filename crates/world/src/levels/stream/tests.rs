@@ -865,6 +865,11 @@ fn rich_cell_packages_emit_structured_visuals_assets_and_hlod_clusters() {
     let rest = far::standins_of(&content, |i| i != stands[0].tree.0);
     assert_eq!(far::standins_of(&content, |_| true), far::standins(&content));
     assert_eq!(rest.len() + far::STRIDE, far::proxies(&content).0.len());
+    // A part that only casts a shadow has no box either.
+    drop(w);
+    let mut unseen = Arc::into_inner(content).unwrap();
+    unseen.entities[stands[0].tree.0].components.visual.as_mut().unwrap().shadow_only = true;
+    assert_eq!(far::standins(&unseen), rest);
 }
 
 #[test]

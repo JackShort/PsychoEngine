@@ -45,6 +45,8 @@ struct Uniform {
     sky: [f32; 4],
     zenith: [f32; 4],
     sky_diffuse: [[f32; 4]; 9],
+    gust: [f32; 4],
+    clock: [f32; 4],
 }
 
 /// Depth of the sun cascades drawn before the scene, and their filter.
@@ -663,6 +665,8 @@ impl Field {
             ],
             zenith: f.zenith.to_array(),
             sky_diffuse: f.sky_diffuse.map(|v| v.to_array()),
+            gust: f.origin.truncate().extend(stands::effective_wind(f.weather.x)).to_array(),
+            clock: [f.eye.w, f.view.w, 0., 0.],
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // The maps change with quality settings, so bind the current ones.
@@ -1977,5 +1981,27 @@ mod tests {
         let trees = |n: usize| stands::shelter(vec![([2., 6.], Vec3::ONE); n].into_iter(), 32.);
         assert_eq!(trees(0)[0], 0.);
         assert!((trees(4)[1] - 12.).abs() < 1e-3 && (trees(8)[0] - 2. * trees(4)[0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_far_tree_sways_as_its_largest_part_that_bends() {
+        use art::visual::wind::Wind;
+        let piece = |count: u32, x: f32, wind: Option<(f32, f32)>| crate::visual::cells::ViewPiece {
+            indices: 0..count,
+            place: Mat4::from_translation(Vec3::X * x),
+            min: Vec3::splat(-1.),
+            max: Vec3::ONE,
+            color: Vec3::ONE,
+            texture: None,
+            first: 0.,
+            cutoff: 0.,
+            roughness: 1.,
+            repeat: 1.,
+            wind: wind.map(|(amplitude, frequency)| Wind { amplitude, flutter: 0., frequency }),
+        };
+        assert_eq!(stands::sway(&[piece(900, 0., None)]), None);
+        // The trunk does not count, and the strongest of the rest sets the reach.
+        let tree = [piece(900, 0., None), piece(60, 2., Some((0.1, 1.5))), piece(6, 3., Some((0.4, 1.)))];
+        assert_eq!(stands::sway(&tree), Some((Wind { amplitude: 0.4, flutter: 0., frequency: 1.5 }, Vec3::X * 2.)));
     }
 }

@@ -100,9 +100,11 @@ Models in cells that are not live draw too, out to `far.cells`. A forest reaches
 - All pictures share 64 MiB. When there are too many looks, the largest pictures shrink first. The looks that still find no room keep their boxes.
 - Live play spreads the work over several frames, so a forest fills in from near to far in the first seconds after the level opens. Films, captures and sweeps finish it before they draw.
 
-These draw as boxes past the live cells: models that move, models with a skeleton or blend shapes, plain shapes of one color without a material, `Prop` components, and exports without `visuals.cells`. Set `far.standins` to 0 to draw neither boxes nor pictures.
+Models that can move, because their root has a `Driver` or a body that is not static, don't show past the live cells. These draw as boxes there: models with a skeleton or blend shapes, plain shapes of one color without a material, `Prop` components, and exports without `visuals.cells`. Set `far.standins` to 0 to draw neither boxes nor pictures.
 
-Distant models cast no shadow on the ground. Under each other they are as dark as the models in their cell make it on average. The pictures do not sway in the wind.
+Distant models cast no shadow on the ground. Under each other they are as dark as the models in their cell make it on average.
+
+In the wind, the pictures lean with the same gust as a live model in the same place, so a tree keeps its movement when its cell turns live. The flutter of single leaves is left out, and so is sway that moves a tree by less than about a pixel.
 
 ## Lamps in cells
 

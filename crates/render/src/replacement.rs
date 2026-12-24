@@ -677,7 +677,7 @@ impl Renderer {
                 transport.ingest_material_albedo(q, coarse);
             }
             world.model_generation = next_gen;
-            let fx = crate::particles::Effects::new(d, &game.project, self.compact);
+            let fx = crate::particles::Effects::new(d, &game.project, self.compact, &materials);
             let custom_materials = crate::materials::CustomMaterials::new(d, &game.project);
             let steady = Box::new(Persistent {
                 local: local_shadow::Atlas::new_with_edge(d, &game.project, game.run.stream_world().as_deref(), self.tier, self.render_budgets.local_shadow_atlas, &p.blits),

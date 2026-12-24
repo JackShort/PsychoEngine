@@ -875,14 +875,16 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
         "executable":executable,"playerSha256":sha(&program),"icon":used,"target":target.to_string()});
     if !player.extras.is_empty(){out["shaderCompiler"]=crate::desktop::describe(&player.extras)}
     if let Some(v)=&release.version{out["version"]=json!(v)}
-    if !warnings.is_empty(){out["warnings"]=json!(warnings)}
     if let Some(b)=&bundle{
         fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;
         fs::write(b.join("Resources/THIRD-PARTY-NOTICES.txt"),&player.notices)?;
         fs::write(b.join("Info.plist"),plist(name,&id,&executable,version,copyright))?;
         out["app"]=json!(format!("{id}.app"));
         out["executable"]=json!(format!("{id}.app/Contents/MacOS/{executable}"));
+        warnings.extend(crate::desktop::seal(&dest.join(format!("{id}.app"))));
+        out["playerSha256"]=json!(sha(&fs::read(programs.join(&executable))?));
     }
+    if !warnings.is_empty(){out["warnings"]=json!(warnings)}
     Ok(out)
 }
 fn encoding(header:&str,has_br:bool)->&'static str{

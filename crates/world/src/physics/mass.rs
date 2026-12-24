@@ -165,6 +165,7 @@ pub(super) fn apply(e: &mut Entry, edit: MassProperties, plane: Option<Plane>) -
     e.pose.angular_velocity = angular_velocity;
     e.torque = torque;
     e.quiet = 0;
+    e.lift = None;
     e.pose.sleeping = false;
     Ok(())
 }

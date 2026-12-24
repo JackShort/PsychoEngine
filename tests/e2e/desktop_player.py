@@ -175,6 +175,9 @@ def icons(p):
         plist = (app/"Contents/Info.plist").read_text()
         assert "<string>%s</string>" % app.stem in plist and "icon.icns" in plist
         assert (folder/"THIRD-PARTY-NOTICES.txt").is_file() and (app/"Contents/Resources/THIRD-PARTY-NOTICES.txt").is_file()
+        # Its signature covers every file, or macOS calls a downloaded copy damaged.
+        subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
+        assert out["playerSha256"] == sha256(Path(out["executable"]).read_bytes()) and "sealed" not in str(out.get("warnings")), out
     else:
         content = folder/"content"
     manifest = json.loads((content/"manifest.json").read_text())

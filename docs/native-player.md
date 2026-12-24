@@ -179,7 +179,7 @@ An exported folder becomes one file for players in up to three steps:
 
 It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it.
 
-**Signing.** The engine signs nothing and holds no certificate. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
+**Signing.** The engine holds no certificate, and nothing it exports carries your name. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
 
 ```powershell
 signtool sign /fd SHA256 /tr <your timestamp server> /td SHA256 /a dist\release\<project-id>.exe
@@ -237,7 +237,9 @@ dist/native/
     Resources/THIRD-PARTY-NOTICES.txt
 ```
 
-The bundle is not signed or notarized. It opens on the Mac that exported it. Downloaded on another Mac it is quarantined, and Gatekeeper blocks it until that Mac's owner allows it in System Settings. To distribute it, sign and notarize it with your own Apple developer identity.
+An export on a Mac seals the bundle with a signature that names nobody. macOS can then see that no file is missing or changed. Without the seal it takes the bundle for damaged, so an export elsewhere warns that you have to sign it yourself. The seal needs no certificate, and equal exports get the same one.
+
+It isn't notarized. It opens on the Mac that exported it. Downloaded on another Mac it is quarantined, and Gatekeeper blocks it until that Mac's owner allows it in System Settings. To distribute it, sign and notarize it with your own Apple developer identity, which replaces the seal.
 
 ## Which games run
 
@@ -528,7 +530,7 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#checking-parity) during the compile, when Windows could call the window unresponsive. Later starts took one to three seconds. The loading screen, the windowed program, its message box and the `.exe` icon [were checked there later](platform-checks.md#exported-games). No game [exported on a Mac](#export-for-windows-from-a-mac) has run on Windows yet.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
-- An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
+- An export is for one platform. A Mac exports for itself and Windows. The engine signs nothing in your name and makes no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play is not part of this target.

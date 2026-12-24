@@ -127,6 +127,10 @@ pub struct LightEdit {
     #[serde(deserialize_with = "present")]
     pub source: Option<Option<Source>>,
 }
+/// Reach of the largest light in metres: a blast that lights up a whole street.
+pub const MAX_RADIUS: f32 = 500.;
+/// The brightest light. Its radiance still fits a half float.
+pub const MAX_LUMENS: f32 = 4_000_000.;
 impl Light {
     /// Visibility algorithms belong to the renderer. Keep the authored mode in
     /// the project, outside driven state, replay hashes and script observations.
@@ -158,11 +162,11 @@ impl Light {
         }
         if next.scattering.is_some_and(|g| !(0.0..=4.).contains(&g))
             || !valid_color(&next.color)
-            || !(0.1..=100.).contains(&next.radius)
-            || !(0.0..=200000.).contains(&next.lumens)
+            || !(0.1..=MAX_RADIUS).contains(&next.radius)
+            || !(0.0..=MAX_LUMENS).contains(&next.lumens)
             || next.spot.as_ref().is_some_and(|s| !s.valid())
         {
-            return Err("invalid Light. Use #rrggbb, radius 0.1–100 m, 0–200000 lm, nonzero direction and 0 ≤ inner < outer ≤ 89°".into());
+            return Err(format!("invalid Light. Use #rrggbb, radius 0.1–{MAX_RADIUS} m, 0–{MAX_LUMENS} lm, nonzero direction and 0 ≤ inner < outer ≤ 89°").into());
         }
         *self = next;
         Ok(())

@@ -2696,14 +2696,17 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
 }
 // The opaque scene reflected in smooth glass: a march along the
 // reflected ray through the scene depth, refined by bisection at the
-// first crossing. Alpha is the confidence of the hit. `scale` shortens the
+// first crossing. A ray that only passes behind something thin goes on.
+// Alpha is the confidence of the hit. `scale` shortens the
 // steps and the depth given to what they meet, so that a lantern close by is
 // searched as finely as a window across the room.
 fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     let film=f.aux.x<0.;
-    let steps=select(select(12,6,f.settings.x!=0u),24,film);
+    let steps=select(select(24,12,f.settings.x!=0u),40,film);
+    // Glass keeps next to no history, so noise from pixel to pixel would stay
+    // as a screen of dots. A film averages many of these for each frame.
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
-    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),any(f.lens.yz!=vec2f(0.)));
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),film);
     var prev_off=0.;
     var offset=select(.10,.05,film)*(.45+.55*jitter);
     let near_z=camera_near();let far_z=camera_far();
@@ -2717,9 +2720,10 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
             let gap=u.w-camera_axial(z);
             let thick=(.14+offset*.22)*scale;
             if gap>=.0&&gap<thick{
-                // 3-step binary search refines the exact screen-space hit.
+                // Where the ray went behind it: right at its surface, or far
+                // behind its edge.
                 var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-                for(var b=0;b<3;b++){
+                for(var b=0;b<4;b++){
                     let mid=.5*(lo+hi);
                     let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
                     if mu.w<=max(.12,near_z){lo=mid;continue;}
@@ -2728,12 +2732,13 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
                     let mg=mu.w-camera_axial(mz);
                     if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
                 }
-                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));
-                return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*.92);
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.);
+                let solid=1.-smoothstep(.4,1.,best_gap/((.04+offset*.05)*scale));
+                if solid>0.{return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*solid*.92);}
             }
         }
         prev_off=offset;
-        offset=select(offset*1.32+.12,offset*1.12+.055,film);
+        offset=select(offset*1.16+.045,offset*1.09+.03,film);
     }
     return vec4f(0.);
 }
@@ -2749,6 +2754,11 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
+   // How far a programmable surface shifts the scene behind it, in metres
+   // to the right and up in the view.
+   var bend=vec2f(0.);
+   /*OE_CUSTOM_MATERIAL_SCENE_BEND*/
+   let bends=any(bend!=vec2f(0.))&&f.refraction.x>0.&&f.settings.z==0u&&textureDimensions(scene_color).x>1u;
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
@@ -2762,7 +2772,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
        pane=pane_alpha(layer,abs(dot(facing,eye)));
        alpha*=pane;
    }
-   if coverage<v.dye.w||alpha<.005{discard;}
+   if coverage<v.dye.w||(alpha<.005&&!bends){discard;}
    // Only the face toward the eye bends the view. The far side of a solid
    // would add the same difference a second time. Debug views show the
    // surface alone.
@@ -2790,7 +2800,10 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
            let mirrored=reflect(-V,facing);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
-               let scale=clamp(dist*.25,.04,1.);
+               // Steps follow the height of what the lens shows at that
+               // distance: a long lens sees a lantern far away as large as a
+               // wide one sees it close by.
+               let scale=clamp(.27*dist*f.screen.y/f.lens.x,.02,1.);
                let hit=glass_ssr(v.p+facing*.035*scale,mirrored,v.pos.xy,scale);
                if hit.a>0.{
                    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
@@ -2806,6 +2819,22 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
        // behind, so divide by it first.
        blend=1.-(1.-alpha)*through.share;
        let light=(out.color.rgb*alpha+through.light*(1.-alpha))/max(blend,.02);
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
+   }
+   if bends&&layer.family!=2u{
+       let size=vec2f(textureDimensions(scene_color));
+       let here=v.pos.xy/size;
+       let uv=here+vec2f(bend.x,-bend.y)*f.lens.x*v.pos.w/size;
+       let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+       let bent=mix(here,uv,smoothstep(0.,.03,border));
+       let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
+       // A surface in front of this one is not behind it.
+       let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
+       // The difference between the two views is added, as for glass, so what
+       // is drawn in between stays. The blend needs some alpha to add it with.
+       let share=.98;
+       blend=1.-(1.-alpha)*share;
+       let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
    out.color.a=blend;

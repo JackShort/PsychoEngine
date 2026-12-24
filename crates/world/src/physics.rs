@@ -841,6 +841,10 @@ struct Entry {
     /// framed dynamic bodies preserve frame-relative momentum across frame accelerations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frame_motion: Option<([f32; 3], [f32; 3])>,
+    /// How much water lifted a sleeping body with `buoyancy`, as a multiple of
+    /// its weight. A change wakes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lift: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1095,6 +1099,7 @@ impl Physics {
                 controller: None,
                 wheels: vec![],
                 frame_motion: None,
+                lift: None,
             },
         );
         Ok(())
@@ -1198,7 +1203,7 @@ impl Physics {
     ) -> Result<()> {
         if tick > 0
             && water_y.is_finite()
-            && let Some(need) = self.0.skip(terrain, water.map(|_| tick))
+            && let Some(need) = self.0.skip(terrain, water_y, water.map(|_| tick))
         {
             solver::rest(need);
             return Ok(());
@@ -1218,7 +1223,7 @@ impl Physics {
         let wheels = self.wheels(terrain)?;
         let still = solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)?;
         if let Some(need) = still {
-            self.0.settle(terrain, need);
+            self.0.settle(terrain, water_y, need);
         }
         Ok(())
     }
@@ -1320,6 +1325,7 @@ impl Physics {
             .filter(|e| e.body.kind == BodyKind::Dynamic)
         {
             entry.quiet = 0;
+            entry.lift = None;
             entry.pose.sleeping = false;
         }
         Ok(())

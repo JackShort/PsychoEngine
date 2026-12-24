@@ -25,6 +25,27 @@ pub struct ParticleGroups {
     pub layer: BindGroup,
 }
 
+/// The surfaces of the level, for particles that play a sheet.
+pub struct SurfaceMaps<'a> {
+    /// Colour with opacity, then normal, roughness and metal.
+    pub maps: [&'a TextureView; 2],
+    pub layers: &'a Buffer,
+    /// The 1K and 2K maps, if the shaders in use know them.
+    pub detail: Option<[&'a TextureView; 2]>,
+}
+
+/// What the emitters of a scene ask of the draw. Each needs its own shader, so that other
+/// scenes neither bind its inputs nor pay for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParticleLook {
+    /// The scene's lamps light some particles.
+    pub lamps: bool,
+    /// Some particles play a sheet.
+    pub sheets: bool,
+    /// The surfaces have 1K or 2K maps.
+    pub detail: bool,
+}
+
 /// Borrowed core GPU resources needed to construct particle render bind groups.
 pub struct DustBindCtx<'a> {
     pub uniform: &'a Buffer,
@@ -41,6 +62,7 @@ pub struct DustBindCtx<'a> {
     pub local_tables: &'a Buffer,
     pub depth: &'a TextureView,
     pub water: &'a TextureView,
+    pub surfaces: SurfaceMaps<'a>,
 }
 
 /// Opaque cinema lead-in snapshot of stateful GPU particles owned by `pe-vfx`.
@@ -66,8 +88,8 @@ impl ParticleHeld {
 
 /// Compiled particle compute & render pipelines owned by `pe-vfx`.
 pub trait ParticlePipelinesHandle: w::WasmNotSendSync {
-    fn scene_pipeline(&self, device: &Device, scene_lit: bool) -> &RenderPipeline;
-    fn layer_pipeline(&self, device: &Device, scene_lit: bool) -> &RenderPipeline;
+    fn scene_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline;
+    fn layer_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -80,6 +102,14 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
     fn count(&self) -> u32;
     fn sim_count(&self) -> u32;
     fn scene_lit(&self) -> bool;
+    /// Particles that play a sheet, sorted from back to front. They stand behind the sprites that
+    /// `sprites` counts, and the draw takes them first.
+    fn sorted(&self) -> std::ops::Range<u32>;
+    fn has_sheets(&self) -> bool;
+    /// Tell the sheets the material layers of their surfaces.
+    fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>);
+    /// The material layers that the sheets show.
+    fn sheet_layers(&self) -> Vec<u32>;
     fn remembers(&self) -> bool;
     fn collides(&self) -> bool;
     fn has_stateful(&self) -> bool;
@@ -143,6 +173,14 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
         read_only: bool,
         advance: bool,
     );
+    /// Sort the particles that play a sheet, after `record_analytic` and `record_stateful`.
+    fn record_order(
+        &self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        programs: &dyn ParticlePipelinesHandle,
+        uniform: &Buffer,
+    );
 }
 
 /// Compiled-in GPU particle & emitter backend factory registered by `pe-vfx`.
@@ -190,23 +228,64 @@ impl ParticlePrograms {
     pub(crate) fn as_handle(&self) -> Option<&dyn ParticlePipelinesHandle> {
         self.inner.as_deref()
     }
-    pub(crate) fn scene_pipeline(&self, d: &Device, scene_lit: bool) -> Option<&RenderPipeline> {
-        self.inner.as_deref().map(|h| h.scene_pipeline(d, scene_lit))
+    pub(crate) fn scene_pipeline(&self, d: &Device, look: ParticleLook) -> Option<&RenderPipeline> {
+        self.inner.as_deref().map(|h| h.scene_pipeline(d, look))
     }
-    pub(crate) fn layer_pipeline(&self, d: &Device, scene_lit: bool) -> Option<&RenderPipeline> {
-        self.inner.as_deref().map(|h| h.layer_pipeline(d, scene_lit))
+    pub(crate) fn layer_pipeline(&self, d: &Device, look: ParticleLook) -> Option<&RenderPipeline> {
+        self.inner.as_deref().map(|h| h.layer_pipeline(d, look))
     }
 }
 
 /// Per-level particle effects & simulation wrapper (`None` when `pe-vfx` is omitted).
 pub(crate) struct Effects {
     inner: Option<Box<dyn ParticleSystemHandle>>,
+    sheet_layers: Vec<u32>,
 }
 
 impl Effects {
-    pub(crate) fn new(d: &Device, p: &world::Project, compact: bool) -> Self {
-        Self {
-            inner: particle_host().map(|h| h.create_system(d, p, compact)),
+    pub(crate) fn new(
+        d: &Device,
+        p: &world::Project,
+        compact: bool,
+        materials: &crate::materials::Materials,
+    ) -> Self {
+        let mut inner = particle_host().map(|h| h.create_system(d, p, compact));
+        let mut sheet_layers = Vec::new();
+        if let Some(system) = &mut inner {
+            system.place_sheets(&|id| materials.slot(id));
+            sheet_layers = system.sheet_layers();
+        }
+        Self { inner, sheet_layers }
+    }
+    /// The material layers that particles show.
+    pub(crate) fn sheet_layers(&self) -> &[u32] {
+        &self.sheet_layers
+    }
+    /// Which shader draws the particles, for programs that know the 1K and 2K maps or not.
+    pub(crate) fn look(&self, detail: bool) -> ParticleLook {
+        self.inner.as_ref().map_or_else(Default::default, |s| {
+            let sheets = s.has_sheets();
+            ParticleLook { lamps: s.scene_lit(), sheets, detail: detail && sheets }
+        })
+    }
+    /// Draw the airborne particles with the pipeline and inputs already set: those that play a
+    /// sheet from back to front, then the others over them.
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, rest: std::ops::Range<u32>) {
+        let sorted = self.inner.as_ref().map_or(0..0, |s| s.sorted());
+        if !sorted.is_empty() {
+            pass.draw(0..6, sorted);
+        }
+        pass.draw(0..6, rest);
+    }
+    pub(crate) fn record_order(
+        &self,
+        d: &Device,
+        e: &mut CommandEncoder,
+        programs: &ParticlePrograms,
+        uniform: &Buffer,
+    ) {
+        if let (Some(s), Some(p)) = (self.inner.as_deref(), programs.as_handle()) {
+            s.record_order(d, e, p, uniform);
         }
     }
     pub(crate) fn marks(&self) -> u32 {
@@ -220,9 +299,6 @@ impl Effects {
     }
     pub(crate) fn sim_count(&self) -> u32 {
         self.inner.as_ref().map_or(0, |s| s.sim_count())
-    }
-    pub(crate) fn scene_lit(&self) -> bool {
-        self.inner.as_ref().is_some_and(|s| s.scene_lit())
     }
     pub(crate) fn remembers(&self) -> bool {
         self.inner.as_ref().is_some_and(|s| s.remembers())

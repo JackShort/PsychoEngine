@@ -2705,6 +2705,55 @@ fn gpu_translucent_surface_fades_near_the_opaque_scene() {
     assert_ne!(split, Some(true));
 }
 
+/// `oe_bend_scene` shifts the opaque scene seen through a clear surface, by metres at that surface.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_bends_the_opaque_scene() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let draw = |bend: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.0); return o;"));
+        mats.insert("stripe".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(1.0); return o;"));
+        mats.insert(
+            "wave".into(),
+            plain(BlendMode::Translucent, &format!("var o = oe_surface(p); {bend} o.opacity = 0.0; return o;")),
+        );
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-3., -3., 3., 3.], 0., "wall"),
+                ("stripe", [0.45, -1., 0.7, 1.], 0.01, "stripe"),
+                ("wave", [-0.4, -0.4, 0.4, 0.4], 0.5, "wave"),
+            ],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"shading":{"refraction":refraction}});
+        assert!(r.draw(&game, &camera.to_string()).unwrap());
+        let read = |x: f32, z: f32| {
+            let scale = 64. / ((4. - z) * 25f32.to_radians().tan());
+            crate::render::native::wait(Some(&r.device), r.linear_pixels((64. + x * scale) as u32, 64, 1, 1)).unwrap()[1]
+        };
+        [read(0., 0.5), read(-0.3, 0.5), read(0.57, 0.01)]
+    };
+    // Half a metre at the wave is 0.57 m at the wall, which is where the stripe stands.
+    let [middle, side, stripe] = draw("oe_bend_scene(vec2f(0.5, 0.0));", true);
+    println!("bent {middle} {side} {stripe}");
+    assert!((middle / stripe - 1.).abs() < 0.05 && side < stripe * 0.05, "{middle} {side} {stripe}");
+    for (bend, refraction) in [("oe_bend_scene(vec2f(0.0));", true), ("oe_bend_scene(vec2f(0.5, 0.0));", false)] {
+        let [middle, side, stripe] = draw(bend, refraction);
+        assert!(middle < stripe * 0.05 && side < stripe * 0.05, "{middle} {side} {stripe}");
+    }
+}
+
 /// Phase 2A-5: >64 distinct programmable Masters (68 Masters) compile and
 /// render cleanly with no 64-material cap.
 #[cfg(not(target_arch = "wasm32"))]

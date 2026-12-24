@@ -13,8 +13,13 @@ struct Room {
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
     fn boxes(&mut self, finish: art::visual::Finish, boxes: &[(Vec3, Vec3)]) {
+        self.ring(finish, boxes, 1);
+    }
+    /// The same boxes `times` around the upright axis, as one piece.
+    fn ring(&mut self, finish: art::visual::Finish, boxes: &[(Vec3, Vec3)], times: u32) {
         let first = self.stream.indices.len();
-        for &(middle, half) in boxes {
+        for (turn, &(middle, half)) in (0..times).flat_map(|k| boxes.iter().map(move |b| (k, b))) {
+            let turn = art::Quat::from_rotation_y(turn as f32 * std::f32::consts::TAU / times as f32);
             for axis in 0..3 {
                 for side in [-1f32, 1.] {
                     let mut normal = Vec3::ZERO;
@@ -25,7 +30,7 @@ impl Room {
                     let v = self.stream.vertices.len() as u32;
                     for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
                         let at = middle + (normal + across * a + up * b) * half;
-                        self.stream.vertices.push(art::visual::ModelVertex::new(at, normal, vec2(a * 0.5 + 0.5, b * 0.5 + 0.5)));
+                        self.stream.vertices.push(art::visual::ModelVertex::new(turn * at, turn * normal, vec2(a * 0.5 + 0.5, b * 0.5 + 0.5)));
                     }
                     self.stream.indices.extend([v, v + 1, v + 2, v, v + 2, v + 3]);
                 }
@@ -68,8 +73,8 @@ impl Room {
 fn paint(color: [f32; 3], glow: [f32; 3]) -> art::visual::Finish {
     art::visual::Finish { color: [color[0], color[1], color[2], 1.], roughness: 0.9, glow, ..Default::default() }
 }
-fn glass(color: [f32; 3]) -> art::visual::Finish {
-    let shading = Shading { family: Family::Glass, roughness: 0.05, ..Default::default() };
+fn glass(color: [f32; 3], roughness: f32) -> art::visual::Finish {
+    let shading = Shading { family: Family::Glass, roughness, ..Default::default() };
     art::visual::Finish { color: [color[0], color[1], color[2], 1.], roughness: 0.05, shading: Some(shading), ..Default::default() }
 }
 struct Shot {
@@ -81,6 +86,19 @@ impl Shot {
     fn at(&self, x: u32, y: u32) -> [f32; 3] {
         let at = ((y * SIZE[0] + x) * 4) as usize;
         [0, 1, 2].map(|c| self.light[at + c])
+    }
+    /// How far a pixel is from the mean of its neighbours, on average.
+    fn grain(&self, from: [u32; 2], to: [u32; 2]) -> f32 {
+        let level = |x: u32, y: u32| self.picture.rgba[((y * SIZE[0] + x) * 4) as usize] as f32;
+        let (mut sum, mut n) = (0., 0.);
+        for y in from[1]..to[1] {
+            for x in from[0]..to[0] {
+                let around = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].map(|(x, y)| level(x, y));
+                sum += (level(x, y) - around.iter().sum::<f32>() / 4.).abs();
+                n += 1.;
+            }
+        }
+        sum / n
     }
     /// The middle of the pixels that the flame lights, and how many there are.
     fn flame(&self) -> ([f32; 2], usize) {
@@ -119,8 +137,23 @@ fn lantern(panes: Option<[f32; 3]>) -> Room {
         let wide = vec3(0.083, 0.115, 0.0015);
         let deep = vec3(0.0015, 0.115, 0.083);
         let y = 1.12;
-        room.boxes(glass(color), &[(vec3(0., y, 0.09), wide), (vec3(0., y, -0.09), wide), (vec3(0.09, y, 0.), deep), (vec3(-0.09, y, 0.), deep)]);
+        room.boxes(glass(color, 0.05), &[(vec3(0., y, 0.09), wide), (vec3(0., y, -0.09), wide), (vec3(0.09, y, 0.), deep), (vec3(-0.09, y, 0.), deep)]);
     }
+    room
+}
+/// A lantern of six panes with a candle, 0.17 m wide, in front of a wall.
+fn hexagon() -> Room {
+    let mut room = Room::default();
+    room.boxes(paint([0.25, 0.22, 0.2], [0.; 3]), &[(vec3(0., 0.95, 0.), vec3(3., 0.05, 3.)), (vec3(0., 2., 2.), vec3(3., 1.5, 0.05))]);
+    let iron = paint([0.05, 0.04, 0.03], [0.; 3]);
+    let turned = art::Quat::from_rotation_y(std::f32::consts::TAU / 12.);
+    let corner = turned * vec3(0., 0., 0.085);
+    room.ring(iron, &[(vec3(corner.x, 1.11, corner.z), vec3(0.0045, 0.11, 0.0045)), (vec3(0., 1.132, 0.0736), vec3(0.0425, 0.0025, 0.0025)), (vec3(0., 1.23, 0.045), vec3(0.055, 0.01, 0.055))], 6);
+    room.ring(paint([0.86, 0.77, 0.54], [0.; 3]), &[(vec3(0., 1.046, 0.), vec3(0.017, 0.046, 0.017))], 4);
+    room.ring(paint([1., 0.56, 0.15], [4., 1.8, 0.27]), &[(vec3(0., 1.115, 0.), vec3(0.008, 0.018, 0.008))], 3);
+    let mut pane = glass(AMBER, 0.15);
+    pane.shading.as_mut().unwrap().weight = 0.65;
+    room.ring(pane, &[(vec3(0., 1.11, 0.0736), vec3(0.0425, 0.11, 0.001))], 6);
     room
 }
 /// Panes behind each other in front of a wall that glows evenly.
@@ -128,7 +161,7 @@ fn window(panes: usize, color: [f32; 3]) -> Room {
     let mut room = Room::default();
     room.boxes(paint([0.; 3], [0.5; 3]), &[(vec3(0., 2., -2.), vec3(4., 4., 0.05))]);
     for k in 0..panes {
-        room.boxes(glass(color), &[(vec3(0., 2., k as f32 * 0.8 - 0.4), vec3(0.5, 0.5, 0.003))]);
+        room.boxes(glass(color, 0.05), &[(vec3(0., 2., k as f32 * 0.8 - 0.4), vec3(0.5, 0.5, 0.003))]);
     }
     room
 }
@@ -153,20 +186,19 @@ fn a_flame_between_thin_panes_shows_once_and_in_its_place() {
     assert!(least >= 0., "light of {least}");
 }
 /// Reflections in the pane at the left used to be a screen of dots that no
-/// number of frames filled in.
+/// number of frames filled in: neighbours disagreed on whether they meet the
+/// flame, which is thinner than a step of the search was long. A long lens far
+/// away sees the same lantern as large, so the steps must follow the lens too.
 #[test]
 fn a_reflection_in_a_small_pane_settles() {
-    let shot = shoot(lantern(Some(AMBER)), EYE, FLAME, json!({}), "lantern-settled");
-    let level = |x: u32, y: u32| shot.picture.rgba[((y * SIZE[0] + x) * 4) as usize] as i32;
-    let mut specks = 0;
-    for y in 155..190 {
-        for x in 160..200 {
-            let around = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].map(|(x, y)| level(x, y));
-            let (lo, hi) = (around.iter().min().unwrap(), around.iter().max().unwrap());
-            specks += (level(x, y) > hi + 12 || level(x, y) < lo - 12) as u32;
-        }
-    }
-    assert!(specks < 8, "{specks} specks in the pane");
+    let near = shoot(lantern(Some(AMBER)), EYE, FLAME, json!({}), "settled-near");
+    assert!(near.grain([168, 110], [206, 205]) < 0.8, "neighbours differ by {} of 255", near.grain([168, 110], [206, 205]));
+    let far = 4.7f32;
+    let options = json!({"fov": 2. * (0.16 / far).atan().to_degrees(), "nearMeters": 0.1});
+    let shot = shoot(hexagon(), [0., 1.12, -far], [0., 1.12, 0.], options, "settled-far");
+    let grain = shot.grain([173, 176], [191, 200]);
+    println!("{grain}");
+    assert!(grain < 2., "neighbours differ by {grain} of 255");
 }
 #[test]
 fn panes_behind_each_other_multiply_their_tint() {
@@ -187,7 +219,7 @@ fn a_solid_block_still_bends_the_view() {
         room.boxes(paint([0.; 3], [0.02; 3]), &[(vec3(0., 2., -2.), vec3(6., 6., 0.05))]);
         room.boxes(paint([0.; 3], [4.; 3]), &[(vec3(-1.38, 2., -1.9), vec3(0.05, 4., 0.01))]);
         if solid {
-            room.boxes(glass([1.; 3]), &[(vec3(0., 2., 0.), vec3(0.3, 0.3, 0.3))]);
+            room.boxes(glass([1.; 3], 0.05), &[(vec3(0., 2., 0.), vec3(0.3, 0.3, 0.3))]);
         }
         room
     };

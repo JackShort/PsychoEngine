@@ -35,6 +35,8 @@ struct U {
     sky: vec4f,
     zenith: vec4f,
     sky_diffuse: array<vec4f, 9>,
+    gust: vec4f,  // how far the origin has moved, and the wind on plants
+    clock: vec4f, // seconds now and in the last frame
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var far_pair: texture_depth_2d_array;

@@ -26,7 +26,7 @@ pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
 /// - bit 2 (`4`): `unlit`
 /// - bit 3 (`8`): `translucent` (`BlendMode::Translucent`)
 /// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
-/// - bit 5 (`32`): [`READS_SCENE`], which the caller adds
+/// - bits 5 and 6 (`32`, `64`): [`scene_flags`], which the caller adds
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -49,6 +49,20 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
 
 /// The surface fades near the opaque scene, so its transparent pass binds the scene depth.
 pub(crate) const READS_SCENE: u32 = 32;
+/// The surface shifts the opaque scene behind it, so its transparent pass binds a copy of the scene.
+pub(crate) const BENDS_SCENE: u32 = 64;
+
+/// What the `surface` hook of a master takes from the opaque scene behind it.
+pub(crate) fn scene_flags(project: &world::Project, master: &world::materials::MaterialAsset) -> u32 {
+    let mut flags = 0;
+    if world::materials::surface_reads_scene(project, master) {
+        flags |= READS_SCENE;
+    }
+    if world::materials::surface_bends_scene(project, master) {
+        flags |= BENDS_SCENE;
+    }
+    flags
+}
 
 /// Computes an aggregate BLAKE3 digest across all programmable Master Material
 /// shader fingerprints in `project`. Editing ONLY `MaterialInstance` values or
@@ -98,8 +112,8 @@ pub(crate) struct CustomMaterials {
     data: Vec<[f32; 4]>,
     cursor: u32,
     static_slots: BTreeMap<String, StaticSlot>,
-    /// Masters whose surface calls `oe_depth_fade`.
-    scene_readers: std::collections::BTreeSet<u32>,
+    /// [`scene_flags`] of the masters that have any.
+    scene_readers: BTreeMap<u32, u32>,
 }
 
 impl CustomMaterials {
@@ -144,8 +158,9 @@ impl CustomMaterials {
             if let Some(mat) = project.materials.get(id) {
                 let layout = layout_params(&mat.params);
                 self.master_row_counts.insert(master_id, layout.vec4_count);
-                if world::materials::surface_reads_scene(project, mat) {
-                    self.scene_readers.insert(master_id);
+                let reads = scene_flags(project, mat);
+                if reads != 0 {
+                    self.scene_readers.insert(master_id, reads);
                 }
                 self.layouts.insert(id.clone(), layout);
             }
@@ -230,10 +245,7 @@ impl CustomMaterials {
             } else {
                 0
             };
-            let mut flags = material_flags(&resolved);
-            if self.scene_readers.contains(&master_id) {
-                flags |= READS_SCENE;
-            }
+            let flags = material_flags(&resolved) | self.scene_readers.get(&master_id).copied().unwrap_or(0);
             let max_displacement_m = resolved.max_displacement_m.unwrap_or(0.0).max(0.0);
             self.static_slots.insert(
                 id.to_owned(),

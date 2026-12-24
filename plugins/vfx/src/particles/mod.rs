@@ -11,7 +11,7 @@ use ::render::{
     gpu::{self, HDR, buf, sample, tex},
     particles::{
         DustBindCtx, ParticleGroups, ParticleHeld, ParticleHeldHandle, ParticleHost,
-        ParticlePipelinesHandle, ParticleSystemHandle,
+        ParticleLook, ParticlePipelinesHandle, ParticleSystemHandle,
     },
     rig::View,
     timing::Timer,
@@ -26,21 +26,60 @@ use wgpu::{
 };
 
 /// Embedded WGSL source for analytic & stateful GPU particle simulation compute passes.
-pub const EMISSION_WGSL: &str = include_str!("../../shaders/emission.wgsl");
+pub const EMISSION_WGSL: &str = concat!(
+    include_str!("../../shaders/particle_sheet_table.wgsl"),
+    include_str!("../../shaders/emission.wgsl")
+);
+/// Embedded WGSL source of the pass that sorts particles that play a sheet.
+pub const PARTICLE_ORDER_WGSL: &str = concat!(
+    include_str!("../../shaders/particle_sheet_table.wgsl"),
+    include_str!("../../shaders/particle_order.wgsl")
+);
+/// Embedded WGSL snippet linked into `particles.wgsl` when an emitter has a `sheet`.
+pub const PARTICLE_SHEETS_WGSL: &str = concat!(
+    include_str!("../../shaders/particle_sheet_table.wgsl"),
+    include_str!("../../shaders/particle_sheets.wgsl")
+);
 /// Embedded WGSL source for world-space particle billboards, ribbons, sparks, and ground marks.
 pub const PARTICLES_WGSL: &str = include_str!("../../shaders/particles.wgsl");
 /// Embedded WGSL lamp-lighting snippet linked into `particles.wgsl` when `sceneLight` is used.
 pub const PARTICLE_LAMPS_WGSL: &str = include_str!("../../shaders/particle_lamps.wgsl");
 
-/// `particles.wgsl` linked for a scene with an emitter lit by scene lamps.
-pub fn scene_lit_particles() -> String {
-    let none = "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}";
-    assert_eq!(
-        PARTICLES_WGSL.matches(none).count(),
-        1,
-        "one lamp function to replace"
-    );
-    gpu::shader_source::link(&PARTICLES_WGSL.replace(none, PARTICLE_LAMPS_WGSL), true)
+/// `particles.wgsl` linked for what the emitters of a scene ask of the draw.
+pub fn particle_shader(look: ParticleLook) -> String {
+    let swap = |source: String, from: &str, to: &str| {
+        assert_eq!(source.matches(from).count(), 1, "one `{from}` to replace");
+        source.replace(from, to)
+    };
+    let mut source = PARTICLES_WGSL.to_string();
+    if look.lamps {
+        let none = "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}";
+        source = swap(source, none, PARTICLE_LAMPS_WGSL);
+    }
+    if look.sheets {
+        let card = "fn sheet_card(a:Sprite,t:vec2f,i:u32,blank:Billboard)->Billboard{return blank;}\n";
+        source = swap(source, card, "");
+        source = swap(source, "fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}", PARTICLE_SHEETS_WGSL);
+        if look.detail {
+            let maps = include_str!("../../shaders/particle_sheets_detail.wgsl");
+            source = swap(source, "/*OE_SHEET_DETAIL*/", maps);
+            source = swap(
+                source,
+                "/*OE_SHEET_DETAIL_PAIR*/",
+                r#"if config.x>512.{
+        let layer=i32(u32(config.z)>>8u)*2;
+        if config.x==1024.{
+            color=textureSampleLevel(surface_1024,tile,uv,layer,lod);
+            response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);
+        }else{
+            color=textureSampleLevel(surface_2048,tile,uv,layer,lod);
+            response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);
+        }
+    }else"#,
+            );
+        }
+    }
+    gpu::shader_source::link(&source, look.lamps)
 }
 
 /// Particles drawn into the scene before temporal resolve, or into a post-temporal overlay layer.
@@ -71,8 +110,9 @@ pub struct VfxParticlePipelines {
     pub(crate) simulate: ComputePipeline,
     pub(crate) simulate_stateful: emission::StatefulPipelines,
     dust: ParticleShaderPair,
-    /// Lazily compiled scene-lit variants linked with `particle_lamps.wgsl`.
-    dust_lit: OnceLock<ParticleShaderPair>,
+    /// Variants for lamps and sheets, compiled when a scene first needs one.
+    looks: [OnceLock<ParticleShaderPair>; 6],
+    order: OnceLock<ComputePipeline>,
 }
 
 impl VfxParticlePipelines {
@@ -83,31 +123,42 @@ impl VfxParticlePipelines {
             simulate: gpu::cs(d, &emission_mod, "emit_particles"),
             simulate_stateful: emission::StatefulPipelines::new(d, &emission_mod),
             dust: ParticleShaderPair::new(d, &fx),
-            dust_lit: OnceLock::new(),
+            looks: Default::default(),
+            order: OnceLock::new(),
         }
     }
 
-    fn dust_pair(&self, device: &Device, scene_lit: bool) -> &ParticleShaderPair {
-        if !scene_lit {
+    fn dust_pair(&self, device: &Device, look: ParticleLook) -> &ParticleShaderPair {
+        // Without a sheet, the maps of the surfaces make no difference.
+        let look = ParticleLook { detail: look.detail && look.sheets, ..look };
+        if look == ParticleLook::default() {
             return &self.dust;
         }
-        self.dust_lit.get_or_init(|| {
+        let maps = usize::from(look.sheets) + usize::from(look.detail);
+        self.looks[usize::from(look.lamps) * 3 + maps].get_or_init(|| {
             let module = device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("scene-lit particles"),
-                source: w::ShaderSource::Wgsl(scene_lit_particles().into()),
+                label: Some("particles with lamps or sheets"),
+                source: w::ShaderSource::Wgsl(particle_shader(look).into()),
             });
             ParticleShaderPair::new(device, &module)
+        })
+    }
+
+    fn order(&self, device: &Device) -> &ComputePipeline {
+        self.order.get_or_init(|| {
+            let module = gpu::shader(device, "particle order", PARTICLE_ORDER_WGSL, false);
+            gpu::cs(device, &module, "order_sheets")
         })
     }
 }
 
 impl ParticlePipelinesHandle for VfxParticlePipelines {
-    fn scene_pipeline(&self, device: &Device, scene_lit: bool) -> &RenderPipeline {
-        &self.dust_pair(device, scene_lit).scene
+    fn scene_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline {
+        &self.dust_pair(device, look).scene
     }
 
-    fn layer_pipeline(&self, device: &Device, scene_lit: bool) -> &RenderPipeline {
-        &self.dust_pair(device, scene_lit).layer
+    fn layer_pipeline(&self, device: &Device, look: ParticleLook) -> &RenderPipeline {
+        &self.dust_pair(device, look).layer
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -172,6 +223,23 @@ impl ParticleSystemHandle for VfxParticleSystem {
 
     fn sim_count(&self) -> u32 {
         self.effects.simulation.count
+    }
+
+    fn sorted(&self) -> std::ops::Range<u32> {
+        self.effects.simulation.sorted()
+    }
+
+    fn has_sheets(&self) -> bool {
+        self.effects.simulation.has_sheets()
+    }
+
+    fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>) {
+        let spare = self.effects.spare;
+        self.effects.simulation.place_sheets(spare, slot);
+    }
+
+    fn sheet_layers(&self) -> Vec<u32> {
+        self.effects.simulation.sheet_layers()
     }
 
     fn scene_lit(&self) -> bool {
@@ -264,7 +332,11 @@ impl ParticleSystemHandle for VfxParticleSystem {
         programs: &dyn ParticlePipelinesHandle,
         ctx: &DustBindCtx<'_>,
     ) -> ParticleGroups {
-        let scene_lit = self.effects.simulation.scene_lit;
+        let look = ParticleLook {
+            lamps: self.effects.simulation.scene_lit,
+            sheets: self.effects.simulation.has_sheets(),
+            detail: ctx.surfaces.detail.is_some(),
+        };
         let mut list = vec![
             buf(0, ctx.uniform),
             buf(1, &self.effects.buffer),
@@ -273,7 +345,19 @@ impl ParticleSystemHandle for VfxParticleSystem {
             tex(22, ctx.sky_refl),
             sample(23, ctx.tile_sampler),
         ];
-        if scene_lit {
+        if look.sheets {
+            let s = &ctx.surfaces;
+            list.extend([
+                buf(9, self.effects.simulation.sheet_table()),
+                tex(10, s.maps[0]),
+                tex(11, s.maps[1]),
+                buf(12, s.layers),
+            ]);
+            if let Some([small, large]) = s.detail {
+                list.extend([tex(35, small), tex(36, large)]);
+            }
+        }
+        if look.lamps {
             list.extend([
                 buf(13, ctx.acceleration),
                 buf(28, ctx.lights),
@@ -285,8 +369,8 @@ impl ParticleSystemHandle for VfxParticleSystem {
                 buf(46, ctx.local_tables),
             ]);
         }
-        let scene_pipe = programs.scene_pipeline(device, scene_lit);
-        let layer_pipe = programs.layer_pipeline(device, scene_lit);
+        let scene_pipe = programs.scene_pipeline(device, look);
+        let layer_pipe = programs.layer_pipeline(device, look);
         let mut scene_entries = list.clone();
         scene_entries.push(tex(2, ctx.depth));
         let mut layer_entries = list;
@@ -356,6 +440,20 @@ impl ParticleSystemHandle for VfxParticleSystem {
             read_only,
             advance,
         );
+    }
+
+    fn record_order(
+        &self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        programs: &dyn ParticlePipelinesHandle,
+        uniform: &Buffer,
+    ) {
+        let programs = programs.as_any().downcast_ref::<VfxParticlePipelines>();
+        if let Some(programs) = programs.filter(|_| self.effects.simulation.has_sheets()) {
+            let (kernel, sprites) = (programs.order(device), &self.effects.buffer);
+            self.effects.simulation.record_order(device, encoder, kernel, uniform, sprites);
+        }
     }
 }
 
@@ -494,11 +592,27 @@ mod tests {
         );
     }
 
+    /// Every shader that a scene can ask for, with a name.
+    fn looks() -> Vec<(&'static str, ParticleLook)> {
+        let look = |lamps, sheets, detail| ParticleLook { lamps, sheets, detail };
+        vec![
+            ("particles", look(false, false, false)),
+            ("particles+lamps", look(true, false, false)),
+            ("particles+sheets", look(false, true, false)),
+            ("particles+sheets+detail", look(false, true, true)),
+            ("particles+lamps+sheets", look(true, true, false)),
+            ("particles+lamps+sheets+detail", look(true, true, true)),
+        ]
+    }
+
     #[test]
     fn particle_wgsl_shaders_parse_and_validate() {
         let emission = gpu::shader_source::link(EMISSION_WGSL, false);
-        let particles = gpu::shader_source::link(PARTICLES_WGSL, false);
-        let particles_lit = scene_lit_particles();
+        let order = gpu::shader_source::link(PARTICLE_ORDER_WGSL, false);
+        let draws: Vec<_> = looks().into_iter().map(|(n, look)| (n, particle_shader(look))).collect();
+        assert_eq!(draws[0].1, gpu::shader_source::link(PARTICLES_WGSL, false));
+        let entries = ["particle", "particle_layer", "dust", "dust_layer"];
+        let draws = draws.iter().map(|(name, code)| (*name, code, &entries[..]));
 
         for (name, code, expected_entries) in [
             (
@@ -510,17 +624,11 @@ mod tests {
                     "simulate_particles",
                 ][..],
             ),
-            (
-                "particles.wgsl",
-                &particles,
-                &["particle", "particle_layer", "dust", "dust_layer"][..],
-            ),
-            (
-                "particles+lamps",
-                &particles_lit,
-                &["particle", "particle_layer", "dust", "dust_layer"][..],
-            ),
-        ] {
+            ("particle_order.wgsl", &order, &["order_sheets"][..]),
+        ]
+        .into_iter()
+        .chain(draws)
+        {
             let module = naga::front::wgsl::parse_str(code)
                 .unwrap_or_else(|e| panic!("{name}\n{}", e.emit_to_string(code)));
             Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
@@ -544,10 +652,12 @@ mod tests {
             &gpu::shader_source::link(EMISSION_WGSL, false),
         ));
         all.extend(survey(
-            "particles",
-            &gpu::shader_source::link(PARTICLES_WGSL, false),
+            "order",
+            &gpu::shader_source::link(PARTICLE_ORDER_WGSL, false),
         ));
-        all.extend(survey("particles+lamps", &scene_lit_particles()));
+        for (name, look) in looks() {
+            all.extend(survey(name, &particle_shader(look)));
+        }
 
         assert!(all.contains_key("emission/emit_particles:Compute"));
         assert!(all.contains_key("emission/simulate_sub_particles:Compute"));
@@ -589,6 +699,16 @@ mod tests {
             }
         }
 
+        // Only a scene with a sheet binds the surfaces, and the 1K and 2K maps where it has them.
+        for (name, look) in looks() {
+            for ep in ["dust:Fragment", "dust_layer:Fragment"] {
+                let (_, list) = &all[&format!("{name}/{ep}")];
+                let has = |b: u32| list.iter().any(|(n, _)| *n == b);
+                assert!([9, 10, 11, 12].iter().all(|b| has(*b) == look.sheets), "{name}: {list:?}");
+                assert!([35, 36].iter().all(|b| has(*b) == look.detail), "{name}: {list:?}");
+            }
+        }
+
         // Scene-lit `particles+lamps` vertex shaders bind all local lamp resources.
         for ep in ["particle:Vertex", "particle_layer:Vertex"] {
             let (_, list) = &all[&format!("particles+lamps/{ep}")];
@@ -602,165 +722,188 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn vfx_particle_host_pipelines_dust_groups_and_hold_resume() {
+    fn wait<F: std::future::Future>(device: Option<&Device>, f: F) -> F::Output {
         use std::sync::Arc;
         use std::task::{Context, Poll, Wake, Waker};
-
         struct NoopWake;
         impl Wake for NoopWake {
             fn wake(self: Arc<Self>) {}
         }
-        fn wait<F: std::future::Future>(f: F) -> F::Output {
-            let mut f = std::pin::pin!(f);
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
-            loop {
-                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-                    return v;
-                }
-                std::thread::yield_now();
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            match device {
+                Some(d) => drop(d.poll(w::PollType::Poll)),
+                None => std::thread::yield_now(),
             }
         }
+    }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_gpu() -> Option<(Device, Queue)> {
         let instance = w::Instance::default();
-        let adapter = match wait(instance.request_adapter(&w::RequestAdapterOptions::default())) {
+        let adapter = match wait(None, instance.request_adapter(&w::RequestAdapterOptions::default())) {
             Ok(adapter) => adapter,
             Err(e) => {
                 crate::tests::without_gpu(e);
-                return;
+                return None;
             }
         };
-        let opened = wait(adapter.request_device(&w::DeviceDescriptor::default()));
-        let (device, queue) = opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}"));
+        let opened = wait(None, adapter.request_device(&w::DeviceDescriptor::default()));
+        Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
+    }
 
-        let host = VfxParticleHost;
-        let pipelines = host.create_pipelines(&device);
+    /// Stand-ins for everything of the renderer that the particle draw reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Rig {
+        uniform: Buffer,
+        storage: Buffer,
+        tables: Buffer,
+        layers: Buffer,
+        noise: TextureView,
+        tile_sampler: w::Sampler,
+        shadow_filter: w::Sampler,
+        sky: TextureView,
+        shadows: TextureView,
+        profiles: TextureView,
+        depth: TextureView,
+        water: TextureView,
+        surfaces: [w::Texture; 2],
+        maps: [TextureView; 2],
+    }
 
-        // Compile both unlit and lazy scene-lit render pipelines cleanly.
-        let _scene_unlit = pipelines.scene_pipeline(&device, false);
-        let _layer_unlit = pipelines.layer_pipeline(&device, false);
-        let _scene_lit = pipelines.scene_pipeline(&device, true);
-        let _layer_lit = pipelines.layer_pipeline(&device, true);
-
-        // Shared dummy GPU resources matching DustBindCtx slots.
-        let uniform = gpu::empty(
-            &device,
-            "test frame uniform",
-            w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-            std::mem::size_of::<::render::lighting::Frame>(),
-        );
-        let storage_buf = |label| {
-            gpu::empty(
-                &device,
-                label,
-                w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-                256,
-            )
-        };
-        let uniform_buf = |label| {
-            gpu::empty(
-                &device,
-                label,
-                w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-                65536,
-            )
-        };
-        let water_records = storage_buf("water records");
-        let acceleration = storage_buf("acceleration");
-        let lights = storage_buf("lights");
-        let cluster_words = storage_buf("cluster words");
-        let local_book = uniform_buf("local book");
-        let local_tables = uniform_buf("local tables");
-
-        let noise = gpu::grain_map(&device, &queue);
-        let tile_sampler = device.create_sampler(&gpu::tile_sampler());
-        let shadow_filter = device.create_sampler(&w::SamplerDescriptor {
-            label: Some("PCF comparison"),
-            mag_filter: w::FilterMode::Linear,
-            min_filter: w::FilterMode::Linear,
-            compare: Some(w::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let tex_2d = |label, format, layers| {
-            device
-                .create_texture(&w::TextureDescriptor {
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Rig {
+        fn new(device: &Device, queue: &Queue) -> Self {
+            use w::BufferUsages as Usage;
+            let texture = |label, format, layers, edge| {
+                device.create_texture(&w::TextureDescriptor {
                     label: Some(label),
-                    size: w::Extent3d {
-                        width: 4,
-                        height: 4,
-                        depth_or_array_layers: layers,
-                    },
+                    size: w::Extent3d { width: edge, height: edge, depth_or_array_layers: layers },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: w::TextureDimension::D2,
                     format,
-                    usage: w::TextureUsages::TEXTURE_BINDING,
+                    usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 })
-                .create_view(&w::TextureViewDescriptor {
-                    dimension: Some(if layers > 1 {
-                        w::TextureViewDimension::D2Array
-                    } else {
-                        w::TextureViewDimension::D2
-                    }),
+            };
+            let view = |t: &w::Texture| {
+                let array = t.depth_or_array_layers() > 1;
+                t.create_view(&w::TextureViewDescriptor {
+                    dimension: Some(if array { w::TextureViewDimension::D2Array } else { w::TextureViewDimension::D2 }),
                     ..Default::default()
                 })
-        };
-        let sky_refl = tex_2d("sky refl", HDR, 1);
-        let local_shadow = tex_2d("local shadow", gpu::DEPTH, 2);
-        let local_profiles = tex_2d("local profiles", TextureFormat::Rgba8Unorm, 2);
-        let depth = tex_2d("depth", gpu::DEPTH, 1);
-        let water = tex_2d("water", HDR, 1);
+            };
+            let surfaces = ["colour", "response"].map(|n| texture(n, TextureFormat::Rgba8Unorm, 2, 8));
+            let frame = std::mem::size_of::<::render::lighting::Frame>();
+            Self {
+                uniform: gpu::empty(device, "frame", Usage::UNIFORM | Usage::COPY_DST, frame),
+                storage: gpu::empty(device, "records", Usage::STORAGE | Usage::COPY_DST, 256),
+                tables: gpu::empty(device, "tables", Usage::UNIFORM | Usage::COPY_DST, 65536),
+                layers: gpu::empty(device, "layers", Usage::UNIFORM | Usage::COPY_DST, 248 * 16),
+                noise: gpu::grain_map(device, queue),
+                tile_sampler: device.create_sampler(&gpu::tile_sampler()),
+                shadow_filter: device.create_sampler(&w::SamplerDescriptor {
+                    label: Some("PCF comparison"),
+                    mag_filter: w::FilterMode::Linear,
+                    min_filter: w::FilterMode::Linear,
+                    compare: Some(w::CompareFunction::LessEqual),
+                    ..Default::default()
+                }),
+                sky: view(&texture("sky", HDR, 1, 4)),
+                shadows: view(&texture("local shadow", gpu::DEPTH, 2, 4)),
+                profiles: view(&texture("local profiles", TextureFormat::Rgba8Unorm, 2, 4)),
+                depth: view(&texture("depth", gpu::DEPTH, 1, 64)),
+                water: view(&texture("water", HDR, 1, 64)),
+                maps: [view(&surfaces[0]), view(&surfaces[1])],
+                surfaces,
+            }
+        }
+        fn ctx(&self, detail: bool) -> DustBindCtx<'_> {
+            DustBindCtx {
+                uniform: &self.uniform,
+                noise: &self.noise,
+                tile_sampler: &self.tile_sampler,
+                sky_refl: &self.sky,
+                acceleration: &self.storage,
+                lights: &self.storage,
+                cluster_words: &self.storage,
+                local_shadow: &self.shadows,
+                shadow_filter: &self.shadow_filter,
+                local_book: &self.tables,
+                local_profiles: &self.profiles,
+                local_tables: &self.tables,
+                depth: &self.depth,
+                water: &self.water,
+                surfaces: ::render::particles::SurfaceMaps {
+                    maps: [&self.maps[0], &self.maps[1]],
+                    layers: &self.layers,
+                    detail: detail.then_some([&self.maps[0], &self.maps[1]]),
+                },
+            }
+        }
+    }
 
-        let ctx = DustBindCtx {
-            uniform: &uniform,
-            noise: &noise,
-            tile_sampler: &tile_sampler,
-            sky_refl: &sky_refl,
-            acceleration: &acceleration,
-            lights: &lights,
-            cluster_words: &cluster_words,
-            local_shadow: &local_shadow,
-            shadow_filter: &shadow_filter,
-            local_book: &local_book,
-            local_profiles: &local_profiles,
-            local_tables: &local_tables,
-            depth: &depth,
-            water: &water,
-        };
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emitters(list: &[(&str, [f32; 3], &str, &world::particles::Config)]) -> world::Project {
+        use serde_json::json;
+        let mut project = world::fixtures::example();
+        project.game.play = Some(world::Play::default());
+        project.game.terrain = Some(world::Terrain::default());
+        project.kits.clear();
+        project.game.requirements.clear();
+        let film = json!({"source":"image","format":"surface","digest":"","license":"test"});
+        project.assets.insert("film".into(), serde_json::from_value(film).unwrap());
+        let mut entities = vec![json!({"id":"camera","name":"Opening","components":{
+            "Transform":{"translation":[0,4,10]},"Camera":{"target":[0,1,0],"fov":50}}})];
+        entities.extend(list.iter().map(|(id, at, color, config)| {
+            json!({"id":id,"name":id,"components":{"Transform":{"translation":at},
+                "Emitter":{"kind":"embers","rate":1.0,"color":color,"simulation":config}}})
+        }));
+        project.scene = serde_json::from_value(
+            json!({"schema":1,"scene":project.game.scene,"entities":entities}),
+        )
+        .unwrap();
+        project
+    }
 
-        for scene_light in [false, true] {
-            let mut project = world::fixtures::example();
-            project.game.play = Some(world::Play::default());
-            project.game.terrain = Some(world::Terrain::default());
-            project.kits.clear();
-            project.game.requirements.clear();
-            let cfg = world::particles::Config {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vfx_particle_host_pipelines_dust_groups_and_hold_resume() {
+        let Some((device, queue)) = open_gpu() else { return };
+        let host = VfxParticleHost;
+        let pipelines = host.create_pipelines(&device);
+        let rig = Rig::new(&device, &queue);
+        for (name, look) in looks() {
+            let sheet = look.sheets.then(|| world::particles::Sheet {
+                surface: "film".into(),
+                ..Default::default()
+            });
+            let config = world::particles::Config {
                 capacity: 16,
                 lifetime: 1.5,
                 gpu_sim: true,
-                scene_light,
+                scene_light: look.lamps,
+                sheet,
                 ..Default::default()
             };
-            project.scene = serde_json::from_value(serde_json::json!({
-                "schema": 1,
-                "scene": project.game.scene,
-                "entities": [
-                    {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,10]},"Camera":{"target":[0,1,0],"fov":50}}},
-                    {"id":"emitter","name":"Emitter","components":{"Transform":{"translation":[0,1,0]},
-                        "Emitter":{"kind":"embers","rate":24.0,"color":"#ff8833","simulation":cfg}}}
-                ]
-            }))
-            .unwrap();
-
+            let project = emitters(&[("emitter", [0., 1., 0.], "#ff8833", &config)]);
             let mut sys = host.create_system(&device, &project, false);
-            assert_eq!(sys.scene_lit(), scene_light);
+            sys.place_sheets(&|id| (id == "film").then_some(1));
+            assert_eq!((sys.scene_lit(), sys.has_sheets()), (look.lamps, look.sheets), "{name}");
+            assert_eq!(sys.sheet_layers(), if look.sheets { vec![1] } else { vec![] }, "{name}");
             assert!(sys.has_stateful());
             assert!(sys.bytes() > 0);
-            assert!(sys.create_simulate_bindings(&device, pipelines.as_ref(), &uniform, &water_records).is_some());
-            let _groups = sys.create_dust_groups(&device, pipelines.as_ref(), &ctx);
+            let simulate = sys.create_simulate_bindings(&device, pipelines.as_ref(), &rig.uniform, &rig.storage);
+            assert!(simulate.is_some());
+            // The groups must fit the pipelines of this look, which `gpu::group` checks.
+            let _groups = sys.create_dust_groups(&device, pipelines.as_ref(), &rig.ctx(look.detail));
 
             let mut enc = device.create_command_encoder(&Default::default());
             let held = sys.hold(&device, &mut enc);
@@ -770,5 +913,225 @@ mod tests {
             let rep = sys.report(None);
             assert_eq!(rep["simulation"]["enabled"], serde_json::json!(true));
         }
+    }
+
+    /// A lens and a film of four flat frames, two across: red, green, blue, white.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Studio {
+        device: Device,
+        queue: Queue,
+        pipelines: Box<dyn ParticlePipelinesHandle>,
+        rig: Rig,
+        frame: ::render::lighting::Frame,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Studio {
+        const EDGE: u32 = 64;
+        /// A view of 90 degrees from `eye` toward the origin.
+        fn new(eye: Vec3, up: Vec3) -> Option<Self> {
+            use glam::{Mat4, Vec4, vec4};
+            let (device, queue) = open_gpu()?;
+            let rig = Rig::new(&device, &queue);
+            let frames = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
+            let texels: Vec<u8> = (0..64usize).flat_map(|i| frames[i / 32 * 2 + i % 8 / 4]).collect();
+            queue.write_texture(
+                w::TexelCopyTextureInfo {
+                    texture: &rig.surfaces[0],
+                    mip_level: 0,
+                    origin: w::Origin3d { x: 0, y: 0, z: 1 },
+                    aspect: w::TextureAspect::All,
+                },
+                &texels,
+                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(8) },
+                w::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            );
+            queue.write_buffer(&rig.layers, 16, bytemuck::cast_slice(&[8f32, 0., 0., 8.]));
+            let mut frame: ::render::lighting::Frame = bytemuck::Zeroable::zeroed();
+            frame.clip = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1., 0.1)
+                * Mat4::look_at_rh(eye, Vec3::ZERO, up);
+            frame.eye = eye.extend(1.);
+            frame.screen = Vec4::splat(Self::EDGE as f32);
+            frame.lens = vec4(Self::EDGE as f32 * 0.5, 0., 0., 1.);
+            frame.clip_planes = vec4(0.1, 500., 2., 1. / 500.);
+            queue.write_buffer(&rig.uniform, 0, bytemuck::bytes_of(&frame));
+            Some(Self { pipelines: VfxParticleHost.create_pipelines(&device), device, queue, rig, frame })
+        }
+        /// What the lens sees 0.6 seconds after the start, when at least `cards` sheet particles live.
+        fn shoot(&self, list: &[(&str, [f32; 3], &str, &world::particles::Config)], cards: usize) -> Vec<f32> {
+            let Self { device, queue, pipelines, rig, frame } = self;
+            let pipelines = pipelines.as_ref();
+            let rules = world::cook_rules("return {step(){return {}}}").unwrap();
+            let mut run = world::Run::new(&emitters(list), &rules, 7, 0).unwrap();
+            let mut sys = VfxParticleHost.create_system(device, &emitters(list), false);
+            sys.place_sheets(&|_| Some(1));
+            let simulate = sys.create_simulate_bindings(device, pipelines, &rig.uniform, &rig.storage);
+            let groups = sys.create_dust_groups(device, pipelines, &rig.ctx(false));
+            let image =
+                gpu::Image::with_usage(device, "picture", Self::EDGE, Self::EDGE, HDR, w::TextureUsages::COPY_SRC);
+            for step in 0..12 {
+                run.advance(3).unwrap();
+                let seconds = 0.05 * (step + 1) as f32;
+                let view = View { eye: frame.eye.truncate(), clip: frame.clip, px: 1000., compact: false };
+                sys.prepare(queue, &run.state, view, seconds, 1., 0., 0., 0., true, false);
+                let mut enc = device.create_command_encoder(&Default::default());
+                sys.record_analytic(device, &mut enc, pipelines, simulate.as_ref(), None, 1, true);
+                sys.record_stateful(
+                    device, &mut enc, pipelines, &rig.uniform, &rig.storage, &rig.depth, &rig.storage, None, 1,
+                    true, true,
+                );
+                sys.record_order(device, &mut enc, pipelines, &rig.uniform);
+                let look = ParticleLook { sheets: true, ..Default::default() };
+                {
+                    let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                        label: Some("cards"),
+                        color_attachments: &[gpu::attach(&image.view, false)],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(pipelines.scene_pipeline(device, look));
+                    pass.set_bind_group(0, &groups.scene, &[]);
+                    assert!(sys.sorted().len() >= cards, "{} of {cards} cards", sys.sorted().len());
+                    pass.draw(0..6, sys.sorted());
+                    pass.draw(0..6, 0..sys.sprites());
+                }
+                queue.submit([enc.finish()]);
+            }
+            read_half_floats(device, queue, &image)
+        }
+    }
+
+    /// Cards that hold still and do not fade, `count` of them born at the start.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cards(count: u32, seconds: f32) -> world::particles::Config {
+        world::particles::Config {
+            capacity: count,
+            burst: count,
+            lifetime: 8.,
+            velocity: [0.; 3],
+            spread: [0.; 3],
+            wind: 0.,
+            radius: [4., 4.],
+            opacity: 1.,
+            spin: 0.,
+            sheet: Some(world::particles::Sheet {
+                surface: "film".into(),
+                columns: 2,
+                rows: 2,
+                seconds,
+                blend: false,
+                fade: [0., 0.],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Two opaque cards, one behind the other and off to the side. Whatever the order of their
+    /// emitters, the near one covers the far one, and each shows the frame its age has reached.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_play_a_sheet_and_cover_one_another_by_distance() {
+        const EDGE: u32 = Studio::EDGE;
+        let Some(studio) = Studio::new(Vec3::Z * 10., Vec3::Y) else { return };
+        // At 0.6 s the near film is at its second frame of four and the far one at its first.
+        let (slow, fast) = (cards(1, 4.), cards(1, 2.));
+        let far = ("far", [-3., 0., -2.], "#ffffff", &slow);
+        let near = ("near", [3., 0., 0.], "#ffffff", &fast);
+        for gpu_sim in [false, true] {
+            for order in [[far, near], [near, far]] {
+                let configs = order.map(|(.., c)| world::particles::Config { gpu_sim, ..c.clone() });
+                let list = [0, 1].map(|i| (order[i].0, order[i].1, order[i].2, &configs[i]));
+                let picture = studio.shoot(&list, 2);
+                let at = |x: u32| {
+                    let i = ((EDGE / 2) * EDGE + x) as usize * 4;
+                    [picture[i], picture[i + 1], picture[i + 2]]
+                };
+                let label = format!("gpu_sim {gpu_sim}, {} first", order[0].0);
+                let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02);
+                // Left: the far card alone. Middle: both. Right: the near card alone.
+                assert!(close(at(16), [1., 0., 0.]), "{label}: far card {:?}", at(16));
+                assert!(close(at(31), [0., 1., 0.]), "{label}: overlap {:?}", at(31));
+                assert!(close(at(48), [0., 1., 0.]), "{label}: near card {:?}", at(48));
+                assert!(close(at(1), [0., 0., 0.]), "{label}: beside them {:?}", at(1));
+            }
+        }
+    }
+
+    /// Seen from above, a burst with `outward` has left as a closed ring with nothing inside, at
+    /// the same place in both simulations.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_leave_outward_as_a_ring() {
+        const EDGE: usize = Studio::EDGE as usize;
+        let Some(studio) = Studio::new(Vec3::Y * 10., Vec3::NEG_Z) else { return };
+        for space in [world::particles::Space::Local, world::particles::Space::World] {
+            let rings = [false, true].map(|gpu_sim| {
+                let config = world::particles::Config {
+                    space,
+                    gpu_sim,
+                    capacity: 128,
+                    outward: 10.,
+                    volume: [0.5, 0., 0.5],
+                    radius: [1., 1.],
+                    ..cards(96, 0.)
+                };
+                studio.shoot(&[("ring", [0.; 3], "#ffffff", &config)], 96)
+            });
+            // Six metres out, at 3.2 pixels a metre.
+            for (picture, gpu_sim) in rings.iter().zip([false, true]) {
+                let lit = |r: f32, turn: usize| {
+                    let (sin, cos) = (turn as f32 / 24. * std::f32::consts::TAU).sin_cos();
+                    let place = |v: f32| (EDGE as f32 * 0.5 + v * r * 3.2) as usize;
+                    picture[(place(sin) * EDGE + place(cos)) * 4] > 0.5
+                };
+                let gaps = (0..24).filter(|t| !(lit(5.5, *t) || lit(6., *t))).count();
+                assert!(gaps <= 1, "{space:?}, gpu_sim {gpu_sim}: {gaps} gaps in the ring");
+                for r in [0., 2., 4., 8.] {
+                    let filled = (0..24).filter(|t| lit(r, *t)).count();
+                    assert_eq!(filled, 0, "{space:?}, gpu_sim {gpu_sim}: {r} m out");
+                }
+            }
+        }
+    }
+
+    /// The first three channels of an HDR image, row by row, with alpha as the fourth.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_half_floats(device: &Device, queue: &Queue, image: &gpu::Image) -> Vec<f32> {
+        let row = image.width * 8;
+        assert_eq!(row % 256, 0);
+        let size = (row * image.height) as usize;
+        let out = gpu::empty(device, "picture", w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            image.texture.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &out,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(image.height),
+                },
+            },
+            w::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let done = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = done.clone();
+        out.map_async(w::MapMode::Read, .., move |r| *slot.lock().unwrap() = Some(r));
+        wait(
+            Some(device),
+            std::future::poll_fn(|_| match done.lock().unwrap().take() {
+                Some(r) => std::task::Poll::Ready(r),
+                None => std::task::Poll::Pending,
+            }),
+        )
+        .unwrap();
+        let bytes = out.slice(..).get_mapped_range().unwrap().to_vec();
+        // Values from 0 to 2 without the sign, which is all the cards hold.
+        let float = |b: &[u8]| {
+            let v = u16::from_le_bytes([b[0], b[1]]);
+            let (e, m) = (i32::from(v >> 10 & 31), f32::from(v & 1023) / 1024.);
+            if e == 0 { m * 2f32.powi(-14) } else { (1. + m) * 2f32.powi(e - 15) }
+        };
+        bytes.chunks(2).map(float).collect()
     }
 }

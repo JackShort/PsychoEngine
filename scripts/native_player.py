@@ -116,8 +116,9 @@ def native(binary, jobs):
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(built, fresh)
     if mac:
-        # It keeps the file's ID and renews the signature.
+        # It keeps the file's ID and signs again, under this file's passing name.
         subprocess.run(["strip", str(fresh)], check=True, stdout=sys.stderr)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", binary.name, str(fresh)], check=True, stdout=sys.stderr)
         shutil.copy2(built, binary.with_name(binary.name + ".symbols"))
     os.replace(fresh, binary)
     # What scripts/crash_symbols.py and debuggers need to read a crash report.
