@@ -33,6 +33,7 @@ A probe averages its samples until it holds 40 of them, then rests. A resting fi
 | A lamp changes, moves, or goes on or off | Probes within its reach, before and after. Those close to it get four times the rays |
 | The sun, sky, fog or weather jumps | Every probe, with little trust in the old light |
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
+| Cloud shadows travel with the wind | None. Resting probes take their turns sooner: see [below](#moving-clouds) |
 
 Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.3 ms.
 
@@ -55,6 +56,21 @@ A film has no limit. It traces every probe in every frame.
 Small steps of the sun add up. Once their sum matters, the probes wake, so a slow day does not advance in jumps. A film updates every probe on every frame with fixed shares and never rests.
 
 The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames.
+
+### Moving clouds
+
+The edge of a cloud's shadow is some hundred metres wide, so the light on the ground changes little while the shadow moves a few metres. The probes therefore stay at rest, and the distance that the shadows travel sets how often each takes its turn: once every 8 m in the fine and the coarse grid, and once every 16 m in the wide one. Each keeps the usual share of its old light. In still air nothing is added, and in a storm the limit holds. A jump of more than 80 m in one frame, as when the time is set, wakes every probe.
+
+Clouds with `coverage: .85` and wind `[12, 5]`, 1,920 frames while a shadow leaves the ground, against a field that settles for 400 frames at each of 16 moments. "Flicker" is the mean change of a pixel from one frame to the next, relative to the light:
+
+| | Rays a frame, before | now | Error before | now | Flicker before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| Standard | 27,492 | 7,516 | 7.2% | 6.7% | 0.65% | 0.06% |
+| Standard, wind three times as fast | 27,492 | 18,661 | 6.9% | 5.8% | 0.53% | 0.07% |
+| Compact | 5,958 | 2,146 | 9.3% | 9.2% | 0.08% | 0.12% |
+| Compact, wind three times as fast | 5,958 | 5,331 | 7.4% | 6.2% | 0.21% | 0.06% |
+
+The light is as close to the settled field as when every probe woke, or closer. On a wall above ground that a shadow leaves within 8 seconds the light trails the settled field by less than half a second in both.
 
 ## Cloth and plants
 
@@ -186,7 +202,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame and a lorry 16,000 to 24,000.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
-* Clouds that move with the wind and cast shadows count as a change of all light for every 8 m they travel. With them the field never rests and stays at the limit, 27,492 rays a frame on Standard.
+* Under clouds with a bright sky the light still wobbles by some percent, because few rays meet the bright part of the clouds.
 * A large cloth that flaps in a storm moves its box several times in ten seconds and keeps the probes around it awake. Beside a panel of 2 m that is so at 32 m/s, about 23,000 rays a frame on Standard. At 16 m/s they rest.
 * A cloth, a plant or a skinned model bounces light as a box or a plate of one colour. No light passes through thin fabric to what lies behind it.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.

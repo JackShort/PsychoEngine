@@ -36,6 +36,10 @@ const URGENT: u8 = 20;
 /// One in this many resting probes is traced each frame, which corrects what
 /// no rule below foresaw.
 const TRICKLE: u32 = 128;
+/// Metres that cloud shadows travel while each resting probe of the coarse, the
+/// fine and the wide grid is traced once. Their edges are far wider, so the
+/// light follows them without waking.
+const CLOUDS: [f32; 3] = [8., 8., 16.];
 /// With more new probes than this in one frame each takes the usual rays.
 const NEW_WITH_MORE_RAYS: usize = 1600;
 /// A guard at the edge of each grid, in cells, that lighting never reads: the
@@ -134,6 +138,9 @@ pub(super) struct Field {
     keys: Vec<u16>,
     /// The most rays of a frame, film aside.
     pub limit: u32,
+    /// Which of the `TRICKLE` turns of each level's resting probes the cloud
+    /// shadows passed over in this frame, from and up to.
+    clouds: [[f32; 2]; 3],
     /// This frame's probes, packed by `entry`.
     pub list: Vec<u32>,
     /// Rays per probe before a level's factor.
@@ -206,6 +213,7 @@ impl Field {
             order: vec![],
             keys: vec![],
             limit: if compact { 5_958 } else { 27_492 },
+            clouds: [[0.; 2]; 3],
             list: Vec::with_capacity(count),
             rays: 0,
             scheduled: 0,
@@ -225,6 +233,7 @@ impl Field {
         self.void.fill(false);
         // Or the order of the first rays would tell of the scene before.
         self.waited.fill(0);
+        self.clouds = [[0.; 2]; 3];
     }
     /// Count from a new origin, `by` from the first one. Every probe keeps its
     /// cell, its record and its samples.
@@ -276,6 +285,14 @@ impl Field {
             for n in &mut self.samples[start..start + count] {
                 *n = (*n).min(to);
             }
+        }
+    }
+    /// Let resting probes follow cloud shadows that travelled so many metres
+    /// since the last frame.
+    pub fn slide(&mut self, metres: f32) {
+        for (k, [from, to]) in self.clouds.iter_mut().enumerate() {
+            *from = if *to >= TRICKLE as f32 { *to - TRICKLE as f32 } else { *to };
+            *to = *from + (metres / CLOUDS[k]).min(1.) * TRICKLE as f32;
         }
     }
     /// Whether a level has probes within `margin` metres of a box, about.
@@ -347,6 +364,8 @@ impl Field {
             let urgent = samples.iter().filter(|n| **n < URGENT).count() as u32;
             let rest = level.updates(REST);
             let spread = urgent.div_ceil(level.most).max(1);
+            let [from, to] = self.clouds[k];
+            let under_clouds = |turn: f32| turn >= from && turn < to || turn + (TRICKLE as f32) < to;
             for (i, (n, waited)) in samples.iter().zip(waited).enumerate() {
                 let i = i as u32;
                 // Neighbours along every axis take their turns apart.
@@ -355,7 +374,7 @@ impl Field {
                     0 => true,
                     v if v < URGENT => turn % spread == 0,
                     v if v < rest => turn % level.pace == 0,
-                    _ => turn % TRICKLE == 0,
+                    _ => turn % TRICKLE == 0 || under_clouds((turn.wrapping_sub(frame) % TRICKLE) as f32),
                 };
                 if !ready && *waited == 0 {
                     continue;
@@ -404,11 +423,14 @@ impl Field {
     }
     /// Update one probe with `rays` times its factor.
     fn take(&mut self, i: usize, factor: u32) {
-        let level = &self.levels[self.level(i)];
+        let k = self.level(i);
+        let level = &self.levels[k];
         let n = &mut self.samples[i];
         let turn = &mut self.turns[i];
         *turn = if *n == 0 { 0 } else { turn.wrapping_add(1) };
-        let held = u32::from(level.held(*n));
+        let [from, to] = self.clouds[k];
+        let most = if to > from { REST } else { MOST };
+        let held = u32::from(level.held(*n).min(most));
         *n = (*n + if factor == MORE && *n < AROUND { 3 } else { 1 }).min(level.updates(MOST));
         self.waited[i] = 0;
         self.void[i] = false;
@@ -759,6 +781,23 @@ mod tests {
         assert!(most < 0.19, "{most}");
         // Every probe took part within a short time of the end.
         assert!(f.awake() > f.count() * 3 / 4);
+        // Cloud shadows at 15 m/s wake nothing. Each resting probe takes its
+        // turn in the time they need for a few metres.
+        run(&mut f, at, 3200..4400);
+        let mut turns = vec![0; f.count()];
+        let mut most = 0;
+        for i in 4400..4656 {
+            f.follow(at);
+            f.slide(0.25);
+            f.schedule(i, 12, false, &[]);
+            most = most.max(f.scheduled);
+            f.list.iter().for_each(|e| turns[(e & 0xFFFF) as usize] += 1);
+            assert!(f.list.iter().all(|e| share(*e) < 0.1));
+        }
+        assert_eq!(f.awake(), 0);
+        assert!(most < f.limit * 2 / 5, "{most}");
+        let wide = f.offset(2);
+        assert!(turns[..wide].iter().all(|n| (8..=11).contains(n)) && turns[wide..].iter().all(|n| (4..=7).contains(n)));
     }
     #[test]
     fn a_change_wakes_the_probes_around_it_only() {
