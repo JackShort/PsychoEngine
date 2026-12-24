@@ -17,6 +17,7 @@ mod frame_time;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
+mod instance;
 mod levels;
 mod pacing;
 mod platform;
@@ -226,6 +227,8 @@ struct Host {
     failure: Option<String>,
     awake: awake::Awake,
     sleep: system::Sleep,
+    /// No other copy of the game writes to the same folder.
+    only: Option<instance::Only>,
     /// The game has ended in order. Only the event loop still runs.
     closed: bool,
 }
@@ -283,6 +286,8 @@ impl Host {
             }
             finish_shell(&mut live.shell);
         }
+        // Another copy may start now.
+        self.only = None;
         self.closed = true;
     }
     /// The player or the game closes the game.
@@ -298,9 +303,21 @@ impl Host {
         closing::leave();
         event_loop.exit();
     }
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Live> {
+    /// Nothing where another copy of the game has come to the front instead.
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Option<Live>> {
         let folder = bundle::locate(self.cli.content.as_deref())?;
         let bundle = Bundle::open(&folder)?;
+        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
+        // Scripted runs without a folder of their own keep nothing and may run side by side.
+        if self.script.is_none() || self.cli.data.is_some() {
+            match instance::claim(&data)? {
+                instance::Claim::First(only) => self.only = only,
+                instance::Claim::Shown => {
+                    render::journal::say("The game is already running. Its window comes to the front.");
+                    return Ok(None);
+                }
+            }
+        }
         let mut attributes = Window::default_attributes().with_title("Loading").with_inner_size(LogicalSize::new(self.cli.size.0, self.cli.size.1));
         if self.script.is_some() {
             // Automated runs own their input, never the desktop's focus or
@@ -322,13 +339,12 @@ impl Host {
             scripted: self.cli.script.is_some(),
             icon: icon.image(),
         };
-        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         let build = bundle.build().to_string();
         crash::game(&folder, &data, &bundle.manifest);
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Live { icon: icon.source, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
+        Ok(Some(Live { icon: icon.source, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) }))
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -548,7 +564,11 @@ impl ApplicationHandler for Host {
             return;
         }
         match self.open(event_loop) {
-            Ok(live) => self.live = Some(live),
+            Ok(Some(live)) => self.live = Some(live),
+            Ok(None) => {
+                self.closed = true;
+                event_loop.exit();
+            }
             Err(reason) => self.fail(event_loop, reason),
         }
     }
@@ -741,6 +761,12 @@ impl ApplicationHandler for Host {
         }
         let slept = self.sleep.noticed();
         if let Some(live) = &mut self.live {
+            if self.only.as_mut().is_some_and(instance::Only::asked) {
+                live.shell.shown();
+                if self.script.is_none() {
+                    system::front(&live.window);
+                }
+            }
             if slept {
                 live.shell.runtime.times.restart();
                 if let Some(pads) = &mut live.pads {
@@ -811,7 +837,7 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), closed: false };
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), only: None, closed: false };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.

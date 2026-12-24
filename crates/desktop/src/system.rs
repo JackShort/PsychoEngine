@@ -55,6 +55,40 @@ pub fn ending() -> bool {
     ENDING.load(Ordering::SeqCst)
 }
 
+/// This program was just started, so Windows would let its window come to the front. It hands that on to the
+/// copy that already runs.
+pub fn let_front() {
+    #[cfg(windows)]
+    // SAFETY: It takes a number and changes nothing here.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+/// The player started the game again and wants to see it.
+pub fn front(window: &winit::window::Window) {
+    window.set_minimized(false);
+    #[cfg(windows)]
+    if let Some(handle) = handle(window) {
+        // SAFETY: The window lives and belongs to this thread. If Windows refuses, its button blinks.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(handle) };
+    }
+    #[cfg(not(windows))]
+    {
+        window.focus_window();
+        // Wayland lets no program take the focus. The desktop can point to it.
+        window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+    }
+}
+#[cfg(windows)]
+fn handle(window: &winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
 #[cfg(not(windows))]
 pub fn listen(_: &winit::window::Window) {}
 

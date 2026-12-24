@@ -12,7 +12,7 @@ use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
-use crate::storage::{Saves, Store};
+use crate::storage::{Recovery, Saves, Store};
 use crate::video::Video;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
@@ -294,6 +294,12 @@ pub struct Platform {
     replay_until: u32,
     last_saved: Value,
     slot_available: bool,
+    /// What the last error left behind, until it is loaded.
+    recovery: Option<Recovery>,
+    /// The tick at which this run took up a recovery save.
+    resumed: Option<u64>,
+    /// A game was started or loaded.
+    played: bool,
     saves: Saves,
     persistence: Value,
     recoveries: VecDeque<Value>,
@@ -461,6 +467,9 @@ impl Platform {
             replay_until: 0,
             last_saved: stored.as_ref().map_or(Value::Null, |s| s["tick"].clone()),
             slot_available: stored.is_some(),
+            recovery: if remember { saves.recovery() } else { None },
+            resumed: None,
+            played: false,
             saves,
             persistence,
             recoveries: VecDeque::new(),
@@ -868,7 +877,16 @@ impl Platform {
                 }
             }
             "save" => self.ops.push(Op::Save(slot)),
-            "load" => self.restore(self.saves.open(&slot), "load", false),
+            "load" => {
+                let continues = self.phase == "menu" && slot == "local";
+                let kept = self.recovery.take_if(|r| slot == "recovery" || continues && r.continues);
+                let item = kept.map(|r| {
+                    let mut item = r.item;
+                    item["resumes"] = json!(true);
+                    item
+                });
+                self.restore(item.or_else(|| self.saves.open(&slot)), "load", false);
+            }
             "replay" => self.restore(self.saves.open(&slot), "replay", false),
             "exportRecording" => self.download(&slot),
             "importRecording" => {
@@ -952,6 +970,8 @@ impl Platform {
         }
     }
     fn entered(&mut self, id: &str) {
+        self.played |= id != "menu";
+        self.resumed = None;
         self.sent_controls.clear();
         self.action_trace.clear();
         self.device_trace.clear();
@@ -984,6 +1004,10 @@ impl Platform {
                             self.slot_available = true;
                             self.last_saved = json!(s.tick);
                             self.persistence = status;
+                            // It may be of another run than the recovery, or further on.
+                            if self.recovery.is_some() {
+                                self.recovery = self.saves.recovery();
+                            }
                         }
                     }
                     Err(e) => self.persistence["error"] = json!(e),
@@ -1013,6 +1037,7 @@ impl Platform {
                         self.input.menu.clear();
                         self.reset_input();
                         self.entered(mode);
+                        self.resumed = item["tick"].as_u64().filter(|_| item["resumes"] == true);
                     }
                     Err(reason) => {
                         self.previous = 0.;
@@ -1332,6 +1357,9 @@ impl Platform {
                 }
             });
         }
+        if self.played && self.phase != "failure" {
+            self.saves.recovery_seen();
+        }
     }
     pub fn resized(&mut self) {
         self.reset_presentation(None);
@@ -1365,6 +1393,10 @@ impl Platform {
     /// Whether to tell the system again that somebody is there.
     pub fn touches(&mut self) -> bool {
         self.watched() && self.screen.due(std::time::Instant::now())
+    }
+    /// The player started the game again while it runs, and its window comes to the front.
+    pub fn shown(&mut self) {
+        self.device(json!({"kind":"front","owner":"platform"}));
     }
     /// The computer goes to sleep or has slept. The player comes back to a paused game.
     pub fn slept(&mut self) {
@@ -1608,12 +1640,14 @@ impl Platform {
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
+        let recovery = self.recovery.as_ref().filter(|_| self.phase == "menu");
+        let continues = recovery.filter(|r| r.continues);
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
-            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
-            "persistence":self.persistence,"touch":false,"quit":self.closing.model()});
+            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some(),"lastSaved":continues.map_or_else(||self.last_saved.clone(),|r|json!(r.tick())),
+            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }
@@ -1753,8 +1787,16 @@ impl Platform {
             return;
         }
         let s = self.runtime.checkpoint();
+        // Nothing was played, and an earlier error may have left something.
+        if s.tick == 0 {
+            return;
+        }
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
+        // The last recovery led to an error again within a minute. Continue means the player's own save then.
+        if self.resumed.is_some_and(|from| u64::from(s.tick) < from + 60 * 60) {
+            self.saves.recovery_seen();
+        }
     }
     /// The game's name, and what holds up a launch that takes too long.
     pub fn show_title(&mut self) {

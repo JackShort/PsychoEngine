@@ -321,6 +321,10 @@ An exported recording is written to `recordings/` in that folder. To import one,
 
 **Closing.** Saves and key bindings that were asked for before the end are written before the program goes. That holds for the window's close button, for the game's [`quit` command](portable-ui.md#quitting-and-the-close-button), and for signing out or shutting down on Windows and macOS. A drive that does not answer gets ten seconds. Then the window has long gone, and the program ends without the last save. The one before it stays readable. A graphics driver that still compiles shaders gets four seconds more.
 
+**After an error.** The recovery save is offered at the next start, by the menu's ordinary Continue where it belongs to the same run as the last save. [The rules](portable-ui.md#after-an-error). A panic or a fault in native code ends the program too suddenly for one.
+
+**A second copy.** A game that is started again while it runs only brings its window to the front, so two copies never write to the same saves. The first holds a lock on `running.lock` in its folder. The system frees it however the program ends. If the first is just closing, the second waits until its saves are written. To run two copies on purpose, for example two builds, give one of them its own `--data` folder. On Linux with Wayland the desktop may only point to the window.
+
 ## Crash reports
 
 A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
@@ -475,7 +479,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
-`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there, and that the game pauses when Windows says that the computer sleeps or when the controller in use is gone. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
+`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there, and that the game pauses when Windows says that the computer sleeps or when the controller in use is gone. It starts a game twice, and lets one fail to see what Continue does afterwards. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
 
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 

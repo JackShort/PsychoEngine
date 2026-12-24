@@ -180,6 +180,18 @@ The answer has to come with the first frame that shows the request, so call it f
 
 A `save` sent before the end is always written first. That holds for each way to close, also when both commands come from one press.
 
+### After an error
+
+When an error ended the last game, `u.game.hasSave` is true in the menu and `command("load")` goes on where the game stopped, so an ordinary **Continue** entry needs no change. That holds if there is no save, or if the last save belongs to the same run. If it belongs to another run, Continue still loads that save. `u.game.recovery` tells more: its `tick`, and in `continues` which of the two it is. A menu can offer the other run itself:
+
+```jsx
+{u.game.recovery && !u.game.recovery.continues && <button id="resume" onPress="resume">Go on where the game stopped</button>}
+// in handle:
+if(e.action==="resume")command("load",{slot:"recovery"})
+```
+
+The offer ends once a game was played and closed in order. If the game that was taken up fails again within a minute, Continue means the player's own save from then on. Only the desktop player does this. A page offers the recording as a download.
+
 ### Window modes
 
 Read `u.game.display` on each frame. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.

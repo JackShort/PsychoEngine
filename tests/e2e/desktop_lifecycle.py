@@ -1,12 +1,14 @@
-"""How an exported game closes, and what it does when the computer sleeps or a controller drops out.
+"""How an exported game closes, and what it does when the computer sleeps, a controller drops out, an error
+ended it or it is started twice.
 
 It quits by its own command, asks before the window closes, and writes the saves that were asked for
 before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
 nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
-dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged names the parts to run.
+dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second names the parts to run.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -36,11 +38,14 @@ UI = """function view(u){
   if(u.game.phase==="playing")return <screen><text id="score">{"Tick "+u.game.tick}</text></screen>
   return <screen id="menu">
     <button id="begin" autofocus onPress="begin">Start</button>
+    {u.game.hasSave&&<button id="continue" onPress="load">{"Continue at "+u.game.lastSaved}</button>}
+    {u.game.recovery&&<text id="kept">{u.game.recovery.tick+" "+u.game.recovery.continues}</text>}
     {quit.supported&&<button id="exit" onPress="leave">Quit</button>}
   </screen>
 }
 function handle(e){
   if(e.action==="begin")command("start")
+  if(e.action==="load")command("load")
   if(e.action==="stay")command("quit",{cancel:true})
   if(e.action==="save")command("save")
   if(e.action==="save"||e.action==="leave")command("quit")
@@ -55,7 +60,7 @@ class Game:
     def __init__(self, exe, folder):
         self.exe, self.folder, self.data, self.runs = exe, folder, folder/"data", 0
 
-    def run(self, steps, plan=(), keep=False):
+    def run(self, steps, plan=(), keep=False, code=0):
         """Play a script, and on Windows send messages meanwhile. Returns its folder, the answers and the seconds after the last file.
         The runs share a folder for the compiled shaders. What the player keeps in it goes first, unless `keep` is set."""
         self.runs += 1
@@ -71,7 +76,7 @@ class Game:
         else:
             got = dict(answers=[], code=subprocess.run(list(map(str, command)), timeout=300).returncode)
         why = self.data/"last-error.txt"
-        assert got["code"] == 0, (steps, got, why.read_text() if why.exists() else "")
+        assert got["code"] == code, (steps, got, why.read_text() if why.exists() else "")
         files = [f.stat().st_mtime for f in work.glob("*.json")]
         return work, got["answers"], time.time()-max(files)
 
@@ -156,6 +161,42 @@ def unplugged(game):
     return phases
 
 
+def nodes(file):
+    return {n["id"]: n["name"] for n in json.loads(file.read_text())["ui"]["semantics"]}
+
+
+def recovered(game):
+    """After an error Continue goes on where the game stopped, once, and then from the player's own save."""
+    menu = [{"wait": {"node": "begin"}}, {"inspect": "menu.json"}]
+    fails = {"wait": {"tick": 10**9}, "within": 2}
+    onward = [*menu, {"press": "continue"}, {"wait": {"phase": "playing"}, "within": 400}, {"wait": {"frames": 2}}, {"inspect": "on.json"}]
+    game.run([*PLAY, platform("save"), {"wait": {"frames": 30}}, fails], code=1)
+    kept = saves(game)
+    assert kept["recovery"] > kept["local"], kept
+    work, _, _ = game.run([*onward, fails], keep=True, code=1)
+    first = nodes(work/"menu.json")
+    assert first["continue"] == f"Continue at {kept['recovery']}" and first["kept"] == f"{kept['recovery']} true", first
+    assert json.loads((work/"on.json").read_text())["tick"] >= kept["recovery"]
+    # It failed again at once.
+    work, _, _ = game.run([*onward, {"exit": True}], keep=True)
+    again = nodes(work/"menu.json")
+    assert again["continue"] == f"Continue at {kept['local']}" and "kept" not in again, again
+    return kept
+
+
+def second(game):
+    """The game is started again while it runs."""
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(game.run, [{"wait": {"node": "begin"}}, {"inspect": "at.json"}, {"wait": {"ms": 15000}}, {"inspect": "later.json"}, {"exit": True}])
+        while not first.done() and not list(game.folder.glob(f"run-{game.runs}/at.json")):
+            time.sleep(.1)
+        work, _, seconds = game.run([{"wait": {"frames": 1}}, {"inspect": "never.json"}, {"exit": True}], keep=True)
+        assert not (work/"never.json").exists() and seconds < 12, seconds
+        later = json.loads((first.result()[0]/"later.json").read_text())
+    assert [d["kind"] for d in later["input"]["devices"]].count("front") == 1, later["input"]["devices"]
+    return round(seconds, 1)
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     backend = os.environ.get("LIFECYCLE_BACKEND")
@@ -171,7 +212,7 @@ if __name__ == "__main__":
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
         only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
-        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged) if only == [""] or check.__name__ in only}
+        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second) if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))
