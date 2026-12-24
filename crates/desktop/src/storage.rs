@@ -5,8 +5,11 @@
 //! `Saves::others` names the ones it leaves alone.
 //! The checksum catches storage damage. The Rust recorder independently
 //! validates version, input integrity and replayed state before committing.
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
@@ -153,12 +156,30 @@ fn valid_slot(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
-fn checksum(text: &str) -> String {
-    let mut h: u32 = 2166136261;
-    for unit in text.encode_utf16() {
-        h = (h ^ unit as u32).wrapping_mul(16777619);
-    }
+/// The page counts in the 16-bit units of its strings.
+fn checksum(parts: [&str; 2]) -> String {
+    let mix = |h: u32, unit: u32| (h ^ unit).wrapping_mul(16777619);
+    let h = parts.iter().fold(2166136261, |h, part| match part.is_ascii() {
+        true => part.bytes().fold(h, |h, b| mix(h, b.into())),
+        false => part.encode_utf16().fold(h, |h, unit| mix(h, unit.into())),
+    });
     format!("{h:08x}")
+}
+/// The checksum of a written generation. It is the last member, and covers the object without it.
+fn seal(text: &str) -> Option<&str> {
+    let (object, hash) = text.strip_suffix("\"}")?.rsplit_once(",\"hash\":\"")?;
+    (checksum([object, "}"]) == hash).then_some(hash)
+}
+/// What a save must know of its recording. The inputs are passed over without being kept.
+#[derive(Deserialize)]
+struct Outline<'a> {
+    #[serde(borrow)]
+    simulation: Cow<'a, str>,
+    ticks: u64,
+    #[serde(rename = "inputs")]
+    _inputs: Vec<IgnoredAny>,
+    #[serde(borrow, rename = "integrity")]
+    _integrity: Cow<'a, str>,
 }
 fn parse(raw: Option<String>) -> Option<Value> {
     raw.filter(|r| r.len() < LIMIT)
@@ -199,6 +220,8 @@ pub struct Saves {
     prefix: String,
     store: Store,
     memory: HashMap<String, Value>,
+    /// The pointer of each slot whose newest generation was read whole or just written.
+    sound: RefCell<HashMap<String, String>>,
     marked: Vec<String>,
 }
 impl Saves {
@@ -210,6 +233,7 @@ impl Saves {
             prefix: format!("game.{game}.save-v1.{simulation}."),
             store,
             memory: HashMap::new(),
+            sound: RefCell::default(),
             marked: vec![],
         }
     }
@@ -220,27 +244,23 @@ impl Saves {
         if item["schema"] != 1 || item["game"] != self.game.as_str() {
             return false;
         }
-        let Some(r) = parse(Some(record.to_string())) else {
+        let Some(r) = serde_json::from_str::<Outline>(record).ok().filter(|_| record.len() < LIMIT) else {
             return false;
         };
-        r["simulation"] == self.simulation.as_str()
-            && r["ticks"].as_u64().is_some()
-            && r["ticks"] == item["tick"]
-            && r["inputs"].is_array()
-            && r["integrity"].is_string()
+        r.simulation == self.simulation.as_str()
+            && item["tick"] == r.ticks
             && (item["interface"].is_null() || item["interface"].is_string())
     }
     fn read(&self, index: u64, name: &str) -> Option<Value> {
         if index > 1 {
             return None;
         }
-        let packet = parse(self.store.get(&format!("{}{index}.{name}", self.prefix)))?;
+        let text = self.store.get(&format!("{}{index}.{name}", self.prefix))?;
+        let packet: Value = serde_json::from_str(&text).ok()?;
         if packet["index"] != index || packet["generation"].as_u64().is_none() {
             return None;
         }
-        let mut item = packet.clone();
-        let hash = item.as_object_mut()?.remove("hash")?;
-        (hash == checksum(&item.to_string()).as_str() && self.usable(&item)).then_some(packet)
+        (packet["hash"] == seal(&text)? && self.usable(&packet)).then_some(packet)
     }
     pub fn open(&self, name: &str) -> Option<Value> {
         if !valid_slot(name) {
@@ -249,10 +269,13 @@ impl Saves {
         if let Some(item) = self.memory.get(name) {
             return Some(item.clone());
         }
-        let head = parse(self.store.get(&format!("{}head.{name}", self.prefix)))?;
+        self.sound.borrow_mut().remove(name);
+        let pointer = self.store.get(&format!("{}head.{name}", self.prefix))?;
+        let head = parse(Some(pointer.clone()))?;
         let index = head["index"].as_u64().filter(|i| *i <= 1)?;
         if let Some(current) = self.read(index, name) {
             if current["hash"] == head["hash"] && current["generation"] == head["generation"] {
+                self.sound.borrow_mut().insert(name.into(), pointer);
                 return Some(current);
             }
         }
@@ -267,16 +290,19 @@ impl Saves {
         if !valid_slot(name) {
             return Err("Invalid save slot name".into());
         }
-        let previous = self.open(name);
+        let pointer = format!("{}head.{name}", self.prefix);
+        let head = self.store.get(&pointer);
+        // It takes a read of the whole slot to tell a sound generation from a damaged one.
+        let sound = head.is_some() && !self.memory.contains_key(name) && self.sound.borrow().get(name) == head.as_ref();
+        let head = parse(head).unwrap_or(Value::Null);
+        let previous = if sound { Some(head.clone()) } else { self.open(name) };
         let tick = data["tick"].clone();
-        let item = json!({"schema":1,"game":self.game,"build":self.build,"tick":tick,"record":data["record"],
+        let mut item = json!({"schema":1,"game":self.game,"build":self.build,"tick":tick,"record":data["record"],
             "selection":data["selection"],"camera":data["camera"],"nextId":data["nextId"],"interface":data["interface"]});
         if !self.usable(&item) {
             return Err("This recording does not match the game".into());
         }
         let written = (|| -> Option<(u64, u64)> {
-            let pointer = format!("{}head.{name}", self.prefix);
-            let head = parse(self.store.get(&pointer)).unwrap_or(Value::Null);
             let active = match &previous {
                 Some(p) if p["recovered"] == true => p["index"].as_u64(),
                 _ => head["index"].as_u64(),
@@ -288,23 +314,23 @@ impl Saves {
                 .unwrap_or(0)
                 .max(head["generation"].as_u64().unwrap_or(0))
                 + 1;
-            let mut body = item.clone();
-            body["index"] = json!(index);
-            body["generation"] = json!(generation);
-            let hash = checksum(&body.to_string());
-            body["hash"] = json!(hash);
-            let text = body.to_string();
+            item["index"] = json!(index);
+            item["generation"] = json!(generation);
+            let mut text = item.to_string();
+            let hash = checksum([&text, ""]);
+            text.truncate(text.len() - 1);
+            text += &format!(",\"hash\":\"{hash}\"}}");
             if text.len() >= LIMIT {
                 return None;
             }
-            self.store.set(&format!("{}{index}.{name}", self.prefix), &text).ok()?;
-            let stored = self.read(index, name)?;
-            if stored["hash"] != hash.as_str() || stored["generation"] != generation {
+            let slot = format!("{}{index}.{name}", self.prefix);
+            self.store.set(&slot, &text).ok()?;
+            if self.store.get(&slot)? != text {
                 return None;
             }
-            self.store
-                .set(&pointer, &json!({"index":index,"generation":generation,"hash":hash}).to_string())
-                .ok()?;
+            let head = json!({"index":index,"generation":generation,"hash":hash}).to_string();
+            self.store.set(&pointer, &head).ok()?;
+            self.sound.borrow_mut().insert(name.into(), head);
             Some((generation, index))
         })();
         Ok(match written {
@@ -315,6 +341,9 @@ impl Saves {
             None => {
                 // Keep the last committed generation readable after a full
                 // disk or an interruption, with the new value held in memory.
+                for key in ["index", "generation"] {
+                    item.as_object_mut().and_then(|item| item.remove(key));
+                }
                 self.memory.insert(name.into(), item);
                 json!({"mode":"memory","slot":name,"tick":tick,"reason":"Save available in this session only"})
             }
@@ -481,6 +510,49 @@ mod tests {
         assert!(Saves::new("game", "build", "other", store).open("local").is_none());
         assert!(saves.import_recording(&record(7)).is_ok());
         assert!(saves.import_recording("{}").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_save_keeps_the_text_that_older_players_wrote() {
+        let dir = scratch("format");
+        let store = Store::new(&dir);
+        let record = r#"{"simulation":"sim","ticks":4,"inputs":[{"tick":1,"id":"é🎮"}],"integrity":"x"}"#;
+        let data = json!({"tick":4,"record":record,"camera":{"hash":"00000000"},"interface":"ü"});
+        let mut saves = Saves::new("game", "build", "sim", store.clone());
+        saves.commit("local", &data).unwrap();
+        let old = r#"{"schema":1,"game":"game","build":"build","tick":4,"record":"{\"simulation\":\"sim\",\"ticks\":4,\"inputs\":[{\"tick\":1,\"id\":\"é🎮\"}],\"integrity\":\"x\"}","selection":null,"camera":{"hash":"00000000"},"nextId":null,"interface":"ü","index":0,"generation":1,"hash":"d1c9fb20"}"#;
+        assert_eq!(store.get("game.game.save-v1.sim.0.local").unwrap(), old);
+        assert_eq!(store.get("game.game.save-v1.sim.head.local").unwrap(), r#"{"index":0,"generation":1,"hash":"d1c9fb20"}"#);
+        assert_eq!(saves.open("local").unwrap()["record"], record);
+        for damaged in [old.replace("é", "e"), old.replace("d1c9fb20", "d1c9fb21"), old.replace(r#","hash":"d1c9fb20""#, "")] {
+            store.set("game.game.save-v1.sim.0.local", &damaged).unwrap();
+            assert!(saves.open("local").is_none());
+        }
+        for wrong in [r#"{"simulation":"sim","ticks":4,"inputs":{},"integrity":"x"}"#, r#"{"simulation":"sim","ticks":4,"inputs":[],"integrity":1}"#, r#"{"simulation":"sim","ticks":4,"inputs":[}"#, "7"] {
+            assert!(saves.commit("other", &json!({"tick":4,"record":wrong})).is_err());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_save_goes_on_from_what_lies_on_the_disk() {
+        let dir = scratch("two");
+        let store = Store::new(&dir);
+        let new = || Saves::new("game", "build", "sim", store.clone());
+        let (mut one, mut two) = (new(), new());
+        let save = |saves: &mut Saves, tick: u64| saves.commit("local", &json!({"tick":tick,"record":record(tick)})).unwrap()["generation"].as_u64();
+        // The second player has written since the first one did.
+        assert_eq!([save(&mut one, 1), save(&mut one, 2), save(&mut two, 3), save(&mut two, 4), save(&mut one, 5)], [1, 2, 3, 4, 5].map(Some));
+        assert_eq!(new().open("local").unwrap()["tick"], 5);
+        // Without a disk the newest one is held, and written over the older one as soon as it can be.
+        let folder = dir.join("storage");
+        fs::rename(&folder, dir.join("away")).unwrap();
+        fs::write(&folder, "").unwrap();
+        assert_eq!(one.commit("local", &json!({"tick":6,"record":record(6)})).unwrap()["mode"], "memory");
+        assert_eq!(one.open("local").unwrap()["tick"], 6);
+        fs::remove_file(&folder).unwrap();
+        fs::rename(dir.join("away"), &folder).unwrap();
+        assert_eq!(save(&mut one, 7), Some(6));
+        assert_eq!((&new().open("local").unwrap()["tick"], &new().read(0, "local").unwrap()["tick"]), (&json!(7), &json!(5)));
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
