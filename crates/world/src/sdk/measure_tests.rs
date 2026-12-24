@@ -32,7 +32,7 @@ pub(in crate::sdk) fn vm(t: Option<ScriptTiming>) {
     })
 }
 
-const KINDS: [(&str, &str); 6] = [
+const KINDS: [(&str, &str); 7] = [
     ("idle", "return {}"),
     (
         "empty",
@@ -49,6 +49,17 @@ const KINDS: [(&str, &str); 6] = [
     (
         "send",
         "function tick(c){c.send(c.me,'ping',c.tick)} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)},onMessage(c,e){c.state.n=e.data}}",
+    ),
+    // The mean velocity of up to eight neighbors, as a flock would want it.
+    (
+        "neighbors",
+        "function tick(c){
+            const at=c.read(c.me,'Transform').translation;
+            const near=c.query({near:at,radius:9,limit:8,columns:['Body']}).rows;
+            let x=0,z=0;for(const r of near){const v=r.Body.velocity;x+=v[0];z+=v[2]}
+            c.state.n=near.length;
+            c.write(c.me,'Body',{velocity:[x/9+Math.sin(c.params.phase),0,z/9]});
+        } return {onTick:tick,onBatch(x,rows){rows.forEach(tick)}}",
     ),
     // Queries, births and ends, so the list of actors changes from tick to tick.
     (
@@ -141,18 +152,52 @@ fn calls_end_the_same_on_any_number_of_threads() {
     }
 }
 
+/// The first query of a tick goes through all actors, the ones after it use an index.
+#[test]
+fn queries_answer_the_same_with_an_index() {
+    let mut p = scene(150, "idle", false);
+    p.scripts.insert(
+        p.game.rules.clone(),
+        "const at=[[0,5,0],[20.5,5,17],[-3,5,400],[22,5,22]],sizes=[0,4,Math.hypot(4,4),13.7,1e-12,5000];
+        const more=[{},{limit:3},{limit:0},{layer:2},{has:['counter'],columns:['Transform','counter']},{min:[8,0,-1]},{max:[30,5,8]},{min:[8,5,8],max:[8,5,8]},
+            {aggregate:{x:['Transform','translation',0]}}];
+        return {step(c){
+            const n=c.tick-1,near=at[n%4],radius=sizes[(n>>2)%6],rest=more[Math.floor(n/24)%9];
+            const f=n<216?{near,radius,...rest}:n%2?{near,...rest}:rest;
+            const [all,some]=[c.query(f),c.query(f)].map(r=>JSON.stringify(r));
+            if(all!==some)throw new Error(JSON.stringify(f)+all+some);
+            return {state:{found:(c.state?.found||0)+JSON.parse(all).count,most:Math.max(c.state?.most||0,JSON.parse(all).rows.length)}}
+        }}"
+            .into(),
+    );
+    let code = cook_rules(&crate::sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let mut run = Run::new(&p, &code, 21, 0).unwrap();
+    run.capture_profiles(now);
+    run.advance(270).unwrap();
+    let calls = run.profiles().snapshot();
+    let world = calls["rows"].as_array().unwrap().iter().find(|r| r["module"] == "world").unwrap();
+    assert_eq!(world["queryVisits"], 270 * 2 * 150);
+    let state = &run.state.play.as_ref().unwrap().state;
+    assert!(state["found"].as_u64() > Some(1000) && state["most"] == 64, "{state}");
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
+/// What a busy PC disturbs least.
+fn fastest(v: &[f64]) -> f64 {
+    v.iter().copied().fold(f64::INFINITY, f64::min)
+}
 
-/// Medians over `ticks` of the whole tick and of the scripts, then the steps of the scripts as means.
+/// The whole tick and the scripts, as medians over `ticks` and of the fastest one, then the steps
+/// of the scripts as medians.
 fn measure(
     p: &Project,
     code: &[u8],
     ticks: u32,
     split: bool,
-) -> (f64, f64, BTreeMap<&'static str, f64>, String) {
+) -> ([f64; 2], [f64; 2], BTreeMap<&'static str, f64>, String) {
     let mut run = Run::new(p, code, 21, 0).unwrap();
     run.advance(20).unwrap();
     run.observe(Some(now));
@@ -177,7 +222,8 @@ fn measure(
     }
     run.observe(None);
     let laps = laps.into_iter().map(|(k, v)| (k, median(v))).collect();
-    (median(whole), median(scripts), laps, run.state.digest())
+    let both = |v: Vec<f64>| [fastest(&v), median(v)];
+    (both(whole), both(scripts), laps, run.state.digest())
 }
 
 #[test]
@@ -192,7 +238,7 @@ fn measure_script_calls() {
     };
     for count in list("CALL_COUNTS", "10,100,1000") {
         let count: usize = count.parse().unwrap();
-        let ticks = if count >= 1000 { 20 } else { 200 };
+        let ticks = if count >= 1000 { 60 } else { 200 };
         for kind in list("CALL_KINDS", "idle,empty,read,move,send") {
             for batch in [false, true] {
                 let p = scene(count, &kind, batch);
@@ -211,8 +257,13 @@ fn measure_script_calls() {
                             .collect::<Vec<_>>()
                             .join(" | ");
                         println!(
-                            "CALLS {count} {kind} {} threads {threads}: tick {whole:.3} scripts {scripts:.3} (timed {split_scripts:.3}) {laps} {}",
+                            "CALLS {count} {kind} {} threads {threads}: tick {:.3} scripts {:.3}, fastest {:.3} and {:.3} (timed {:.3}) {laps} {}",
                             if batch { "batch" } else { "single" },
+                            whole[1],
+                            scripts[1],
+                            whole[0],
+                            scripts[0],
+                            split_scripts[1],
                             &end[..12]
                         );
                     });

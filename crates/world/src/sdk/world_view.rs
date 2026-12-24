@@ -3,6 +3,7 @@
 //! scripts pull only the actors, components, queries and hierarchy nodes they
 //! actually inspect, converting hot Rust structs straight into `HostCtx` values.
 use super::*;
+use crate::geometry::PointIndex;
 use crate::physics::Pose;
 use psychoscript::{Args, HostCtx, HostFunction, Val};
 use std::sync::Arc;
@@ -37,6 +38,34 @@ impl std::ops::Deref for Visible {
     type Target = [String];
     fn deref(&self) -> &[String] {
         &self.0
+    }
+}
+
+/// Where the visible actors are. Nobody moves while the scripts of a tick run, so all their
+/// queries can share this. The first one goes without, since it would cost it more than it saves.
+#[derive(Default)]
+pub(super) struct Places {
+    of: Option<Visible>,
+    /// Empty if somebody is nowhere. Then queries go through all actors.
+    index: Option<PointIndex>,
+}
+impl Places {
+    fn prepare(scene: &mut scene::Scene) {
+        let visible = &scene.world.visible;
+        if !scene.places.of.as_ref().is_some_and(|of| Arc::ptr_eq(&of.0, &visible.0)) {
+            scene.places = Self { of: Some(visible.clone()), index: None };
+        } else if scene.places.index.is_none() {
+            let index = PointIndex::new(visible.iter().map(|id| actor_translation(scene, id)));
+            scene.places.index = Some(index.unwrap_or_default());
+        }
+    }
+    /// The actors in a box in ascending order, if that is known without asking all of them.
+    fn within(&self, min: [f64; 3], max: [f64; 3]) -> Option<Vec<usize>> {
+        let index = self.index.as_ref()?;
+        let mut found = Vec::new();
+        let stats = index.visit(min, max, |i, _| found.push(i));
+        found.sort_unstable();
+        (stats.indexed > 0).then_some(found)
     }
 }
 
@@ -1167,17 +1196,35 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         }
     }
 
+    let mut region = None;
+    if radius.is_some() || min.is_some() || max.is_some() {
+        Places::prepare(scene);
+        let (mut lo, mut hi) = (min.unwrap_or([f64::NEG_INFINITY; 3]), max.unwrap_or([f64::INFINITY; 3]));
+        if let (Some(c), Some(r)) = (near, radius) {
+            for i in 0..3 {
+                // A little more than the radius, since both ends are rounded. Distances decide.
+                let r = r + (r + c[i].abs()) * 1e-9;
+                (lo[i], hi[i]) = (lo[i].max(c[i] - r), hi[i].min(c[i] + r));
+            }
+        }
+        region = Some((lo, hi));
+    }
     let plan = scene
         .stage
         .plan
         .as_ref()
         .ok_or("missing SDK plan for query")?;
+    // Every query counts all visible actors, however few of them it looks at.
+    let (before, all) = (scene.world.visits, scene.world.visible.len());
+    if before.saturating_add(all as u32) > MAX_VISITS {
+        return Err("query visit budget".into());
+    }
+    let some = region.and_then(|(lo, hi)| scene.places.within(lo, hi));
     let mut found: Vec<(usize, f64)> = Vec::new();
-    for (idx, id) in scene.world.visible.iter().enumerate() {
-        scene.world.visits = scene.world.visits.saturating_add(1);
-        if scene.world.visits > MAX_VISITS {
-            return Err("query visit budget".into());
-        }
+    for i in 0..some.as_ref().map_or(all, Vec::len) {
+        let idx = some.as_ref().map_or(i, |some| some[i]);
+        let id = &scene.world.visible[idx];
+        scene.world.visits = before + idx as u32 + 1;
         if let Some(want_tag) = tag {
             let tags = plan.tags.get(id).map_or(&[][..], Vec::as_slice);
             if !tags.iter().any(|t| t == want_tag) {
@@ -1242,15 +1289,18 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         }
         found.push((idx, distance));
     }
-    if near.is_some() {
-        found.sort_by(|&(ai, ad), &(bi, bd)| {
-            ad.total_cmp(&bd)
-                .then_with(|| scene.world.visible[ai].cmp(&scene.world.visible[bi]))
-        });
-    }
+    scene.world.visits = before + all as u32;
     let total = found.len();
     scene.world.matched = scene.world.matched.saturating_add(total as u32);
     let take = total.min(limit);
+    if near.is_some() {
+        // Actors are in the order of their names, so ties are too.
+        let order = |a: &(usize, f64), b: &(usize, f64)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+        if (1..total).contains(&take) {
+            found.select_nth_unstable_by(take, order);
+        }
+        found[..take].sort_unstable_by(order);
+    }
     charge_read_bytes(scene, 64 + take * (96 + columns.len() * 64))?;
 
     let rows = cx.array_with_capacity(take);

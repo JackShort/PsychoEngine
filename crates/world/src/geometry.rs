@@ -4,7 +4,8 @@
 //! Procedural mesh generation, sweeps, boolean polygon overlays, triangulation,
 //! collision fitting, terrain layers, interiors, scatter, and PCG graphs live
 //! in the `pe-pcg` plugin crate (`plugins/pcg`). On non-`compiler` targets
-//! (`wasm32`, `player`, `desktop`), this module compiles zero code.
+//! (`wasm32`, `player`, `desktop`), only `PointIndex` is compiled, for the
+//! queries of scripts.
 
 #[cfg(feature = "compiler")]
 use crate::{Result, Terrain};
@@ -15,9 +16,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "compiler")]
 use std::cmp::Ordering;
 
-#[cfg(feature = "compiler")]
 mod index;
-#[cfg(feature = "compiler")]
 pub use index::{PointIndex, QueryStats};
 
 #[cfg(feature = "compiler")]
