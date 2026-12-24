@@ -413,10 +413,10 @@ impl Source {
         let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
         ensure!(
-            (1..=500_000).contains(&requested)
+            (1..=MAX_TRIANGLES).contains(&requested)
                 && (1..=500_000).contains(&coarse)
                 && (1..=8192).contains(&threshold),
-            "invalid triangle or LOD budget"
+            "triangles must be in 1..{MAX_TRIANGLES}, coarseTriangles in 1..500000 and threshold in 1..8192"
         );
         // Keep each source island's triangle share during reduction. Only after
         // both LODs exist may a static scene be batched by material. This preserves
