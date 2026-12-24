@@ -67,7 +67,9 @@ A film has no limit. It traces every probe in every frame.
 
 Small steps of the sun add up. Once their sum matters, the probes wake, so a slow day does not advance in jumps. A film updates every probe on every frame with fixed shares and never rests.
 
-The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames.
+The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames. A lamp that changes only wakes the volumes whose box it reaches, because a volume shows nothing outside its box.
+
+A lamp in one place whose light changes by less than a quarter wakes the probes gently: they go on from what they have, as for a slow sun. Larger steps start them again. Changes below 3 percent add up for each lamp until they count.
 
 ### Moving clouds
 

@@ -220,31 +220,46 @@ fn cover(proxies:&[BoxProxy],covered:&std::collections::BTreeSet<u32>)->Vec<BoxP
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
     crate::cascades::matrix(center,sun,width,res,118.)
 }
-/// A lamp whose light changed enough to see it: one the list no longer has,
-/// or one that is new in it. A list in another order changes nothing.
-fn changed_lamps<'a>(old:&'a [Radiance],now:&'a [Radiance])->Vec<&'a Radiance>{
-    let same=|a:&Radiance,b:&Radiance|{
-        let (p,q)=(Vec4::from_array(a.pos_radius),Vec4::from_array(b.pos_radius));
-        let light=|r:&Radiance|{let c=Vec4::from_array(r.color_watts);c.truncate()*c.w};
-        let (c,d)=(light(a),light(b));
-        p.distance_squared(q)<0.0025&&(c-d).abs().max_element()<=0.03*c.max_element().max(d.max_element())
-            &&Vec4::from_array(a.direction).distance_squared(Vec4::from_array(b.direction))<1e-4
-            &&Vec4::from_array(a.cone).distance_squared(Vec4::from_array(b.cone))<1e-4
-    };
-    let missing=|from:&'a [Radiance],list:&[Radiance]|from.iter().enumerate()
-        .filter(|(i,l)|l.color_watts[3]!=0.&&!list.get(*i).is_some_and(|o|same(l,o))&&!list.iter().any(|o|same(l,o)))
-        .map(|(_,l)|l).collect::<Vec<_>>();
-    let mut out=missing(old,now);
-    out.extend(missing(now,old));
-    out
+/// Lamps that only one of two lists has. A list in another order has the same.
+/// Beside each lamp of `now` goes the one of `old` that it is the same as.
+fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radiance)->bool)->(Vec<&'a Radiance>,Vec<Option<usize>>){
+    let mut left=vec![true;old.len()];
+    // Lamps that came or went shift all those behind them by as much.
+    let mut offset=0isize;
+    let found=now.iter().enumerate().map(|(i,l)|{
+        let near=i.wrapping_add_signed(offset);
+        let k=if old.get(near).is_some_and(|o|same(o,l)){Some(near)}else{old.iter().position(|o|same(o,l))};
+        if let Some(k)=k{offset=k as isize-i as isize;left[k]=false;}
+        k
+    }).collect::<Vec<_>>();
+    let gone=old.iter().zip(&left).filter(|(_,left)|**left).map(|v|v.0);
+    let came=now.iter().zip(&found).filter(|(_,k)|k.is_none()).map(|v|v.0);
+    (gone.chain(came).filter(|l|l.color_watts[3]!=0.).collect(),found)
+}
+/// Whether nobody would see bounced light change from one lamp to the other.
+fn alike(a:&Radiance,b:&Radiance)->bool{same_light(a,b,0.03)}
+/// Whether two lamps shine from one place the same way, up to a part of their light.
+fn same_light(a:&Radiance,b:&Radiance,part:f32)->bool{
+    let (p,q)=(Vec4::from_array(a.pos_radius),Vec4::from_array(b.pos_radius));
+    let light=|r:&Radiance|{let c=Vec4::from_array(r.color_watts);c.truncate()*c.w};
+    if p.distance_squared(q)>=0.0025{return false}
+    let (c,d)=(light(a),light(b));
+    (c-d).abs().max_element()<=part*c.max_element().max(d.max_element())
+        &&Vec4::from_array(a.direction).distance_squared(Vec4::from_array(b.direction))<1e-4
+        &&Vec4::from_array(a.cone).distance_squared(Vec4::from_array(b.cone))<1e-4
 }
 /// Metres past a lamp's own reach where its bounced light still matters, per level.
 const LAMP_BOUNCE:[f32;3]=[9.,6.,20.];
+/// The most that a lamp in one place may change for the probes to follow without starting again.
+/// So few rays as a restart takes would show more than such a step.
+const LAMP_FADE:f32=0.25;
 fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance]){
-    for lamp in lamps{
+    for (i,lamp) in lamps.iter().enumerate(){
+        let fades=lamps.iter().enumerate().any(|(k,l)|k!=i&&same_light(l,lamp,LAMP_FADE));
+        let samples=if fades{field::DRIFT}else{field::CHANGED};
         let src=Vec4::from_array(lamp.pos_radius);
         let p=src.truncate();
-        for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){field.wake(k,p,p,src.w+bounce,field::CHANGED)}
+        for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){field.wake(k,p,p,src.w+bounce,samples)}
     }
 }
 /// Wide wakes of one grid in a frame above which they become one.
@@ -760,12 +775,13 @@ impl Transport{
     f.mesh[1]=if trace{self.traced.tree}else{0};
     f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS|TRACE_LAMPS}else{0};
     let relight=self.bright!=lights;
+    let lit=if relight{self.lit_volumes(lights)}else{None};
     if relight||changed||tiles_shifted{self.assign(q,lights)}
     f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
     let previous_nodes=(self.nodes.len()+self.rigid.rows.len()).min(rigid::ROWS);
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
-    let moved=self.wake(f,t,lights,&raw,&dynamic,changed);
+    let moved=self.wake(f,t,lights,&raw,&dynamic,changed,relight);
     self.tree.follow(&mut self.nodes,&dynamic,self.rigid.rows.len());
     self.last=dynamic;
     self.chosen.keep();
@@ -839,16 +855,28 @@ impl Transport{
             self.dirty_probe_slots.dedup();
         }
     }
-    self.quiet=if changed||relight||moved||film||self.field.woken>0||probes_changed||!self.dirty_probe_slots.is_empty(){0}else{self.quiet.saturating_add(1)};
+    self.quiet=if changed||lit.is_some()||moved||film||self.field.woken>0||probes_changed||!self.dirty_probe_slots.is_empty(){0}else{self.quiet.saturating_add(1)};
     let side=self.reflection_map.width;
     let n=self.probes.len()as u32;
     let batch=if self.compact{4u32}else{8u32};
     let (reflection_rays,first_layer)=if n==0||f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){
         (0,0)
-    }else if changed||relight||high_rays>0||f.counts[3]==0||first_probes||(n<=4&&self.quiet<=REFLECTION_SETTLE){
+    }else if changed||high_rays>0||f.counts[3]==0||first_probes||(n<=4&&self.quiet<=REFLECTION_SETTLE){
         self.probe_cursor=0;
         self.dirty_probe_slots.clear();
         (n*6*side*side,0)
+    }else if let Some([first,last])=lit{
+        let (mut first,mut last)=(first,last.min(n-1));
+        // A lamp that flickers must not keep the others waiting.
+        if f.counts[3]%4==0{
+            let (start,end)=(self.probe_cursor%n,(self.probe_cursor%n+batch).min(n));
+            self.probe_cursor=end%n;
+            for slot in self.dirty_probe_slots.drain(..).chain([start,end-1]){
+                first=first.min(slot);
+                last=last.max(slot);
+            }
+        }
+        ((last+1-first)*6*side*side,first*6)
     }else if !self.dirty_probe_slots.is_empty(){
         let start=self.dirty_probe_slots[0];
         let mut count=1u32;
@@ -909,7 +937,7 @@ impl Transport{
  }
  /// Restart the probes that this frame's changes reach. Answers whether an
  /// object moved.
- fn wake(&mut self,f:&Frame,t:&world::Terrain,lights:&[Radiance],raw:&[BoxProxy],dynamic:&[BoxProxy],changed:bool)->bool{
+ fn wake(&mut self,f:&Frame,t:&world::Terrain,lights:&[Radiance],raw:&[BoxProxy],dynamic:&[BoxProxy],changed:bool,relight:bool)->bool{
     let clouds=cloud_travel(f);
     let before=std::mem::replace(&mut self.clouds,clouds);
     let slid=if f.counts[3]==0{0.}else{clouds.distance(before)};
@@ -917,19 +945,21 @@ impl Transport{
     let slow=self.drift.check(&drift(f));
     if changed||slid>LEAP{self.field.wake_all(field::CHANGED)}
     else if let Some(n)=slow{self.field.wake_all(n)}
-    let lamps=changed_lamps(&self.seen_lamps,lights);
-    let relit=!lamps.is_empty();
-    if relit||changed{
-        wake_lamps(&mut self.field,&lamps);
-        // Extra rays go near a bright source, and near one that just went out.
-        self.hot.clear();
-        self.glow=GLOW;
-        for lamp in lights.iter().chain(&self.seen_lamps){
-            let position=Vec4::from_array(lamp.pos_radius);
-            let color=Vec4::from_array(lamp.color_watts);
-            if color.truncate().max_element()*color.w>28.&&!self.hot.contains(&position){self.hot.push(position)}
+    if relight||changed{
+        let (lamps,found)=apart(&self.seen_lamps,lights,alike);
+        if !lamps.is_empty()||changed{
+            wake_lamps(&mut self.field,&lamps);
+            // Extra rays go near a bright source, and near one that just went out.
+            self.hot.clear();
+            self.glow=GLOW;
+            for lamp in lights.iter().chain(lamps){
+                let position=Vec4::from_array(lamp.pos_radius);
+                let color=Vec4::from_array(lamp.color_watts);
+                if color.truncate().max_element()*color.w>28.&&!self.hot.contains(&position){self.hot.push(position)}
+            }
         }
-        self.seen_lamps.clear();self.seen_lamps.extend_from_slice(lights);
+        // The others keep the light they last woke probes with, so a slow change adds up.
+        self.seen_lamps=lights.iter().zip(found).map(|(l,k)|k.map_or(*l,|k|self.seen_lamps[k])).collect();
     }
     // Pair the boxes before and after the ones that came or went.
     let (old,now)=(self.seen.len(),raw.len());
@@ -989,7 +1019,24 @@ impl Transport{
         for (_,i) in &moved{seen[*i]=raw[*i];}
         self.seen=seen;
     }
-    relit||!boxes.is_empty()||!passing.is_empty()
+    !boxes.is_empty()||!passing.is_empty()
+ }
+ /// The first and last reflection volume whose picture this frame's lamps change. It ends at the
+ /// volume's own box, so a lamp that does not reach the box is not in it.
+ fn lit_volumes(&self,lights:&[Radiance])->Option<[u32;2]>{
+    if self.probes.is_empty(){return None}
+    let (lamps,_)=apart(&self.bright,lights,|a,b|a==b);
+    let reached=|p:&world::reflections::ReflectionProbe|{
+        let (centre,half)=(Vec3::from(p.center)+self.origin,Vec3::from(p.half_extents)+0.1);
+        lamps.iter().any(|l|{
+            let l=Vec4::from_array(l.pos_radius);
+            let away=((l.truncate()-centre).abs()-half).max(Vec3::ZERO);
+            away.length_squared()<=l.w*l.w
+        })
+    };
+    let first=self.probes.iter().position(&reached)?;
+    let last=self.probes.iter().rposition(&reached)?;
+    Some([first as u32,last as u32])
  }
  /// A streamed world has moved its origin. What the last frame left moves
  /// along, so that no probe loses its light and nothing seems to have moved.
@@ -1142,18 +1189,28 @@ impl Transport{
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){
     let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};
     let (old,now)=([source(-20.),source(40.)],[source(20.),source(40.)]);
-    let changed=changed_lamps(&old,&now);
+    let (changed,found)=apart(&old,&now,alike);
+    assert_eq!(found,[None,Some(1)]);
     assert_eq!(changed.iter().map(|l|l.pos_radius[0]).collect::<Vec<_>>(),[-20.,20.]);
-    assert!(changed_lamps(&old,&[old[1],old[0]]).is_empty());
+    assert!(apart(&old,&[old[1],old[0]],alike).0.is_empty());
     // A flicker below three percent is not worth new rays.
     let mut dim=old;dim[0].color_watts[3]=0.98;
-    assert!(changed_lamps(&old,&dim).is_empty());
+    assert!(apart(&old,&dim,alike).0.is_empty());
+    assert_eq!(apart(&old,&dim,|a,b|a==b).0.len(),2);
     let mut field=field::Field::new(false);
     for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
     assert_eq!(field.awake(),0);
     field.follow(Vec3::ZERO);
     wake_lamps(&mut field,&changed);
     assert!(field.awake()>50&&field.awake()<field.count()/3,"{}",field.awake());
+    // Where the lamp only fades a little the probes go on from what they have.
+    let least=|field:&field::Field|*field.samples.iter().min().unwrap();
+    let mut field=field::Field::new(false);
+    for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
+    wake_lamps(&mut field,&apart(&[source(20.)],&[Radiance{color_watts:[1.,1.,1.,0.9],..source(20.)}],alike).0);
+    assert!(field.awake()>50&&least(&field)>=field::DRIFT);
+    wake_lamps(&mut field,&apart(&[source(20.)],&[],alike).0);
+    assert_eq!(least(&field),field::CHANGED);
  }
  #[test]fn boxes_that_are_left_out_change_no_light(){
     // A street of small things, more than the rows can hold.
@@ -1287,6 +1344,30 @@ impl Transport{
         if i>=131{rested+=transport.reflection_rays;}
     }
     assert_eq!(rested,2*6*side*side);
+
+    // A volume is lit again when a lamp reaches its box, and none when no box is reached. A lamp
+    // that fades slowly beside one that flickers counts once it has changed by enough.
+    let lamp=|x,watts|Radiance{pos_radius:[x,2.,0.,5.],color_watts:[1.,1.,1.,watts],..Default::default()};
+    let mut frame=163;
+    let mut show=|transport:&mut Transport,lamps:&[Radiance]|{
+        f.counts[3]=frame;frame+=1;
+        transport.update(&q,&mut f,vec3(0.,2.,0.),&terrain,env.water_y,&[],&[],lamps,false,0,(0,&[]),false);
+        f.reflection_counts[3]/6..(f.reflection_counts[3]+f.reflection_counts[2]/(side*side))/6
+    };
+    assert_eq!(show(&mut transport,&[lamp(190.5,9.)]),9..11);
+    assert_eq!(transport.lit_volumes(&[]),Some([9,10]));
+    assert_eq!(transport.lit_volumes(&[lamp(190.5,9.),lamp(-12.,9.)]),None);
+    assert!(show(&mut transport,&[lamp(190.5,9.),lamp(-12.,9.)]).len()<=8);
+    let steps=(1..=8).map(|i|{
+        show(&mut transport,&[lamp(190.5,9.+(i%2)as f32),lamp(-12.,9.-0.1*i as f32)]);
+        transport.seen_lamps[1].color_watts[3]
+    }).collect::<Vec<_>>();
+    assert_eq!(steps,[9.,9.,8.7,8.7,8.7,8.4,8.4,8.4]);
+    for i in 0..200{
+        let rays=show(&mut transport,&[lamp(190.5,9.),lamp(-12.,9.+0.001*i as f32)]);
+        assert!(i<=REFLECTION_SETTLE+20||rays.len()<=1,"{i} {rays:?}");
+    }
+    show(&mut transport,&[]);
 
     // Shifting focus by 10 probes evicts only the 10 departing probes from slots 0..10,
     // keeps all unchanged probes in their exact cached cubemap slots, and retraces only
