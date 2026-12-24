@@ -423,6 +423,41 @@ fn plugin_component_extra_types_and_unit_struct() {
     );
 }
 
+/// Either one number or several: no type that the macro knows.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct OneOrMany(Vec<u32>);
+
+impl OneOrMany {
+    fn schema() -> serde_json::Value {
+        json!({"anyOf": [{"type": "integer"}, {"type": "array", "items": {"type": "integer"}}]})
+    }
+}
+
+#[derive(Clone, Debug, Default, PluginComponent)]
+#[allow(dead_code)]
+struct CustomSchemaComponent {
+    /// Parts that hang together.
+    #[pe(schema = "OneOrMany::schema")]
+    group: OneOrMany,
+    #[pe(schema = "OneOrMany::schema")]
+    spare: Option<OneOrMany>,
+}
+
+#[test]
+fn plugin_component_field_schema_function() {
+    let schema = CustomSchemaComponent::component_schema();
+    let kinds = json!([{"type": "integer"}, {"type": "array", "items": {"type": "integer"}}]);
+    assert_eq!(
+        schema["properties"],
+        json!({
+            "group": {"anyOf": kinds, "description": "Parts that hang together."},
+            "spare": {"anyOf": kinds},
+        })
+    );
+    assert_eq!(schema["required"], json!(["group"]));
+}
+
 #[test]
 fn plugin_state_downcast_clone_snapshot_restore_and_errors() {
     let mut overrides = BTreeMap::new();

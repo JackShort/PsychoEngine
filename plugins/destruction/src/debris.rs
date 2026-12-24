@@ -11,7 +11,7 @@ use crate::requests::{self, arg_bool, arg_f32, arg_u32, arg_vec3};
 use crate::schema::FragmentPolicyComponent;
 use crate::sim::CollectionRuntime;
 use crate::{
-    ABSENT, H, ID, MALFORMED, MAX_DEBRIS_PACKETS, N, NO_MATCH, RANGE, Reply, STALE,
+    ABSENT, ID, MALFORMED, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, NO_MATCH, RANGE, Reply, STALE,
 };
 use glam::Vec3;
 use serde_json::{Value, json};
@@ -34,24 +34,28 @@ fn emits(kind: u32) -> bool {
     )
 }
 
-fn policy_select(policy: Option<&FragmentPolicyComponent>, source_key: u32) -> Result<Option<(u32, u32)>, u32> {
-    let Some(p) = policy else {
-        return Ok(None);
+/// Chip lanes of one packet, one bit each in the shaders.
+const LANES: usize = 32;
+
+fn policy_check(policy: Option<&FragmentPolicyComponent>) -> Result<(), u32> {
+    let Some(p) = policy.filter(|p| p.length > 0) else {
+        return Ok(());
     };
     let len = p.length as usize;
-    if len == 0 {
-        return Ok(None);
-    }
-    if len > N + crate::B || p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
+    if len > MAX_PARTS + MAX_BONDS || p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
         return Err(RANGE);
     }
     if p.keys[0] == 0 || p.keys[..len].windows(2).any(|w| w[0] >= w[1]) {
         return Err(MALFORMED);
     }
-    let Ok(i) = p.keys[..len].binary_search(&source_key) else {
-        return Ok(None);
-    };
-    Ok(Some((p.styles[i], p.counts[i])))
+    Ok(())
+}
+
+/// Style and count of one part or bond in a table that `policy_check` has passed.
+fn policy_find(policy: Option<&FragmentPolicyComponent>, source_key: u32) -> Option<(u32, u32)> {
+    let p = policy.filter(|p| p.length > 0)?;
+    let i = p.keys[..p.length as usize].binary_search(&source_key).ok()?;
+    Some((p.styles[i], p.counts[i]))
 }
 
 pub fn command(rt: &mut CollectionRuntime, method: &str, args: &Value, tick: u32) -> Reply {
@@ -85,7 +89,7 @@ pub fn command(rt: &mut CollectionRuntime, method: &str, args: &Value, tick: u32
     if answer.code == 0
         && let Some(ref mut d) = rt.debris
     {
-        d.last_payload = payload.to_vec();
+        d.last_payload = payload;
         d.last_method = mid;
         d.last_request = n;
         d.last_tick = answer.tick;
@@ -131,14 +135,12 @@ fn retire(rt: &mut CollectionRuntime, args: &Value, tick: u32) -> Reply {
     if let Err(code) = damage::distance(shape, [0.0; 3], extent) {
         return Reply::fail(code);
     }
-    rt.history.normalize();
     let Some(ref mut debris) = rt.debris else {
         return Reply::fail(ABSENT);
     };
-    debris.normalize();
     let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
     let mut count = 0u32;
-    for offset in 0..H as u32 {
+    for offset in 0..log.rows {
         let Some((seq, i)) = log.latest_regular(offset) else {
             break;
         };
@@ -227,14 +229,12 @@ fn collect_mut(
     atmosphere_field: Option<&dyn AtmosphereField>,
     couple_atmosphere: bool,
 ) -> Result<usize, u32> {
-    rt.history.normalize();
     let Some(ref mut debris) = rt.debris else {
         return Ok(0);
     };
     if debris.revision == 0 {
         return Ok(0);
     }
-    debris.normalize();
     let physics = debris.physics;
     let control = debris.cleanup;
     if physics[0] <= 0.0
@@ -248,9 +248,7 @@ fn collect_mut(
         return Err(RANGE);
     }
     // Validate FragmentPolicy if present.
-    if let Some(ref p) = rt.fragment_policy {
-        let _ = policy_select(Some(p), 0)?;
-    }
+    policy_check(rt.fragment_policy.as_ref())?;
 
     let head = rt.history.sequence;
     if head == 0 {
@@ -280,7 +278,7 @@ fn collect_mut(
         (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut written = 0usize;
 
-    for offset in 0..H as u32 {
+    for offset in 0..log.rows {
         let Some((source, i)) = log.latest_regular(offset) else {
             break;
         };
@@ -326,7 +324,7 @@ fn collect_mut(
         } else {
             rt.history.part[i]
         };
-        if let Some((style, n)) = policy_select(rt.fragment_policy.as_ref(), rule_key)? {
+        if let Some((style, n)) = policy_find(rt.fragment_policy.as_ref(), rule_key) {
             appearance[3] = style as f32;
             requested = n;
         }
@@ -463,8 +461,9 @@ pub fn rebuild_packets(
             continue;
         }
         let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
+        let ruled = policy_check(rt.fragment_policy.as_ref()).is_ok();
         let mut written = 0usize;
-        for offset in 0..H as u32 {
+        for offset in 0..log.rows {
             if written >= allowed {
                 break;
             }
@@ -495,7 +494,7 @@ pub fn rebuild_packets(
             } else {
                 rt.history.part[i]
             };
-            if let Ok(Some((style, n))) = policy_select(rt.fragment_policy.as_ref(), rule_key) {
+            if ruled && let Some((style, n)) = policy_find(rt.fragment_policy.as_ref(), rule_key) {
                 appearance[3] = style as f32;
                 requested = n;
             }
@@ -584,8 +583,9 @@ pub fn emission(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
         && let Some(ref d) = rt.debris
         && d.revision != 0
         && let Some(i) = d.materials.iter().position(|&k| k != 0 && k == material)
-        && let Ok(rule) = policy_select(rt.fragment_policy.as_ref(), source)
+        && policy_check(rt.fragment_policy.as_ref()).is_ok()
     {
+        let rule = policy_find(rt.fragment_policy.as_ref(), source);
         tint = d.styles.get(i).copied().unwrap_or([0.0; 4]);
         finish = d.finish.get(i).copied().unwrap_or([0.0; 4]);
         count = d.counts.get(i).copied().unwrap_or(0);
@@ -644,8 +644,8 @@ pub fn landings(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
     let [gain, measured, z] = drift;
     let x = if measured == 0.0 { wind * gain } else { gain };
 
-    let mut points = [[0.0f32; 3]; N];
-    let mut times = [0u32; N];
+    let mut points = [[0.0f32; 3]; LANES];
+    let mut times = [0u32; LANES];
     let mut lanes = 0u32;
     let cues = if splash { 0 } else { d.cues };
     let launch = d.launch;
@@ -716,7 +716,7 @@ fn empty_landings() -> Value {
         "splash": false,
         "count": 0,
         "lanes": 0,
-        "offsetSamples": vec![0u32; N],
-        "points": vec![[0.0f32; 3]; N],
+        "offsetSamples": vec![0u32; LANES],
+        "points": vec![[0.0f32; 3]; LANES],
     })
 }

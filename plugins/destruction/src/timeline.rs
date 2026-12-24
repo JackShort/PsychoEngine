@@ -2,10 +2,11 @@
 //! Keeps fixed selections and stable request-ID execution order across slot reuse.
 
 use crate::damage::{self, Selection};
-use crate::graph::{Flags, Graph, low};
+use crate::graph::{Graph, low};
 use crate::schema::ScheduledComponent;
+use crate::sets::{Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
-use crate::{B, BUSY, NO_MATCH, RANGE, Reply, S};
+use crate::{BUSY, NO_MATCH, RANGE, Reply, S};
 use serde_json::{Value, json};
 
 pub const DONE: u32 = 1;
@@ -25,19 +26,23 @@ fn find_slot(q: &ScheduledComponent, request: u32) -> Option<usize> {
     q.request.iter().take(S).position(|&x| x == request)
 }
 
+/// Words of bond flags and rows of weights for one field.
+fn strides(q: &ScheduledComponent) -> [usize; 2] {
+    [q.affected.len() / S, q.weights.len() / S]
+}
+
 fn read_selection(q: &ScheduledComponent, i: usize) -> Selection {
+    let [words, rows] = strides(q);
     Selection {
-        bits: Flags(std::array::from_fn(|j| {
-            q.affected.get(3 * i + j).copied().unwrap_or(0)
-        })),
-        weights: std::array::from_fn(|j| q.weights.get(B * i + j).copied().unwrap_or(0.0)),
+        bits: Flags::from_words(&q.affected[i * words..(i + 1) * words]),
+        weights: q.weights[i * rows..(i + 1) * rows].to_vec(),
     }
 }
 
 fn write_selection(q: &mut ScheduledComponent, i: usize, selection: &Selection) {
-    q.normalize();
-    q.affected[i * 3..i * 3 + 3].copy_from_slice(&selection.bits.0);
-    q.weights[i * B..i * B + B].copy_from_slice(&selection.weights);
+    let [words, rows] = strides(q);
+    q.affected[i * words..(i + 1) * words].copy_from_slice(selection.bits.words());
+    q.weights[i * rows..(i + 1) * rows].copy_from_slice(&selection.weights);
 }
 
 fn finish_slot(q: &mut ScheduledComponent, i: usize, reason: u32, code: u32, tick: u32) {
@@ -59,7 +64,6 @@ pub fn enqueue(
     delay: u32,
     duration: u32,
 ) -> Reply {
-    rt.scheduled.normalize();
     rt.scheduled.active &= low(S as u32);
     let Some(i) = (0..S)
         .filter(|&i| !slot_active(&rt.scheduled, i))
@@ -89,7 +93,6 @@ pub fn enqueue(
 }
 
 pub fn cancel(rt: &mut CollectionRuntime, field_id: u32, tick: u32) -> Reply {
-    rt.scheduled.normalize();
     rt.scheduled.active &= low(S as u32);
     let Some(i) = find_slot(&rt.scheduled, field_id) else {
         return Reply::fail(NO_MATCH);
@@ -118,10 +121,13 @@ pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
             "cause": q.cause.get(i).copied().unwrap_or(0),
             "reason": q.reason.get(i).copied().unwrap_or(0),
             "amount": q.amount.get(i).copied().unwrap_or(0.0),
-            "affected": pick.bits.0.to_vec(),
-            "weights": pick.weights.to_vec(),
+            "affected": pick.bits,
+            "weights": pick.weights,
         })
     } else {
+        let rows = rt
+            .map_or(Size::SMALL, |rt| Size::of(&rt.collection))
+            .bond_rows();
         json!({
             "available": false,
             "active": false,
@@ -134,8 +140,8 @@ pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
             "cause": 0,
             "reason": 0,
             "amount": 0.0,
-            "affected": [0, 0, 0],
-            "weights": vec![0.0f32; B],
+            "affected": Flags::sized(rows),
+            "weights": vec![0.0f32; rows],
         })
     }
 }
@@ -145,7 +151,6 @@ pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
     if rt.scheduled.active == 0 {
         return;
     }
-    rt.scheduled.normalize();
     let mut left = rt.scheduled.active;
     while left != 0 {
         let i = (0..S)
@@ -183,19 +188,18 @@ pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
 }
 
 /// Retire only repaired joins from active scheduled fields.
-pub fn restore(rt: &mut CollectionRuntime, g: &Graph, group: u32, tick: u32) {
+pub fn restore(rt: &mut CollectionRuntime, g: &Graph, group: &PartSet, tick: u32) {
     rt.scheduled.active &= low(S as u32);
     if rt.scheduled.active == 0 {
         return;
     }
-    rt.scheduled.normalize();
     for i in 0..S {
         if !slot_active(&rt.scheduled, i) {
             continue;
         }
         let mut pick = read_selection(&rt.scheduled, i);
         for k in 0..g.b {
-            if g.edge[k] & group != 0 {
+            if g.touches(k, group) {
                 pick.bits.mark(k, false);
                 pick.weights[k] = 0.0;
             }

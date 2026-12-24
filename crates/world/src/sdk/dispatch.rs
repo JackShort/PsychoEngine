@@ -268,7 +268,9 @@ impl<'a> Turn<'a>{
         Ok(frame)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
-        let budget=self.plan.config.behaviors.get(module).map_or(250_000,|b|b.budget);
+        // The world script grows with the project's budgets, as it does without the SDK.
+        let world=250_000*self.stage.budgets.simulation.vm_scale();
+        let budget=self.plan.config.behaviors.get(module).map_or(world,|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());

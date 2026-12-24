@@ -17,7 +17,8 @@ pub struct Part {
 pub struct Bond {
     pub label: String,
     pub key: u32,
-    pub edge: u32,
+    /// Part indices, lowest first.
+    pub edge: [usize; 2],
     pub centre: V,
     pub value: Value,
     pub material: String,
@@ -27,12 +28,20 @@ pub struct Bond {
     pub retention: f64,
     pub brittle: f64,
 }
+impl Bond {
+    /// The edge as the `Links` record of an assembly of `parts` parts holds it.
+    pub fn written(&self, parts: usize) -> Value {
+        let mut edge = Edge::Pair(self.edge.map(|i| i as u32));
+        edge.fit(parts);
+        edge.to_json()
+    }
+}
 pub struct Assembly {
     pub name: String,
     pub parts: Vec<Part>,
     pub joins: Vec<Bond>,
-    pub groups: BTreeMap<String, u32>,
-    pub pins: u32,
+    pub groups: BTreeMap<String, PartSet>,
+    pub pins: PartSet,
     pub anchors: Vec<Value>,
     pub support: Option<String>,
     pub rest: V,
@@ -41,7 +50,13 @@ pub struct Assembly {
     pub query_motion: bool,
     pub body: Option<Value>,
     pub free: bool,
+    /// The most bodies to prepare for loose groups.
     pub limit: usize,
+    /// Look for connected sets until `limit`. A wide assembly has far too many of them.
+    pub search: bool,
+    /// Groups that get a body in any case.
+    pub clusters: Vec<PartSet>,
+    pub split: bool,
     pub active: u32,
     pub rate: u32,
     pub impulse: f64,
@@ -142,23 +157,15 @@ fn piece(collection: &str, x: &Value, default: &str, doc: &Value) -> Result<Part
     })
 }
 
-pub fn bit(i: usize) -> u32 {
-    1u32 << i
+pub fn names<'a>(parts: &'a [Part], mask: &PartSet) -> Vec<&'a str> {
+    mask.iter().map(|i| parts[i].name.as_str()).collect()
 }
-pub fn multiple(n: usize) -> u32 {
-    u32::MAX >> (32 - n)
-}
-pub fn names(parts: &[Part], mask: u32) -> Vec<&str> {
+
+fn places(parts: &[Part]) -> BTreeMap<&str, usize> {
     parts
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| {
-            if mask & bit(i) != 0 {
-                Some(p.name.as_str())
-            } else {
-                None
-            }
-        })
+        .map(|(i, p)| (p.name.as_str(), i))
         .collect()
 }
 
@@ -198,13 +205,14 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
     let mut edges = BTreeSet::new();
     let mut keys = BTreeSet::new();
     let mut joins = vec![];
+    let places = places(parts);
     let index = |v: &Value| -> Result<usize> {
-        parts
-            .iter()
-            .position(|p| v == &p.name)
+        v.as_str()
+            .and_then(|name| places.get(name).copied())
             .ok_or_else(|| format!("Unknown member {v}"))
     };
-    let explicit = optional(doc, "joins", B)?;
+    let pair = |a: usize, b: usize| [a.min(b), a.max(b)];
+    let explicit = optional(doc, "joins", MAX_BONDS)?;
     for item in explicit {
         check_keys(
             item,
@@ -225,7 +233,7 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
         let a = index(&item["first"])?;
         let b = index(&item["second"])?;
         require(
-            a != b && edges.insert(bit(a) | bit(b)),
+            a != b && edges.insert(pair(a, b)),
             "Use one join per distinct pair",
         )?;
         let n = vector(&item["normal"], "normal", -1., 1.)?;
@@ -243,7 +251,7 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
                 continue;
             }
             if let Some((centre, normal, area)) = pair_contact(a, b, gap)? {
-                if !automatic || edges.contains(&(bit(i) | bit(j))) {
+                if !automatic || edges.contains(&[i, j]) {
                     continue;
                 }
                 let axis = normal
@@ -264,12 +272,15 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
             }
         }
     }
-    require(proposed.len() <= B, "Assembly exceeds 96 joins")?;
+    require(
+        proposed.len() <= MAX_BONDS,
+        &format!("Assembly exceeds {MAX_BONDS} joins"),
+    )?;
     for src in proposed {
         let label = src["id"].as_str().unwrap().to_owned();
         let key = tag(&json!([name, label]));
         require(keys.insert(key), "Join names or numeric keys collide")?;
-        let edge = bit(index(&src["first"])?) + bit(index(&src["second"])?);
+        let edge = pair(index(&src["first"])?, index(&src["second"])?);
         let centre = vector(&src["centre"], "join.centre", -20000., 20000.)?;
         let area = number(&src["area"], "join.area", 1e-9, 1e8)?;
         let material = profile(&src, kind)?.to_owned();
@@ -333,6 +344,8 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
             "motion",
             "body",
             "poolLimit",
+            "clusters",
+            "split",
             "active",
             "rate",
             "impulseScale",
@@ -382,7 +395,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
     let name = id(&doc["id"], "collection.id")?;
     let kind = profile(doc, "stone")?;
     author::resolve(kind, doc.get("properties"))?;
-    let mut parts = array(&doc["pieces"], "pieces", 1, N)?
+    let mut parts = array(&doc["pieces"], "pieces", 1, MAX_PARTS)?
         .iter()
         .map(|p| piece(&name, p, kind, doc))
         .collect::<Result<Vec<_>>>()?;
@@ -398,25 +411,32 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
             p.solid = Some(shape.clone());
         }
     }
+    let n = parts.len();
+    let wide = n > N;
     let mut groups = BTreeMap::new();
     let mut keys = BTreeSet::new();
     for (i, p) in parts.iter().enumerate() {
         require(keys.insert(p.key), "Part names or numeric keys collide")?;
-        groups.insert(p.name.clone(), bit(i));
+        groups.insert(p.name.clone(), PartSet::one(n, i));
     }
     if let Some(v) = doc.get("groups") {
         let listed = v.as_object().ok_or("groups expects a mapping")?;
-        require(listed.len() <= 96, "Limit named groups to 96")?;
+        let most = n.max(96);
+        require(
+            listed.len() <= most,
+            &format!("Limit named groups to {most}"),
+        )?;
+        let places = places(&parts);
         for (group, row) in listed {
             id(&json!(group), "group")?;
-            let mut mask = 0;
-            for member in array(row, "members", 1, N)? {
-                let i = parts
-                    .iter()
-                    .position(|p| member == &p.name)
+            let mut mask = PartSet::sized(n);
+            for member in array(row, "members", 1, n.max(N))? {
+                let i = member
+                    .as_str()
+                    .and_then(|name| places.get(name).copied())
                     .ok_or("Unknown group member")?;
-                require(mask & bit(i) == 0, "Group contains duplicate members")?;
-                mask |= bit(i);
+                require(!mask.has(i), "Group contains duplicate members")?;
+                mask.mark(i, true);
             }
             require(
                 groups.insert(group.clone(), mask).is_none(),
@@ -424,7 +444,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
             )?;
         }
     }
-    let mut pins = 0;
+    let mut pins = PartSet::sized(n);
     let free = flag(doc, "free", false)?;
     let target = doc
         .get("support")
@@ -432,19 +452,22 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         .transpose()?
         .unwrap_or_else(|| "world".into());
     let mut anchors = vec![];
-    for g in optional(doc, "anchors", N)? {
+    for g in optional(doc, "anchors", n.max(N))? {
         let k = id(g, "anchor")?;
         let m = groups
             .get(&k)
             .ok_or_else(|| format!("Unknown anchor {k}"))?;
-        require(pins & m == 0, "Duplicate anchor on a member")?;
-        pins |= m;
+        require(!pins.overlaps(m), "Duplicate anchor on a member")?;
+        pins.add(m);
         anchors.push(json!({"group":k,"target":target}));
     }
     let support = (target != "world").then_some(target);
-    require(!free || pins == 0, "Free assemblies cannot have anchors")?;
     require(
-        support.is_none() || pins != 0,
+        !free || pins.is_empty(),
+        "Free assemblies cannot have anchors",
+    )?;
+    require(
+        support.is_none() || !pins.is_empty(),
         "An explicit support needs an anchor",
     )?;
     if let Some(s) = &support {
@@ -458,6 +481,37 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         joins.iter().all(|b| keys.insert(b.key)),
         "A part and a connection share a numeric key",
     )?;
+    let adj = graph::neighbours(n, joins.iter());
+    let mut clusters = vec![];
+    for g in optional(doc, "clusters", MAX_POOL)? {
+        let k = id(g, "cluster")?;
+        let set = groups
+            .get(&k)
+            .ok_or_else(|| format!("Unknown cluster {k}"))?;
+        require(
+            set.first()
+                .is_some_and(|i| graph::flood(&adj, i, set) == *set),
+            &format!("The parts of cluster {k} do not hang together"),
+        )?;
+        clusters.push(set.clone());
+    }
+    // No assembly has more connected sets than it has sets.
+    let sets = 1usize
+        .checked_shl(n as u32)
+        .map_or(MAX_POOL, |x| MAX_POOL.min(x - 1))
+        .max(P) as u32;
+    let limit = uint(
+        doc,
+        "poolLimit",
+        1,
+        sets,
+        if wide { sets } else { P as u32 },
+    )?;
+    let rate = if wide {
+        joins.len().div_ceil(B / 8).max(8)
+    } else {
+        8
+    };
     Ok(Assembly {
         name,
         parts,
@@ -472,9 +526,12 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         spin: optional_vector(doc, "spin", 100.)?,
         query_motion: doc["motion"] == "query",
         body: doc.get("body").cloned(),
-        limit: uint(doc, "poolLimit", 1, 64, 64)? as usize,
-        active: uint(doc, "active", 1, 32, 32)?,
-        rate: uint(doc, "rate", 1, 96, 8)?,
+        limit: limit as usize,
+        search: !wide || doc.get("poolLimit").is_some(),
+        clusters,
+        split: flag(doc, "split", false)?,
+        active: uint(doc, "active", 1, n.max(N) as u32, n.max(N) as u32)?,
+        rate: uint(doc, "rate", 1, MAX_BONDS as u32, rate as u32)?,
         impulse: field(doc, "impulseScale", 0., 1e4, 0.)?,
         radius: field(doc, "impactRadius", 0., 1e4, 0.)?,
         floor: field(doc, "impactFloor", 0., 1e7, 0.)?,
@@ -487,7 +544,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
 // The bonded patch is the overlap of the facing rectangles with the
 // projections of every intervening solid removed. Integrate its area
 // and first moment exactly over clipped strips, including overlapping
-// projections and holes. Bounded by the 32 source pieces.
+// projections and holes. Bounded by the source pieces.
 
 fn interval(p: &Part, k: usize) -> [f64; 2] {
     [p.centre[k] - p.size[k] * 0.5, p.centre[k] + p.size[k] * 0.5]

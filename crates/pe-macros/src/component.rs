@@ -16,6 +16,8 @@ struct FieldPeAttrs {
     description: Option<String>,
     min: Option<BoundNumber>,
     max: Option<BoundNumber>,
+    /// A function that returns the schema, for a type that this macro cannot read.
+    schema: Option<syn::Path>,
     skip: bool,
 }
 
@@ -200,7 +202,19 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     min: field_pe.min,
                     max: field_pe.max,
                 };
-                let prop_schema = schema_for_type(inner_ty, bounds, description);
+                let prop_schema = match field_pe.schema {
+                    Some(schema) => {
+                        let desc_insert = push_description_tokens(description);
+                        quote! {{
+                            let mut __schema: ::serde_json::Value = #schema();
+                            if let ::std::option::Option::Some(__m) = __schema.as_object_mut() {
+                                #desc_insert
+                            }
+                            __schema
+                        }}
+                    }
+                    None => schema_for_type(inner_ty, bounds, description),
+                };
 
                 prop_inserts.push(quote! {
                     __props.insert(::std::string::String::from(#json_name), #prop_schema);
@@ -718,15 +732,28 @@ fn parse_field_pe_attrs(attrs: &[Attribute]) -> syn::Result<FieldPeAttrs> {
                 }
                 out.description = Some(lit.value());
                 Ok(())
+            } else if meta.path.is_ident("schema") {
+                let lit: syn::LitStr = meta.value()?.parse()?;
+                if out.schema.is_some() {
+                    return Err(meta.error("duplicate `schema` in #[pe(...)]"));
+                }
+                out.schema = Some(lit.parse()?);
+                Ok(())
             } else if meta.path.is_ident("skip") {
                 out.skip = true;
                 Ok(())
             } else {
                 Err(meta.error(
-                    "unsupported #[pe(...)] field attribute; expected `min`, `max`, `name`, `summary`, `description`, or `skip`",
+                    "unsupported #[pe(...)] field attribute; expected `min`, `max`, `name`, `summary`, `description`, `schema`, or `skip`",
                 ))
             }
         })?;
+    }
+    if out.schema.is_some() && (out.min.is_some() || out.max.is_some()) {
+        return Err(syn::Error::new(
+            bounds_span.unwrap_or_else(proc_macro2::Span::call_site),
+            "#[pe(schema = ...)] has bounds of its own; leave out `min` and `max`",
+        ));
     }
     if let (Some(min), Some(max)) = (out.min, out.max)
         && min.is_greater_than(max)

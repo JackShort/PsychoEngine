@@ -80,9 +80,9 @@ fn intervening_pieces_reduce_or_block_auto_join_area() {
     assert_eq!(clear.joins[0].value["area"], 6.);
     let full = recipe::read(&gap_case(Some((0., 2.)))).unwrap();
     assert_eq!(full.joins.len(), 2);
-    assert!(full.joins.iter().all(|j| j.edge != 3));
+    assert!(full.joins.iter().all(|j| j.edge != [0, 1]));
     let clipped = recipe::read(&gap_case(Some((-0.5, 1.)))).unwrap();
-    let cut = clipped.joins.iter().find(|j| j.edge == 3).unwrap();
+    let cut = clipped.joins.iter().find(|j| j.edge == [0, 1]).unwrap();
     assert_eq!(cut.value["area"], 3.);
     assert_eq!(cut.centre, [0., 0.5, 0.]);
     let mut turned = gap_case(Some((0.5, 1.)));
@@ -91,7 +91,7 @@ fn intervening_pieces_reduce_or_block_auto_join_area() {
         p["size"].as_array_mut().unwrap().rotate_left(1);
     }
     let flipped = recipe::read(&turned).unwrap();
-    let cut = flipped.joins.iter().find(|j| j.edge == 3).unwrap();
+    let cut = flipped.joins.iter().find(|j| j.edge == [0, 1]).unwrap();
     assert_eq!(cut.centre, [-0.5, 0., 0.]);
     // Separations are dry by default. A corner touching another member
     // cannot generate a nonzero load-bearing joint.
@@ -111,7 +111,7 @@ fn explicit_cross_gap_join_is_authored_not_inferred() {
     let a = recipe::read(&overrides).unwrap();
     assert_eq!(a.joins.len(), 3);
     let strap = a.joins.iter().find(|j| j.label == "strap").unwrap();
-    assert_eq!(strap.edge, 3);
+    assert_eq!(strap.edge, [0, 1]);
     assert_eq!(strap.retention, 0.45);
     assert_eq!(strap.strength, 0.65);
     reject(
@@ -150,9 +150,9 @@ fn repeated_cuts_keep_group_members_anchors_and_total_mass() {
                 .len(),
             c.joins.len()
         );
-        assert_eq!(c.pins.count_ones(), 4);
+        assert_eq!(c.pins.count(), 4);
         assert_eq!(c.groups["foot"], c.pins);
-        assert_eq!(c.groups["foot.slab1"].count_ones(), 2);
+        assert_eq!(c.groups["foot.slab1"].count(), 2);
         assert_eq!(b.0["parts"], 6);
         for k in ["volumeM3", "massKg"] {
             let delta = (start[k].as_f64().unwrap() - b.0[k].as_f64().unwrap()).abs();
@@ -255,7 +255,7 @@ fn bad_inputs_return_diagnostics() {
         json!({"region":"foot","axis":3,"weights":[1,1]}),
         json!({"region":"middle","weights":[-1,1]}),
         json!({"region":"foot","axis":2,"gap":0.25,"weights":[1,2,3]}),
-        json!({"region":"tip","weights":vec![1;32]}),
+        json!({"region":"tip","weights":vec![1;4096]}),
     ] {
         reject("fracture", args);
     }

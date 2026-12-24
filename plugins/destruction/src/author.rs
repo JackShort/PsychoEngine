@@ -15,8 +15,12 @@ use crate::schema::{
     DispatchComponent, FragmentPolicyComponent, HistoryComponent, LinksComponent, NodeComponent,
     ScheduledComponent, read_entity_component_raw,
 };
+use crate::sets::Size;
 use crate::sim::DestructionState;
-use crate::{B, DestructionPlugin, H, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS, N, P, S, T};
+use crate::{
+    B, DestructionPlugin, H, MAX_BONDS, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL,
+    N, P, S, T,
+};
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
 use engine::plugin::{
@@ -162,7 +166,9 @@ pub fn cook_handle(method: &str, args: &Value) -> std::result::Result<Value, Str
             m
         }
     };
-    for key in ["source", "binding", "probe", "recipe", "proxies", "geometry", "surfaces"] {
+    for key in [
+        "source", "binding", "probe", "recipe", "proxies", "geometry", "surfaces",
+    ] {
         if let Some(val) = prod_map.get(key)
             && !out.contains_key(key)
         {
@@ -427,6 +433,10 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
             }
         }
     }
+    let largest = Size {
+        parts: MAX_PARTS,
+        bonds: MAX_BONDS,
+    };
     Ok(json!({
         "revision": revision,
         "configured": config.is_some(),
@@ -434,11 +444,13 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
         "config": config,
         "entities": by_component,
         "limits": {
-            "partsPerAssembly": N,
-            "bondsPerAssembly": B,
-            "poolSlots": P,
-            "historySlots": H,
-            "contactTailSlots": T,
+            "partsPerAssembly": MAX_PARTS,
+            "bondsPerAssembly": MAX_BONDS,
+            "poolSlots": MAX_POOL,
+            "historySlots": largest.ring_rows(),
+            "contactTailSlots": largest.tail_rows(),
+            // Rows of every assembly that is no larger than this.
+            "small": {"parts": N, "bonds": B, "poolSlots": P, "historySlots": H, "contactTailSlots": T},
             "scheduledFields": S,
             "maxDebrisPackets": MAX_DEBRIS_PACKETS,
             "maxDebrisChips": MAX_DEBRIS_CHIPS,

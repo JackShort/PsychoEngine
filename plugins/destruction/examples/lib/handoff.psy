@@ -1,5 +1,16 @@
 // Swaps the bodies when parts of a collection come loose. The plugin names the new owners one tick
 // ahead. destructionStep moves them to the right place, passes on their motion and confirms the swap.
+//
+// A set of parts is one integer mask. In an assembly of more than 32 parts it is an array of such
+// words, lowest parts first. These two read either form. An array is always true in an if.
+function partsNone(set){return Array.isArray(set)?!set.some(word=>word):!set}
+// True if the group has a part and every part of it is in the set, for example
+// partsWithin(cfg.groups.east,wall.supported).
+function partsWithin(group,set){
+ const a=Array.isArray(group)?group:[group],b=Array.isArray(set)?set:[set]
+ for(let i=0;i<a.length;i++)if(((a[i]&(b[i]||0))>>>0)!==a[i])return false
+ return !partsNone(group)
+}
 function splitPlus(a,b){return [a[0]+b[0],a[1]+b[1],a[2]+b[2]]}
 function splitDiff(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
 function splitCross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
@@ -29,7 +40,7 @@ function destructionStep(f,cfg,actions,extension,view) {
  if(!state.available)return {available:false,code:1}
  let changing=state.effective===f.tick
  let blocked=0
- if(changing && state.restoring){
+ if(changing && !partsNone(state.restoring)){
    const check=extension.methods.clearance({target,group:state.restoring,shift:cfg.shift||[0,0,0]})
    if(!check.clear){
      extension.methods.abortRestore("handoff"+target,{target,revision,effective:f.tick})
@@ -60,7 +71,10 @@ function destructionStep(f,cfg,actions,extension,view) {
  const support=required&&sourceMotion(cfg.support)
  const home=splitHome(cfg,support)
  const activated=[],retired=[]
+ // Bodies that carry parts after the swap, and bodies that were dealt with.
+ const kept={},done={}
  if(changing){
+   for(const id of next)kept[id]=true
    // Validate the entire set before sending anything. An invalid call is a
    // failed timeline step and cannot leave half a physical assembly in play.
    for(let i=0;i<cfg.n;i++)for(const name of [now[i],next[i]]){
@@ -68,7 +82,8 @@ function destructionStep(f,cfg,actions,extension,view) {
    }
    for(let i=0;i<cfg.n;i++) {
      const old=now[i]
-     if(!next.includes(old)&&!retired.includes(old)){
+     if(kept[old]!==true&&done[old]!==true){
+       done[old]=true
        splitChange(actions,old,{enabled:false,visible:false})
        retired.push(old)
      }
@@ -84,7 +99,8 @@ function destructionStep(f,cfg,actions,extension,view) {
      }
      continue
    }
-   if(activated.includes(id))continue
+   if(done[id]===true)continue
+   done[id]=true
    activated.push(id)
    let p=home.translation,q=home.rotation
    const change={enabled:true,visible:true,snap:true}

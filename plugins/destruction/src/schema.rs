@@ -7,7 +7,10 @@
 //! All spatial quantities are SI metres (world Y up), impulses N·s, densities kg/m³,
 //! and fixed simulation ticks run at 60 Hz.
 
-use crate::{B, DEBRIS_PALETTE, H, MAX_DEBRIS_PACKETS, N, P, PAYLOAD_WORDS, S, T};
+use crate::sets::{Edge, Flags, PartSet, Size};
+use crate::{
+    B, DEBRIS_PALETTE, H, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL, N, P, PAYLOAD_WORDS, S,
+};
 use pe_macros::PluginComponent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +31,9 @@ pub const COMPONENT_NAMES: [&str; 9] = [
     "Debris",
 ];
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
 fn default_true() -> bool {
     true
 }
@@ -484,34 +490,37 @@ pub fn read_entity_component_raw<'a>(
 // Entity Components (9 PluginComponent Structs)
 // ============================================================================
 
-/// Structural assembly descriptor binding up to 32 parts, holders, support, and contact scaling.
+/// Structural assembly descriptor binding parts, holders, support, and contact scaling.
+///
+/// Assemblies of up to 32 parts and 96 bonds write every set of parts as one integer mask. Wider
+/// ones write arrays of words. `sets` has the forms and the array lengths of each size.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Collection",
-    summary = "Destructible structural assembly with up to 32 physical parts, holders, support frame, and impact scaling."
+    summary = "Destructible structural assembly of up to 4096 physical parts, with holders, support frame, and impact scaling."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CollectionComponent {
     /// Authored assembly revision identifier (nonzero when bound).
     pub revision: u32,
-    /// Number of physical parts in this assembly (`1..=32`).
+    /// Number of physical parts in this assembly (`1..=4096`).
     #[serde(default = "default_one_u32")]
-    #[pe(min = 1, max = 32)]
+    #[pe(min = 1, max = 4096)]
     pub count: u32,
-    /// Number of structural bonds in `Links` (`0..=96`).
-    #[pe(min = 0, max = 96)]
+    /// Number of structural bonds in `Links` (`0..=16384`).
+    #[pe(min = 0, max = 16384)]
     pub bonds: u32,
     /// True when the assembly is unanchored/free-floating from creation.
     pub free: bool,
-    /// Stable numeric key per physical part (up to 32).
+    /// Stable numeric key per physical part.
     pub part: Vec<u32>,
-    /// Local-space proxy center per part in metres (up to 32).
+    /// Local-space proxy center per part in metres.
     pub local: Vec<[f32; 3]>,
-    /// Stable numeric material tag per part (up to 32).
+    /// Stable numeric material tag per part.
     pub material: Vec<u32>,
-    /// Kinematic holder entity IDs for supported parts (up to 32).
+    /// Kinematic holder entity IDs for supported parts.
     pub hold: Vec<Option<String>>,
-    /// Local-space conservative proxy half-extents per part in metres (up to 32).
+    /// Local-space conservative proxy half-extents per part in metres.
     pub radius: Vec<[f32; 3]>,
     /// Rest translation of the assembly relative to world or `support`.
     pub rest: [f32; 3],
@@ -520,22 +529,27 @@ pub struct CollectionComponent {
     pub rotation: [f32; 4],
     /// Whether explicit per-holder pivots/rotations differ from `local`/identity.
     pub holder_frames: bool,
-    /// Explicit local-space holder pivots (up to 32).
+    /// Explicit local-space holder pivots.
     pub holder_pivot: Vec<[f32; 3]>,
-    /// Explicit local-space holder rotations `[x, y, z, w]` (up to 32).
+    /// Explicit local-space holder rotations `[x, y, z, w]`.
     pub holder_rotation: Vec<[f32; 4]>,
     /// Optional external supporting body entity ID.
     pub support: Option<String>,
-    /// Initial anchor pin bitmask for restoration.
-    pub original: u32,
-    /// Maximum concurrent dynamic fragment bodies (`1..=32`).
+    /// Initial anchored parts for restoration. An integer mask, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub original: PartSet,
+    /// Maximum concurrent dynamic fragment bodies (`1..=8192`).
     #[serde(default = "default_active")]
-    #[pe(min = 1, max = 32)]
+    #[pe(min = 1, max = 8192)]
     pub active: u32,
-    /// Maximum bond state changes committed per tick (`1..=96`).
+    /// Maximum bond state changes committed per tick (`1..=16384`). Bonds that `split` breaks do not count.
     #[serde(default = "default_rate")]
-    #[pe(min = 1, max = 96)]
+    #[pe(min = 1, max = 16384)]
     pub rate: u32,
+    /// Divide a loose group that no pool body was made for between smaller pool bodies, and break
+    /// the bonds between them. Without it such a break is refused with code 6.
+    #[serde(skip_serializing_if = "is_false")]
+    pub split: bool,
     /// Scale converting observed normal contact impulse (N·s) into bond load (`0..=10000`).
     #[pe(min = 0.0, max = 10000.0)]
     pub impulse_scale: f32,
@@ -571,9 +585,10 @@ impl Default for CollectionComponent {
             holder_pivot: Vec::new(),
             holder_rotation: Vec::new(),
             support: None,
-            original: 0,
+            original: PartSet::default(),
             active: default_active(),
             rate: default_rate(),
+            split: false,
             impulse_scale: 0.0,
             impact_radius: 0.0,
             impact_floor: 0.0,
@@ -584,31 +599,35 @@ impl Default for CollectionComponent {
 }
 
 impl CollectionComponent {
+    /// Give every array the length for this assembly. See `sets::Size`.
     pub fn normalize(&mut self) {
-        self.part.resize(N, 0);
-        self.local.resize(N, [0.0; 3]);
-        self.material.resize(N, 0);
-        self.hold.resize(N, None);
-        self.radius.resize(N, [0.0; 3]);
-        self.holder_pivot.resize(N, [0.0; 3]);
-        self.holder_rotation.resize(N, default_quat());
+        let size = Size::of(self);
+        let rows = size.part_rows();
+        self.part.resize(rows, 0);
+        self.local.resize(rows, [0.0; 3]);
+        self.material.resize(rows, 0);
+        self.hold.resize(rows, None);
+        self.radius.resize(rows, [0.0; 3]);
+        self.holder_pivot.resize(rows, [0.0; 3]);
+        self.holder_rotation.resize(rows, default_quat());
+        self.original.fit(size.parts);
         if self.rotation == [0.0; 4] {
             self.rotation = default_quat();
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !(1..=N as u32).contains(&self.count) {
-            return Err("destruction.Collection.count must be within [1, 32]".into());
+        if !(1..=MAX_PARTS as u32).contains(&self.count) {
+            return Err(format!("destruction.Collection.count must be within [1, {MAX_PARTS}]"));
         }
-        if self.bonds as usize > B {
-            return Err("destruction.Collection.bonds must be within [0, 96]".into());
+        if self.bonds as usize > MAX_BONDS {
+            return Err(format!("destruction.Collection.bonds must be within [0, {MAX_BONDS}]"));
         }
-        if !(1..=N as u32).contains(&self.active) {
-            return Err("destruction.Collection.active must be within [1, 32]".into());
+        if !(1..=MAX_POOL as u32).contains(&self.active) {
+            return Err(format!("destruction.Collection.active must be within [1, {MAX_POOL}]"));
         }
-        if !(1..=B as u32).contains(&self.rate) {
-            return Err("destruction.Collection.rate must be within [1, 96]".into());
+        if !(1..=MAX_BONDS as u32).contains(&self.rate) {
+            return Err(format!("destruction.Collection.rate must be within [1, {MAX_BONDS}]"));
         }
         if !self.impulse_scale.is_finite() || !(0.0..=1.0e4).contains(&self.impulse_scale) {
             return Err("destruction.Collection.impulseScale must be within [0, 10000]".into());
@@ -623,21 +642,24 @@ impl CollectionComponent {
         {
             return Err("destruction.Collection.rest/rotation must be finite".into());
         }
-        if self.part.len() > N
-            || self.local.len() > N
-            || self.material.len() > N
-            || self.hold.len() > N
-            || self.radius.len() > N
-            || self.holder_pivot.len() > N
-            || self.holder_rotation.len() > N
-        {
-            return Err("destruction.Collection part arrays exceed 32 entries".into());
+        let rows = Size::of(self).part_rows();
+        let longest = [
+            self.part.len(),
+            self.local.len(),
+            self.material.len(),
+            self.hold.len(),
+            self.radius.len(),
+            self.holder_pivot.len(),
+            self.holder_rotation.len(),
+        ];
+        if longest.into_iter().any(|len| len > rows) {
+            return Err(format!("destruction.Collection part arrays exceed {rows} entries"));
         }
         Ok(())
     }
 }
 
-/// Structural bond graph, material parameters, accumulated damage, and failed/goal bitsets (up to 96 bonds).
+/// Structural bond graph, material parameters, accumulated damage, and failed/goal bond sets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Links",
@@ -646,7 +668,9 @@ impl CollectionComponent {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct LinksComponent {
     pub id: Vec<u32>,
-    pub edge: Vec<u32>,
+    /// Both parts of each bond: an integer mask, or `[part, part]` indices in an assembly of more than 32.
+    #[pe(schema = "crate::sets::edges_schema")]
+    pub edge: Vec<Edge>,
     pub centre: Vec<[f32; 3]>,
     pub material: Vec<u32>,
     #[pe(min = 0.0, max = 1000000.0)]
@@ -663,43 +687,50 @@ pub struct LinksComponent {
     pub weight: Vec<f32>,
     pub cause: Vec<u32>,
     pub at: Vec<u32>,
-    pub failed: [u32; 3],
-    pub goal: [u32; 3],
+    /// Broken bonds, one bit each. Three words up to 96 bonds.
+    #[pe(schema = "crate::sets::flags_schema")]
+    pub failed: Flags,
+    /// Bonds that are to be broken.
+    #[pe(schema = "crate::sets::flags_schema")]
+    pub goal: Flags,
 }
 
 impl LinksComponent {
+    fn rows(&self) -> usize {
+        let arrays = [self.id.len(), self.edge.len(), self.centre.len(), self.material.len(), self.threshold.len(), self.original.len(), self.retention.len(), self.brittle.len(), self.retained.len(), self.input.len(), self.weight.len(), self.cause.len(), self.at.len()];
+        arrays.into_iter().fold(0, usize::max)
+    }
+
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        self.id.resize(B, 0);
-        self.edge.resize(B, 0);
-        self.centre.resize(B, [0.0; 3]);
-        self.material.resize(B, 0);
-        self.threshold.resize(B, 0.0);
-        self.original.resize(B, 0.0);
-        self.retention.resize(B, 0.0);
-        self.brittle.resize(B, 0.0);
-        self.retained.resize(B, 0.0);
-        self.input.resize(B, 0.0);
-        self.weight.resize(B, 0.0);
-        self.cause.resize(B, 0);
-        self.at.resize(B, 0);
+        self.fit(Size { parts: 0, bonds: self.rows() });
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        let rows = size.bond_rows();
+        self.id.resize(rows, 0);
+        self.edge.resize(rows, Edge::default());
+        self.centre.resize(rows, [0.0; 3]);
+        self.material.resize(rows, 0);
+        self.threshold.resize(rows, 0.0);
+        self.original.resize(rows, 0.0);
+        self.retention.resize(rows, 0.0);
+        self.brittle.resize(rows, 0.0);
+        self.retained.resize(rows, 0.0);
+        self.input.resize(rows, 0.0);
+        self.weight.resize(rows, 0.0);
+        self.cause.resize(rows, 0);
+        self.at.resize(rows, 0);
+        self.failed.fit(rows);
+        self.goal.fit(rows);
+        if size.parts > 0 {
+            self.edge.iter_mut().for_each(|edge| edge.fit(size.parts));
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.id.len() > B
-            || self.edge.len() > B
-            || self.centre.len() > B
-            || self.material.len() > B
-            || self.threshold.len() > B
-            || self.original.len() > B
-            || self.retention.len() > B
-            || self.brittle.len() > B
-            || self.retained.len() > B
-            || self.input.len() > B
-            || self.weight.len() > B
-            || self.cause.len() > B
-            || self.at.len() > B
-        {
-            return Err("destruction.Links arrays exceed 96 entries".into());
+        if self.rows() > MAX_BONDS {
+            return Err(format!("destruction.Links arrays exceed {MAX_BONDS} entries"));
         }
         if !self.threshold.iter().all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
             || !self.original.iter().all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
@@ -721,34 +752,46 @@ impl LinksComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DispatchComponent {
-    pub members: Vec<u32>,
+    /// Parts of each pool body. An integer mask each, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_sets_schema")]
+    pub members: Vec<PartSet>,
     pub bodies: Vec<Option<String>>,
     pub centre: Vec<[f32; 3]>,
     pub orientation: Vec<[f32; 4]>,
-    #[pe(min = 0, max = 64)]
+    #[pe(min = 0, max = 8192)]
     pub pool_size: u32,
     pub now: Vec<Option<String>>,
     pub next: Vec<Option<String>>,
-    pub supported: u32,
-    pub next_supported: u32,
-    pub pins: u32,
-    pub goal_pins: u32,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub supported: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub next_supported: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub pins: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub goal_pins: PartSet,
     pub effective: u32,
     pub commit: u32,
     pub abort: u32,
-    pub plan: [u32; 3],
-    pub plan_pins: u32,
+    #[pe(schema = "crate::sets::flags_schema")]
+    pub plan: Flags,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub plan_pins: PartSet,
     pub pin_cause: Vec<u32>,
     pub plan_pin_cause: Vec<u32>,
     pub pending: u32,
-    pub restoring: u32,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub restoring: PartSet,
     pub state_tick: u32,
     pub topology: u32,
-    pub moved: u32,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub moved: PartSet,
     pub status: u32,
     pub load: u32,
-    pub landed: u32,
-    pub sleep: u32,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub landed: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub sleep: PartSet,
     pub contact_count: u32,
     pub truncated: u32,
     pub extra_contacts: u32,
@@ -761,34 +804,61 @@ pub struct DispatchComponent {
     pub last_code: u32,
     pub last_affected: u32,
     pub last_tick: u32,
-    pub impulse_part: u32,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub impulse_part: PartSet,
     pub impulse_point: [f32; 3],
     pub impulse: [f32; 3],
 }
 
 impl DispatchComponent {
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
+        let parts = self.now.len().max(self.next.len()).max(self.pin_cause.len()).max(self.plan_pin_cause.len());
+        self.fit(Size { parts, bonds: 0 });
+    }
+
+    pub fn fit(&mut self, size: Size) {
         let pool_cap = (self.pool_size as usize)
             .max(self.members.len())
             .max(self.bodies.len())
             .max(P);
-        self.members.resize(pool_cap, 0);
+        self.members.resize(pool_cap, PartSet::default());
         self.bodies.resize(pool_cap, None);
         self.centre.resize(pool_cap, [0.0; 3]);
         self.orientation.resize(pool_cap, default_quat());
-        self.now.resize(N, None);
-        self.next.resize(N, None);
-        self.pin_cause.resize(N, 0);
-        self.plan_pin_cause.resize(N, 0);
-        self.last_payload.resize(PAYLOAD_WORDS, 0);
+        let rows = size.part_rows();
+        self.now.resize(rows, None);
+        self.next.resize(rows, None);
+        self.pin_cause.resize(rows, 0);
+        self.plan_pin_cause.resize(rows, 0);
+        let own = [
+            &mut self.supported,
+            &mut self.next_supported,
+            &mut self.pins,
+            &mut self.goal_pins,
+            &mut self.plan_pins,
+            &mut self.restoring,
+            &mut self.moved,
+            &mut self.landed,
+            &mut self.sleep,
+            &mut self.impulse_part,
+        ];
+        for set in own.into_iter().chain(&mut self.members) {
+            set.fit(size.parts);
+        }
+        self.plan.fit(size.bond_rows());
+        self.last_payload.resize(self.last_payload.len().max(PAYLOAD_WORDS), 0);
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.now.len() > N || self.next.len() > N {
-            return Err("destruction.Dispatch owner maps exceed 32 entries".into());
+        if self.now.len() > MAX_PARTS || self.next.len() > MAX_PARTS {
+            return Err(format!("destruction.Dispatch owner maps exceed {MAX_PARTS} entries"));
         }
-        if self.last_payload.len() > PAYLOAD_WORDS {
-            return Err("destruction.Dispatch.lastPayload exceeds 20 words".into());
+        if (self.pool_size as usize).max(self.members.len()).max(self.bodies.len()) > MAX_POOL {
+            return Err(format!("destruction.Dispatch pool exceeds {MAX_POOL} bodies"));
+        }
+        if self.last_payload.len() > PAYLOAD_WORDS + MAX_PARTS / 32 {
+            return Err(format!("destruction.Dispatch.lastPayload exceeds {} words", PAYLOAD_WORDS + MAX_PARTS / 32));
         }
         if !self.impulse.iter().all(|v| v.is_finite())
             || !self.impulse_point.iter().all(|v| v.is_finite())
@@ -821,15 +891,32 @@ pub struct ScheduledComponent {
     pub code: Vec<u32>,
 }
 
+/// Give each of the four fields `rows` rows in one array.
+fn restride<T: Copy + Default>(all: &mut Vec<T>, rows: usize) {
+    let old = all.len().div_ceil(S);
+    if all.len() != rows * S {
+        let field = |i: usize| (0..rows).map(move |k| (k < old).then_some(i * old + k));
+        *all = (0..S)
+            .flat_map(field)
+            .map(|at| at.and_then(|at| all.get(at)).copied().unwrap_or_default())
+            .collect();
+    }
+}
+
 impl ScheduledComponent {
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
+        self.fit(Size { parts: 0, bonds: (self.weights.len() / S).max(self.affected.len() / S * 32) });
+    }
+
+    pub fn fit(&mut self, size: Size) {
         self.request.resize(S, 0);
         self.end.resize(S, 0);
         self.start.resize(S, 0);
         self.amount.resize(S, 0.0);
         self.mode.resize(S, 0);
-        self.affected.resize(3 * S, 0);
-        self.weights.resize(B * S, 0.0);
+        restride(&mut self.affected, size.flag_words());
+        restride(&mut self.weights, size.bond_rows());
         self.cause.resize(S, 0);
         self.reason.resize(S, 0);
         self.last.resize(S, 0);
@@ -838,8 +925,8 @@ impl ScheduledComponent {
 
     pub fn validate(&self) -> Result<()> {
         if self.request.len() > S
-            || self.affected.len() > 3 * S
-            || self.weights.len() > B * S
+            || self.affected.len() > MAX_BONDS.div_ceil(32) * S
+            || self.weights.len() > MAX_BONDS * S
         {
             return Err("destruction.Scheduled exceeds 4 timed field slots".into());
         }
@@ -856,7 +943,7 @@ impl ScheduledComponent {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.History",
-    summary = "Deterministic 336-slot ring journal of structural breaks, detaches, restores, landings, contacts, and debris cues."
+    summary = "Deterministic ring journal, 336 rows or more by the size of the assembly, of structural breaks, detaches, restores, landings, contacts, and debris cues."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct HistoryComponent {
@@ -877,20 +964,34 @@ pub struct HistoryComponent {
 }
 
 impl HistoryComponent {
+    /// Rows of the ring. Fixed by the size of the assembly.
+    pub fn rows(&self) -> usize {
+        self.tick.len().max(H)
+    }
+
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        self.tick.resize(H, 0);
-        self.kind.resize(H, 0);
-        self.part.resize(H, 0);
-        self.bond.resize(H, 0);
-        self.point.resize(H, [0.0; 3]);
-        self.cause.resize(H, 0);
-        self.material.resize(H, 0);
-        self.input.resize(H, 0.0);
-        self.applied.resize(H, 0.0);
+        self.resize(self.rows());
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.ring_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.tick.resize(rows, 0);
+        self.kind.resize(rows, 0);
+        self.part.resize(rows, 0);
+        self.bond.resize(rows, 0);
+        self.point.resize(rows, [0.0; 3]);
+        self.cause.resize(rows, 0);
+        self.material.resize(rows, 0);
+        self.input.resize(rows, 0.0);
+        self.applied.resize(rows, 0.0);
     }
 }
 
-/// Common-tick contact overflow appendix preserving contacts beyond the 336-slot ring budget.
+/// Common-tick contact overflow appendix preserving contacts beyond the ring budget.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.ContactTail",
@@ -909,14 +1010,23 @@ pub struct ContactTailComponent {
 }
 
 impl ContactTailComponent {
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        self.part.resize(T, 0);
-        self.material.resize(T, 0);
-        self.cause.resize(T, 0);
-        self.x.resize(T, 0.0);
-        self.y.resize(T, 0.0);
-        self.z.resize(T, 0.0);
-        self.input.resize(T, 0.0);
+        self.resize(self.part.len().max(Size::SMALL.tail_rows()));
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.tail_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.part.resize(rows, 0);
+        self.material.resize(rows, 0);
+        self.cause.resize(rows, 0);
+        self.x.resize(rows, 0.0);
+        self.y.resize(rows, 0.0);
+        self.z.resize(rows, 0.0);
+        self.input.resize(rows, 0.0);
     }
 }
 
@@ -924,14 +1034,15 @@ impl ContactTailComponent {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Node",
-    summary = "Associates a kinematic holder or dynamic fragment pool body with its owning Collection and part bitmask."
+    summary = "Associates a kinematic holder or dynamic fragment pool body with its owning Collection and set of parts."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct NodeComponent {
     /// Entity ID of the owning destructible Collection.
     pub owner: Option<String>,
-    /// Bitmask of physical parts represented by this body.
-    pub members: u32,
+    /// Parts that this body stands for. An integer mask, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub members: PartSet,
 }
 
 impl NodeComponent {
@@ -953,7 +1064,7 @@ impl NodeComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FragmentPolicyComponent {
-    #[pe(min = 0, max = 128)]
+    #[pe(min = 0, max = 20480)]
     pub length: u32,
     pub keys: Vec<u32>,
     #[pe(min = 0, max = 5)]
@@ -972,8 +1083,8 @@ impl FragmentPolicyComponent {
 
     pub fn validate(&self) -> Result<()> {
         let len = self.length as usize;
-        if len > N + B {
-            return Err("destruction.FragmentPolicy.length exceeds 128".into());
+        if len > MAX_PARTS + MAX_BONDS {
+            return Err(format!("destruction.FragmentPolicy.length exceeds {}", MAX_PARTS + MAX_BONDS));
         }
         if len > 0 {
             if self.keys.len() < len || self.styles.len() < len || self.counts.len() < len {
@@ -1095,16 +1206,25 @@ impl Default for DebrisComponent {
 }
 
 impl DebrisComponent {
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
+        self.resize(self.generation.len().max(H));
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.ring_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
         self.materials.resize(DEBRIS_PALETTE, 0);
         self.styles.resize(DEBRIS_PALETTE, [0.0; 4]);
         self.finish.resize(DEBRIS_PALETTE, [0.0; 4]);
         self.counts.resize(DEBRIS_PALETTE, 0);
-        self.drift.resize(H, [0.0; 3]);
-        self.generation.resize(H, 0);
-        self.admitted.resize(H, 0);
-        self.reason.resize(H, 0);
-        self.last_change.resize(H, 0);
+        self.drift.resize(rows, [0.0; 3]);
+        self.generation.resize(rows, 0);
+        self.admitted.resize(rows, 0);
+        self.reason.resize(rows, 0);
+        self.last_change.resize(rows, 0);
         self.last_payload.resize(PAYLOAD_WORDS, 0);
     }
 

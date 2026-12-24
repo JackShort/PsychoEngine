@@ -1280,9 +1280,6 @@ impl Arcade{
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
         let recv_limit=stage.budgets.simulation.receiving_actors;
-        if contacts.len()>1024{
-            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit 1024 (filter layers)",contacts.len()))
-        }
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
         }
@@ -2161,6 +2158,8 @@ impl State{
 }
 #[cfg(test)]
 mod freeze_tests;
+#[cfg(test)]
+mod contact_tests;
 #[cfg(test)]
 mod tests{
  use super::*;

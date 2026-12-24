@@ -2,6 +2,8 @@
 //! Compiles box assemblies and closed convex triangle shells into validated bindings,
 //! exact convex/compound colliders, per-piece indexed surfaces, and one-tick probes.
 
+use crate::sets::{Edge, PartSet};
+use crate::{B, MAX_BONDS, MAX_PARTS, MAX_POOL, N, P};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +22,8 @@ pub mod surface;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wide_tests;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Files<'a> = BTreeMap<String, &'a [u8]>;
@@ -47,10 +51,8 @@ type V = [f64; 3];
 type Q = [f64; 4];
 const ZERO: V = [0.0; 3];
 const UNIT: Q = [0.0, 0.0, 0.0, 1.0];
-const N: usize = 32;
-const B: usize = 96;
-const P: usize = 64;
-const MAX_SOURCE: usize = 512 * 1024;
+/// Room for a source at the ceilings of one assembly, with every join written out.
+const MAX_SOURCE: usize = 4 * 1024 * 1024;
 
 fn require(check: bool, why: &str) -> Result<()> {
     if check { Ok(()) } else { Err(why.to_owned()) }
@@ -186,16 +188,16 @@ fn assemble(method: &str, args: &Value, files: &Files<'_>) -> Reply {
             report["part"] = json!({"id":p.name,"key":p.key,"material":p.profile,"profile":p.physics,"origin":p.origin,
                 "centre":p.centre,"size":p.size,"volumeM3":p.volume,"massKg":p.mass,
                 "path":base.summary["paths"][&name],
-                "joins":assembly.joins.iter().filter(|j|j.edge&recipe::bit(index)!=0)
+                "joins":assembly.joins.iter().filter(|j|j.edge.contains(&index))
                     .map(|j|&j.value).collect::<Vec<_>>(),
-                "responses":assembly.joins.iter().filter(|j|j.edge&recipe::bit(index)!=0)
+                "responses":assembly.joins.iter().filter(|j|j.edge.contains(&index))
                   .map(|j|json!({"id":j.label,"key":j.key,"material":j.material,
                     "profile":j.physics,"origin":j.origin,"strength":j.strength,
                     "thresholdSource":if j.value.get("threshold").is_some(){format!("join/{}",j.label)}
                       else{j.origin["resistance"].as_str().unwrap().to_owned()}})).collect::<Vec<_>>()});
         }
         "connections" => {
-            let failed = optional(args, "failed", B)?;
+            let failed = optional(args, "failed", MAX_BONDS)?;
             let new = graph::layout(&assembly, failed)?;
             report["projection"] = new.summary;
             report["missingOwners"] = json!(
@@ -209,7 +211,7 @@ fn assemble(method: &str, args: &Value, files: &Files<'_>) -> Reply {
                     .joins
                     .iter()
                     .map(|j| json!({
-                "id":j.label,"key":j.key,"mask":j.edge,"strength":j.strength,
+                "id":j.label,"key":j.key,"mask":j.written(assembly.parts.len()),"strength":j.strength,
                 "area":j.value["area"],"point":j.centre,"material":j.material}))
                     .collect::<Vec<_>>()
             );
@@ -240,7 +242,10 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
             let description = json!({"version":1,"methods":methods,"presets":["lintel","wall","rail","free"],
                 "exampleSource":author::preset("lintel")?,"materials":author::presets(),
                 "units":{"length":"m","mass":"kg","velocity":"m/s","spin":"rad/s","density":"kg/m3","rate":"joins/tick"},
-                "limits":{"parts":N,"joins":B,"bodies":P,"documentBytes":MAX_SOURCE,"axes":[0,1,2]},
+                "limits":{"parts":MAX_PARTS,"joins":MAX_BONDS,"bodies":MAX_POOL,"documentBytes":MAX_SOURCE,"axes":[0,1,2]},
+                "looseGroups":{"poolLimit":"Bodies to prepare. By default up to 64 connected sets for at most 32 parts. A wider assembly gets one body for each part and for each of its clusters.",
+                  "clusters":"Named groups that can fall as one body, whatever the pool limit leaves out.",
+                  "split":"Divide a loose group without a body of its own between smaller bodies. Without it such a break is refused."},
                 "assemblyCollision":{"default":"bounds","policies":["bounds","compound"],
                   "compound":"Preserve openings using one convex child per member in a shared mass frame."},
                 "compoundLimits":{"solids":16,"vertices":256,"triangles":496,"extentMetres":1000},
@@ -262,7 +267,7 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
                     "auto":"Keep a box for non-convex owners and report the reason. Requires host convex shape support."},
                   "sourceAsset":"Pass the mesh of the model in metres, fitted to the size it has in the scene.",
                   "products":{"source":"Editable solid recipe","geometry":"Mass, interfaces and prepared owner shapes","binding":"Public runtime controller","surfaces":"Per-piece indexed geometry with inner and outer material slots","probe":"Isolated one-tick body check"},
-                  "limits":{"triangles":512,"surfaceTriangles":4096,"surfaceAssets":96,"verticesPerConvexBody":64,"selectionPieces":32}
+                  "limits":{"triangles":512,"surfaceTriangles":4096,"surfaceTrianglesPerPiece":128,"surfaceAssets":96,"surfaceAssetsPerPiece":3,"verticesPerConvexBody":64,"selectionPieces":32}
                 },
                 "compile":"Put the returned records on the entities under PluginData. Pass the controller to destructionControl in the game script."});
             Ok((

@@ -99,7 +99,7 @@ if(back.ok)s.inventory=back.state
 
 ## Cost
 
-Measured with `sdk.invoke` on the example catalog: `add` and `transfer` about 1,000 steps, `view` 750 and `restore` 5,000. A world step has 250,000.
+Measured with `sdk.invoke` on the example catalog: `add` and `transfer` about 1,000 steps, `view` 750 and `restore` 5,000. A world step has at least 250,000.
 
 ## Tests
 

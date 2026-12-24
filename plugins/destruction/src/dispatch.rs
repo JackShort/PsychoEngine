@@ -4,31 +4,22 @@
 use crate::contact;
 use crate::damage;
 use crate::events::{self, Event, Observations};
-use crate::graph::{Flags, Graph, Layout, Poses, take};
+use crate::graph::{Graph, Layout, NONE, Owners, Poses};
 use crate::schema::NodeComponent;
+use crate::sets::{Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
-use crate::timeline;
-use crate::{AUTHORITY, CONFLICT, MALFORMED, MISSING, N, RANGE, STALE, entity_key};
+use crate::{AUTHORITY, CONFLICT, MALFORMED, MISSING, RANGE, STALE, entity_key};
+use crate::{rank, timeline};
 use glam::Vec3;
 use std::collections::BTreeMap;
-use world::physics::{BodyAction, BodyKind, ContactEvent, ContactPhase};
+use world::physics::{BodyAction, BodyKind, ContactPhase};
 use world::plugin::services::WaterField;
 use world::{Physics, Terrain};
-
-fn same_owner_bits(owners: &[Option<String>; N], actor: &str) -> u32 {
-    let mut bits = 0u32;
-    for (i, o) in owners.iter().enumerate() {
-        if o.as_deref() == Some(actor) {
-            bits |= 1u32 << i;
-        }
-    }
-    bits
-}
 
 fn check_body(
     collection_id: &str,
     body_id: &str,
-    mask: u32,
+    mask: &PartSet,
     dynamic: bool,
     active: bool,
     physics: &Physics,
@@ -48,7 +39,7 @@ fn check_body(
         return Err(MALFORMED);
     }
     let node = nodes.get(body_id).ok_or(AUTHORITY)?;
-    if node.owner.as_deref() != Some(collection_id) || node.members != mask {
+    if node.owner.as_deref() != Some(collection_id) || node.members != *mask {
         return Err(AUTHORITY);
     }
     Ok(())
@@ -57,31 +48,41 @@ fn check_body(
 fn verify(
     rt: &CollectionRuntime,
     g: &Graph,
-    owners: &[Option<String>; N],
+    owners: &Owners,
     physics: &Physics,
     nodes: &BTreeMap<String, NodeComponent>,
 ) -> Result<(), u32> {
-    for i in 0..g.len {
-        let Some(ref pool_id) = g.pool[i] else {
+    for (row, mask) in g.masks.iter().enumerate() {
+        let Some(id) = &g.pool[row] else {
             return Err(MALFORMED);
         };
-        let mask = same_owner_bits(owners, pool_id);
-        if mask != 0 && mask != g.masks[i] {
+        let slot = (g.n + row) as u32;
+        let mut carried = 0;
+        for part in owners.parts(slot) {
+            if !mask.has(part) {
+                return Err(CONFLICT);
+            }
+            carried += 1;
+        }
+        if carried != 0 && carried != mask.count() {
             return Err(CONFLICT);
         }
-        check_body(&rt.id, pool_id, g.masks[i], true, mask != 0, physics, nodes)?;
+        check_body(&rt.id, id, mask, true, carried != 0, physics, nodes)?;
     }
-    for i in 0..g.n {
-        if let Some(ref hold_id) = g.hold[i] {
+    let mut own = PartSet::sized(g.n);
+    for (i, id) in g.hold.iter().enumerate() {
+        if let Some(id) = id {
+            own.mark(i, true);
             check_body(
                 &rt.id,
-                hold_id,
-                1u32 << i,
+                id,
+                &own,
                 false,
-                owners[i].as_deref() == Some(hold_id.as_str()),
+                owners.slot[i] == i as u32,
                 physics,
                 nodes,
             )?;
+            own.mark(i, false);
         }
     }
     Ok(())
@@ -92,25 +93,23 @@ fn announce(
     g: &Graph,
     tick: u32,
     next: &Layout,
-    plan: Flags,
-    pins: u32,
+    plan: &Flags,
+    pins: &PartSet,
     physics: &Physics,
 ) {
-    let previous = rt.now_owners();
-    let failed = Flags(rt.links.failed);
-    let positions = Poses::read(rt, &next.owners, physics);
-    let mut detached = 0u32;
-    let mut moved = 0u32;
-    let mut origin = [0u32; N];
-    let pin_causes = rt.dispatch.plan_pin_cause.clone();
+    let previous = g.owners(&rt.dispatch.now);
+    let positions = Poses::read(rt, g, &next.owners, physics);
+    let mut moved = PartSet::sized(g.n);
+    let mut origin = vec![0u32; g.n];
 
-    for k in 0..g.b {
-        if plan.has(k) == failed.has(k) {
+    for k in plan
+        .changed(&rt.links.failed)
+        .iter()
+        .take_while(|k| *k < g.b)
+    {
+        let Some([i, j]) = g.edge[k].map(|ends| ends.map(|i| i as usize)) else {
             continue;
-        }
-        let mut edge = g.edge[k];
-        let i = take(&mut edge);
-        let j = take(&mut edge);
+        };
         let broken = plan.has(k);
         let cause = rt.links.cause.get(k).copied().unwrap_or(0);
         let inp = rt.links.input.get(k).copied().unwrap_or(0.0);
@@ -121,7 +120,11 @@ fn announce(
             &mut rt.history,
             tick,
             Event {
-                kind: if broken { events::BREAK } else { events::REPAIR },
+                kind: if broken {
+                    events::BREAK
+                } else {
+                    events::REPAIR
+                },
                 part: g.part_ids[i],
                 bond: g.bonds[k],
                 point: positions.world(i, centre),
@@ -137,10 +140,14 @@ fn announce(
         }
     }
 
-    let previous_pins = rt.dispatch.pins;
-    let restoring = rt.dispatch.restoring;
+    let previous_pins = rt.dispatch.pins.clone();
+    let restoring = rt.dispatch.restoring.clone();
     for i in 0..g.n {
-        let bit = 1u32 << i;
+        let (before, body) = (previous.slot[i], next.owners.slot[i]);
+        let anchored = previous_pins.has(i) != pins.has(i);
+        if before == body && !anchored && !restoring.has(i) {
+            continue;
+        }
         let local = rt.collection.local.get(i).copied().unwrap_or([0.0; 3]);
         let point = positions.world(i, local);
         let mat = rt.collection.material.get(i).copied().unwrap_or(0);
@@ -150,7 +157,7 @@ fn announce(
             material: mat,
             ..Default::default()
         };
-        if restoring & bit != 0 {
+        if restoring.has(i) {
             events::push_regular(
                 &mut rt.history,
                 tick,
@@ -159,8 +166,8 @@ fn announce(
                     ..base_event
                 },
             );
-        } else if (previous_pins ^ pins) & bit != 0 {
-            let pc = pin_causes.get(i).copied().unwrap_or(0);
+        } else if anchored {
+            let pc = rt.dispatch.plan_pin_cause.get(i).copied().unwrap_or(0);
             origin[i] = pc;
             events::push_regular(
                 &mut rt.history,
@@ -168,31 +175,24 @@ fn announce(
                 Event {
                     kind: events::ANCHOR,
                     cause: pc,
-                    applied: if pins & bit != 0 { 1.0 } else { 0.0 },
+                    applied: if pins.has(i) { 1.0 } else { 0.0 },
                     ..base_event
                 },
             );
         }
-        if previous[i] == next.owners[i] {
+        if before == body {
             continue;
         }
-        moved |= bit;
-        if next.supported & bit != 0 || detached & bit != 0 {
+        moved.mark(i, true);
+        // One event for a loose body, from its lowest part.
+        if body == NONE || next.supported.has(i) || next.owners.first(body) != Some(i) {
             continue;
         }
-        let Some(ref next_actor) = next.owners[i] else {
-            continue;
-        };
-        let members = same_owner_bits(&next.owners, next_actor);
-        detached |= members;
-        let cause = (0..g.n)
-            .find_map(|k| {
-                if members & (1u32 << k) != 0 && origin[k] != 0 {
-                    Some(origin[k])
-                } else {
-                    None
-                }
-            })
+        let cause = next
+            .owners
+            .parts(body)
+            .map(|k| origin[k])
+            .find(|cause| *cause != 0)
             .unwrap_or(0);
         events::push_regular(
             &mut rt.history,
@@ -205,9 +205,9 @@ fn announce(
         );
     }
 
-    rt.dispatch.sleep &= !moved;
-    rt.dispatch.landed &= !moved;
-    rt.submerged &= !moved;
+    rt.dispatch.sleep.remove(&moved);
+    rt.dispatch.landed.remove(&moved);
+    rt.submerged.remove(&moved);
     rt.dispatch.moved = moved;
 }
 
@@ -223,75 +223,124 @@ fn accept(
         return Err(MISSING);
     }
     let cancelled = rt.dispatch.abort;
-    let restoring = rt.dispatch.restoring;
+    let restoring = rt.dispatch.restoring.clone();
     if cancelled != 0 {
-        if restoring == 0 {
+        if restoring.is_empty() {
             return Err(CONFLICT);
         }
-        let owners = rt.now_owners();
-        verify(rt, g, &owners, physics, nodes)?;
-        let failed = rt.links.failed;
-        let pins = rt.dispatch.pins;
-        rt.links.goal = failed;
-        rt.dispatch.plan = failed;
-        rt.dispatch.next = owners.to_vec();
-        rt.dispatch.next_supported = rt.dispatch.supported;
-        rt.dispatch.goal_pins = pins;
-        rt.dispatch.plan_pins = pins;
-        rt.dispatch.status = cancelled;
-        rt.dispatch.last_code = cancelled;
-        rt.dispatch.moved = 0;
-        rt.dispatch.commit = 0;
-        rt.dispatch.effective = 0;
-        rt.dispatch.restoring = 0;
-        rt.dispatch.abort = 0;
-        rt.dispatch.last_affected = 0;
-        rt.dispatch.last_tick = 0;
+        verify(rt, g, &g.owners(&rt.dispatch.now), physics, nodes)?;
+        rt.links.goal.clone_from(&rt.links.failed);
+        let d = &mut rt.dispatch;
+        d.plan.clone_from(&rt.links.failed);
+        d.next.clone_from(&d.now);
+        d.next_supported.clone_from(&d.supported);
+        d.goal_pins.clone_from(&d.pins);
+        d.plan_pins.clone_from(&d.pins);
+        d.status = cancelled;
+        d.last_code = cancelled;
+        d.moved.clear();
+        d.commit = 0;
+        d.effective = 0;
+        d.restoring.clear();
+        d.abort = 0;
+        d.last_affected = 0;
+        d.last_tick = 0;
         return Ok(());
     }
-    let failed = Flags(rt.dispatch.plan);
-    let pins = rt.dispatch.plan_pins;
-    let next = g.solve(failed, pins)?;
-    if next.owners != rt.next_owners() || next.supported != rt.dispatch.next_supported {
+    let failed = rt.dispatch.plan.clone();
+    let pins = rt.dispatch.plan_pins.clone();
+    let next = g.solve(&failed, &pins)?;
+    if next.owners != g.owners(&rt.dispatch.next)
+        || next.supported != rt.dispatch.next_supported
+        || !next.cuts.is_empty()
+    {
         return Err(CONFLICT);
     }
     verify(rt, g, &next.owners, physics, nodes)?;
-    if restoring != 0 {
-        damage::finish_restore(rt, g, restoring, tick, physics, terrain)?;
+    if !restoring.is_empty() {
+        damage::finish_restore(rt, g, &restoring, tick, physics, terrain)?;
     }
-    announce(rt, g, tick, &next, failed, pins, physics);
-    rt.links.failed = failed.0;
-    rt.dispatch.now = next.owners.to_vec();
+    announce(rt, g, tick, &next, &failed, &pins, physics);
+    rt.links.failed = failed;
+    g.name(&next.owners, &mut rt.dispatch.now);
     rt.dispatch.load = next.count;
     rt.dispatch.supported = next.supported;
     rt.dispatch.pins = pins;
     rt.dispatch.topology = rt.dispatch.topology.wrapping_add(1);
-    rt.dispatch.restoring = 0;
+    rt.dispatch.restoring.clear();
     rt.dispatch.effective = 0;
     rt.dispatch.commit = 0;
     Ok(())
 }
 
 fn propose(rt: &mut CollectionRuntime, g: &Graph, tick: u32) -> Result<(), u32> {
-    let failed = Flags(rt.links.failed);
-    let goal = Flags(rt.links.goal);
-    let pins = rt.dispatch.goal_pins;
-    let changing = pins ^ rt.dispatch.pins;
-    let restore = rt.dispatch.restoring != 0;
-    let pending = failed.changed(goal).count() + changing.count_ones();
+    let restore = !rt.dispatch.restoring.is_empty();
+    let pending = rt.links.failed.difference_count(&rt.links.goal)
+        + rt.dispatch.goal_pins.difference_count(&rt.dispatch.pins);
     rt.dispatch.pending = pending;
     if pending == 0 && !restore {
         return Ok(());
     }
-    let step = if restore { goal } else { g.next(failed, goal) };
-    let next = g.solve(step, pins)?;
-    rt.dispatch.next = next.owners.to_vec();
-    rt.dispatch.next_supported = next.supported;
-    rt.dispatch.plan = step.0;
-    rt.dispatch.plan_pins = pins;
-    rt.dispatch.plan_pin_cause = rt.dispatch.pin_cause.clone();
-    rt.dispatch.effective = tick + 1;
+    let mut step = if restore {
+        rt.links.goal.clone()
+    } else {
+        g.next(&rt.links.failed, &rt.links.goal)
+    };
+    let next = g.solve(&step, &rt.dispatch.goal_pins)?;
+    if !next.cuts.is_empty() {
+        divide(rt, g, &next, &step, tick);
+        for k in &next.cuts {
+            step.mark(*k as usize, true);
+            rt.links.goal.mark(*k as usize, true);
+        }
+        rt.dispatch.pending += next.cuts.len() as u32;
+    }
+    let d = &mut rt.dispatch;
+    g.name(&next.owners, &mut d.next);
+    d.next_supported = next.supported;
+    d.plan = step;
+    d.plan_pins.clone_from(&d.goal_pins);
+    d.plan_pin_cause.clone_from(&d.pin_cause);
+    d.effective = tick + 1;
     Ok(())
+}
+
+/// Record why the bonds between the bodies of a divided group break: for the same cause as the
+/// first bond of this change, or else the first released anchor, that touched the group.
+fn divide(rt: &mut CollectionRuntime, g: &Graph, next: &Layout, step: &Flags, tick: u32) {
+    let mut cause = vec![0u32; g.n];
+    let mut note = |part: usize, from: u32| {
+        let group = next.group[part];
+        if group != NONE && cause[group as usize] == 0 {
+            cause[group as usize] = from;
+        }
+    };
+    for k in step
+        .changed(&rt.links.failed)
+        .iter()
+        .filter(|k| *k < g.b && step.has(*k))
+    {
+        g.edge[k]
+            .into_iter()
+            .flatten()
+            .for_each(|part| note(part as usize, rt.links.cause[k]));
+    }
+    for part in rt
+        .dispatch
+        .pins
+        .changed(&rt.dispatch.goal_pins)
+        .iter()
+        .take_while(|i| *i < g.n)
+    {
+        note(part, rt.dispatch.pin_cause[part]);
+    }
+    for k in next.cuts.iter().map(|k| *k as usize) {
+        let Some([part, _]) = g.edge[k] else { continue };
+        rt.links.at[k] = tick;
+        rt.links.input[k] = 0.0;
+        rt.links.weight[k] = 1.0;
+        rt.links.cause[k] = cause[next.group[part as usize] as usize];
+    }
 }
 
 /// Pre-physics step: validate/commit handoffs, apply queued impulses, tick scheduled fields,
@@ -304,33 +353,36 @@ pub fn before(
     nodes: &BTreeMap<String, NodeComponent>,
 ) -> Result<(), u32> {
     rt.normalize();
-    let g = Graph::from_runtime(rt);
+    let g = rt.graph();
+    let g = &*g;
     let waiting = rt.dispatch.effective;
     if rt.dispatch.state_tick == 0 {
-        g.validate()?;
-        let initial = g.solve(Flags(rt.links.failed), rt.dispatch.pins)?;
-        if initial.owners != rt.now_owners() || initial.supported != rt.dispatch.supported {
+        g.validate(&rt.links.threshold)?;
+        let initial = g.solve(&rt.links.failed, &rt.dispatch.pins)?;
+        if initial.owners != g.owners(&rt.dispatch.now)
+            || initial.supported != rt.dispatch.supported
+            || !initial.cuts.is_empty()
+        {
             return Err(CONFLICT);
         }
-        verify(rt, &g, &initial.owners, physics, nodes)?;
+        verify(rt, g, &initial.owners, physics, nodes)?;
         rt.dispatch.load = initial.count;
     }
     if waiting != 0 {
         if waiting != tick {
             return Err(STALE);
         }
-        accept(rt, &g, tick, physics, terrain, nodes)?;
-    } else if rt.dispatch.moved != 0 {
-        rt.dispatch.moved = 0;
+        accept(rt, g, tick, physics, terrain, nodes)?;
+    } else if !rt.dispatch.moved.is_empty() {
+        rt.dispatch.moved.clear();
     }
 
-    let impulse = rt.dispatch.impulse_part;
-    if impulse != 0 {
-        if !g.valid(impulse) || impulse.count_ones() != 1 {
+    if !rt.dispatch.impulse_part.is_empty() {
+        let target = &rt.dispatch.impulse_part;
+        if !g.valid(target) || target.count() != 1 {
             return Err(RANGE);
         }
-        let owners = rt.now_owners();
-        if let Some(ref actor) = owners[impulse.trailing_zeros() as usize] {
+        if let Some(actor) = target.first().and_then(|i| rt.dispatch.now[i].as_ref()) {
             let value = rt.dispatch.impulse;
             let point = rt.dispatch.impulse_point;
             physics
@@ -343,20 +395,20 @@ pub fn before(
                 )
                 .map_err(|_| RANGE)?;
         }
-        rt.dispatch.impulse_part = 0;
+        rt.dispatch.impulse_part.clear();
     }
 
     if let Some(ref parent) = rt.collection.support
         && !physics.pose(parent).is_some_and(|x| x.enabled)
     {
-        g.preflight(rt, Flags(rt.links.goal), 0, false)?;
-        rt.dispatch.goal_pins = 0;
+        g.preflight(rt, &rt.links.goal, &PartSet::sized(g.n), false)?;
+        rt.dispatch.goal_pins.clear();
     }
 
-    if rt.dispatch.restoring == 0 {
-        timeline::schedule(rt, &g, tick);
+    if rt.dispatch.restoring.is_empty() {
+        timeline::schedule(rt, g, tick);
     }
-    propose(rt, &g, tick)?;
+    propose(rt, g, tick)?;
     rt.dispatch.state_tick = tick;
     Ok(())
 }
@@ -367,80 +419,70 @@ pub fn after(
     rt: &mut CollectionRuntime,
     tick: u32,
     physics: &Physics,
+    contacts: &contact::Index<'_>,
     water_field: Option<&dyn WaterField>,
     couple_ocean: bool,
     min_impact_floor: f32,
 ) -> Result<(), u32> {
     rt.normalize();
-    let g = Graph::from_runtime(rt);
-    let owners = rt.now_owners();
-    let mut log = Observations::new(tick, g.n);
-    let mut landed = rt.dispatch.landed;
-    let mut asleep = rt.dispatch.sleep;
-    let mut submerged = rt.submerged;
+    let g = rt.graph();
+    let g = &*g;
+    let owners = g.owners(&rt.dispatch.now);
+    let mut log = Observations::new(tick, Size::of(&rt.collection));
     let mut count = 0u32;
     let mut dropped = 0u32;
-    let mut loads = contact::Impacts::new(rt, &g, min_impact_floor);
-    let mut seen = 0u32;
+    let mut loads = contact::Impacts::new(rt, g, min_impact_floor);
     let mut overflow = 0u32;
-    let all_events = physics.events();
-    let splash_enabled = couple_ocean
-        && water_field.is_some()
-        && rt.debris.as_ref().is_some_and(|d| d.splash);
+    let splash_enabled =
+        couple_ocean && water_field.is_some() && rt.debris.as_ref().is_some_and(|d| d.splash);
     let seconds = tick as f32 / world::HZ as f32;
-
-    let mut actor_contacts: Vec<(&ContactEvent, bool)> = Vec::with_capacity(contact::PAGE);
+    let any = |set: &PartSet, slot: u32| owners.parts(slot).any(|part| set.has(part));
+    let mark = |set: &mut PartSet, slot: u32, yes: bool| {
+        owners.parts(slot).for_each(|part| set.mark(part, yes));
+    };
 
     for i in 0..g.n {
-        if seen & (1u32 << i) != 0 {
+        let slot = owners.slot[i];
+        if slot == NONE {
+            return Err(MISSING);
+        }
+        if owners.first(slot) != Some(i) {
             continue;
         }
-        let Some(ref actor) = owners[i] else {
-            return Err(MISSING);
-        };
-        let members = same_owner_bits(&owners, actor);
-        seen |= members;
-
+        let actor = g.body(slot).ok_or(MISSING)?;
         let body = physics.body(actor).ok_or(MISSING)?;
         let pose = physics.pose(actor).ok_or(MISSING)?;
         if !pose.enabled {
             return Err(CONFLICT);
         }
         let dynamic = body.kind == BodyKind::Dynamic;
-        let sleeping = pose.sleeping;
-        let part_i = g.part_ids[i];
-        let mat_i = rt.collection.material.get(i).copied().unwrap_or(0);
         let base_event = Event {
-            part: part_i,
-            material: mat_i,
+            part: g.part_ids[i],
+            material: rt.collection.material.get(i).copied().unwrap_or(0),
             point: pose.translation,
             ..Default::default()
         };
 
-        if dynamic && sleeping != (asleep & members != 0) {
-            if sleeping {
-                asleep |= members;
+        if dynamic && pose.sleeping != any(&rt.dispatch.sleep, slot) {
+            mark(&mut rt.dispatch.sleep, slot, pose.sleeping);
+            let kind = if pose.sleeping {
+                events::SLEEP
             } else {
-                asleep &= !members;
-            }
-            log.push(
-                &mut rt.history,
-                Event {
-                    kind: if sleeping { events::SLEEP } else { events::WAKE },
-                    ..base_event
-                },
-            );
+                events::WAKE
+            };
+            log.push(&mut rt.history, Event { kind, ..base_event });
         }
 
         // Optional Ocean WaterField splash entry detection for dynamic fragments.
-        if dynamic && splash_enabled {
-            if let Some(wf) = water_field {
-                let pt = Vec3::from(pose.translation);
-                let in_water = wf
-                    .sample(pt, seconds)
-                    .is_some_and(|s| pt.y <= s.height);
-                if in_water && (submerged & members == 0) {
-                    submerged |= members;
+        if dynamic
+            && splash_enabled
+            && let Some(wf) = water_field
+        {
+            let pt = Vec3::from(pose.translation);
+            let in_water = wf.sample(pt, seconds).is_some_and(|s| pt.y <= s.height);
+            if in_water != any(&rt.submerged, slot) {
+                mark(&mut rt.submerged, slot, in_water);
+                if in_water {
                     log.push(
                         &mut rt.history,
                         Event {
@@ -448,58 +490,53 @@ pub fn after(
                             ..base_event
                         },
                     );
-                } else if !in_water && (submerged & members != 0) {
-                    submerged &= !members;
                 }
             }
         }
 
-        actor_contacts.clear();
+        let Some(rows) = contacts.of(actor) else {
+            continue;
+        };
+        let peer = |other: &str| g.slot(other).and_then(|slot| owners.first(slot));
         let mut total_for_actor = 0usize;
-        for c in all_events {
-            if c.a == *actor || c.b == *actor {
-                total_for_actor += 1;
-                if actor_contacts.len() < contact::PAGE {
-                    let other = if c.a == *actor { &c.b } else { &c.a };
-                    let sibling_ignore =
-                        !dynamic && contact::find_owner_part(&owners[..g.n], other).is_some();
-                    actor_contacts.push((c, sibling_ignore));
-                }
+        let mut actor_contacts = Vec::with_capacity(rank::KEEP);
+        for (event, other) in rows {
+            total_for_actor += 1;
+            if actor_contacts.len() < contact::PAGE {
+                let sibling = peer(other);
+                actor_contacts.push((event, other, sibling));
             }
         }
         if total_for_actor > contact::PAGE {
             overflow += 1;
         }
 
-        let (mut chosen, omitted) = contact::choose(&actor_contacts);
+        let (mut chosen, omitted) = contact::choose(
+            actor_contacts
+                .iter()
+                .map(|(event, _, sibling)| (*event, !dynamic && sibling.is_some())),
+        );
         dropped += omitted;
         while chosen != 0 {
-            let k = chosen.trailing_zeros() as usize;
+            let (contact_ev, other, sibling) = actor_contacts[chosen.trailing_zeros() as usize];
             chosen &= chosen - 1;
-            let (contact_ev, _) = actor_contacts[k];
-            let other = if contact_ev.a == *actor {
-                contact_ev.b.as_str()
-            } else {
-                contact_ev.a.as_str()
-            };
-            let sibling = contact::find_owner_part(&owners[..g.n], other);
             if !dynamic && sibling.is_some() {
                 continue;
             }
-            let first = sibling.is_none_or(|j| owners[j] == g.hold[j] || i < j);
+            let first = sibling.is_none_or(|j| owners.slot[j] == j as u32 || i < j);
             if first {
                 count += 1;
             }
             let begin = contact_ev.phase == ContactPhase::Begin && first;
             let landing = dynamic
-                && landed & members == 0
                 && contact_ev.normal[1].abs() >= 0.55
                 && contact_ev.point[1] <= pose.translation[1]
-                && contact_ev.impulse > 0.0;
+                && contact_ev.impulse > 0.0
+                && !any(&rt.dispatch.landed, slot);
             if !begin && !landing {
                 continue;
             }
-            let member = loads.member(rt, &owners, members, contact_ev.point, physics);
+            let member = loads.member(rt, g, &owners, slot, contact_ev.point, physics);
             let hit = Event {
                 point: contact_ev.point,
                 input: contact_ev.impulse,
@@ -516,12 +553,14 @@ pub fn after(
                         ..hit
                     },
                 );
+                let other = sibling
+                    .map(|j| owners.slot[j])
+                    .filter(|other| *other != slot);
                 loads.add(
                     rt,
-                    &g,
+                    g,
                     &owners,
-                    i,
-                    sibling,
+                    [Some(slot), other],
                     contact_ev.point,
                     contact_ev.impulse,
                     physics,
@@ -535,19 +574,16 @@ pub fn after(
                         ..hit
                     },
                 );
-                landed |= members;
+                mark(&mut rt.dispatch.landed, slot, true);
             }
         }
     }
 
-    loads.finish(rt, &g, tick);
+    loads.finish(rt, g, tick);
     let appended = log.finish(&mut rt.history, &mut rt.contact_tail);
     rt.dispatch.contact_count = count;
     rt.dispatch.truncated = dropped;
     rt.dispatch.extra_contacts = appended;
     rt.dispatch.overflow_bodies = overflow;
-    rt.dispatch.landed = landed;
-    rt.dispatch.sleep = asleep;
-    rt.submerged = submerged;
     Ok(())
 }

@@ -47,6 +47,8 @@ fn source(args: &Value, files: &Files) -> Result<Value> {
             "free",
             "support",
             "poolLimit",
+            "clusters",
+            "split",
             "active",
             "rate",
             "impulseScale",
@@ -145,6 +147,8 @@ fn author_assembly(doc: &Value, pieces: &[Cell], joins: &[Value]) -> Result<reci
         "free",
         "support",
         "poolLimit",
+        "clusters",
+        "split",
         "active",
         "rate",
         "rest",
@@ -331,13 +335,15 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
         }
         parts.insert(cell.name.clone(), refs);
     }
+    let most = (cells.len() * 3).max(96);
     require(
-        models.as_object().unwrap().len() <= 96,
-        "Use at most 96 distinct piece surfaces",
+        models.as_object().unwrap().len() <= most,
+        &format!("Use at most {most} distinct piece surfaces"),
     )?;
+    let most = (cells.len() * 128).max(4096);
     require(
-        triangles <= 4096,
-        "Generated mesh exceeds 4,096 triangles. Reduce cuts or simplify the input",
+        triangles <= most,
+        &format!("Generated mesh exceeds {most} triangles. Reduce cuts or simplify the input"),
     )?;
     if let Some(slots) = doc.get("surfaces") {
         for key in slots
@@ -380,7 +386,7 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
     }
     let data = json!({"version":1,"source":source,"models":models,"rights":grants,"pieces":parts});
     require(
-        bytes(&data).len() <= 4 * 1024 * 1024,
+        bytes(&data).len() <= (cells.len() * 128 * 1024).max(4 * 1024 * 1024),
         "Split the solid into smaller source regions",
     )?;
     let key = digest(&data);

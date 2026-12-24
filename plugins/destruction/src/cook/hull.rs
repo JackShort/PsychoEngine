@@ -3,7 +3,7 @@
 //! fit or request a different set of prospective owners.
 use super::*;
 use geometry::{cross, dot, inverse, sub, turn};
-use recipe::{Part, bit};
+use recipe::Part;
 use solid::{basis, bounds, norm};
 
 #[derive(Clone, Copy)]
@@ -165,12 +165,15 @@ impl Hull {
     }
 }
 
-pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
-    let members = parts
+pub fn exact(parts: &[Part], mask: &PartSet) -> Result<Hull> {
+    let members = mask
         .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & bit(*i) != 0)
-        .map(|(_, p)| p.solid.as_ref().ok_or_else(|| "No solid".to_string()))
+        .map(|i| {
+            parts[i]
+                .solid
+                .as_ref()
+                .ok_or_else(|| "No solid".to_string())
+        })
         .collect::<Result<Vec<_>>>()?;
     require(!members.is_empty(), "Empty convex set")?;
     let all = || members.iter().flat_map(|s| s.vertices.iter().copied());
@@ -199,10 +202,7 @@ pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
     require(known.len() <= 124, "More than 124 support faces")?;
     let mut mass = 0.;
     let mut pivot = ZERO;
-    for (i, p) in parts.iter().enumerate() {
-        if mask & bit(i) == 0 {
-            continue;
-        }
+    for p in mask.iter().map(|i| &parts[i]) {
         mass += p.mass;
         pivot = geometry::add(pivot, geometry::scale(p.centre, p.mass));
     }
@@ -282,7 +282,7 @@ pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
 
 pub struct Plan {
     policy: String,
-    candidates: BTreeMap<u32, Result<compound::Candidate>>,
+    candidates: BTreeMap<PartSet, Result<compound::Candidate>>,
 }
 impl Plan {
     pub fn new(a: &recipe::Assembly, l: &graph::Layout, policy: &str) -> Result<Self> {
@@ -290,6 +290,7 @@ impl Plan {
             matches!(policy, "innerBox" | "convex" | "auto" | "compound"),
             "Unknown collision policy",
         )?;
+        let n = a.parts.len();
         let mut candidates = BTreeMap::new();
         let leaves = if policy == "compound" {
             Some(compound::leaves(&a.parts)?)
@@ -300,17 +301,20 @@ impl Plan {
         for mask in l
             .slots
             .iter()
-            .copied()
-            .chain((0..a.parts.len()).filter(|_| !a.free).map(bit))
+            .cloned()
+            .chain((0..n).filter(|_| !a.free).map(|i| PartSet::one(n, i)))
         {
-            let entry = candidates.entry(mask).or_insert_with(|| match &leaves {
-                Some(parts) => compound::combine(&a.parts, parts, mask),
-                None => exact(&a.parts, mask).map(compound::Candidate::one),
-            });
+            let entry = candidates
+                .entry(mask.clone())
+                .or_insert_with(|| match &leaves {
+                    Some(parts) => compound::combine(&a.parts, parts, &mask),
+                    None => exact(&a.parts, &mask).map(compound::Candidate::one),
+                });
             if matches!(policy, "convex" | "compound") {
                 if let Err(error) = entry {
                     return Err(format!(
-                        "Owner mask {mask} needs a different collider. {error}"
+                        "Owner mask {} needs a different collider. {error}",
+                        mask.to_json()
                     ));
                 }
             }
@@ -320,11 +324,11 @@ impl Plan {
             policy: policy.to_string(),
         })
     }
-    pub fn selected(&self, mask: u32) -> Option<&compound::Candidate> {
+    pub fn selected(&self, mask: &PartSet) -> Option<&compound::Candidate> {
         if self.policy == "innerBox" {
             None
         } else {
-            self.candidates.get(&mask)?.as_ref().ok()
+            self.candidates.get(mask)?.as_ref().ok()
         }
     }
     pub fn summarize(&self, out: &mut package::Outcome) -> Result<Value> {
@@ -338,7 +342,7 @@ impl Plan {
             .unwrap()
             .clone()
         {
-            let mask = control["members"].as_u64().unwrap() as u32;
+            let mask = PartSet::from_json(&control["members"]).unwrap();
             let candidate = self
                 .candidates
                 .get(&mask)
