@@ -220,6 +220,7 @@ impl Diegetic {
 
 /// Active diegetic 3D headset panel (planar or curved cylindrical multi-strip).
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct DiegeticSurface {
     pub spec: Diegetic,
     pub size: Vec2,
@@ -341,6 +342,7 @@ struct SurfaceSpec {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Panel {
     pub id: String,
     pub index: usize,

@@ -159,9 +159,11 @@ pub mod compiler {
         let sheet = css::Sheet::parse(&css)?;
         let src = jsx::transform(&jsx)?;
         let mut program = world::Program::default();
-        program.push_str(concat!(include_str!("ui.psy"), "\n"));
+        const PRELUDE: &str = concat!(include_str!("ui.psy"), "\n");
+        program.push_str(PRELUDE);
         program.append(src);
-        program.push_str("\nreturn {step:__frame}");
+        let held = world::holdings(world::Source::text(&program), PRELUDE.len());
+        program.push_str(&format!("\n{}\nreturn {{step:__frame}}", held.unwrap_or_default()));
         let code = world::cook_rules(&program).map_err(|e| match e.strip_prefix(jsx::FILE) {
             Some(_) => e,
             None => format!("{} {e}", jsx::FILE),
@@ -296,6 +298,14 @@ pub mod compiler {
             .frame(&json!({"state":p.config.initial,"local":{},"events":[]}))
             .unwrap();
         assert_eq!(out["tree"][0]["children"][0]["text"], "Buy 24");
+        // One whose code runs handlers and view in one go, as an older one does, still works.
+        let code = world::cook_rules("return {step(u){for(const e of u.events)u.state.n+=e;return {tree:[{tag:'text',props:{},children:[],text:'n '+u.state.n}],state:u.state,local:{},commands:[],windows:{}}}}").unwrap();
+        let ui = |events: Value| json!({"state":{"n":1},"local":{},"events":events}).as_object().unwrap().clone();
+        let mut rules = world::Rules::new(&code).unwrap();
+        for (events, n, settled) in [(json!([]), 1, true), (json!([2]), 3, false)] {
+            let (reply, _) = rules.show(ui(events), Some(Default::default()), &[], true, 1_000_000).unwrap();
+            assert_eq!((reply.tree.unwrap()[0].text.as_str(), &reply.state["n"], reply.settled), (&*format!("n {n}"), &json!(n), settled));
+        }
     }
     #[test]
     fn forbidden_words_are_free_in_interface_text() {

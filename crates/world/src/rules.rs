@@ -6,8 +6,14 @@ mod program;
 pub use program::{Program,Source};
 #[cfg(any(feature="compiler",test))]
 pub(crate) use names::with_stack;
+#[cfg(any(feature="compiler",test))]
+pub use names::holdings;
 mod timing;
+mod pieces;
 mod reply;
+mod view;
+pub use pieces::Piece;
+pub use view::ViewReply;
 pub use timing::ScriptTiming;
 pub(crate) mod values;
 pub use values::FrameActors;
@@ -40,7 +46,7 @@ pub(crate) const LOADING_STEPS:u32=300_000;
 pub const MAX_USER_GAMEPLAY_BYTES:usize=4*1024*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=4*1024*1024+32*1024;
 fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
-fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineUiRead",ui_read_host()),("__engineUiWrite",ui_write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
+fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineUiRead",view::read_host()),("__engineUiWrite",view::write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
 #[cfg(any(feature="compiler",test))]
 pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
@@ -333,6 +339,37 @@ mod tests{
    assert!(e.contains("tick 1 stopped")&&e.contains("nested deeper than 100 levels at "),"{e}");
   }
  }
+ #[test] fn a_tree_read_against_the_last_one_is_the_tree(){
+  use serde_json::json;
+  let code=cook_rules("return {step(u){return {tree:u.tree.map(f=>typeof f==='string'?[undefined,()=>1,NaN,{tag:'text',props:{at:Infinity}},{tag:'text',children:[[()=>1]]}][+f]:f),state:{},local:{},commands:[],windows:{}}}}").unwrap();
+  let mut rules=Rules::new(&code).unwrap();
+  let element=|n:f64,text:&str|json!({"tag":"button","props":{"id":"a","n":n,"list":[1,2.5,[true,null]],"10":1,"2":{"x":n}},"text":text,"source":"f:1:2",
+   "children":[{"tag":"text","props":{},"text":"in","children":[]},{"tag":"panel","props":{"n":n},"children":[{"tag":"text","props":{},"text":text,"runs":["a",{"tag":"span","text":text}],"children":[]}]}]});
+  let trees=[
+   json!([element(1.,"one")]),json!([element(1.,"one")]),json!([element(0.1234567891234,"one")]),json!([element(0.1234567891234,"two")]),
+   json!([element(-0.,"two")]),json!([element(3.,"two"),null,false]),json!([null,element(3.,"two")]),json!([7,[1],{"tag":"text","extra":1}]),
+   json!([{"tag":"text"},{"props":{}},{"tag":3,"text":4,"source":5,"children":{"a":1}},{}]),json!([{"tag":"text","props":null,"runs":null,"text":null}]),
+   json!([{"tag":"text","props":{"a":1,"b":2}}]),json!([{"tag":"text","props":{"b":2,"a":1}}]),json!([{"tag":"text","props":{"b":2}}]),json!([]),
+  ];
+  let mut last:Vec<std::rc::Rc<Piece>>=vec![];
+  for (i,tree) in trees.iter().enumerate(){
+   let ui=json!({"tree":tree}).as_object().unwrap().clone();
+   let whole=rules.frame(&json!(ui)).unwrap();
+   let (reply,_)=rules.show(ui,None,&last,false,1_000_000).unwrap();
+   let now=reply.tree.unwrap();
+   assert_eq!(now,whole["tree"].as_array().unwrap().iter().map(|v|std::rc::Rc::new(Piece::of(v))).collect::<Vec<_>>(),"{tree}");
+   if i==1{assert!(std::rc::Rc::ptr_eq(&now[0],&last[0]))}
+   // Another number leaves the child without one as it is.
+   if i==2{assert!(!std::rc::Rc::ptr_eq(&now[0],&last[0])&&std::rc::Rc::ptr_eq(&now[0].children[0],&last[0].children[0]))}
+   last=now;
+  }
+  // What is no value stops both with the same words.
+  for i in 0..5{
+   let ui=json!({"tree":[i.to_string()]}).as_object().unwrap().clone();
+   let errors=[Rules::new(&code).unwrap().frame(&json!(ui)).unwrap_err(),Rules::new(&code).unwrap().show(ui,None,&last,false,1_000_000).unwrap_err()];
+   assert_eq!(errors[0],errors[1]);
+  }
+ }
  #[test] fn roundtrip_arrays_and_validate_detached_records(){
   let code=cook_rules("return {step(f){return f.payload}}").unwrap();
   let mut rules=Rules::new(&code).unwrap();
@@ -365,8 +402,7 @@ fn whole<'a>(c:&mut HostCtx<'a>,v:Val<'a>)->Result<serde_json::Value>{
 /// Bound both the result size and nesting depth. Quantization strips the
 /// last platform-dependent digits of script trigonometric functions.
 pub(crate) fn detached<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str)->Result<serde_json::Value>{
-    let mut state=Detach{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64)};
-    state.value(c,v,depth,None)
+    Detach::new(allowance,limit).value(c,v,depth,None)
 }
 
 enum PathSeg<'a>{
@@ -433,7 +469,10 @@ struct Detach<'a,'b>{
     preserve_f32:bool,
     scratch:Vec<(String,Val<'a>)>,
 }
-impl<'a> Detach<'a,'_>{
+impl<'a,'b> Detach<'a,'b>{
+    fn new(allowance:&'b mut usize,limit:&'b str)->Self{
+        Self{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64)}
+    }
     fn charge(&mut self,size:usize,path:Option<&PathNode<'_>>)->Result<()>{
         *self.allowance=self.allowance.checked_sub(size).ok_or_else(||at_path(self.limit,path))?;
         Ok(())
@@ -560,135 +599,4 @@ impl Rules{
         self.places=made.map_or(usize::MAX,|n|n as usize);
         Ok(())
     }
-    /// Evaluate a UI frame whose `game` record has lazy, read-tracked top-level
-    /// properties. Only keys actually read by the interface script are marshaled
-    /// into the VM, and the exact set of accessed keys is returned alongside
-    /// the untouched `game` map so callers can safely skip unchanged frames.
-    pub fn eval_tracked_ui_frame(
-        &mut self,
-        game:serde_json::Map<String,serde_json::Value>,
-        rest:&serde_json::Value,
-        budget:u32,
-    )->Result<(serde_json::Value,serde_json::Map<String,serde_json::Value>,std::collections::BTreeSet<String>)>{
-        let keys:Vec<String>=game.keys().cloned().collect();
-        let mut guard=UiScopeGuard::enter(game)?;
-        let mut l=limits();l.max_steps=Some(budget as u64);
-        let answer=self.enter(&l,|c,entry|->Result<_>{
-            let f=c.get_root(entry).ok_or("missing gameplay module")?;
-            let arg=component(c,rest,0)?;
-            let game_obj=build_tracked_game(c,&keys)?;
-            set(c,arg,"game",game_obj)?;
-            let reply=c.call(f,Val::undefined(),&[arg,Val::bool(true)]).map_err(|e|c.format_val(e))?;
-            let mut result_cap=usize::MAX;
-            detached(c,reply,&mut result_cap,0,"gameplay result overflow")
-        });
-        let (fields,read_keys)=guard.finish();
-        let value=answer?;
-        self.invocations+=1;self.evaluated+=1;
-        Ok((value,fields,read_keys))
-    }
-}
-
-struct UiScope{
-    fields:serde_json::Map<String,serde_json::Value>,
-    read_keys:std::collections::BTreeSet<String>,
-}
-std::thread_local!{
-    static UI_SCOPE:std::cell::RefCell<Option<UiScope>>=const{std::cell::RefCell::new(None)};
-}
-struct UiScopeGuard{active:bool}
-impl UiScopeGuard{
-    fn enter(fields:serde_json::Map<String,serde_json::Value>)->Result<Self>{
-        UI_SCOPE.with(|cell|{
-            let mut slot=cell.borrow_mut();
-            if slot.is_some(){return Err("nested UI VM evaluation".into())}
-            *slot=Some(UiScope{fields,read_keys:Default::default()});
-            Ok(Self{active:true})
-        })
-    }
-    fn finish(&mut self)->(serde_json::Map<String,serde_json::Value>,std::collections::BTreeSet<String>){
-        self.active=false;
-        UI_SCOPE.with(|cell|{
-            cell.borrow_mut().take().map(|s|(s.fields,s.read_keys)).unwrap_or_default()
-        })
-    }
-}
-impl Drop for UiScopeGuard{
-    fn drop(&mut self){
-        if self.active{
-            UI_SCOPE.with(|cell|{let _=cell.borrow_mut().take();});
-        }
-    }
-}
-fn define_data_prop<'a>(c:&mut HostCtx<'a>,obj:Val<'a>,key:Val<'a>,val:Val<'a>)->std::result::Result<(),Val<'a>>{
-    let obj_ctor=c.get_global("Object")?;
-    let def_prop=c.get(obj_ctor,"defineProperty")?;
-    let desc=c.object_with_capacity(4);
-    c.set(desc,"value",val)?;
-    c.set(desc,"enumerable",Val::bool(true))?;
-    c.set(desc,"writable",Val::bool(true))?;
-    c.set(desc,"configurable",Val::bool(true))?;
-    c.call(def_prop,obj_ctor,&[obj,key,desc])?;
-    Ok(())
-}
-fn build_tracked_game<'a>(c:&mut HostCtx<'a>,keys:&[String])->Result<Val<'a>>{
-    let game_obj=c.object_with_capacity(keys.len());
-    let obj_ctor=c.get_global("Object").map_err(|e|c.format_val(e))?;
-    let def_prop=c.get(obj_ctor,"defineProperty").map_err(|e|c.format_val(e))?;
-    let reader=c.get_global("__engineUiRead").map_err(|e|c.format_val(e))?;
-    let writer=c.get_global("__engineUiWrite").map_err(|e|c.format_val(e))?;
-    let bind_fn=c.get(reader,"bind").map_err(|e|c.format_val(e))?;
-    for k in keys{
-        let key_val=c.string(k);
-        let getter=c.call(bind_fn,reader,&[game_obj,key_val]).map_err(|e|c.format_val(e))?;
-        let setter=c.call(bind_fn,writer,&[game_obj,key_val]).map_err(|e|c.format_val(e))?;
-        let desc=c.object_with_capacity(4);
-        set(c,desc,"enumerable",Val::bool(true))?;
-        set(c,desc,"configurable",Val::bool(true))?;
-        set(c,desc,"get",getter)?;
-        set(c,desc,"set",setter)?;
-        c.call(def_prop,obj_ctor,&[game_obj,key_val,desc]).map_err(|e|c.format_val(e))?;
-    }
-    Ok(game_obj)
-}
-fn ui_read_host()->psychoscript::HostFunction{
-    psychoscript::HostFunction::direct(|cx,args|{
-        let key_val=args.get(0);
-        let Some(key)=cx.text(key_val).map(|s|s.into_owned())else{return Ok(Val::undefined())};
-        let value=UI_SCOPE.with(|cell|->Result<Option<Val<'_>>>{
-            let mut slot=cell.borrow_mut();
-            let Some(scope)=slot.as_mut()else{return Ok(None)};
-            scope.read_keys.insert(key.clone());
-            match scope.fields.get(&key){
-                Some(v)=>Ok(Some(component(cx,v,0)?)),
-                None=>Ok(Some(Val::undefined())),
-            }
-        }).map_err(|e|cx.error(&e))?;
-        let Some(js_val)=value else{return Ok(Val::undefined())};
-        let this_obj=args.this();
-        if cx.object_id(this_obj).is_some(){
-            define_data_prop(cx,this_obj,key_val,js_val)?;
-        }
-        Ok(js_val)
-    })
-}
-fn ui_write_host()->psychoscript::HostFunction{
-    psychoscript::HostFunction::direct(|cx,args|{
-        let key_val=args.get(0);
-        let new_val=args.get(1);
-        let Some(key)=cx.text(key_val).map(|s|s.into_owned())else{return Ok(Val::undefined())};
-        let active=UI_SCOPE.with(|cell|{
-            let mut slot=cell.borrow_mut();
-            let Some(scope)=slot.as_mut()else{return false};
-            scope.read_keys.insert(key);
-            true
-        });
-        if active{
-            let this_obj=args.this();
-            if cx.object_id(this_obj).is_some(){
-                define_data_prop(cx,this_obj,key_val,new_val)?;
-            }
-        }
-        Ok(Val::undefined())
-    })
 }

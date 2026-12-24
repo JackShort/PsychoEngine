@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use glam::Vec2;
+use world::Piece;
 
 const MAX_TABS: usize = 512;
 
@@ -21,16 +22,16 @@ pub(crate) struct TabList {
     pub selected: Option<usize>,
 }
 impl TabList {
-    pub fn read(element: &Value, strings: &Fields) -> Result<Self> {
-        fn collect(element: &Value, strings: &Fields, out: &mut Vec<Entry>) {
-            for child in element["children"].as_array().into_iter().flatten() {
-                if child["tag"] == "tab" {
+    pub fn read(element: &Piece, strings: &Fields) -> Result<Self> {
+        fn collect(element: &Piece, strings: &Fields, out: &mut Vec<Entry>) {
+            for child in &element.children {
+                if child.tag.as_deref() == Some("tab") {
                     let label = crate::choice::caption(child, strings);
                     out.push(Entry {
-                        value: child["props"].get("value").cloned().unwrap_or(json!(label)),
+                        value: child.props.get("value").cloned().unwrap_or(json!(label)),
                         label,
                     });
-                } else if child["tag"] != "tabs" {
+                } else if child.tag.as_deref() != Some("tabs") {
                     collect(child, strings, out)
                 }
             }
@@ -40,7 +41,8 @@ impl TabList {
         if entries.len() > MAX_TABS {
             return Err(format!("tabs holds at most {MAX_TABS} tabs"));
         }
-        let selected = element["props"]
+        let selected = element
+            .props
             .get("value")
             .and_then(|v| entries.iter().position(|e| &e.value == v));
         Ok(Self { entries, selected })

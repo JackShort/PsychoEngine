@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::rc::Rc;
 pub type Result<T> = std::result::Result<T, String>;
 pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
@@ -104,7 +105,6 @@ pub mod text;
 pub mod tree;
 mod widgets;
 mod window;
-use world::OrderPolicy;
 #[derive(Clone, PartialEq)]
 struct VmInputKey {
     scroll: Map<String, f32>,
@@ -124,6 +124,18 @@ impl VmInputKey {
             over: input.over.clone(),
             pointer: input.pointer,
         }
+    }
+    /// Whether the view would read the same, by what it read of its record.
+    fn reads_like(&self, last: &Self, read: &Set<String>) -> bool {
+        read.iter().all(|key| match key.as_str() {
+            "scroll" => self.scroll == last.scroll,
+            "focus" => self.focus == last.focus,
+            "hover" => self.hover == last.hover,
+            "drag" => self.drag == last.drag,
+            "over" => self.over == last.over,
+            "pointer" => self.pointer == last.pointer,
+            _ => true,
+        })
     }
 }
 #[derive(Clone, PartialEq)]
@@ -170,7 +182,7 @@ pub struct Surface {
     state: Value,
     local: Value,
     windows: Value,
-    root: Value,
+    root: Vec<Rc<world::Piece>>,
     model: Value,
     view: Viewport,
     requested_view: Viewport,
@@ -184,14 +196,20 @@ pub struct Surface {
     needs_view: bool,
     view_cache_valid: bool,
     last_model_keys: Set<String>,
+    /// What it read of `game`, and of its own record.
     last_read_keys: Set<String>,
+    last_ui_reads: Set<String>,
     last_vm_input: Option<VmInputKey>,
     last_resolve_input: Option<ResolveInputKey>,
     last_matrix: Option<[f32; 16]>,
     diegetic: Option<Diegetic>,
     last_diegetic: Option<Diegetic>,
     last_ms: f32,
-    strings: Fields,
+    /// The strings of a locale, and which.
+    strings: Rc<Fields>,
+    locale: Option<String>,
+    /// How many of the last elements of `root` are overlays.
+    shown_overlays: usize,
 }
 impl Surface {
     pub fn load(bytes: &[u8]) -> Result<Self> {
@@ -206,7 +224,7 @@ impl Surface {
             state,
             local: json!({}),
             windows: json!({}),
-            root: json!([]),
+            root: vec![],
             model: Value::Null,
             view: Viewport::default(),
             requested_view: Viewport::default(),
@@ -220,13 +238,16 @@ impl Surface {
             view_cache_valid: false,
             last_model_keys: Set::new(),
             last_read_keys: Set::new(),
+            last_ui_reads: Set::new(),
             last_vm_input: None,
             last_resolve_input: None,
             last_matrix: None,
             diegetic: None,
             last_diegetic: None,
             last_ms: 0.,
-            strings: Fields::new(),
+            strings: Default::default(),
+            locale: None,
+            shown_overlays: 0,
         })
     }
     pub fn revision(&self) -> u32 {
@@ -499,27 +520,26 @@ impl Surface {
         }
         Ok(view)
     }
+    fn reads_input_like(&self, now: &VmInputKey) -> bool {
+        self.last_vm_input.as_ref().is_some_and(|last| now.reads_like(last, &self.last_ui_reads))
+    }
+    /// Whether all that the last view read of `game` is still the same.
+    fn reads_game_like(&self, game: &serde_json::Map<String, Value>) -> bool {
+        game.len() == self.last_model_keys.len()
+            && game.keys().all(|k| self.last_model_keys.contains(k))
+            && self.last_read_keys.iter().all(|k| game.get(k) == self.model.get(k))
+    }
     fn can_skip_vm_model(&self, model: &Value, view: &Viewport, vm_input: &VmInputKey) -> bool {
         if !self.view_cache_valid
             || self.needs_view
             || !self.router.events.is_empty()
             || view != &self.view
             || view != &self.tree.viewport
-            || self.last_vm_input.as_ref() != Some(vm_input)
+            || !self.reads_input_like(vm_input)
         {
             return false;
         }
-        let Some(obj) = model.as_object() else {
-            return false;
-        };
-        if obj.len() != self.last_model_keys.len()
-            || !obj.keys().all(|k| self.last_model_keys.contains(k))
-        {
-            return false;
-        }
-        self.last_read_keys
-            .iter()
-            .all(|k| obj.get(k) == self.model.get(k))
+        model.as_object().is_some_and(|game| self.reads_game_like(game))
     }
     fn can_skip_vm_world(
         &self,
@@ -533,7 +553,7 @@ impl Surface {
             || !self.router.events.is_empty()
             || view != &self.view
             || view != &self.tree.viewport
-            || self.last_vm_input.as_ref() != Some(vm_input)
+            || !self.reads_input_like(vm_input)
         {
             return false;
         }
@@ -638,6 +658,39 @@ impl Surface {
         self.last_diegetic = self.diegetic.clone();
         Ok(())
     }
+    /// What handlers and the view are given, but for `game`.
+    fn view_input(&self, strings: &Fields, view: &Viewport) -> serde_json::Map<String, Value> {
+        let input = &self.router.input;
+        let Value::Object(ui) = json!({"state":self.state,"local":self.local,"events":self.router.events,
+            "scroll":input.scroll,"focus":input.focus,"hover":input.hover,
+            "drag":input.drag,"over":input.over,"pointer":input.pointer,
+            "strings":strings,"viewport":view,"rtl":view.rtl(),"reducedMotion":view.reduced_motion})
+        else {
+            unreachable!()
+        };
+        ui
+    }
+    /// Run handlers and view with nothing known from before, and compare.
+    #[cfg(test)]
+    fn compare_with_a_full_run(
+        &mut self,
+        reply: &world::ViewReply,
+        ui: serde_json::Map<String, Value>,
+        game: Option<serde_json::Map<String, Value>>,
+    ) {
+        let counts = (self.vm.invocations, self.vm.evaluated);
+        let (full, _) = self.vm.show(ui, game, &[], false, UI_VM_STEP_LIMIT).unwrap();
+        (self.vm.invocations, self.vm.evaluated) = counts;
+        let own = &self.root[..self.root.len() - self.shown_overlays];
+        assert_eq!(reply.commands, full.commands);
+        if let Some(tree) = &reply.tree {
+            assert_eq!(tree, full.tree.as_ref().unwrap());
+            assert_eq!([&reply.state, &reply.local, &reply.windows], [&full.state, &full.local, &full.windows]);
+        } else {
+            assert_eq!(own, full.tree.unwrap());
+            assert_eq!([&self.state, &self.local, &self.windows], [&full.state, &full.local, &full.windows]);
+        }
+    }
     fn eval_and_commit(
         &mut self,
         model_val: Value,
@@ -647,41 +700,60 @@ impl Surface {
     ) -> Result<()> {
         let vm_input = VmInputKey::of(&self.router.input);
         let config = &self.package.config;
-        let mut strings = config.strings.get("en").cloned().unwrap_or_default();
-        if let Some(regional) = config
-            .strings
-            .get(view.locale.split('-').next().unwrap_or(""))
-        {
-            strings.extend(regional.clone())
-        }
-        if let Some(local) = config.strings.get(&view.locale) {
-            strings.extend(local.clone())
-        }
-        let had_events = !self.router.events.is_empty();
-        let rest = json!({"state":self.state,"local":self.local,"events":self.router.events,
-            "scroll":self.router.input.scroll,"focus":self.router.input.focus,"hover":self.router.input.hover,
-            "drag":self.router.input.drag,"over":self.router.input.over,"pointer":self.router.input.pointer,
-            "strings":strings,"viewport":view,"rtl":view.rtl(),"reducedMotion":view.reduced_motion});
-        let (mut result, model_out, read_keys) = match model_val {
-            Value::Object(map) => {
-                let (res, map, keys) =
-                    self.vm.eval_tracked_ui_frame(map, &rest, UI_VM_STEP_LIMIT)?;
-                (res, Value::Object(map), Some(keys))
+        let strings = if self.locale.as_ref() == Some(&view.locale) {
+            self.strings.clone()
+        } else {
+            let mut strings = config.strings.get("en").cloned().unwrap_or_default();
+            if let Some(regional) = config
+                .strings
+                .get(view.locale.split('-').next().unwrap_or(""))
+            {
+                strings.extend(regional.clone())
             }
+            if let Some(local) = config.strings.get(&view.locale) {
+                strings.extend(local.clone())
+            }
+            Rc::new(strings)
+        };
+        let had_events = !self.router.events.is_empty();
+        let mut ui = self.view_input(&strings, &view);
+        let mut plain = Value::Null;
+        let game = match model_val {
+            Value::Object(map) => Some(map),
             other => {
-                let mut frame = rest;
-                frame["game"] = other.clone();
-                let res = self.vm.bounded(&frame, UI_VM_STEP_LIMIT)?;
-                (res, other, None)
+                ui.insert("game".into(), other.clone());
+                plain = other;
+                None
             }
         };
-        window::validate(&result["windows"])?;
-        if !result["state"].is_object() || !result["local"].is_object() {
-            return Err("UI state must be a record".into());
+        // The view would return the same again, unless a handler changes something.
+        let known = self.view_cache_valid
+            && view == self.view
+            && Rc::ptr_eq(&strings, &self.strings)
+            && !self.last_ui_reads.contains("events")
+            && self.reads_input_like(&vm_input)
+            && game.as_ref().is_some_and(|game| self.reads_game_like(game));
+        #[cfg(test)]
+        let anew = (ui.clone(), game.clone());
+        let own = &self.root[..self.root.len() - self.shown_overlays];
+        let (reply, game) = if known && !had_events {
+            (world::ViewReply { commands: json!([]), settled: true, ..Default::default() }, game)
+        } else {
+            self.vm.show(ui, game, own, known, UI_VM_STEP_LIMIT)?
+        };
+        #[cfg(test)]
+        self.compare_with_a_full_run(&reply, anew.0, anew.1);
+        let tracked = game.is_some();
+        let model_out = game.map_or(plain, Value::Object);
+        let shown = reply.tree.is_some();
+        if shown {
+            window::validate(&reply.windows)?;
+            if !reply.state.is_object() || !reply.local.is_object() {
+                return Err("UI state must be a record".into());
+            }
         }
-        let commands = match result["commands"].take() {
-            Value::Array(v) => v,
-            _ => return Err("expected a command array".into()),
+        let Value::Array(commands) = reply.commands else {
+            return Err("expected a command array".into());
         };
         if commands.len() + self.commands.len() > MAX_COMMANDS {
             return Err("too many UI actions".into());
@@ -719,20 +791,20 @@ impl Surface {
                 _ => return Err("invalid interface command".into()),
             }
         }
-        let mut root = result["tree"].take();
-        root.as_array_mut()
-            .ok_or("expected JSX tree")?
-            .extend(self.overlays.clone());
-        let new_state = result["state"].take();
-        let new_local = result["local"].take();
-        let new_windows = result["windows"].take();
-        let state_mutated = new_state != self.state || new_local != self.local;
+        let own = &self.root[..self.root.len() - self.shown_overlays];
+        let mut root = reply.tree.unwrap_or_else(|| own.to_vec());
+        for overlay in &self.overlays {
+            let old = self.root.get(root.len());
+            root.push(world::Piece::of(overlay).kept(old));
+        }
+        let state_mutated = shown && (reply.state != self.state || reply.local != self.local);
         let resolve_input = ResolveInputKey::of(&self.router.input);
         let need_resolve = self.tree.version == 0
-            || root != self.root
+            || root.len() != self.root.len()
+            || root.iter().zip(&self.root).any(|(a, b)| !Rc::ptr_eq(a, b))
             || view != self.view
             || view != self.tree.viewport
-            || strings != self.strings
+            || !Rc::ptr_eq(&strings, &self.strings)
             || self.diegetic != self.last_diegetic
             || self.last_resolve_input.as_ref() != Some(&resolve_input)
             || (self.last_ms != time && self.tree.has_active_motion(time))
@@ -751,33 +823,25 @@ impl Surface {
             )?;
             self.last_resolve_input = Some(resolve_input);
         }
-        let emitted = !commands.is_empty();
         self.commands.extend(commands);
         if state_mutated || had_events {
             self.state_version = self.state_version.wrapping_add(1);
         }
-        self.state = new_state;
-        self.local = new_local;
-        self.windows = new_windows;
+        if shown {
+            (self.state, self.local, self.windows) = (reply.state, reply.local, reply.windows);
+        }
+        self.shown_overlays = self.overlays.len();
         self.strings = strings;
+        self.locale = Some(view.locale.clone());
         self.view = view;
         self.root = root;
         self.router.events.clear();
         self.needs_view = false;
-        if let Some(read_keys) = read_keys
-            && !had_events
-            && !emitted
-            && !state_mutated
-            && let Some(obj) = model_out.as_object()
-        {
-            self.last_model_keys = obj.keys().cloned().collect();
-            self.last_read_keys = read_keys;
-            self.last_vm_input = Some(vm_input);
-            self.view_cache_valid = true;
-        } else {
-            self.view_cache_valid = false;
-            self.last_read_keys.clear();
-            self.last_vm_input = None;
+        self.view_cache_valid = reply.settled && tracked && !state_mutated;
+        self.last_vm_input = Some(vm_input);
+        if shown {
+            [self.last_ui_reads, self.last_read_keys] = reply.read;
+            self.last_model_keys = model_out.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect();
         }
         self.model = model_out;
         self.finish_update(time, matrix, need_resolve)
@@ -801,6 +865,12 @@ impl Surface {
         };
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_model(model, &view, &vm_input) {
+            #[cfg(test)]
+            {
+                let reply = world::ViewReply { commands: json!([]), ..Default::default() };
+                let ui = self.view_input(&self.strings, &self.view);
+                self.compare_with_a_full_run(&reply, ui, model.as_object().cloned());
+            }
             self.model = model.clone();
             return self.finish_update(time, matrix, false);
         }

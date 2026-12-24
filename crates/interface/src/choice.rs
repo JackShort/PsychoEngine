@@ -6,6 +6,8 @@ use super::{
     tree::{Interaction, Node, Tree},
     *,
 };
+use std::rc::Rc;
+use world::Piece;
 
 pub(crate) const MAX_CHOICES: usize = 4096;
 
@@ -25,19 +27,19 @@ pub(crate) struct Select {
 }
 /// The visible name of an option or tab before it is mounted: an explicit
 /// label, a localized string, its own text, or the text of what it contains.
-pub(crate) fn caption(element: &Value, strings: &Fields) -> String {
-    let props = &element["props"];
+pub(crate) fn caption(element: &Piece, strings: &Fields) -> String {
+    let props = &element.props;
     if let Some(label) = props["aria-label"].as_str().or_else(|| props["label"].as_str()) {
         return label.to_owned();
     }
     if let Some(found) = props["stringKey"].as_str().and_then(|key| strings.get(key)) {
         return found.clone();
     }
-    let mut text = element["text"].as_str().unwrap_or("").to_owned();
+    let mut text = element.text.clone();
     if props["aria-hidden"] == true {
         return String::new();
     }
-    for child in element["children"].as_array().into_iter().flatten() {
+    for child in &element.children {
         let part = caption(child, strings);
         if !part.is_empty() && text.len() + part.len() < 8192 {
             if !text.is_empty() {
@@ -53,17 +55,17 @@ impl Select {
     /// mounted in their place: its face and, only while open, its list.
     pub fn read(
         id: &str,
-        element: &Value,
+        element: &Piece,
         input: &Interaction,
         strings: &Fields,
-    ) -> Result<(Self, Vec<Value>)> {
-        let props = &element["props"];
-        let source = &element["source"];
+    ) -> Result<(Self, Vec<Rc<Piece>>)> {
+        let props = &element.props;
+        let source = &element.source;
         let mut choices = vec![];
         let mut options = vec![];
         let mut face = vec![];
-        for child in element["children"].as_array().into_iter().flatten() {
-            if child["tag"] != "option" {
+        for child in &element.children {
+            if child.tag.as_deref() != Some("option") {
                 face.push(child.clone());
                 continue;
             }
@@ -73,32 +75,37 @@ impl Select {
             let label = caption(child, strings);
             let index = choices.len();
             choices.push(Choice {
-                id: child["props"]["id"]
+                id: child.props["id"]
                     .as_str()
                     .map_or_else(|| format!("{id}/option{index}"), str::to_owned),
-                value: child["props"].get("value").cloned().unwrap_or(json!(label)),
-                disabled: child["props"]["disabled"] == true,
+                value: child.props.get("value").cloned().unwrap_or(json!(label)),
+                disabled: child.props["disabled"] == true,
                 label,
             });
-            options.push(child.clone());
+            options.push(Piece::clone(child));
         }
         let selected = props
             .get("value")
             .and_then(|v| choices.iter().position(|c| &c.value == v));
         let open = input.popup == id && !choices.is_empty();
-        let highlight = input.highlight.min(choices.len().saturating_sub(1));
+        let highlight = if open { input.highlight.min(choices.len() - 1) } else { 0 };
         if face.is_empty() {
             let shown = selected.map_or_else(
                 || props["placeholder"].as_str().unwrap_or(""),
                 |i| &choices[i].label,
             );
-            face.push(json!({"tag":"value","props":{"id":format!("{id}/value"),"aria-hidden":true},
-                "children":[],"text":shown,"source":source}));
+            face.push(Rc::new(Piece {
+                tag: Some("value".into()),
+                props: Rc::new(json!({"id":format!("{id}/value"),"aria-hidden":true})),
+                text: shown.to_owned(),
+                source: source.clone(),
+                ..Default::default()
+            }));
         }
         if open {
             let count = options.len();
             for (i, option) in options.iter_mut().enumerate() {
-                let p = &mut option["props"];
+                let p = Rc::make_mut(&mut option.props);
                 if !p.is_object() {
                     *p = json!({})
                 }
@@ -110,9 +117,14 @@ impl Select {
                 p["active"] = json!(highlight == i);
                 p["focusable"] = json!(false);
             }
-            face.push(json!({"tag":"listbox","props":{"id":format!("{id}/list"),"listOf":id,
-                "highlight":highlight,"aria-label":props["aria-label"].as_str().or_else(||props["label"].as_str())},
-                "children":options,"text":"","source":source}));
+            face.push(Rc::new(Piece {
+                tag: Some("listbox".into()),
+                props: Rc::new(json!({"id":format!("{id}/list"),"listOf":id,
+                    "highlight":highlight,"aria-label":props["aria-label"].as_str().or_else(||props["label"].as_str())})),
+                children: options.into_iter().map(Rc::new).collect(),
+                source: source.clone(),
+                ..Default::default()
+            }));
         }
         Ok((
             Self {
