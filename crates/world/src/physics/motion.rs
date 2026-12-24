@@ -82,7 +82,16 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         axis.action(&action)?;
     }
     let body = &entry.body;
-    let mut pose = entry.pose.clone();
+    // A character steers in every tick, so what its last move hit stays in place, uncopied.
+    let mut pose = Pose {
+        support: entry.pose.support.clone(),
+        frame: entry.pose.frame.clone(),
+        movement: None,
+        wheels: vec![],
+        ..entry.pose
+    };
+    let mut keep_movement = true;
+    let mut keep_contacts = true;
     let mut force = vec(entry.force);
     let mut torque = vec(entry.torque);
     let mut target = entry.target;
@@ -179,8 +188,8 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         Rotation(r) => {
             check_transform(pose.translation, r)?;
             pose.rotation = unit(r);
-            pose.wheels.clear();
-            pose.movement = None;
+            keep_contacts = false;
+            keep_movement = false;
             pose.grounded = false;
             pose.support = None;
             // Changing facing alone must not cancel a queued translation.
@@ -195,8 +204,8 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
             check_transform(translation, rotation)?;
             pose.translation = translation;
             pose.rotation = unit(rotation);
-            pose.wheels.clear();
-            pose.movement = None;
+            keep_contacts = false;
+            keep_movement = false;
             pose.grounded = false;
             pose.support = None;
             target = None;
@@ -252,10 +261,10 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         CollisionFilter { .. } => unreachable!(),
         Enabled(enabled) => {
             pose.enabled = enabled;
-            pose.movement = None;
+            keep_movement = false;
             if !enabled {
                 clear_wheels = true;
-                pose.wheels.clear();
+                keep_contacts = false;
                 pose.grounded = false;
                 pose.support = None;
                 force = V::ZERO;
@@ -291,6 +300,12 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
     pose.angular_velocity = pose.angular_velocity.map(zero);
     pose.translation = pose.translation.map(zero);
     pose.sleeping = false;
+    if keep_movement {
+        pose.movement = entry.pose.movement.take();
+    }
+    if keep_contacts {
+        pose.wheels = std::mem::take(&mut entry.pose.wheels);
+    }
     entry.pose = pose;
     entry.force = arr(force).map(zero);
     entry.torque = arr(torque).map(zero);
