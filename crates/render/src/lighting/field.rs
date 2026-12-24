@@ -12,10 +12,11 @@
 use art::*;
 use glam::IVec3;
 
-/// Samples a probe averages before it rests. On the way it stays at `AROUND`
-/// for its level's `hold` updates, where every new sample keeps the same
-/// share: a plain mean would settle before the light in a closed room has
-/// bounced its many times, and rest a tenth too dark.
+/// Samples a probe averages before it rests. One whose light changed stays at
+/// `AROUND` on the way for its level's `hold` updates, where every new sample
+/// keeps the same share. A plain mean would settle before the old light of a
+/// closed room has gone through its many bounces. A new probe has no old light
+/// and goes straight on: held there, its light swings with the few samples.
 pub(super) const REST: u8 = 40;
 /// Samples a resting probe goes on to hold from its occasional updates, which
 /// steadies light from a small bright spot that few rays meet.
@@ -25,13 +26,15 @@ const MOST: u8 = 56;
 /// follows a slow change such as the time of day without a visible step.
 pub(super) const CHANGED: u8 = 3;
 pub(super) const NEAR: u8 = 5;
-pub(super) const AROUND: u8 = 12;
+pub(super) const AROUND: u8 = 8;
 pub(super) const DRIFT: u8 = 18;
 /// The same for a moving box, close to it and farther off. It restarts the
-/// probes in every frame, so at fewer samples their light would jitter.
-pub(super) const BESIDE: u8 = 9;
-pub(super) const PASSING: u8 = 16;
-/// Below this many updates a probe goes ahead of its grid's own pace.
+/// probes in every frame, so at fewer samples their light would jitter. Close
+/// to it they stay urgent: small shares in every frame follow it as fast as
+/// large ones now and then, and flicker half as much.
+pub(super) const BESIDE: u8 = 18;
+pub(super) const PASSING: u8 = 20;
+/// With fewer samples than this a probe goes ahead of its grid's own pace.
 const URGENT: u8 = 20;
 /// One in this many resting probes is traced each frame, which corrects what
 /// no rule below foresaw.
@@ -186,14 +189,14 @@ impl Field {
         // Coarse, fine and wide, in the order of their records.
         let levels = if compact {
             [
-                Level::new([18, 10], [6.6, 2.63], [-0.23, 0., 2.], [8, 600, 16]),
-                Level::new([16, 8], [1.65, 1.36], [-0.42, 0.8, 2.], [5, 700, 32]),
+                Level::new([18, 10], [6.6, 2.63], [-0.23, 0., 2.], [8, 600, 20]),
+                Level::new([16, 8], [1.65, 1.36], [-0.42, 0.8, 2.], [5, 700, 20]),
                 Level::new([18, 8], [27., 11.], [-0.23, 4., 2.], [16, 600, 0]),
             ]
         } else {
             [
-                Level::new([24, 12], [4.91, 2.16], [-0.23, 0., 3.], [8, 1400, 16]),
-                Level::new([24, 12], [1.22, 1.04], [-0.42, 0.8, 2.5], [5, 2304, 32]),
+                Level::new([24, 12], [4.91, 2.16], [-0.23, 0., 3.], [8, 1400, 20]),
+                Level::new([24, 12], [1.22, 1.04], [-0.42, 0.8, 2.5], [5, 2304, 20]),
                 Level::new([24, 12], [20.2, 8.], [-0.23, 4., 2.], [16, 1400, 0]),
             ]
         };
@@ -361,7 +364,7 @@ impl Field {
             let count = level.dims[3] as usize;
             let samples = &self.samples[start..start + count];
             let waited = &self.waited[start..start + count];
-            let urgent = samples.iter().filter(|n| **n < URGENT).count() as u32;
+            let urgent = samples.iter().filter(|n| level.held(**n) < URGENT).count() as u32;
             let rest = level.updates(REST);
             let spread = urgent.div_ceil(level.most).max(1);
             let [from, to] = self.clouds[k];
@@ -372,7 +375,7 @@ impl Field {
                 let turn = i.wrapping_add(i / level.dims[0] * 3).wrapping_add(frame);
                 let ready = match *n {
                     0 => true,
-                    v if v < URGENT => turn % spread == 0,
+                    v if level.held(v) < URGENT => turn % spread == 0,
                     v if v < rest => turn % level.pace == 0,
                     _ => turn % TRICKLE == 0 || under_clouds((turn.wrapping_sub(frame) % TRICKLE) as f32),
                 };
@@ -431,7 +434,13 @@ impl Field {
         let [from, to] = self.clouds[k];
         let most = if to > from { REST } else { MOST };
         let held = u32::from(level.held(*n).min(most));
-        *n = (*n + if factor == MORE && *n < AROUND { 3 } else { 1 }).min(level.updates(MOST));
+        let before = *n;
+        *n += if factor == MORE && *n < AROUND { 3 } else { 1 };
+        // Fewer updates than this since it entered: nothing has changed since.
+        if before <= AROUND && *n > AROUND && *turn <= AROUND {
+            *n += level.hold;
+        }
+        *n = (*n).min(level.updates(MOST));
         self.waited[i] = 0;
         self.void[i] = false;
         self.scheduled += if factor == MORE { self.rays * 4 } else { self.rays };
@@ -481,7 +490,7 @@ impl Field {
             let key = if cold && n == 0 && k != 1 && cells & EIGHTH != 0 {
                 usize::from(k == 0)
             } else {
-                let settled = usize::from(n >= URGENT) * 6 + usize::from(n >= rest[k]) * 6;
+                let settled = usize::from(self.levels[k].held(n) >= URGENT) * 6 + usize::from(n >= rest[k]) * 6;
                 let entered = usize::from(n == 0) * ENTERED;
                 258 + ENTERED + usize::from(cells & !EIGHTH) + settled - entered - usize::from(self.waited[i])
             };
@@ -650,6 +659,24 @@ mod tests {
         assert!(include_str!("../shaders/global.wgsl").contains("-vec3f(1.,.75,1.)"));
         let shader = include_str!("../shaders/probes.wgsl");
         assert!(shader.contains(&format!("select(select(4./(held+4.),.157,held=={FILM}.),.542,held=={FILM_CHANGED}.)")));
+    }
+    #[test]
+    fn a_new_probe_averages_straight_on_and_a_relit_one_forgets_first() {
+        let mut f = Field::new(false);
+        let fine = f.offset(1) as u32..f.offset(2) as u32;
+        let mut updates = |from: u32| {
+            let mut n = 0;
+            for i in from..from + 1200 {
+                f.follow(Vec3::Y);
+                f.schedule(i, 12, false, &[]);
+                n += f.list.iter().filter(|e| fine.contains(&(**e & 0xFFFF)) && share(**e) >= 4. / REST as f32).count() as u32;
+            }
+            assert_eq!(f.awake(), 0);
+            f.wake_all(CHANGED);
+            n / fine.len() as u32
+        };
+        let (new, relit) = (updates(0), updates(1200));
+        assert_eq!(relit + CHANGED as u32, new + 20, "{new} {relit}");
     }
     #[test]
     fn a_step_along_any_axis_replaces_one_plane() {

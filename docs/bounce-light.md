@@ -26,10 +26,20 @@ A probe that would stand inside a solid object moves out through the nearest sid
 
 A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. Its light stands still: 0 of 10,000 pixels change by more than 2 levels in the median frame after the camera stops in a street, where it was 8 and at times 143. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.
 
+A probe whose light changed stays at 8 samples for 20 updates before it goes on to 40, in the fine and the coarse grid. Every new sample keeps the same share there, so the old light of a closed room goes through its many bounces and fades. A new probe has no old light and averages straight on. While both waited, at 12 samples and for up to 32 updates, the light of a still picture swung with the few samples for ten seconds after a cut. On a wall that a small lit box lights, in `tests/fixtures/lighting-depth.psy`, the root mean square distance from the light at rest was and is:
+
+| Frames after the cut | Standard, before | now | Compact, before | now |
+| --- | --- | --- | --- | --- |
+| 60 to 120 | 12.4% | 8.2% | 11.2% | 11.1% |
+| 120 to 300 | 8.0% | 2.6% | 10.3% | 6.5% |
+| 300 to 600 | 1.6% | 0.5% | 8.9% | 2.4% |
+
+The field rests one to two seconds sooner and traces a quarter fewer rays until then. Two seconds after a lamp goes out in a closed white hall, 6 percent of its bounce light is left on Standard and 5 on Compact, where it was 12 and 10.
+
 | Change | What wakes |
 | --- | --- |
 | A box or model appears, jumps, stops or leaves | Probes around its old and new place, and those its sun shadow reaches |
-| A box or model moves | The same probes, with more trust in the old light, so that it does not jitter around a passing car |
+| A box or model moves | The same probes, with more trust in the old light, so that it does not jitter around a passing car. Those next to it are traced in every frame, so that they still follow at once |
 | A lamp changes, moves, or goes on or off | Probes within its reach, before and after. Those close to it get four times the rays |
 | The sun, sky, fog or weather jumps | Every probe, with little trust in the old light |
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
@@ -202,12 +212,13 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
 * Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
-* A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame and a lorry 16,000 to 24,000.
+* A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame, and a box of a lorry's size at 14 m/s about 13,000, or 3,600 on Compact.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
 * Under clouds with a bright sky the light still wobbles by some percent, because few rays meet the bright part of the clouds.
 * A large cloth that flaps in a storm moves its box several times in ten seconds and keeps the probes around it awake. Beside a panel of 2 m that is so at 32 m/s, about 23,000 rays a frame on Standard. At 16 m/s they rest.
 * A cloth, a plant or a skinned model bounces light as a box or a plate of one colour. No light passes through thin fabric to what lies behind it.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
+* A closed room with bright walls rests a little too dark after a cut. In a white hall with one lamp it is 5 percent below the light it reaches when the lamp goes on later. Holding new probes back as well would close that gap, and bring back the swing above.
 * The first-order harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.
 
@@ -223,4 +234,4 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 cargo test --locked -p render lighting
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
