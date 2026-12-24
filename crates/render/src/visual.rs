@@ -1121,7 +1121,6 @@ struct Stats {
     /// Visible glass pieces in the transparent batch.
     refractive: usize,
     /// Visible transparent pieces that fade near the scene behind them.
-    fading: usize,
     bending: usize,
     /// Glass with a rough layer, which reads blurred levels of the scene.
     frosted: usize,
@@ -2612,7 +2611,6 @@ impl Planner {
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             let scene = if custom_mat[0] != 0 { custom_mat[2] } else { 0 };
-                            self.stats.fading += usize::from(scene & crate::materials::custom::READS_SCENE != 0);
                             self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
@@ -4003,11 +4001,6 @@ impl Visuals {
     /// opaque scene to refract.
     pub fn refractive(&self) -> bool {
         self.planner.stats.refractive > 0 || self.planner.stats.bending > 0
-    }
-    /// Whether the last update put a surface in view that fades near the
-    /// scene, which is when the transparent pass needs the scene depth.
-    pub fn fading(&self) -> bool {
-        self.planner.stats.fading > 0
     }
     /// Whether any of that glass is rough.
     pub fn frosted(&self) -> bool {

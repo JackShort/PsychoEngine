@@ -22,7 +22,7 @@ pub(super) enum Pass {
     Glossy,
     Subsurface,
     Refraction,
-    SceneFade,
+    Transparent,
     Volume,
     Pyramid,
     Particles,
@@ -48,8 +48,8 @@ impl Journal {
     pub fn has_refraction(&self) -> bool {
         self.order.iter().any(|p| matches!(p, Pass::Refraction))
     }
-    pub fn has_scene_fade(&self) -> bool {
-        self.order.iter().any(|p| matches!(p, Pass::SceneFade))
+    pub fn draws_transparent(&self) -> bool {
+        self.order.iter().any(|p| matches!(p, Pass::Transparent | Pass::Refraction))
     }
     pub fn has_subsurface(&self) -> bool {
         self.order.iter().any(|p| matches!(p, Pass::Subsurface))
@@ -252,6 +252,9 @@ impl Renderer {
         }
         if self.journal.has_refraction() {
             out.image("refractionScene", &t.scene, false);
+        }
+        if self.journal.draws_transparent() {
+            out.image("veil", &t.veil, false);
         }
         if self.journal.has_visbuffer()
             && let Some(vis) = &t.vis
@@ -487,16 +490,15 @@ impl Renderer {
                     "refraction",
                     "render",
                     &["opaque", "depth", "refractionScene"],
-                    &["refractionScene", "opaque", "motion"],
+                    &["refractionScene", "opaque", "motion", "veil"],
                     &["draw lists", "materials", "lights", "probes current"],
                 ),
-                // Transparent surfaces that fade near the opaque scene, in a
-                // frame without glass.
-                Pass::SceneFade => out.stage(
-                    "transparentFade",
+                // Transparent surfaces in a frame without glass.
+                Pass::Transparent => out.stage(
+                    "transparent",
                     "render",
                     &["opaque", "depth"],
-                    &["opaque", "motion"],
+                    &["opaque", "motion", "veil"],
                     &["draw lists", "materials", "lights", "probes current"],
                 ),
                 Pass::Volume => {
@@ -546,6 +548,9 @@ impl Renderer {
                     let mut reads = vec!["opaque", "motion", "depth", "contact"];
                     if let Some(indirect) = &t.signals.indirect {
                         reads.push(indirect.name);
+                    }
+                    if self.journal.draws_transparent() {
+                        reads.push("veil");
                     }
                     if mapped {
                         reads.push("localShadows");

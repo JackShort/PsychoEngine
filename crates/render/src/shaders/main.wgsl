@@ -2606,8 +2606,8 @@ struct VisPixel{
    return out;
 }
 // The opaque scene behind the transparent pass. Only the transparent
-// pipeline has this group. A frame without glass or a surface that fades
-// near the scene binds a single depth texel here and never reads it.
+// pipelines have this group. Without glass in view its colour is one texel,
+// and held equipment gets one texel of depth.
 @group(1) @binding(0) var scene_color:texture_2d<f32>;
 @group(1) @binding(1) var scene_depth:texture_depth_2d;
 @group(1) @binding(2) var scene_filter:sampler;
@@ -2742,7 +2742,23 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     }
     return vec4f(0.);
 }
-@fragment fn transparent(v:Varying)->Pixel{
+// What a surface that lets light through writes.
+struct Veiled{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   // Its distance in metres, and one. The blend over what lies behind leaves
+   // the mean distance times the share of the pixel that all such surfaces
+   // hide, and that share. `compose` gives the pixel the air in front of them.
+   @location(2) veil:vec4f,
+}
+// Held equipment draws over the finished picture, which needs no veil.
+struct Held{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+}
+@fragment fn transparent(v:Varying)->Veiled{return see_through(v);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v);return Held(o.color,o.motion);}
+fn see_through(v:Varying)->Veiled{
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
    // Whether the interpolated surface curves, for refraction through
@@ -2837,9 +2853,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
        let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
        out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
-   out.color.a=blend;
-   out.motion=vec4f(out.motion.xy,.93,alpha);
-   return out;
+   return Veiled(vec4f(out.color.rgb,blend),vec4f(out.motion.xy,.93,alpha),vec4f(length(toward),1.,0.,alpha));
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{

@@ -344,31 +344,17 @@ pub(super) fn forward_attachments<'a>(
     out
 }
 
+/// Colour, motion and the veil: how much of each pixel transparent surfaces
+/// hide, and at which distance. They write no signal of the opaque scene, so
+/// a pass of their own leaves those attachments alone.
+pub(crate) const VEILED: [TextureFormat; 3] = [HDR, HDR, TextureFormat::Rg16Float];
+
 pub(super) fn transparent_attachments<'a>(
     color: &'a Image,
     motion: &'a Image,
-    signals: &'a Maps,
-) -> [Option<w::RenderPassColorAttachment<'a>>; 7] {
-    let mut out = [
-        attach(&color.view, true),
-        attach(&motion.view, true),
-        None,
-        None,
-        None,
-        None,
-        None,
-    ];
-    for (slot, img) in out[2..].iter_mut().zip(signals.iter()) {
-        let mut a = attach(&img.view, true).unwrap();
-        if signals.holds_scatter(img) {
-            a.ops = w::Operations {
-                load: w::LoadOp::Clear(w::Color::TRANSPARENT),
-                store: w::StoreOp::Discard,
-            };
-        }
-        *slot = Some(a);
-    }
-    out
+    veil: &'a Image,
+) -> [Option<w::RenderPassColorAttachment<'a>>; 3] {
+    [attach(&color.view, true), attach(&motion.view, true), attach(&veil.view, false)]
 }
 
 impl Targets {
@@ -383,14 +369,8 @@ impl Targets {
     ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
         forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter, keep_indirect)
     }
-    /// Preserve every forward color, motion, and signal attachment across the
-    /// split refractive/transparent pass so opaque shading is never cleared.
-    /// Skin light is the exception: its filter has run by then and nothing
-    /// reads it again, so it is neither read back nor kept.
-    pub(super) fn transparent_attachments(
-        &self,
-    ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
-        transparent_attachments(&self.color, &self.motion, &self.signals)
+    pub(super) fn transparent_attachments(&self) -> [Option<w::RenderPassColorAttachment<'_>>; 3] {
+        transparent_attachments(&self.color, &self.motion, &self.veil)
     }
 }
 

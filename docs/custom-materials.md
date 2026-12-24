@@ -523,7 +523,9 @@ return o;
 
 The other way round, `1.0 - oe_depth_fade(0.3)` lights a shield or the shore of a pool where it meets the scene.
 
-A frame with such a surface in view ends the forward pass after the sky and draws every transparent surface in a second one that reads the finished depth, as it does for [glass](lighting-depth.md#refraction), but makes no copy of the scene. `overdraw.transparentSeparatePass` in the renderer's report says so. Only opaque surfaces count as the scene: two translucent surfaces do not fade against each other. The setting `refraction: false` leaves the fade alone.
+Only opaque surfaces count as the scene: two translucent surfaces do not fade against each other. The setting `refraction: false` leaves the fade alone.
+
+Fog, clouds and the ambient occlusion of the scene stop at a translucent surface. It gets the air between itself and the lens, by its opacity, so a cloud of smoke keeps its colour when a distant field and a wall close by stand behind it. Where several such surfaces lie over one another, the pixel gets the air before their mean distance.
 
 ### Bending the scene
 

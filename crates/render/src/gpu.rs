@@ -197,7 +197,7 @@ fn viewmodel_blend_now(d:&Device,module:&ShaderModule,formats:&[F],features:Forw
   multisample:Default::default(),
   fragment:Some(w::FragmentState{
    module,
-   entry_point:Some("transparent"),
+   entry_point:Some("transparent_held"),
    compilation_options:w::PipelineCompilationOptions{constants:&constants,..Default::default()},
    targets:&targets,
   }),
@@ -226,7 +226,8 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let model_direct=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
-     let blend=slot<2&&(particles||transparent);
+     // Transparent surfaces also blend their distance into the veil.
+     let blend=slot<2&&(particles||transparent)||slot==2&&transparent;
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
      // Visibility buffer resolve writes color, motion, and all active signals
@@ -234,7 +235,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // Deferred custom resolve writes color, motion, normals, scatter, and
      // indirect while preserving R32Uint coverage tags (`ColorWrites::empty()`).
      let hides=layer&&slot==1;
-     let writes=if depth_only{false}else if vis_resolve||custom_gbuf{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve};
+     let writes=if depth_only{false}else if vis_resolve||custom_gbuf{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve||transparent};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.

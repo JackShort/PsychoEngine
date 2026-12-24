@@ -20,6 +20,9 @@ pub(super) struct Sub{
     stamp:BindGroup,
 }
 impl Sub{
+    pub(super) fn ensure_veil(&mut self,d:&Device,p:&Programs){
+        self.targets.ensure_veil(d,p);
+    }
     pub(super) fn ensure_glass(&mut self,d:&Device,p:&Programs){
         self.targets.ensure_glass(d,p);
     }
