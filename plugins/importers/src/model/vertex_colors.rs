@@ -50,7 +50,7 @@ pub(super) fn source(src: &mut Source, settings: &Value) -> Result<Value> {
         .get("vertexColors")
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()
-        .context("FBX vertexColors must be auto, rgb, rgba or ignore")?
+        .context("vertexColors must be auto, rgb, rgba or ignore")?
         .unwrap_or(Mode::Auto);
     let mut counts = Changes::default();
     for piece in &mut src.pieces {
@@ -60,7 +60,7 @@ pub(super) fn source(src: &mut Source, settings: &Value) -> Result<Value> {
     }
     if mode == Mode::Auto && counts.changed() {
         src.warnings.insert(format!(
-            "Opaque FBX vertex colors used {} neutral samples and {} forced alpha values. Set vertexColors to rgba to preserve all four channels.",
+            "Opaque vertex colors used {} neutral samples and {} forced alpha values. Set vertexColors to rgba to preserve all four channels.",
             counts.neutral,counts.alpha));
     }
     Ok(counts.report(mode, false))

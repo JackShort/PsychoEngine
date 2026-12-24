@@ -30,7 +30,6 @@ struct Uniform {
     eye: [f32; 4],
     sun: [f32; 4],
     direct: [f32; 4],
-    ambient: [f32; 4],
     aerial: [f32; 4],
     screen: [f32; 4],
     origin_cell: [i32; 4],
@@ -44,7 +43,6 @@ struct Uniform {
     sun_more: [f32; 4],
     sky: [f32; 4],
     zenith: [f32; 4],
-    sky_diffuse: [[f32; 4]; 9],
     gust: [f32; 4],
     clock: [f32; 4],
     grid: [f32; 4],
@@ -230,6 +228,9 @@ fn grid(
         }
     }
     let id = |i: usize, j: usize| base + (j * w + i) as u32;
+    let last = w - 2;
+    let kept = (0..(w - 1) * (w - 1)).map(|k| keep(k % (w - 1), k / (w - 1))).collect::<Vec<_>>();
+    let keep = |i: usize, j: usize| kept[j * (w - 1) + i];
     for j in 0..w - 1 {
         for i in 0..w - 1 {
             if keep(i, j) {
@@ -244,16 +245,17 @@ fn grid(
             }
         }
     }
-    // Skirts hide T-junctions against a neighbour at another detail.
-    let edge = (0..w - 1)
-        .map(|k| ((k, 0), (k + 1, 0)))
-        .chain((0..w - 1).map(|k| ((w - 1, k), (w - 1, k + 1))))
-        .chain((0..w - 1).map(|k| ((k + 1, w - 1), (k, w - 1))))
-        .chain((0..w - 1).map(|k| ((0, k + 1), (0, k))));
-    for ((ai, aj), (bi, bj)) in edge.collect::<Vec<_>>() {
-        if !keep(ai.min(bi).min(w - 2), aj.min(bj).min(w - 2)) {
-            continue;
-        }
+    // Skirts hide T-junctions against a neighbour at another detail: round the
+    // grid, and round the holes where the cells near the eye bring their own.
+    let edge = (0..=last).flat_map(|j| (0..=last).map(move |i| (i, j))).filter(|&(i, j)| keep(i, j)).flat_map(|(i, j)| {
+        [
+            (j == 0 || !keep(i, j - 1)).then_some(((i, j), (i + 1, j))),
+            (i == last || !keep(i + 1, j)).then_some(((i + 1, j), (i + 1, j + 1))),
+            (j == last || !keep(i, j + 1)).then_some(((i + 1, j + 1), (i, j + 1))),
+            (i == 0 || !keep(i - 1, j)).then_some(((i, j + 1), (i, j))),
+        ]
+    });
+    for ((ai, aj), (bi, bj)) in edge.flatten().collect::<Vec<_>>() {
         let s = (vb.len() / TERRAIN_BYTES as usize) as u32;
         for (i, j) in [(ai, aj), (bi, bj)] {
             let (q, c) = samples[j * w + i];
@@ -341,17 +343,24 @@ fn layout(d: &Device) -> w::BindGroupLayout {
     })
 }
 
+const TERRAIN_ROW: [w::VertexAttribute; 4] = w::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Snorm8x4, 3 => Unorm8x4];
+const PROXY_ROW: [w::VertexAttribute; 2] = w::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+const INSTANCE_ROW: [w::VertexAttribute; 4] = w::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4];
+
 impl Pipelines {
     pub(crate) fn fit(&self, formats: &[TextureFormat]) -> bool {
         self.formats == formats
     }
-    /// `lamps` adds the light of the scene's lamps. Such a set takes longer to
+    /// `lamps` adds the light of the scene's lamps. That set takes longer to
     /// compile, and a scene without lamps does without it.
     pub(crate) fn new(d: &Device, formats: &'static [TextureFormat], lamps: bool) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("far field"),
-            source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_field(lamps).into()),
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::pipeline_batch::together(d, || Self::make(d, formats, lamps));
+        #[cfg(target_arch = "wasm32")]
+        Self::make(d, formats, lamps)
+    }
+    fn make(d: &Device, formats: &'static [TextureFormat], lamps: bool) -> Self {
+        let module = crate::gpu::module(d, "far field", crate::gpu::shader_source::far_field(lamps));
         let targets = formats
             .iter()
             .enumerate()
@@ -366,58 +375,46 @@ impl Pipelines {
         let terrain = [Some(w::VertexBufferLayout {
             array_stride: TERRAIN_BYTES,
             step_mode: w::VertexStepMode::Vertex,
-            attributes: &w::vertex_attr_array![
-                0 => Float32x3,
-                1 => Unorm8x4,
-                2 => Snorm8x4,
-                3 => Unorm8x4
-            ],
+            attributes: &TERRAIN_ROW,
         })];
         let proxy = [
             Some(w::VertexBufferLayout {
                 array_stride: PROXY_BYTES,
                 step_mode: w::VertexStepMode::Vertex,
-                attributes: &w::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                attributes: &PROXY_ROW,
             }),
             Some(w::VertexBufferLayout {
                 array_stride: INSTANCE_BYTES,
                 step_mode: w::VertexStepMode::Instance,
-                attributes: &w::vertex_attr_array![
-                    2 => Float32x4,
-                    3 => Float32x4,
-                    4 => Float32x4,
-                    5 => Float32x4
-                ],
+                attributes: &INSTANCE_ROW,
             }),
         ];
-        let models = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("far models"),
-            source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_stands(lamps).into()),
-        });
+        let models = crate::gpu::module(d, "far models", crate::gpu::shader_source::far_stands(lamps));
         let stand = [Some(stands::ROW)];
         let own = layout(d);
         let [cells, look] = stands::layouts(d);
-        let frame = lamps.then(|| crate::plugin::create_plugin_frame_bind_group_layout(d));
-        let groups = [frame.as_ref(), Some(&own), Some(&cells), Some(&look)];
+        let frame = crate::plugin::create_plugin_frame_bind_group_layout(d);
+        let groups = [Some(&frame), Some(&own), Some(&cells), Some(&look)];
         let bound = |end: usize| {
             d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("far field"),
-                bind_group_layouts: &groups[usize::from(!lamps)..end],
+                bind_group_layouts: &groups[..end],
                 immediate_size: 0,
             })
         };
         let layouts = [bound(2), bound(4)];
-        let make = |vs: &str, buffers: &[Option<w::VertexBufferLayout<'_>>]| {
+        let make = |vs: &'static str, buffers: &[Option<w::VertexBufferLayout<'static>>]| {
             let model = vs.starts_with("stand");
             let module = if model { &models } else { &module };
-            d.create_render_pipeline(&w::RenderPipelineDescriptor {
+            let (layout, buffers, targets) = (layouts[usize::from(model)].clone(), buffers.to_vec(), targets.clone());
+            crate::gpu::render(d, module, vs.into(), move |d, module| d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(vs),
-                layout: Some(&layouts[usize::from(model)]),
+                layout: Some(&layout),
                 vertex: w::VertexState {
                     module,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
-                    buffers,
+                    buffers: &buffers,
                 },
                 primitive: w::PrimitiveState {
                     cull_mode: None,
@@ -440,7 +437,7 @@ impl Pipelines {
                 }),
                 multiview_mask: None,
                 cache: None,
-            })
+            }))
         };
         Self {
             near: make("terrain", &terrain),
@@ -646,13 +643,13 @@ impl Field {
     }
 
     /// Every view writes the shared uniform from its own frame, after the
-    /// view before it was submitted, so each sees its own camera.
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, lamps: Option<(&Pipelines, &w::BindGroup)>) {
+    /// view before it was submitted, so each sees its own camera. `frame` holds
+    /// the frame and its light, and `lit` also draws the light of its lamps.
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, frame: &w::BindGroup, lit: Option<&Pipelines>) {
         let Some(g) = &self.gpu else { return };
         if self.reach == 0. {
             return;
         }
-        let sky = f.zenith.truncate() * f.sky.z;
         let phase = world_phase(self.origin, self.cell_size);
         let u = Uniform {
             clip: f.clip.to_cols_array(),
@@ -660,7 +657,6 @@ impl Field {
             eye: f.eye.to_array(),
             sun: f.sun.to_array(),
             direct: f.direct.to_array(),
-            ambient: sky.extend(1.).to_array(),
             aerial: f.aerial.to_array(),
             screen: Vec4::new(f.screen.x, f.screen.y, self.reach, f.clip_planes.y).to_array(),
             origin_cell: [self.origin[0], self.origin[1], self.origin[2], self.cell_size as i32],
@@ -672,15 +668,14 @@ impl Field {
             sun_depth: f.cascade_depth.to_array(),
             sun_mid: f.cascade_mid.to_array(),
             sun_more: [f.cascade[0] as f32, f.cascade[3] as f32, f.soft.w, 0.],
-            // Match environment_diffuse in global.wgsl.
+            // Match cloud_sky_coupled in global.wgsl.
             sky: [
-                if f.sky.x < 0.5 && f.cloud_ctrl[3] & 2 != 0 { 2. } else if f.sky.w >= 0.5 { 1. } else { 0. },
+                if f.sky.x < 0.5 && f.cloud_ctrl[3] & 2 != 0 { 2. } else { 0. },
                 f.sky.y * std::f32::consts::TAU,
                 f.sky.z,
                 f.sky.x,
             ],
             zenith: f.zenith.to_array(),
-            sky_diffuse: f.sky_diffuse.map(|v| v.to_array()),
             gust: f.origin.truncate().extend(stands::effective_wind(f.weather.x)).to_array(),
             clock: [f.eye.w, f.view.w, 0., 0.],
             grid: f.grid2.to_array(),
@@ -709,26 +704,21 @@ impl Field {
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
-        // With lamps, the first group holds the frame and what lights it.
-        let lamps = lamps.filter(|_| f.counts[2] > 0);
-        let p = lamps.map_or(&g.plain, |(lit, _)| lit);
-        let own = u32::from(lamps.is_some());
-        if let Some((_, frame)) = lamps {
-            pass.set_bind_group(0, frame, &[]);
-        }
+        let p = lit.filter(|_| f.counts[2] > 0).unwrap_or(&g.plain);
+        pass.set_bind_group(0, frame, &[]);
         let layers = [(&p.near, &p.proxy, &p.stand), (&p.horizon, &p.proxy_horizon, &p.stand_horizon)];
         let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
         for (pass_idx, (ground, boxes, models)) in layers.into_iter().take(passes).enumerate() {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);
-                pass.set_bind_group(own, &bind, &[]);
+                pass.set_bind_group(1, &bind, &[]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), w::IndexFormat::Uint32);
                 pass.draw_indexed(0..*n, 0, 0..1);
             }
             if let Some((b, _)) = &g.instances {
                 pass.set_pipeline(boxes);
-                pass.set_bind_group(own, &bind, &[]);
+                pass.set_bind_group(1, &bind, &[]);
                 pass.set_vertex_buffer(1, b.slice(..));
                 for (k, (v, i, n)) in g.shapes.iter().enumerate() {
                     // Vegetation only lives within near range; skip in horizon pass.
@@ -752,8 +742,8 @@ impl Field {
                     pass.draw_indexed(0..*n, 0, *start..*start + *count);
                 }
             }
-            pass.set_bind_group(own, &bind, &[]);
-            self.stands.draw(pass, models, own + 1);
+            pass.set_bind_group(1, &bind, &[]);
+            self.stands.draw(pass, models);
         }
     }
 }
@@ -1476,7 +1466,7 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
         let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
+        assert_eq!(names, ["fullscreen", "terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
         let (_, u) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("U")).unwrap();
@@ -1905,6 +1895,22 @@ mod tests {
 
         // Malformed mesh with OOB index is rejected cleanly.
         assert!(cache.insert("bad".into(), "d4".into(), tri_verts, vec![0, 1, 99], None).is_err());
+    }
+
+    #[test]
+    fn skirts_hang_round_a_grid_and_round_the_holes_in_it() {
+        let at = |i: usize, j: usize| (Vec3::new(i as f32, 0., j as f32), [0; 4]);
+        let walls = |keep: &dyn Fn(usize, usize) -> bool| {
+            let (mut vb, mut ib) = (vec![], vec![]);
+            grid(&mut vb, &mut ib, 6, &at, keep);
+            let quads = (0..25).filter(|k| keep(k % 5, k / 5)).count();
+            ib.len() / 6 - quads
+        };
+        assert_eq!(walls(&|_, _| true), 20);
+        // A hole of two quads by one, away from the border, and one at a corner.
+        assert_eq!(walls(&|i, j| !(j == 2 && (1..3).contains(&i))), 26);
+        assert_eq!(walls(&|i, j| i + j > 0), 20);
+        assert_eq!(walls(&|_, _| false), 0);
     }
 
     #[test]

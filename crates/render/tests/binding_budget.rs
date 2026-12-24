@@ -125,9 +125,13 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let glossy = lit(&[include_str!("../src/shaders/surface_note.wgsl"), &include_str!("../src/shaders/glossy.wgsl").replace("/*NOTES*/", notes)].join("\n"));
     out.extend(survey("glossy", &glossy));
     out.extend(survey("image", &image_formation()));
-    // Streamed ground under lamps keeps its own bindings in group 1.
-    let ground = include_str!("../src/shaders/far_field.wgsl").replace("@group(0)", "@group(1)");
-    out.extend(survey("ground+lamps", &lit(&[&ground, include_str!("../src/shaders/far_lamps.wgsl")].join("\n"))));
+    // Streamed ground and the pictures of distant models, as far_field and far_stands assemble them.
+    let field = [include_str!("../src/shaders/far_field.wgsl"), include_str!("../src/shaders/far_bounce.wgsl")].join("\n");
+    let stands = [include_str!("../src/shaders/far_views.wgsl"), include_str!("../src/shaders/far_stands.wgsl")].join("\n");
+    let dark = "fn far_lamps(p: vec3f, n: vec3f, g: vec3f, eye: vec3f, matte: vec3f, f0: vec3f, a2: f32) -> vec3f{return vec3f(0.);}";
+    for (name, lamps) in [("ground", dark), ("ground+lamps", include_str!("../src/shaders/far_lamps.wgsl"))] {
+        out.extend(survey(name, &lit(&[&field, lamps, &stands].join("\n"))));
+    }
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(

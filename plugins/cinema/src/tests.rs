@@ -764,3 +764,30 @@ fn film_and_game_lights_allow_up_to_1024_local_lights() {
     );
     assert!(err.contains("exceed 1024 local lights"), "{err}");
 }
+
+#[test]
+fn a_film_may_light_a_level_with_more_lamps_than_one_picture_shows() {
+    let mut p = project::template("blank").unwrap();
+    for i in 0..3000 {
+        p.scene.entities.push(serde_json::from_value(json!({
+            "id": format!("street_{i}"), "name": "lamp",
+            "components": {"Transform": {"translation": [(i % 60) * 20, 6, (i / 60) * 20]},
+                "Light": {"color": "#ffb878", "lumens": 9000, "radius": 27}}
+        })).unwrap());
+    }
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    for (adds, fits) in [(1, true), (8, true), (9, false)] {
+        let fixtures: serde_json::Map<_, _> = (0..adds)
+            .map(|i| (format!("lamp_{i}"), json!({"tracks": {"position": [i, 2.0, 0.0], "lumens": 120.0}})))
+            .collect();
+        let seq: Sequence = serde_json::from_value(json!({
+            "version": 1, "title": "City", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+            "shots": [{"id": "lit", "range": [0, 2], "startTick": 0, "speed": 0, "muteEvents": true, "camera": "camera", "lights": fixtures}]
+        })).unwrap();
+        seq.validate(&p).unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
+        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        assert_eq!(director.camera(&seq.shots[0], 0.0).is_ok(), fits, "{adds} film lights");
+    }
+}

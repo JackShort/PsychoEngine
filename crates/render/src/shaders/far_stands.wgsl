@@ -20,12 +20,12 @@ struct Cell {
     near: f32,
     spare: f32,
 }
-@group(1) @binding(0) var<storage, read> cells: array<Cell>;
-@group(2) @binding(0) var<uniform> look: Look;
-@group(2) @binding(1) var view_colors: texture_2d<f32>;
-@group(2) @binding(2) var view_shapes: texture_2d<f32>;
-@group(2) @binding(3) var smooth_views: sampler;
-@group(2) @binding(4) var view_weights: texture_2d<f32>;
+@group(2) @binding(0) var<storage, read> cells: array<Cell>;
+@group(3) @binding(0) var<uniform> look: Look;
+@group(3) @binding(1) var view_colors: texture_2d<f32>;
+@group(3) @binding(2) var view_shapes: texture_2d<f32>;
+@group(3) @binding(3) var smooth_views: sampler;
+@group(3) @binding(4) var view_weights: texture_2d<f32>;
 
 struct S {
     @builtin(position) pos: vec4f,
@@ -219,12 +219,12 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), exp(-roof / max(L.y, .2)));
     let sun = u.direct.rgb * shade;
     let open = mix(1., exp(-roof), .7);
-    let fill = Fill(v.red, v.green, v.blue);
-    let bounce = fill_light(fill, n * mix(1., .44 / 1.56, leaf)) * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
     let f0 = vec3f(.04);
+    let around = far_around(Fill(v.red, v.green, v.blue), v.p, n * mix(1., .44 / 1.56, leaf), n, eye, f0, rough);
+    let bounce = around.diffuse * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
     let a = max(rough * rough, .006);
     var c = albedo * (sun * lambert * .31831 + bounce);
-    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + far_mirror(fill, n, eye, f0, rough) * open) * mix(1., .244, leaf);
+    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + around.mirror * open) * mix(1., .244, leaf);
     c += far_lamps(v.p, n, n, eye, albedo, f0, a * a);
     return pixel(v, mix(far_horizon(-eye), c, far_air(v.p, d)));
 }

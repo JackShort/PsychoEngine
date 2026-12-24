@@ -4,10 +4,10 @@
 //! seam fires once. Only the destination state fires, as with plain clips.
 use super::*;
 
-pub const MAX_EVENT_CLIPS: usize = 64;
-pub const MAX_CLIP_EVENTS: usize = 64;
+pub const MAX_EVENT_CLIPS: usize = 1024;
+pub const MAX_CLIP_EVENTS: usize = 512;
 /// Events one actor can report in a tick, earliest first.
-pub const MAX_FIRED: usize = 64;
+pub const MAX_FIRED: usize = 512;
 
 /// A marker authored on the graph, added to those imported with the clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

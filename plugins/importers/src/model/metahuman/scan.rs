@@ -49,8 +49,8 @@ fn extension(path: &str) -> String {
 
 fn fbx(path: &str, bytes: &[u8]) -> Result<ModelFile> {
     let limit = || f::AllocatorOpts {
-        memory_limit: 512 * 1024 * 1024,
-        allocation_limit: 3_000_000,
+        memory_limit: 2usize.saturating_mul(1024 * 1024 * 1024),
+        allocation_limit: 16_000_000,
         ..Default::default()
     };
     let scene = f::load_memory(
@@ -60,7 +60,7 @@ fn fbx(path: &str, bytes: &[u8]) -> Result<ModelFile> {
             load_external_files: false,
             ignore_missing_external_files: true,
             clean_skin_weights: true,
-            node_depth_limit: 96,
+            node_depth_limit: 512,
             temp_allocator: limit(),
             result_allocator: limit(),
             file_format: f::FileFormat::Fbx,
@@ -277,8 +277,8 @@ pub(super) fn extract_skin8_fbx(
     wanted: Option<&BTreeSet<String>>,
 ) -> Result<Vec<RawSkin8Mesh>> {
     let limit = || f::AllocatorOpts {
-        memory_limit: 512 * 1024 * 1024,
-        allocation_limit: 3_000_000,
+        memory_limit: 2usize.saturating_mul(1024 * 1024 * 1024),
+        allocation_limit: 16_000_000,
         ..Default::default()
     };
     let scene = f::load_memory(
@@ -289,7 +289,7 @@ pub(super) fn extract_skin8_fbx(
             load_external_files: false,
             ignore_missing_external_files: true,
             clean_skin_weights: true,
-            node_depth_limit: 96,
+            node_depth_limit: 512,
             temp_allocator: limit(),
             result_allocator: limit(),
             file_format: f::FileFormat::Fbx,

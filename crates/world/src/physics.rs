@@ -158,10 +158,10 @@ impl Shape {
             } => {
                 if !(3..=MAX_MESH_VERTICES).contains(&vertices.len())
                     || !(1..=MAX_MESH_TRIANGLES).contains(&triangles.len())
-                    || !vertices.iter().all(|v| bounded(*v, 1000.))
+                    || !vertices.iter().all(|v| bounded(*v, 10_000.))
                 {
                     return Err(
-                        "Mesh requires 3–65,536 local vertices (±1000 m) and 1–131,072 triangles".into(),
+                        "Mesh requires 3–65,536 local vertices (±10,000 m) and 1–131,072 triangles".into(),
                     );
                 }
                 for tri in triangles {

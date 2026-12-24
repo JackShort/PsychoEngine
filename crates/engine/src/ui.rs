@@ -20,9 +20,10 @@ fn picture(format: &str, raw: &[u8]) -> Result<Image> {
     match format {
         "png" => {
             let img = crate::image::Image::decode(raw)?;
+            let max_edge = interface::package::MAX_IMAGE_EDGE;
             ensure!(
-                img.w <= 2046 && img.h <= 2046,
-                "interface image cannot exceed 2046 pixels on an edge"
+                img.w <= max_edge && img.h <= max_edge,
+                "interface image cannot exceed {max_edge} pixels on an edge"
             );
             Ok(Image {
                 size: [img.w, img.h],
@@ -112,8 +113,8 @@ pub fn validate(p: &Project) -> Result<Value> {
             settings.keys().all(|k| matches!(
                 k.as_str(),
                 "openingCamera" | "camera" | "audio" | "controls" | "workload" | "startup"
-            )) && config.presentation.to_string().len() < 32768,
-            "presentation accepts openingCamera, camera, audio, controls, workload, startup and up to 32 KiB"
+            )) && config.presentation.to_string().len() < 262_144,
+            "presentation accepts openingCamera, camera, audio, controls, workload, startup and up to 256 KiB"
         );
         if let Some(options) = settings.get("startup") {
             validate_startup(options)?;

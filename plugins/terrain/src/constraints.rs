@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-/// Maximum per-axis resolution for the road A* navigation grid (`<= 192 × 192`).
-const MAX_ROAD_NAV_AXIS: usize = 192;
+/// Maximum per-axis resolution for the road A* navigation grid (`<= 1024 × 1024`).
+pub const MAX_ROAD_NAV_AXIS: usize = 1024;
 
 /// Tolerance added to `road.max_grade` when determining `RoadReport::compliant`.
 const ROAD_GRADE_COMPLIANCE_EPS: f32 = 0.005;
@@ -847,10 +847,11 @@ impl NavGrid {
                 // the current leg: if `v_cell` is within 1 nav cell of an earlier
                 // cell on this path's own ancestor chain, skip it.
                 if v_cell != goal_cell && cell_near_closed[v_cell] {
+                    let max_anc_hops = (self.cols.max(self.rows) / 2).clamp(96, 512);
                     let mut anc = u_state;
                     let mut overlaps_self = false;
                     let mut hops = 0usize;
-                    while anc != start_state && hops < 96 {
+                    while anc != start_state && hops < max_anc_hops {
                         let ac = anc / HEADINGS;
                         if hops >= 2 {
                             let ax = (ac % self.cols) as i32;
@@ -2433,7 +2434,7 @@ fn segment_intersection_2d(
 fn remove_self_intersections_2d(pts: &mut Vec<[f32; 2]>) {
     let mut changed = true;
     let mut guard = 0usize;
-    while changed && pts.len() >= 4 && guard < 64 {
+    while changed && pts.len() >= 4 && guard < 512 {
         changed = false;
         guard += 1;
         let n = pts.len();
@@ -3131,5 +3132,59 @@ mod tests {
         assert!(val["roads"][0]["switchbackCount"].is_number());
         let back: ConstraintReport = serde_json::from_value(val).unwrap();
         assert_eq!(state.report, back);
+    }
+
+    #[test]
+    fn road_nav_grid_exceeds_legacy_192_axis_cap() {
+        let spec: TerrainSpec = serde_json::from_value(json!({
+            "id": "wide_road_nav",
+            "seed": 3,
+            "bounds": { "min": [-256, -256], "max": [256, 256], "minY": -32, "maxY": 160 },
+            "partitionSize": 128,
+            "resolution": { "minEdge": 2.0, "maxEdge": 8.0, "gridStep": 2.0, "voxelSize": 2.0 },
+            "modifiers": [
+                { "kind": "landform", "primitive": "flat", "offsetY": 10.0 }
+            ]
+        }))
+        .unwrap();
+        let mut field = TerrainField::evaluate_base(&spec).unwrap();
+        // Gentle ramp across 512 m world with 2.0 m grid step and 4.0 m road width ->
+        // NavGrid uses step = 2.2 m -> 234 x 234 cells (> legacy 192 cap).
+        for iz in 0..field.rows {
+            for ix in 0..field.cols {
+                let [wx, _wz] = field.cell_world_xz(ix, iz);
+                let idx = field.index(ix, iz);
+                field.heights[idx] = 10.0 + (wx + 256.0) * 0.05;
+            }
+        }
+        field.recompute_derivatives();
+
+        let nav = NavGrid::build(&field, 4.0);
+        assert!(
+            nav.cols > 192 && nav.rows > 192,
+            "expected nav grid axes > 192, got {}x{}",
+            nav.cols,
+            nav.rows
+        );
+        assert!(nav.cols <= MAX_ROAD_NAV_AXIS && nav.rows <= MAX_ROAD_NAV_AXIS);
+
+        let mut state = ConstraintState::for_field(&field);
+        let road = RoadModifier {
+            id: "long_highway".to_string(),
+            from: SpatialAnchor::Point([-200.0, -40.0]),
+            to: SpatialAnchor::Point([200.0, 40.0]),
+            waypoints: Vec::new(),
+            width: 4.0,
+            max_grade: 0.09,
+            bank_slope_deg: 35.0,
+            auto_switchback: true,
+            material: Some("soil".to_string()),
+            clearance_margin: 1.5,
+        };
+        let rep = apply_road(&mut field, &spec, &road, &mut state).unwrap();
+        assert!(
+            rep.compliant && rep.length_m > 380.0,
+            "expected compliant long highway on >192 nav grid: {rep:?}"
+        );
     }
 }

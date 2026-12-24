@@ -7,7 +7,7 @@ use super::{
     ProgressTracker,
     image_io::encode_png,
     session::{
-        Active, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
+        Active, CELL_SETTLE_LIMIT, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
         upload_mesh_pages, upload_scene_streams, virtual_status,
     },
 };
@@ -567,44 +567,25 @@ fn draw_sequence(
     Ok(())
 }
 
+/// Load every page and cell of a streamed world that the camera can see, as an
+/// ordinary picture does before it is drawn. Null for any other world.
+fn settle_cells(active: &mut Active, camera: &Value, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
+    let Some(feed) = active.cells.as_mut() else { return Ok(Value::Null) };
+    let r = active.view.spatial_mut().ok_or("view.diagnose requires a spatial 3D scene")?;
+    let eye = std::array::from_fn(|i| camera["eye"][i].as_f64().unwrap_or(0.) as f32);
+    let missing = feed.finish(&active.store.bundle, r, &active.game, eye, CELL_SETTLE_LIMIT, || {
+        if cancelled.load(Ordering::Acquire) { Err("Capture cancelled".into()) } else { Ok(()) }
+    })?;
+    progress.step_tick();
+    Ok(json!({"missing": missing, "settled": missing == 0}))
+}
+
 fn settle_tiles_diagnose(
     active: &mut Active,
     camera: &Value,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<Value> {
-    // Settle streamed cells if this is a streamed world.
-    if active.cells.is_some() {
-        let r = active
-            .view
-            .spatial_mut()
-            .ok_or("view.diagnose requires a spatial 3D scene")?;
-        for step in 0..16u32 {
-            if cancelled.load(Ordering::Acquire) {
-                return Err("Capture cancelled".into());
-            }
-            let mut opts = camera.as_object().cloned().unwrap_or_default();
-            opts.insert("cut".into(), json!(step == 0));
-            if !r.draw(&active.game, &Value::Object(opts).to_string())? {
-                return Err("frame not presented".into());
-            }
-            if let Some(feed) = active.cells.as_mut() {
-                feed.tick(&active.store.bundle, r, &active.game);
-            }
-            r.pump();
-            progress.step_tick();
-            let in_flight = active
-                .cells
-                .as_ref()
-                .and_then(|c| c.report()["inFlight"].as_u64())
-                .unwrap_or(0);
-            if step >= 8 && in_flight == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
     let r = active
         .view
         .spatial_mut()
@@ -918,6 +899,7 @@ fn run_diagnose(
     )?;
 
     progress.step_phase("warmup", Some(0), Some(u64::from(warmup)));
+    settle_cells(active, &before, cancelled, progress)?;
     let mut tiles = settle_tiles_diagnose(active, &before, cancelled, progress)?;
     let mut before_warmup = before.as_object().cloned().unwrap_or_default();
     before_warmup.insert("cut".into(), json!(true));
@@ -966,6 +948,8 @@ fn run_diagnose(
         }
     }
 
+    // The last tick may have moved the camera or changed which cells are live.
+    let cells = settle_cells(active, &camera, cancelled, progress)?;
     if cut {
         tiles = settle_tiles_diagnose(active, &camera, cancelled, progress)?;
         let mut cam_warmup = camera.as_object().cloned().unwrap_or_default();
@@ -1075,6 +1059,7 @@ fn run_diagnose(
         },
         "delayPages": held_vec,
         "virtualTiles": tiles,
+        "streamedCells": cells,
         "temporal": "one held camera warmup followed by a committed frame without jitter",
         "alpha": alpha,
     });

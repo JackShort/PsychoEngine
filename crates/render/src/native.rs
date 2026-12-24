@@ -1138,16 +1138,100 @@ mod headless_tests {
             }
             look(renderer)
         };
-        let again = until(&mut renderer, |r| r.ground_lamps(0).is_some());
+        let again = until(&mut renderer, |r| r.ground_lamps().is_some());
         assert!(again > (dark + lit) / 2., "{again} between {dark} and {lit}");
         // The first tiles bring another attachment, which the ground follows.
         let layers = [art::material::Layer { slot: 0, id: "stone".into(), virtual_edge: Some(4096), ..Default::default() }];
         renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
         renderer.rebind_kinds();
         until(&mut renderer, |r| r.outgrown().is_none());
-        let again = until(&mut renderer, |r| r.ground_lamps(0).is_some());
+        let again = until(&mut renderer, |r| r.ground_lamps().is_some());
         assert!(again > (dark + lit) / 2., "{again} between {dark} and {lit}");
         assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    /// How bright the shadow of a wall is beside the sunlight, on a slab that
+    /// is an ordinary model and on streamed ground. The colours cancel out.
+    fn shade_on_streamed_ground(name: &str, environment: Value) -> [f32; 2] {
+        let (game, manifest, _) = test_scene();
+        let mut stream = art::visual::Stream::default();
+        let mut quad = |corners: [Vec3; 4], n: Vec3| {
+            let first = stream.indices.len();
+            let v = stream.vertices.len() as u32;
+            stream.vertices.extend(corners.map(|p| art::visual::ModelVertex::new(p, n, Vec2::ZERO)));
+            stream.indices.extend([v, v + 1, v + 2, v, v + 2, v + 3]);
+            let mut piece = art::visual::Piece::measure(&stream, first).unwrap();
+            piece.material = art::visual::Finish { color: [0.3, 0.3, 0.3, 1.], roughness: 0.9, ..Default::default() };
+            piece
+        };
+        let wall = quad([vec3(-9., 0., 0.), vec3(9., 0., 0.), vec3(9., 3., 0.), vec3(-9., 3., 0.)], Vec3::Z);
+        let slab = quad([vec3(-9., 0.02, 12.), vec3(0., 0.02, 12.), vec3(0., 0.02, 0.), vec3(-9., 0.02, 0.)], Vec3::Y);
+        let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
+        manifest.visuals.models[0].pieces = vec![wall, slab];
+        let (page, base) = art::scene::Geometry { visuals: stream, ..Default::default() }.encode(0, "base.bin", 0);
+        manifest.pages = vec![page];
+        let mut project = game.project.clone();
+        project.game.environment = serde_json::from_value(environment).unwrap();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        project.game.play = Some(serde_json::from_value(json!({"levels": {
+            "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
+            "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8, "relief": 0, "ridges": 0},
+                "stream": {"extent": {"min": [-2, 0, -2], "max": [2, 0, 2]}, "assign": true}}
+        }})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        const SIZE: [u32; 2] = [200, 150];
+        let manifest = serde_json::to_string(&manifest).unwrap();
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1.0, false, None, None, None, level).expect("open_headless");
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                renderer.cell_data(&pack.to_string()).expect("cell_data");
+            }
+        }
+        let look = json!({"eye": [0, 14, 5], "target": [0, 0, 4.99], "fov": 50}).to_string();
+        for _ in 0..90 {
+            assert!(renderer.draw(&game, &look).expect("draw"));
+        }
+        renderer.request_capture();
+        assert!(renderer.draw(&game, &look).expect("draw"));
+        let picture = renderer.take_capture().unwrap().unwrap();
+        // Set this to a folder to look at what the test sees.
+        if let Ok(dir) = std::env::var("GROUND_PICTURES") {
+            let mut out = format!("P6 {} {} 255\n", SIZE[0], SIZE[1]).into_bytes();
+            out.extend(picture.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+        }
+        let light = renderer.resolved_now();
+        let clip = renderer.frame.clip;
+        // The mean of a patch two metres long and one wide.
+        let patch = |x: f32, z: f32| {
+            let mut sum = 0.;
+            for i in 0..63 {
+                let p = clip * vec3(x - 1. + (i % 9) as f32 / 4., 0.01, z - 0.5 + (i / 9) as f32 / 6.).extend(1.);
+                let at = [(p.x / p.w * 0.5 + 0.5) * SIZE[0] as f32, (0.5 - p.y / p.w * 0.5) * SIZE[1] as f32].map(|v| v as usize);
+                let k = (at[1] * SIZE[0] as usize + at[0]) * 4;
+                sum += (light[k] + light[k + 1] + light[k + 2]) / 189.;
+            }
+            sum
+        };
+        [-3f32, 3.].map(|x| patch(x, 1.2) / patch(x, 8.))
+    }
+
+    #[test]
+    fn streamed_ground_takes_the_light_of_the_sky_that_models_take() {
+        // The default sky, one without clouds and one of a single colour.
+        let sun = json!([0.2, 0.8, -0.55]);
+        for (name, environment) in [
+            ("default", json!({"sun": sun})),
+            ("clear", json!({"sun": sun, "clouds": 0})),
+            ("even", json!({"sun": sun, "clouds": 0, "sky": {"tint": "#8090a0", "brightness": 1, "ambient": 1}})),
+        ] {
+            let [slab, ground] = shade_on_streamed_ground(name, environment);
+            assert!(slab > 0.02 && slab < 0.8, "{name}: no shadow on the slab to compare with: {slab}");
+            assert!((ground / slab - 1.).abs() < 0.2, "{name}: the shadow keeps {ground} of the light on streamed ground and {slab} on a model");
+        }
     }
 
     #[test]

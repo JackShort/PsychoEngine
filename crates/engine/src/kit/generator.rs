@@ -21,10 +21,10 @@ fn budget() -> u32 {
 impl Generator {
     fn compile(&self) -> Result<Vec<u8>> {
         ensure!(
-            (64..=500_000).contains(&self.budget)
-                && self.examples.len() <= 16
-                && self.description.len() <= 1024,
-            "kit generator needs a budget of 64–500000, at most 16 examples and description at most 1024 bytes"
+            (64..=10_000_000).contains(&self.budget)
+                && self.examples.len() <= 256
+                && self.description.len() <= 16_384,
+            "kit generator needs a budget of 64–10000000, at most 256 examples and description at most 16384 bytes"
         );
         ensure!(
             self.params.kind == "object",
@@ -48,7 +48,7 @@ pub(super) fn validate(v: &Value) -> Result<()> {
             "kit generators must request scene.stage"
         );
         let entries = entries.as_object().context("expected generator map")?;
-        ensure!(entries.len() <= 32, "a kit supports up to 32 generators");
+        ensure!(entries.len() <= 256, "a kit supports up to 256 generators");
         for (key, data) in entries {
             id(key)?;
             let g: Generator = serde_json::from_value(data.clone())?;
@@ -75,7 +75,7 @@ pub(super) fn propose(p: &Project, kit: &Value, args: &Value) -> Result<Value> {
             strings(kit, "permissions")?.contains(&"scene.read"),
             "kit has no scene.read capability"
         );
-        ensure!(rows.len() < 256, "select at most 256 input entities");
+        ensure!(rows.len() < 4096, "select at most 4096 input entities");
         let entity = p
             .by_id(id)
             .with_context(|| format!("missing generator input {id}"))?;
@@ -83,8 +83,8 @@ pub(super) fn propose(p: &Project, kit: &Value, args: &Value) -> Result<Value> {
     }
     let input = json!({"params":params,"entities":rows,"seed":args.int("seed",p.game.seed)?});
     ensure!(
-        input.to_string().len() <= 256 * 1024,
-        "generator inputs exceed 256 KiB"
+        input.to_string().len() <= 16 * 1024 * 1024,
+        "generator inputs exceed 16 MiB"
     );
     let output = vm
         .bounded(&input, generator.budget)
@@ -93,8 +93,8 @@ pub(super) fn propose(p: &Project, kit: &Value, args: &Value) -> Result<Value> {
         .as_array()
         .context("generator must return {ops:[...]}")?;
     ensure!(
-        !ops.is_empty() && ops.len() <= 512,
-        "kit generator must return 1–512 operations"
+        !ops.is_empty() && ops.len() <= 8192,
+        "kit generator must return 1–8192 operations"
     );
     // A preview cannot smuggle changes to acquisition, scripts, or the host
     // into a component generator. Active SDK declarations install separately.
@@ -118,7 +118,21 @@ pub(super) fn propose(p: &Project, kit: &Value, args: &Value) -> Result<Value> {
         );
     }
     let mut preview = p.clone();
-    let changes = crate::author::patch(&mut preview, "scene.patch", &json!({"ops":ops}))?;
+    let changes = if ops.len() <= 4096 {
+        crate::author::patch(&mut preview, "scene.patch", &json!({"ops":ops}))?
+    } else {
+        let mut results = Vec::new();
+        for chunk in ops.chunks(4096) {
+            let part = crate::author::patch(&mut preview, "scene.patch", &json!({"ops":chunk}))?;
+            if results.len() < 16
+                && let Some(items) = part["results"].as_array()
+            {
+                let take = 16 - results.len();
+                results.extend(items.iter().take(take).cloned());
+            }
+        }
+        json!({"applied": ops.len(), "results": results, "truncated": ops.len() > 16})
+    };
     project::validate(&preview)?;
     Ok(
         json!({"id":kit["id"],"version":kit["version"],"generator":name,"kitDigest":world::fingerprint(kit),

@@ -102,6 +102,8 @@ Models in cells that are not live draw too, out to `far.cells`. A forest reaches
 
 Models that can move, because their root has a `Driver` or a body that is not static, don't show past the live cells. These draw as boxes there: models with a skeleton or blend shapes, plain shapes of one color without a material, `Prop` components, and exports without `visuals.cells`. Set `far.standins` to 0 to draw neither boxes nor pictures.
 
+Streamed ground and the grass on it read the light probes at every pixel, as models do, so a shadow is as dark on them as on a model beside it.
+
 Distant models and boxes take their bounce light from the edge of the widest probe grid, as live models past the grids do. So the light of the sky and of sunlit ground stays the same when a cell turns live. The tint that something close by gives is missing until then: a wall beside a sunlit red one is less red, and can be darker.
 
 Distant models cast no shadow on the ground. Under each other they are as dark as the models in their cell make it on average.

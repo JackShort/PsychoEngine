@@ -245,7 +245,11 @@ fn a_model_above_the_portable_blend_shape_limit_is_kept_for_native_projects() {
     let error = bundle::check_records("crowd", records, 0, false).unwrap_err().to_string();
     assert!(error.contains("\"crowd\"") && error.contains("game.budgets.target"), "{error}");
     let error = bundle::check_records("crowd", 0, MAX_KEYS + 1, false).unwrap_err().to_string();
-    assert!(error.contains("1000001 keys") && error.contains("game.budgets.target"), "{error}");
+    assert!(
+        error.contains(&format!("{} keys", MAX_KEYS + 1))
+            && error.contains("game.budgets.target"),
+        "{error}"
+    );
 }
 
 #[test]

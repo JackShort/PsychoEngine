@@ -23,8 +23,8 @@ struct AuthoredChannel {
 pub(super) fn author(target: &mut Source, value: &Value) -> Result<Value> {
     let list: Vec<AuthoredClip> = serde_json::from_value(value.clone())?;
     ensure!(
-        !list.is_empty() && target.rig.clips.len() + list.len() <= 256,
-        "provide clips within the 256-clip limit"
+        !list.is_empty() && target.rig.clips.len() + list.len() <= MAX_CLIPS,
+        "provide clips within the {MAX_CLIPS}-clip limit"
     );
     let mut report = vec![];
     for c in list {
@@ -444,8 +444,8 @@ pub(super) fn transfer(
         operations += (steps + 1)
             * (rig.nodes.len() + target.rig.nodes.len() + rig.morph_count() + packed * 4);
         ensure!(
-            steps <= 4096
-                && operations <= 16_000_000
+            steps <= 65_536
+                && operations <= 256_000_000
                 && target.keys.len() + (steps + 1) * (map.links.len() + 1 + packed) <= NATIVE_MAX_KEYS,
             "retarget sampling budget exceeded. Select fewer clips or a lower fps"
         );

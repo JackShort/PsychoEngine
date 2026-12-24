@@ -1,4 +1,4 @@
-//! VFX reference simulation, shared by the authoring cook and simulation-v2.
+//! VFX reference simulation, shared by the authoring cook and native runtime.
 //! The only mutable inputs are this numeric checkpoint and the explicit
 //! Environment. One step is one logical tick, independently of view count.
 #![allow(dead_code)]

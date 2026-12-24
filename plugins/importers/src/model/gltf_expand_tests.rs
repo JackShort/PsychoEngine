@@ -465,3 +465,37 @@ fn public_asset_import_converts_compressed_gltf_without_the_visual_flag() {
     // A small plain GLB keeps its original unconverted form.
     assert_eq!(import(&mut p, "plain")["asset"]["format"], "glb");
 }
+
+#[test]
+fn an_opaque_model_keeps_the_mask_in_its_vertex_alpha_on_request() {
+    // A mask that changes from corner to corner, on a plain opaque material.
+    let masked = || {
+        let (mut doc, mut data) = plain_grid();
+        let view = doc["accessors"][3]["bufferView"].as_u64().unwrap() as usize;
+        let first = doc["bufferViews"][view]["byteOffset"].as_u64().unwrap_or(0) as usize;
+        for i in 0..SIDE * SIDE {
+            data[first + i * 4 + 3] = (i % 5 * 60) as u8;
+        }
+        doc["materials"] = json!([{"name":"stone","alphaMode":"OPAQUE"}]);
+        doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        glb((doc, data))
+    };
+    let base = json!({"mergeStatic":false,"triangles":500_000});
+    let read = |mode: Option<&str>| {
+        let mut settings = base.clone();
+        if let Some(mode) = mode {
+            settings["vertexColors"] = json!(mode);
+        }
+        let package = convert("grid.glb", &masked(), &settings).unwrap();
+        let alphas = package.imported.stream.vertices.iter().map(|v| v.color[3]).collect::<std::collections::BTreeSet<_>>();
+        (alphas.into_iter().collect::<Vec<_>>(), package.report["vertexColors"].clone())
+    };
+    assert_eq!(read(None), (vec![255], Value::Null));
+    assert_eq!(read(Some("rgb")).0, [255]);
+    let (alphas, report) = read(Some("rgba"));
+    assert_eq!(alphas, [0, 60, 120, 180, 240]);
+    assert_eq!(report["mode"], "rgba");
+    let mut wrong = base.clone();
+    wrong["vertexColors"] = json!("alpha");
+    assert!(convert("grid.glb", &masked(), &wrong).is_err());
+}

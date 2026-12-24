@@ -14,6 +14,10 @@ use std::sync::Arc;
 use world::Project;
 use world::plugin::PluginId;
 
+pub const MAX_INSPECT_SIGHTLINES: usize = 1024;
+pub const MAX_INSPECT_PROFILES: usize = 256;
+pub const MAX_SAMPLE3D_POINTS: usize = 4096;
+
 fn parse_spec(args: &Value) -> Result<TerrainSpec> {
     let raw = args
         .get("spec")
@@ -163,7 +167,10 @@ fn inspect_handler() -> CommandHandler {
 
             let mut sightlines = Vec::new();
             if let Some(arr) = args.get("sightlines").and_then(Value::as_array) {
-                ensure!(arr.len() <= 64, "at most 64 sightlines per inspect request");
+                ensure!(
+                    arr.len() <= MAX_INSPECT_SIGHTLINES,
+                    "at most {MAX_INSPECT_SIGHTLINES} sightlines per inspect request"
+                );
                 for (i, item) in arr.iter().enumerate() {
                     let name = item
                         .opt("name")
@@ -194,7 +201,10 @@ fn inspect_handler() -> CommandHandler {
 
             let mut profiles = Vec::new();
             if let Some(arr) = args.get("profiles").and_then(Value::as_array) {
-                ensure!(arr.len() <= 32, "at most 32 profiles per inspect request");
+                ensure!(
+                    arr.len() <= MAX_INSPECT_PROFILES,
+                    "at most {MAX_INSPECT_PROFILES} profiles per inspect request"
+                );
                 for (i, item) in arr.iter().enumerate() {
                     let name = item
                         .opt("name")
@@ -348,8 +358,8 @@ fn sample3d_handler() -> CommandHandler {
             .and_then(Value::as_array)
             .context("provide an array of [x, z] query points in `points`")?;
         ensure!(
-            !pts.is_empty() && pts.len() <= 256,
-            "terrain.sample3d accepts 1..=256 [x, z] points"
+            !pts.is_empty() && pts.len() <= MAX_SAMPLE3D_POINTS,
+            "terrain.sample3d accepts 1..={MAX_SAMPLE3D_POINTS} [x, z] points"
         );
         let (field, _) = crate::field::TerrainField::evaluate_stack(
             &stored.spec,
@@ -499,7 +509,7 @@ pub fn command_defs() -> Vec<CommandDef> {
             effect: "read",
             signature: "revision? id points:array",
             result: "revision id samples:array",
-            summary: "Sample exact world [x, y, z] position, surface normal, slope, curvature, physical erosion masks, and blended material weights on an authored Partitioned 3D Mesh Terrain for up to 256 [x, z] query points.",
+            summary: "Sample exact world [x, y, z] position, surface normal, slope, curvature, physical erosion masks, and blended material weights on an authored Partitioned 3D Mesh Terrain for up to 4096 [x, z] query points.",
             handler: sample3d_handler(),
         },
     ]
@@ -622,8 +632,8 @@ impl AuthorPlugin for TerrainPlugin {
                 "topoSize".to_string(),
                 json!({
                     "type": "integer",
-                    "minimum": 128,
-                    "maximum": 1024,
+                    "minimum": crate::inspect::MIN_TOPO_SIZE,
+                    "maximum": crate::inspect::MAX_TOPO_SIZE,
                     "description": "Output square PNG edge length in pixels (default: 512)."
                 }),
             );
@@ -639,7 +649,7 @@ impl AuthorPlugin for TerrainPlugin {
                 "sightlines".to_string(),
                 json!({
                     "type": "array",
-                    "maxItems": 64,
+                    "maxItems": MAX_INSPECT_SIGHTLINES,
                     "description": "Landmark sightline queries: [{name?, from: [x,z]|regionOrPadId, to: [x,z]|regionOrPadId, eyeHeight?}]."
                 }),
             );
@@ -647,7 +657,7 @@ impl AuthorPlugin for TerrainPlugin {
                 "profiles".to_string(),
                 json!({
                     "type": "array",
-                    "maxItems": 32,
+                    "maxItems": MAX_INSPECT_PROFILES,
                     "description": "Cross-section elevation profiles: [{name?, from: [x,z]|regionOrPadId, to: [x,z]|regionOrPadId, eyeHeight?, steps?}]."
                 }),
             );
@@ -683,11 +693,11 @@ impl AuthorPlugin for TerrainPlugin {
                                 "maxY": { "type": "number" }
                             }
                         },
-                        "partitionSize": { "type": "number", "minimum": 16, "maximum": 512 },
+                        "partitionSize": { "type": "number", "minimum": crate::schema::MIN_PARTITION_SIZE, "maximum": crate::schema::MAX_PARTITION_SIZE },
                         "resolution": { "description": "draft | author | final | {minEdge,maxEdge,gridStep,voxelSize}" },
-                        "materials": { "type": "array", "maxItems": 16 },
-                        "regions": { "type": "array", "maxItems": 256 },
-                        "modifiers": { "type": "array", "maxItems": 256 },
+                        "materials": { "type": "array", "maxItems": crate::schema::MAX_MATERIALS },
+                        "regions": { "type": "array", "maxItems": crate::schema::MAX_REGIONS },
+                        "modifiers": { "type": "array", "maxItems": crate::schema::MAX_MODIFIERS },
                         "collision": { "type": "boolean" }
                     }
                 }),

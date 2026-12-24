@@ -1,6 +1,6 @@
 # Particles that play a film
 
-An emitter can draw every particle as a moving picture instead of the look of its kind: fire, smoke, dust, a splash, an explosion. The frames lie on one surface, in rows from the top left. Other engines call this a flipbook or SubUV.
+An emitter can draw every particle as a moving picture instead of the look of its kind: fire, smoke, dust, a splash, an explosion. The frames lie on one surface, in rows from the top left. This is also known as a flipbook.
 
 Each particle plays the film from its own birth. Its size, turn, start frame and mirroring can differ from the next one's, so a few dozen particles of one film make a cloud that does not repeat.
 

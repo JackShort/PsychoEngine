@@ -12,8 +12,8 @@ use world::{Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEUI";
 const SNAPSHOT_VERSION: u32 = 1;
-const MAX_SCREEN_LEN: usize = 256;
-const MAX_DIGEST_LEN: usize = 128;
+const MAX_SCREEN_LEN: usize = 2048;
+const MAX_DIGEST_LEN: usize = 256;
 
 /// Returns `true` when `"ui"` is enabled in `project.game.plugin_configs`.
 pub fn is_project_active(project: &Project) -> bool {
@@ -402,5 +402,17 @@ mod tests {
         let mut reg = PluginRegistry::new();
         reg.register(UiPlugin).expect("register UiPlugin");
         assert_eq!(reg.ids(), vec!["ui"]);
+    }
+
+    #[test]
+    fn ui_plugin_state_accepts_long_screen_ids_over_256_bytes() {
+        let mut state = UiPluginState::default();
+        let long_screen = "nested/".repeat(60); // 420 bytes > old 256 byte cap
+        assert!(long_screen.len() > 256);
+        state.set_active_screen(long_screen.clone()).unwrap();
+        let bytes = state.snapshot();
+        let mut restored = UiPluginState::default();
+        restored.restore(&bytes).unwrap();
+        assert_eq!(restored.active_screen, long_screen);
     }
 }

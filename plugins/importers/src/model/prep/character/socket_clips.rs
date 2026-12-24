@@ -34,7 +34,7 @@ impl Capacity {
             "part.clips requires a socket"
         );
         ensure!(
-            self.clips + part.clips.len() <= 256,
+            self.clips + part.clips.len() <= MAX_CLIPS,
             "socket clips exceed character clip budget"
         );
         for (source, name) in &part.clips {

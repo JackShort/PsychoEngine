@@ -101,10 +101,18 @@ impl Default for Ik {
         }
     }
 }
-pub const MAX_FBIK_EFFECTORS: usize = 16;
-pub const MAX_BONE_LIMITS: usize = 64;
-pub const MAX_CONSTRAINTS: usize = 32;
-pub const MAX_INERTIALIZE_CHAIN: usize = 2;
+pub const MAX_LAYERS: usize = 64;
+pub const MAX_LOOK_TARGETS: usize = 64;
+pub const MAX_IK_CHAINS: usize = 64;
+pub const MAX_MORPH_CONTROLS: usize = 2048;
+pub const MAX_FBIK_EFFECTORS: usize = 128;
+pub const MAX_BONE_LIMITS: usize = 1024;
+pub const MAX_CONSTRAINTS: usize = 256;
+pub const MAX_INERTIALIZE_CHAIN: usize = 8;
+pub const MAX_MOTION_CLIPS: usize = crate::visual::evaluator::MAX_CLIPS;
+pub const MAX_CLIP_MARKERS: usize = 4096;
+pub const MAX_MOTION_ROOT_SAMPLES_PER_CLIP: usize = 65_537;
+pub const MAX_MOTION_ROOT_SAMPLES: usize = 1_048_576;
 
 /// Transition style between clips/states.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,13 +936,18 @@ impl Animation {
                     .into(),
             );
         }
-        if self.layers.len() > 8 || self.look.len() > 8 || self.ik.len() > 8 {
-            return Err(
-                "animation budget is 8 layers, 8 look targets and 8 two-bone IK chains".into(),
-            );
+        if self.layers.len() > MAX_LAYERS
+            || self.look.len() > MAX_LOOK_TARGETS
+            || self.ik.len() > MAX_IK_CHAINS
+        {
+            return Err(format!(
+                "animation budget is {MAX_LAYERS} layers, {MAX_LOOK_TARGETS} look targets and {MAX_IK_CHAINS} two-bone IK chains"
+            ));
         }
-        if self.morphs.len() > 128 {
-            return Err("animation budget is 128 morph controls".into());
+        if self.morphs.len() > MAX_MORPH_CONTROLS {
+            return Err(format!(
+                "animation budget is {MAX_MORPH_CONTROLS} morph controls"
+            ));
         }
         let mut changed = std::collections::BTreeSet::new();
         for control in &self.morphs {
@@ -1218,8 +1231,8 @@ impl Presentation {
 
 pub fn validate_motion(tracks: &Motion) -> Result<()> {
     let mut samples = 0usize;
-    if tracks.len() > 256 {
-        return Err("at most 256 motion clips".into());
+    if tracks.len() > MAX_MOTION_CLIPS {
+        return Err(format!("at most {MAX_MOTION_CLIPS} motion clips"));
     }
     locomotion::validate_tracks(tracks)?;
     for (key, track) in tracks {
@@ -1227,14 +1240,14 @@ pub fn validate_motion(tracks: &Motion) -> Result<()> {
         samples += n;
         if !valid_name(key)
             || !(0.0..=86_400.).contains(&track.seconds)
-            || track.markers.len() > 256
+            || track.markers.len() > MAX_CLIP_MARKERS
             || track
                 .markers
                 .iter()
                 .any(|m| !crate::valid_id(&m.name) || !(0.0..=track.seconds).contains(&m.time))
             || n == 1
-            || n > 4097
-            || samples > 65_536
+            || n > MAX_MOTION_ROOT_SAMPLES_PER_CLIP
+            || samples > MAX_MOTION_ROOT_SAMPLES
             || track.root.iter().any(|p| !valid_point(p))
             || n > 0 && (track.seconds <= 0. || track.root[0] != [0.; 3])
         {
@@ -1896,5 +1909,82 @@ mod tests {
             assert!(pose.animate(None, None, Some(command(bad.clone()))).is_err(), "{bad}");
             assert_eq!(pose, before);
         }
+    }
+
+    #[test]
+    fn lifted_layers_ik_constraints_fbik_morphs_and_motion_clip_caps_validate() {
+        let mut pose = Presentation::default();
+        let layers: Vec<_> = (0..24)
+            .map(|i| json!({"clip": format!("layer_{i}"), "weight": 0.5}))
+            .collect();
+        let look: Vec<_> = (0..16)
+            .map(|i| json!({"node": format!("look_{i}"), "target": [0, 1, 2]}))
+            .collect();
+        let ik: Vec<_> = (0..16)
+            .map(|i| json!({"root": format!("r_{i}"), "joint": format!("j_{i}"), "end": format!("e_{i}"), "target": [0, 0, 1]}))
+            .collect();
+        let constraints: Vec<_> = (0..64)
+            .map(|i| json!({"type": "twist", "node": format!("tw_{i}"), "source": format!("src_{i}"), "factor": 0.5}))
+            .collect();
+        let effectors: Vec<_> = (0..32)
+            .map(|i| json!({"node": format!("eff_{i}"), "target": [0, 1, 0]}))
+            .collect();
+        let limits: Vec<_> = (0..128)
+            .map(|i| json!({"node": format!("lim_{i}"), "swing": 0.5}))
+            .collect();
+        let morphs: Vec<_> = (0..300)
+            .map(|i| json!({"node": "head", "target": format!("shape_{i}"), "weight": 0.5}))
+            .collect();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "layers": layers,
+                "look": look,
+                "ik": ik,
+                "constraints": constraints,
+                "fbik": {
+                    "root": "pelvis",
+                    "effectors": effectors,
+                    "limits": limits
+                },
+                "morphs": morphs
+            }))),
+        )
+        .unwrap();
+        let anim = pose.animation.as_ref().unwrap();
+        assert_eq!(anim.layers.len(), 24);
+        assert_eq!(anim.look.len(), 16);
+        assert_eq!(anim.ik.len(), 16);
+        assert_eq!(anim.constraints.len(), 64);
+        assert_eq!(anim.fbik.as_ref().unwrap().effectors.len(), 32);
+        assert_eq!(anim.fbik.as_ref().unwrap().limits.len(), 128);
+        assert_eq!(anim.morphs.len(), 300);
+
+        // Chained inertialization holds up to MAX_INERTIALIZE_CHAIN (8) prior cuts.
+        let mut chain = None;
+        for serial in 1..=7u32 {
+            chain = Some(Inertialize::chain(chain, serial, 0.5, vec![], vec![]));
+        }
+        let mut depth = 0usize;
+        let mut cursor = chain.as_deref();
+        while let Some(node) = cursor {
+            depth += 1;
+            cursor = node.prior.as_deref();
+        }
+        assert_eq!(depth, 7);
+
+        // Motion metadata accepts > 256 clips cleanly.
+        let mut tracks = Motion::new();
+        for i in 0..320 {
+            tracks.insert(
+                format!("clip_{i}"),
+                MotionClip {
+                    seconds: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        validate_motion(&tracks).unwrap();
     }
 }

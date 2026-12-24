@@ -7,16 +7,18 @@ use crate::{
 };
 use std::{f32::consts::TAU, rc::Rc};
 
-/// Ordinary interfaces keep their original 16 MiB texture. The 32 MiB
-/// package envelope allows less than 8M RGBA texels. Leave up to twice
-/// that area for the packing gaps, borders and dynamic font cache.
+/// Ordinary interfaces keep their original 16 MiB texture. Larger packages
+/// grow the atlas on demand up to the target edge limit.
 pub const EDGE: u32 = 2048;
 pub const MAX_EDGE: u32 = EDGE * 2;
-/// A desktop-only game may fill an atlas of this side. Every desktop card
-/// takes it, and the atlas is only as large as the images need.
-pub const NATIVE_MAX_EDGE: u32 = EDGE * 4;
+/// A desktop-only game may fill an atlas up to this side (checked at runtime
+/// against the live GPU's `max_texture_dimension_2d`), and the atlas is only
+/// as large as the images need.
+pub const NATIVE_MAX_EDGE: u32 = EDGE * 8;
 const GLYPH_RESERVE: u32 = EDGE * EDGE / 4;
-pub const MAX_QUADS: usize = 16384;
+pub const DEFAULT_QUAD_CAPACITY: usize = 16_384;
+pub const MAX_QUADS: usize = 262_144;
+pub const MAX_GLYPH_EDGE: usize = 4096;
 pub type Quad = [[f32; 4]; 8];
 
 /// Subset of interface nodes to include in a draw pass.
@@ -169,7 +171,7 @@ pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>, max: u32) -> Re
     sizes.sort_by_key(|s| std::cmp::Reverse(s[1]));
     let area = sizes.iter().map(|[w, h]| u64::from(*w) * u64::from(*h)).sum::<u64>();
     for edge in (EDGE..=max).step_by(128) {
-        if u64::from(edge * edge) >= area + u64::from(GLYPH_RESERVE)
+        if u64::from(edge) * u64::from(edge) >= area + u64::from(GLYPH_RESERVE)
             && let Some((_, sky)) = arrange(&sizes, edge)
             && sky.open() >= GLYPH_RESERVE
         {
@@ -286,7 +288,7 @@ impl Atlas {
         }
         let height = height_q as f32 * 0.25;
         let size = face.metrics_indexed(glyph, height);
-        if size.width > 1024 || size.height > 1024 {
+        if size.width > MAX_GLYPH_EDGE || size.height > MAX_GLYPH_EDGE {
             return None;
         }
         let sigma = blur_q as f32 * 0.25;
@@ -677,15 +679,15 @@ impl Atlas {
             // font size. Inline runs of a rich paragraph each have their own.
             let ratio = self.pixel_ratio;
             let gauge = move |size: f32| {
-                let desired_px = (size * ratio).clamp(4., 320.);
-                let key_q = (desired_px * 4.).round().clamp(16., 1280.) as u16;
+                let desired_px = (size * ratio).clamp(4., 1024.);
+                let key_q = (desired_px * 4.).round().clamp(16., 4096.) as u16;
                 let raster_px = key_q as f32 * 0.25;
-                let scale = if desired_px < 320. {
+                let scale = if desired_px < 1024. {
                     1. / ratio
                 } else {
                     size / raster_px
                 };
-                (desired_px, key_q, axis_aligned && desired_px < 320., scale)
+                (desired_px, key_q, axis_aligned && desired_px < 1024., scale)
             };
             let whole = gauge(text.size);
             let tx = if axis_aligned { matrix.translation.x } else { 0. };
@@ -769,7 +771,7 @@ impl Atlas {
                         );
                     }
                     for g in &line.glyphs {
-                        if self.quads.len() >= MAX_QUADS {
+                        if self.quads.len() + self.panels.len() >= MAX_QUADS {
                             self.dropped += 1;
                             continue;
                         }
@@ -784,7 +786,7 @@ impl Atlas {
                             _ => 0.,
                         };
                         let (height_q, scale) = if blur > SOFT {
-                            let height_q = (desired_px * SOFT / blur * 4.).round().clamp(4., 1280.);
+                            let height_q = (desired_px * SOFT / blur * 4.).round().clamp(4., 4096.);
                             (height_q as u16, text.size / (height_q * 0.25))
                         } else {
                             (key_q, scale)
@@ -993,8 +995,8 @@ impl Atlas {
     /// screen, text, nine-slices, tiles and animated sprites share one draw.
     pub fn composite_plane(&mut self, batch: &plane::Batch<'_>) -> Result<()> {
         let extra = batch.items.len() + 1;
-        if self.quads.len() + extra > MAX_QUADS {
-            return Err("planar world and UI exceed 16384 quads".into());
+        if self.quads.len() + self.panels.len() + extra > MAX_QUADS {
+            return Err(format!("planar world and UI exceed {MAX_QUADS} quads"));
         }
         let viewport = [0., 0., batch.logical.x, batch.logical.y];
         self.quads.push([

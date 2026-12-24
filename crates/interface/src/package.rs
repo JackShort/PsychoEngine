@@ -3,7 +3,15 @@
 use super::*;
 /// A desktop-only game (`game.budgets.target = "native"`) reads its package
 /// from disk. Its images, counted unpacked, can fill the largest atlas.
-const NATIVE_MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+pub const NATIVE_MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
+/// Web package envelope.
+pub const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_IMAGE_EDGE: u32 = 4096;
+pub const MAX_FONTS: usize = 128;
+pub const MAX_IMAGES: usize = 2048;
+pub const MAX_LOCALES: usize = 256;
+pub const MAX_THEMES: usize = 256;
+pub const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
 const MAGIC: &[u8] = b"PUI0001\n";
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -58,7 +66,7 @@ impl Package {
     pub fn open(data: &[u8]) -> Result<Self> {
         // The build held it to the project's target.
         if data.len() > NATIVE_MAX_PACKAGE_BYTES {
-            return Err("UI package exceeds 256 MiB".into());
+            return Err(format!("UI package exceeds {} MiB", NATIVE_MAX_PACKAGE_BYTES >> 20));
         }
         let mut bytes = data
             .strip_prefix(MAGIC)
@@ -76,8 +84,8 @@ impl Package {
         let mut images = Map::new();
         for (key, size) in meta.images {
             let pixels = take(&mut bytes)?;
-            if !size.iter().all(|s| (1..=2048).contains(s))
-                || pixels.len() != (4 * size[0] * size[1]) as usize
+            if !size.iter().all(|s| (1..=MAX_IMAGE_EDGE).contains(s))
+                || pixels.len() != (4 * u64::from(size[0]) * u64::from(size[1])) as usize
             {
                 return Err("invalid UI image".into());
             }
@@ -110,8 +118,6 @@ impl Package {
 #[cfg(feature = "compiler")]
 pub mod compiler {
     use super::*;
-    /// What a browser downloads and holds at once.
-    const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
     #[derive(Deserialize)]
     pub struct Source {
         pub jsx: String,
@@ -132,10 +138,10 @@ pub mod compiler {
             config.initial = json!({})
         }
         if !config.initial.is_object()
-            || config.fonts.len() > 11
-            || config.images.len() > 128
-            || config.strings.len() > 64
-            || config.themes.len() > 32
+            || config.fonts.len() > MAX_FONTS
+            || config.images.len() > MAX_IMAGES
+            || config.strings.len() > MAX_LOCALES
+            || config.themes.len() > MAX_THEMES
         {
             return Err("invalid UI config or resource budget".into());
         }
@@ -164,17 +170,18 @@ pub mod compiler {
     }
     pub fn svg(bytes: &[u8]) -> Result<Image> {
         use resvg::{tiny_skia, usvg};
-        if bytes.len() > 512 * 1024 || bytes.starts_with(&[0x1f, 0x8b]) {
-            return Err("UI accepts uncompressed SVG up to 512 KiB".into());
+        if bytes.len() > MAX_SVG_BYTES || bytes.starts_with(&[0x1f, 0x8b]) {
+            return Err(format!("UI accepts uncompressed SVG up to {} MiB", MAX_SVG_BYTES >> 20));
         }
         let mut options = usvg::Options::default();
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
         let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| format!("SVG {e}"))?;
         let size = tree.size();
-        let scale = (1024. / size.width().max(size.height())).min(2.);
-        let width = (size.width() * scale).ceil().clamp(1., 1024.) as u32;
-        let height = (size.height() * scale).ceil().clamp(1., 1024.) as u32;
+        let edge = MAX_IMAGE_EDGE as f32;
+        let scale = (edge / size.width().max(size.height())).min(2.);
+        let width = (size.width() * scale).ceil().clamp(1., edge) as u32;
+        let height = (size.height() * scale).ceil().clamp(1., edge) as u32;
         let mut out = tiny_skia::Pixmap::new(width, height).ok_or("SVG allocation")?;
         resvg::render(
             &tree,
@@ -242,10 +249,12 @@ pub mod compiler {
         let mut pixels = 0;
         for (name, id) in &config.images {
             let item = image(id)?;
-            if !item.size.iter().all(|n| (1..=2048).contains(n))
-                || item.pixels.len() != (4 * item.size[0] * item.size[1]) as usize
+            if !item.size.iter().all(|n| (1..=MAX_IMAGE_EDGE).contains(n))
+                || item.pixels.len() != (4 * u64::from(item.size[0]) * u64::from(item.size[1])) as usize
             {
-                return Err(format!("invalid UI image {id}, expected RGBA up to 2048 x 2048"));
+                return Err(format!(
+                    "invalid UI image {id}, expected RGBA up to {MAX_IMAGE_EDGE} x {MAX_IMAGE_EDGE}"
+                ));
             }
             pixels += item.pixels.len();
             if pixels > limit {

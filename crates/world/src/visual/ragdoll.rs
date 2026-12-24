@@ -9,8 +9,8 @@ use super::*;
 #[path = "ragdoll/tests.rs"]
 mod tests;
 
-pub const MAX_BONES: usize = 128;
-pub const MAX_REGIONS: usize = 16;
+pub const MAX_BONES: usize = 1024;
+pub const MAX_REGIONS: usize = 128;
 
 /// Canonical camelCase ragdoll region names matching `physics::ragdoll::Region`.
 pub const REGIONS: [&str; 10] = [

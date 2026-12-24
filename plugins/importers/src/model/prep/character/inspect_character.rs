@@ -235,8 +235,8 @@ pub fn cast(p: &Project, revision: &str, a: &Value) -> Result<Value> {
             + required.accepts.len()
             + required.parts.len()
             + required.fit.len()
-            <= 128,
-        "use at most 128 character requirements"
+            <= 1024,
+        "use at most 1024 character requirements"
     );
     ensure!(
         required

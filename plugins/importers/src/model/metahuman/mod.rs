@@ -1369,7 +1369,7 @@ fn jaw_clip(source: &mut Source, basis: Mat4) -> Result<bool> {
     let (_, parent_rotation, _) = parent.to_scale_rotation_translation();
     let rest = Quat::from_array(rig.nodes[jaw].rest.rotation);
     let opened = (parent_rotation.conjugate() * turn * parent_rotation * rest).normalize();
-    if !opened.is_finite() || source.keys.len() >= NATIVE_MAX_KEYS || rig.clips.len() >= 255 {
+    if !opened.is_finite() || source.keys.len() >= NATIVE_MAX_KEYS || rig.clips.len() >= MAX_CLIPS {
         return Ok(false);
     }
     let first = source.keys.len() as u32;
@@ -1611,7 +1611,7 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
         folded_to = folded.folded_to;
         if folded.facial > 0 {
             skeleton_report["facialJoints"] = json!(folded.facial);
-            skeleton_report["keptFacial"] = json!(folded.kept.iter().take(64).collect::<Vec<_>>());
+            skeleton_report["keptFacial"] = json!(folded.kept.iter().take(dna::MAX_DNA_FACIAL_JOINTS).collect::<Vec<_>>());
             skeleton_report["reboundVertices"] = json!(folded.rebound);
             notes.approximated.insert(format!(
                 "{} face joints folded into {} that the engine can drive. Skinning is unchanged at rest. Epic's rig logic is not evaluated",

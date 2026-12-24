@@ -529,15 +529,15 @@ impl Stands {
     pub(super) fn progress(&self) -> ((u64, usize), bool) {
         ((self.version, self.missing.len()), self.missing.is_empty() && !self.spreads)
     }
-    /// `group` is the first bind group after those of the field.
-    pub(super) fn draw(&self, pass: &mut w::RenderPass<'_>, pipeline: &RenderPipeline, group: u32) {
+    /// The groups of the field are bound already.
+    pub(super) fn draw(&self, pass: &mut w::RenderPass<'_>, pipeline: &RenderPipeline) {
         let (Some(rows), Some((_, cells))) = (&self.drawn.rows, &self.drawn.cells) else { return };
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, rows.slice(..));
-        pass.set_bind_group(group, cells, &[]);
+        pass.set_bind_group(2, cells, &[]);
         for (look, start, count) in &self.drawn.ranges {
             let Some(picture) = self.shapes.get(look).and_then(|s| s.as_ref()?.picture.as_ref()) else { continue };
-            pass.set_bind_group(group + 1, &picture.bind, &[]);
+            pass.set_bind_group(3, &picture.bind, &[]);
             pass.draw(0..4, *start..*start + *count);
         }
     }

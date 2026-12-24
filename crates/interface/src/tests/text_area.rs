@@ -388,9 +388,13 @@ fn clipboard_goes_through_the_host_and_paste_keeps_line_breaks() {
     assert!(s.event(&json!({"type":"copy"})).unwrap());
     assert!(s.take_commands().is_empty());
     let before = s.digest();
-    assert!(s.event(&json!({"type":"paste","text":"x".repeat(4097)})).is_err());
-    assert!(s.event(&json!({"type":"paste","text":"x".repeat(4090)})).is_err());
+    assert!(s.event(&json!({"type":"paste","text":"x".repeat(editing::MAX_BYTES + 1)})).is_err());
+    assert!(s.event(&json!({"type":"paste","text":"x".repeat(editing::MAX_BYTES - 6)})).is_err());
     assert_eq!(s.digest(), before);
+    // Pastes larger than the old 4 KiB ceiling succeed cleanly.
+    let mut large = area("", "", "");
+    send(&mut large, json!({"type":"paste","text":"a".repeat(12_000)}));
+    assert_eq!(large.state["value"].as_str().unwrap().len(), 12_000);
     // A single-line input still drops pasted breaks.
     let mut line = super::text_field::editor("ab", "");
     assert!(line.event(&json!({"type":"paste","text":"1\n2"})).unwrap());

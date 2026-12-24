@@ -5,5 +5,5 @@ fn far_field_shader_is_valid() {
     let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     let names = module.entry_points.iter().map(|e| e.name.as_str()).collect::<Vec<_>>();
-    assert_eq!(names, ["terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
+    assert_eq!(names, ["fullscreen", "terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
 }

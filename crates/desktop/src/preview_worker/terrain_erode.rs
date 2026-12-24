@@ -27,7 +27,7 @@ use std::{
 
 /// Minimum and maximum supported terrain grid dimension per axis.
 pub const MIN_GRID_DIM: u32 = 2;
-pub const MAX_GRID_DIM: u32 = 4096;
+pub const MAX_GRID_DIM: u32 = 8193;
 
 /// Minimum and maximum supported erosion iteration count per dispatch.
 pub const MIN_ITERATIONS: u32 = 1;

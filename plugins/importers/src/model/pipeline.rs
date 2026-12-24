@@ -243,8 +243,8 @@ impl Source {
             }
         }
         ensure!(
-            selected.iter().filter(|&&s| s).count() <= 256,
-            "more than 256 selected clips. Supply settings.clips with names or indices"
+            selected.iter().filter(|&&s| s).count() <= MAX_CLIPS,
+            "more than {MAX_CLIPS} selected clips. Supply settings.clips with names or indices"
         );
         Ok(selected)
     }
@@ -413,10 +413,10 @@ impl Source {
         let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
         ensure!(
-            (1..=500_000).contains(&requested)
+            (1..=MAX_TRIANGLES).contains(&requested)
                 && (1..=500_000).contains(&coarse)
                 && (1..=8192).contains(&threshold),
-            "invalid triangle or LOD budget"
+            "triangles must be in 1..{MAX_TRIANGLES}, coarseTriangles in 1..500000 and threshold in 1..8192"
         );
         // Keep each source island's triangle share during reduction. Only after
         // both LODs exist may a static scene be batched by material. This preserves
@@ -1431,7 +1431,13 @@ fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes
         if lightmaps {
             lightmap::check_import(settings, &source.lightmaps)?;
         }
-        prep::import(source, path, settings)
+        // Without a choice the colors stay as glTF defines them.
+        let colors = settings.get("vertexColors").map(|_| vertex_colors::source(&mut source, settings)).transpose()?;
+        let mut data = prep::import(source, path, settings)?;
+        if let Some(colors) = colors {
+            data.report["vertexColors"] = colors;
+        }
+        Ok(data)
     }
 }
 

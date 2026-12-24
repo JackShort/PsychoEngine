@@ -65,23 +65,19 @@ pub fn link_ray_query_custom(src: &str, disable_derivative_uniformity: bool) -> 
     ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
 }
 
-/// Streamed ground. With `lamps`, its own bindings move to group 1 and group 0
-/// holds the frame and its lamps, as for a native plugin.
+/// Streamed ground. Its own bindings are in group 1. Group 0 holds the frame
+/// and its light, as for a native plugin. `lamps` adds the scene's lamps.
 pub fn far_field(lamps: bool) -> String {
     let field = include_str!("shaders/far_field.wgsl");
-    if lamps {
-        let field = field.replace("@group(0)", "@group(1)");
-        return link(&[&field, include_str!("shaders/far_lamps.wgsl")].join("\n"), true);
-    }
+    let bounce = include_str!("shaders/far_bounce.wgsl");
     let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}";
-    [field, dark].join("\n")
+    let lamps = if lamps { include_str!("shaders/far_lamps.wgsl") } else { dark };
+    link(&[field, bounce, lamps].join("\n"), true)
 }
 /// The models of cells that are not live, lit as the ground is. Their own
 /// bindings follow those of the field.
 pub fn far_stands(lamps: bool) -> String {
-    let own = [include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_stands.wgsl")].join("\n");
-    let own = if lamps { own.replace("@group(2)", "@group(3)").replace("@group(1)", "@group(2)").replace("@group(0)", "@group(1)") } else { own };
-    [far_field(lamps), own].join("\n")
+    [&far_field(lamps), include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_stands.wgsl")].join("\n")
 }
 pub fn far_bake() -> String {
     [include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_bake.wgsl")].join("\n")

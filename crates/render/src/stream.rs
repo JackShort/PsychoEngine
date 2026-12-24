@@ -14,7 +14,7 @@ pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String
 }
 
 /// Maximum static box proxies admitted in a scenery manifest.
-pub(crate) const MAX_MANIFEST_PROXIES:usize=32_768;
+pub(crate) const MAX_MANIFEST_PROXIES:usize=art::scene::MAX_PROXIES;
 
 pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
     let max_page_id=art::refinement::Limits::for_native(native).max_page_id;
@@ -22,7 +22,7 @@ pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>max_page_id as usize
       ||manifest.pages.iter().any(|p|p.id>=max_page_id||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
       ||!manifest.pages.is_sorted_by(|a,b|a.id<b.id)
-      ||manifest.proxies.len()>MAX_MANIFEST_PROXIES||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
+      ||manifest.proxies.len()>MAX_MANIFEST_PROXIES{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
 

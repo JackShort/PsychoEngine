@@ -16,7 +16,6 @@ struct U {
     eye: vec4f,
     sun: vec4f,
     direct: vec4f,
-    ambient: vec4f,
     aerial: vec4f,
     screen: vec4f,
     origin_cell: vec4i,
@@ -29,12 +28,10 @@ struct U {
     sun_depth: vec4f, // metres spanned by clip depth
     sun_mid: vec4f,   // clip depth of the centre
     sun_more: vec4f,  // cascade count, detail cascade ready, its texel size
-    // How the sky lights a surface: 0 by height alone, 1 by `sky_diffuse` turned
-    // by the angle that follows and scaled, 2 by `sky_diffuse` as it is. Then
-    // the scale, and what `sky_image` holds as in global.wgsl.
+    // The sky to fade to: 2 in x for the one with clouds, the angle that it is
+    // turned by in y, and what `sky_image` holds in w, as in global.wgsl.
     sky: vec4f,
     zenith: vec4f,
-    sky_diffuse: array<vec4f, 9>,
     gust: vec4f,  // how far the origin has moved, and the wind on plants
     clock: vec4f, // seconds now and in the last frame
     // The wide probe grid: where its first probe is and the step between them,
@@ -45,13 +42,13 @@ struct U {
     grid_size: vec4u,
     grid_slot: vec4u,
 }
-@group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var far_pair: texture_depth_2d_array;
-@group(0) @binding(2) var far_distant: texture_depth_2d_array;
-@group(0) @binding(3) var sun_filter: sampler_comparison;
-@group(0) @binding(4) var far_sky: texture_2d<f32>;
-@group(0) @binding(5) var far_wrap: sampler;
-@group(0) @binding(6) var<storage, read> far_probes: array<array<vec4u, 4>>; // Probe in light.wgsl
+@group(1) @binding(0) var<uniform> u: U;
+@group(1) @binding(1) var far_pair: texture_depth_2d_array;
+@group(1) @binding(2) var far_distant: texture_depth_2d_array;
+@group(1) @binding(3) var sun_filter: sampler_comparison;
+@group(1) @binding(4) var far_sky: texture_2d<f32>;
+@group(1) @binding(5) var far_wrap: sampler;
+@group(1) @binding(6) var<storage, read> far_probes: array<array<vec4u, 4>>; // Probe in light.wgsl
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -282,11 +279,7 @@ fn far_fill(p: vec3f) -> Fill {
     }
     return Fill(o.red / sum, o.green / sum, o.blue / sum);
 }
-// Without probes, the open sky.
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
-    if f.red.x + f.green.x + f.blue.x <= 0. {
-        return far_sky_light(n);
-    }
     let about = vec4f(1., n);
     return max(vec3f(0.), vec3f(dot(f.red, about), dot(f.green, about), dot(f.blue, about)));
 }
@@ -452,18 +445,6 @@ fn far_umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     return sun_walk(p, n, sun);
 }
 
-// Match environment_diffuse in global.wgsl.
-fn far_sky_light(n: vec3f) -> vec3f {
-    if u.sky.x < .5 {
-        return u.ambient.rgb * mix(.22, 1., clamp(.5 + .5 * n.y, 0., 1.));
-    }
-    let turn = select(u.sky.y, 0., u.sky.x > 1.5);
-    let m = vec3f(cos(turn) * n.x - sin(turn) * n.z, n.y, sin(turn) * n.x + cos(turn) * n.z);
-    let a = u.sky_diffuse[0].rgb + u.sky_diffuse[1].rgb * m.x + u.sky_diffuse[2].rgb * m.y + u.sky_diffuse[3].rgb * m.z;
-    let b = u.sky_diffuse[4].rgb * (m.x * m.y) + u.sky_diffuse[5].rgb * (m.y * m.z) + u.sky_diffuse[6].rgb * (m.z * m.x);
-    let c = u.sky_diffuse[7].rgb * (3. * m.y * m.y - 1.) + u.sky_diffuse[8].rgb * (m.x * m.x - m.z * m.z);
-    return max(vec3f(0.), a + b + c) * select(u.ambient.rgb, vec3f(u.sky.z), u.sky.x > 1.5);
-}
 // The sky that distance fades to. Match horizon in global.wgsl.
 fn far_horizon(v: vec3f) -> vec3f {
     let size = vec2f(textureDimensions(far_sky, 0));
@@ -492,7 +473,7 @@ fn far_air(p: vec3f, d: f32) -> f32 {
     let density = exp(-min(h.x, h.y)) * select(1. - span * .5, (1. - exp(-span)) / max(.0001, span), span > .001);
     return exp(-d * (u.aerial.x * density + u.aerial.w));
 }
-// The light around a surface as it mirrors it. The part of the lobe is after Karis 2014.
+// The light around a distant model as it mirrors it. The part of the lobe is after Karis 2014.
 fn far_mirror(fill: Fill, n: vec3f, eye: vec3f, f0: vec3f, rough: f32) -> vec3f {
     let r = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
     let nv = max(abs(dot(n, eye)), .02);
@@ -647,7 +628,7 @@ fn light(v: V, m: Matter) -> Pixel {
     let ndh = max(dot(n, H), 0.0);
     let hdv = max(dot(H, Vdir), 0.0);
 
-    // Calibrated PBR-like direct diffuse + GGX specular + sky hemisphere ambient.
+    // Calibrated PBR-like direct diffuse + GGX specular + bounce and sky light.
     let f0 = mix(vec3f(0.04), albedo, metallic);
     let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - hdv, 5.0);
     let a = max(roughness * roughness, 0.006);
@@ -661,8 +642,8 @@ fn light(v: V, m: Matter) -> Pixel {
     let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
     let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
 
-    let fill = Fill(v.red, v.green, v.blue);
-    let ambient_term = (albedo * (1.0 - metallic) * fill_light(fill, n) + far_mirror(fill, n, Vdir, f0, roughness)) * ao;
+    let around = far_around(Fill(v.red, v.green, v.blue), v.p, n, n, Vdir, f0, roughness);
+    let ambient_term = (albedo * (1.0 - metallic) * around.diffuse + around.mirror) * ao;
     let emissive_term = max(albedo, vec3f(0.15)) * emission;
 
     var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;

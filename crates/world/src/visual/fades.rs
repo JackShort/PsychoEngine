@@ -3,9 +3,8 @@
 use super::{Animation, Presentation, Transition, advance};
 use serde::{Deserialize, Serialize};
 
-// At most eight base samples even under a new request every tick. This
-// matches the separate layer limit and needs only two reusable poses.
-const MAX_PRIOR: usize = 6;
+// Bounded concurrent prior fade history using two reusable pose buffers.
+const MAX_PRIOR: usize = 32;
 
 #[cfg(test)]
 #[path = "fades/tests.rs"]

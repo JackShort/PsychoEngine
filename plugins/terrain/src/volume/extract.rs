@@ -36,11 +36,11 @@ use std::collections::BTreeMap;
 
 /// Horizontal voxel cell count budget per volumetric partition axis.
 const MIN_VOL_XZ_CELLS: usize = 16;
-const MAX_VOL_XZ_CELLS: usize = 64;
+pub const MAX_VOL_XZ_CELLS: usize = 256;
 
 /// Vertical voxel cell count budget per volumetric partition.
 const MIN_VOL_Y_CELLS: usize = 12;
-const MAX_VOL_Y_CELLS: usize = 96;
+pub const MAX_VOL_Y_CELLS: usize = 256;
 
 /// Levenberg-Marquardt regularization damping (`(A^T A + λ I)(x - m) = A^T b`)
 /// preserving sharp creases while staying strictly positive definite.
@@ -667,7 +667,7 @@ pub fn extract_volumetric_partition(
         detail: Stream::default(),
     };
 
-    // 8. Build outward-oriented static `Shape::Mesh` collider (<= 4096 tris, <= u16::MAX verts).
+    // 8. Build outward-oriented static `Shape::Mesh` collider (<= MAX_COLLISION_TRIANGLES_PER_PARTITION tris, <= u16::MAX verts).
     let (
         collision_vertices,
         collision_triangles,
@@ -1850,7 +1850,27 @@ fn build_volumetric_collision_mesh(
         .zip(vertex_normals.iter())
         .map(|(&pos, &normal)| PosNorm { pos, normal })
         .collect();
-    let compacted_pn = meshopt::optimize_vertex_fetch(&mut col_indices, &raw_pn);
+    let mut compacted_pn = meshopt::optimize_vertex_fetch(&mut col_indices, &raw_pn);
+    if compacted_pn.len() > world::physics::MAX_MESH_VERTICES {
+        let safe_target = ((world::physics::MAX_MESH_VERTICES / 2) * 3).min(col_indices.len());
+        let no_locks = vec![false; raw_local_pos.len()];
+        let candidate = meshopt::simplify_with_attributes_and_locks(
+            raw_indices,
+            pos_adapter,
+            &empty_attrs,
+            &empty_weights,
+            0,
+            &no_locks,
+            safe_target,
+            1.0,
+            SimplifyOptions::None,
+            None,
+        );
+        if !candidate.is_empty() && candidate.len() % 3 == 0 {
+            col_indices = meshopt::optimize_vertex_cache(&candidate, raw_local_pos.len());
+            compacted_pn = meshopt::optimize_vertex_fetch(&mut col_indices, &raw_pn);
+        }
+    }
 
     let mut valid_tris: Vec<[u32; 3]> = Vec::with_capacity(col_indices.len() / 3);
     for tri in col_indices.chunks_exact(3) {
@@ -2721,7 +2741,7 @@ mod tests {
         verify_viz3_and_collider(&flat_part);
 
         // Now extract a high-resolution curved arch + Remesh modifier and confirm
-        // curved geometry preserves detail while collision stays <= 4096 tris & <= u16::MAX verts.
+        // curved geometry preserves detail while collision stays <= MAX_COLLISION_TRIANGLES_PER_PARTITION tris & <= u16::MAX verts.
         let arch_spec: TerrainSpec = serde_json::from_value(json!({
             "id": "adaptive_arch",
             "seed": 3,
@@ -2844,6 +2864,58 @@ mod tests {
                 && part.collision_surfaces.iter().any(|s| s == "metal" || s == "gravel"),
             "collision surfaces should reflect 3D cave materials: {:?}",
             part.collision_surfaces
+        );
+    }
+
+    #[test]
+    fn volumetric_extraction_exceeds_legacy_64_xz_and_96_y_cell_caps() {
+        // Verify cell budgets exceed legacy 64 XZ and 96 Y caps up to 256.
+        assert_eq!(vol_axis_cells(128.0, 1.0), 128);
+        assert_eq!(vol_axis_cells(512.0, 1.0), MAX_VOL_XZ_CELLS);
+        let (ys_256, _) = build_canonical_y_axis(0.0, 200.0, 1.0);
+        assert_eq!(ys_256.len() - 1, 200);
+        let (ys_clamped, _) = build_canonical_y_axis(0.0, 600.0, 1.0);
+        assert!(ys_clamped.len() - 1 <= MAX_VOL_Y_CELLS && ys_clamped.len() - 1 > 96);
+
+        // Extract an actual volumetric partition with 72 XZ cells (> 64) and 104 Y cells (> 96).
+        let spec: TerrainSpec = serde_json::from_value(json!({
+            "id": "high_res_vol_cave",
+            "seed": 19,
+            "bounds": { "min": [-36, -36], "max": [36, 36], "minY": -20, "maxY": 60 },
+            "partitionSize": 72,
+            "resolution": { "minEdge": 1.0, "maxEdge": 6.0, "gridStep": 1.0, "voxelSize": 0.25 },
+            "modifiers": [
+                { "kind": "landform", "primitive": "flat", "offsetY": 10.0 }
+            ]
+        }))
+        .unwrap();
+        let grid = PartitionGrid::from_spec(&spec);
+        let field = TerrainField::evaluate_base(&spec).unwrap();
+        let sampler = TunnelSampler {
+            x_range: None,
+            smooth_k: 0.35,
+            wall_mat_override: None,
+        };
+        let (ys_check, _) = build_canonical_y_axis(-4.0, 22.0, 0.25);
+        assert_eq!(ys_check.len() - 1, 104, "expected > 96 Y cells");
+
+        let part = extract_volumetric_partition(
+            &spec,
+            &grid,
+            &field,
+            PartitionCoord { x: 0, z: 0 },
+            (-4.0, 22.0),
+            &sampler,
+            None,
+            test_encode_color,
+        )
+        .expect("volumetric extraction with 72x104x72 cells succeeds");
+        verify_viz3_and_collider(&part);
+        // 72x72 surface grid alone produces > 10,000 raw tris (above 64x64*2 = 8192).
+        assert!(
+            part.raw_triangle_count > 64 * 64 * 2,
+            "expected raw triangles above legacy 64x64 budget, got {}",
+            part.raw_triangle_count
         );
     }
 }

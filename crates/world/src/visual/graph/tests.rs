@@ -286,9 +286,9 @@ fn interrupted_fades_keep_a_chronological_mix_within_the_budget() {
 
     // Keep interrupting. Old sources fall off the front, shares still sum
     // to one and every key stays unique.
-    for _ in 0..12 {
+    for _ in 0..(MAX_FADES + 4) {
         send(&mut slot, json!({"fire":["go"]})).unwrap();
-        run(&mut slot, 2);
+        run(&mut slot, 1);
         let m = slot.as_deref().unwrap();
         assert!(m.fades.len() <= MAX_FADES);
         assert!((total(m) - 1.).abs() < 1e-5, "{}", total(m));
@@ -612,7 +612,7 @@ fn blend_weights_are_exact_at_children_and_continuous_between() {
     assert!(graph(&|v| v["blends"]["plane"]["children"][1]["at"] = json!([0, 0])).unwrap_err().contains("distinct"));
     assert!(graph(&|v| v["blends"]["gait"]["parameter"] = json!("pace")).unwrap_err().contains("float parameter"));
     assert!(graph(&|v| v["blends"]["gait"]["kind"] = json!("3d")).is_err());
-    assert!(graph(&|v| v["blends"]["gait"]["children"] = json!((0..13).map(|i| json!({"clip":"idle","at":i})).collect::<Vec<_>>())).is_err());
+    assert!(graph(&|v| v["blends"]["gait"]["children"] = json!((0..=MAX_CHILDREN).map(|i| json!({"clip":"idle","at":i})).collect::<Vec<_>>())).is_err());
     let mut short = motion();
     short.remove("run");
     assert!(compiled(gait()).check(&short).unwrap_err().contains("no clip run"));
@@ -802,4 +802,81 @@ fn graph_inertialize_transitions_avoid_double_clip_evaluation_and_replay_exact()
         restored.step(&compiled, &clips, tick, 1.).unwrap();
     }
     assert_eq!(crate::fingerprint(&restored), end_hash);
+}
+
+#[test]
+fn large_animation_graph_above_old_caps_validates_and_steps() {
+    let mut parameters = serde_json::Map::new();
+    for i in 0..80 {
+        parameters.insert(format!("p_{i}"), json!({"type": "float", "default": 0.0}));
+    }
+    let children: Vec<_> = (0..24)
+        .map(|i| json!({"clip": format!("blend_clip_{i}"), "at": i as f32}))
+        .collect();
+    let mut states = serde_json::Map::new();
+    states.insert("s_0".into(), json!({"blend": "loco"}));
+    for i in 1..128 {
+        states.insert(format!("s_{i}"), json!({"clip": format!("clip_{i}")}));
+    }
+    let mut transitions = Vec::new();
+    for i in 0..127 {
+        transitions.push(json!({
+            "from": format!("s_{i}"),
+            "to": format!("s_{}", i + 1),
+            "when": [{"parameter": "p_0", "op": ">", "value": (i + 1) as f32}]
+        }));
+    }
+    // Add a multi-condition (> old 8 cap) transition plus > 256 total transitions.
+    let conds: Vec<_> = (0..16)
+        .map(|i| json!({"parameter": format!("p_{i}"), "op": ">=", "value": 0.0}))
+        .collect();
+    transitions.push(json!({
+        "from": "s_0",
+        "to": "s_1",
+        "when": conds
+    }));
+    for i in 0..200 {
+        transitions.push(json!({
+            "from": format!("s_{}", (i % 120) + 1),
+            "to": "s_0",
+            "when": [{"parameter": "p_1", "op": ">", "value": (i + 1) as f32}]
+        }));
+    }
+    assert!(transitions.len() > 256);
+    let mut events = serde_json::Map::new();
+    for i in 1..80 {
+        let clip_ev: Vec<_> = (0..8)
+            .map(|k| json!({"name": format!("ev_{k}"), "time": 0.1 * k as f32}))
+            .collect();
+        events.insert(format!("clip_{i}"), Value::Array(clip_ev));
+    }
+    let spec: Graph = serde_json::from_value(json!({
+        "entry": "s_0",
+        "parameters": parameters,
+        "blends": {
+            "loco": {
+                "kind": "1d",
+                "parameter": "p_0",
+                "children": children
+            }
+        },
+        "states": states,
+        "transitions": transitions,
+        "events": events
+    }))
+    .unwrap();
+    spec.validate().unwrap();
+    let compiled = Compiled::new(spec).unwrap();
+    let mut clips = Motion::new();
+    for i in 0..24 {
+        clips.insert(format!("blend_clip_{i}"), MotionClip { seconds: 1.0, ..Default::default() });
+    }
+    for i in 1..128 {
+        clips.insert(format!("clip_{i}"), MotionClip { seconds: 1.0, ..Default::default() });
+    }
+    let mut m = Machine { id: "large".into(), ..Default::default() };
+    m.step(&compiled, &clips, 1, 1.0).unwrap();
+    assert_eq!(m.state, "s_0");
+    m.step(&compiled, &clips, 2, 1.0).unwrap();
+    assert_eq!(m.state, "s_1");
 }

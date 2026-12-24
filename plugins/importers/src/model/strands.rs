@@ -72,8 +72,14 @@ impl Setting {
                     .with_context(|| format!("groom.{key} must be in {lo}..{hi}"))
             };
             match key.as_str() {
-                "strands" => setting.strands = within(1., 200_000.)?.round() as u32,
-                "segments" => setting.segments = within(1., 32.)?.round() as u32,
+                "strands" => {
+                    setting.strands =
+                        within(1., groom::MAX_DENSITY_STRANDS as f64)?.round() as u32
+                }
+                "segments" => {
+                    setting.segments =
+                        within(1., groom::MAX_STRAND_SEGMENTS as f64)?.round() as u32
+                }
                 "widthMm" => setting.width = within(0.01, 5.)? as f32 * 1e-3,
                 "cover" => setting.cover = within(0., 16.)? as f32,
                 "widestMm" => setting.widest = within(0.01, 5.)? as f32 * 1e-3,
@@ -1074,7 +1080,7 @@ pub fn extract_alembic_guides(bytes: &[u8], max_guides: usize, unit_scale: f32) 
 /// guide roots so hair-card characters without `.abc` files also simulate smoothly.
 #[allow(dead_code)]
 pub fn guides_from_card_metadata(meta: &CardGroomMetadata, segments: usize) -> GroomGuideRig {
-    let segs = segments.clamp(2, 24);
+    let segs = segments.clamp(2, groom::MAX_STRAND_SEGMENTS as usize);
     let mut chains = Vec::with_capacity(meta.guide_roots.len());
     for root in &meta.guide_roots {
         let origin = Vec3::from_array(root.position);
@@ -1434,5 +1440,14 @@ mod tests {
             assert!((sum - 1.0).abs() < 1e-5, "weights must sum to 1: {b:?}");
             assert!((0.0..=1.0).contains(&b.t[0]));
         }
+
+        // Lifted strand and segment ceilings align with art::visual::groom.
+        let parsed = Setting::parse(&json!({"strands": 500_000, "segments": 128}))
+            .unwrap()
+            .unwrap();
+        assert_eq!((parsed.strands, parsed.segments), (500_000, 128));
+        let fine_rig = guides_from_card_metadata(&link.metadata, 64);
+        assert_eq!(fine_rig.chains[0].points.len(), 65);
+        assert_eq!(fine_rig.chains[0].rest_lengths.len(), 64);
     }
 }

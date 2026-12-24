@@ -57,7 +57,9 @@ Occlusion sees only what the depth buffer holds. Geometry behind the camera, out
 
 ## Light clusters
 
-A scene may hold 256 local lights, up from 64. Lights are found through three nested grids around the camera focus. On the standard and film profiles, each level is a **3D height-stratified froxel grid** of `16 × 4 × 16` cells (four vertical height bands per level) so lamps on different floors of a multi-storey interior no longer share a single column or steal each other's light slots. The compact profile and draws with `lightClusters: false` keep 2D vertical columns (`heightSlices = 1`) for backward compatibility.
+A level may place any number of local lights. One picture shows up to 1,024 of them. When more shine, the renderer picks those that look largest from the camera (distance against radius), dims the last of them so none goes out at once, and keeps eight rows for a film. A light keeps its row while it shows, so its shadow maps stay. `cellLights.sharedWithoutRoom` in the frame report counts the lights that wait. A light that a glowing mesh names (`emissive`) must be among the first 255 and always shows.
+
+Lights are found through three nested grids around the camera focus. On the standard and film profiles, each level is a **3D height-stratified froxel grid** of `16 × 4 × 16` cells (four vertical height bands per level) so lamps on different floors of a multi-storey interior no longer share a single column or steal each other's light slots. The compact profile and draws with `lightClusters: false` keep 2D vertical columns (`heightSlices = 1`) for backward compatibility.
 
 | Level | XZ cell | Y slice (3D) | XZ extent | Y span (3D) | Profiles |
 | --- | --- | --- | --- | --- | --- |
@@ -67,7 +69,7 @@ A scene may hold 256 local lights, up from 64. Lights are found through three ne
 
 A shaded point reads the finest level that contains it (in XZ and, when stratified, Y), then loops over that froxel's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's XZ and Y origins snap to its own cell sizes, and lights wholly contained in a finer level skip coarser levels completely. The lists rebuild only when the focus crosses a cell boundary or a light changes.
 
-A froxel keeps the first 32 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells in XZ and Y, so a light beyond every level reaches the points beside it.
+A froxel keeps the first 64 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells in XZ and Y, so a light beyond every level reaches the points beside it.
 
 In crowded froxels with more than two active proxy-shadowed lights on interactive standard opaque surfaces, `main.wgsl::lamp_light` upgrades proxy shadow evaluation to **stochastic two-reservoir importance sampling (RIS)**: lights are ranked by unshadowed contribution (`power × attenuation × NdotL`) using spatio-temporal blue-noise/PCG jitter and at most two candidates trace full triangle-BVH / hardware ray-query shadows per pixel with unbiased `1 / pdf` weighting. Unshadowed and shadow-mapped lights in the same cell evaluate deterministically, and diagnostic views (`lampIrradiance`), offline film, compact, skin, and hair stay deterministic.
 

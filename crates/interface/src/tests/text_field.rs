@@ -159,11 +159,12 @@ fn ime_replaces_only_the_selected_graphemes_once_and_survives_restore() {
 
 #[test]
 fn damaged_ranges_and_text_limits_cannot_mutate_committed_text() {
-    let mut s = editor(&"W".repeat(4096), "");
-    select(&mut s, 4096, 4095);
+    let max = editing::MAX_BYTES;
+    let mut s = editor(&"W".repeat(max), "");
+    select(&mut s, max, max - 1);
     let before = s.digest();
     for event in [
-        json!({"type":"selection","anchor":0,"caret":4097}),
+        json!({"type":"selection","anchor":0,"caret":max + 1}),
         json!({"type":"selection","anchor":-1,"caret":0}),
         json!({"type":"selection","anchor":0,"caret":1.25}),
         json!({"type":"text","text":42}),

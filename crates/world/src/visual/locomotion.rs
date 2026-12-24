@@ -16,7 +16,7 @@ pub use supports::*;
 mod tests;
 
 pub const MOTION_HORIZONS: [f32; 3] = [0.2, 0.4, 0.7];
-pub const MAX_MOTION_SAMPLES: usize = 8192;
+pub const MAX_MOTION_SAMPLES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

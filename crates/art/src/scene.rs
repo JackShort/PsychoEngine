@@ -4,6 +4,9 @@ use bytemuck::{Pod,Zeroable};
 use std::collections::BTreeMap;
 use world::Project;
 
+/// Boxes a level may give to bounce light.
+pub const MAX_PROXIES:usize=32_768;
+
 /// A world-space page. A replacement covers the entire previous primitive set.
 /// Source positions and semantic IDs are never derived from page ordering.
 #[derive(Default)]

@@ -11,6 +11,11 @@ pub use rich::{OBJECT, Run, Style};
 pub use atlas::Raster;
 #[cfg(feature = "compiler")]
 pub use atlas::bake;
+
+pub const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FACES: usize = crate::package::MAX_FONTS + 1;
+pub const MAX_CACHE_ENTRIES: usize = 8192;
+pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub struct Font {
     pub name: String,
     bytes: Vec<u8>,
@@ -142,11 +147,11 @@ impl Fonts {
         Ok(fonts)
     }
     pub fn add(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
-        if bytes.len() > 8 * 1024 * 1024
-            || self.faces.len() >= 12
+        if bytes.len() > MAX_FONT_BYTES
+            || self.faces.len() >= MAX_FACES
             || self.faces.iter().any(|f| f.name == name)
             || name.is_empty()
-            || name.len() > 128
+            || name.len() > 256
         {
             return Err(format!("invalid or duplicate font {name}"));
         }
@@ -376,7 +381,9 @@ impl Fonts {
                 .ceil(),
             (result.lines.len() as f32 * style.line).ceil(),
         ];
-        if self.entries + self.rich_cache.len() >= 1024 || self.count + text.len() > 1024 * 1024 {
+        if self.entries + self.rich_cache.len() >= MAX_CACHE_ENTRIES
+            || self.count + text.len() > MAX_CACHE_BYTES
+        {
             self.cache.clear();
             self.rich_cache.clear();
             self.entries = 0;

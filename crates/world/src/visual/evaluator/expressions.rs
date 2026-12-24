@@ -7,10 +7,10 @@
 use super::inertialize::quat_axis_angle;
 use super::*;
 
-pub const MAX_EXPRESSION_RULES: usize = 256;
-pub const MAX_EXPRESSION_INPUTS: usize = 8;
-pub const MAX_EXPRESSION_DRIVES: usize = 32;
-pub const MAX_EXPRESSION_CONTROLS: usize = 256;
+pub const MAX_EXPRESSION_RULES: usize = 4096;
+pub const MAX_EXPRESSION_INPUTS: usize = 32;
+pub const MAX_EXPRESSION_DRIVES: usize = 256;
+pub const MAX_EXPRESSION_CONTROLS: usize = 2048;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -609,5 +609,115 @@ mod tests {
         assert!((radius - 0.1).abs() < 1e-6, "arc radius {radius} != 0.1");
         let expected_q = Quat::from_rotation_x(FRAC_PI_4 * 0.5);
         assert!(Quat::from_array(pose.local[1].rotation).angle_between(expected_q) < 1e-5);
+    }
+
+    #[test]
+    fn high_capacity_metahuman_expression_rules_controls_inputs_and_drives_evaluate() {
+        let mut morphs = MorphGroups::new();
+        let target_count = 400usize;
+        morphs.insert(
+            0,
+            (0..target_count)
+                .map(|i| MorphTarget {
+                    name: format!("shape_{i}"),
+                    weight: 0.,
+                    wrinkle: [0.; 4],
+                })
+                .collect(),
+        );
+        let mut nodes = vec![Node { name: "head".into(), ..Default::default() }];
+        for i in 0..48 {
+            nodes.push(Node {
+                name: format!("FACIAL_J_{i}"),
+                parent: Some(0),
+                ..Default::default()
+            });
+        }
+        // Build 320 rules (> old 256 cap), including one multi-input (> old 8) + multi-drive (> old 32) rule.
+        let mut rules = Vec::with_capacity(320);
+        for i in 0..319 {
+            rules.push(ExpressionRule {
+                name: format!("rule_{i}"),
+                inputs: vec![ExpressionInput {
+                    source: format!("ctrl_{i}"),
+                    ..Default::default()
+                }],
+                morphs: vec![MorphDrive {
+                    node: Some("head".into()),
+                    target: format!("shape_{i}"),
+                    weight: 0.5,
+                    additive: true,
+                }],
+                ..Default::default()
+            });
+        }
+        rules.push(ExpressionRule {
+            name: "combo_wide".into(),
+            inputs: (0..16)
+                .map(|i| ExpressionInput {
+                    source: format!("ctrl_{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            combine: CombineOp::Min,
+            morphs: (320..368)
+                .map(|i| MorphDrive {
+                    node: Some("head".into()),
+                    target: format!("shape_{i}"),
+                    weight: 1.0,
+                    additive: true,
+                })
+                .collect(),
+            joints: (0..48)
+                .map(|i| JointDrive {
+                    node: format!("FACIAL_J_{i}"),
+                    translation: [0., 0.01, 0.],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let rig = Rig {
+            nodes,
+            morphs,
+            expressions: rules,
+            ..Default::default()
+        };
+        rig.validate(&[]).unwrap();
+
+        let mut controls = BTreeMap::new();
+        for i in 0..320 {
+            controls.insert(format!("ctrl_{i}"), 0.8);
+        }
+        let mut expr = Expressions {
+            controls,
+            rules: vec![],
+            use_rig: true,
+        };
+        expr.validate().unwrap();
+        let anim = Animation {
+            expressions: Some(Box::new(expr)),
+            ..Default::default()
+        };
+        let mut pose = Pose::default();
+        let stats = rig.controlled(
+            &[],
+            Playback {
+                clip: None,
+                seconds: 0.,
+                speed: 1.,
+                looping: true,
+                animation: Some(&anim),
+                model: Mat4::IDENTITY,
+            },
+            &mut pose,
+        );
+        assert_eq!(stats.unresolved, 0);
+        assert_eq!(stats.expressions, 319 + 48 + 48);
+        let w = pose.weights(Some(0));
+        assert!((w[0] - 0.4).abs() < 1e-6);
+        assert!((w[318] - 0.4).abs() < 1e-6);
+        assert!((w[367] - 0.8).abs() < 1e-6);
+        assert!((pose.local[48].translation[1] - 0.008).abs() < 1e-6);
     }
 }

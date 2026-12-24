@@ -20,6 +20,12 @@ pub mod plane;
 pub use draw::DrawFilter;
 pub use panel::{DIEGETIC_ID, Diegetic, RaySurfaceHit};
 pub use pick::{RayPickOutcome, RayTarget};
+pub const MAX_EDIT_BYTES: usize = editing::MAX_BYTES;
+pub const UI_VM_STEP_LIMIT: u32 = 8_000_000;
+const MAX_SELECTIONS: usize = 4096;
+const MAX_COMMANDS: usize = 1024;
+const MAX_OVERLAYS: usize = 64;
+const MAX_VIEWPORT_VARS: usize = 1024;
 mod drag;
 mod spans;
 mod tabs;
@@ -67,11 +73,11 @@ impl Default for Viewport {
 }
 impl Viewport {
     fn validate(&self) -> Result<()> {
-        if !self.size.iter().all(|v| (16.0..=8192.0).contains(v))
+        if !self.size.iter().all(|v| (16.0..=16384.0).contains(v))
             || ![self.scale, self.pixel_ratio, self.text_scale]
                 .iter()
-                .all(|v| (0.25..=4.).contains(v))
-            || !self.safe_area.iter().all(|v| (0.0..=1024.0).contains(v))
+                .all(|v| (0.25..=8.).contains(v))
+            || !self.safe_area.iter().all(|v| (0.0..=4096.0).contains(v))
         {
             return Err("viewport size, safe area or scale outside limits".into());
         }
@@ -262,23 +268,23 @@ impl Surface {
         }
         let interaction: tree::Interaction =
             serde_json::from_value(save["interaction"].clone()).map_err(|e| e.to_string())?;
-        if interaction.selections.len() > 1024
+        if interaction.selections.len() > MAX_SELECTIONS
             || interaction.selections.iter().any(|(id, selection)| {
                 id.is_empty()
-                    || id.len() > 192
+                    || id.len() > tree::MAX_ID_LEN
                     || selection.anchor > editing::MAX_BYTES
                     || selection.caret > editing::MAX_BYTES
             })
             || interaction.composing.len() > editing::MAX_BYTES
-            || interaction.popup.len() > 192
-            || interaction.carry.len() > 192
-            || interaction.over.len() > 192
+            || interaction.popup.len() > tree::MAX_ID_LEN
+            || interaction.carry.len() > tree::MAX_ID_LEN
+            || interaction.over.len() > tree::MAX_ID_LEN
             || interaction
                 .contacts
                 .values()
                 .any(|c| c.origin.iter().any(|v| !v.is_finite()))
-            || interaction.highlight > 256
-            || interaction.typed.len() > 256
+            || interaction.highlight > choice::MAX_CHOICES
+            || interaction.typed.len() > 1024
             || !interaction.typed_at.is_finite()
             || interaction.column.is_some_and(|x| !x.is_finite())
             || interaction
@@ -395,7 +401,7 @@ impl Surface {
             Some("reveal") => self.reveal(e),
             Some("key" | "keydown" | "gamepad" | "tab") if self.traverse_window(e)? => Ok(true),
             Some("push") => {
-                if self.overlays.len() >= 8 {
+                if self.overlays.len() >= MAX_OVERLAYS {
                     return Err("too many test screens".into());
                 }
                 let overlay = &e["screen"];
@@ -417,7 +423,7 @@ impl Surface {
                     point,
                 );
                 let raised = std::mem::take(&mut self.router.outbox);
-                if self.commands.len() + raised.len() <= 128 {
+                if self.commands.len() + raised.len() <= MAX_COMMANDS {
                     self.commands.extend(raised)
                 }
                 routed
@@ -440,8 +446,8 @@ impl Surface {
     pub fn inspect(&self, start: usize, limit: usize, hidden: bool) -> Value {
         let mut report = self.tree.inspect(
             &self.router.input,
-            start.min(1024),
-            limit.clamp(1, 128),
+            start.min(tree::MAX_NODES),
+            limit.clamp(1, 4096),
             hidden,
         );
         report["state"] = self.state.clone();
@@ -476,7 +482,9 @@ impl Surface {
                 view.variables.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        if view.variables.len() > 128 || view.variables.keys().any(|k| !k.starts_with("--")) {
+        if view.variables.len() > MAX_VIEWPORT_VARS
+            || view.variables.keys().any(|k| !k.starts_with("--"))
+        {
             return Err("viewport overrides must be CSS variables".into());
         }
         Ok(view)
@@ -645,13 +653,14 @@ impl Surface {
             "strings":strings,"viewport":view,"rtl":view.rtl(),"reducedMotion":view.reduced_motion});
         let (mut result, model_out, read_keys) = match model_val {
             Value::Object(map) => {
-                let (res, map, keys) = self.vm.eval_tracked_ui_frame(map, &rest, 500000)?;
+                let (res, map, keys) =
+                    self.vm.eval_tracked_ui_frame(map, &rest, UI_VM_STEP_LIMIT)?;
                 (res, Value::Object(map), Some(keys))
             }
             other => {
                 let mut frame = rest;
                 frame["game"] = other.clone();
-                let res = self.vm.bounded(&frame, 500000)?;
+                let res = self.vm.bounded(&frame, UI_VM_STEP_LIMIT)?;
                 (res, other, None)
             }
         };
@@ -663,7 +672,7 @@ impl Surface {
             Value::Array(v) => v,
             _ => return Err("expected a command array".into()),
         };
-        if commands.len() + self.commands.len() > 128 {
+        if commands.len() + self.commands.len() > MAX_COMMANDS {
             return Err("too many UI actions".into());
         }
         for cmd in &commands {

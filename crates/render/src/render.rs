@@ -2260,7 +2260,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
-      r.local.plan.follow(r.lamps.source_count(),r.lamps.cell_shadows());
+      let (own,others)=r.lamps.named();
+      r.local.plan.follow(own,others);
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
@@ -2712,8 +2713,8 @@ impl Renderer{
       report
   }
   /// How streamed ground takes the light of lamps, once that is compiled.
-  fn ground_lamps(&self,i:usize)->Option<(&far_field::Pipelines,&BindGroup)>{
-      self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats())).zip(Some(&self.bind.plugin_frame[i]))
+  fn ground_lamps(&self)->Option<&far_field::Pipelines>{
+      self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats()))
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
@@ -3303,7 +3304,7 @@ impl Renderer{
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw(0..3,0..1);
         }
-        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),self.ground_lamps(i));
+        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),&self.bind.plugin_frame[i],self.ground_lamps());
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));

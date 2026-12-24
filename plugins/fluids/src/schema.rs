@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use world::{Issue, Project, Result, valid_id};
 
 // ============================================================================
-// Native Unconstrained Capacities (replaces legacy Wasmi caps)
+// Native Unconstrained Capacities
 // ============================================================================
 
 pub const MAX_REGIONS: usize = world::budgets::SAFE_MAX_COUNT;
