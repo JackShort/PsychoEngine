@@ -23,16 +23,6 @@ fn part<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
     &source[start..start + source[start..].find(to).unwrap()]
 }
 
-fn device() -> Option<(w::Device, w::Queue)> {
-    let instance = w::Instance::default();
-    let adapter = block_on(instance.request_adapter(&w::RequestAdapterOptions {
-        power_preference: w::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .ok()?;
-    block_on(adapter.request_device(&w::DeviceDescriptor::default())).ok()
-}
-
 /// Run `main` once and read the first `count` numbers it wrote at binding 0.
 fn run(d: &w::Device, q: &w::Queue, source: String, inputs: &[w::BindGroupEntry], count: usize) -> Vec<f32> {
     let module = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -137,7 +127,7 @@ fn environment_diffuse(n:vec3f)->vec3f{return vec3f(9.);}
 
 #[test]
 fn light_on_open_ground_has_no_edge_where_the_probes_end() {
-    let Some((d, q)) = device() else { return };
+    let Some((d, q)) = crate::test_card::device() else { return };
     let focus = vec3(103., 7., -41.);
     // Out to a kilometre, level, up a mountain and down into a valley.
     let points: Vec<Vec3> = (0..300)
@@ -153,7 +143,7 @@ fn light_on_open_ground_has_no_edge_where_the_probes_end() {
 
 #[test]
 fn the_floor_of_a_room_in_a_hole_reads_the_probes_that_see_it() {
-    let Some((d, q)) = device() else { return };
+    let Some((d, q)) = crate::test_card::device() else { return };
     // The camera looks at the air 8 m above the floor. The wide probes all
     // stand outside in bright light and see none of the room.
     let focus = vec3(24., -3., 14.5);
@@ -165,7 +155,7 @@ fn the_floor_of_a_room_in_a_hole_reads_the_probes_that_see_it() {
 
 #[test]
 fn a_probe_lights_its_room_up_to_the_corners_and_nothing_past_the_walls() {
-    let Some((d, q)) = device() else { return };
+    let Some((d, q)) = crate::test_card::device() else { return };
     let light = include_str!("../shaders/light.wgsl");
     let trace = include_str!("../shaders/probes.wgsl");
     let source = [
@@ -217,7 +207,7 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
 
 #[test]
 fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
-    let Some((d, q)) = device() else { return };
+    let Some((d, q)) = crate::test_card::device() else { return };
     let trace = include_str!("../shaders/probes.wgsl");
     let source = [
         "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}

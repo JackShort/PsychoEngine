@@ -293,25 +293,7 @@ impl GpuHarness {
         use crate::gpu::{buf, empty, group, sample, tex, upload};
         use wgpu as w;
 
-        let instance = w::Instance::default();
-        let adapter = wait_gpu(
-            None,
-            instance.request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }),
-        )
-        .ok()?;
-        let (d, q) = wait_gpu(
-            None,
-            adapter.request_device(&w::DeviceDescriptor {
-                label: Some("material override GPU test"),
-                ..Default::default()
-            }),
-        )
-        .ok()?;
+        let (d, q) = crate::test_card::device()?;
 
         let size = 64u32;
         let src = crate::materials::link_virtual(

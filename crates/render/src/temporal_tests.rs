@@ -62,17 +62,7 @@ struct Bench {
 }
 impl Bench {
     fn new() -> Option<Self> {
-        let instance = w::Instance::default();
-        let adapter = wait(instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .ok()?;
-        let (d, q) = wait(adapter.request_device(&w::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .ok()?;
+        let (d, q) = crate::test_card::open(|a| a.limits())?;
         let module = gpu::shader_f16(&d, "temporal trails", &gpu::shader_source::image_formation(), false);
         let pipe = gpu::screen(&d, &module, "temporal", HDR);
         let sampler = d.create_sampler(&w::SamplerDescriptor {

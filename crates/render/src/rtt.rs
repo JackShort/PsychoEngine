@@ -1727,29 +1727,7 @@ mod tests {
             }
         }
 
-        let instance = w::Instance::default();
-        let Ok(adapter) = wait(
-            None,
-            instance.request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }),
-        ) else {
-            eprintln!("skipping RTT GPU test: no WebGPU adapter available");
-            return;
-        };
-        let Ok((d, q)) = wait(
-            None,
-            adapter.request_device(&w::DeviceDescriptor {
-                label: Some("rtt gpu test"),
-                ..Default::default()
-            }),
-        ) else {
-            eprintln!("skipping RTT GPU test: failed to open device");
-            return;
-        };
+        let Some((d, q)) = crate::test_card::device() else { return };
 
         // 1. Compile production `screen.wgsl` (`rtt_blit` + `scene_mip`) and production
         // `main.wgsl` linked with `link_rtt(..., true)` (`visual_depth` + `model_surface`).

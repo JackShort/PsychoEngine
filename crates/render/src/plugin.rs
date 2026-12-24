@@ -978,26 +978,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         // Also validate pipeline creation against create_plugin_frame_bind_group_layout on real wgpu when available.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use std::task::{Context, Poll, Wake, Waker};
-            struct NoopWake;
-            impl Wake for NoopWake {
-                fn wake(self: Arc<Self>) {}
-            }
-            fn wait<F: std::future::Future>(f: F) -> F::Output {
-                let mut f = std::pin::pin!(f);
-                let waker = Waker::from(Arc::new(NoopWake));
-                let mut cx = Context::from_waker(&waker);
-                loop {
-                    if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-                        return v;
-                    }
-                    std::thread::yield_now();
-                }
-            }
-            let instance = wgpu::Instance::default();
-            if let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                && let Ok((device, _queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            {
+            if let Some((device, _queue)) = crate::test_card::device() {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let group0_layout = create_plugin_frame_bind_group_layout(&device);
                 let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1035,7 +1016,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
                     cache: None,
                 });
                 assert!(
-                    wait(scope.pop()).is_none(),
+                    crate::render::native::wait(Some(&device), scope.pop()).is_none(),
                     "plugin pipeline with core group 0 layout failed wgpu validation"
                 );
             }

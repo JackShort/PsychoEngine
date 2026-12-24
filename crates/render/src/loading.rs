@@ -318,8 +318,7 @@ mod tests {
 
     #[test]
     fn the_picture_waits_and_then_fills_its_line() {
-        let Ok(adapter) = pollster(w::Instance::default().request_adapter(&Default::default())) else { return };
-        let Ok((d, q)) = pollster(adapter.request_device(&Default::default())) else { return };
+        let Some((d, q)) = crate::test_card::device() else { return };
         let format = w::TextureFormat::Rgba8Unorm;
         // Such rows need no padding in the copy.
         let (width, height) = (768u32, 432u32);

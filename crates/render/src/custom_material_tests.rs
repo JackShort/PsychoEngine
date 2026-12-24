@@ -32,29 +32,6 @@ fn wait_gpu<F: std::future::Future>(d: Option<&wgpu::Device>, f: F) -> F::Output
     }
 }
 
-fn request_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    use wgpu as w;
-    let instance = w::Instance::default();
-    let adapter = wait_gpu(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }),
-    )
-    .ok()?;
-    wait_gpu(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("custom material GPU test"),
-            ..Default::default()
-        }),
-    )
-    .ok()
-}
-
 fn ortho_camera() -> crate::rig::View {
     let eye = vec3(0.0, 0.0, 5.0);
     let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
@@ -879,7 +856,7 @@ fn collect_draws(batch: &Batch, masked: Option<bool>) -> Vec<(Range<u32>, Range<
 /// `Visual.materials`).
 #[test]
 fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1083,7 +1060,7 @@ fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame(
 /// shading normals and directional sun lighting (`debug_mode = 1`).
 #[test]
 fn gpu_custom_bump_normal_shifts_debug_normal_and_sun_shading() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1242,7 +1219,7 @@ return o;"#
 /// shadows in `visual_cutout`.
 #[test]
 fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1371,7 +1348,7 @@ fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
 /// 4. Custom `Translucent` material outputs partial alpha in the `transparent` pass.
 #[test]
 fn gpu_custom_translucent_material_blends_partial_alpha() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1510,7 +1487,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
 /// `MaterialFunction` + `oe_sample` multi-texture sampling.
 #[test]
 fn gpu_stdlib_noise_voronoi_loop_function_and_multi_texture_oe_sample() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1699,7 +1676,7 @@ return o;"#
 /// streaming, whether its material names the sheet or the actor does.
 #[test]
 fn surface_params_count_toward_the_demand_of_their_layers() {
-    let Some((d, _q)) = request_test_device() else {
+    let Some((d, _q)) = crate::test_card::device() else {
         return;
     };
     let mut project = flat_project();
@@ -1775,7 +1752,7 @@ fn surface_params_count_toward_the_demand_of_their_layers() {
 /// `MaterialOverride.params`) changes rendered pixel color with ZERO shader recompilation.
 #[test]
 fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -1929,7 +1906,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
 /// perturbed tangent normals.
 #[test]
 fn gpu_material_baker_bakes_procedural_brick_albedo_roughness_and_normals() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -2017,7 +1994,7 @@ fn gpu_material_baker_bakes_procedural_brick_albedo_roughness_and_normals() {
 /// `Materials::terrain` resolving a programmable ground material without error.
 #[test]
 fn terrain_custom_material_header_and_materials_terrain_resolve_cleanly() {
-    let Some((d, _q)) = request_test_device() else {
+    let Some((d, _q)) = crate::test_card::device() else {
         return;
     };
     let mut project = world::fixtures::example();
@@ -2153,7 +2130,7 @@ fn headless_piece_fixture(
 /// - End-to-end `Renderer::open_headless` draws WPO cleanly without validation errors.
 #[test]
 fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_animates() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 
@@ -2566,7 +2543,7 @@ fn gpu_zero_param_custom_masters_surface_vertex_and_masked() {
 /// by `custom_master` out of depth order, and each Master binds its own `@group(1)` refract group.
 #[test]
 fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
-    let Some((d, q)) = request_test_device() else {
+    let Some((d, q)) = crate::test_card::device() else {
         return;
     };
 

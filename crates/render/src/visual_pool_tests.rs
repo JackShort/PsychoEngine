@@ -11,11 +11,6 @@ pub(crate) fn block<F: Future>(f: F) -> F::Output {
         std::thread::yield_now();
     }
 }
-fn gpu() -> Option<(Device, Queue)> {
-    let instance = wgpu::Instance::default();
-    let adapter = block(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    block(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
-}
 pub(crate) fn read(d: &Device, q: &Queue, b: &Buffer) -> Vec<u32> {
     let copy = empty(d, "read", B::MAP_READ | B::COPY_DST, b.size() as usize);
     let mut e = d.create_command_encoder(&Default::default());
@@ -58,7 +53,7 @@ struct Rig {
 }
 impl Rig {
     fn new(pages: Vec<(u32, u32)>, budget: usize) -> Option<Self> {
-        let (d, q) = gpu()?;
+        let (d, q) = crate::test_card::device()?;
         let r = Residency::new(budget, WORDS * 4, &pages);
         let (v, i) = r.pool();
         let usage = B::COPY_SRC | B::COPY_DST | B::STORAGE;

@@ -199,14 +199,7 @@ mod tests {
             render::native::{mapped, wait},
         };
         use wgpu as w;
-        let Ok(adapter) = wait(
-            None,
-            w::Instance::default().request_adapter(&Default::default()),
-        ) else {
-            eprintln!("No GPU adapter for the morph readback");
-            return;
-        };
-        let (d, q) = wait(None, adapter.request_device(&Default::default())).unwrap();
+        let Some((d, q)) = crate::test_card::device() else { return };
         // Call both production paths with the same pose in two storage formats.
         let probe = r#"
 @group(0) @binding(70) var<storage,read_write> probe_out:array<vec4f>;

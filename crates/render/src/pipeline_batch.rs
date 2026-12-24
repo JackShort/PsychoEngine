@@ -567,9 +567,7 @@ mod tests {
     #[test]
     fn a_group_compiles_each_pipeline_once_and_returns_the_real_ones() {
         static MADE: AtomicU32 = AtomicU32::new(0);
-        let instance = w::Instance::default();
-        let Ok(adapter) = block_on(instance.request_adapter(&Default::default())) else { return };
-        let Ok((d, _queue)) = block_on(adapter.request_device(&Default::default())) else { return };
+        let Some((d, _queue)) = crate::test_card::device() else { return };
         let runs = Cell::new(0);
         let code = "@compute @workgroup_size(1) fn a(){}\n@compute @workgroup_size(2) fn b(){}";
         let one = |module: &w::ShaderModule, entry: &'static str| {
@@ -624,13 +622,6 @@ mod tests {
         assert_eq!(MADE.load(Ordering::Relaxed), 1);
     }
 
-    fn test_device() -> Option<w::Device> {
-        let instance = w::Instance::default();
-        let adapter = block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, _queue) = block_on(adapter.request_device(&Default::default())).ok()?;
-        Some(device)
-    }
-
     fn make_render(d: &w::Device, m: &w::ShaderModule, label: &str, entry: &str) -> w::RenderPipeline {
         d.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some(label),
@@ -664,7 +655,7 @@ mod tests {
 
     #[test]
     fn together_timed_reports_worker_thread_compile_and_module_timings_in_pass_two() {
-        let Some(d) = test_device() else { return };
+        let Some((d, _queue)) = crate::test_card::device() else { return };
         let code = "@vertex fn v() -> @builtin(position) vec4f { return vec4f(0.); }\n@compute @workgroup_size(1) fn c() {}";
         let pass = Cell::new(0u32);
         let pass1_module = Cell::new(CompileRecord::default());
@@ -725,7 +716,7 @@ mod tests {
         #[cfg(windows)]
         assert!(dxil_global_stats().is_some());
 
-        let Some(d) = test_device() else { return };
+        let Some((d, _queue)) = crate::test_card::device() else { return };
         let code = "@vertex fn v() -> @builtin(position) vec4f { return vec4f(0.); }\n@compute @workgroup_size(1) fn c() {}";
 
         let (m, m_rec) = module_timed(&d, "standalone", code.into());
@@ -749,7 +740,7 @@ mod tests {
 
     #[test]
     fn recorded_timings_do_not_keep_a_device_open() {
-        let Some(d) = test_device() else { return };
+        let Some((d, _)) = crate::test_card::device() else { return };
         // The device owns its callback, and with it this token.
         let token = Arc::new(());
         let held = token.clone();

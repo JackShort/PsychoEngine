@@ -1,24 +1,8 @@
 use super::*;
 use art::refinement::{Bone, Node};
 
-fn block<F: Future>(f: F) -> F::Output {
-    let mut f = std::pin::pin!(f);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut context) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
 pub(super) fn gpu() -> Option<(Device, Queue)> {
-    let mut options = w::InstanceDescriptor::new_without_display_handle();
-    options.backends = w::Backends::from_env().unwrap_or(options.backends);
-    let instance = w::Instance::new(options);
-    let adapter = block(instance.request_adapter(&w::RequestAdapterOptions::default())).ok()?;
-    eprintln!("{:?}", adapter.get_info().backend);
-    let required_limits = adapter.limits();
-    block(adapter.request_device(&w::DeviceDescriptor { required_limits, ..Default::default() })).ok()
+    crate::test_card::open(|adapter| adapter.limits())
 }
 pub(super) fn read<T: Pod>(d: &Device, q: &Queue, b: &Buffer) -> Vec<T> {
     let copy = empty(d, "read", B::MAP_READ | B::COPY_DST, b.size() as usize);

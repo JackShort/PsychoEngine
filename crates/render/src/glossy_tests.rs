@@ -261,24 +261,9 @@ fn films_and_the_compact_profile_keep_a_ray_per_pixel() {
     assert_eq!(start(false, false, json!({"meshTracing":false})), 0.);
 }
 
-fn device() -> Option<(w::Device, w::Queue)> {
-    fn wait<T>(fut: impl Future<Output = T>) -> T {
-        let mut fut = std::pin::pin!(fut);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        loop {
-            if let std::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-                return v;
-            }
-            std::thread::yield_now();
-        }
-    }
-    let adapter = wait(w::Instance::default().request_adapter(&Default::default())).ok()?;
-    let limits = adapter.limits();
-    wait(adapter.request_device(&w::DeviceDescriptor { required_limits: limits, ..Default::default() })).ok()
-}
 /// Runs `entry` of a test shader on `groups` and reads its `rows` results.
 fn run(name: &str, code: &str, entry: &str, groups: [u32; 2], rows: usize) -> Option<Vec<[f32; 4]>> {
-    let (d, q) = device()?;
+    let (d, q) = crate::test_card::open(|a| a.limits())?;
     let pipeline = crate::gpu::cs(&d, &crate::gpu::shader(&d, name, &[&source(Keep::Apart), code].join("\n"), true), entry);
     let out = crate::gpu::empty(&d, "rows", w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC, rows * 16);
     let back = crate::gpu::empty(&d, "rows back", w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST, rows * 16);

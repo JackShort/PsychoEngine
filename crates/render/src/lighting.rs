@@ -1227,13 +1227,7 @@ impl Transport{
             std::thread::yield_now();
         }
     }
-    let instance=w::Instance::default();
-    let Ok(adapter)=wait(None,instance.request_adapter(&w::RequestAdapterOptions{
-        power_preference:w::PowerPreference::HighPerformance,..Default::default()
-    })) else { return; };
-    let Ok((d,q))=wait(None,adapter.request_device(&w::DeviceDescriptor{
-        required_limits:adapter.limits(),..Default::default()
-    })) else { return; };
+    let Some((d,q))=crate::test_card::open(|a|a.limits()) else { return; };
     let mut env=world::Environment::default();
     let total_probes=world::reflections::MAX_PROBES+10;
     for i in 0..total_probes{
@@ -1520,10 +1514,7 @@ impl Transport{
             std::thread::yield_now();
         }
     }
-    let instance=w::Instance::default();
-    let Ok(adapter)=wait(None,instance.request_adapter(&w::RequestAdapterOptions{
-        power_preference:w::PowerPreference::HighPerformance,..Default::default()
-    })) else { return; };
+    let Some(adapter)=crate::test_card::adapter() else { return; };
     let mut desc=w::DeviceDescriptor{
         label:Some("install_traced growth test"),
         required_limits:adapter.limits(),
@@ -1533,7 +1524,7 @@ impl Transport{
     if adapter.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY){
         desc.required_features=w::Features::EXPERIMENTAL_RAY_QUERY;
     }
-    let Ok((d,q))=wait(None,crate::ray_query::request_device(&adapter,desc)) else { return; };
+    let (d,q)=wait(None,crate::ray_query::request_device(&adapter,desc)).unwrap_or_else(|e|panic!("the graphics card did not open: {e}"));
 
     let env=world::Environment::default();
     let terrain=world::Terrain::default();

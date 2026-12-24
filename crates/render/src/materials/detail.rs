@@ -468,11 +468,6 @@ mod tests {
             std::thread::yield_now();
         }
     }
-    fn gpu() -> Option<(w::Device, w::Queue)> {
-        let instance = w::Instance::default();
-        let adapter = block(instance.request_adapter(&w::RequestAdapterOptions::default())).ok()?;
-        block(adapter.request_device(&w::DeviceDescriptor::default())).ok()
-    }
     /// A pyramid whose every level has its own colour.
     fn packet(slot: u32, edge: u32) -> Vec<u8> {
         let mut out = b"MLV1".to_vec();
@@ -511,10 +506,7 @@ mod tests {
 
     #[test]
     fn a_small_pool_steps_down_and_back_with_the_right_pixels() {
-        let Some((d, q)) = gpu() else {
-            eprintln!("no GPU, skipped");
-            return;
-        };
+        let Some((d, q)) = crate::test_card::device() else { return };
         let layers: Vec<_> = (0..3)
             .map(|slot| material::Layer { slot, flags: 32, detail_edge: Some(2048), ..Default::default() })
             .collect();

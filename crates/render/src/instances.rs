@@ -385,19 +385,7 @@ mod tests{
     #[cfg(not(target_arch="wasm32"))]
     #[test]
     fn instances_new_accepts_over_50k_instances_and_512_groups_on_device(){
-        use std::task::{Context,Poll,Waker};
-        fn block_on<T>(future:impl std::future::Future<Output=T>)->T{
-            let mut future=std::pin::pin!(future);
-            loop{
-                if let Poll::Ready(v)=future.as_mut().poll(&mut Context::from_waker(Waker::noop())){
-                    return v;
-                }
-                std::thread::yield_now();
-            }
-        }
-        let instance=wgpu::Instance::default();
-        let Ok(adapter)=block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {return};
-        let Ok((device,_queue))=block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {return};
+        let Some((device,_queue))=crate::test_card::device() else {return};
 
         let groups=sample_groups(600,100);
         let inst=Instances::new(&device,&groups,&[],0,false).expect("60,000 instances across 600 groups must be accepted");

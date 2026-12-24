@@ -768,21 +768,16 @@ mod tests {
         let fwd_src = crate::gpu::shader_source::link_ray_query(include_str!("shaders/main.wgsl"));
         assert!(fwd_src.contains("enable wgpu_ray_query;") && fwd_src.contains("rayQueryInitialize"));
 
-        let instance = w::Instance::default();
-        let Ok(adapter) = block_on(instance.request_adapter(&w::RequestAdapterOptions::default())) else {
-            return;
-        };
+        let Some(adapter) = crate::test_card::adapter() else { return };
         if !adapter.features().contains(RAY_QUERY) {
-            return;
+            return crate::test_card::left_out(format_args!("the rest: {} has no ray queries", adapter.get_info().name));
         }
         let desc = w::DeviceDescriptor {
             label: Some("ray query unit test"),
             required_features: RAY_QUERY,
             ..Default::default()
         };
-        let Ok((device, queue)) = block_on(request_device(&adapter, desc)) else {
-            return;
-        };
+        let (device, queue) = block_on(request_device(&adapter, desc)).unwrap_or_else(|e| panic!("the graphics card did not open: {e}"));
         assert!(enabled(&device));
         // Build both probe (compute) and forward (fragment) ray-query pipelines.
         let _probe = probe_pipeline(&device);
@@ -853,11 +848,11 @@ mod tests {
                 Ok(adapter) if adapter.features().contains(RAY_QUERY) => adapter,
                 Ok(adapter) => {
                     // On Direct3D 12 they need `dxcompiler.dll`, which `scripts/with-env` finds in `target/native`.
-                    eprintln!("skipped on {backends:?}: {} has no ray queries", adapter.get_info().name);
+                    crate::test_card::left_out(format_args!("{backends:?}: {} has no ray queries", adapter.get_info().name));
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("skipped on {backends:?}: {e}");
+                    crate::test_card::left_out(format_args!("{backends:?}: {e}"));
                     continue;
                 }
             };

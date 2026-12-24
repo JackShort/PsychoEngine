@@ -343,26 +343,7 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         }
     }
 
-    let instance = w::Instance::default();
-    let Some(adapter) = wait(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        }),
-    )
-    .ok() else {
-        return;
-    };
-    let Ok((d, q)) = wait(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("viewmodel GPU test"),
-            ..Default::default()
-        }),
-    ) else {
-        return;
-    };
+    let Some((d, q)) = crate::test_card::device() else { return };
 
     // Compile the exact production forward (`main.wgsl`) and image-formation (`screen.wgsl`) shaders.
     let fwd_src = crate::materials::link_virtual(

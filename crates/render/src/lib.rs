@@ -116,6 +116,8 @@ mod quality;mod cascades;mod decals;
 #[doc(hidden)]
 pub mod bends;
 mod skin;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_card;
 #[cfg(test)]
 mod glass_tests;
 mod glossy;

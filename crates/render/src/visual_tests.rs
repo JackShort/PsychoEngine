@@ -1763,28 +1763,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         }
     }
 
-    let instance = w::Instance::default();
-    let Ok(adapter) = wait(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }),
-    ) else {
-        eprintln!("[visual_tests] skipping GPU foliage wind test: no adapter available");
-        return;
-    };
-    let Ok((d, q)) = wait(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("foliage wind GPU test"),
-            ..Default::default()
-        }),
-    ) else {
-        return;
-    };
+    let Some((d, q)) = crate::test_card::device() else { return };
 
     // Append minimal test fragment entry points to the real production main.wgsl so we exercise
     // the exact production `visual`, `visual_depth`, and `visual_near` vertex shaders on Metal.
@@ -2367,28 +2346,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         }
     }
 
-    let instance = w::Instance::default();
-    let Ok(adapter) = wait(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }),
-    ) else {
-        eprintln!("[visual_tests] skipping GPU wetness test: no adapter available");
-        return;
-    };
-    let Ok((d, q)) = wait(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("material wetness GPU test"),
-            ..Default::default()
-        }),
-    ) else {
-        return;
-    };
+    let Some((d, q)) = crate::test_card::device() else { return };
 
     // Compile the exact production `visual_depth`, `visual`, and `model_surface` (`shade_surface`) shaders.
     let src = crate::materials::link_virtual(
@@ -2891,28 +2849,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
         }
     }
 
-    let instance = w::Instance::default();
-    let Ok(adapter) = wait(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }),
-    ) else {
-        eprintln!("[visual_tests] skipping GPU runtime material test: no adapter available");
-        return;
-    };
-    let Ok((d, q)) = wait(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("runtime material overrides GPU test"),
-            ..Default::default()
-        }),
-    ) else {
-        return;
-    };
+    let Some((d, q)) = crate::test_card::device() else { return };
 
     // Compile production shaders with custom material #0 reading f.material_params[0].
     let custom_graph: world::graphics::Graph = serde_json::from_value(json!({
@@ -3289,28 +3226,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
         }
     }
 
-    let instance = w::Instance::default();
-    let Ok(adapter) = wait(
-        None,
-        instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }),
-    ) else {
-        eprintln!("[visual_tests] skipping GPU runtime decal test: no adapter available");
-        return;
-    };
-    let Ok((d, q)) = wait(
-        None,
-        adapter.request_device(&w::DeviceDescriptor {
-            label: Some("runtime decal GPU test"),
-            ..Default::default()
-        }),
-    ) else {
-        return;
-    };
+    let Some((d, q)) = crate::test_card::device() else { return };
 
     let src = crate::materials::link_virtual(
         crate::materials::link(include_str!("shaders/main.wgsl").to_owned(), false),

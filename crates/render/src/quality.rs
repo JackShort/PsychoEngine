@@ -675,19 +675,7 @@ mod tests {
             out
         }
 
-        let instance = w::Instance::default();
-        let Ok(adapter) = wait(None, instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
-            return;
-        };
-        let Ok((d, q)) = wait(None, adapter.request_device(&w::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        })) else {
-            return;
-        };
+        let Some((d, q)) = crate::test_card::open(|a| a.limits()) else { return };
 
         let module = gpu::shader_f16(&d, "tsr test image formation", &gpu::shader_source::image_formation(), false);
         let temporal_pipe = gpu::screen(&d, &module, "temporal", HDR);
@@ -741,7 +729,7 @@ mod tests {
                     changed += usize::from((a[0] - b[0]).abs() > 0.01);
                 }
                 assert!(changed >= 20, "FXAA must filter the staircase at {n}px, changed {changed} pixels");
-                eprintln!("spatial resolve on {}: {n}px, {changed} filtered pixels", adapter.get_info().name);
+                eprintln!("spatial resolve on {}: {n}px, {changed} filtered pixels", d.adapter_info().name);
             }
         }
 
