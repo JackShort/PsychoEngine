@@ -30,7 +30,7 @@ pub(super) struct Shared<'a> {
     index: QueryIndex<'a>,
     /// The same bodies with those of the bake, once something hangs low over
     /// a step and the character controller has to try it.
-    whole: std::cell::OnceCell<QueryIndex<'a>>,
+    whole: std::sync::OnceLock<QueryIndex<'a>>,
     /// The ids of the live blockers, in order.
     pub moved: Vec<String>,
     marks: Vec<Mark>,
@@ -65,7 +65,7 @@ pub(super) struct View<'a> {
     pub layer: &'a Layer,
     pub actor: Option<String>,
     pub revision: String,
-    shared: std::rc::Rc<Shared<'a>>,
+    shared: Arc<Shared<'a>>,
     ignore: Option<String>,
 }
 impl<'a> Shared<'a> {
@@ -74,7 +74,7 @@ impl<'a> Shared<'a> {
         physics: &'a Physics,
         name: &str,
         actor: Option<&str>,
-        skip: &BTreeSet<String>,
+        skip: &BTreeSet<&str>,
     ) -> Result<Self> {
         let profile = &mesh.layer(name)?.profile;
         View::validate_static(mesh, physics)?;
@@ -102,7 +102,13 @@ impl<'a> Shared<'a> {
                 marks.push(Mark::new(id, p.translation, p.rotation));
             }
         }
-        let index = physics.query_index_where(include);
+        // The index sees the bodies in the same order.
+        let next = std::cell::Cell::new(0);
+        let index = physics.query_index_where(|id, _, _| {
+            let found = moved.get(next.get()).is_some_and(|v| v == id);
+            next.set(next.get() + usize::from(found));
+            found
+        });
         Ok(Self {
             index,
             whole: Default::default(),
@@ -143,7 +149,7 @@ impl<'a> View<'a> {
             terrain: t,
             revision: shared.revision(actor),
             actor: actor.map(str::to_string),
-            shared: std::rc::Rc::new(shared),
+            shared: Arc::new(shared),
             ignore: None,
         })
     }
@@ -153,12 +159,12 @@ impl<'a> View<'a> {
         mesh: &'a Mesh,
         physics: &'a Physics,
         name: &str,
-        skip: &BTreeSet<String>,
-    ) -> Result<std::rc::Rc<Shared<'a>>> {
-        Shared::collect(mesh, physics, name, None, skip).map(std::rc::Rc::new)
+        skip: &BTreeSet<&str>,
+    ) -> Result<Arc<Shared<'a>>> {
+        Shared::collect(mesh, physics, name, None, skip).map(Arc::new)
     }
     pub fn member(
-        shared: &std::rc::Rc<Shared<'a>>,
+        shared: &Arc<Shared<'a>>,
         mesh: &'a Mesh,
         t: &'a Terrain,
         physics: &'a Physics,
@@ -516,7 +522,7 @@ mod tests {
         }
         let ids: Vec<_> = (0..9).map(|i| format!("w{i}")).collect();
         let see = |physics: &Physics, skip: &[&str]| {
-            let skip = skip.iter().map(|v| v.to_string()).collect();
+            let skip = skip.iter().copied().collect();
             let shared = View::crowd(&mesh, physics, "walk", &skip).unwrap();
             let member = |id: &String| View::member(&shared, &mesh, &t, physics, "walk", id).unwrap().revision;
             ids.iter().map(member).collect::<Vec<_>>()

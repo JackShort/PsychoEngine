@@ -200,13 +200,13 @@ impl Agent {
         Ok(usize::from(ahead && v.blocked(at, next, None)?.is_none()))
     }
 
+    /// Whether a search has to go on before the follower knows its way.
     fn update_route(
         &mut self,
         v: &View<'_>,
         at: Point,
-        budget: usize,
         leave: Option<&cross::Leave>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let changed = self.track.navigation_revision != v.revision;
         self.track.navigation_revision.clone_from(&v.revision);
         self.track.expansions = 0;
@@ -243,7 +243,7 @@ impl Agent {
         }
         self.last = at;
         if self.route.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(s) = &mut self.spending
             && s.wait > 0
@@ -253,7 +253,7 @@ impl Agent {
                 self.track.navigation_revision.clear();
             }
             s.wait -= 1;
-            return Ok(());
+            return Ok(false);
         }
         if self.track.status == "blocked"
             && !changed
@@ -264,7 +264,7 @@ impl Agent {
                 .as_ref()
                 .is_some_and(|v| v.reason != "changedDuringSearch")
         {
-            return Ok(());
+            return Ok(false);
         }
         self.track.blocked = None;
         self.track.link = None;
@@ -288,10 +288,20 @@ impl Agent {
                 Ok(s) => self.search = Some(s),
                 Err(reason) => {
                     self.fail(reason);
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
+        Ok(true)
+    }
+    /// Go on with the open search. All followers share the budget of a tick, so they take turns.
+    fn search(
+        &mut self,
+        v: &View<'_>,
+        budget: usize,
+        leave: Option<&cross::Leave>,
+    ) -> Result<CharacterMove> {
+        let at = self.last;
         let search = self.search.as_mut().unwrap();
         let prior = search.expansions;
         let to = leave.and_then(|l| l.exit).unwrap_or(self.goal.to);
@@ -341,7 +351,7 @@ impl Agent {
             }
             Outcome::Pending => {}
         }
-        Ok(())
+        self.direct(v, at, leave)
     }
 
     // A ground link joins two baked landings directly. It reserves the gap
@@ -609,13 +619,13 @@ impl Agent {
         let d = delta.clamp_length_max(speed);
         Ok(profile.controller([d.x, 0., d.y]))
     }
+    /// The next move, or nothing while a search is open.
     fn step(
         &mut self,
         v: &View<'_>,
         goal: &Goal,
         leave: Option<&cross::Leave>,
-        budget: usize,
-    ) -> Result<CharacterMove> {
+    ) -> Result<Option<CharacterMove>> {
         if self.goal.profile != goal.profile
             || self.goal.to != goal.to
             || self.goal.to_level != goal.to_level
@@ -696,11 +706,11 @@ impl Agent {
                     self.track.hop += 1;
                     if self.track.hop > world::HZ as u16 {
                         self.fail(Block::new("startBlocked", None, None));
-                        return Ok(p.controller([0.; 3]));
+                        return Ok(Some(p.controller([0.; 3])));
                     }
                     let mut fall = hop::fall(p, self.track.hop as u32);
                     fall.displacement[1] = fall.displacement[1].max(-h.distance);
-                    return Ok(fall);
+                    return Ok(Some(fall));
                 }
             }
             self.track.hop = 0;
@@ -716,16 +726,71 @@ impl Agent {
                 self.track.status = "falling".into();
                 self.track.next = None;
                 self.track.link = None;
-                return Ok(hop::fall(v.profile(), self.track.hop as u32));
+                return Ok(Some(hop::fall(v.profile(), self.track.hop as u32)));
             }
         }
-        self.update_route(v, at, budget, leave)?;
-        self.direct(v, at, leave)
+        if self.update_route(v, at, leave)? {
+            return Ok(None);
+        }
+        self.direct(v, at, leave).map(Some)
     }
 }
 
-/// The fewest followers worth steering on more than one thread.
+/// The fewest followers worth more than one thread.
 const STEERED: usize = if cfg!(debug_assertions) { 4 } else { 32 };
+/// A follower in a tick.
+struct Row<'a, 'b> {
+    id: &'b str,
+    goal: &'b Goal,
+    state: &'b mut Agent,
+    /// It had no state before this tick.
+    fresh: bool,
+    plan: Option<&'b mut coarse::Plan>,
+    shared: Result<Arc<live::Shared<'a>>>,
+    /// What it needs to go on with a search.
+    open: Option<(View<'a>, Option<cross::Leave>)>,
+    intent: Result<Option<CharacterMove>>,
+}
+impl<'a> Row<'a, '_> {
+    /// All that one follower does without regard to the others.
+    fn step(&mut self, mesh: &'a Mesh, t: &'a Terrain, physics: &'a Physics, frame: &Frame<'_>) -> Result<Option<CharacterMove>> {
+        let (id, goal) = (self.id, self.goal);
+        let shared = self.shared.as_ref().map_err(Clone::clone)?;
+        let view = View::member(shared, mesh, t, physics, &goal.profile, id)?;
+        let steered;
+        let resolved;
+        let goal = match (&mesh.tiled, &mut self.plan) {
+            (Some(tiled), Some(plan)) => {
+                // In a streamed world every cell is reachable without a
+                // swap. toLevel names the destination cell.
+                let goal = match goal.to_level.as_deref() {
+                    Some(name) => {
+                        resolved = coarse::named(goal, frame, tiled, name)?;
+                        &resolved
+                    }
+                    None => goal,
+                };
+                let at = view.profile().check_actor(physics, id)?;
+                let prior = (!self.fresh).then_some(&*self.state);
+                let failed = prior.is_some_and(|a| a.track.status == "blocked" && !a.exhausted());
+                let current = prior.map(|a| a.goal.to);
+                steered = plan.steer(tiled, &view, goal, at, failed, current);
+                &steered
+            }
+            _ if goal.cell.is_some() => return Err("navigate cell goals need a streamed world".into()),
+            _ => goal,
+        };
+        if self.fresh {
+            *self.state = Agent::new(goal);
+        }
+        let leave = frame.leave(goal.to_level.as_deref(), goal.exit, goal.to)?;
+        let intent = self.state.step(&view, goal, leave.as_ref())?;
+        if intent.is_none() {
+            self.open = Some((view, leave));
+        }
+        Ok(intent)
+    }
+}
 /// Only active goals and partially completed frontiers enter a snapshot.
 /// Idle games pay no per-tick path cost and never serialize polygon data.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -854,22 +919,22 @@ impl Agents {
         mesh: &Mesh,
         physics: &Physics,
         goals: &BTreeMap<String, Goal>,
-        others: Vec<Mover>,
+        others: Vec<Mover<'_>>,
         result: &mut BTreeMap<String, CharacterMove>,
     ) -> Result<()> {
         let hz = world::HZ as f32;
-        let mut movers = Vec::with_capacity(goals.len());
-        for (id, goal) in goals {
+        // Goals, followers and results have the same names in the same order.
+        let rows: Vec<_> = goals.iter().zip(self.followers.values()).zip(result.values()).collect();
+        let mut movers = world::parallel::par_try_map_indexed(&rows, STEERED, |_, (((id, goal), state), intent)| {
             let profile = &mesh.layer(&goal.profile)?.profile;
-            let state = &self.followers[id];
             let [x, y, z] = state.last;
-            let d = result[id].displacement;
+            let d = intent.displacement;
             let moved = physics
                 .pose(id)
                 .and_then(|p| p.movement.as_ref())
                 .map_or([0.; 3], |m| m.displacement);
-            movers.push(Mover {
-                id: id.clone(),
+            Ok::<_, String>(Mover {
+                id: id.as_str(),
                 at: vec2(x, z),
                 span: [y, y + profile.height],
                 radius: profile.radius,
@@ -880,8 +945,8 @@ impl Agents {
                 mask: profile.mask,
                 steer: goal.avoid && state.steer.free,
                 give: state.steer.give > 0,
-            });
-        }
+            })
+        })?;
         if !movers.iter().any(|m| m.steer) {
             for state in self.followers.values_mut() {
                 state.steer = Steer {
@@ -893,7 +958,6 @@ impl Agents {
         }
         movers.extend(others);
         let near = avoid::Grid::new(&movers, mesh.config.avoidance.range);
-        // Goals, followers and results have the same names in the same order.
         let mut rows = goals
             .values()
             .zip(self.followers.values_mut())
@@ -928,7 +992,7 @@ impl Agents {
                 out = avoid::solve(i, &movers, &near, &mesh.config.avoidance, goal.speed, &allowed);
             }
             state.steer.settle(&out, moved, movers[i].wish.length() / hz);
-            state.steer.nearest = out.nearest.map(|j| movers[j].id.clone());
+            state.steer.nearest = out.nearest.map(|j| movers[j].id.to_string());
             let step = out.velocity / hz;
             state.steer.sent = [step.x, step.y];
             if out.pressed {
@@ -975,11 +1039,13 @@ impl Agents {
         let live = self.current(mesh);
         let mesh = live.as_deref().unwrap_or(mesh);
         let _ = MAX_FOLLOWERS;
-        self.followers.retain(|key, _| goals.contains_key(key));
+        let same = self.followers.keys().eq(goals.keys());
+        if !same {
+            self.followers.retain(|key, _| goals.contains_key(key));
+        }
         self.long.retain(|key, _| goals.contains_key(key));
-        let mut result = BTreeMap::new();
         if goals.is_empty() {
-            return Ok(result);
+            return Ok(BTreeMap::new());
         }
         let start = tick as usize % goals.len();
         let steering = mesh.config.avoidance.enabled;
@@ -1005,62 +1071,71 @@ impl Agents {
                         _ => true,
                     })
                 })
-                .cloned()
+                .map(String::as_str)
                 .collect();
             // A round body under way is steered around like a peer. Once it
             // rests, it blocks cells and the planner routes around it.
+            let mut own = goals.keys().peekable();
             for (id, body, pose) in physics.bodies() {
-                if let Some(other) = Mover::other(mesh, id, body, pose)
-                    && !goals.contains_key(id)
+                while own.next_if(|v| v.as_str() < id).is_some() {}
+                if own.peek().is_none_or(|v| *v != id)
+                    && let Some(other) = Mover::other(mesh, id, body, pose)
                 {
                     if other.velocity.length_squared() > 0.0025 {
-                        mobile.insert(other.id.clone());
+                        mobile.insert(id);
                     }
                     others.push(other);
                 }
             }
         }
-        for (id, goal) in goals.iter().cycle().skip(start).take(goals.len()) {
-            goal.validate()?;
-            if !crowds.contains_key(&goal.profile) {
-                let shared =
-                    View::crowd(mesh, physics, &goal.profile, &mobile)?;
-                crowds.insert(goal.profile.clone(), shared);
-            }
-            let view = View::member(&crowds[&goal.profile], mesh, t, physics, &goal.profile, id)?;
-            let steered;
-            let resolved;
-            let goal = match &mesh.tiled {
-                Some(tiled) => {
-                    // In a streamed world every cell is reachable without a
-                    // swap. toLevel names the destination cell.
-                    let goal = match goal.to_level.as_deref() {
-                        Some(name) => {
-                            resolved = coarse::named(goal, frame, tiled, name)?;
-                            &resolved
-                        }
-                        None => goal,
-                    };
-                    let at = view.profile().check_actor(physics, id)?;
-                    let prior = self.followers.get(id);
-                    let failed = prior.is_some_and(|a| a.track.status == "blocked" && !a.exhausted());
-                    let current = prior.map(|a| a.goal.to);
-                    steered = self.long.entry(id.clone()).or_default().steer(tiled, &view, goal, at, failed, current);
-                    &steered
-                }
-                None if goal.cell.is_some() => return Err("navigate cell goals need a streamed world".into()),
-                None => goal,
-            };
-            let state = self
-                .followers
-                .entry(id.clone())
-                .or_insert_with(|| Agent::new(goal));
-            let budget = mesh.config.expansions_per_tick.saturating_sub(self.spent);
-            let leave = frame.leave(goal.to_level.as_deref(), goal.exit, goal.to)?;
-            let intent = state.step(&view, goal, leave.as_ref(), budget)?;
-            self.spent += state.track.expansions;
-            result.insert(id.clone(), intent);
+        let known: Vec<_> = goals.keys().map(|id| same || self.followers.contains_key(id)).collect();
+        for ((id, goal), _) in goals.iter().zip(&known).filter(|(_, known)| !**known) {
+            self.followers.insert(id.clone(), Agent::new(goal));
         }
+        if mesh.tiled.is_some() {
+            for id in goals.keys().filter(|id| !self.long.contains_key(*id)).collect::<Vec<_>>() {
+                self.long.insert(id.clone(), Default::default());
+            }
+        }
+        // Goals, followers and plans have the same names in the same order.
+        let mut plans = mesh.tiled.is_some().then(|| self.long.values_mut());
+        let mut rows: Vec<_> = goals
+            .iter()
+            .zip(self.followers.values_mut())
+            .zip(known)
+            .map(|(((id, goal), state), known)| Row {
+                id,
+                goal,
+                state,
+                fresh: !known,
+                plan: plans.as_mut().and_then(Iterator::next),
+                shared: goal.validate().and_then(|()| {
+                    if let Some(shared) = crowds.get(&goal.profile) {
+                        return Ok(Arc::clone(shared));
+                    }
+                    let shared = View::crowd(mesh, physics, &goal.profile, &mobile)?;
+                    crowds.insert(goal.profile.clone(), shared.clone());
+                    Ok(shared)
+                }),
+                open: None,
+                intent: Ok(None),
+            })
+            .collect();
+        rows.rotate_left(start);
+        world::parallel::par_for_each_mut(&mut rows, STEERED, |_, row| row.intent = row.step(mesh, t, physics, frame));
+        for row in &mut rows {
+            if let Some((view, leave)) = row.open.take() {
+                let budget = mesh.config.expansions_per_tick.saturating_sub(self.spent);
+                row.intent = row.state.search(&view, budget, leave.as_ref()).map(Some);
+                self.spent += row.state.track.expansions;
+            }
+            if let Err(e) = &row.intent {
+                return Err(e.clone());
+            }
+        }
+        rows.rotate_right(start);
+        let mut result: BTreeMap<_, _> =
+            rows.into_iter().map(|row| (row.id.to_string(), row.intent.ok().flatten().expect("a move"))).collect();
         if steering {
             self.steer(mesh, physics, goals, others, &mut result)?;
         }

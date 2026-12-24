@@ -55,8 +55,8 @@ impl Steer {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Mover {
-    pub id: String,
+pub(super) struct Mover<'a> {
+    pub id: &'a str,
     pub at: Vec2,
     /// Foot and crown elevation. Agents on other floors do not interact.
     pub span: [f32; 2],
@@ -72,13 +72,13 @@ pub(super) struct Mover {
     pub steer: bool,
     pub give: bool,
 }
-impl Mover {
+impl<'a> Mover<'a> {
     fn outranks(&self, other: &Self) -> bool {
         self.priority > other.priority || self.priority == other.priority && self.id < other.id
     }
     /// A capsule or sphere that moves under some other owner: a player, a
     /// crowd member or a dynamic prop. Boxes and decks stay with the planner.
-    pub fn other(mesh: &Mesh, id: &str, body: &world::Body, pose: &world::physics::Pose) -> Option<Self> {
+    pub fn other(mesh: &Mesh, id: &'a str, body: &world::Body, pose: &world::physics::Pose) -> Option<Self> {
         if !pose.enabled || body.sensor || body.kind == BodyKind::Static || mesh.fixed.contains_key(id)
         {
             return None;
@@ -99,7 +99,7 @@ impl Mover {
         let velocity = vec2(moved[0], moved[2]);
         let [x, y, z] = pose.translation;
         Some(Self {
-            id: id.into(),
+            id,
             at: vec2(x, z),
             span: [y - half, y + half],
             radius,
@@ -446,9 +446,10 @@ mod tests {
             ((seed >> 8) as f32 / 16777216. - 0.5) * span
         };
         for (range, span) in [(0.25, 3.), (3., 20.), (3., 100000.), (20., 60.)] {
+            let ids: Vec<_> = (0..200).map(|i| format!("m{i}")).collect();
             let movers = (0..200)
                 .map(|i| Mover {
-                    id: format!("m{i}"),
+                    id: &ids[i],
                     // Some stand exactly on the edge of a cell.
                     at: if i % 5 == 0 {
                         vec2((i / 5 % 6) as f32 - 3., (i / 30) as f32 - 3.) * (range + 3.)
@@ -483,8 +484,8 @@ mod tests {
     }
     #[test]
     fn head_on_agents_choose_opposite_sides() {
-        let mover = |id: &str, x: f32, vx: f32| Mover {
-            id: id.into(),
+        let mover = |id: &'static str, x: f32, vx: f32| Mover {
+            id,
             at: vec2(x, 0.),
             span: [0., 1.8],
             radius: 0.3,
