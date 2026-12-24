@@ -594,8 +594,8 @@ impl Renderer {
             *own = stands::Stands { world: Some(world.clone()), shines, baker: own.baker.take(), ..Default::default() };
         }
         let far = world.stream.far;
-        let visuals = self.steady.world.visuals.as_ref().filter(|_| !manifest.visuals.cells.is_empty());
-        if far.standins == 0 || visuals.is_none() && !own.shines {
+        let visuals = self.steady.world.visuals.as_ref().filter(|_| far.standins > 0 && !manifest.visuals.cells.is_empty());
+        if visuals.is_none() && !own.shines {
             return vec![];
         }
         let size = world.size();
