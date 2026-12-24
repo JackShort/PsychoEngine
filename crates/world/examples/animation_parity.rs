@@ -8,7 +8,8 @@
 //! Every checkpoint hashes the saved actor state, the evaluated skeleton and
 //! morph weights at three points of the frame (between ticks included), and
 //! evaluator stats. Saved snapshots at ticks 40, 95, 160 and 200 are then
-//! restored and replayed, and must reach identical hashes.
+//! restored and replayed, and must reach identical hashes. The skeleton is
+//! evaluated a second time from the same clips in packed form.
 //!
 //! Native: `cargo run --locked -p world --example animation_parity`
 //! WebAssembly: `scripts/animation-parity.sh` builds this file for
@@ -16,9 +17,10 @@
 use glam::{Mat4, Quat};
 use serde_json::{Value, json};
 use world::visual::evaluator::{
-    Channel, Clip, CombineOp, Curve, ExpressionInput, ExpressionRule, JointDrive, Key, Local,
+    Channel, Clip, CombineOp, Curve, ExpressionInput, ExpressionRule, JointDrive, Key, Keys, Local,
     MorphDrive, MorphGroups, MorphTarget, Node, Path, Playback, Pose, PoseStats, Rig,
 };
+use world::visual::evaluator::packed::{Draft, Moving};
 use world::visual::graph::Compiled;
 use world::visual::Motion;
 use world::*;
@@ -331,6 +333,36 @@ fn rig() -> (Rig, Vec<Key>) {
     (rig, keys)
 }
 
+/// The same rig with every clip sampled 30 times a second at 13 bits.
+fn packed(keys: &[Key]) -> (Rig, Vec<u32>) {
+    let (mut rig, _) = rig();
+    let mut words = vec![];
+    for clip in &mut rig.clips {
+        let steps = (clip.length * 30.).round() as usize;
+        let mut draft = Draft { steps, ..Default::default() };
+        for c in clip.channels.drain(..) {
+            let own = &keys[c.first as usize..][..c.count as usize];
+            let samples = (0..=steps).map(|k| {
+                let t = k as f32 / steps as f32 * clip.length;
+                let i = own.partition_point(|k| k.time <= t).clamp(1, own.len() - 1);
+                let (a, b) = (own[i - 1], own[i]);
+                let f = ((t - a.time) / (b.time - a.time)).clamp(0., 1.);
+                if c.path == Path::Rotation {
+                    let [a, b] = [a.value, b.value].map(Quat::from_array);
+                    return a.slerp(b, f).normalize().to_array();
+                }
+                glam::Vec4::from_array(a.value).lerp(glam::Vec4::from_array(b.value), f).to_array()
+            });
+            draft.moving.push(Moving::new(c.node, c.path, samples.collect()));
+        }
+        draft.sort();
+        let block = draft.write(&vec![13; draft.moving.len() * draft.segments()]);
+        rig.packed.push([words.len() as u32, block.len() as u32]);
+        words.extend(block);
+    }
+    (rig, words)
+}
+
 fn fnv(hash: &mut u64, bytes: &[u8]) {
     for b in bytes {
         *hash = (*hash ^ *b as u64).wrapping_mul(0x100_0000_01b3);
@@ -339,7 +371,7 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 
 /// Hash the skeleton, morph weights and evaluator stats at three points of the
 /// frame that ends on this tick.
-fn skeleton(rig: &Rig, keys: &[Key], now: &Presentation, old: &Presentation) -> (String, PoseStats) {
+fn skeleton(rig: &Rig, keys: Keys<'_>, now: &Presentation, old: &Presentation) -> (String, PoseStats) {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut end_stats = PoseStats::default();
     for t in [0.25, 0.5, 1.] {
@@ -399,6 +431,10 @@ fn report() -> Result<String> {
     graph.check(&clips)?;
     let (rig, keys) = rig();
     rig.validate(&keys)?;
+    let (small, words) = packed(&keys);
+    let words = Keys { exact: &[], packed: &words };
+    small.validate(words)?;
+    let keys = Keys::from(&keys);
     let mut lines = vec![];
     let mut actor = Presentation::default();
     let mut saved = vec![];
@@ -415,7 +451,7 @@ fn report() -> Result<String> {
         let machine = actor.animation.as_ref().and_then(|a| a.graph.as_ref()).ok_or("no graph")?;
         heard += machine.events.len();
         if STOPS.contains(&now) {
-            let (skel, stats) = skeleton(&rig, &keys, &actor, &old);
+            let (skel, stats) = skeleton(&rig, keys, &actor, &old);
             if stats.unresolved > 0 || stats.missing_clips > 0 {
                 return Err(format!("tick {now} had unresolved={} missing_clips={}", stats.unresolved, stats.missing_clips));
             }
@@ -440,8 +476,8 @@ fn report() -> Result<String> {
             if stats.ragdoll > 0 { saw_ragdoll = true; }
             let hashes = (fingerprint(&actor), skel);
             lines.push(format!(
-                "run tick {now} state {} skeleton {} in {} heard {heard}",
-                hashes.0, hashes.1, machine.state
+                "run tick {now} state {} skeleton {} packed {} in {} heard {heard}",
+                hashes.0, hashes.1, skeleton(&small, words, &actor, &old).0, machine.state
             ));
             reached.insert(now, hashes);
         }
@@ -461,7 +497,7 @@ fn report() -> Result<String> {
             let old = actor.clone();
             tick(&mut actor, &graph, &clips, now)?;
             if now == 216 || now == 300 {
-                let (skel, _) = skeleton(&rig, &keys, &actor, &old);
+                let (skel, _) = skeleton(&rig, keys, &actor, &old);
                 let hashes = (fingerprint(&actor), skel);
                 if reached.get(&now) != Some(&hashes) {
                     return Err(format!("the replay from tick {from} diverged by tick {now}"));

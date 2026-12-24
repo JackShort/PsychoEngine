@@ -156,6 +156,10 @@ pub struct Rig {
     pub nodes: Vec<Node>,
     pub skins: Vec<Skin>,
     pub clips: Vec<Clip>,
+    /// First word and word count of the [`packed`] tracks of each clip, or
+    /// two zeros. Empty when every clip is made of exact keys only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packed: Vec<[u32; 2]>,
     #[serde(default, skip_serializing_if = "MorphGroups::is_empty")]
     pub morphs: MorphGroups,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -181,7 +185,8 @@ impl Rig {
     pub fn joint_count(&self) -> usize {
         self.skins.iter().map(|s| s.joints.len()).sum()
     }
-    pub fn validate(&self, keys: &[Key]) -> Result<(), String> {
+    pub fn validate<'k>(&self, keys: impl Into<Keys<'k>>) -> Result<(), String> {
+        let keys = keys.into();
         self.validate_morphs()?;
         self.validate_expressions()?;
         if self.nodes.len() > MAX_NODES
@@ -214,47 +219,60 @@ impl Rig {
                 return Err("invalid skin joints or inverse bind transforms".into());
             }
         }
-        let packed = self
+        let groups = self
             .morphs
             .values()
             .map(|v| v.len().div_ceil(4))
             .sum::<usize>();
         let mut names = BTreeSet::new();
         let mut records = 0usize;
-        for clip in &self.clips {
+        if !self.packed.is_empty() && self.packed.len() != self.clips.len() {
+            return Err("invalid packed clip count".into());
+        }
+        for (index, clip) in self.clips.iter().enumerate() {
+            let block = match self.packed.get(index) {
+                Some(&[first, count]) if count > 0 => {
+                    let end = (first as usize).saturating_add(count as usize);
+                    let words = keys.packed.get(first as usize..end).ok_or("invalid packed clip range")?;
+                    packed::validate(words, clip.length)?
+                }
+                _ => vec![],
+            };
             if !names.insert(&clip.name)
                 || clip.name.is_empty()
                 || clip.name.len() > crate::visual::MAX_CLIP_NAME
                 || !(0.0..=86_400.).contains(&clip.length)
-                || clip.channels.is_empty()
-                || clip.channels.len() > self.nodes.len() * 3 + packed
+                || clip.channels.is_empty() && block.is_empty()
+                || clip.channels.len() + block.len() > self.nodes.len() * 3 + groups
             {
                 return Err("invalid clip name, length or channel count".into());
             }
             let mut targets = BTreeSet::new();
-            for ch in &clip.channels {
-                let invalid = match ch.path {
+            for (node, path) in block.into_iter().chain(clip.channels.iter().map(|c| (c.node, c.path))) {
+                let invalid = match path {
                     Path::Weights(first) => {
                         first % 4 != 0
                             || self
                                 .morphs
-                                .get(&ch.node)
+                                .get(&node)
                                 .is_none_or(|v| first as usize >= v.len())
                     }
                     _ => self
                         .nodes
-                        .get(ch.node)
+                        .get(node)
                         .is_none_or(|node| node.matrix.is_some()),
                 };
-                if invalid || !targets.insert((ch.node, ch.path)) {
+                if invalid || !targets.insert((node, path)) {
                     return Err(format!("invalid target in clip {}", clip.name));
                 }
+            }
+            for ch in &clip.channels {
                 records = records.saturating_add((ch.count as usize).saturating_mul(ch.stride()));
                 // One rig serves every project. The build holds a scene to its own.
                 if records > NATIVE_MAX_KEYS {
                     return Err("animation key budget exceeded".into());
                 }
-                ch.validate(keys, clip.length)?;
+                ch.validate(keys.exact, clip.length)?;
             }
         }
         Ok(())
@@ -282,14 +300,15 @@ impl Rig {
 
     /// Missing selection means bind pose. Time comes from simulation or the
     /// controller, independent of display refresh rate or previous seeks.
-    pub fn sample(
+    pub fn sample<'k>(
         &self,
-        keys: &[Key],
+        keys: impl Into<Keys<'k>>,
         clip: Option<usize>,
         seconds: f32,
         looping: bool,
         out: &mut Pose,
     ) {
+        let keys = keys.into();
         out.footprints.clear();
         self.locals(
             keys,
@@ -304,7 +323,7 @@ impl Rig {
     }
     pub(super) fn locals(
         &self,
-        keys: &[Key],
+        keys: Keys<'_>,
         clip: Option<usize>,
         seconds: f32,
         looping: bool,
@@ -319,22 +338,41 @@ impl Rig {
             row.clear();
             row.extend(targets.iter().map(|target| target.weight));
         }
-        if let Some(clip) = clip.and_then(|i| self.clips.get(i)) {
+        if let Some((index, clip)) = clip.and_then(|i| Some((i, self.clips.get(i)?))) {
             let t = clip.at(seconds, looping);
-            for channel in &clip.channels {
-                let value = channel.sample(keys, t);
-                let node = &mut local[channel.node];
-                match channel.path {
-                    Path::Translation => node.translation = value.truncate().to_array(),
-                    Path::Scale => node.scale = value.truncate().to_array(),
-                    Path::Rotation => node.rotation = value.to_array(),
+            let mut put = |node: usize, path, value: Vec4| {
+                let local = &mut local[node];
+                match path {
+                    Path::Translation => local.translation = value.truncate().to_array(),
+                    Path::Scale => local.scale = value.truncate().to_array(),
+                    Path::Rotation => local.rotation = value.to_array(),
                     Path::Weights(first) => {
-                        let out = morphs.get_mut(&channel.node).expect("validated morph node");
+                        let out = morphs.get_mut(&node).expect("validated morph node");
                         for (w, v) in out[first as usize..].iter_mut().zip(value.to_array()) {
                             *w = v.clamp(-MORPH_LIMIT, MORPH_LIMIT);
                         }
                     }
                 }
+            };
+            for channel in &clip.channels {
+                put(channel.node, channel.path, channel.sample(keys.exact, t));
+            }
+            if let Some(block) = self.block(index, keys) {
+                // The pose already starts at rest.
+                packed::read(block, clip.length, t, |_, _| (), put);
+            }
+        }
+    }
+    /// What a track would hold at the rest pose.
+    pub(super) fn rest_value(&self, node: usize, path: Path) -> Vec4 {
+        let rest = &self.nodes[node].rest;
+        match path {
+            Path::Translation => Vec3::from_array(rest.translation).extend(0.),
+            Path::Scale => Vec3::from_array(rest.scale).extend(0.),
+            Path::Rotation => Vec4::from_array(rest.rotation),
+            Path::Weights(first) => {
+                let targets = &self.morphs[&node][first as usize..];
+                Vec4::from_array(std::array::from_fn(|i| targets.get(i).map_or(0., |t| t.weight)))
             }
         }
     }
@@ -373,10 +411,11 @@ impl Rig {
     }
     /// Order is deterministic. Crossfade base poses first, overlay masked
     /// local tracks in declared order, then solve look and two-bone targets.
-    pub fn controlled(&self, keys: &[Key], sample: Playback<'_>, out: &mut Pose) -> PoseStats {
+    pub fn controlled<'k>(&self, keys: impl Into<Keys<'k>>, sample: Playback<'_>, out: &mut Pose) -> PoseStats {
         self.controlled_staged(keys, sample, out, Default::default())
     }
-    pub fn controlled_staged(&self, keys: &[Key], sample: Playback<'_>, out: &mut Pose, blend: crate::visual::joints::Blend<'_>) -> PoseStats {
+    pub fn controlled_staged<'k>(&self, keys: impl Into<Keys<'k>>, sample: Playback<'_>, out: &mut Pose, blend: crate::visual::joints::Blend<'_>) -> PoseStats {
+        let keys = keys.into();
         let Playback {
             clip,
             seconds,
@@ -501,15 +540,13 @@ impl Rig {
             } else {
                 time.clamp(0., c.length)
             };
-            for channel in &c.channels {
-                if layer.mask.is_some() && !out.mask[channel.node] {
-                    continue;
-                }
-                let value = channel.sample(keys, t);
-                let rest = self.nodes[channel.node].rest;
-                let dst = &mut out.local[channel.node];
+            let Pose { mask, local, morphs, .. } = &mut *out;
+            let inside = |node: usize| layer.mask.is_none() || mask[node];
+            let mut lay = |node: usize, path, value: Vec4| {
+                let rest = self.nodes[node].rest;
+                let dst = &mut local[node];
                 let weight = layer.weight;
-                match channel.path {
+                match path {
                     Path::Translation => {
                         let mut v = value.truncate();
                         let base = Vec3::from_array(dst.translation);
@@ -544,10 +581,9 @@ impl Rig {
                     }
                     Path::Weights(first) => {
                         let first = first as usize;
-                        let targets = &self.morphs[&channel.node];
-                        let row = out
-                            .morphs
-                            .get_mut(&channel.node)
+                        let targets = &self.morphs[&node];
+                        let row = morphs
+                            .get_mut(&node)
                             .expect("validated morph node");
                         for (i, (dst, v)) in
                             row[first..].iter_mut().zip(value.to_array()).enumerate()
@@ -561,6 +597,28 @@ impl Rig {
                         }
                     }
                 }
+            };
+            for channel in c.channels.iter().filter(|c| inside(c.node)) {
+                lay(channel.node, channel.path, channel.sample(keys.exact, t));
+            }
+            if let Some(block) = self.block(index, keys) {
+                // One closure serves both kinds of track, one after the other.
+                let lay = std::cell::RefCell::new(lay);
+                packed::read(
+                    block,
+                    c.length,
+                    t,
+                    |node, path| {
+                        if inside(node) {
+                            lay.borrow_mut()(node, path, self.rest_value(node, path));
+                        }
+                    },
+                    |node, path, value| {
+                        if inside(node) {
+                            lay.borrow_mut()(node, path, value);
+                        }
+                    },
+                );
             }
             stats.layers += 1;
         }
@@ -842,7 +900,7 @@ pub(crate) fn eval_splits() -> usize {
 /// evaluation across native threads (or serial on `wasm32`).
 pub struct PoseJob<'a> {
     pub rig: &'a Rig,
-    pub keys: &'a [Key],
+    pub keys: Keys<'a>,
     pub playback: Playback<'a>,
     pub blend: crate::visual::joints::Blend<'a>,
 }
@@ -913,12 +971,13 @@ pub fn evaluate_poses(jobs: &[PoseJob<'_>], poses: &mut [Pose]) -> Vec<PoseStats
 impl Rig {
     /// Evaluate a batch of independent actors sharing this rig in deterministic
     /// canonical index order (parallel on native when above threshold).
-    pub fn evaluate_batch(
+    pub fn evaluate_batch<'k>(
         &self,
-        keys: &[Key],
+        keys: impl Into<Keys<'k>>,
         playbacks: &[Playback<'_>],
         poses: &mut [Pose],
     ) -> Vec<PoseStats> {
+        let keys = keys.into();
         let jobs: Vec<PoseJob<'_>> = playbacks
             .iter()
             .map(|p| PoseJob {
@@ -940,12 +999,13 @@ impl Rig {
 
     /// Evaluate a batch of independent actors sharing this rig with per-actor
     /// staged joint blends, in deterministic canonical index order.
-    pub fn evaluate_batch_staged(
+    pub fn evaluate_batch_staged<'k>(
         &self,
-        keys: &[Key],
+        keys: impl Into<Keys<'k>>,
         items: &[(Playback<'_>, crate::visual::joints::Blend<'_>)],
         poses: &mut [Pose],
     ) -> Vec<PoseStats> {
+        let keys = keys.into();
         let jobs: Vec<PoseJob<'_>> = items
             .iter()
             .map(|(p, blend)| PoseJob {

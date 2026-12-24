@@ -1,7 +1,7 @@
 //! Exact reuse within one evaluator pass on one rig. Neither clock ownership
 //! nor control sampling is quantized. The simulation host and renderer keep
 //! separate caches because one samples fixed ticks and the other interpolates.
-use super::{Clip, Key, Playback, Pose, PoseStats, Rig};
+use super::{Clip, Keys, Playback, Pose, PoseStats, Rig};
 use crate::visual::joints::Blend;
 
 /// The exact time passed to channel sampling. Only compare on the same rig.
@@ -97,14 +97,15 @@ impl ClipSamples {
         self.used = 0;
     }
 
-    pub fn sample(
+    pub fn sample<'k>(
         &mut self,
         rig: &Rig,
-        keys: &[Key],
+        keys: impl Into<Keys<'k>>,
         sample: Playback<'_>,
         out: &mut Pose,
         layers: Blend<'_>,
     ) -> (PoseStats, Option<ClipTime>, bool) {
+        let keys = keys.into();
         if self.limit > 0
             && let Some(key) = ClipTime::resolve(rig, &sample, layers)
         {
@@ -140,14 +141,15 @@ impl ClipSamples {
     /// order so every pose, `reused` flag, and cache table slot matches calling
     /// [`Self::sample`] serially, while evaluating all unique and controlled
     /// poses in parallel on native when above threshold.
-    pub fn sample_batch(
+    pub fn sample_batch<'k>(
         &mut self,
         rig: &Rig,
-        keys: &[Key],
+        keys: impl Into<Keys<'k>>,
         playbacks: &[Playback<'_>],
         layers: &[Blend<'_>],
         out: &mut [Pose],
     ) -> Vec<(PoseStats, Option<ClipTime>, bool)> {
+        let keys = keys.into();
         assert_eq!(playbacks.len(), layers.len());
         assert_eq!(playbacks.len(), out.len());
         let len = playbacks.len();
@@ -282,7 +284,7 @@ mod tests {
     use super::*;
     use crate::visual::{
         Animation,
-        evaluator::{Channel, Curve, Local, Node, Path},
+        evaluator::{Channel, Curve, Key, Local, Node, Path},
         joints,
     };
     use glam::Mat4;

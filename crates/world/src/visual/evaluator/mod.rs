@@ -12,9 +12,11 @@ mod expressions;
 mod fbik;
 mod inertialize;
 mod motion;
+pub mod packed;
 mod shared;
 pub use expressions::*;
 pub use motion::*;
+pub use packed::{Keys, Tracks};
 pub use shared::{ClipSamples,ClipTime};
 
 // Use the workspace's portable glam/libm path for authoritative native
@@ -68,12 +70,17 @@ impl Pose {
 impl Rig {
     /// Identity of one model's source-local channels and bind transforms.
     /// Use before moving key ranges into a shared presentation stream.
-    pub fn rig_id(&self, keys: &[Key], correction: Option<[f32; 16]>) -> String {
+    pub fn rig_id<'k>(&self, keys: impl Into<Keys<'k>>, correction: Option<[f32; 16]>) -> String {
+        let keys = keys.into();
+        if !keys.packed.is_empty() {
+            let digests = [bytemuck::cast_slice(keys.exact), bytemuck::cast_slice(keys.packed)].map(crate::digest);
+            return crate::fingerprint(&("rig-v2", self, correction, digests));
+        }
         crate::fingerprint(&(
             "rig-v1",
             self,
             correction,
-            crate::digest(bytemuck::cast_slice(keys)),
+            crate::digest(bytemuck::cast_slice(keys.exact)),
         ))
     }
 

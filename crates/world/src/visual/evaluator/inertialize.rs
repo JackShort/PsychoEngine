@@ -147,7 +147,7 @@ impl Rig {
     /// `looping` says that, unless locomotion has chosen it for each clip.
     fn sample_cut_list(
         &self,
-        keys: &[Key],
+        keys: Keys<'_>,
         samples: &[CutSample],
         dt_offset: f32,
         speed: f32,
@@ -197,7 +197,7 @@ impl Rig {
 
     fn build_cut_offsets(
         &self,
-        keys: &[Key],
+        keys: Keys<'_>,
         cut: &Inertialize,
         speed: f32,
         looping: bool,
@@ -306,7 +306,7 @@ impl Rig {
     /// of the already-sampled destination pose `out.local` / `out.morphs`.
     pub(super) fn apply_inertialize(
         &self,
-        keys: &[Key],
+        keys: Keys<'_>,
         cut: &Inertialize,
         speed: f32,
         looping: bool,

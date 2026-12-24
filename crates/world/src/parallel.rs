@@ -1508,6 +1508,7 @@ mod tests {
 
         let rig = Rig {
             nodes,
+            packed: vec![],
             skins: vec![skin],
             clips: vec![
                 Clip { name: "walk".into(), length: 1.0, channels: channels_walk },
