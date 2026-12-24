@@ -668,7 +668,7 @@ fn solve_local_impact<'a>(
     let joint_iters = if joint_ws.rows.is_empty() {
         0
     } else {
-        iters.max(16)
+        scene.joint_passes.bias
     };
     let passes = iters.max(joint_iters);
     for p in 0..passes {
@@ -689,10 +689,7 @@ fn solve_local_impact<'a>(
         c.record_substep_impulse();
     }
     if !joint_ws.rows.is_empty() {
-        for _ in 0..joint_iters {
-            joint_ws.solve_dir(&mut moving, 0.0, false, false);
-            joint_ws.solve_dir(&mut moving, 0.0, false, true);
-        }
+        joint_ws.relax(&mut moving, 0.0, &scene.joint_passes);
     }
 
     for sb in &moving {

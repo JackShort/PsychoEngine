@@ -19,6 +19,43 @@ pub(super) const MAX_LINEAR_BIAS: f64 = 10.0;
 /// Maximum angular error-recovery speed (rad/s) applied by rigid/limit bias rows.
 pub(super) const MAX_ANGULAR_BIAS: f64 = 20.0;
 
+/// Distance from the centre of a body, in metres, at which its turning counts
+/// as a change of speed.
+const SETTLED_ARM: f64 = 0.2;
+
+/// Most passes over the joints of an island in one substep, there and back.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct JointPasses {
+    /// Before the bodies move.
+    pub bias: usize,
+    /// After they have moved.
+    pub relax: usize,
+    /// Passes end early after one on whose way back no joint changed a velocity by
+    /// more than this, in m/s.
+    pub settled: f64,
+}
+
+impl JointPasses {
+    pub fn new(iterations: u8) -> Self {
+        #[cfg(test)]
+        if let Some(fixed) = tests::PASSES.get() {
+            return fixed;
+        }
+        let iterations = usize::from(iterations);
+        Self {
+            bias: 4 * iterations,
+            relax: 3 * iterations,
+            settled: 1.0e-4,
+        }
+    }
+
+    /// Whether passes may end after one with this largest change, as returned
+    /// by [`solve_rows_dir`].
+    pub fn settled(&self, change: f64) -> bool {
+        change <= self.settled * self.settled
+    }
+}
+
 /// Constraint mode of a single 1-DOF [`JointRow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowKind {
@@ -438,7 +475,28 @@ impl JointWorkspace {
         use_bias: bool,
         forward: bool,
     ) {
-        solve_rows_dir(&mut self.rows, bodies, inv_h, use_bias, forward);
+        solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, use_bias, forward);
+    }
+
+    /// The same, and return the largest change.
+    pub fn solve_dir_measured(
+        &mut self,
+        bodies: &mut [SolverBody],
+        inv_h: f64,
+        use_bias: bool,
+        forward: bool,
+    ) -> f64 {
+        solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, use_bias, forward)
+    }
+
+    /// Relax the joints after the bodies have moved.
+    pub fn relax(&mut self, bodies: &mut [SolverBody], inv_h: f64, passes: &JointPasses) {
+        for _ in 0..passes.relax {
+            self.solve_dir(bodies, inv_h, false, false);
+            if passes.settled(self.solve_dir_measured(bodies, inv_h, false, true)) {
+                break;
+            }
+        }
     }
 
     /// Commit solved substep impulses back into every active [`JointState`].
@@ -845,25 +903,49 @@ pub(super) fn solve_rows(
     inv_h: f64,
     use_bias: bool,
 ) {
-    solve_rows_dir(rows, bodies, inv_h, use_bias, use_bias);
+    solve_rows_dir::<false>(rows, bodies, inv_h, use_bias, use_bias);
 }
 
-pub(super) fn solve_rows_dir(
+/// Solve every joint once. If `MEASURE`, return the largest change of a body's
+/// velocity by one joint, squared, otherwise zero.
+pub(super) fn solve_rows_dir<const MEASURE: bool>(
     rows: &mut [JointRow],
     bodies: &mut [SolverBody],
     inv_h: f64,
     use_bias: bool,
     forward: bool,
-) {
+) -> f64 {
+    let mut change = 0f64;
     if forward {
         for group in rows.chunk_by_mut(|x, y| x.joint_index == y.joint_index) {
-            solve_joint_group(group, bodies, inv_h, use_bias);
+            change = change.max(solve_group::<MEASURE>(group, bodies, inv_h, use_bias));
         }
     } else {
         for group in rows.chunk_by_mut(|x, y| x.joint_index == y.joint_index).rev() {
-            solve_joint_group(group, bodies, inv_h, use_bias);
+            change = change.max(solve_group::<MEASURE>(group, bodies, inv_h, use_bias));
         }
     }
+    change
+}
+
+#[inline]
+fn solve_group<const MEASURE: bool>(
+    group: &mut [JointRow],
+    bodies: &mut [SolverBody],
+    inv_h: f64,
+    use_bias: bool,
+) -> f64 {
+    if !MEASURE {
+        solve_joint_group(group, bodies, inv_h, use_bias);
+        return 0.;
+    }
+    let (i, j) = (group[0].pair.0 as usize, group[0].pair.1 as usize);
+    let [av, aw, bv, bw] = [bodies[i].v, bodies[i].w, bodies[j].v, bodies[j].w];
+    solve_joint_group(group, bodies, inv_h, use_bias);
+    let (a, b) = (&bodies[i], &bodies[j]);
+    let push = (a.v - av).length_squared().max((b.v - bv).length_squared());
+    let turn = (a.w - aw).length_squared().max((b.w - bw).length_squared());
+    push.max(SETTLED_ARM * SETTLED_ARM * turn)
 }
 
 #[inline]
@@ -1501,8 +1583,13 @@ pub(super) fn commit_all_substep_impulses(rows: &[JointRow], states: &mut [Joint
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Passes that the worlds stepped by this thread take instead of their own.
+        pub static PASSES: std::cell::Cell<Option<JointPasses>> = const { std::cell::Cell::new(None) };
+    }
     use glam::DMat3 as Mat;
     use std::f64::consts::{FRAC_PI_2, PI};
 

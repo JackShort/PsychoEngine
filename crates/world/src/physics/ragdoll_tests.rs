@@ -377,6 +377,15 @@ fn a_driven_ragdoll_reaches_and_holds_a_pose() {
     assert!(doll.drive(&mut w, Some((&target, Drive { frequency: 99., ..drive }))).is_err());
 }
 
+/// A ragdoll that drops two metres onto the ground.
+pub(super) fn fall() -> Physics {
+    let doll = Ragdoll::assemble(&skeleton(), &Options::default()).unwrap();
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    w.insert("ground", &solid(cube(5., 0.5, 5.)), [0., -0.5, 0.], IDENTITY).unwrap();
+    doll.install(&mut w, [0., 2., 0.], IDENTITY, true).unwrap();
+    w
+}
+
 /// Enough moving box pairs for several contact workers, with ragdolls
 /// falling among them.
 fn crowd() -> Physics {

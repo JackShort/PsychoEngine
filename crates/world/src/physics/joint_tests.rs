@@ -1,4 +1,4 @@
-//! Limits, springs, sliders and cones at the default 2 substeps and 8
+//! Limits, springs, sliders and cones at the default 4 substeps and 4
 //! iterations, including sleep, warm starts and checkpoint continuation.
 use super::*;
 use crate::physics::joints::Frames;
@@ -362,9 +362,8 @@ fn cone_spring_drives_a_limb_to_its_target_pose() {
     assert!(c.swing < 0.002 && c.twist.abs() < 0.002, "{} {}", c.swing, c.twist);
 }
 
-#[test]
-fn a_long_heavy_chain_keeps_its_joints_closed() {
-    // Sixteen links carry a weight twenty times a link's mass.
+/// Sixteen links that carry a weight twenty times a link's mass.
+fn heavy_chain(iterations: u8) -> Physics {
     let mut joints = vec![];
     for i in 0..17 {
         let a = format!("l{i:02}");
@@ -372,7 +371,12 @@ fn a_long_heavy_chain_keeps_its_joints_closed() {
         let below = if i == 0 { [0.; 3] } else { [0., -0.15, 0.] };
         joints.push(link(&a, &b, [0., 0.15, 0.], below, JointKind::Ball));
     }
-    let mut w = world([0., -9.81, 0.], joints);
+    let mut w = Physics::new(PhysicsConfig {
+        joints,
+        iterations,
+        ..Default::default()
+    })
+    .unwrap();
     put(&mut w, "pin", solid(sphere(0.05)), [0.; 3]);
     for i in 0..17 {
         let link = Body {
@@ -382,6 +386,12 @@ fn a_long_heavy_chain_keeps_its_joints_closed() {
         };
         put(&mut w, &format!("l{i:02}"), link, [0., -0.15 - 0.3 * i as f32, 0.]);
     }
+    w
+}
+
+#[test]
+fn a_long_heavy_chain_keeps_its_joints_closed() {
+    let mut w = heavy_chain(PhysicsConfig::default().iterations);
     // The first solve starts with no remembered load. Once the chain has
     // found it, every joint stays within half a millimetre.
     for tick in 0..600 {
@@ -390,6 +400,19 @@ fn a_long_heavy_chain_keeps_its_joints_closed() {
         let bound = if tick < 30 { 0.0015 } else { 0.0005 };
         assert!(widest < bound, "a joint opened by {widest} m at tick {tick}");
     }
+}
+
+#[test]
+fn more_iterations_hold_a_heavy_chain_closer() {
+    let widest = |iterations| {
+        let mut w = heavy_chain(iterations);
+        (0..120).fold(0., |widest, _| {
+            run(&mut w, &void(), 1);
+            (0..17).map(|i| gap(&w, i)).fold(widest, f64::max)
+        })
+    };
+    let [one, four, sixteen] = [1, 4, 16].map(widest);
+    assert!(one > 2. * four && four > 2. * sixteen, "{one} {four} {sixteen}");
 }
 
 /// A mechanism using every joint kind, built in either insertion order.

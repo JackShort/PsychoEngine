@@ -23,6 +23,7 @@ use crate::parallel::{
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Least work worth waking other threads for, in weighted substep rows.
 const ISLAND_WORK_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 128 };
@@ -1219,14 +1220,16 @@ impl<'a> TickPass<'_, '_, 'a> {
             let joint_iters = if joint_ws.rows.is_empty() {
                 0
             } else {
-                self.scene.bias_iters.max(16)
+                self.scene.joint_passes.bias
             };
             let contact_iters = self.scene.bias_iters;
             let passes = contact_iters.max(joint_iters);
+            let mut done = false;
             for p in 0..passes {
                 let run_joints = !joint_ws.rows.is_empty();
                 let run_contacts =
-                    p < contact_iters || (run_joints && p + 1 == passes);
+                    p < contact_iters || (run_joints && (done || p + 1 == passes));
+                let mut change = 0f64;
                 if run_joints {
                     joint_ws.solve_dir(moving, inv_h, true, true);
                 }
@@ -1241,7 +1244,16 @@ impl<'a> TickPass<'_, '_, 'a> {
                     }
                 }
                 if run_joints {
-                    joint_ws.solve_dir(moving, inv_h, true, false);
+                    change = joint_ws.solve_dir_measured(moving, inv_h, true, false);
+                }
+                if done {
+                    break;
+                }
+                // The contacts have the last word, so they get one more pass if this
+                // one left them out.
+                done = run_joints && p + 1 >= contact_iters && self.scene.joint_passes.settled(change);
+                if done && (run_contacts || contacts.is_empty()) {
+                    break;
                 }
             }
 
@@ -1276,10 +1288,7 @@ impl<'a> TickPass<'_, '_, 'a> {
 
             // 7. Bias-free velocity relaxation (symmetric pass).
             if !joint_ws.rows.is_empty() {
-                for _ in 0..12 {
-                    joint_ws.solve_dir(moving, inv_h, false, false);
-                    joint_ws.solve_dir(moving, inv_h, false, true);
-                }
+                joint_ws.relax(moving, inv_h, &self.scene.joint_passes);
             }
             for c in contacts.iter_mut().rev() {
                 c.solve(moving, inv_h, false);
@@ -1617,16 +1626,18 @@ impl JointColorBatch {
         }
     }
 
-    fn solve(
+    /// Solve every joint of the colour. If `MEASURE`, return the largest change,
+    /// which does not depend on the number of threads, otherwise zero.
+    fn solve<const MEASURE: bool>(
         &mut self,
         bodies: &mut [SolverBody],
         inv_h: f64,
         use_bias: bool,
         forward: bool,
         parallel: bool,
-    ) {
+    ) -> f64 {
         if self.groups.is_empty() {
-            return;
+            return 0.;
         }
         #[cfg(debug_assertions)]
         if parallel {
@@ -1636,11 +1647,14 @@ impl JointColorBatch {
             let body_ptr = SyncMutPtr::new(bodies);
             let rows_ptr = SyncMutPtr::new(&mut self.rows);
             let groups = &self.groups;
+            // Squares are never negative, so their bits order as they do.
+            let change = AtomicU64::new(0);
             par_ranges(
                 groups.len(),
                 JOINT_COLOR_PARALLEL_THRESHOLD,
                 JOINT_COLOR_MIN_CHUNK,
                 |range| {
+                    let mut largest = 0f64;
                     for (row_range, (ai, bi), _) in &groups[range] {
                         // SAFETY: Each group owns a disjoint contiguous sub-slice of
                         // `self.rows` and strictly disjoint dynamic body indices.
@@ -1653,13 +1667,13 @@ impl JointColorBatch {
                         let mut pair_bodies = unsafe {
                             [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
                         };
-                        joint_solver::solve_rows_dir(
+                        largest = largest.max(joint_solver::solve_rows_dir::<MEASURE>(
                             group_rows,
                             &mut pair_bodies,
                             inv_h,
                             use_bias,
                             true,
-                        );
+                        ));
                         if pair_bodies[0].dynamic {
                             unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
                         }
@@ -1667,18 +1681,23 @@ impl JointColorBatch {
                             unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
                         }
                     }
+                    if MEASURE {
+                        change.fetch_max(largest.to_bits(), Ordering::Relaxed);
+                    }
                 },
             );
+            f64::from_bits(change.into_inner())
         } else if forward {
+            let mut change = 0f64;
             for (row_range, (ai, bi), _) in &self.groups {
                 let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
-                joint_solver::solve_rows_dir(
+                change = change.max(joint_solver::solve_rows_dir::<MEASURE>(
                     &mut self.rows[row_range.clone()],
                     &mut pair_bodies,
                     inv_h,
                     use_bias,
                     true,
-                );
+                ));
                 if pair_bodies[0].dynamic {
                     bodies[*ai as usize] = pair_bodies[0];
                 }
@@ -1686,16 +1705,18 @@ impl JointColorBatch {
                     bodies[*bi as usize] = pair_bodies[1];
                 }
             }
+            change
         } else {
+            let mut change = 0f64;
             for (row_range, (ai, bi), _) in self.groups.iter().rev() {
                 let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
-                joint_solver::solve_rows_dir(
+                change = change.max(joint_solver::solve_rows_dir::<MEASURE>(
                     &mut self.rows[row_range.clone()],
                     &mut pair_bodies,
                     inv_h,
                     use_bias,
                     true,
-                );
+                ));
                 if pair_bodies[0].dynamic {
                     bodies[*ai as usize] = pair_bodies[0];
                 }
@@ -1703,6 +1724,7 @@ impl JointColorBatch {
                     bodies[*bi as usize] = pair_bodies[1];
                 }
             }
+            change
         }
     }
 
@@ -2129,19 +2151,21 @@ fn solve_large_island(
         let joint_iters = if !has_joint_rows {
             0
         } else {
-            scene.bias_iters.max(16)
+            scene.joint_passes.bias
         };
         let contact_iters = scene.bias_iters;
         let passes = contact_iters.max(joint_iters);
+        let mut done = false;
         for p in 0..passes {
             let run_joints = has_joint_rows;
-            let run_contacts = p < contact_iters || (run_joints && p + 1 == passes);
+            let run_contacts = p < contact_iters || (run_joints && (done || p + 1 == passes));
+            let mut change = 0f64;
             if run_joints {
                 if use_colored_joints {
                     for batch in &mut joint_batches[..active_joint_colors] {
-                        batch.solve(&mut rows.moving, inv_h, true, true, use_parallel);
+                        batch.solve::<false>(&mut rows.moving, inv_h, true, true, use_parallel);
                     }
-                    joint_overflow.solve(&mut rows.moving, inv_h, true, true, false);
+                    joint_overflow.solve::<false>(&mut rows.moving, inv_h, true, true, false);
                 } else {
                     rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
                 }
@@ -2164,13 +2188,24 @@ fn solve_large_island(
             }
             if run_joints {
                 if use_colored_joints {
-                    joint_overflow.solve(&mut rows.moving, inv_h, true, false, false);
+                    let joints = joint_overflow.solve::<true>(&mut rows.moving, inv_h, true, false, false);
+                    change = change.max(joints);
                     for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
-                        batch.solve(&mut rows.moving, inv_h, true, false, use_parallel);
+                        let joints = batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel);
+                        change = change.max(joints);
                     }
                 } else {
-                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, false);
+                    change = rows.joint_ws.solve_dir_measured(&mut rows.moving, inv_h, true, false);
                 }
+            }
+            if done {
+                break;
+            }
+            // The contacts have the last word, so they get one more pass if this
+            // one left them out.
+            done = run_joints && p + 1 >= contact_iters && scene.joint_passes.settled(change);
+            if done && (run_contacts || contacts.is_empty()) {
+                break;
             }
         }
 
@@ -2299,21 +2334,22 @@ fn solve_large_island(
         // 5. Bias-free velocity relaxation (`use_bias = false`): joints + reverse color sweep.
         if has_joint_rows {
             if use_colored_joints {
-                for _ in 0..12 {
-                    joint_overflow.solve(&mut rows.moving, inv_h, false, false, false);
+                for _ in 0..scene.joint_passes.relax {
+                    joint_overflow.solve::<false>(&mut rows.moving, inv_h, false, false, false);
                     for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
-                        batch.solve(&mut rows.moving, inv_h, false, false, use_parallel);
+                        batch.solve::<false>(&mut rows.moving, inv_h, false, false, use_parallel);
                     }
+                    let mut change = 0f64;
                     for batch in &mut joint_batches[..active_joint_colors] {
-                        batch.solve(&mut rows.moving, inv_h, false, true, use_parallel);
+                        change = change.max(batch.solve::<true>(&mut rows.moving, inv_h, false, true, use_parallel));
                     }
-                    joint_overflow.solve(&mut rows.moving, inv_h, false, true, false);
+                    change = change.max(joint_overflow.solve::<true>(&mut rows.moving, inv_h, false, true, false));
+                    if scene.joint_passes.settled(change) {
+                        break;
+                    }
                 }
             } else {
-                for _ in 0..12 {
-                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, false);
-                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, true);
-                }
+                rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes);
             }
         }
         for &idx in overflow_contacts.iter().rev() {
@@ -2997,14 +3033,16 @@ pub(super) fn step_substep(
                 let joint_iters = if rows.joint_ws.rows.is_empty() {
                     0
                 } else {
-                    scene.bias_iters.max(16)
+                    scene.joint_passes.bias
                 };
                 let contact_iters = scene.bias_iters;
                 let passes = contact_iters.max(joint_iters);
+                let mut done = false;
                 for p in 0..passes {
                     let run_joints = !rows.joint_ws.rows.is_empty();
                     let run_contacts =
-                        p < contact_iters || (run_joints && p + 1 == passes);
+                        p < contact_iters || (run_joints && (done || p + 1 == passes));
+                    let mut change = 0f64;
                     if run_joints {
                         rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
                     }
@@ -3019,7 +3057,16 @@ pub(super) fn step_substep(
                         }
                     }
                     if run_joints {
-                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, false);
+                        change = rows.joint_ws.solve_dir_measured(&mut rows.moving, inv_h, true, false);
+                    }
+                    if done {
+                        break;
+                    }
+                    // The contacts have the last word, so they get one more pass if this
+                    // one left them out.
+                    done = run_joints && p + 1 >= contact_iters && scene.joint_passes.settled(change);
+                    if done && (run_contacts || rows.contacts.is_empty()) {
+                        break;
                     }
                 }
                 let dynamic_count = island.bodies.len();
@@ -3113,10 +3160,7 @@ pub(super) fn step_substep(
 
                 // Bias-free velocity relaxation (symmetric pass).
                 if !rows.joint_ws.rows.is_empty() {
-                    for _ in 0..12 {
-                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, false);
-                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, true);
-                    }
+                    rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes);
                 }
                 for c in rows.contacts.iter_mut().rev() {
                     c.solve(&mut rows.moving, inv_h, false);

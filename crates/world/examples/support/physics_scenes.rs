@@ -6,8 +6,8 @@ use world::physics::{Joint, JointKind, Spring};
 use world::physics::{BodyAction, CharacterMove};
 use world::{Body, BodyKind, Physics, PhysicsConfig, Shape};
 
-pub const NAMES: [&str; 13] =
-    ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles", "walkers", "street", "hall", "wall", "net", "ridges"];
+pub const NAMES: [&str; 15] =
+    ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles", "walkers", "street", "hall", "wall", "net", "ridges", "tears", "snaps"];
 
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 
@@ -408,6 +408,14 @@ fn ragdolls(n: usize) -> Physics {
     w
 }
 
+/// The same scene with joints that break above a force in newtons.
+fn fragile(mut w: Physics, force: f32) -> Physics {
+    for joint in 0..w.config().joints.len() {
+        w.set_joint_break(joint, Some(force), None).unwrap();
+    }
+    w
+}
+
 pub fn scene(name: &str, n: usize) -> Physics {
     match name {
         "boxes" => boxes(n),
@@ -423,6 +431,8 @@ pub fn scene(name: &str, n: usize) -> Physics {
         "wall" => wall(n),
         "net" => net(n),
         "ridges" => ridges(n),
+        "tears" => fragile(net(n), 400.),
+        "snaps" => fragile(ragdolls(n), 2000.),
         other => panic!("unknown scene {other}. Expected one of {NAMES:?}"),
     }
 }

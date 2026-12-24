@@ -170,7 +170,9 @@ At a steep edge the controller discards horizontal input into the slope before i
 
 ## Joints, suspension and water
 
-Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substeps` (2, range 1–8), `iterations` (8, range 1–32), `terrainLayer` (1), `terrainFriction` (0.7), `terrainRestitution` (0), optional `terrainSurface` (fallback surface ID for `@terrain` hits when `terrain.surfaces` is unset), `joints` (empty), `ragdolls` (empty) and `hitRegions` (empty; see [Animated hit regions](hit-regions.md)). Each joint references two body IDs, at least one dynamic. Its local `anchorA` and `anchorB` default to zero. The connected bodies ignore each other unless `contacts` is true. Disabling either endpoint suspends the constraint.
+Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substeps` (4, range 1–8), `iterations` (4, range 1–32), `terrainLayer` (1), `terrainFriction` (0.7), `terrainRestitution` (0), optional `terrainSurface` (fallback surface ID for `@terrain` hits when `terrain.surfaces` is unset), `joints` (empty), `ragdolls` (empty) and `hitRegions` (empty; see [Animated hit regions](hit-regions.md)). Each joint references two body IDs, at least one dynamic. Its local `anchorA` and `anchorB` default to zero. The connected bodies ignore each other unless `contacts` is true. Disabling either endpoint suspends the constraint.
+
+More `iterations` hold heavy or long joined groups closer together and cost more time. Contacts share them out among the substeps. Joints take at most four times as many passes before the bodies of a substep move and three times as many after it. A joined group ends its passes early once they change no velocity by more than 0.1 mm/s, so an easy joint costs little whatever the number.
 
 ```json
 {

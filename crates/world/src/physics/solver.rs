@@ -1067,6 +1067,7 @@ struct Scene<'a> {
     tick_dt: f64,
     h: f64,
     bias_iters: usize,
+    joint_passes: joint_solver::JointPasses,
     gravity: V,
     water_y: f64,
     /// Which bodies are left out, if any.
@@ -1151,6 +1152,7 @@ impl<'a> Scene<'a> {
             tick_dt,
             h: tick_dt / substeps as f64,
             bias_iters,
+            joint_passes: joint_solver::JointPasses::new(config.iterations),
             gravity,
             water_y,
             part,
