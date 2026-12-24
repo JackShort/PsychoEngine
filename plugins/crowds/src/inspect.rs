@@ -5,9 +5,8 @@
 
 use crate::math::{ZERO, add, length, mul, row, sub, unit};
 use crate::schema::{
-    EVENT_RING_SIZE, STATUS_ARRIVED, STATUS_CLOSED, STATUS_INVALIDATED, STATUS_OCCUPIED,
-    STATUS_OVERSIZE, STATUS_PLANNING, STATUS_QUEUED, STATUS_UNAVAILABLE, STATUS_UNREACHABLE,
-    STATUS_YIELDING,
+    STATUS_ARRIVED, STATUS_CLOSED, STATUS_INVALIDATED, STATUS_OCCUPIED, STATUS_OVERSIZE,
+    STATUS_PLANNING, STATUS_QUEUED, STATUS_UNAVAILABLE, STATUS_UNREACHABLE, STATUS_YIELDING,
 };
 use crate::sim::{CrowdEvent, CrowdsState};
 use serde_json::{Value, json};
@@ -265,15 +264,16 @@ pub fn group(state: &CrowdsState, gi: usize) -> Value {
 }
 
 pub fn events(state: &CrowdsState, after: u32) -> Value {
+    let ring_len = state.events.len().max(1);
     let next = after.saturating_add(1);
     let earliest = state
         .sequence
-        .saturating_sub(EVENT_RING_SIZE as u32 - 1)
+        .saturating_sub(ring_len as u32 - 1)
         .max(1);
     let item = if next > state.sequence || state.sequence == 0 {
         CrowdEvent::default()
     } else {
-        state.events[((next.max(earliest) - 1) as usize) % EVENT_RING_SIZE]
+        state.events[((next.max(earliest) - 1) as usize) % ring_len]
     };
     json!({
         "sequence": item.sequence,

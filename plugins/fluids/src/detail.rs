@@ -5,8 +5,9 @@
 
 use crate::math::{Q, Row, V, cbrt_f32, dot, inv_quat, pack, rot, sat, sqrt_f32};
 use crate::schema::{
-    DetailConfig, GPU_DETAIL_CHANNEL_BYTES, GPU_DETAIL_ROWS_PER_SLOT, GPU_GROUND_GRID,
-    GPU_SLOTS, SOLVER_SHALLOW,
+    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, DetailConfig, GPU_DETAIL_CHANNEL_BYTES,
+    GPU_DETAIL_ROWS_PER_SLOT, GPU_GROUND_GRID, GPU_SLOTS, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES,
+    MIN_DETAIL_BRICKS, MIN_DETAIL_PARTICLES, SOLVER_SHALLOW,
 };
 use crate::solve::{Domain, FluidRegion, Geom, WorldAccess};
 use world::plugin::shift_place;
@@ -14,12 +15,46 @@ use world::plugin::shift_place;
 pub const ROWS: usize = GPU_DETAIL_ROWS_PER_SLOT;
 pub const GRID: usize = GPU_GROUND_GRID;
 pub const BYTES: u32 = GPU_DETAIL_CHANNEL_BYTES;
-pub const BRICKS: [u32; 2] = [512, 128];
-pub const PARTICLES: [u32; 2] = [131_072, 32_768];
+pub const BRICKS: [u32; 2] = [DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_BRICKS / 4];
+pub const PARTICLES: [u32; 2] = [DEFAULT_DETAIL_PARTICLES, DEFAULT_DETAIL_PARTICLES / 4];
 /// Tile atlas size in cells. Shaders derive the same tile positions.
 pub const ATLAS: [u32; 2] = [512, 640];
 /// Cumulative particle counters wrap here. f32 stays exact below 2^24.
 const WRAP: f64 = 1_048_576.0;
+
+/// Normalize a requested detailed brick pool size to a multiple of 64 within `[MIN, MAX]`.
+pub fn normalize_bricks(raw: u32) -> u32 {
+    let clamped = raw.clamp(MIN_DETAIL_BRICKS, MAX_DETAIL_BRICKS);
+    clamped.div_ceil(64).saturating_mul(64).min(MAX_DETAIL_BRICKS)
+}
+
+/// Normalize a requested detailed particle pool size to a multiple of 2048 within `[MIN, MAX]`.
+pub fn normalize_particles(raw: u32) -> u32 {
+    let clamped = raw.clamp(MIN_DETAIL_PARTICLES, MAX_DETAIL_PARTICLES);
+    clamped
+        .div_ceil(2_048)
+        .saturating_mul(2_048)
+        .min(MAX_DETAIL_PARTICLES)
+}
+
+/// Compute the detailed 2D texture atlas height for a given brick pool capacity.
+/// Returns the exact default `640` for `<= 512` bricks and scales proportionally above `512`.
+pub fn atlas_height_for_bricks(bricks: u32) -> u32 {
+    if bricks <= DEFAULT_DETAIL_BRICKS {
+        ATLAS[1]
+    } else {
+        (bricks.saturating_mul(ATLAS[1]).div_ceil(DEFAULT_DETAIL_BRICKS))
+            .div_ceil(64)
+            .saturating_mul(64)
+    }
+}
+
+/// Compute the brick-glow texture height (`2 * half`) for a given brick pool capacity.
+/// Returns the exact default `32` for `<= 512` bricks and scales proportionally above `512`.
+pub fn glow_height_for_bricks(bricks: u32) -> u32 {
+    let half = bricks.div_ceil(32).max(16);
+    (half.saturating_mul(2)).div_ceil(32).saturating_mul(32)
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Nozzle {
@@ -27,7 +62,7 @@ pub struct Nozzle {
     pub geo: Geom,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
     pub enabled: bool,
     pub share: u32,
@@ -51,8 +86,46 @@ pub struct Detail {
     pub splash: f32,
     pub foam: f32,
     pub capacity: f32,
+    pub bricks: u32,
+    pub particles: u32,
+    pub atlas_height: u32,
+    pub glow_height: u32,
     pub dims: [[u32; 3]; 2],
     pub nozzles: Vec<Nozzle>,
+}
+
+impl Default for Detail {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            share: 0,
+            generation: 0,
+            ground: 0,
+            follow: 0.0,
+            shadow: 0.0,
+            turbulence: 0.0,
+            fuel: 0.0,
+            ignition: 0.0,
+            burn: 0.0,
+            chill: 0.0,
+            lift: 0.0,
+            release: 0.0,
+            expansion: 0.0,
+            soot: 0.0,
+            kelvin: 0.0,
+            cohesion: 0.0,
+            yields: 0.0,
+            splash: 0.0,
+            foam: 0.0,
+            capacity: 0.0,
+            bricks: DEFAULT_DETAIL_BRICKS,
+            particles: DEFAULT_DETAIL_PARTICLES,
+            atlas_height: ATLAS[1],
+            glow_height: 32,
+            dims: [[0; 3]; 2],
+            nozzles: Vec::new(),
+        }
+    }
 }
 
 impl Detail {
@@ -60,17 +133,45 @@ impl Detail {
         self.enabled
     }
 
+    pub fn bricks_for(&self, q: usize) -> u32 {
+        let full = if self.bricks == 0 {
+            DEFAULT_DETAIL_BRICKS
+        } else {
+            self.bricks
+        };
+        if q == 0 { full } else { (full / 4).max(32) }
+    }
+
+    pub fn particles_for(&self, q: usize) -> u32 {
+        let full = if self.particles == 0 {
+            DEFAULT_DETAIL_PARTICLES
+        } else {
+            self.particles
+        };
+        if q == 0 { full } else { (full / 4).max(256) }
+    }
+
     pub fn from_config(
         cfg: &DetailConfig,
         domain: &Domain,
         contained: f64,
         prev: Option<&Detail>,
+        pool_bricks: u32,
+        pool_particles: u32,
     ) -> Self {
         let old_gen = prev.map_or(0, |d| d.generation);
         let old_nozzles = prev.map(|d| d.nozzles.clone()).unwrap_or_default();
+        let bricks = normalize_bricks(cfg.bricks.unwrap_or(pool_bricks).max(pool_bricks));
+        let particles = normalize_particles(cfg.particles.unwrap_or(pool_particles).max(pool_particles));
+        let atlas_height = atlas_height_for_bricks(bricks);
+        let glow_height = glow_height_for_bricks(bricks);
         if !cfg.enabled {
             return Self {
                 generation: old_gen,
+                bricks,
+                particles,
+                atlas_height,
+                glow_height,
                 ..Self::default()
             };
         }
@@ -79,17 +180,25 @@ impl Detail {
         } else {
             0.0
         };
+        let bricks_pair = [bricks, (bricks / 4).max(32)];
+        let particles_pair = [particles, (particles / 4).max(256)];
         let mut dims = [[0u32; 3]; 2];
         for q in 0..2 {
             dims[q] = fit(
                 domain.size,
-                BRICKS[q] / cfg.share,
-                PARTICLES[q] / cfg.share,
+                bricks_pair[q] / cfg.share,
+                particles_pair[q] / cfg.share,
                 volume,
-                ATLAS[1] / cfg.share,
+                atlas_height / cfg.share,
             );
         }
-        let same = prev.is_some_and(|o| o.enabled && o.share == cfg.share && o.dims == dims);
+        let same = prev.is_some_and(|o| {
+            o.enabled
+                && o.share == cfg.share
+                && o.dims == dims
+                && o.bricks == bricks
+                && o.particles == particles
+        });
         Self {
             enabled: true,
             share: cfg.share,
@@ -116,6 +225,10 @@ impl Detail {
             splash: cfg.splash,
             foam: cfg.foam,
             capacity: volume,
+            bricks,
+            particles,
+            atlas_height,
+            glow_height,
             dims,
             nozzles: old_nozzles,
         }
@@ -182,7 +295,7 @@ pub fn describe_region(
     let mut unit = [0.0f64; 2];
     for q in 0..2 {
         let n = d.dims[q];
-        r[4 + q] = pack(n.map(|k| 8.0 * k as f32), (first * BRICKS[q] / 2) as f32);
+        r[4 + q] = pack(n.map(|k| 8.0 * k as f32), (first * d.bricks_for(q) / 2) as f32);
         unit[q] = a.size.iter().map(|x| *x as f64).product::<f64>()
             / (4096 * n[0] * n[1] * n[2]).max(1) as f64;
     }
@@ -284,6 +397,14 @@ pub fn describe_region(
         b[2] = pack(s.axis, s.fall);
         b[3] = pack(s.vector, s.oper as f32);
     }
+
+    // Row 79 carries the configured detail pool dimensions for the WGSL shaders.
+    r[79] = [
+        d.bricks_for(0) as f32,
+        d.particles_for(0) as f32,
+        d.atlas_height.max(ATLAS[1]) as f32,
+        d.glow_height.max(32) as f32,
+    ];
 }
 
 /// Move the places in the rows of [`describe_region`].

@@ -117,7 +117,7 @@ fn vfx_reconstruct_normal(pixel: vec2i, inv_screen: vec2f, dim: vec2i) -> vec3f 
     result.projection = vec4f(axis, p.positionAge.w - rewind);
     result.water = vec4f(-1e6, 0.0, p.data.x * p.data.y, 1e6);
     if ((flags & 0xf101u) == 0x1101u) {
-        let base = 6u * (((flags >> 16u) & 15u) + 16u * ((flags >> 24u) & 15u));
+        let base = 6u * (vfx_emitter(flags) + vfx.params.y * vfx_instance(flags));
         let cohort = lines[base + 5u];
         if (cohort.x > 0.0) {
             let source = lines[base];
@@ -435,7 +435,9 @@ fn vfx_sheet_body(frag: Vertex) -> VfxOut {
         }
     }
     if (soft && scene.a > 0.0) {
-        alpha *= smoothstep(0.0, max(0.02, 0.46 * frag.params.x), scene.a - radial);
+        let custom_fade = vfx_soft_fade(vfx.softFade, vfx_emitter(frag.flags));
+        let fade_dist = select(max(0.02, 0.46 * frag.params.x), max(0.001, custom_fade), custom_fade > 0.0);
+        alpha *= smoothstep(0.0, fade_dist, scene.a - radial);
     }
     if (alpha <= 0.0) {
         discard;

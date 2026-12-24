@@ -28,7 +28,7 @@ use world::plugin::{
 use world::{Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEFL";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Complete deterministic runtime state for `pe-fluids`.
 #[derive(Clone, Debug)]
@@ -43,11 +43,11 @@ pub struct FluidsState {
     pub transfers: Vec<(Transfer, ReleaseTerms)>,
 
     // --- Derived deterministic caches (rebuilt on init/tick/command/restore) ---
-    pub gpu_flow: [GpuDisplaySlot; GPU_SLOTS],
+    pub gpu_flow: Vec<GpuDisplaySlot>,
     pub gpu_detail: Option<DetailPackets>,
     pub has_coarse_visible: bool,
     pub has_detail_active: bool,
-    pub gpu_slot_region_ids: [u32; GPU_SLOTS],
+    pub gpu_slot_region_ids: Vec<u32>,
 }
 
 impl Default for FluidsState {
@@ -60,11 +60,11 @@ impl Default for FluidsState {
             config: FluidsConfig::default(),
             regions: Vec::new(),
             transfers: Vec::new(),
-            gpu_flow: [GpuDisplaySlot::default(), GpuDisplaySlot::default()],
+            gpu_flow: vec![GpuDisplaySlot::default(); GPU_SLOTS],
             gpu_detail: None,
             has_coarse_visible: false,
             has_detail_active: false,
-            gpu_slot_region_ids: [0; GPU_SLOTS],
+            gpu_slot_region_ids: vec![0; GPU_SLOTS],
         }
     }
 }
@@ -79,6 +79,28 @@ impl FluidsState {
 
     pub fn has_detail(&self) -> bool {
         self.regions.iter().any(|r| r.detail.on())
+    }
+
+    /// Resolved detailed 3D GPU brick pool capacity (defaults to 512 when omitted).
+    pub fn detail_bricks(&self) -> u32 {
+        let mut raw = self.config.resolved_detail_bricks();
+        for r in &self.regions {
+            if r.detail.on() {
+                raw = raw.max(r.detail.bricks_for(0));
+            }
+        }
+        detail::normalize_bricks(raw)
+    }
+
+    /// Resolved detailed 3D GPU liquid particle pool capacity (defaults to 131_072 when omitted).
+    pub fn detail_particles(&self) -> u32 {
+        let mut raw = self.config.resolved_detail_particles();
+        for r in &self.regions {
+            if r.detail.on() {
+                raw = raw.max(r.detail.particles_for(0));
+            }
+        }
+        detail::normalize_particles(raw)
     }
 
     /// Construct a fresh `FluidsState` from `project`, `config`, and deterministic `seed`.
@@ -473,9 +495,20 @@ impl FluidsState {
         }
 
         let thermal = rc.radiator.map(|r| Thermal::from_config(&r)).unwrap_or_default();
+        let pool_bricks = self.detail_bricks();
+        let pool_particles = self.detail_particles();
         let detail = rc
             .detail
-            .map(|d| Detail::from_config(&d, &a, f64::from(rc.initial_volume), None))
+            .map(|d| {
+                Detail::from_config(
+                    &d,
+                    &a,
+                    f64::from(rc.initial_volume),
+                    None,
+                    pool_bricks,
+                    pool_particles,
+                )
+            })
             .unwrap_or_default();
         if detail.on() {
             self.detailed = true;
@@ -781,32 +814,35 @@ impl FluidsState {
     ///
     /// Guarantees that any region with `detail.on()` occupies the exact same slot index
     /// (`0` or `1`) in both `gpu_flow` and `gpu_detail` so detailed shaders follow the
-    /// matching coarse field.
+    /// matching coarse field, while dynamically growing `gpu_flow` to hold all visible
+    /// coarse fluid regions beyond `GPU_SLOTS`.
     pub fn refresh_gpu_caches(&mut self, world: Option<&WorldAccess<'_>>) {
-        self.gpu_flow = [GpuDisplaySlot::default(), GpuDisplaySlot::default()];
-        self.gpu_slot_region_ids = [0; GPU_SLOTS];
         self.has_coarse_visible = false;
         self.has_detail_active = false;
 
-        // Pick up to GPU_SLOTS (2) visible regions, prioritizing detailed regions first
-        // so detailed regions always receive matching slot indices in both buffers.
-        let mut chosen_indices: Vec<usize> = Vec::with_capacity(GPU_SLOTS);
+        // Place detailed regions in the first slots (0..GPU_SLOTS) so detailed shaders
+        // match `flow` slots 1:1, then append ALL remaining visible coarse regions.
+        let mut chosen_indices: Vec<usize> = Vec::with_capacity(self.regions.len().max(GPU_SLOTS));
         for (i, r) in self.regions.iter().enumerate() {
             if r.domain.mode != MODE_GAMEPLAY && r.detail.on() && chosen_indices.len() < GPU_SLOTS {
                 chosen_indices.push(i);
             }
         }
         for (i, r) in self.regions.iter().enumerate() {
-            if r.domain.mode != MODE_GAMEPLAY
-                && !chosen_indices.contains(&i)
-                && chosen_indices.len() < GPU_SLOTS
-            {
+            if r.domain.mode != MODE_GAMEPLAY && !chosen_indices.contains(&i) {
                 chosen_indices.push(i);
             }
         }
 
+        let slot_count = chosen_indices.len().max(GPU_SLOTS);
+        self.gpu_flow.clear();
+        self.gpu_flow.resize(slot_count, GpuDisplaySlot::default());
+        self.gpu_slot_region_ids.clear();
+        self.gpu_slot_region_ids.resize(slot_count, 0);
+
         let any_detail = chosen_indices
             .iter()
+            .take(GPU_SLOTS)
             .any(|&idx| self.regions[idx].detail.on());
         self.has_detail_active = any_detail;
 
@@ -822,10 +858,11 @@ impl FluidsState {
             let r = &mut self.regions[reg_idx];
             self.gpu_slot_region_ids[slot] = r.domain.id;
             self.gpu_flow[slot] = r.pack_gpu_slot(self.tick);
-            if !r.detail.on() {
+            if !r.detail.on() || slot >= GPU_SLOTS {
                 self.has_coarse_visible = true;
             }
-            if let Some(ref mut p) = packets
+            if slot < GPU_SLOTS
+                && let Some(ref mut p) = packets
                 && r.detail.on()
             {
                 if r.detail.ground == 1 && r.domain.solver == SOLVER_SHALLOW {
@@ -869,7 +906,8 @@ impl FluidsState {
                 continue;
             };
             self.gpu_flow[slot].shift(delta);
-            if region.detail.on()
+            if slot < GPU_SLOTS
+                && region.detail.on()
                 && let Some(packets) = &mut self.gpu_detail
             {
                 detail::shift_region(&mut packets.spec[slot], region.fields.len(), delta);
@@ -1052,6 +1090,8 @@ impl PluginState for FluidsState {
         put_u32(&mut out, self.seq);
         put_u32(&mut out, self.world_seed);
         put_bool(&mut out, self.detailed);
+        put_u32(&mut out, self.config.detail_bricks.unwrap_or(0));
+        put_u32(&mut out, self.config.detail_particles.unwrap_or(0));
 
         put_u32(&mut out, self.regions.len() as u32);
         for r in &self.regions {
@@ -1282,6 +1322,10 @@ impl PluginState for FluidsState {
             put_f32(&mut out, d.splash);
             put_f32(&mut out, d.foam);
             put_f32(&mut out, d.capacity);
+            put_u32(&mut out, d.bricks);
+            put_u32(&mut out, d.particles);
+            put_u32(&mut out, d.atlas_height);
+            put_u32(&mut out, d.glow_height);
             for q in 0..2 {
                 for k in 0..3 {
                     put_u32(&mut out, d.dims[q][k]);
@@ -1338,6 +1382,14 @@ impl PluginState for FluidsState {
         let seq = r.u32()?;
         let world_seed = r.u32()?;
         let detailed = r.bool()?;
+        let cfg_detail_bricks = match r.u32()? {
+            0 => None,
+            v => Some(v),
+        };
+        let cfg_detail_particles = match r.u32()? {
+            0 => None,
+            v => Some(v),
+        };
 
         let region_count = r.u32()? as usize;
         if region_count > MAX_REGIONS {
@@ -1614,6 +1666,10 @@ impl PluginState for FluidsState {
                 splash: r.f32()?,
                 foam: r.f32()?,
                 capacity: r.f32()?,
+                bricks: r.u32()?,
+                particles: r.u32()?,
+                atlas_height: r.u32()?,
+                glow_height: r.u32()?,
                 dims: [[0; 3]; 2],
                 nozzles: Vec::new(),
             };
@@ -1733,6 +1789,8 @@ impl PluginState for FluidsState {
         self.seq = seq;
         self.world_seed = world_seed;
         self.detailed = detailed;
+        self.config.detail_bricks = cfg_detail_bricks;
+        self.config.detail_particles = cfg_detail_particles;
         self.regions = regions;
         self.transfers = transfers;
         self.refresh_gpu_caches(None);
@@ -2029,7 +2087,9 @@ impl SimPlugin for FluidsPlugin {
                             "yieldStress": {"type": "number"},
                             "splash": {"type": "number"},
                             "foam": {"type": "number"},
-                            "capacity": {"type": "number"}
+                            "capacity": {"type": "number"},
+                            "bricks": {"type": "integer"},
+                            "particles": {"type": "integer"}
                         }
                     }),
                     ack.clone(),

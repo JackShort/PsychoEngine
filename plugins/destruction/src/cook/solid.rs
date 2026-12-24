@@ -89,8 +89,8 @@ pub fn bounds(points: impl Iterator<Item = V>) -> (V, V) {
 
 pub fn inspect(shell: &Shell, eps: f64, check_convexity: bool) -> Result<Properties> {
     require(
-        (4..=1800).contains(&shell.len()),
-        "Expected a closed solid with 4–1,800 faces",
+        (4..=SAFE_MAX_COUNT).contains(&shell.len()),
+        "Expected a closed solid with at least 4 faces",
     )?;
     // Welding only identifies common edges. Per-side normals and UVs remain independent.
     let mut vertices: Vec<V> = Vec::new();
@@ -231,7 +231,7 @@ pub fn read(mesh: &Value, repeat: f64) -> Result<(Shell, f64)> {
         &["positions", "indices", "uv", "normals", "materials"],
         "mesh",
     )?;
-    let points = array(&mesh["positions"], "mesh.positions", 4, 1536)?
+    let points = array(&mesh["positions"], "mesh.positions", 4, SAFE_MAX_COUNT)?
         .iter()
         .map(|x| vector(x, "position", -10000., 10000.))
         .collect::<Result<Vec<_>>>()?;
@@ -242,7 +242,7 @@ pub fn read(mesh: &Value, repeat: f64) -> Result<(Shell, f64)> {
         "Check the mesh scale in metres",
     )?;
     let eps = span * 1e-9;
-    let indices = array(&mesh["indices"], "mesh.indices", 12, 1536)?;
+    let indices = array(&mesh["indices"], "mesh.indices", 12, SAFE_MAX_COUNT)?;
     require(
         indices.len() % 3 == 0,
         "Index stream must contain complete triangles",

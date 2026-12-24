@@ -1,34 +1,92 @@
-//! Indexed triangle-mesh cloth instance state, validation, GPU packet packing,
-//! and dynamic multi-sheet stepping (lifting legacy `LIVE = 4` static limits).
+//! Indexed triangle-mesh cloth instance state, validation, dynamic variable-length
+//! GPU packet packing, and multi-sheet stepping (unconstrained per-surface vertex,
+//! triangle, edge, bend, anchor, and stitch counts).
 
 use crate::contact::Obstacle;
 use crate::curves::Curves;
 use crate::distance;
 use crate::flow::Flow;
 use crate::levels;
-use crate::records::{Data, EntityClothRecords, VERTS};
+use crate::records::{Data, EntityClothRecords};
 use crate::rig::BoneHistory;
 use crate::schema::{
-    ClothConfig, DEFAULT_SCENE_CAST_BUDGET, DEFAULT_VERTEX_BUDGET, EntityPose, Metrics,
-    PanelFabric, fnv1a_32, pack_vec4, vec_len,
+    ClothConfig, EntityPose, Metrics, PanelFabric, fnv1a_32, pack_vec4, vec_len,
 };
 use crate::surface::{self, SurfaceStepCtx};
 use glam::Vec3;
 use std::collections::BTreeMap;
+use world::budgets::SAFE_MAX_COUNT;
 use world::plugin::services::{AtmosphereField, PoseProvider};
 use world::{Physics, Result, Stage};
 
-pub const DEFORMATION_STRIDE: usize = 1376;
-pub type DeformationPacket = Box<[[u32; 4]; DEFORMATION_STRIDE]>;
-pub type ScatterSlot = [[u32; 4]; 129];
-pub type TimelinePacket = [[u32; 4]; 70];
+/// Dynamic `vec4` section offsets for one indexed cloth sheet inside the GPU `fabric` buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SheetLayout {
+    pub verts: usize,
+    pub off_now: usize,
+    pub off_before: usize,
+    pub off_normal: usize,
+    pub off_sim_faces: usize,
+    pub off_uv: usize,
+    pub off_map: usize,
+    pub off_render_faces: usize,
+    pub total_vec4s: usize,
+}
+
+impl SheetLayout {
+    pub fn for_counts(verts: u32, sim_tris: u32, rv: u32, rf: u32) -> Self {
+        let verts = verts as usize;
+        let sim_face_words = (3 * sim_tris as usize).div_ceil(4);
+        let uv_words = (rv as usize).div_ceil(2);
+        let map_words = rv as usize;
+        let ren_face_words = (3 * rf as usize).div_ceil(4);
+        let off_now = 10;
+        let off_before = off_now + verts;
+        let off_normal = off_before + verts;
+        let off_sim_faces = off_normal + verts;
+        let off_uv = off_sim_faces + sim_face_words;
+        let off_map = off_uv + uv_words;
+        let off_render_faces = off_map + map_words;
+        let total_vec4s = off_render_faces + ren_face_words;
+        Self {
+            verts,
+            off_now,
+            off_before,
+            off_normal,
+            off_sim_faces,
+            off_uv,
+            off_map,
+            off_render_faces,
+            total_vec4s,
+        }
+    }
+
+    pub fn byte_len(self) -> usize {
+        self.total_vec4s * 16
+    }
+}
+
+pub type DeformationPacket = Vec<[u32; 4]>;
+pub type TimelinePacket = Vec<[u32; 4]>;
 pub type EmblemPacket = [u32; 36];
 
-pub fn zero_deformation_packet() -> DeformationPacket {
-    vec![[0u32; 4]; DEFORMATION_STRIDE]
-        .into_boxed_slice()
-        .try_into()
-        .unwrap()
+pub fn zero_deformation_packet(layout: SheetLayout) -> DeformationPacket {
+    let mut out = vec![[0u32; 4]; layout.total_vec4s];
+    if layout.total_vec4s >= 10 {
+        out[8] = [
+            layout.off_now as u32,
+            layout.off_before as u32,
+            layout.off_normal as u32,
+            layout.off_sim_faces as u32,
+        ];
+        out[9] = [
+            layout.off_uv as u32,
+            layout.off_map as u32,
+            layout.off_render_faces as u32,
+            0,
+        ];
+    }
+    out
 }
 
 /// Solver version identity for seekable playback records.
@@ -143,18 +201,19 @@ pub struct Sheet {
     pub restart: bool,
     pub origin: Vec3,
     pub rebase: Vec3,
-    pub x: [Vec3; VERTS],
-    pub v: [Vec3; VERTS],
-    pub target: [Vec3; VERTS],
-    pub pinned: [u32; VERTS],
-    pub strain: [f32; VERTS],
-    pub masses: [f32; VERTS],
-    pub depth: [f32; VERTS],
-    pub bind: [Attachment; 16],
-    pub weld: [Stitch; 64],
-    pub history: [u32; 64],
+    pub x: Vec<Vec3>,
+    pub v: Vec<Vec3>,
+    pub target: Vec<Vec3>,
+    pub pinned: Vec<u32>,
+    pub strain: Vec<f32>,
+    pub masses: Vec<f32>,
+    pub depth: Vec<f32>,
+    pub bind: Vec<Attachment>,
+    pub weld: Vec<Stitch>,
+    pub history: Vec<u32>,
     pub previous: [Tracked; 3],
-    pub edits: [Edit; 16],
+    pub edits: Vec<Edit>,
+    pub packet_bytes: u32,
     pub m: Metrics,
     pub flow: Flow,
     pub stats: Measured,
@@ -185,18 +244,19 @@ impl Default for Sheet {
             restart: false,
             origin: Vec3::ZERO,
             rebase: Vec3::ZERO,
-            x: [Vec3::ZERO; VERTS],
-            v: [Vec3::ZERO; VERTS],
-            target: [Vec3::ZERO; VERTS],
-            pinned: [0; VERTS],
-            strain: [0.0; VERTS],
-            masses: [0.0; VERTS],
-            depth: [0.0; VERTS],
-            bind: std::array::from_fn(|_| Attachment::default()),
-            weld: [Stitch::default(); 64],
-            history: [0; 64],
+            x: Vec::new(),
+            v: Vec::new(),
+            target: Vec::new(),
+            pinned: Vec::new(),
+            strain: Vec::new(),
+            masses: Vec::new(),
+            depth: Vec::new(),
+            bind: Vec::new(),
+            weld: Vec::new(),
+            history: Vec::new(),
             previous: std::array::from_fn(|_| Tracked::default()),
-            edits: [Edit::default(); 16],
+            edits: Vec::new(),
+            packet_bytes: 0,
             m: Metrics::default(),
             flow: Flow::default(),
             stats: Measured::default(),
@@ -208,27 +268,56 @@ impl Data {
     pub fn validate(&self) -> Result<()> {
         let s = &self.surface;
         let n = s.vertices as usize;
+        let tris = s.triangles as usize;
+        let edges = s.edges as usize;
+        let bends = s.bends as usize;
         let a = &self.anchors;
         let t = &self.textile;
+        let st = &self.stitches;
+        let r = &self.render;
         if s.version != 1 || s.topology == 0 || s.binding == 0 {
             return Err("cloth Surface requires version == 1 and nonzero topology/binding".into());
         }
-        if n > VERTS || s.triangles as usize > 160 || s.edges as usize > 256 || s.bends as usize > 224 {
-            return Err("cloth Surface exceeds per-sheet mesh capacity".into());
+        if n < 3
+            || n > SAFE_MAX_COUNT
+            || tris == 0
+            || tris > SAFE_MAX_COUNT
+            || edges > SAFE_MAX_COUNT
+            || bends > SAFE_MAX_COUNT
+            || (a.count as usize) > SAFE_MAX_COUNT
+            || (st.count as usize) > SAFE_MAX_COUNT
+            || (r.vertices as usize) > SAFE_MAX_COUNT
+            || (r.triangles as usize) > SAFE_MAX_COUNT
+        {
+            return Err("cloth Surface element counts out of valid bounds".into());
         }
-        if s.faces[..3 * s.triangles as usize]
+        if s.rest.len() < n
+            || s.faces.len() < 3 * tris
+            || s.links.len() < 2 * edges
+            || s.hinges.len() < 4 * bends
+            || t.fabric.len() < n
+            || t.mass.len() < n
+            || t.compliance.len() < edges
+            || t.bend.len() < bends
+            || st.pairs.len() < 2 * st.count as usize
+            || r.map.len() < r.vertices as usize
+            || r.face_indices.len() < 3 * r.triangles as usize
+        {
+            return Err("cloth Surface/Textile/Render arrays shorter than declared element counts".into());
+        }
+        if s.faces[..3 * tris]
             .iter()
-            .chain(&s.links[..2 * s.edges as usize])
-            .chain(&s.hinges[..4 * s.bends as usize])
-            .chain(&self.stitches.pairs[..2 * self.stitches.count as usize])
+            .chain(&s.links[..2 * edges])
+            .chain(&s.hinges[..4 * bends])
+            .chain(&st.pairs[..2 * st.count as usize])
             .any(|&x| x >= s.vertices)
         {
             return Err("cloth Surface index out of vertex bounds".into());
         }
         for i in 0..n {
-            let [density, r, mu, damping] = t.fabric[i];
+            let [density, radius, mu, damping] = t.fabric[i];
             if !(0.01..=20.0).contains(&density)
-                || !(0.0001..=0.25).contains(&r)
+                || !(0.0001..=0.25).contains(&radius)
                 || !(0.0..=1.0).contains(&mu)
                 || !(0.0..=50.0).contains(&damping)
                 || !(1e-10..=1e6).contains(&t.mass[i])
@@ -261,25 +350,18 @@ impl Data {
                 return Err("cloth Anchors automatic reaction transfer requires authority".into());
             }
         }
-        for k in 0..self.stitches.count as usize {
-            let q = &self.stitches;
-            if q.seam[k] == 0
-                || q.segment[k] > 63
-                || q.duration[k] == 0
-                || q.load[k] < 0.0
-                || !(0.0..=25.0).contains(&q.compliance[k])
-                || q.pairs[k * 2] == q.pairs[k * 2 + 1]
+        for k in 0..st.count as usize {
+            if st.seam[k] == 0
+                || st.duration[k] == 0
+                || st.load[k] < 0.0
+                || !(0.0..=25.0).contains(&st.compliance[k])
+                || st.pairs[k * 2] == st.pairs[k * 2 + 1]
             {
                 return Err("cloth Stitches segment invalid".into());
             }
         }
-        let r = &self.render;
         for j in 0..r.vertices as usize {
-            let [tri, b, c, d] = if j < 256 {
-                r.map_a[j]
-            } else {
-                r.map_b[j - 256]
-            };
+            let [tri, b, c, d] = r.map[j];
             if !levels::valid_triangle(self, tri)
                 || (tri as u32) as f32 != tri
                 || b.abs() > 32.0
@@ -289,11 +371,8 @@ impl Data {
                 return Err("cloth Render barycentric binding invalid".into());
             }
         }
-        for &abc in &r.faces[..r.triangles as usize] {
-            if (abc & 1023) >= r.vertices
-                || ((abc >> 10) & 1023) >= r.vertices
-                || (abc >> 20) >= r.vertices
-            {
+        for &idx in &r.face_indices[..3 * r.triangles as usize] {
+            if idx >= r.vertices {
                 return Err("cloth Render face index out of bounds".into());
             }
         }
@@ -351,15 +430,20 @@ impl Sheet {
         self.limit = s.contact_budget;
         self.seams = z.count;
         self.mounts = a.count;
+        let n = self.n as usize;
+        self.x = vec![Vec3::ZERO; n];
+        self.v = vec![Vec3::ZERO; n];
+        self.target = vec![Vec3::ZERO; n];
+        self.pinned = vec![0; n];
+        self.strain = vec![0.0; n];
+        self.masses = vec![0.0; n];
+        self.depth = vec![0.0; n];
         self.constraints = s.edges
             + s.bends
             + z.count
-            + a.slots[..self.n as usize]
-                .iter()
-                .filter(|&&v| v != 0)
-                .count() as u32;
-        for k in 0..self.mounts as usize {
-            self.bind[k] = Attachment {
+            + a.slots[..n].iter().filter(|&&v| v != 0).count() as u32;
+        self.bind = (0..self.mounts as usize)
+            .map(|k| Attachment {
                 id: a.ids[k],
                 mode: a.modes[k],
                 space: a.spaces[k],
@@ -370,18 +454,25 @@ impl Sheet {
                 distance: a.params[k][1],
                 automatic: a.auto[k],
                 ..Attachment::default()
-            };
-        }
-        for k in 0..self.seams as usize {
-            self.weld[k] = Stitch {
+            })
+            .collect();
+        self.weld = (0..self.seams as usize)
+            .map(|k| Stitch {
                 id: z.seam[k],
                 segment: z.segment[k],
                 duration: z.duration[k],
                 a: z.pairs[k * 2],
                 b: z.pairs[k * 2 + 1],
                 ..Stitch::default()
-            };
-        }
+            })
+            .collect();
+        self.packet_bytes = SheetLayout::for_counts(
+            self.n.max(d.display),
+            self.triangles,
+            self.rv,
+            self.rf,
+        )
+        .byte_len() as u32;
         if let Some(ref old) = saved {
             let qr = qr.ok_or("cloth QualityRange missing during LOD transfer")?;
             levels::restore(self, old, d, qr)?;
@@ -396,19 +487,22 @@ impl Sheet {
         }
         s.at = tick;
         s.cause = cause;
-        if (self.events as usize) < self.history.len() {
-            self.history[self.events as usize] = k as u32;
-        }
+        self.history.push(k as u32);
         self.events += 1;
-        self.broken |= 1 << k.min(31);
+        if k < 32 {
+            self.broken |= 1 << k;
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pack_packet(
         &self,
         c: &PanelFabric,
         d: &Data,
+        slot: usize,
+        layout: SheetLayout,
         out: &mut DeformationPacket,
-        normal: &[Vec3; VERTS],
+        normal: &[Vec3],
         prior: Vec3,
     ) {
         let s = &d.surface;
@@ -441,34 +535,62 @@ impl Sheet {
             self.quality as f32
         };
         out[7] = pack_vec4(prior, sample).map(f32::to_bits);
-        for i in 0..self.n as usize {
-            out[8 + i] = pack_vec4(self.x[i], self.pinned[i] as f32).map(f32::to_bits);
-            out[104 + i][3] = self.depth[i].to_bits();
-            out[200 + i] = pack_vec4(normal[i], self.strain[i]).map(f32::to_bits);
+        out[8] = [
+            layout.off_now as u32,
+            layout.off_before as u32,
+            layout.off_normal as u32,
+            layout.off_sim_faces as u32,
+        ];
+        out[9] = [
+            layout.off_uv as u32,
+            layout.off_map as u32,
+            layout.off_render_faces as u32,
+            slot as u32,
+        ];
+
+        let n = self.n as usize;
+        for i in 0..n {
+            out[layout.off_now + i] = pack_vec4(self.x[i], self.pinned[i] as f32).map(f32::to_bits);
+            out[layout.off_before + i][3] = self.depth[i].to_bits();
+            out[layout.off_normal + i] = pack_vec4(normal[i], self.strain[i]).map(f32::to_bits);
         }
-        // Pack faces (480 u32 -> 120 vec4u at 296..416)
-        for (idx, chunk) in s.faces.chunks_exact(4).enumerate() {
-            out[296 + idx] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+
+        // Pack simulation faces (3 * triangles u32 -> 4 per vec4u)
+        let sim_len = 3 * s.triangles as usize;
+        for (idx, chunk) in s.faces[..sim_len].chunks(4).enumerate() {
+            let mut w = [0u32; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            out[layout.off_sim_faces + idx] = w;
         }
-        // Pack render UVs (512 vec2f -> 256 vec4u at 416..672)
-        for idx in 0..256 {
+
+        // Pack render UVs (2 vec2f per vec4f)
+        let rv = r.vertices as usize;
+        for idx in 0..rv.div_ceil(2) {
             let a = r.uv[2 * idx];
-            let b = r.uv[2 * idx + 1];
-            out[416 + idx] = [
+            let b = if 2 * idx + 1 < rv {
+                r.uv[2 * idx + 1]
+            } else {
+                [0.0; 2]
+            };
+            out[layout.off_uv + idx] = [
                 a[0].to_bits(),
                 a[1].to_bits(),
                 b[0].to_bits(),
                 b[1].to_bits(),
             ];
         }
-        // Pack map_a (256 vec4f at 672..928) and map_b (256 vec4f at 928..1184)
-        for idx in 0..256 {
-            out[672 + idx] = r.map_a[idx].map(f32::to_bits);
-            out[928 + idx] = r.map_b[idx].map(f32::to_bits);
+
+        // Pack unified render barycentric bindings (rv vec4f)
+        for idx in 0..rv {
+            out[layout.off_map + idx] = r.map[idx].map(f32::to_bits);
         }
-        // Pack render faces (768 u32 -> 192 vec4u at 1184..1376)
-        for (idx, chunk) in r.faces.chunks_exact(4).enumerate() {
-            out[1184 + idx] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+
+        // Pack unpacked 32-bit render triangle indices (3 * rf u32 -> 4 per vec4u)
+        let ren_len = 3 * r.triangles as usize;
+        for (idx, chunk) in r.face_indices[..ren_len].chunks(4).enumerate() {
+            let mut w = [0u32; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            out[layout.off_render_faces + idx] = w;
         }
     }
 }
@@ -476,14 +598,68 @@ impl Sheet {
 /// Aggregated GPU & diagnostic outputs from stepping all active indexed sheets in one tick.
 #[derive(Clone, Debug, Default)]
 pub struct IndexedFrameOutputs {
-    pub packets: Vec<DeformationPacket>,
-    pub draw_ranges: Vec<u32>,
-    pub scatter_map: Vec<ScatterSlot>,
+    /// Flat concatenated variable-length sheet packets for GPU upload (`fabric: array<vec4f>`).
+    pub gpu_words: Vec<[u32; 4]>,
+    /// Starting `vec4` index of each active sheet inside `gpu_words`.
+    pub sheet_bases: Vec<u32>,
+    /// Per-draw-batch `[sheet_base_vec4, first_face_index]` (`draw_ranges: array<vec2u>`).
+    pub draw_ranges: Vec<[u32; 2]>,
+    /// Self-describing scatter remap buffer (`remap: array<vec4u>`).
+    pub scatter_gpu_words: Vec<[u32; 4]>,
+    /// Number of active scatter slots.
+    pub scatter_slots: u32,
+    /// Per-slot vertex stride (multiple of 64, >= 512 for core compatibility, grows dynamically).
+    pub scatter_slot_stride: u32,
+    /// Total vertex entries required in the output vertex-delta buffer.
+    pub scatter_total_verts: u32,
     pub emblems: Vec<EmblemPacket>,
     pub edge_curves: Curves,
     pub timeline: Vec<TimelinePacket>,
     pub quality_trace: levels::Trace,
     pub quality_motion: distance::Samples,
+}
+
+#[derive(Clone, Debug)]
+struct ScatterEntry {
+    sheet_base: u32,
+    sheet_slot: u32,
+    owner_tok: u32,
+    map: Vec<u32>,
+}
+
+fn pack_scatter_gpu(entries: &[Option<ScatterEntry>]) -> (Vec<[u32; 4]>, u32, u32, u32) {
+    let slots = entries.len() as u32;
+    if slots == 0 {
+        return (Vec::new(), 0, 0, 0);
+    }
+    let max_count = entries
+        .iter()
+        .flatten()
+        .map(|e| e.map.len() as u32)
+        .max()
+        .unwrap_or(0);
+    let stride = max_count.max(512).next_multiple_of(64);
+    let total_verts = slots.saturating_mul(stride);
+    let mut words = vec![[0u32; 4]; (slots as usize) * 2];
+    for (s, entry_opt) in entries.iter().enumerate() {
+        let Some(entry) = entry_opt else {
+            continue;
+        };
+        let data_off = words.len() as u32;
+        words[s * 2] = [
+            entry.map.len() as u32,
+            entry.sheet_base,
+            entry.owner_tok,
+            data_off,
+        ];
+        words[s * 2 + 1] = [(s as u32).saturating_mul(stride), entry.sheet_slot, 0, 0];
+        for chunk in entry.map.chunks(4) {
+            let mut w = [0u32; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            words.push(w);
+        }
+    }
+    (words, slots, stride, total_verts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,12 +683,17 @@ pub fn step_all(
     extra_colliders: &[Obstacle],
 ) -> Result<IndexedFrameOutputs> {
     let mut out = IndexedFrameOutputs::default();
-    let mut vertices = panel_count as u32 * 56;
-    let mut checks = 0u32;
-    let mut work = panel_count as u32 * 750_000;
-    let max_vertices = DEFAULT_VERTEX_BUDGET.max(config.max_sheets as u32 * 96 + config.max_panels as u32 * 56);
-    let max_work = config.work_budget;
-    let max_casts = DEFAULT_SCENE_CAST_BUDGET;
+    let mut scatter_entries: Vec<Option<ScatterEntry>> = Vec::new();
+    let mut vertices: u64 = (panel_count as u64).saturating_mul(56);
+    let mut checks: u64 = 0;
+    let mut work: u64 = (panel_count as u64).saturating_mul(750_000);
+    let max_vertices = (config.vertex_budget as u64).max(
+        (config.max_sheets as u64)
+            .saturating_mul(256)
+            .saturating_add((config.max_panels as u64).saturating_mul(56)),
+    );
+    let max_work = config.work_budget as u64;
+    let max_casts = config.scene_cast_budget as u64;
 
     // Collect read-only record snapshot for collision & reaction authorization lookups.
     let records_ro = records.clone();
@@ -560,26 +741,48 @@ pub fn step_all(
             s.iterations.max(1)
         };
         p.limit = s.contact_budget;
-        let passes = p.substeps * p.iterations;
-        let obstacles = u32::from(c.collide_owner)
+        let passes = (p.substeps as u64).saturating_mul(p.iterations as u64);
+        let obstacles = (u32::from(c.collide_owner)
             + u32::from(c.supports[0].is_some())
-            + u32::from(c.supports[1].is_some());
-        let continuous_u = u32::from(s.continuous);
-        let scene_u = u32::from(s.scene_contact);
-        let self_u = u32::from(s.self_contact);
-        p.stats.work = 68_000
-            + p.limit.saturating_sub(128) * 3200
-            + p.n * 4800
-            + s.triangles * 1950
-            + passes * (s.edges * 520 + s.bends * 770 + p.seams * 500)
-            + p.substeps
-                * (p.n
-                    * (1300 + obstacles * (640 + continuous_u * 1400) + scene_u * 850)
-                    + continuous_u * obstacles * (p.n * 170 + s.triangles * 1380)
-                    + self_u * s.vertices * s.triangles * 780);
-        vertices += p.n;
-        work += p.stats.work;
-        checks += scene_u * s.vertices * p.substeps;
+            + u32::from(c.supports[1].is_some())) as u64;
+        let continuous_u = u64::from(s.continuous);
+        let scene_u = u64::from(s.scene_contact);
+        let self_u = u64::from(s.self_contact);
+        let pn = p.n as u64;
+        let tris = s.triangles as u64;
+        let sheet_work = 68_000u64
+            .saturating_add((p.limit.saturating_sub(128) as u64).saturating_mul(3200))
+            .saturating_add(pn.saturating_mul(4800))
+            .saturating_add(tris.saturating_mul(1950))
+            .saturating_add(
+                passes.saturating_mul(
+                    (s.edges as u64)
+                        .saturating_mul(520)
+                        .saturating_add((s.bends as u64).saturating_mul(770))
+                        .saturating_add((p.seams as u64).saturating_mul(500)),
+                ),
+            )
+            .saturating_add(
+                (p.substeps as u64).saturating_mul(
+                    pn.saturating_mul(
+                        1300u64
+                            .saturating_add(
+                                obstacles.saturating_mul(640 + continuous_u * 1400),
+                            )
+                            .saturating_add(scene_u * 850),
+                    )
+                    .saturating_add(
+                        continuous_u
+                            .saturating_mul(obstacles)
+                            .saturating_mul(pn * 170 + tris * 1380),
+                    )
+                    .saturating_add(self_u.saturating_mul(pn).saturating_mul(tris).saturating_mul(780)),
+                ),
+            );
+        p.stats.work = sheet_work.min(u32::MAX as u64) as u32;
+        vertices = vertices.saturating_add(pn);
+        work = work.saturating_add(sheet_work);
+        checks = checks.saturating_add(scene_u.saturating_mul(pn).saturating_mul(p.substeps as u64));
         if vertices > max_vertices {
             return Err(format!(
                 "cloth active vertices {vertices} exceeds budget {max_vertices}"
@@ -594,11 +797,13 @@ pub fn step_all(
             ));
         }
 
-        let slot = out.packets.len();
-        let mut packet = zero_deformation_packet();
-        let mut normal = [Vec3::ZERO; VERTS];
+        let slot = out.sheet_bases.len();
+        let layout = SheetLayout::for_counts(p.n.max(d.display), p.triangles, p.rv, p.rf);
+        p.packet_bytes = layout.byte_len() as u32;
+        let mut packet = zero_deformation_packet(layout);
+        let mut normal = vec![Vec3::ZERO; p.n as usize];
         let prior = if d.playback.enabled {
-            restore_playback(p, &d, tick, dt, &mut packet, &mut normal)?
+            restore_playback(p, &d, tick, dt, layout, &mut packet, &mut normal)?
         } else {
             let step_ctx = SurfaceStepCtx {
                 tick,
@@ -621,12 +826,13 @@ pub fn step_all(
                 pose_of,
                 bone_history,
                 physics,
+                layout,
                 &mut packet,
                 &mut normal,
             )?
         };
         out.quality_motion.finish(p, &d, &guarded);
-        p.pack_packet(&c, &d, &mut packet, &normal, prior);
+        p.pack_packet(&c, &d, slot, layout, &mut packet, &normal, prior);
         levels::presentation(
             p,
             saved.as_deref(),
@@ -636,6 +842,9 @@ pub fn step_all(
             &mut packet,
             &normal,
         )?;
+        let base = out.gpu_words.len() as u32;
+        out.sheet_bases.push(base);
+        out.gpu_words.extend_from_slice(&packet);
         out.timeline.push(build_timeline(p, &d));
         if let Some(rows) = d.emblem {
             if out.emblems.len() <= slot {
@@ -646,25 +855,27 @@ pub fn step_all(
         }
         if d.scatter.count > 0 {
             let sc_slot = d.scatter.slot as usize;
-            if out.scatter_map.len() <= sc_slot {
-                out.scatter_map.resize(sc_slot + 1, [[0; 4]; 129]);
+            if scatter_entries.len() <= sc_slot {
+                scatter_entries.resize_with(sc_slot + 1, || None);
             }
-            if out.scatter_map[sc_slot][0][0] != 0 {
+            if scatter_entries[sc_slot].is_some() {
                 return Err(format!("duplicate cloth Scatter slot {sc_slot}"));
             }
-            out.scatter_map[sc_slot][0] = [
-                d.scatter.count,
-                slot as u32,
-                fnv1a_32(&p.owner),
-                p.tick,
-            ];
-            for k in 0..d.scatter.count as usize {
+            let count = d.scatter.count as usize;
+            let mut map = Vec::with_capacity(count);
+            for k in 0..count {
                 let idx = d.scatter.map[k];
                 if idx != u32::MAX && idx >= p.rv {
                     return Err("cloth Scatter index exceeds render vertex count".into());
                 }
-                out.scatter_map[sc_slot][1 + k / 4][k % 4] = idx;
+                map.push(idx);
             }
+            scatter_entries[sc_slot] = Some(ScatterEntry {
+                sheet_base: base,
+                sheet_slot: slot as u32,
+                owner_tok: fnv1a_32(&p.owner),
+                map,
+            });
         }
         if d.scatter.count == 0 || s.overlay != 0 {
             let faces = if matches!(s.overlay, 2 | 5) {
@@ -673,11 +884,10 @@ pub fn step_all(
                 p.rf
             };
             for group in 0..faces.div_ceil(32) {
-                out.draw_ranges.push(((slot as u32) << 8) | group);
+                out.draw_ranges.push([base, group * 32]);
             }
         }
         out.edge_curves.panel(slot, p, &d)?;
-        out.packets.push(packet);
 
         // Mirror authoritative telemetry onto entity's FabricComponent.
         if let Some(fab) = rec.fabric.as_mut() {
@@ -699,38 +909,47 @@ pub fn step_all(
         }
     }
 
+    out.edge_curves.finalize();
+    let (sc_words, sc_slots, sc_stride, sc_verts) = pack_scatter_gpu(&scatter_entries);
+    out.scatter_gpu_words = sc_words;
+    out.scatter_slots = sc_slots;
+    out.scatter_slot_stride = sc_stride;
+    out.scatter_total_verts = sc_verts;
+
     Ok(out)
 }
 
 fn build_timeline(p: &Sheet, d: &Data) -> TimelinePacket {
-    let mut words: TimelinePacket = [[0; 4]; 70];
+    let ev_count = if d.playback.enabled && d.level == 0 {
+        0
+    } else {
+        (p.events as usize).min(p.history.len())
+    };
+    let mut words: TimelinePacket = Vec::with_capacity(6 + ev_count);
     let sample = if d.playback.enabled {
         d.playback.sample_tick
     } else {
         p.tick
     };
-    words[0] = [1, fnv1a_32(&p.owner), p.tick, p.events];
-    words[1] = [
+    words.push([1, fnv1a_32(&p.owner), p.tick, p.events]);
+    words.push([
         p.topology,
         p.binding,
         p.flow.source_tick,
         p.flow.received_tick,
-    ];
-    words[2] = pack_vec4(p.m.wind, u32::from(p.flow.active) as f32).map(f32::to_bits);
-    words[3] = pack_vec4(p.flow.mean, p.m.clipped as f32).map(f32::to_bits);
-    words[4] = pack_vec4(p.flow.gust, p.flow.response as f32).map(f32::to_bits);
-    words[5] = [
+    ]);
+    words.push(pack_vec4(p.m.wind, u32::from(p.flow.active) as f32).map(f32::to_bits));
+    words.push(pack_vec4(p.flow.mean, p.m.clipped as f32).map(f32::to_bits));
+    words.push(pack_vec4(p.flow.gust, p.flow.response as f32).map(f32::to_bits));
+    words.push([
         SOLVER,
         u32::from(p.authority),
         sample,
         u32::from(d.playback.enabled),
-    ];
-    if d.playback.enabled && d.level == 0 {
-        return words;
-    }
-    for j in 0..(p.events as usize).min(64) {
-        let e = p.weld[p.history[j] as usize];
-        words[6 + j] = [e.id, e.segment, e.cause, e.at];
+    ]);
+    for &idx in p.history.iter().take(ev_count) {
+        let e = p.weld[idx as usize];
+        words.push([e.id, e.segment, e.cause, e.at]);
     }
     words
 }
@@ -740,8 +959,9 @@ fn restore_playback(
     d: &Data,
     tick: u32,
     dt: f32,
+    layout: SheetLayout,
     out: &mut DeformationPacket,
-    normals: &mut [Vec3; VERTS],
+    normals: &mut [Vec3],
 ) -> Result<Vec3> {
     let b = &d.playback;
     let s = &d.surface;
@@ -765,7 +985,8 @@ fn restore_playback(
     } else {
         Vec3::from_array(b.previous_origin)
     };
-    for i in 0..p.n as usize {
+    let n = p.n as usize;
+    for i in 0..n {
         p.x[i] = Vec3::from_array(b.current[i]);
         let old = if b.discontinuity {
             p.x[i]
@@ -774,19 +995,19 @@ fn restore_playback(
         };
         p.v[i] = (p.origin - prior + p.x[i] - old) * (1.0 / dt);
         p.pinned[i] = b.pinned[i];
-        out[104 + i] = pack_vec4(old, 0.0).map(f32::to_bits);
+        out[layout.off_before + i] = pack_vec4(old, 0.0).map(f32::to_bits);
     }
     for i in 0..s.triangles as usize {
         let a = s.faces[3 * i] as usize;
         let b_idx = s.faces[3 * i + 1] as usize;
         let c = s.faces[3 * i + 2] as usize;
-        let n = (p.x[b_idx] - p.x[a]).cross(p.x[c] - p.x[a]);
-        normals[a] += n;
-        normals[b_idx] += n;
-        normals[c] += n;
+        let n_vec = (p.x[b_idx] - p.x[a]).cross(p.x[c] - p.x[a]);
+        normals[a] += n_vec;
+        normals[b_idx] += n_vec;
+        normals[c] += n_vec;
     }
-    for n in &mut normals[..p.n as usize] {
-        *n *= 1.0 / vec_len(*n).max(1e-8);
+    for nv in &mut normals[..n] {
+        *nv *= 1.0 / vec_len(*nv).max(1e-8);
     }
     Ok(prior)
 }

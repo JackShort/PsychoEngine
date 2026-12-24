@@ -6,8 +6,8 @@
 //! `world::plugin::services::WaterField` (shoreline bank dampness & submersion).
 
 use crate::schema::{
-    ClimateConfig, GUILD_BROADLEAF, GUILD_MEADOW, GUILD_NEEDLE, GUILD_REED, MAX_PLOTS, MAX_VISITS,
-    PlotComponent,
+    ClimateConfig, DEFAULT_MAX_VISITS, GUILD_BROADLEAF, GUILD_MEADOW, GUILD_NEEDLE, GUILD_REED,
+    MAX_PLOTS, MAX_VISITS, PlotComponent,
 };
 use crate::traits::{SpeciesBook, Traits};
 use glam::Vec3;
@@ -15,7 +15,7 @@ use world::plugin::services::{AtmosphereField, WaterField};
 use world::{Terrain, Water};
 
 pub const MAX: usize = MAX_PLOTS;
-pub const VISITS: usize = MAX_VISITS;
+pub const VISITS: usize = DEFAULT_MAX_VISITS;
 pub const BROADLEAF: u32 = GUILD_BROADLEAF;
 pub const NEEDLE: u32 = GUILD_NEEDLE;
 pub const MEADOW: u32 = GUILD_MEADOW;
@@ -607,34 +607,36 @@ fn receive(
     dst.shade += unit(1.0 - d2 / (cover * cover)) * q.leaves * unit(0.5 + (hq - h) * 0.4);
 }
 
-/// 10 m spatial hash broad-phase with deterministic rotating visit cap (12 neighbours/receiver).
+/// 10 m spatial hash broad-phase with deterministic rotating visit cap (configurable, default 12 neighbours/receiver).
 pub fn interact(
     plants: &[Plant],
     out: &mut [Neighbours],
     flow: &Wind,
     book: &SpeciesBook,
     round: u32,
+    visit_limit: usize,
 ) -> (u32, u32) {
-    let count = plants.len().min(MAX);
+    let count = plants.len().min(out.len()).min(MAX);
     if count < 2 {
         return (0, 0);
     }
+    let limit = visit_limit.clamp(1, MAX_VISITS);
     let [vx, _, vz] = flow.actual;
     let k = 0.085 / (5.0 + vx.abs() + vz.abs());
     let (ax, az) = (vx * k, vz * k);
-    let mut heads = [0u8; 1024];
-    let mut lengths = [0u8; 1024];
-    let mut links = [0u8; MAX];
-    let mut heights = [0.0f32; MAX];
-    let mut radii = [0.0f32; MAX];
+    let mut heads = vec![0u32; 1024];
+    let mut lengths = vec![0u32; 1024];
+    let mut links = vec![0u32; count];
+    let mut heights = vec![0.0f32; count];
+    let mut radii = vec![0.0f32; count];
     let offset = (round as usize) % count;
     for a in 0..count {
         let i = (a + offset) % count;
         let p = &plants[i];
         let b = bucket(cell(p.x), cell(p.z));
         links[i] = heads[b];
-        heads[b] = (i + 1) as u8;
-        lengths[b] += 1;
+        heads[b] = (i + 1) as u32;
+        lengths[b] = lengths[b].saturating_add(1);
         heights[i] = p.height(book);
         radii[i] = p.radius(book);
     }
@@ -652,7 +654,7 @@ pub fn interact(
     ];
     for (i, p) in plants[..count].iter().enumerate() {
         let (x, z) = (cell(p.x), cell(p.z));
-        let mut budget = VISITS;
+        let mut budget = limit;
         for n in 0..9 {
             let (dx, dz) = SEARCH[(n + (round / 13) as usize) % 9];
             let b = bucket(x.wrapping_add(dx), z.wrapping_add(dz));
@@ -678,9 +680,9 @@ pub fn interact(
                     az,
                 );
             }
-            deferred += remain as u32;
+            deferred = deferred.saturating_add(remain as u32);
         }
-        visited += (VISITS - budget) as u32;
+        visited = visited.saturating_add((limit - budget) as u32);
     }
     (visited, deferred)
 }

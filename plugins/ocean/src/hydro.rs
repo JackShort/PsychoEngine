@@ -8,7 +8,7 @@ use crate::schema::{
     HullComponent, HullDiagnostics, MAX_HULLS, PieceComponent, PieceDiagnostics,
     PiecePartsComponent,
 };
-use crate::trail::owner_key;
+use crate::trail::{DipoleSet, owner_key};
 use crate::waves::{Sample, sqrt_f32};
 use std::collections::BTreeMap;
 use world::physics::Pose;
@@ -21,7 +21,8 @@ pub type V = [f32; 3];
 pub type Axes = [V; 3];
 pub const N: usize = 12;
 pub const MIN_AREA: f32 = 1e-8;
-pub type Packet = [[f32; 4]; 1 + 4 * MAX_HULLS];
+/// Dynamic hull GPU rows (4 `vec4f` entries per active hull).
+pub type Packet = Vec<[f32; 4]>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HullEntry {
@@ -364,8 +365,8 @@ pub(crate) fn solve_body(
     bounds: &mut geometry::Bounds,
     frame: &StepFrame,
     sink: &mut DiagSink<'_>,
-    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, V) -> Sample,
+    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> DipoleSet,
+    sample: &mut impl FnMut(&DipoleSet, V) -> Sample,
 ) -> (f32, Option<Wrench>) {
     let vessel = matches!(sink, DiagSink::Hull(_));
     let a = axes(b.rotation);
@@ -410,11 +411,11 @@ pub(crate) fn solve_body(
         reach[1] = reach[1].max(offset[2].abs());
     }
     let mask = if clipped {
-        plane.mask
+        plane.mask.clone()
     } else if dynamic {
         receiving(b.owner, b.translation, reach)
     } else {
-        0
+        DipoleSet::default()
     };
     for (i, [x, keel, z, area]) in h.columns.into_iter().enumerate() {
         if area < MIN_AREA {
@@ -426,7 +427,7 @@ pub(crate) fn solve_body(
         let (level, normal, fluid) = if plane.status == piece::COLUMN {
             plane.incident
         } else {
-            sample(mask, point)
+            sample(&mask, point)
         };
         let slope = dot(a[1], normal);
         let depth = (level - point[1]) * normal[1];
@@ -620,7 +621,7 @@ pub(crate) fn emission(fraction: f32, gain: f32) -> f32 {
     gain * (4.0 * fraction * (1.0 - fraction)).max(0.0)
 }
 
-/// Pre-physics step: solves up to 4 active `Hull` vessels and up to 40 `Piece` bodies,
+/// Pre-physics step: solves all active `Hull` vessels and `Piece` bodies,
 /// applying resulting forces & torques directly into `physics`.
 #[allow(clippy::too_many_arguments)]
 pub fn step(
@@ -629,16 +630,15 @@ pub fn step(
     hulls: &mut BTreeMap<String, HullEntry>,
     pieces: &mut BTreeMap<String, PieceEntry>,
     piece_parts: &BTreeMap<String, PiecePartsComponent>,
-    mut receiving: impl FnMut(u64, V, [f32; 2]) -> u32,
-    mut sample: impl FnMut(u32, V) -> Sample,
-) -> Result<(Packet, [Option<String>; MAX_HULLS]), String> {
+    mut receiving: impl FnMut(u64, V, [f32; 2]) -> DipoleSet,
+    mut sample: impl FnMut(&DipoleSet, V) -> Sample,
+) -> Result<(Packet, Vec<String>), String> {
     if hulls.len() > MAX_HULLS {
         return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));
     }
-    let mut packet = [[0.0; 4]; 1 + MAX_HULLS * 4];
-    let mut active_owners: [Option<String>; MAX_HULLS] = Default::default();
+    let mut packet = Vec::with_capacity(hulls.len() * 4);
+    let mut active_owners = Vec::with_capacity(hulls.len());
     let mut wrenches: Vec<(String, Wrench)> = Vec::new();
-    let mut n = 0usize;
 
     for (id, entry) in hulls.iter_mut() {
         let Some(mut b) = BodyView::from_physics(id, physics) else {
@@ -675,17 +675,13 @@ pub fn step(
         }
         let [x, y, z] = b.translation;
         let [u, v, w] = b.velocity;
-        let i = 1 + n * 4;
-        packet[i] = [x, y, z, length];
-        packet[i + 1] = [u, v, w, beam];
-        packet[i + 2] = [front[0], front[1], front[2], height];
-        packet[i + 3] = [up[0], up[1], up[2], gain];
-        active_owners[n] = Some(id.clone());
-        n += 1;
-        packet[0][0] = n as f32;
-        if n == MAX_HULLS {
-            break;
-        }
+        packet.extend_from_slice(&[
+            [x, y, z, length],
+            [u, v, w, beam],
+            [front[0], front[1], front[2], height],
+            [up[0], up[1], up[2], gain],
+        ]);
+        active_owners.push(id.clone());
     }
 
     piece::solve_pieces(
@@ -713,11 +709,10 @@ pub fn refresh(
     packet: &mut Packet,
     physics: &Physics,
     hulls: &BTreeMap<String, HullEntry>,
-) -> ([u64; MAX_HULLS], [Option<String>; MAX_HULLS]) {
-    *packet = [[0.0; 4]; 1 + MAX_HULLS * 4];
-    let mut keys = [0u64; MAX_HULLS];
-    let mut owners: [Option<String>; MAX_HULLS] = Default::default();
-    let mut n = 0usize;
+) -> (Vec<u64>, Vec<String>) {
+    packet.clear();
+    let mut keys = Vec::with_capacity(hulls.len());
+    let mut owners = Vec::with_capacity(hulls.len());
 
     for (id, entry) in hulls.iter() {
         let Some(mut b) = BodyView::from_physics(id, physics) else {
@@ -743,18 +738,14 @@ pub fn refresh(
         }
         let [x, y, z] = b.translation;
         let [u, v, w] = b.velocity;
-        let i = 1 + n * 4;
-        packet[i] = [x, y, z, length];
-        packet[i + 1] = [u, v, w, beam];
-        packet[i + 2] = [front[0], front[1], front[2], height];
-        packet[i + 3] = [up[0], up[1], up[2], gain];
-        keys[n] = b.owner;
-        owners[n] = Some(id.clone());
-        n += 1;
-        packet[0][0] = n as f32;
-        if n == MAX_HULLS {
-            break;
-        }
+        packet.extend_from_slice(&[
+            [x, y, z, length],
+            [u, v, w, beam],
+            [front[0], front[1], front[2], height],
+            [up[0], up[1], up[2], gain],
+        ]);
+        keys.push(b.owner);
+        owners.push(id.clone());
     }
 
     (keys, owners)

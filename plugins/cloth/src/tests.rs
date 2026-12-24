@@ -635,7 +635,7 @@ fn multi_garment_and_multi_panel_lift_legacy_caps() {
 
     let cloth = state.as_any().downcast_ref::<ClothState>().unwrap();
     assert_eq!(cloth.panel_packets.len(), 8);
-    assert_eq!(cloth.indexed.packets.len(), 6);
+    assert_eq!(cloth.indexed.sheet_bases.len(), 6);
     assert_eq!(cloth.garment_packets.len(), 10);
 }
 
@@ -1156,7 +1156,7 @@ fn deterministic_snapshot_restore_bit_exact_replay_and_carry() {
 
     let snap = state_a.snapshot();
     assert_eq!(&snap[0..4], b"PECL");
-    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 2);
 
     // Restore into a fresh state and verify bit-exact snapshot + replay over ticks 6..=10.
     let mut state_b = ClothPlugin
@@ -1226,6 +1226,313 @@ fn deterministic_snapshot_restore_bit_exact_replay_and_carry() {
         next_cloth.panels["banner"].x,
         old_cloth.panels["banner"].x
     );
+}
+
+/// Build an arbitrary `cols × rows` quad grid indexed cloth surface (`(cols+1)*(rows+1)` vertices,
+/// `2*cols*rows` triangles) pinned along the top row (`j == 0`) with unpacked 32-bit render indices.
+fn build_grid_indexed_components(cols: usize, rows: usize) -> Value {
+    let nx = cols + 1;
+    let ny = rows + 1;
+    let n = nx * ny;
+    let mut rest = Vec::with_capacity(n);
+    let mut uv = Vec::with_capacity(n);
+    for j in 0..ny {
+        for i in 0..nx {
+            let u = i as f32 / cols as f32;
+            let v = j as f32 / rows as f32;
+            rest.push([u - 0.5, -v, 0.0]);
+            uv.push([u, 1.0 - v]);
+        }
+    }
+
+    let mut faces = Vec::with_capacity(cols * rows * 6);
+    let mut tri_list = Vec::with_capacity(cols * rows * 2);
+    for j in 0..rows {
+        for i in 0..cols {
+            let a = j * nx + i;
+            let b = a + 1;
+            let c = a + nx;
+            let d = c + 1;
+            tri_list.push([a, c, b]);
+            tri_list.push([b, c, d]);
+            faces.extend([a as u32, c as u32, b as u32, b as u32, c as u32, d as u32]);
+        }
+    }
+
+    let mut sides: BTreeMap<(usize, usize), Vec<(usize, usize, usize)>> = BTreeMap::new();
+    let mut first_bind: Vec<Option<[f32; 4]>> = vec![None; n];
+    let mut mass = vec![0.0f32; n];
+    for (ti, &[a, b, c]) in tri_list.iter().enumerate() {
+        let pa = Vec3::from_array(rest[a]);
+        let pb = Vec3::from_array(rest[b]);
+        let pc = Vec3::from_array(rest[c]);
+        let area = (pb - pa).cross(pc - pa).length() * 0.5;
+        let share = area * 0.24 / 3.0;
+        mass[a] += share;
+        mass[b] += share;
+        mass[c] += share;
+        let tri = [a, b, c];
+        for k in 0..3 {
+            let u = tri[k];
+            let v = tri[(k + 1) % 3];
+            sides.entry((u.min(v), u.max(v))).or_default().push((u, v, ti));
+            if first_bind[u].is_none() {
+                first_bind[u] = Some([
+                    ti as f32,
+                    f32::from(u8::from(k == 1)),
+                    f32::from(u8::from(k == 2)),
+                    0.0,
+                ]);
+            }
+        }
+    }
+
+    let mut links = Vec::with_capacity(sides.len() * 2);
+    let mut directions = Vec::with_capacity(sides.len());
+    let mut hinges = Vec::new();
+    for (&(a, b), incident) in &sides {
+        links.push(a as u32);
+        links.push(b as u32);
+        let du = uv[b][0] - uv[a][0];
+        let dv = uv[b][1] - uv[a][1];
+        let mag = (du * du + dv * dv).sqrt();
+        directions.push(if mag > 1e-6 { [du / mag, dv / mag] } else { [1.0, 0.0] });
+        if incident.len() == 2 {
+            let (p, q, f0) = incident[0];
+            let (_, _, f1) = incident[1];
+            let opp = |fi: usize| tri_list[fi].into_iter().find(|&x| x != p && x != q).unwrap();
+            hinges.extend([p as u32, q as u32, opp(f0) as u32, opp(f1) as u32]);
+        }
+    }
+    let edges = sides.len();
+    let bends = hinges.len() / 4;
+
+    let mut slots = vec![0u32; n];
+    let mut local = vec![[0.0f32; 3]; n];
+    let normal = vec![[0.0f32, 0.0, 1.0]; n];
+    let mut weight = vec![0.0f32; n];
+    let mut region = vec![0u32; n];
+    for i in 0..nx {
+        slots[i] = 1;
+        local[i] = rest[i];
+        weight[i] = 1.0;
+        region[i] = 1001;
+    }
+
+    let map_a: Vec<[f32; 4]> = first_bind.into_iter().map(|b| b.unwrap()).collect();
+
+    json!({
+        "Fabric": {
+            "width": 1.0,
+            "height": 1.0,
+            "wind": [0.0, 0.0, 6.0],
+            "climate": [0.0, 0.0, 0.0],
+            "terrain": false,
+        },
+        "Surface": {
+            "version": 1,
+            "topology": 987_654_321u32,
+            "binding": 123_456_789u32,
+            "vertices": n,
+            "triangles": tri_list.len(),
+            "edges": edges,
+            "bends": bends,
+            "rest": rest,
+            "uv": uv,
+            "faces": faces,
+            "links": links,
+            "hinges": hinges,
+            "directions": directions,
+            "active": true,
+            "authority": true,
+            "substeps": 2,
+            "iterations": 2,
+            "contactBudget": 256,
+            "collisionGroup": 1,
+            "collisionMask": u32::MAX,
+            "teleport": 3.0,
+        },
+        "Textile": {
+            "fabric": vec![[0.24f32, 0.0035, 0.41, 1.1]; n],
+            "mass": mass,
+            "compliance": vec![[5e-5f32, 2e-5, 1.8e-4, 0.0]; edges],
+            "bend": vec![0.12f32; bends],
+            "grain": vec![[1.0f32, 0.0]; edges],
+            "region": region,
+            "edgeGroup": vec![0u32; edges],
+        },
+        "Anchors": {
+            "count": 1,
+            "ids": [777u32],
+            "targets": [null],
+            "spaces": [0],
+            "nodes": [0],
+            "modes": [0],
+            "auto": [false],
+            "params": [[0.0, 0.0, 0.0, 0.0]],
+            "slots": slots,
+            "local": local,
+            "normal": normal,
+            "weight": weight,
+        },
+        "Render": {
+            "vertices": n,
+            "triangles": tri_list.len(),
+            "uv": uv,
+            "mapA": map_a,
+            "indices": faces,
+        },
+    })
+}
+
+#[test]
+fn large_256_vertex_cloth_and_1024_max_panels_validate_step_and_snapshot_cleanly() {
+    // 1) Verify lifted ClothConfig ceilings (maxPanels = 1024, maxSheets = 512, maxGarments = 8192)
+    let mut cfg = ClothConfig::default();
+    cfg.max_panels = 1024;
+    cfg.max_sheets = 512;
+    cfg.max_garments = 8192;
+    cfg.vertex_budget = 65_536;
+    cfg.work_budget = 1_000_000_000;
+    cfg.scene_cast_budget = 16_384;
+    assert!(cfg.validate().is_ok());
+
+    // 2) Build a 16x16 grid cloth surface (256 vertices > legacy 96, 450 tris > 160, 705 edges > 256, 645 bends > 224)
+    let mut proj = blank_project();
+    proj.game.plugin_configs.insert(
+        "cloth".into(),
+        serde_json::to_value(&cfg).unwrap(),
+    );
+    let mut banner = make_entity("banner256", [0.0, 2.5, 0.0], None);
+    let comps = build_grid_indexed_components(15, 15);
+    for (k, v) in comps.as_object().unwrap() {
+        attach_plugin_data(&mut banner, k, v.clone());
+    }
+    proj.scene.entities.push(banner);
+
+    let issues = ClothPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "unexpected validation issues: {issues:?}");
+
+    let mut phys_a = build_physics(&proj);
+    let stage = Stage::from_project(&proj);
+    let mut poses_a = BTreeMap::new();
+    let reg = PluginRegistry::new();
+    let other = BTreeMap::new();
+
+    let mut state_a = ClothPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &Value::Null,
+            seed: 42,
+        })
+        .unwrap();
+
+    for tick in 1..=5 {
+        step_sim(
+            &ClothPlugin,
+            &mut state_a,
+            &stage,
+            &mut phys_a,
+            &mut poses_a,
+            &reg,
+            &other,
+            tick,
+        );
+    }
+
+    // Verify queries report all 256 vertices, 450 triangles, dynamic GPU packet bytes, and wind billow
+    let nodes = run_query(
+        &ClothPlugin,
+        state_a.as_ref(),
+        "nodes",
+        json!({"target": "banner256"}),
+        &stage,
+        &phys_a,
+        &poses_a,
+        &reg,
+        5,
+    );
+    assert_eq!(nodes["ready"], true);
+    assert_eq!(nodes["count"], 256);
+    assert_eq!(nodes["positions"].as_array().unwrap().len(), 256);
+    // Bottom corner (index 255) billows forward (+Z) under +6 m/s wind
+    let hem_z = nodes["positions"][255][2].as_f64().unwrap();
+    assert!(hem_z > 1e-4, "expected +Z wind deflection on 256-vertex cloth, got {hem_z}");
+
+    let mesh = run_query(
+        &ClothPlugin,
+        state_a.as_ref(),
+        "mesh",
+        json!({"target": "banner256"}),
+        &stage,
+        &phys_a,
+        &poses_a,
+        &reg,
+        5,
+    );
+    assert_eq!(mesh["ready"], true);
+    assert_eq!(mesh["positions"].as_array().unwrap().len(), 256);
+
+    let budget = run_query(
+        &ClothPlugin,
+        state_a.as_ref(),
+        "budget",
+        json!({"target": "banner256"}),
+        &stage,
+        &phys_a,
+        &poses_a,
+        &reg,
+        5,
+    );
+    assert_eq!(budget["vertices"], 256);
+    assert_eq!(budget["triangles"], 450);
+    assert_eq!(budget["renderVertices"], 256);
+    assert_eq!(budget["renderFaces"], 450);
+    assert!(budget["bytes"].as_u64().unwrap() > 0);
+
+    // Verify bit-exact snapshot / restore and deterministic replay over ticks 6..=10!
+    let snap = state_a.snapshot();
+    assert_eq!(&snap[0..4], b"PECL");
+    let mut state_b = ClothPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &Value::Null,
+            seed: 42,
+        })
+        .unwrap();
+    state_b.restore(&snap).unwrap();
+    assert_eq!(state_b.snapshot(), snap);
+    assert_eq!(state_b.digest(), state_a.digest());
+
+    let mut phys_b = phys_a.clone();
+    let mut poses_b = poses_a.clone();
+    for tick in 6..=10 {
+        step_sim(
+            &ClothPlugin,
+            &mut state_a,
+            &stage,
+            &mut phys_a,
+            &mut poses_a,
+            &reg,
+            &other,
+            tick,
+        );
+        step_sim(
+            &ClothPlugin,
+            &mut state_b,
+            &stage,
+            &mut phys_b,
+            &mut poses_b,
+            &reg,
+            &other,
+            tick,
+        );
+        assert_eq!(
+            state_a.digest(),
+            state_b.digest(),
+            "256-vertex cloth replay diverged at tick {tick}"
+        );
+    }
 }
 
 // ============================================================================
@@ -1322,13 +1629,18 @@ fn live_wgpu_cloth_pipelines_and_passes_validate() {
     for (k, v) in minimal_indexed_components().as_object().unwrap() {
         attach_plugin_data(&mut e2, k, v.clone());
     }
+    // Also add a 256-vertex (16x16 grid) sheet to verify dynamic GPU buffer growth & variable-length ABI!
+    let mut e2_big = make_entity("banner256", [4.0, 2.5, 0.0], None);
+    for (k, v) in build_grid_indexed_components(15, 15).as_object().unwrap() {
+        attach_plugin_data(&mut e2_big, k, v.clone());
+    }
     let mut e3 = make_entity("hero", [-2.0, 1.5, 0.0], None);
     attach_plugin_data(
         &mut e3,
         "Garment",
         serde_json::to_value(GarmentComponent::default()).unwrap(),
     );
-    proj.scene.entities.extend([e1, e2, e3]);
+    proj.scene.entities.extend([e1, e2, e2_big, e3]);
 
     assert!(RenderPlugin::is_active(&ClothPlugin, &proj));
     let mut render_inst = ClothPlugin.create(&gpu, &proj).unwrap();
@@ -1367,7 +1679,7 @@ fn live_wgpu_cloth_pipelines_and_passes_validate() {
     render_inst.prepare(&gpu, Some(sim_state.as_ref()), &frame);
     let report = render_inst.report();
     assert_eq!(report["panels"], 1);
-    assert_eq!(report["sheets"], 1);
+    assert_eq!(report["sheets"], 2);
     assert_eq!(report["garments"], 1);
 
     // Encode VertexDeform compute pass (wardrobe + scatter) and verify zero wgpu validation errors.
@@ -1720,12 +2032,48 @@ mod author_tests {
             json!({"fabric": {"wind": [0, 0, 41]}}),
             json!({"solver": {"iterations": 0}}),
             json!({"preset": "sheet", "compact": "mini"}),
-            json!({"preset": "cape", "solver": {"selfContact": true}}),
             json!({"mesh": {"positions": [[0,0,0],[1,0,0],[0,1,0],[1,1,0]], "triangles": [[0,1,2],[1,2,3]]}}),
             json!({"attachments": [{"id": "a", "group": "rail"}, {"id": "b", "group": "rail"}]}),
         ] {
             assert!(cook_tool("create", &args).is_err());
         }
+    }
+
+    #[test]
+    fn cooker_handles_256_vertex_and_over_1024_vertex_cloth_surfaces() {
+        // 16x16 vertices (15x15 cells -> 256 verts, 450 tris, 705 edges, 645 bends)
+        let (report, products) = run(
+            "create",
+            json!({"preset": "sheet", "shape": {"columns": 15, "rows": 15}}),
+        );
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["counts"]["nodes"], 256);
+        assert_eq!(report["counts"]["triangles"], 450);
+        assert_eq!(report["layout"], "full");
+        let records = read_prod(&products, "records");
+        assert_eq!(records["Surface"]["vertices"], 256);
+        assert_eq!(records["Surface"]["rest"].as_array().unwrap().len(), 256);
+
+        // Cape with selfContact enabled (previously rejected by legacy 3,850,000 work ceiling)
+        let (cape_rep, _) = run(
+            "create",
+            json!({"preset": "cape", "solver": {"selfContact": true}}),
+        );
+        assert_eq!(cape_rep["valid"], true);
+
+        // 33x33 vertices (1089 verts > 1024 -> uses unpacked 32-bit `indices` instead of 10-bit `faces`)
+        let (big_rep, big_prods) = run(
+            "create",
+            json!({"preset": "sheet", "shape": {"columns": 32, "rows": 32}}),
+        );
+        assert_eq!(big_rep["valid"], true);
+        assert_eq!(big_rep["counts"]["nodes"], 1089);
+        let big_records = read_prod(&big_prods, "records");
+        assert_eq!(big_records["Render"]["vertices"], 1089);
+        assert_eq!(
+            big_records["Render"]["indices"].as_array().unwrap().len(),
+            32 * 32 * 2 * 3
+        );
     }
 
     #[test]

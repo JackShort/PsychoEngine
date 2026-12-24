@@ -4,12 +4,10 @@
 
 use crate::ground::{GroundView, StepReport, sample_atmosphere, sample_water};
 use crate::math::{
-    BodySnapshot, GROUND_KEY, Motion, StepFrame, angle, approach, entity_key, reject, sin_cos,
+    BodySnapshot, GROUND_KEY, Motion, Q, StepFrame, angle, approach, entity_key, reject, sin_cos,
     sqrt_f32, unit_safe,
 };
-use crate::schema::{
-    MAX_AXLES, N, RoadComponent, VehicleEntry, VehiclesConfig, wheel_limit,
-};
+use crate::schema::{RoadComponent, VehicleEntry, VehiclesConfig, wheel_limit};
 use glam::Vec3;
 use std::collections::BTreeMap;
 use world::physics::{Hit, PhysicsQuery, QueryFilter};
@@ -201,20 +199,23 @@ pub fn probe(
     car: &Motion,
     entry: &VehicleEntry,
     ground: &GroundView,
-    roles: &[[f32; 4]; N],
+    roles: &[Q],
     frame: &StepFrame,
     out: &mut StepReport,
     body_wet: f32,
-) -> ([Wheel; N], Vec<Road>, Vec<(Vec3, Vec3)>) {
+) -> (Vec<Wheel>, Vec<Road>, Vec<(Vec3, Vec3)>) {
     let vcfg = &entry.vehicle;
-    let count = (vcfg.count as usize).min(N);
-    let mut all = [Wheel::default(); N];
+    let count = vcfg.count as usize;
+    let mut all = vec![Wheel::default(); count];
     let mut roads = Vec::with_capacity(count + 1);
     roads.push(Road::terrain(vcfg.terrain[0], vcfg.terrain[1], 0, None));
     let mut water_drags: Vec<(Vec3, Vec3)> = Vec::new();
+    if count == 0 {
+        return (all, roads, water_drags);
+    }
 
     let ready = entry.runtime.ready;
-    let saved = entry.runtime.wheels;
+    let saved = &entry.runtime.wheels;
     let (mut min_z, mut max_z) = (vcfg.mounts[0][2], vcfg.mounts[0][2]);
     for m in &vcfg.mounts[..count] {
         min_z = min_z.min(m[2]);
@@ -222,11 +223,11 @@ pub fn probe(
     }
     let wheelbase = (max_z - min_z).max(0.2);
     let quarter_mass = b.mass / count.max(1) as f32;
-    let mut hub_centers = [Vec3::ZERO; N];
+    let mut hub_centers = vec![Vec3::ZERO; count];
 
     for i in 0..count {
         let w = &mut all[i];
-        if (ground.active & (1 << i)) == 0 {
+        if !ground.active[i] {
             w.inertia = 1.0;
             out.contact_limit[i] = wheel_limit::INACTIVE;
             continue;
@@ -363,7 +364,7 @@ pub fn probe(
             body_wet
         };
 
-        if (ground.active & (1 << i)) != 0
+        if ground.active[i]
             && (cfg.water_coupling.wheel_water_wetness || cfg.water_coupling.wheel_water_drag > 0.0)
         {
             let hub = hub_centers[i];
@@ -411,7 +412,8 @@ pub fn probe(
     }
 
     // Equal and opposite anti-roll bar transfer across paired axles.
-    for pair in 0..MAX_AXLES {
+    let max_axle = ground.axle[..count].iter().copied().max().unwrap_or(0) as usize;
+    for pair in 0..max_axle {
         let mut group = (0..count).filter(|&i| ground.axle[i] as usize == pair + 1);
         let (Some(i), Some(j)) = (group.next(), group.next()) else {
             continue;
@@ -419,7 +421,8 @@ pub fn probe(
         let a = all[i];
         let b_w = all[j];
         if a.cap > 0.0 && b_w.cap > 0.0 {
-            let shift = (vcfg.anti_roll[pair] * (a.compression - b_w.compression))
+            let stiffness = vcfg.anti_roll.get(pair).copied().unwrap_or(4500.0);
+            let shift = (stiffness * (a.compression - b_w.compression))
                 .clamp(-a.load.min(b_w.cap - b_w.load), b_w.load.min(a.cap - a.load));
             all[i].load += shift;
             all[j].load -= shift;

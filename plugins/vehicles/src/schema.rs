@@ -11,18 +11,27 @@ use crate::math::{Q, V, sqrt_f32};
 use pe_macros::PluginComponent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use world::{Issue, Project, Result, valid_id};
 
-pub const N: usize = 12;
-pub const MAX_AXLES: usize = N / 2;
-pub const MAX_GEARS: usize = 8;
-pub const MAX_EVENTS: usize = 16;
-pub const MAX_FLEET_BATCH: usize = 64;
+pub const DEFAULT_SLOTS: usize = 12;
+pub const DEFAULT_AXLES: usize = DEFAULT_SLOTS / 2;
+pub const DEFAULT_GEARS: usize = 8;
+pub const DEFAULT_EVENTS: usize = 16;
+pub const DEFAULT_FLEET_BATCH: usize = 64;
+
+pub const N: usize = DEFAULT_SLOTS;
+pub const MAX_WHEELS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_PARTS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_AXLES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_GEARS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_EVENTS: usize = 1024;
+pub const MAX_FLEET_BATCH: usize = world::budgets::SAFE_MAX_COUNT;
 
 pub const DEFAULT_MAX_VEHICLES: usize = 64;
 pub const DEFAULT_MAX_PROBES: usize = 512;
 pub const DEFAULT_MAX_FUEL: u64 = 10_000_000;
+pub const MAX_FUEL_BUDGET: u64 = world::budgets::SAFE_MAX_BYTES;
 
 /// Part kinds for `PartsComponent::kind`.
 pub mod part_kind {
@@ -78,7 +87,7 @@ pub mod wheel_limit {
 // Project-Level Config (`game.pluginConfigs["vehicles"]`)
 // ============================================================================
 
-/// Configurable runtime budgets (lifts the legacy Wasm 16-vehicle cap).
+/// Configurable runtime budgets (unconstrained by default unless explicitly set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct VehiclesBudgets {
@@ -92,31 +101,43 @@ pub struct VehiclesBudgets {
 impl Default for VehiclesBudgets {
     fn default() -> Self {
         Self {
-            max_vehicles: DEFAULT_MAX_VEHICLES,
-            max_wheels: N,
-            max_parts: N,
-            max_probes: DEFAULT_MAX_PROBES,
-            max_fuel: DEFAULT_MAX_FUEL,
+            max_vehicles: world::budgets::SAFE_MAX_COUNT,
+            max_wheels: MAX_WHEELS,
+            max_parts: MAX_PARTS,
+            max_probes: world::budgets::SAFE_MAX_COUNT,
+            max_fuel: MAX_FUEL_BUDGET,
         }
     }
 }
 
 impl VehiclesBudgets {
     pub fn validate(&self) -> Result<()> {
-        if !(1..=4096).contains(&self.max_vehicles) {
-            return Err("vehicles.budgets.maxVehicles must be within [1, 4096]".into());
+        if !(1..=world::budgets::SAFE_MAX_COUNT).contains(&self.max_vehicles) {
+            return Err(format!(
+                "vehicles.budgets.maxVehicles must be within [1, {}]",
+                world::budgets::SAFE_MAX_COUNT
+            ));
         }
-        if !(1..=N).contains(&self.max_wheels) {
-            return Err(format!("vehicles.budgets.maxWheels must be within [1, {N}]"));
+        if !(1..=MAX_WHEELS).contains(&self.max_wheels) {
+            return Err(format!(
+                "vehicles.budgets.maxWheels must be within [1, {MAX_WHEELS}]"
+            ));
         }
-        if !(1..=N).contains(&self.max_parts) {
-            return Err(format!("vehicles.budgets.maxParts must be within [1, {N}]"));
+        if !(1..=MAX_PARTS).contains(&self.max_parts) {
+            return Err(format!(
+                "vehicles.budgets.maxParts must be within [1, {MAX_PARTS}]"
+            ));
         }
-        if !(1..=32768).contains(&self.max_probes) {
-            return Err("vehicles.budgets.maxProbes must be within [1, 32768]".into());
+        if !(1..=world::budgets::SAFE_MAX_COUNT).contains(&self.max_probes) {
+            return Err(format!(
+                "vehicles.budgets.maxProbes must be within [1, {}]",
+                world::budgets::SAFE_MAX_COUNT
+            ));
         }
-        if !(100_000..=1_000_000_000).contains(&self.max_fuel) {
-            return Err("vehicles.budgets.maxFuel must be within [100000, 1000000000]".into());
+        if !(100_000..=MAX_FUEL_BUDGET).contains(&self.max_fuel) {
+            return Err(format!(
+                "vehicles.budgets.maxFuel must be within [100000, {MAX_FUEL_BUDGET}]"
+            ));
         }
         Ok(())
     }
@@ -360,7 +381,7 @@ impl VehiclesConfig {
     pub fn validate_project_issues(project: &Project) -> Vec<Issue> {
         let mut issues = Vec::new();
         let mut budgets = VehiclesBudgets::default();
-        let mut vehicle_ids: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut vehicle_ids: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
 
         if let Some(raw) = project.game.plugin_configs.get("vehicles") {
             match Self::from_value(raw) {
@@ -374,11 +395,14 @@ impl VehiclesConfig {
                         });
                     }
                     for (id, def) in &cfg.vehicles {
-                        let hover = def
+                        let (parts_n, hover) = def
                             .parts
                             .as_ref()
-                            .map_or(0, |p| p.hover_count());
-                        vehicle_ids.insert(id.clone(), (def.vehicle.count as usize, hover));
+                            .map_or((0, 0), |p| (p.count as usize, p.hover_count()));
+                        vehicle_ids.insert(
+                            id.clone(),
+                            (def.vehicle.count as usize, parts_n, hover),
+                        );
                     }
                 }
                 Err(msg) => {
@@ -473,10 +497,12 @@ impl VehiclesConfig {
                 }
             }
 
+            let mut parts_count = 0usize;
             let mut hover_count = 0usize;
             if let Some(raw) = read_entity_component_raw(entity, "Parts") {
                 match world::parse_json_value::<PartsComponent>(raw) {
                     Ok(c) => {
+                        parts_count = c.count as usize;
                         hover_count = c.hover_count();
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
@@ -551,7 +577,7 @@ impl VehiclesConfig {
             }
 
             if has_vehicle {
-                vehicle_ids.insert(entity.id.clone(), (wheel_count, hover_count));
+                vehicle_ids.insert(entity.id.clone(), (wheel_count, parts_count, hover_count));
             }
         }
 
@@ -566,7 +592,29 @@ impl VehiclesConfig {
                 ),
             });
         }
-        let total_probes: usize = vehicle_ids.values().map(|(w, h)| w + h).sum();
+        for (id, &(w, p, _)) in &vehicle_ids {
+            if w > budgets.max_wheels {
+                issues.push(Issue {
+                    rule: "vehicles.capacity".into(),
+                    path: format!("scene.entities.{id}"),
+                    message: format!(
+                        "vehicles budget allows at most {} wheels per vehicle (found {w})",
+                        budgets.max_wheels
+                    ),
+                });
+            }
+            if p > budgets.max_parts {
+                issues.push(Issue {
+                    rule: "vehicles.capacity".into(),
+                    path: format!("scene.entities.{id}"),
+                    message: format!(
+                        "vehicles budget allows at most {} parts per vehicle (found {p})",
+                        budgets.max_parts
+                    ),
+                });
+            }
+        }
+        let total_probes: usize = vehicle_ids.values().map(|(w, _, h)| w + h).sum();
         if total_probes > budgets.max_probes {
             issues.push(Issue {
                 rule: "vehicles.capacity".into(),
@@ -595,37 +643,45 @@ pub fn read_entity_component_raw<'a>(
 // Entity Component 1: `vehicles.Vehicle`
 // ============================================================================
 
-pub fn default_mounts() -> [Q; N] {
+pub fn default_mount_at(i: usize) -> Q {
     let zs = [-1.29, 1.29, -0.43, 0.43, -2.15, 2.15];
     let xs = [-0.865, 0.865];
-    let mut out = [[0.0; 4]; N];
-    let mut idx = 0;
-    for z in zs {
-        for x in xs {
-            out[idx] = [x, 0.12, z, 0.365];
-            idx += 1;
+    let axle = i / 2;
+    let x = xs[i % 2];
+    let z = if axle < zs.len() {
+        zs[axle]
+    } else {
+        let extra = (axle - zs.len() + 1) as f32;
+        if axle % 2 == 0 {
+            -2.15 - 0.86 * extra
+        } else {
+            2.15 + 0.86 * extra
         }
-    }
-    out
+    };
+    [x, 0.12, z, 0.365]
 }
 
-pub fn default_struts() -> [Q; N] {
-    [[0.48, 0.27, 36500.0, 3200.0]; N]
+pub fn default_mounts() -> Vec<Q> {
+    (0..DEFAULT_SLOTS).map(default_mount_at).collect()
 }
 
-pub fn default_rubber() -> [Q; N] {
-    [[1.45, 1.13, 14.0, 17.0]; N]
+pub fn default_struts() -> Vec<Q> {
+    vec![[0.48, 0.27, 36500.0, 3200.0]; DEFAULT_SLOTS]
 }
 
-pub fn default_roles() -> [Q; N] {
-    let mut out = [[0.0, 1.0, 0.68, 1.0]; N];
+pub fn default_rubber() -> Vec<Q> {
+    vec![[1.45, 1.13, 14.0, 17.0]; DEFAULT_SLOTS]
+}
+
+pub fn default_roles() -> Vec<Q> {
+    let mut out = vec![[0.0, 1.0, 0.68, 1.0]; DEFAULT_SLOTS];
     out[0] = [1.0, 1.0, 1.0, 0.0];
     out[1] = [1.0, 1.0, 1.0, 0.0];
     out
 }
 
-pub fn default_anti_roll() -> [f32; MAX_AXLES] {
-    [8500.0, 6500.0, 4500.0, 4500.0, 4500.0, 4500.0]
+pub fn default_anti_roll() -> Vec<f32> {
+    vec![8500.0, 6500.0, 4500.0, 4500.0, 4500.0, 4500.0]
 }
 
 /// Core vehicle chassis, suspension, tire, brake, fixed electric drive, aero, and assist config.
@@ -636,8 +692,8 @@ pub fn default_anti_roll() -> [f32; MAX_AXLES] {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct VehicleComponent {
-    /// Active wheel slot count (`0..=12`). Zero permits thruster/wing/hover/marine-only rigs.
-    #[pe(min = 0, max = 12)]
+    /// Active wheel slot count (`>= 0`). Zero permits thruster/wing/hover/marine-only rigs.
+    #[pe(min = 0)]
     pub count: u32,
     /// Use swept sphere patches (`true`) or vertical raycasts (`false`).
     pub sweep: bool,
@@ -646,19 +702,19 @@ pub struct VehicleComponent {
     pub mask: u32,
     /// Per-wheel local mount `[x, y, z, radius]` in metres.
     #[pe(min = -40.0, max = 40.0)]
-    pub mounts: [Q; N],
+    pub mounts: Vec<Q>,
     /// Per-wheel suspension `[restLength, travel, springNPerM, bumpDampingNsPerM]`.
     #[pe(min = 0.0, max = 500000.0)]
-    pub struts: [Q; N],
+    pub struts: Vec<Q>,
     /// Per-wheel tire `[inertiaKgM2, grip, longitudinalStiffness, lateralStiffness]`.
     #[pe(min = 0.0, max = 300.0)]
-    pub rubber: [Q; N],
+    pub rubber: Vec<Q>,
     /// Per-wheel role weights `[steer, drive, serviceBrake, parkingBrake]`.
     #[pe(min = -4.0, max = 4.0)]
-    pub roles: [Q; N],
+    pub roles: Vec<Q>,
     /// Anti-roll bar stiffness per axle pair (N/m).
     #[pe(min = 0.0, max = 100000.0)]
-    pub anti_roll: [f32; MAX_AXLES],
+    pub anti_roll: Vec<f32>,
     /// Rebound damping multiplier relative to bump damping.
     #[pe(min = 0.0, max = 5.0)]
     pub rebound: f32,
@@ -770,9 +826,36 @@ impl Default for VehicleComponent {
 }
 
 impl VehicleComponent {
+    pub fn ensure_len(&mut self) {
+        let n = (self.count as usize).max(DEFAULT_SLOTS);
+        while self.mounts.len() < n {
+            self.mounts.push(default_mount_at(self.mounts.len()));
+        }
+        if self.struts.len() < n {
+            self.struts.resize(n, [0.48, 0.27, 36500.0, 3200.0]);
+        }
+        if self.rubber.len() < n {
+            self.rubber.resize(n, [1.45, 1.13, 14.0, 17.0]);
+        }
+        if self.roles.len() < n {
+            self.roles.resize(n, [0.0, 1.0, 0.68, 1.0]);
+        }
+        let axles = (self.count as usize).div_ceil(2).max(DEFAULT_AXLES);
+        if self.anti_roll.len() < axles {
+            self.anti_roll.resize(axles, 4500.0);
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.count as usize > N {
-            return Err(format!("vehicles.Vehicle.count must be in 0..={N}"));
+        let count = self.count as usize;
+        if count > MAX_WHEELS {
+            return Err(format!("vehicles.Vehicle.count must be in 0..={MAX_WHEELS}"));
+        }
+        if count > self.mounts.len() {
+            return Err(format!(
+                "vehicles.Vehicle.mounts has {} entries, need at least {count}",
+                self.mounts.len()
+            ));
         }
         if self.mask == 0 {
             return Err("vehicles.Vehicle.mask must be nonzero".into());
@@ -808,15 +891,20 @@ impl VehicleComponent {
         {
             return Err("vehicles.Vehicle scalar parameter out of valid range".into());
         }
-        for i in 0..self.count as usize {
+        for i in 0..count {
             let m = self.mounts[i];
             if !m.iter().all(|v| v.is_finite() && (-40.0..=40.0).contains(v))
                 || !(0.03..=4.0).contains(&m[3])
             {
                 return Err(format!("vehicles.Vehicle.mounts[{i}] invalid position or radius"));
             }
-            let [rest, travel, k, bump] = self.struts[i];
-            if !self.struts[i]
+            let strut = self
+                .struts
+                .get(i)
+                .copied()
+                .unwrap_or([0.48, 0.27, 36500.0, 3200.0]);
+            let [rest, travel, k, bump] = strut;
+            if !strut
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=500000.0).contains(v))
                 || !(0.02..=4.0).contains(&rest)
@@ -826,11 +914,20 @@ impl VehicleComponent {
             {
                 return Err(format!("vehicles.Vehicle.struts[{i}] invalid spring/travel parameters"));
             }
-            let r = self.rubber[i];
+            let r = self
+                .rubber
+                .get(i)
+                .copied()
+                .unwrap_or([1.45, 1.13, 14.0, 17.0]);
             if !r.iter().all(|v| v.is_finite() && (0.0..=300.0).contains(v)) || r[0] < 0.01 {
                 return Err(format!("vehicles.Vehicle.rubber[{i}] invalid tire parameters"));
             }
-            if !self.roles[i]
+            let role = self
+                .roles
+                .get(i)
+                .copied()
+                .unwrap_or([0.0, 1.0, 0.68, 1.0]);
+            if !role
                 .iter()
                 .all(|v| v.is_finite() && (-4.0..=4.0).contains(v))
             {
@@ -845,12 +942,12 @@ impl VehicleComponent {
 // Entity Component 2: `vehicles.Ground`
 // ============================================================================
 
-pub fn default_sequential_ids() -> [u32; N] {
-    core::array::from_fn(|i| i as u32 + 1)
+pub fn default_sequential_ids() -> Vec<u32> {
+    (0..DEFAULT_SLOTS).map(|i| i as u32 + 1).collect()
 }
 
-pub fn default_axles() -> [u32; N] {
-    core::array::from_fn(|i| (i as u32) / 2 + 1)
+pub fn default_axles() -> Vec<u32> {
+    (0..DEFAULT_SLOTS).map(|i| (i as u32) / 2 + 1).collect()
 }
 
 /// Optional per-wheel suspension axes, tire widths, axle groups, slip curves, and aero frame.
@@ -863,34 +960,37 @@ pub fn default_axles() -> [u32; N] {
 pub struct GroundComponent {
     /// Stable numeric ID per wheel slot (`1..=16777215` for active slots).
     #[pe(min = 0, max = 16777215)]
-    pub ids: [u32; N],
-    /// Bitmask of active wheel slots (`bit i`).
-    #[pe(min = 0, max = 4095)]
+    pub ids: Vec<u32>,
+    /// Low-32-bit bitmask of active wheel slots (`bit i`; slots `>= 32` default active or use `activeSlots`).
+    #[pe(min = 0)]
     pub active: u32,
+    /// Optional arbitrary-length per-wheel active flags (overrides `active` when non-empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_slots: Vec<bool>,
     /// Per-wheel suspension axis in body frame (must point downward, `y < -0.1`).
     #[pe(min = -1.0, max = 1.0)]
-    pub axes: [V; N],
+    pub axes: Vec<V>,
     /// Per-wheel tread width (m).
     #[pe(min = 0.01, max = 3.0)]
-    pub widths: [f32; N],
+    pub widths: Vec<f32>,
     /// Per-wheel independent steering group (`0` = primary rack, `1..=3` = secondary groups).
     #[pe(min = 0, max = 3)]
-    pub groups: [u32; N],
+    pub groups: Vec<u32>,
     /// Secondary steering group inputs (`[-1, 1]`).
     #[pe(min = -1.0, max = 1.0)]
     pub group_inputs: V,
-    /// Per-wheel axle index (`0` = independent, `1..=6` = paired anti-roll/differential axle).
-    #[pe(min = 0, max = 6)]
-    pub axle: [u32; N],
+    /// Per-wheel axle index (`0` = independent, `>= 1` = paired anti-roll/differential axle).
+    #[pe(min = 0)]
+    pub axle: Vec<u32>,
     /// Per-wheel slip curve `[peakSlip, slideSlip, tailFraction, loadSensitivity]`.
     #[pe(min = 0.0, max = 10.0)]
-    pub curve: [Q; N],
+    pub curve: Vec<Q>,
     /// Per-wheel signed drive torque scale (`[-1, 1]`).
     #[pe(min = -1.0, max = 1.0)]
-    pub drive_scale: [f32; N],
+    pub drive_scale: Vec<f32>,
     /// Initial surface wetness override per wheel (`0..=1`).
     #[pe(min = 0.0, max = 1.0)]
-    pub surface_wet: [f32; N],
+    pub surface_wet: Vec<f32>,
     /// Explicit wind vector override (m/s).
     #[pe(min = -1000.0, max = 1000.0)]
     pub wind: V,
@@ -909,15 +1009,16 @@ impl Default for GroundComponent {
     fn default() -> Self {
         Self {
             ids: default_sequential_ids(),
-            active: (1 << N) - 1,
-            axes: [[0.0, -1.0, 0.0]; N],
-            widths: [0.22; N],
-            groups: [0; N],
+            active: u32::MAX,
+            active_slots: Vec::new(),
+            axes: vec![[0.0, -1.0, 0.0]; DEFAULT_SLOTS],
+            widths: vec![0.22; DEFAULT_SLOTS],
+            groups: vec![0; DEFAULT_SLOTS],
             group_inputs: [0.0; 3],
             axle: default_axles(),
-            curve: [[0.11, 0.75, 0.88, 0.1]; N],
-            drive_scale: [1.0; N],
-            surface_wet: [0.0; N],
+            curve: vec![[0.11, 0.75, 0.88, 0.1]; DEFAULT_SLOTS],
+            drive_scale: vec![1.0; DEFAULT_SLOTS],
+            surface_wet: vec![0.0; DEFAULT_SLOTS],
             wind: [0.0; 3],
             ambient: [0.0; 3],
             aero_point: [0.0; 3],
@@ -927,9 +1028,73 @@ impl Default for GroundComponent {
 }
 
 impl GroundComponent {
+    pub fn ensure_len(&mut self, wheel_count: usize) {
+        let n = wheel_count.max(DEFAULT_SLOTS);
+        while self.ids.len() < n {
+            self.ids.push(self.ids.len() as u32 + 1);
+        }
+        if self.axes.len() < n {
+            self.axes.resize(n, [0.0, -1.0, 0.0]);
+        }
+        if self.widths.len() < n {
+            self.widths.resize(n, 0.22);
+        }
+        if self.groups.len() < n {
+            self.groups.resize(n, 0);
+        }
+        while self.axle.len() < n {
+            self.axle.push((self.axle.len() as u32) / 2 + 1);
+        }
+        if self.curve.len() < n {
+            self.curve.resize(n, [0.11, 0.75, 0.88, 0.1]);
+        }
+        if self.drive_scale.len() < n {
+            self.drive_scale.resize(n, 1.0);
+        }
+        if self.surface_wet.len() < n {
+            self.surface_wet.resize(n, 0.0);
+        }
+    }
+
+    pub fn is_slot_active(&self, i: usize) -> bool {
+        if let Some(&b) = self.active_slots.get(i) {
+            b
+        } else if i < 32 {
+            (self.active & (1u32 << i)) != 0
+        } else {
+            true
+        }
+    }
+
+    pub fn set_slot_active(&mut self, i: usize, on: bool, count: usize) {
+        if i < 32 {
+            if on {
+                self.active |= 1u32 << i;
+            } else {
+                self.active &= !(1u32 << i);
+            }
+        }
+        if !self.active_slots.is_empty() || i >= 32 {
+            let len = count.max(i + 1);
+            if self.active_slots.len() < len {
+                let start = self.active_slots.len();
+                self.active_slots.reserve(len - start);
+                for k in start..len {
+                    let bit = if k < 32 {
+                        (self.active & (1u32 << k)) != 0
+                    } else {
+                        true
+                    };
+                    self.active_slots.push(bit);
+                }
+            }
+            self.active_slots[i] = on;
+        }
+    }
+
     pub fn validate(&self, wheel_count: usize) -> Result<()> {
-        if self.active >= (1 << N) {
-            return Err("vehicles.Ground.active bitmask exceeds 12 wheel slots".into());
+        if wheel_count > MAX_WHEELS {
+            return Err(format!("vehicles.Ground wheel count exceeds {MAX_WHEELS}"));
         }
         if !self.ambient.iter().all(|v| v.is_finite() && (-1000.0..=1000.0).contains(v))
             || !self.wind.iter().all(|v| v.is_finite() && (-1000.0..=1000.0).contains(v))
@@ -939,13 +1104,13 @@ impl GroundComponent {
         {
             return Err("vehicles.Ground aerodynamic or group parameter out of range".into());
         }
-        let n = wheel_count.min(N);
-        for i in 0..n {
-            let id = self.ids[i];
-            if id == 0 || id > 16_777_215 || self.ids[..i].contains(&id) {
+        let mut seen_ids = BTreeSet::new();
+        for i in 0..wheel_count {
+            let id = self.ids.get(i).copied().unwrap_or(i as u32 + 1);
+            if id == 0 || id > 16_777_215 || !seen_ids.insert(id) {
                 return Err(format!("vehicles.Ground.ids[{i}] must be unique and in 1..=16777215"));
             }
-            let ax = self.axes[i];
+            let ax = self.axes.get(i).copied().unwrap_or([0.0, -1.0, 0.0]);
             let len = sqrt_f32(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
             if !ax.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
                 || len < 0.01
@@ -955,13 +1120,20 @@ impl GroundComponent {
                     "vehicles.Ground.axes[{i}] must point downward with length >= 0.01"
                 ));
             }
-            if !self.widths[i].is_finite() || !(0.01..=3.0).contains(&self.widths[i]) {
+            let width = self.widths.get(i).copied().unwrap_or(0.22);
+            if !width.is_finite() || !(0.01..=3.0).contains(&width) {
                 return Err(format!("vehicles.Ground.widths[{i}] must be in [0.01, 3]"));
             }
-            if self.groups[i] > 3 || self.axle[i] as usize > MAX_AXLES {
+            let group = self.groups.get(i).copied().unwrap_or(0);
+            let axle = self.axle.get(i).copied().unwrap_or((i as u32) / 2 + 1);
+            if group > 3 || axle as usize > MAX_AXLES {
                 return Err(format!("vehicles.Ground group or axle out of range at slot {i}"));
             }
-            let c = self.curve[i];
+            let c = self
+                .curve
+                .get(i)
+                .copied()
+                .unwrap_or([0.11, 0.75, 0.88, 0.1]);
             if !c.iter().all(|v| v.is_finite() && (0.0..=10.0).contains(v))
                 || c[1] <= c[0]
                 || c[2] > 1.0
@@ -970,10 +1142,12 @@ impl GroundComponent {
                     "vehicles.Ground.curve[{i}] requires slideSlip > peakSlip and tail <= 1"
                 ));
             }
-            if !self.drive_scale[i].is_finite() || !(-1.0..=1.0).contains(&self.drive_scale[i]) {
+            let ds = self.drive_scale.get(i).copied().unwrap_or(1.0);
+            if !ds.is_finite() || !(-1.0..=1.0).contains(&ds) {
                 return Err(format!("vehicles.Ground.driveScale[{i}] must be in [-1, 1]"));
             }
-            if !self.surface_wet[i].is_finite() || !(0.0..=1.0).contains(&self.surface_wet[i]) {
+            let sw = self.surface_wet.get(i).copied().unwrap_or(0.0);
+            if !sw.is_finite() || !(0.0..=1.0).contains(&sw) {
                 return Err(format!("vehicles.Ground.surfaceWet[{i}] must be in [0, 1]"));
             }
         }
@@ -985,8 +1159,8 @@ impl GroundComponent {
 // Entity Component 3: `vehicles.Drive`
 // ============================================================================
 
-pub fn default_torque_curve() -> [[f32; 2]; MAX_GEARS] {
-    [
+pub fn default_torque_curve() -> Vec<[f32; 2]> {
+    vec![
         [0.0, 98.0],
         [900.0, 210.0],
         [2200.0, 320.0],
@@ -998,8 +1172,8 @@ pub fn default_torque_curve() -> [[f32; 2]; MAX_GEARS] {
     ]
 }
 
-pub fn default_gear_ratios() -> [f32; MAX_GEARS] {
-    [3.42, 2.19, 1.54, 1.16, 0.92, 0.75, 0.65, 0.55]
+pub fn default_gear_ratios() -> Vec<f32> {
+    vec![3.42, 2.19, 1.54, 1.16, 0.92, 0.75, 0.65, 0.55]
 }
 
 /// Optional combustion, geared-electric, or arcade transmission, clutch, and differential.
@@ -1015,9 +1189,9 @@ pub struct DriveComponent {
     pub model: u32,
     /// Enable automatic upshift/downshift logic.
     pub automatic: bool,
-    /// Eight strictly increasing `[rpm, torqueNm]` points for combustion engine.
+    /// Strictly increasing `[rpm, torqueNm]` points for combustion engine (at least 2).
     #[pe(min = 0.0, max = 50000.0)]
-    pub curve: [[f32; 2]; MAX_GEARS],
+    pub curve: Vec<[f32; 2]>,
     /// Engine idle speed (RPM).
     #[serde(rename = "idleRPM")]
     #[pe(min = 100.0, max = 10000.0)]
@@ -1037,18 +1211,18 @@ pub struct DriveComponent {
     /// Clutch torque capacity (N·m).
     #[pe(min = 0.0, max = 50000.0)]
     pub capacity: f32,
-    /// Number of forward gears (`1..=8`).
-    #[pe(min = 1, max = 8)]
+    /// Number of forward gears (`>= 1`).
+    #[pe(min = 1)]
     pub gear_count: u32,
     /// Initial engaged gear (`-1` reverse, `0` neutral, `1..=gearCount`).
-    #[pe(min = -1, max = 8)]
+    #[pe(min = -1)]
     pub gear: i32,
     /// Initial pending gear target.
-    #[pe(min = -1, max = 8)]
+    #[pe(min = -1)]
     pub pending_gear: i32,
-    /// Forward gear ratios (`1..=8`).
+    /// Forward gear ratios (at least `gearCount` entries).
     #[pe(min = 0.01, max = 100.0)]
-    pub ratios: [f32; MAX_GEARS],
+    pub ratios: Vec<f32>,
     /// Reverse gear ratio magnitude.
     #[pe(min = 0.01, max = 100.0)]
     pub reverse: f32,
@@ -1123,7 +1297,14 @@ impl DriveComponent {
             return Err("vehicles.Drive.model must be 1 (combustion), 2 (electric), or 3 (arcade)".into());
         }
         if !(1..=MAX_GEARS as u32).contains(&self.gear_count) {
-            return Err("vehicles.Drive.gearCount must be in 1..=8".into());
+            return Err(format!("vehicles.Drive.gearCount must be in 1..={MAX_GEARS}"));
+        }
+        if self.ratios.len() < self.gear_count as usize {
+            return Err(format!(
+                "vehicles.Drive.ratios has {} entries, need at least {}",
+                self.ratios.len(),
+                self.gear_count
+            ));
         }
         let n = self.gear_count as i32;
         if !(-1..=n).contains(&self.gear) || !(-1..=n).contains(&self.pending_gear) {
@@ -1167,6 +1348,7 @@ impl DriveComponent {
             || !self
                 .ratios
                 .iter()
+                .take(self.gear_count as usize)
                 .all(|r| r.is_finite() && (0.01..=100.0).contains(r))
         {
             return Err("vehicles.Drive parameter out of valid range".into());
@@ -1174,6 +1356,9 @@ impl DriveComponent {
         if self.model == 1 {
             if self.idle_rpm >= self.redline {
                 return Err("vehicles.Drive combustion requires idleRPM < redline".into());
+            }
+            if self.curve.len() < 2 || self.curve.len() > MAX_GEARS {
+                return Err("vehicles.Drive.curve must contain at least 2 RPM/torque points".into());
             }
             for pair in &self.curve {
                 if !pair
@@ -1195,7 +1380,7 @@ impl DriveComponent {
 // Entity Component 4: `vehicles.Parts`
 // ============================================================================
 
-/// Modular propulsion, aerofoils, rudders, and hover cushion slots (`0..=12`).
+/// Modular propulsion, aerofoils, rudders, and hover cushion slots (`>= 0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "vehicles.Parts",
@@ -1203,39 +1388,39 @@ impl DriveComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PartsComponent {
-    /// Active part count (`0..=12`).
-    #[pe(min = 0, max = 12)]
+    /// Active part count (`>= 0`).
+    #[pe(min = 0)]
     pub count: u32,
     /// Stable numeric part IDs (`1..=16777215`).
     #[pe(min = 0, max = 16777215)]
-    pub ids: [u32; N],
+    pub ids: Vec<u32>,
     /// Part kind per slot (`1` thruster, `2` wing, `3` air prop, `4` screw, `5` rudder, `6` hover).
     #[pe(min = 0, max = 6)]
-    pub kind: [u32; N],
+    pub kind: Vec<u32>,
     /// Local mount position per part in body frame (m).
     #[pe(min = -500.0, max = 500.0)]
-    pub mounts: [V; N],
+    pub mounts: Vec<V>,
     /// Local primary axis (thrust / chord / hover up) per part.
     #[pe(min = -1.0, max = 1.0)]
-    pub axes: [V; N],
+    pub axes: Vec<V>,
     /// Local lift/steering reference normal per part.
     #[pe(min = -1.0, max = 1.0)]
-    pub up: [V; N],
+    pub up: Vec<V>,
     /// Primary tuning parameters per part kind.
     #[pe(min = -10000000.0, max = 10000000.0)]
-    pub tuning: [Q; N],
+    pub tuning: Vec<Q>,
     /// Secondary parameters per part kind (freeSpeed/rpm/radius/wash, or hover range/radius).
     #[pe(min = -100000.0, max = 16777215.0)]
-    pub extra: [Q; N],
+    pub extra: Vec<Q>,
     /// Aerofoil/rudder 4-point lift coefficient curve.
     #[pe(min = -8.0, max = 8.0)]
-    pub lift: [Q; N],
+    pub lift: Vec<Q>,
     /// Aerofoil/rudder 4-point drag coefficient curve.
     #[pe(min = 0.0, max = 10.0)]
-    pub drag: [Q; N],
+    pub drag: Vec<Q>,
     /// Initial `[primary, vector]` control values per slot (`[-1, 1]`).
     #[pe(min = -1.0, max = 1.0)]
-    pub controls: [[f32; 2]; N],
+    pub controls: Vec<[f32; 2]>,
     /// Control authority owner ID (`1..=16777215`).
     #[pe(min = 1, max = 16777215)]
     pub owner: u32,
@@ -1245,9 +1430,12 @@ pub struct PartsComponent {
     /// Hover probe collision layer mask.
     #[pe(min = 1, max = 4294967295)]
     pub mask: u32,
-    /// Active part bitmask (`bit i`).
-    #[pe(min = 0, max = 4095)]
+    /// Low-32-bit active part bitmask (`bit i`; slots `>= 32` default active or use `activeSlots`).
+    #[pe(min = 0)]
     pub active: u32,
+    /// Optional arbitrary-length per-part active flags (overrides `active` when non-empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_slots: Vec<bool>,
     /// Control hold timeout in ticks (`0` holds indefinitely).
     #[pe(min = 0, max = 36000)]
     pub hold: u32,
@@ -1258,27 +1446,98 @@ impl Default for PartsComponent {
         Self {
             count: 0,
             ids: default_sequential_ids(),
-            kind: [0; N],
-            mounts: [[0.0; 3]; N],
-            axes: [[0.0, 0.0, -1.0]; N],
-            up: [[0.0, 1.0, 0.0]; N],
-            tuning: [[0.0; 4]; N],
-            extra: [[0.0; 4]; N],
-            lift: [[0.0, 1.1, 0.62, 0.0]; N],
-            drag: [[0.018, 0.11, 0.5, 1.4]; N],
-            controls: [[0.0; 2]; N],
+            kind: vec![0; DEFAULT_SLOTS],
+            mounts: vec![[0.0; 3]; DEFAULT_SLOTS],
+            axes: vec![[0.0, 0.0, -1.0]; DEFAULT_SLOTS],
+            up: vec![[0.0, 1.0, 0.0]; DEFAULT_SLOTS],
+            tuning: vec![[0.0; 4]; DEFAULT_SLOTS],
+            extra: vec![[0.0; 4]; DEFAULT_SLOTS],
+            lift: vec![[0.0, 1.1, 0.62, 0.0]; DEFAULT_SLOTS],
+            drag: vec![[0.018, 0.11, 0.5, 1.4]; DEFAULT_SLOTS],
+            controls: vec![[0.0; 2]; DEFAULT_SLOTS],
             owner: 1,
             wind: [0.0; 3],
             mask: u32::MAX,
-            active: (1 << N) - 1,
+            active: u32::MAX,
+            active_slots: Vec::new(),
             hold: 0,
         }
     }
 }
 
 impl PartsComponent {
+    pub fn ensure_len(&mut self) {
+        let n = (self.count as usize).max(DEFAULT_SLOTS);
+        while self.ids.len() < n {
+            self.ids.push(self.ids.len() as u32 + 1);
+        }
+        if self.kind.len() < n {
+            self.kind.resize(n, 0);
+        }
+        if self.mounts.len() < n {
+            self.mounts.resize(n, [0.0; 3]);
+        }
+        if self.axes.len() < n {
+            self.axes.resize(n, [0.0, 0.0, -1.0]);
+        }
+        if self.up.len() < n {
+            self.up.resize(n, [0.0, 1.0, 0.0]);
+        }
+        if self.tuning.len() < n {
+            self.tuning.resize(n, [0.0; 4]);
+        }
+        if self.extra.len() < n {
+            self.extra.resize(n, [0.0; 4]);
+        }
+        if self.lift.len() < n {
+            self.lift.resize(n, [0.0, 1.1, 0.62, 0.0]);
+        }
+        if self.drag.len() < n {
+            self.drag.resize(n, [0.018, 0.11, 0.5, 1.4]);
+        }
+        if self.controls.len() < n {
+            self.controls.resize(n, [0.0; 2]);
+        }
+    }
+
+    pub fn is_slot_active(&self, i: usize) -> bool {
+        if let Some(&b) = self.active_slots.get(i) {
+            b
+        } else if i < 32 {
+            (self.active & (1u32 << i)) != 0
+        } else {
+            true
+        }
+    }
+
+    pub fn set_slot_active(&mut self, i: usize, on: bool, count: usize) {
+        if i < 32 {
+            if on {
+                self.active |= 1u32 << i;
+            } else {
+                self.active &= !(1u32 << i);
+            }
+        }
+        if !self.active_slots.is_empty() || i >= 32 {
+            let len = count.max(i + 1);
+            if self.active_slots.len() < len {
+                let start = self.active_slots.len();
+                self.active_slots.reserve(len - start);
+                for k in start..len {
+                    let bit = if k < 32 {
+                        (self.active & (1u32 << k)) != 0
+                    } else {
+                        true
+                    };
+                    self.active_slots.push(bit);
+                }
+            }
+            self.active_slots[i] = on;
+        }
+    }
+
     pub fn hover_count(&self) -> usize {
-        let n = (self.count as usize).min(N);
+        let n = (self.count as usize).min(self.kind.len());
         self.kind[..n]
             .iter()
             .filter(|&&k| k == part_kind::HOVER)
@@ -1287,42 +1546,64 @@ impl PartsComponent {
 
     pub fn validate(&self) -> Result<()> {
         let n = self.count as usize;
-        if n > N {
-            return Err(format!("vehicles.Parts.count must be in 0..={N}"));
+        if n > MAX_PARTS {
+            return Err(format!("vehicles.Parts.count must be in 0..={MAX_PARTS}"));
+        }
+        if n > self.kind.len() {
+            return Err(format!(
+                "vehicles.Parts.kind has {} entries, need at least {n}",
+                self.kind.len()
+            ));
         }
         if !(1..=16_777_215).contains(&self.owner) {
             return Err("vehicles.Parts.owner must be in 1..=16777215".into());
         }
-        if self.mask == 0 || self.active >= (1 << N) || self.hold > 36_000 {
-            return Err("vehicles.Parts mask, active, or hold out of range".into());
+        if self.mask == 0 || self.hold > 36_000 {
+            return Err("vehicles.Parts mask or hold out of range".into());
         }
         if !self.wind.iter().all(|v| v.is_finite() && (-1000.0..=1000.0).contains(v)) {
             return Err("vehicles.Parts.wind out of [-1000, 1000]".into());
         }
+        let mut seen_ids = BTreeSet::new();
         for i in 0..n {
-            let id = self.ids[i];
-            if id == 0 || id > 16_777_215 || self.ids[..i].contains(&id) {
+            let id = self.ids.get(i).copied().unwrap_or(i as u32 + 1);
+            if id == 0 || id > 16_777_215 || !seen_ids.insert(id) {
                 return Err(format!("vehicles.Parts.ids[{i}] must be unique and in 1..=16777215"));
             }
             let k = self.kind[i];
             if !(part_kind::THRUSTER..=part_kind::HOVER).contains(&k) {
                 return Err(format!("vehicles.Parts.kind[{i}] must be in 1..=6"));
             }
-            if !self.mounts[i].iter().all(|v| v.is_finite() && (-500.0..=500.0).contains(v)) {
+            let mount = self.mounts.get(i).copied().unwrap_or([0.0; 3]);
+            if !mount.iter().all(|v| v.is_finite() && (-500.0..=500.0).contains(v)) {
                 return Err(format!("vehicles.Parts.mounts[{i}] out of [-500, 500]"));
             }
-            let ax = self.axes[i];
+            let ax = self.axes.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
             if !ax.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
                 || sqrt_f32(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) < 1e-5
             {
                 return Err(format!("vehicles.Parts.axes[{i}] must be a nonzero vector in [-1, 1]"));
             }
-            if !self.up[i].iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
-                || !self.tuning[i].iter().all(|v| v.is_finite() && (-1e7..=1e7).contains(v))
-                || !self.extra[i].iter().all(|v| v.is_finite() && (-1e5..=16_777_215.0).contains(v))
-                || !self.lift[i].iter().all(|v| v.is_finite() && (-8.0..=8.0).contains(v))
-                || !self.drag[i].iter().all(|v| v.is_finite() && (0.0..=10.0).contains(v))
-                || !self.controls[i].iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+            let up = self.up.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let tuning = self.tuning.get(i).copied().unwrap_or([0.0; 4]);
+            let extra = self.extra.get(i).copied().unwrap_or([0.0; 4]);
+            let lift = self
+                .lift
+                .get(i)
+                .copied()
+                .unwrap_or([0.0, 1.1, 0.62, 0.0]);
+            let drag = self
+                .drag
+                .get(i)
+                .copied()
+                .unwrap_or([0.018, 0.11, 0.5, 1.4]);
+            let ctrl = self.controls.get(i).copied().unwrap_or([0.0; 2]);
+            if !up.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+                || !tuning.iter().all(|v| v.is_finite() && (-1e7..=1e7).contains(v))
+                || !extra.iter().all(|v| v.is_finite() && (-1e5..=16_777_215.0).contains(v))
+                || !lift.iter().all(|v| v.is_finite() && (-8.0..=8.0).contains(v))
+                || !drag.iter().all(|v| v.is_finite() && (0.0..=10.0).contains(v))
+                || !ctrl.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
             {
                 return Err(format!("vehicles.Parts slot {i} parameter out of valid range"));
             }
@@ -1388,6 +1669,10 @@ impl RoadComponent {
 // Entity Component 6: `vehicles.Mass`
 // ============================================================================
 
+fn default_wheel_slot_offset() -> u32 {
+    DEFAULT_SLOTS as u32
+}
+
 /// Composite rigid-body mass distribution and prepared detachable sub-bodies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
@@ -1396,8 +1681,8 @@ impl RoadComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MassComponent {
-    /// Number of prepared detachable solid entries (`0..=12`).
-    #[pe(min = 0, max = 12)]
+    /// Number of prepared detachable solid entries (`>= 0`).
+    #[pe(min = 0)]
     pub count: u32,
     /// Permanent base `[massKg, cx, cy, cz]` in body coordinates.
     #[pe(min = -1000000.0, max = 1000000.0)]
@@ -1405,23 +1690,27 @@ pub struct MassComponent {
     /// Permanent base body-space diagonal inertia `[Ixx, Iyy, Izz]` (kg·m²).
     #[pe(min = 0.0, max = 10000000000000.0)]
     pub inertia: V,
-    /// Detachable slot bit indices (`0..12` = Parts slot, `12..24` = Ground wheel slot).
-    #[pe(min = 0, max = 23)]
-    pub slots: [u32; N],
+    /// Slot offset separating Parts slots (`< wheelSlotOffset`) from Ground wheel slots (`>= wheelSlotOffset`).
+    #[serde(default = "default_wheel_slot_offset")]
+    #[pe(min = 1)]
+    pub wheel_slot_offset: u32,
+    /// Detachable slot indices (`< wheelSlotOffset` = Parts slot, `>= wheelSlotOffset` = Ground wheel slot).
+    #[pe(min = 0)]
+    pub slots: Vec<u32>,
     /// Prepared independent child body entity IDs for each detachable solid.
-    pub free: [Option<String>; N],
+    pub free: Vec<Option<String>>,
     /// Detachable solid `[massKg, x, y, z]` in body coordinates.
     #[pe(min = -1000000.0, max = 1000000.0)]
-    pub solids: [Q; N],
+    pub solids: Vec<Q>,
     /// Detachable solid body-space diagonal inertia `[Ixx, Iyy, Izz]`.
     #[pe(min = 0.0, max = 10000000000000.0)]
-    pub moments: [V; N],
+    pub moments: Vec<V>,
     /// Permanent base body-space off-diagonal inertia products `[Iyz, Izx, Ixy]`.
     #[pe(min = -10000000000000.0, max = 10000000000000.0)]
     pub fixed_products: V,
     /// Detachable solid off-diagonal inertia products `[Iyz, Izx, Ixy]`.
     #[pe(min = -10000000000000.0, max = 10000000000000.0)]
-    pub products: [V; N],
+    pub products: Vec<V>,
 }
 
 impl Default for MassComponent {
@@ -1430,21 +1719,52 @@ impl Default for MassComponent {
             count: 0,
             base: [0.0; 4],
             inertia: [0.0; 3],
-            slots: [0; N],
-            free: core::array::from_fn(|_| None),
-            solids: [[0.0; 4]; N],
-            moments: [[0.0; 3]; N],
+            wheel_slot_offset: default_wheel_slot_offset(),
+            slots: vec![0; DEFAULT_SLOTS],
+            free: vec![None; DEFAULT_SLOTS],
+            solids: vec![[0.0; 4]; DEFAULT_SLOTS],
+            moments: vec![[0.0; 3]; DEFAULT_SLOTS],
             fixed_products: [0.0; 3],
-            products: [[0.0; 3]; N],
+            products: vec![[0.0; 3]; DEFAULT_SLOTS],
         }
     }
 }
 
 impl MassComponent {
+    pub fn ensure_len(&mut self) {
+        let n = (self.count as usize).max(DEFAULT_SLOTS);
+        if self.slots.len() < n {
+            self.slots.resize(n, 0);
+        }
+        if self.free.len() < n {
+            self.free.resize(n, None);
+        }
+        if self.solids.len() < n {
+            self.solids.resize(n, [0.0; 4]);
+        }
+        if self.moments.len() < n {
+            self.moments.resize(n, [0.0; 3]);
+        }
+        if self.products.len() < n {
+            self.products.resize(n, [0.0; 3]);
+        }
+    }
+
     pub fn validate(&self, owner_id: &str) -> Result<()> {
         let n = self.count as usize;
-        if n > N {
-            return Err(format!("vehicles.Mass.count must be in 0..={N}"));
+        if n > MAX_PARTS {
+            return Err(format!("vehicles.Mass.count must be in 0..={MAX_PARTS}"));
+        }
+        if self.wheel_slot_offset == 0 {
+            return Err("vehicles.Mass.wheelSlotOffset must be >= 1".into());
+        }
+        if self.slots.len() < n
+            || self.free.len() < n
+            || self.solids.len() < n
+            || self.moments.len() < n
+            || self.products.len() < n
+        {
+            return Err(format!("vehicles.Mass arrays must have at least {n} entries"));
         }
         if !self.base.iter().all(|v| v.is_finite() && (-1e6..=1e6).contains(v))
             || !self.inertia.iter().all(|v| v.is_finite() && (0.0..=1e13).contains(v))
@@ -1452,9 +1772,11 @@ impl MassComponent {
         {
             return Err("vehicles.Mass base mass/inertia out of valid range".into());
         }
+        let mut seen_slots = BTreeSet::new();
+        let mut seen_free = BTreeSet::new();
         for i in 0..n {
-            if self.slots[i] >= (2 * N) as u32 || self.slots[..i].contains(&self.slots[i]) {
-                return Err(format!("vehicles.Mass.slots[{i}] invalid or duplicate"));
+            if !seen_slots.insert(self.slots[i]) {
+                return Err(format!("vehicles.Mass.slots[{i}] duplicate slot {}", self.slots[i]));
             }
             if !self.solids[i].iter().all(|v| v.is_finite() && (-1e6..=1e6).contains(v))
                 || self.solids[i][0] < 0.001
@@ -1472,7 +1794,7 @@ impl MassComponent {
             if !valid_id(child) || child == owner_id {
                 return Err(format!("vehicles.Mass.free[{i}] invalid release body ID {child:?}"));
             }
-            if self.free[..i].iter().any(|prev| prev.as_deref() == Some(child)) {
+            if !seen_free.insert(child) {
                 return Err(format!("vehicles.Mass.free[{i}] duplicates release body {child}"));
             }
         }
@@ -1496,15 +1818,15 @@ pub struct VehicleRuntime {
     pub drive_kw: f32,
     pub downforce: f32,
     pub drag: V,
-    pub wheels: [Q; N],
-    pub forces: [Q; N],
-    pub slip: [Q; N],
-    pub torques: [Q; N],
-    pub points: [V; N],
-    pub normals: [V; N],
-    pub support: [u32; N],
-    pub material: [u32; N],
-    pub contact_speed: [V; N],
+    pub wheels: Vec<Q>,
+    pub forces: Vec<Q>,
+    pub slip: Vec<Q>,
+    pub torques: Vec<Q>,
+    pub points: Vec<V>,
+    pub normals: Vec<V>,
+    pub support: Vec<u32>,
+    pub material: Vec<u32>,
+    pub contact_speed: Vec<V>,
     pub pending_owner: u32,
     pub handover_tick: u32,
     pub input_tick: u32,
@@ -1516,13 +1838,14 @@ pub struct VehicleRuntime {
     pub rates: V,
     pub kinematics: Q,
     pub landing: Q,
-    pub events: [Q; MAX_EVENTS],
+    pub events: Vec<Q>,
     pub sequence: u32,
     pub assisted: Q,
 }
 
-impl Default for VehicleRuntime {
-    fn default() -> Self {
+impl VehicleRuntime {
+    pub fn for_count(count: usize) -> Self {
+        let n = count.max(DEFAULT_SLOTS);
         Self {
             ready: false,
             rack: 0.0,
@@ -1534,15 +1857,15 @@ impl Default for VehicleRuntime {
             drive_kw: 0.0,
             downforce: 0.0,
             drag: [0.0; 3],
-            wheels: [[0.0; 4]; N],
-            forces: [[0.0; 4]; N],
-            slip: [[0.0; 4]; N],
-            torques: [[0.0; 4]; N],
-            points: [[0.0; 3]; N],
-            normals: [[0.0; 3]; N],
-            support: [0; N],
-            material: [0; N],
-            contact_speed: [[0.0; 3]; N],
+            wheels: vec![[0.0; 4]; n],
+            forces: vec![[0.0; 4]; n],
+            slip: vec![[0.0; 4]; n],
+            torques: vec![[0.0; 4]; n],
+            points: vec![[0.0; 3]; n],
+            normals: vec![[0.0; 3]; n],
+            support: vec![0; n],
+            material: vec![0; n],
+            contact_speed: vec![[0.0; 3]; n],
             pending_owner: 0,
             handover_tick: 0,
             input_tick: 0,
@@ -1554,26 +1877,107 @@ impl Default for VehicleRuntime {
             rates: [0.0; 3],
             kinematics: [0.0; 4],
             landing: [0.0; 4],
-            events: [[0.0; 4]; MAX_EVENTS],
+            events: Vec::new(),
             sequence: 0,
             assisted: [0.0; 4],
         }
     }
+
+    pub fn ensure_len(&mut self, count: usize) {
+        let n = count.max(DEFAULT_SLOTS);
+        if self.wheels.len() < n {
+            self.wheels.resize(n, [0.0; 4]);
+        }
+        if self.forces.len() < n {
+            self.forces.resize(n, [0.0; 4]);
+        }
+        if self.slip.len() < n {
+            self.slip.resize(n, [0.0; 4]);
+        }
+        if self.torques.len() < n {
+            self.torques.resize(n, [0.0; 4]);
+        }
+        if self.points.len() < n {
+            self.points.resize(n, [0.0; 3]);
+        }
+        if self.normals.len() < n {
+            self.normals.resize(n, [0.0; 3]);
+        }
+        if self.support.len() < n {
+            self.support.resize(n, 0);
+        }
+        if self.material.len() < n {
+            self.material.resize(n, 0);
+        }
+        if self.contact_speed.len() < n {
+            self.contact_speed.resize(n, [0.0; 3]);
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+impl Default for VehicleRuntime {
+    fn default() -> Self {
+        Self::for_count(DEFAULT_SLOTS)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct GroundRuntime {
-    pub detached: [u32; N],
-    pub assistance: [[f32; 2]; N],
-    pub condition: [f32; N],
-    pub contact_limit: [u32; N],
-    pub wet_stamp: [u32; N],
-    pub wet_source: [u32; N],
+    pub detached: Vec<u32>,
+    pub assistance: Vec<[f32; 2]>,
+    pub condition: Vec<f32>,
+    pub contact_limit: Vec<u32>,
+    pub wet_stamp: Vec<u32>,
+    pub wet_source: Vec<u32>,
     pub wind_stamp: u32,
     pub wind_source: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+impl GroundRuntime {
+    pub fn for_count(count: usize) -> Self {
+        let n = count.max(DEFAULT_SLOTS);
+        Self {
+            detached: vec![0; n],
+            assistance: vec![[0.0; 2]; n],
+            condition: vec![0.0; n],
+            contact_limit: vec![0; n],
+            wet_stamp: vec![0; n],
+            wet_source: vec![0; n],
+            wind_stamp: 0,
+            wind_source: 0,
+        }
+    }
+
+    pub fn ensure_len(&mut self, count: usize) {
+        let n = count.max(DEFAULT_SLOTS);
+        if self.detached.len() < n {
+            self.detached.resize(n, 0);
+        }
+        if self.assistance.len() < n {
+            self.assistance.resize(n, [0.0; 2]);
+        }
+        if self.condition.len() < n {
+            self.condition.resize(n, 0.0);
+        }
+        if self.contact_limit.len() < n {
+            self.contact_limit.resize(n, 0);
+        }
+        if self.wet_stamp.len() < n {
+            self.wet_stamp.resize(n, 0);
+        }
+        if self.wet_source.len() < n {
+            self.wet_source.resize(n, 0);
+        }
+    }
+}
+
+impl Default for GroundRuntime {
+    fn default() -> Self {
+        Self::for_count(DEFAULT_SLOTS)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DriveRuntime {
     pub crank: f32,
     pub remaining: u32,
@@ -1584,32 +1988,148 @@ pub struct DriveRuntime {
     pub engine_torque: f32,
     pub axle_torque: f32,
     pub phase: f32,
-    pub axles: [Q; MAX_AXLES],
+    pub axles: Vec<Q>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+impl Default for DriveRuntime {
+    fn default() -> Self {
+        Self {
+            crank: 0.0,
+            remaining: 0,
+            next_shift: 0,
+            shaft: 0.0,
+            slip: 0.0,
+            engagement: 0.0,
+            engine_torque: 0.0,
+            axle_torque: 0.0,
+            phase: 0.0,
+            axles: vec![[0.0; 4]; DEFAULT_AXLES],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PartsRuntime {
-    pub provider: [u32; N],
-    pub stamp: [u32; N],
-    pub height: [f32; N],
-    pub flow: [V; N],
-    pub wetness: [f32; N],
-    pub applied: [[f32; 2]; N],
-    pub force: [V; N],
-    pub moment: [V; N],
-    pub point: [V; N],
-    pub velocity: [V; N],
-    pub relative: [V; N],
-    pub motion: [Q; N],
-    pub state: [Q; N],
-    pub limit: [u32; N],
-    pub source: [u32; N],
-    pub source_tick: [u32; N],
-    pub available: [u32; N],
-    pub body: [u32; N],
+    pub provider: Vec<u32>,
+    pub stamp: Vec<u32>,
+    pub height: Vec<f32>,
+    pub flow: Vec<V>,
+    pub wetness: Vec<f32>,
+    pub applied: Vec<[f32; 2]>,
+    pub force: Vec<V>,
+    pub moment: Vec<V>,
+    pub point: Vec<V>,
+    pub velocity: Vec<V>,
+    pub relative: Vec<V>,
+    pub motion: Vec<Q>,
+    pub state: Vec<Q>,
+    pub limit: Vec<u32>,
+    pub source: Vec<u32>,
+    pub source_tick: Vec<u32>,
+    pub available: Vec<u32>,
+    pub body: Vec<u32>,
     pub tick: u32,
-    pub detached: [u32; N],
-    pub input_tick: [u32; N],
+    pub detached: Vec<u32>,
+    pub input_tick: Vec<u32>,
+}
+
+impl PartsRuntime {
+    pub fn for_count(count: usize) -> Self {
+        let n = count.max(DEFAULT_SLOTS);
+        Self {
+            provider: vec![0; n],
+            stamp: vec![0; n],
+            height: vec![0.0; n],
+            flow: vec![[0.0; 3]; n],
+            wetness: vec![0.0; n],
+            applied: vec![[0.0; 2]; n],
+            force: vec![[0.0; 3]; n],
+            moment: vec![[0.0; 3]; n],
+            point: vec![[0.0; 3]; n],
+            velocity: vec![[0.0; 3]; n],
+            relative: vec![[0.0; 3]; n],
+            motion: vec![[0.0; 4]; n],
+            state: vec![[0.0; 4]; n],
+            limit: vec![0; n],
+            source: vec![0; n],
+            source_tick: vec![0; n],
+            available: vec![0; n],
+            body: vec![0; n],
+            tick: 0,
+            detached: vec![0; n],
+            input_tick: vec![0; n],
+        }
+    }
+
+    pub fn ensure_len(&mut self, count: usize) {
+        let n = count.max(DEFAULT_SLOTS);
+        if self.provider.len() < n {
+            self.provider.resize(n, 0);
+        }
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+        }
+        if self.height.len() < n {
+            self.height.resize(n, 0.0);
+        }
+        if self.flow.len() < n {
+            self.flow.resize(n, [0.0; 3]);
+        }
+        if self.wetness.len() < n {
+            self.wetness.resize(n, 0.0);
+        }
+        if self.applied.len() < n {
+            self.applied.resize(n, [0.0; 2]);
+        }
+        if self.force.len() < n {
+            self.force.resize(n, [0.0; 3]);
+        }
+        if self.moment.len() < n {
+            self.moment.resize(n, [0.0; 3]);
+        }
+        if self.point.len() < n {
+            self.point.resize(n, [0.0; 3]);
+        }
+        if self.velocity.len() < n {
+            self.velocity.resize(n, [0.0; 3]);
+        }
+        if self.relative.len() < n {
+            self.relative.resize(n, [0.0; 3]);
+        }
+        if self.motion.len() < n {
+            self.motion.resize(n, [0.0; 4]);
+        }
+        if self.state.len() < n {
+            self.state.resize(n, [0.0; 4]);
+        }
+        if self.limit.len() < n {
+            self.limit.resize(n, 0);
+        }
+        if self.source.len() < n {
+            self.source.resize(n, 0);
+        }
+        if self.source_tick.len() < n {
+            self.source_tick.resize(n, 0);
+        }
+        if self.available.len() < n {
+            self.available.resize(n, 0);
+        }
+        if self.body.len() < n {
+            self.body.resize(n, 0);
+        }
+        if self.detached.len() < n {
+            self.detached.resize(n, 0);
+        }
+        if self.input_tick.len() < n {
+            self.input_tick.resize(n, 0);
+        }
+    }
+}
+
+impl Default for PartsRuntime {
+    fn default() -> Self {
+        Self::for_count(DEFAULT_SLOTS)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1621,6 +2141,7 @@ pub struct MassRuntime {
     pub handoff_energy: Q,
     pub handoff_tick: u32,
     pub mask: u32,
+    pub attached: Vec<bool>,
     pub updated: u32,
 }
 
@@ -1634,6 +2155,7 @@ impl Default for MassRuntime {
             handoff_energy: [0.0; 4],
             handoff_tick: 0,
             mask: 0,
+            attached: Vec::new(),
             updated: 0,
         }
     }
@@ -1647,10 +2169,21 @@ pub struct GroundEntry {
 
 impl GroundEntry {
     pub fn new(config: GroundComponent) -> Self {
-        Self {
-            config,
-            runtime: GroundRuntime::default(),
-        }
+        Self::new_for_wheels(config, DEFAULT_SLOTS)
+    }
+
+    pub fn new_for_wheels(mut config: GroundComponent, wheel_count: usize) -> Self {
+        config.ensure_len(wheel_count);
+        let runtime = GroundRuntime::for_count(wheel_count);
+        Self { config, runtime }
+    }
+
+    pub fn is_slot_active(&self, i: usize) -> bool {
+        self.config.is_slot_active(i)
+    }
+
+    pub fn set_slot_active(&mut self, i: usize, on: bool, count: usize) {
+        self.config.set_slot_active(i, on, count);
     }
 
     pub fn to_component_json(&self) -> Value {
@@ -1744,11 +2277,18 @@ pub struct PartsEntry {
 }
 
 impl PartsEntry {
-    pub fn new(config: PartsComponent) -> Self {
-        Self {
-            config,
-            runtime: PartsRuntime::default(),
-        }
+    pub fn new(mut config: PartsComponent) -> Self {
+        config.ensure_len();
+        let runtime = PartsRuntime::for_count(config.count as usize);
+        Self { config, runtime }
+    }
+
+    pub fn is_slot_active(&self, i: usize) -> bool {
+        self.config.is_slot_active(i)
+    }
+
+    pub fn set_slot_active(&mut self, i: usize, on: bool, count: usize) {
+        self.config.set_slot_active(i, on, count);
     }
 
     pub fn to_component_json(&self) -> Value {
@@ -1801,7 +2341,8 @@ pub struct MassEntry {
 }
 
 impl MassEntry {
-    pub fn new(config: MassComponent) -> Self {
+    pub fn new(mut config: MassComponent) -> Self {
+        config.ensure_len();
         Self {
             config,
             runtime: MassRuntime::default(),
@@ -1813,6 +2354,7 @@ impl MassEntry {
             "count": self.config.count,
             "base": self.config.base,
             "inertia": self.config.inertia,
+            "wheelSlotOffset": self.config.wheel_slot_offset,
             "slots": self.config.slots,
             "free": self.config.free,
             "solids": self.config.solids,
@@ -1844,19 +2386,38 @@ pub struct VehicleEntry {
 
 impl VehicleEntry {
     pub fn new(
-        vehicle: VehicleComponent,
+        mut vehicle: VehicleComponent,
         ground: Option<GroundComponent>,
         drive: Option<DriveComponent>,
         parts: Option<PartsComponent>,
         mass: Option<MassComponent>,
     ) -> Self {
+        vehicle.ensure_len();
+        let wheel_count = vehicle.count as usize;
         Self {
             vehicle,
-            runtime: VehicleRuntime::default(),
-            ground: ground.map(GroundEntry::new),
+            runtime: VehicleRuntime::for_count(wheel_count),
+            ground: ground.map(|g| GroundEntry::new_for_wheels(g, wheel_count)),
             drive: drive.map(DriveEntry::new),
             parts: parts.map(PartsEntry::new),
             mass: mass.map(MassEntry::new),
+        }
+    }
+
+    pub fn ensure_len(&mut self) {
+        self.vehicle.ensure_len();
+        let wheel_count = self.vehicle.count as usize;
+        self.runtime.ensure_len(wheel_count);
+        if let Some(g) = &mut self.ground {
+            g.config.ensure_len(wheel_count);
+            g.runtime.ensure_len(wheel_count);
+        }
+        if let Some(p) = &mut self.parts {
+            p.config.ensure_len();
+            p.runtime.ensure_len(p.config.count as usize);
+        }
+        if let Some(m) = &mut self.mass {
+            m.config.ensure_len();
         }
     }
 

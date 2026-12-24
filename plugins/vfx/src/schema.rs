@@ -22,11 +22,12 @@ pub enum VfxQualityPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct VfxBudgets {
-    /// Maximum active GPU particle slots across all emitters (1..=2048).
+    /// Maximum active GPU particle slots across all emitters (`1..=SAFE_MAX_U32`, default `2048`).
+    /// Automatically raised to at least `plan.total_slots()` if an authored effect allocates more slots.
     pub max_slots: u32,
-    /// Maximum dynamic point lights submitted into core clustered lighting (0..=16).
+    /// Maximum dynamic point lights submitted into core clustered lighting (`0..=256`).
     pub max_lights: u32,
-    /// Maximum scene physics ray/sphere sweeps per fixed 60 Hz tick (0..=128).
+    /// Maximum scene physics ray/sphere sweeps per fixed 60 Hz tick (`0..=SAFE_MAX_U32`).
     pub max_casts: u32,
     /// Quality admission policy (`"adaptive"` or `"fixed"`).
     pub quality: VfxQualityPolicy,
@@ -180,13 +181,13 @@ pub struct VfxSourceComponent {
     /// Simulation space: `"world"` or `"local"`.
     pub space: String,
     /// Continuous birth rate in particles per second.
-    #[pe(min = 0.0, max = 4096.0)]
+    #[pe(min = 0.0)]
     pub rate: f32,
-    /// Maximum simultaneous live particle slots for this emitter (`1..=2048`).
-    #[pe(min = 1, max = 2048)]
+    /// Maximum simultaneous live particle slots for this emitter (`1..=SAFE_MAX_U32`).
+    #[pe(min = 1)]
     pub capacity: u32,
     /// Initial burst particle count at tick 0.
-    #[pe(min = 0, max = 2048)]
+    #[pe(min = 0)]
     pub burst: u32,
     /// Particle lifetime range `[min, max]` in seconds.
     #[pe(min = 0.0167, max = 3600.0)]
@@ -286,7 +287,7 @@ pub struct VfxDecalComponent {
     /// Optional receiver material filter mode: `"allow"` or `"deny"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter_mode: Option<String>,
-    /// Positive receiver `materialIds` values (`1..=8` entries when `filter_mode` is set).
+    /// Positive receiver `materialIds` values (`1..=32` entries when `filter_mode` is set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_ids: Vec<u32>,
 }
@@ -376,9 +377,10 @@ pub fn uses_engine_particles(project: &Project) -> bool {
 
 impl VfxBudgets {
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=SLOTS as u32).contains(&self.max_slots) {
+        if !(1..=world::budgets::SAFE_MAX_U32).contains(&self.max_slots) {
             return Err(format!(
-                "vfx.budgets.maxSlots must be in 1..={SLOTS}, got {}",
+                "vfx.budgets.maxSlots must be in 1..={}, got {}",
+                world::budgets::SAFE_MAX_U32,
                 self.max_slots
             ));
         }
@@ -388,10 +390,10 @@ impl VfxBudgets {
                 self.max_lights
             ));
         }
-        if self.max_casts > crate::engine::MAX_CASTS {
+        if self.max_casts > world::budgets::SAFE_MAX_U32 {
             return Err(format!(
                 "vfx.budgets.maxCasts must be in 0..={}, got {}",
-                crate::engine::MAX_CASTS,
+                world::budgets::SAFE_MAX_U32,
                 self.max_casts
             ));
         }
@@ -424,11 +426,14 @@ impl VfxSourceComponent {
                 self.space
             ));
         }
-        if !self.rate.is_finite() || !(0.0..=4096.0).contains(&self.rate) {
-            return Err("vfx.Source.rate must be finite in 0..=4096".into());
+        if !self.rate.is_finite() || !(0.0..=1e7).contains(&self.rate) {
+            return Err("vfx.Source.rate must be finite in 0..=10000000".into());
         }
-        if !(1..=SLOTS as u32).contains(&self.capacity) {
-            return Err(format!("vfx.Source.capacity must be in 1..={SLOTS}"));
+        if !(1..=world::budgets::SAFE_MAX_U32).contains(&self.capacity) {
+            return Err(format!(
+                "vfx.Source.capacity must be in 1..={}",
+                world::budgets::SAFE_MAX_U32
+            ));
         }
         if !self.lifetime[0].is_finite()
             || !self.lifetime[1].is_finite()
@@ -510,8 +515,11 @@ impl VfxDecalComponent {
             if !matches!(mode.as_str(), "allow" | "deny") {
                 return Err("vfx.Decal.filterMode must be 'allow' or 'deny'".into());
             }
-            if self.material_ids.is_empty() || self.material_ids.len() > 8 {
-                return Err("vfx.Decal.materialIds must contain 1..=8 positive IDs".into());
+            if self.material_ids.is_empty() || self.material_ids.len() > cook::DECAL_FILTER_LIMIT {
+                return Err(format!(
+                    "vfx.Decal.materialIds must contain 1..={} positive IDs",
+                    cook::DECAL_FILTER_LIMIT
+                ));
             }
             if self.material_ids.contains(&0) {
                 return Err("vfx.Decal.materialIds must be positive (> 0)".into());
@@ -606,7 +614,7 @@ fn emitter_json_from_source(id: &str, src: &VfxSourceComponent) -> Value {
         "rate": src.rate
     });
     if src.burst > 0 {
-        spawn["bursts"] = json!([{"time": 0.0, "count": src.burst.min(65535)}]);
+        spawn["bursts"] = json!([{"time": 0.0, "count": src.burst.min(world::budgets::SAFE_MAX_U32)}]);
     }
     let render = if src.light_lumens > 0.0 {
         json!([{

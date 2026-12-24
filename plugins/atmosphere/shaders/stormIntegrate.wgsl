@@ -1,6 +1,6 @@
 // Parallel Beer-Lambert integration front to back. Adjacent lanes march
 // successive segments of the same ray. No history to drag across cuts.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
 @group(1) @binding(1) var stormPlan: texture_2d<f32>;
 @group(1) @binding(2) var stormLayers: texture_2d<f32>;
 @group(1) @binding(3) var stormNoise3D: texture_2d<f32>;
@@ -17,9 +17,11 @@ fn scatter(world_p: vec3f, ray: vec3f, step_m: f32) -> vec4f {
     let phase = 0.149 + 0.023 * inverseSqrt(denom) / denom;
     let beam = primaryLight() * phase;
     let soft = ambientLight();
-    for (var i = 0u; i < 8u; i++) {
+    let clouds = cloudCount();
+    let c_base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
         if (cloudEnabled(i)) {
-            let k = 132u + 6u * i;
+            let k = c_base + 6u * i;
             let uvw = (world_p - cloudMin(k)) / cloudSize(k);
             if (all(uvw >= vec3f(0.0)) && all(uvw <= vec3f(1.0))) {
                 let drift = storm[k + 3u].w * storm[3].z * vec3f(0.023, -0.013, 0.017);

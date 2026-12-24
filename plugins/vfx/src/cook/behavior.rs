@@ -206,7 +206,7 @@ fn module(s:&mut System,i:usize,m:&Value,shape:u32,next_point:&mut usize)->Check
                 "colorOverLife"=>op::COLOR,"dragOverLife"=>op::DRAG_CURVE,"rotationOverLife"=>op::ROTATION,
                 "temperatureOverLife"=>op::TEMPERATURE,_=>op::STRETCH};
             let slot=s.plan.curve_count as usize;
-            if slot>=32{return Err("at most 32 lifetime curves".into())}
+            if slot>=CURVES{return Err(format!("at most {CURVES} lifetime curves"))}
             let mut c=Curve::default();
             c.mode=selector(m,"interpolation","linear step","linear")? | selector(m,"extrapolate","clamp repeat mirror","clamp")?<<1;
             for (j,row) in arr(m,"keys",1,16)?.iter().enumerate(){

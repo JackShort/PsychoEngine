@@ -12,7 +12,7 @@ use crate::parts;
 use crate::power;
 use crate::schema::{
     DriveComponent, DriveEntry, DriveRuntime, GroundComponent, GroundEntry, GroundRuntime,
-    MAX_AXLES, MAX_EVENTS, MAX_GEARS, MassComponent, MassEntry, MassRuntime, N, PartsComponent,
+    MAX_PARTS, MAX_WHEELS, MassComponent, MassEntry, MassRuntime, PartsComponent,
     PartsEntry, PartsRuntime, RoadComponent, VehicleComponent, VehicleEntry, VehicleRuntime,
     VehiclesConfig, medium_provider, read_entity_component_raw,
 };
@@ -29,8 +29,8 @@ use world::plugin::{
 use world::{BodyAction, BodyKind, Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEVH";
-const SNAPSHOT_VERSION: u32 = 1;
-const MAX_SNAPSHOT_ENTITIES: usize = 8192;
+const SNAPSHOT_VERSION: u32 = 2;
+const MAX_SNAPSHOT_ENTITIES: usize = world::budgets::SAFE_MAX_COUNT;
 
 /// Complete deterministic runtime state for `pe-vehicles`.
 #[derive(Clone, Debug)]
@@ -100,7 +100,10 @@ impl VehiclesState {
                         let g: GroundComponent = world::parse_json_value(raw)
                             .map_err(|e| format!("entity {} vehicles.Ground: {e}", entity.id))?;
                         g.validate(existing.vehicle.count as usize)?;
-                        existing.ground = Some(GroundEntry::new(g));
+                        existing.ground = Some(GroundEntry::new_for_wheels(
+                            g,
+                            existing.vehicle.count as usize,
+                        ));
                     }
                     if let Some(raw) = drv_raw {
                         let d: DriveComponent = world::parse_json_value(raw)
@@ -217,6 +220,22 @@ impl VehiclesState {
                 b.max_vehicles
             ));
         }
+        for (id, entry) in &self.vehicles {
+            if entry.vehicle.count as usize > b.max_wheels {
+                return Err(format!(
+                    "vehicles(12): vehicle {id} wheel count {} exceeds budget {}",
+                    entry.vehicle.count, b.max_wheels
+                ));
+            }
+            if let Some(p) = &entry.parts
+                && p.config.count as usize > b.max_parts
+            {
+                return Err(format!(
+                    "vehicles(13): vehicle {id} part count {} exceeds budget {}",
+                    p.config.count, b.max_parts
+                ));
+            }
+        }
         if self.cached_probes > b.max_probes {
             return Err(format!(
                 "vehicles(14): active probe count {} exceeds budget {}",
@@ -263,6 +282,16 @@ impl Writer {
             self.u32(v);
         }
     }
+    fn u32_vec(&mut self, slice: &[u32]) {
+        self.u32(slice.len() as u32);
+        self.u32s(slice);
+    }
+    fn bool_vec(&mut self, slice: &[bool]) {
+        self.u32(slice.len() as u32);
+        for &v in slice {
+            self.bool(v);
+        }
+    }
     fn f32(&mut self, v: f32) {
         let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
         self.u32(bits);
@@ -270,6 +299,16 @@ impl Writer {
     fn f32s(&mut self, slice: &[f32]) {
         for &v in slice {
             self.f32(v);
+        }
+    }
+    fn f32_vec(&mut self, slice: &[f32]) {
+        self.u32(slice.len() as u32);
+        self.f32s(slice);
+    }
+    fn arr_vec<const K: usize>(&mut self, slice: &[[f32; K]]) {
+        self.u32(slice.len() as u32);
+        for row in slice {
+            self.f32s(row);
         }
     }
     fn str(&mut self, s: &str) {
@@ -283,6 +322,12 @@ impl Writer {
                 self.str(text);
             }
             None => self.bool(false),
+        }
+    }
+    fn opt_str_vec(&mut self, slice: &[Option<String>]) {
+        self.u32(slice.len() as u32);
+        for item in slice {
+            self.opt_str(item);
         }
     }
 }
@@ -326,10 +371,25 @@ impl<'a> Reader<'a> {
         let b: [u8; 4] = self.take(4)?.try_into().unwrap();
         Ok(u32::from_le_bytes(b))
     }
-    fn u32_array<const K: usize>(&mut self) -> Result<[u32; K]> {
-        let mut out = [0; K];
-        for slot in &mut out {
-            *slot = self.u32()?;
+    fn u32_vec(&mut self, max_len: usize) -> Result<Vec<u32>> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err("u32 vec exceeds limit in vehicles snapshot".into());
+        }
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(self.u32()?);
+        }
+        Ok(out)
+    }
+    fn bool_vec(&mut self, max_len: usize) -> Result<Vec<bool>> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err("bool vec exceeds limit in vehicles snapshot".into());
+        }
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(self.bool()?);
         }
         Ok(out)
     }
@@ -347,10 +407,25 @@ impl<'a> Reader<'a> {
         }
         Ok(out)
     }
-    fn vec_arrays<const K: usize, const M: usize>(&mut self) -> Result<[[f32; K]; M]> {
-        let mut out = [[0.0; K]; M];
-        for row in &mut out {
-            *row = self.f32_array::<K>()?;
+    fn f32_vec(&mut self, max_len: usize) -> Result<Vec<f32>> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err("f32 vec exceeds limit in vehicles snapshot".into());
+        }
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(self.f32()?);
+        }
+        Ok(out)
+    }
+    fn arr_vec<const K: usize>(&mut self, max_len: usize) -> Result<Vec<[f32; K]>> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err("array vec exceeds limit in vehicles snapshot".into());
+        }
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(self.f32_array::<K>()?);
         }
         Ok(out)
     }
@@ -370,6 +445,17 @@ impl<'a> Reader<'a> {
         } else {
             Ok(None)
         }
+    }
+    fn opt_str_vec(&mut self, max_len: usize, max_str: usize) -> Result<Vec<Option<String>>> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err("opt string vec exceeds limit in vehicles snapshot".into());
+        }
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(self.opt_string(max_str)?);
+        }
+        Ok(out)
     }
 }
 
@@ -432,19 +518,11 @@ impl PluginState for VehiclesState {
             w.u32(vc.count);
             w.bool(vc.sweep);
             w.u32(vc.mask);
-            for row in &vc.mounts {
-                w.f32s(row);
-            }
-            for row in &vc.struts {
-                w.f32s(row);
-            }
-            for row in &vc.rubber {
-                w.f32s(row);
-            }
-            for row in &vc.roles {
-                w.f32s(row);
-            }
-            w.f32s(&vc.anti_roll);
+            w.arr_vec(&vc.mounts);
+            w.arr_vec(&vc.struts);
+            w.arr_vec(&vc.rubber);
+            w.arr_vec(&vc.roles);
+            w.f32_vec(&vc.anti_roll);
             w.f32(vc.rebound);
             w.f32(vc.bump_stop);
             w.f32(vc.steer_limit);
@@ -480,29 +558,15 @@ impl PluginState for VehiclesState {
             w.f32(rt.drive_kw);
             w.f32(rt.downforce);
             w.f32s(&rt.drag);
-            for row in &rt.wheels {
-                w.f32s(row);
-            }
-            for row in &rt.forces {
-                w.f32s(row);
-            }
-            for row in &rt.slip {
-                w.f32s(row);
-            }
-            for row in &rt.torques {
-                w.f32s(row);
-            }
-            for row in &rt.points {
-                w.f32s(row);
-            }
-            for row in &rt.normals {
-                w.f32s(row);
-            }
-            w.u32s(&rt.support);
-            w.u32s(&rt.material);
-            for row in &rt.contact_speed {
-                w.f32s(row);
-            }
+            w.arr_vec(&rt.wheels);
+            w.arr_vec(&rt.forces);
+            w.arr_vec(&rt.slip);
+            w.arr_vec(&rt.torques);
+            w.arr_vec(&rt.points);
+            w.arr_vec(&rt.normals);
+            w.u32_vec(&rt.support);
+            w.u32_vec(&rt.material);
+            w.arr_vec(&rt.contact_speed);
             w.u32(rt.pending_owner);
             w.u32(rt.handover_tick);
             w.u32(rt.input_tick);
@@ -514,9 +578,7 @@ impl PluginState for VehiclesState {
             w.f32s(&rt.rates);
             w.f32s(&rt.kinematics);
             w.f32s(&rt.landing);
-            for row in &rt.events {
-                w.f32s(row);
-            }
+            w.arr_vec(&rt.events);
             w.u32(rt.sequence);
             w.f32s(&rt.assisted);
 
@@ -525,33 +587,28 @@ impl PluginState for VehiclesState {
                 None => w.bool(false),
                 Some(g) => {
                     w.bool(true);
-                    w.u32s(&g.config.ids);
+                    w.u32_vec(&g.config.ids);
                     w.u32(g.config.active);
-                    for row in &g.config.axes {
-                        w.f32s(row);
-                    }
-                    w.f32s(&g.config.widths);
-                    w.u32s(&g.config.groups);
+                    w.bool_vec(&g.config.active_slots);
+                    w.arr_vec(&g.config.axes);
+                    w.f32_vec(&g.config.widths);
+                    w.u32_vec(&g.config.groups);
                     w.f32s(&g.config.group_inputs);
-                    w.u32s(&g.config.axle);
-                    for row in &g.config.curve {
-                        w.f32s(row);
-                    }
-                    w.f32s(&g.config.drive_scale);
-                    w.f32s(&g.config.surface_wet);
+                    w.u32_vec(&g.config.axle);
+                    w.arr_vec(&g.config.curve);
+                    w.f32_vec(&g.config.drive_scale);
+                    w.f32_vec(&g.config.surface_wet);
                     w.f32s(&g.config.wind);
                     w.f32s(&g.config.ambient);
                     w.f32s(&g.config.aero_point);
                     w.f32s(&g.config.normal_area);
 
-                    w.u32s(&g.runtime.detached);
-                    for row in &g.runtime.assistance {
-                        w.f32s(row);
-                    }
-                    w.f32s(&g.runtime.condition);
-                    w.u32s(&g.runtime.contact_limit);
-                    w.u32s(&g.runtime.wet_stamp);
-                    w.u32s(&g.runtime.wet_source);
+                    w.u32_vec(&g.runtime.detached);
+                    w.arr_vec(&g.runtime.assistance);
+                    w.f32_vec(&g.runtime.condition);
+                    w.u32_vec(&g.runtime.contact_limit);
+                    w.u32_vec(&g.runtime.wet_stamp);
+                    w.u32_vec(&g.runtime.wet_source);
                     w.u32(g.runtime.wind_stamp);
                     w.u32(g.runtime.wind_source);
                 }
@@ -564,9 +621,7 @@ impl PluginState for VehiclesState {
                     w.bool(true);
                     w.u32(d.config.model);
                     w.bool(d.config.automatic);
-                    for row in &d.config.curve {
-                        w.f32s(row);
-                    }
+                    w.arr_vec(&d.config.curve);
                     w.f32(d.config.idle_rpm);
                     w.f32(d.config.redline);
                     w.f32(d.config.inertia);
@@ -576,7 +631,7 @@ impl PluginState for VehiclesState {
                     w.u32(d.config.gear_count);
                     w.i32(d.config.gear);
                     w.i32(d.config.pending_gear);
-                    w.f32s(&d.config.ratios);
+                    w.f32_vec(&d.config.ratios);
                     w.f32(d.config.reverse);
                     w.f32(d.config.final_drive);
                     w.f32(d.config.up_rpm);
@@ -598,9 +653,7 @@ impl PluginState for VehiclesState {
                     w.f32(d.runtime.engine_torque);
                     w.f32(d.runtime.axle_torque);
                     w.f32(d.runtime.phase);
-                    for row in &d.runtime.axles {
-                        w.f32s(row);
-                    }
+                    w.arr_vec(&d.runtime.axles);
                 }
             }
 
@@ -610,77 +663,44 @@ impl PluginState for VehiclesState {
                 Some(p) => {
                     w.bool(true);
                     w.u32(p.config.count);
-                    w.u32s(&p.config.ids);
-                    w.u32s(&p.config.kind);
-                    for row in &p.config.mounts {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.axes {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.up {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.tuning {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.extra {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.lift {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.drag {
-                        w.f32s(row);
-                    }
-                    for row in &p.config.controls {
-                        w.f32s(row);
-                    }
+                    w.u32_vec(&p.config.ids);
+                    w.u32_vec(&p.config.kind);
+                    w.arr_vec(&p.config.mounts);
+                    w.arr_vec(&p.config.axes);
+                    w.arr_vec(&p.config.up);
+                    w.arr_vec(&p.config.tuning);
+                    w.arr_vec(&p.config.extra);
+                    w.arr_vec(&p.config.lift);
+                    w.arr_vec(&p.config.drag);
+                    w.arr_vec(&p.config.controls);
                     w.u32(p.config.owner);
                     w.f32s(&p.config.wind);
                     w.u32(p.config.mask);
                     w.u32(p.config.active);
+                    w.bool_vec(&p.config.active_slots);
                     w.u32(p.config.hold);
 
-                    w.u32s(&p.runtime.provider);
-                    w.u32s(&p.runtime.stamp);
-                    w.f32s(&p.runtime.height);
-                    for row in &p.runtime.flow {
-                        w.f32s(row);
-                    }
-                    w.f32s(&p.runtime.wetness);
-                    for row in &p.runtime.applied {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.force {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.moment {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.point {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.velocity {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.relative {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.motion {
-                        w.f32s(row);
-                    }
-                    for row in &p.runtime.state {
-                        w.f32s(row);
-                    }
-                    w.u32s(&p.runtime.limit);
-                    w.u32s(&p.runtime.source);
-                    w.u32s(&p.runtime.source_tick);
-                    w.u32s(&p.runtime.available);
-                    w.u32s(&p.runtime.body);
+                    w.u32_vec(&p.runtime.provider);
+                    w.u32_vec(&p.runtime.stamp);
+                    w.f32_vec(&p.runtime.height);
+                    w.arr_vec(&p.runtime.flow);
+                    w.f32_vec(&p.runtime.wetness);
+                    w.arr_vec(&p.runtime.applied);
+                    w.arr_vec(&p.runtime.force);
+                    w.arr_vec(&p.runtime.moment);
+                    w.arr_vec(&p.runtime.point);
+                    w.arr_vec(&p.runtime.velocity);
+                    w.arr_vec(&p.runtime.relative);
+                    w.arr_vec(&p.runtime.motion);
+                    w.arr_vec(&p.runtime.state);
+                    w.u32_vec(&p.runtime.limit);
+                    w.u32_vec(&p.runtime.source);
+                    w.u32_vec(&p.runtime.source_tick);
+                    w.u32_vec(&p.runtime.available);
+                    w.u32_vec(&p.runtime.body);
                     w.u32(p.runtime.tick);
-                    w.u32s(&p.runtime.detached);
-                    w.u32s(&p.runtime.input_tick);
+                    w.u32_vec(&p.runtime.detached);
+                    w.u32_vec(&p.runtime.input_tick);
                 }
             }
 
@@ -692,20 +712,13 @@ impl PluginState for VehiclesState {
                     w.u32(m.config.count);
                     w.f32s(&m.config.base);
                     w.f32s(&m.config.inertia);
-                    w.u32s(&m.config.slots);
-                    for slot in &m.config.free {
-                        w.opt_str(slot);
-                    }
-                    for row in &m.config.solids {
-                        w.f32s(row);
-                    }
-                    for row in &m.config.moments {
-                        w.f32s(row);
-                    }
+                    w.u32(m.config.wheel_slot_offset);
+                    w.u32_vec(&m.config.slots);
+                    w.opt_str_vec(&m.config.free);
+                    w.arr_vec(&m.config.solids);
+                    w.arr_vec(&m.config.moments);
                     w.f32s(&m.config.fixed_products);
-                    for row in &m.config.products {
-                        w.f32s(row);
-                    }
+                    w.arr_vec(&m.config.products);
 
                     w.f32s(&m.runtime.current);
                     w.f32s(&m.runtime.current_inertia);
@@ -714,6 +727,7 @@ impl PluginState for VehiclesState {
                     w.f32s(&m.runtime.handoff_energy);
                     w.u32(m.runtime.handoff_tick);
                     w.u32(m.runtime.mask);
+                    w.bool_vec(&m.runtime.attached);
                     w.u32(m.runtime.updated);
                 }
             }
@@ -735,8 +749,8 @@ impl PluginState for VehiclesState {
         let world_seed = r.u32()?;
 
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 2 * 1024 * 1024 {
-            return Err("pe-vehicles snapshot config exceeds 2 MiB".into());
+        if cfg_len > 64 * 1024 * 1024 {
+            return Err("pe-vehicles snapshot config exceeds 64 MiB".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
         let config: VehiclesConfig = world::parse_json_slice(cfg_bytes)?;
@@ -770,11 +784,11 @@ impl PluginState for VehiclesState {
                 count: r.u32()?,
                 sweep: r.bool()?,
                 mask: r.u32()?,
-                mounts: r.vec_arrays::<4, N>()?,
-                struts: r.vec_arrays::<4, N>()?,
-                rubber: r.vec_arrays::<4, N>()?,
-                roles: r.vec_arrays::<4, N>()?,
-                anti_roll: r.f32_array::<MAX_AXLES>()?,
+                mounts: r.arr_vec::<4>(MAX_WHEELS)?,
+                struts: r.arr_vec::<4>(MAX_WHEELS)?,
+                rubber: r.arr_vec::<4>(MAX_WHEELS)?,
+                roles: r.arr_vec::<4>(MAX_WHEELS)?,
+                anti_roll: r.f32_vec(MAX_WHEELS)?,
                 rebound: r.f32()?,
                 bump_stop: r.f32()?,
                 steer_limit: r.f32()?,
@@ -811,15 +825,15 @@ impl PluginState for VehiclesState {
                 drive_kw: r.f32()?,
                 downforce: r.f32()?,
                 drag: r.f32_array::<3>()?,
-                wheels: r.vec_arrays::<4, N>()?,
-                forces: r.vec_arrays::<4, N>()?,
-                slip: r.vec_arrays::<4, N>()?,
-                torques: r.vec_arrays::<4, N>()?,
-                points: r.vec_arrays::<3, N>()?,
-                normals: r.vec_arrays::<3, N>()?,
-                support: r.u32_array::<N>()?,
-                material: r.u32_array::<N>()?,
-                contact_speed: r.vec_arrays::<3, N>()?,
+                wheels: r.arr_vec::<4>(MAX_WHEELS)?,
+                forces: r.arr_vec::<4>(MAX_WHEELS)?,
+                slip: r.arr_vec::<4>(MAX_WHEELS)?,
+                torques: r.arr_vec::<4>(MAX_WHEELS)?,
+                points: r.arr_vec::<3>(MAX_WHEELS)?,
+                normals: r.arr_vec::<3>(MAX_WHEELS)?,
+                support: r.u32_vec(MAX_WHEELS)?,
+                material: r.u32_vec(MAX_WHEELS)?,
+                contact_speed: r.arr_vec::<3>(MAX_WHEELS)?,
                 pending_owner: r.u32()?,
                 handover_tick: r.u32()?,
                 input_tick: r.u32()?,
@@ -831,7 +845,7 @@ impl PluginState for VehiclesState {
                 rates: r.f32_array::<3>()?,
                 kinematics: r.f32_array::<4>()?,
                 landing: r.f32_array::<4>()?,
-                events: r.vec_arrays::<4, MAX_EVENTS>()?,
+                events: r.arr_vec::<4>(MAX_WHEELS)?,
                 sequence: r.u32()?,
                 assisted: r.f32_array::<4>()?,
             };
@@ -839,28 +853,29 @@ impl PluginState for VehiclesState {
             let ground = if r.bool()? {
                 Some(GroundEntry {
                     config: GroundComponent {
-                        ids: r.u32_array::<N>()?,
+                        ids: r.u32_vec(MAX_WHEELS)?,
                         active: r.u32()?,
-                        axes: r.vec_arrays::<3, N>()?,
-                        widths: r.f32_array::<N>()?,
-                        groups: r.u32_array::<N>()?,
+                        active_slots: r.bool_vec(MAX_WHEELS)?,
+                        axes: r.arr_vec::<3>(MAX_WHEELS)?,
+                        widths: r.f32_vec(MAX_WHEELS)?,
+                        groups: r.u32_vec(MAX_WHEELS)?,
                         group_inputs: r.f32_array::<3>()?,
-                        axle: r.u32_array::<N>()?,
-                        curve: r.vec_arrays::<4, N>()?,
-                        drive_scale: r.f32_array::<N>()?,
-                        surface_wet: r.f32_array::<N>()?,
+                        axle: r.u32_vec(MAX_WHEELS)?,
+                        curve: r.arr_vec::<4>(MAX_WHEELS)?,
+                        drive_scale: r.f32_vec(MAX_WHEELS)?,
+                        surface_wet: r.f32_vec(MAX_WHEELS)?,
                         wind: r.f32_array::<3>()?,
                         ambient: r.f32_array::<3>()?,
                         aero_point: r.f32_array::<3>()?,
                         normal_area: r.f32_array::<3>()?,
                     },
                     runtime: GroundRuntime {
-                        detached: r.u32_array::<N>()?,
-                        assistance: r.vec_arrays::<2, N>()?,
-                        condition: r.f32_array::<N>()?,
-                        contact_limit: r.u32_array::<N>()?,
-                        wet_stamp: r.u32_array::<N>()?,
-                        wet_source: r.u32_array::<N>()?,
+                        detached: r.u32_vec(MAX_WHEELS)?,
+                        assistance: r.arr_vec::<2>(MAX_WHEELS)?,
+                        condition: r.f32_vec(MAX_WHEELS)?,
+                        contact_limit: r.u32_vec(MAX_WHEELS)?,
+                        wet_stamp: r.u32_vec(MAX_WHEELS)?,
+                        wet_source: r.u32_vec(MAX_WHEELS)?,
                         wind_stamp: r.u32()?,
                         wind_source: r.u32()?,
                     },
@@ -874,7 +889,7 @@ impl PluginState for VehiclesState {
                     config: DriveComponent {
                         model: r.u32()?,
                         automatic: r.bool()?,
-                        curve: r.vec_arrays::<2, MAX_GEARS>()?,
+                        curve: r.arr_vec::<2>(MAX_PARTS)?,
                         idle_rpm: r.f32()?,
                         redline: r.f32()?,
                         inertia: r.f32()?,
@@ -884,7 +899,7 @@ impl PluginState for VehiclesState {
                         gear_count: r.u32()?,
                         gear: r.i32()?,
                         pending_gear: r.i32()?,
-                        ratios: r.f32_array::<MAX_GEARS>()?,
+                        ratios: r.f32_vec(MAX_PARTS)?,
                         reverse: r.f32()?,
                         final_drive: r.f32()?,
                         up_rpm: r.f32()?,
@@ -907,7 +922,7 @@ impl PluginState for VehiclesState {
                         engine_torque: r.f32()?,
                         axle_torque: r.f32()?,
                         phase: r.f32()?,
-                        axles: r.vec_arrays::<4, MAX_AXLES>()?,
+                        axles: r.arr_vec::<4>(MAX_WHEELS)?,
                     },
                 })
             } else {
@@ -918,44 +933,45 @@ impl PluginState for VehiclesState {
                 Some(PartsEntry {
                     config: PartsComponent {
                         count: r.u32()?,
-                        ids: r.u32_array::<N>()?,
-                        kind: r.u32_array::<N>()?,
-                        mounts: r.vec_arrays::<3, N>()?,
-                        axes: r.vec_arrays::<3, N>()?,
-                        up: r.vec_arrays::<3, N>()?,
-                        tuning: r.vec_arrays::<4, N>()?,
-                        extra: r.vec_arrays::<4, N>()?,
-                        lift: r.vec_arrays::<4, N>()?,
-                        drag: r.vec_arrays::<4, N>()?,
-                        controls: r.vec_arrays::<2, N>()?,
+                        ids: r.u32_vec(MAX_PARTS)?,
+                        kind: r.u32_vec(MAX_PARTS)?,
+                        mounts: r.arr_vec::<3>(MAX_PARTS)?,
+                        axes: r.arr_vec::<3>(MAX_PARTS)?,
+                        up: r.arr_vec::<3>(MAX_PARTS)?,
+                        tuning: r.arr_vec::<4>(MAX_PARTS)?,
+                        extra: r.arr_vec::<4>(MAX_PARTS)?,
+                        lift: r.arr_vec::<4>(MAX_PARTS)?,
+                        drag: r.arr_vec::<4>(MAX_PARTS)?,
+                        controls: r.arr_vec::<2>(MAX_PARTS)?,
                         owner: r.u32()?,
                         wind: r.f32_array::<3>()?,
                         mask: r.u32()?,
                         active: r.u32()?,
+                        active_slots: r.bool_vec(MAX_PARTS)?,
                         hold: r.u32()?,
                     },
                     runtime: PartsRuntime {
-                        provider: r.u32_array::<N>()?,
-                        stamp: r.u32_array::<N>()?,
-                        height: r.f32_array::<N>()?,
-                        flow: r.vec_arrays::<3, N>()?,
-                        wetness: r.f32_array::<N>()?,
-                        applied: r.vec_arrays::<2, N>()?,
-                        force: r.vec_arrays::<3, N>()?,
-                        moment: r.vec_arrays::<3, N>()?,
-                        point: r.vec_arrays::<3, N>()?,
-                        velocity: r.vec_arrays::<3, N>()?,
-                        relative: r.vec_arrays::<3, N>()?,
-                        motion: r.vec_arrays::<4, N>()?,
-                        state: r.vec_arrays::<4, N>()?,
-                        limit: r.u32_array::<N>()?,
-                        source: r.u32_array::<N>()?,
-                        source_tick: r.u32_array::<N>()?,
-                        available: r.u32_array::<N>()?,
-                        body: r.u32_array::<N>()?,
+                        provider: r.u32_vec(MAX_PARTS)?,
+                        stamp: r.u32_vec(MAX_PARTS)?,
+                        height: r.f32_vec(MAX_PARTS)?,
+                        flow: r.arr_vec::<3>(MAX_PARTS)?,
+                        wetness: r.f32_vec(MAX_PARTS)?,
+                        applied: r.arr_vec::<2>(MAX_PARTS)?,
+                        force: r.arr_vec::<3>(MAX_PARTS)?,
+                        moment: r.arr_vec::<3>(MAX_PARTS)?,
+                        point: r.arr_vec::<3>(MAX_PARTS)?,
+                        velocity: r.arr_vec::<3>(MAX_PARTS)?,
+                        relative: r.arr_vec::<3>(MAX_PARTS)?,
+                        motion: r.arr_vec::<4>(MAX_PARTS)?,
+                        state: r.arr_vec::<4>(MAX_PARTS)?,
+                        limit: r.u32_vec(MAX_PARTS)?,
+                        source: r.u32_vec(MAX_PARTS)?,
+                        source_tick: r.u32_vec(MAX_PARTS)?,
+                        available: r.u32_vec(MAX_PARTS)?,
+                        body: r.u32_vec(MAX_PARTS)?,
                         tick: r.u32()?,
-                        detached: r.u32_array::<N>()?,
-                        input_tick: r.u32_array::<N>()?,
+                        detached: r.u32_vec(MAX_PARTS)?,
+                        input_tick: r.u32_vec(MAX_PARTS)?,
                     },
                 })
             } else {
@@ -966,20 +982,19 @@ impl PluginState for VehiclesState {
                 let count = r.u32()?;
                 let base = r.f32_array::<4>()?;
                 let inertia = r.f32_array::<3>()?;
-                let slots = r.u32_array::<N>()?;
-                let mut free: [Option<String>; N] = core::array::from_fn(|_| None);
-                for slot in &mut free {
-                    *slot = r.opt_string(128)?;
-                }
-                let solids = r.vec_arrays::<4, N>()?;
-                let moments = r.vec_arrays::<3, N>()?;
+                let wheel_slot_offset = r.u32()?;
+                let slots = r.u32_vec(MAX_PARTS)?;
+                let free = r.opt_str_vec(MAX_PARTS, 128)?;
+                let solids = r.arr_vec::<4>(MAX_PARTS)?;
+                let moments = r.arr_vec::<3>(MAX_PARTS)?;
                 let fixed_products = r.f32_array::<3>()?;
-                let products = r.vec_arrays::<3, N>()?;
+                let products = r.arr_vec::<3>(MAX_PARTS)?;
                 Some(MassEntry {
                     config: MassComponent {
                         count,
                         base,
                         inertia,
+                        wheel_slot_offset,
                         slots,
                         free,
                         solids,
@@ -995,6 +1010,7 @@ impl PluginState for VehiclesState {
                         handoff_energy: r.f32_array::<4>()?,
                         handoff_tick: r.u32()?,
                         mask: r.u32()?,
+                        attached: r.bool_vec(MAX_PARTS)?,
                         updated: r.u32()?,
                     },
                 })
@@ -1002,17 +1018,16 @@ impl PluginState for VehiclesState {
                 None
             };
 
-            vehicles.insert(
-                id,
-                VehicleEntry {
-                    vehicle,
-                    runtime,
-                    ground,
-                    drive,
-                    parts,
-                    mass,
-                },
-            );
+            let mut entry = VehicleEntry {
+                vehicle,
+                runtime,
+                ground,
+                drive,
+                parts,
+                mass,
+            };
+            entry.ensure_len();
+            vehicles.insert(id, entry);
         }
 
         if r.pos != r.data.len() {
@@ -1041,13 +1056,14 @@ fn step_vehicle_pre(
     mut body: BodySnapshot,
     frame: &StepFrame,
 ) -> Result<()> {
+    entry.ensure_len();
     signals::advance_owner(entry, frame.tick);
-    let ground = GroundView::from_entry(entry.ground.as_ref(), frame.tick);
-    let count = (entry.vehicle.count as usize).min(N);
+    let count = entry.vehicle.count as usize;
+    let ground = GroundView::from_entry(entry.ground.as_ref(), count, frame.tick);
 
-    let mut roles = entry.vehicle.roles;
+    let mut roles = entry.vehicle.roles[..count].to_vec();
     for i in 0..count {
-        if (ground.active & (1 << i)) == 0 {
+        if !ground.active[i] {
             roles[i] = [0.0; 4];
         }
     }
@@ -1061,7 +1077,7 @@ fn step_vehicle_pre(
 
     parts::update(ctx, cfg, road_components, &body, &car, entry, frame)?;
 
-    let mut out = StepReport::default();
+    let mut out = StepReport::for_count(count);
     out.speed = -car.v.dot(car.axes.z_axis());
     out.lateral = car.v.dot(car.axes.x_axis());
     out.yaw = car.w.dot(car.axes.y_axis());
@@ -1443,7 +1459,7 @@ impl SimPlugin for VehiclesPlugin {
                     shift_place(point, delta);
                 }
             }
-            for (height, provider) in parts.runtime.height.iter_mut().zip(parts.runtime.provider) {
+            for (height, &provider) in parts.runtime.height.iter_mut().zip(&parts.runtime.provider) {
                 if provider != 0 {
                     *height += delta[1];
                 }
@@ -1593,7 +1609,7 @@ impl SimPlugin for VehiclesPlugin {
                         "type": "object",
                         "required": ["count", "targets", "inputs"],
                         "properties": {
-                            "count": {"type": "integer", "minimum": 1, "maximum": 64},
+                            "count": {"type": "integer", "minimum": 1},
                             "targets": {"type": "array", "items": {"type": ["string", "null"]}},
                             "inputs": {"type": "array", "items": vec4},
                             "owner": owner
@@ -1609,7 +1625,7 @@ impl SimPlugin for VehiclesPlugin {
                         "required": ["target", "gear"],
                         "properties": {
                             "target": entity,
-                            "gear": {"type": "integer", "minimum": -1, "maximum": 8},
+                            "gear": {"type": "integer", "minimum": -1},
                             "owner": owner
                         }
                     }),
@@ -1678,13 +1694,13 @@ impl SimPlugin for VehiclesPlugin {
                 ),
                 ScriptMethodDesc::command(
                     "setChannels",
-                    "Batch-update modular part control channels selected by a 12-bit slot mask.",
+                    "Batch-update modular part control channels selected by a bitmask.",
                     json!({
                         "type": "object",
                         "required": ["target", "mask", "values"],
                         "properties": {
                             "target": entity,
-                            "mask": {"type": "integer", "minimum": 1, "maximum": 4095},
+                            "mask": {"type": "integer", "minimum": 1},
                             "values": {"type": "array", "items": vec2},
                             "owner": owner
                         }
@@ -1809,13 +1825,13 @@ impl SimPlugin for VehiclesPlugin {
                 ),
                 ScriptMethodDesc::query(
                     "wheel",
-                    "Inspect one wheel slot (0..=11) by index on a vehicle.",
+                    "Inspect one wheel slot by index on a vehicle.",
                     json!({
                         "type": "object",
                         "required": ["target", "index"],
                         "properties": {
                             "target": entity,
-                            "index": {"type": "integer", "minimum": 0, "maximum": 11}
+                            "index": {"type": "integer", "minimum": 0}
                         }
                     }),
                     wheel_result.clone(),
@@ -1877,7 +1893,7 @@ impl SimPlugin for VehiclesPlugin {
                 ),
                 ScriptMethodDesc::query(
                     "events",
-                    "Page one event after a sequence cursor from the vehicle's 16-entry ring buffer.",
+                    "Page one event after a sequence cursor from the vehicle's event ring buffer.",
                     json!({
                         "type": "object",
                         "required": ["target"],

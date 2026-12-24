@@ -12,12 +12,12 @@ use crate::math::{
     sin_cos, sqrt_f32, unit_safe,
 };
 use crate::schema::{
-    N, PartsEntry, RoadComponent, VehicleEntry, VehiclesConfig, medium_provider, part_kind,
-    part_limit,
+    DEFAULT_SLOTS, PartsEntry, RoadComponent, VehicleEntry, VehiclesConfig, medium_provider,
+    part_kind, part_limit,
 };
 use glam::Vec3;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use world::physics::{PhysicsQuery, QueryFilter};
 use world::plugin::TickCtx;
 use world::{BodyAction, Shape};
@@ -29,7 +29,7 @@ fn is_water_part(kind: u32) -> bool {
 }
 
 pub fn slot_index(parts: &PartsEntry, part_id: u32) -> Option<usize> {
-    let n = (parts.config.count as usize).min(N);
+    let n = (parts.config.count as usize).min(parts.config.ids.len());
     parts.config.ids[..n].iter().position(|&k| k == part_id)
 }
 
@@ -38,11 +38,11 @@ pub fn reset(entry: &mut VehicleEntry) {
         return;
     };
     if p.config.count > 0 {
-        p.config.controls = [[0.0; 2]; N];
-        p.runtime.applied = [[0.0; 2]; N];
-        p.runtime.motion = [[0.0; 4]; N];
-        p.runtime.provider = [0; N];
-        p.runtime.input_tick = [0; N];
+        p.config.controls.fill([0.0; 2]);
+        p.runtime.applied.fill([0.0; 2]);
+        p.runtime.motion.fill([0.0; 4]);
+        p.runtime.provider.fill(0);
+        p.runtime.input_tick.fill(0);
     }
 }
 
@@ -56,18 +56,19 @@ pub fn cmd_set_channels(
     let Some(p) = &mut entry.parts else {
         return 1;
     };
-    let count = (p.config.count as usize).min(N);
+    let count = p.config.count as usize;
     if owner != p.config.owner {
         return 2;
     }
-    if mask == 0
-        || (count < 32 && (mask >> count) != 0)
-        || (mask & p.config.active) != mask
-    {
+    if mask == 0 || (count < 32 && (mask >> count) != 0) {
         return 3;
     }
-    for i in 0..count {
-        if (mask & (1 << i)) != 0 {
+    let active_bits = count.min(32);
+    for i in 0..active_bits {
+        if (mask & (1u32 << i)) != 0 {
+            if !p.is_slot_active(i) {
+                return 3;
+            }
             let Some(&pair) = values.get(i) else {
                 return 6;
             };
@@ -76,8 +77,10 @@ pub fn cmd_set_channels(
             }
         }
     }
-    for i in 0..count {
-        if (mask & (1 << i)) != 0 {
+    p.config.ensure_len();
+    p.runtime.ensure_len(count);
+    for i in 0..active_bits {
+        if (mask & (1u32 << i)) != 0 {
             let [a, b] = values[i];
             p.config.controls[i] = [norm_f32(a), norm_f32(b)];
             p.runtime.input_tick[i] = tick;
@@ -105,9 +108,12 @@ pub fn cmd_set_inputs(
     if owner != p.config.owner {
         return 2;
     }
-    if (p.config.active & (1 << j)) == 0 {
+    if !p.is_slot_active(j) {
         return 3;
     }
+    let count = p.config.count as usize;
+    p.config.ensure_len();
+    p.runtime.ensure_len(count);
     p.config.controls[j] = [norm_f32(value[0]), norm_f32(value[1])];
     p.runtime.input_tick[j] = tick;
     0
@@ -143,12 +149,14 @@ pub fn cmd_set_medium(
     let Some(p) = &mut entry.parts else {
         return 1;
     };
-    let count = (p.config.count as usize).min(N);
-    let mut kinds_out = p.runtime.provider;
-    let mut stamps = p.runtime.stamp;
-    let mut heights = p.runtime.height;
-    let mut flows = p.runtime.flow;
-    let mut wet = p.runtime.wetness;
+    let count = p.config.count as usize;
+    p.config.ensure_len();
+    p.runtime.ensure_len(count);
+    let mut kinds_out = p.runtime.provider.clone();
+    let mut stamps = p.runtime.stamp.clone();
+    let mut heights = p.runtime.height.clone();
+    let mut flows = p.runtime.flow.clone();
+    let mut wet = p.runtime.wetness.clone();
     let mut changed = false;
     for j in 0..count {
         if (part_id == 0 || p.config.ids[j] == part_id)
@@ -184,7 +192,7 @@ pub fn part_query_json(entry: &VehicleEntry, part_id: u32) -> Value {
     let Some(i) = slot_index(p, part_id) else {
         return missing_part_json(part_id, p.runtime.tick);
     };
-    let active = (p.config.active & (1 << i)) != 0;
+    let active = p.is_slot_active(i);
     let [angle_v, speed, immersion_v, spin] = p.runtime.motion[i];
     let [attack, stall, thrust, clearance] = p.runtime.state[i];
     json!({
@@ -246,41 +254,65 @@ fn missing_part_json(part_id: u32, tick: u32) -> Value {
     })
 }
 
-#[derive(Default)]
 struct FrameData {
-    applied: [Pair; N],
-    motion: [Q; N],
-    state: [Q; N],
-    force: [Vec3; N],
-    point: [Vec3; N],
-    moment: [Vec3; N],
-    velocity: [Vec3; N],
-    relative: [Vec3; N],
-    limit: [u32; N],
-    body: [u32; N],
-    source: [u32; N],
-    stamp: [u32; N],
-    available: [u32; N],
-    axis: [Vec3; N],
-    normal: [Vec3; N],
+    applied: Vec<Pair>,
+    motion: Vec<Q>,
+    state: Vec<Q>,
+    force: Vec<Vec3>,
+    point: Vec<Vec3>,
+    moment: Vec<Vec3>,
+    velocity: Vec<Vec3>,
+    relative: Vec<Vec3>,
+    limit: Vec<u32>,
+    body: Vec<u32>,
+    source: Vec<u32>,
+    stamp: Vec<u32>,
+    available: Vec<u32>,
+    axis: Vec<Vec3>,
+    normal: Vec<Vec3>,
 }
 
 impl FrameData {
+    fn for_count(count: usize) -> Self {
+        let n = count.max(DEFAULT_SLOTS);
+        Self {
+            applied: vec![[0.0; 2]; n],
+            motion: vec![[0.0; 4]; n],
+            state: vec![[0.0; 4]; n],
+            force: vec![Vec3::ZERO; n],
+            point: vec![Vec3::ZERO; n],
+            moment: vec![Vec3::ZERO; n],
+            velocity: vec![Vec3::ZERO; n],
+            relative: vec![Vec3::ZERO; n],
+            limit: vec![0; n],
+            body: vec![0; n],
+            source: vec![0; n],
+            stamp: vec![0; n],
+            available: vec![0; n],
+            axis: vec![Vec3::ZERO; n],
+            normal: vec![Vec3::ZERO; n],
+        }
+    }
+
     fn store_into(&self, p: &mut PartsEntry, tick: u32) {
         p.runtime.tick = tick;
-        p.runtime.applied = self.applied.map(|[a, b]| [norm_f32(a), norm_f32(b)]);
-        p.runtime.force = self.force.map(|v| norm_v(v.to_array()));
-        p.runtime.point = self.point.map(|v| norm_v(v.to_array()));
-        p.runtime.moment = self.moment.map(|v| norm_v(v.to_array()));
-        p.runtime.velocity = self.velocity.map(|v| norm_v(v.to_array()));
-        p.runtime.relative = self.relative.map(|v| norm_v(v.to_array()));
-        p.runtime.motion = self.motion.map(norm_q);
-        p.runtime.state = self.state.map(norm_q);
-        p.runtime.limit = self.limit;
-        p.runtime.body = self.body;
-        p.runtime.source = self.source;
-        p.runtime.source_tick = self.stamp;
-        p.runtime.available = self.available;
+        p.runtime.applied = self
+            .applied
+            .iter()
+            .map(|&[a, b]| [norm_f32(a), norm_f32(b)])
+            .collect();
+        p.runtime.force = self.force.iter().map(|v| norm_v(v.to_array())).collect();
+        p.runtime.point = self.point.iter().map(|v| norm_v(v.to_array())).collect();
+        p.runtime.moment = self.moment.iter().map(|v| norm_v(v.to_array())).collect();
+        p.runtime.velocity = self.velocity.iter().map(|v| norm_v(v.to_array())).collect();
+        p.runtime.relative = self.relative.iter().map(|v| norm_v(v.to_array())).collect();
+        p.runtime.motion = self.motion.iter().copied().map(norm_q).collect();
+        p.runtime.state = self.state.iter().copied().map(norm_q).collect();
+        p.runtime.limit = self.limit.clone();
+        p.runtime.body = self.body.clone();
+        p.runtime.source = self.source.clone();
+        p.runtime.source_tick = self.stamp.clone();
+        p.runtime.available = self.available.clone();
     }
 }
 
@@ -437,42 +469,45 @@ pub fn update(
     let Some(p) = &mut entry.parts else {
         return Ok(());
     };
-    let n = (p.config.count as usize).min(N);
+    let n = p.config.count as usize;
     if n == 0 {
         return Ok(());
     }
+    p.config.ensure_len();
+    p.runtime.ensure_len(n);
     let hover_count = p.config.hover_count();
-    let ids = p.config.ids;
-    let kinds = p.config.kind;
-    let points = p.config.mounts;
-    let axes = p.config.axes;
-    let ups = p.config.up;
-    let tuning = p.config.tuning;
-    let extra = p.config.extra;
-    let lift = p.config.lift;
-    let drag = p.config.drag;
-    let old_motion = p.runtime.motion;
-    let old_values = p.runtime.applied;
-    let values = p.config.controls;
-    let inputs = p.runtime.input_tick;
+    let ids = &p.config.ids;
+    let kinds = &p.config.kind;
+    let points = &p.config.mounts;
+    let axes = &p.config.axes;
+    let ups = &p.config.up;
+    let tuning = &p.config.tuning;
+    let extra = &p.config.extra;
+    let lift = &p.config.lift;
+    let drag = &p.config.drag;
+    let old_motion = &p.runtime.motion;
+    let old_values = &p.runtime.applied;
+    let values = &p.config.controls;
+    let inputs = &p.runtime.input_tick;
     let max_hold = p.config.hold;
     let mask = p.config.mask;
-    let enabled = p.config.active;
-    let detached = p.runtime.detached;
-    let provider = p.runtime.provider;
-    let stamp = p.runtime.stamp;
-    let heights = p.runtime.height;
-    let flows = p.runtime.flow;
+    let enabled: Vec<bool> = (0..n).map(|i| p.is_slot_active(i)).collect();
+    let detached = &p.runtime.detached;
+    let provider = &p.runtime.provider;
+    let stamp = &p.runtime.stamp;
+    let heights = &p.runtime.height;
+    let flows = &p.runtime.flow;
     let wind = Vec3::from_array(p.config.wind);
 
-    let mut out = FrameData::default();
+    let mut out = FrameData::for_count(n);
     let mut reactions: Vec<(String, Vec3, Vec3)> = Vec::new();
     let mut self_forces: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
 
     for i in 0..n {
         let ax_local = Vec3::from_array(axes[i]);
         if ids[i] == 0
-            || ids[..i].contains(&ids[i])
+            || !seen_ids.insert(ids[i])
             || !(part_kind::THRUSTER..=part_kind::HOVER).contains(&kinds[i])
             || sqrt_f32(ax_local.length_squared()) < 1e-5
         {
@@ -488,7 +523,7 @@ pub fn update(
 
     // Pass 1: Resolve propulsion and hover actuators before foils so propwash is order-independent.
     for i in 0..n {
-        if (enabled & (1 << i)) == 0 {
+        if !enabled[i] {
             out.limit[i] = if detached[i] > 0 {
                 part_limit::DETACHED
             } else {

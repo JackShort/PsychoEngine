@@ -1011,9 +1011,234 @@ mod render_tests {
         let report = coarse_inst.report();
         assert_eq!(report["detailAllocated"], true);
         assert_eq!(report["detailActive"], true);
+        assert_eq!(report["detailBricks"], 512);
+        assert_eq!(report["detailParticles"], 131_072);
+
+        // 4. Dynamic coarse GPU slot growth (> 2 visible coarse regions) & custom detail pool sizing!
+        let mut multi_cfg = FluidsConfig {
+            detail_bricks: Some(1024),
+            detail_particles: Some(262_144),
+            ..FluidsConfig::default()
+        };
+        for i in 1..=4u32 {
+            multi_cfg.regions.push(crate::schema::RegionConfig {
+                id: crate::schema::IdSpec::Num(i),
+                solver: crate::schema::SolverSpec::Code(SOLVER_SHALLOW),
+                size: [4.0, 2.0, 4.0],
+                resolution: [6, 1, 6],
+                center: [i as f32 * 6.0, 1.0, 0.0],
+                initial_volume: 4.0,
+                detail: if i == 1 {
+                    Some(crate::schema::DetailConfig::default())
+                } else {
+                    None
+                },
+                ..Default::default()
+            });
+        }
+        let mut multi_state =
+            FluidsState::from_project(&empty_project(), multi_cfg, 19).unwrap();
+        step_state(&mut multi_state, &empty_project(), 1);
+        assert_eq!(multi_state.gpu_flow.len(), 4);
+        coarse_inst.prepare(&gpu, Some(&multi_state), &frame);
+        let rep2 = coarse_inst.report();
+        assert_eq!(rep2["coarseSlots"], 4);
+        assert_eq!(rep2["detailBricks"], 1024);
+        assert_eq!(rep2["detailParticles"], 262_144);
+
         let err2 = wait(scope2.pop());
         assert!(err2.is_none(), "DetailGpu wgpu validation error: {err2:?}");
     }
+}
+
+#[test]
+fn lifted_caps_many_regions_large_grids_parcels_and_inputs() {
+    let proj = empty_project();
+
+    // 1. > 8 fluid regions (12 visible regions) pack all 12 coarse GPU slots and snapshot cleanly.
+    let mut multi_state = FluidsState::from_project(&proj, FluidsConfig::default(), 5).unwrap();
+    for i in 1..=12u32 {
+        let ack = run_cmd(
+            &mut multi_state,
+            &proj,
+            "create",
+            json!({
+                "region": i,
+                "solver": SOLVER_SHALLOW,
+                "size": [4.0, 2.0, 4.0],
+                "resolution": [4, 1, 4],
+                "center": [i as f32 * 8.0, 1.0, 0.0],
+                "initialVolume": 2.0
+            }),
+        );
+        assert_eq!(ack["accepted"], true, "region {i} rejected: {ack}");
+    }
+    assert_eq!(multi_state.regions.len(), 12);
+    assert_eq!(multi_state.gpu_flow.len(), 12);
+    assert_eq!(multi_state.gpu_slot_region_ids.len(), 12);
+    step_state(&mut multi_state, &proj, 2);
+    let snap = multi_state.snapshot();
+    let mut restored = FluidsState::from_project(&proj, FluidsConfig::default(), 0).unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.regions.len(), 12);
+    assert_eq!(restored.gpu_flow.len(), 12);
+    assert_eq!(restored.snapshot(), snap);
+
+    // 2. > 4096 cells (128x1x64 = 8192 shallow cells AND 20x20x20 = 8000 gas3d cells).
+    let mut grid_state = FluidsState::from_project(&proj, FluidsConfig::default(), 6).unwrap();
+    let val_big = run_query(
+        &grid_state,
+        &proj,
+        "validate",
+        json!({
+            "region": 1,
+            "solver": SOLVER_SHALLOW,
+            "size": [64.0, 2.0, 32.0],
+            "resolution": [128, 1, 64],
+            "maxSubsteps": 2
+        }),
+    );
+    assert_eq!(val_big["accepted"], true, "8192-cell shallow validate failed: {val_big}");
+    assert_eq!(val_big["cells"], 8192);
+
+    let create_shallow = run_cmd(
+        &mut grid_state,
+        &proj,
+        "create",
+        json!({
+            "region": 1,
+            "solver": SOLVER_SHALLOW,
+            "size": [64.0, 2.0, 32.0],
+            "resolution": [128, 1, 64],
+            "initialVolume": 64.0,
+            "maxSubsteps": 2
+        }),
+    );
+    assert_eq!(create_shallow["accepted"], true, "8192-cell shallow create failed: {create_shallow}");
+    assert_eq!(grid_state.regions[0].cells.len(), 8192);
+
+    let create_gas = run_cmd(
+        &mut grid_state,
+        &proj,
+        "create",
+        json!({
+            "region": 2,
+            "solver": SOLVER_GAS3D,
+            "size": [20.0, 20.0, 20.0],
+            "resolution": [20, 20, 20],
+            "initialConcentration": 0.4,
+            "initialHeat": 0.6,
+            "maxSubsteps": 2
+        }),
+    );
+    assert_eq!(create_gas["accepted"], true, "8000-cell gas3d create failed: {create_gas}");
+    assert_eq!(grid_state.regions[1].cells.len(), 8000);
+    step_state(&mut grid_state, &proj, 2);
+
+    // 3. > 2048 parcels (4096 FLIP3D parcels) validate, create, emit, and step cleanly.
+    let mut flip_state = FluidsState::from_project(&proj, FluidsConfig::default(), 7).unwrap();
+    let create_flip = run_cmd(
+        &mut flip_state,
+        &proj,
+        "create",
+        json!({
+            "region": 1,
+            "solver": SOLVER_FLIP3D,
+            "size": [6.0, 6.0, 6.0],
+            "resolution": [8, 8, 8],
+            "particles": 4096,
+            "maxSubsteps": 2
+        }),
+    );
+    assert_eq!(create_flip["accepted"], true, "4096-parcel FLIP3D failed: {create_flip}");
+    assert_eq!(flip_state.regions[0].parcels.len(), 4096);
+
+    // 4. > 16 sources (20 emitters + 4 drains), > 16 colliders (20), > 16 fields (20), > 16 watchers (20).
+    for id in 1..=20u32 {
+        let em = run_cmd(
+            &mut flip_state,
+            &proj,
+            "emitter",
+            json!({"region": 1, "id": id, "center": [0.0, 2.0, 0.0], "flowM3s": 0.05, "velocity": [0.5, 0.0, 0.0]}),
+        );
+        assert_eq!(em["accepted"], true, "emitter {id} rejected: {em}");
+        let col = run_cmd(
+            &mut flip_state,
+            &proj,
+            "collider",
+            json!({"region": 1, "id": id, "shape": 1, "center": [2.0, 0.0, 0.0], "half": [0.5, 0.5, 0.5]}),
+        );
+        assert_eq!(col["accepted"], true, "collider {id} rejected: {col}");
+        let fld = run_cmd(
+            &mut flip_state,
+            &proj,
+            "field",
+            json!({"region": 1, "id": id, "kind": 5, "center": [0.0, 0.0, 0.0], "half": [2.0, 2.0, 2.0], "vector": [0.1, 0.0, 0.0], "strength": 1.0}),
+        );
+        assert_eq!(fld["accepted"], true, "field {id} rejected: {fld}");
+        let wt = run_cmd(
+            &mut flip_state,
+            &proj,
+            "watch",
+            json!({"region": 1, "id": id, "center": [0.0, 0.0, 0.0], "half": [0.5, 0.5, 0.5], "enter": 0.5, "exit": 0.2}),
+        );
+        assert_eq!(wt["accepted"], true, "watcher {id} rejected: {wt}");
+    }
+    for id in 21..=24u32 {
+        let dr = run_cmd(
+            &mut flip_state,
+            &proj,
+            "drain",
+            json!({"region": 1, "id": id, "center": [0.0, -2.0, 0.0], "flowM3s": 0.01}),
+        );
+        assert_eq!(dr["accepted"], true, "drain {id} rejected: {dr}");
+    }
+    assert_eq!(flip_state.regions[0].sources.len(), 24);
+    assert_eq!(flip_state.regions[0].colliders.len(), 20);
+    assert_eq!(flip_state.regions[0].fields.len(), 20);
+    assert_eq!(flip_state.regions[0].sensors.len(), 20);
+    step_state(&mut flip_state, &proj, 3);
+    let vol = run_query(&flip_state, &proj, "volume", json!({"region": 1}));
+    assert!(vol["particles"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn configurable_detail_bricks_and_particles_preserve_defaults_and_scale() {
+    let proj = empty_project();
+
+    // Omitted detailBricks / detailParticles preserve exact defaults (512 / 131_072).
+    let default_cfg: FluidsConfig =
+        serde_json::from_str(include_str!("data/presets/burst.json")).unwrap();
+    let default_state = FluidsState::from_project(&proj, default_cfg, 11).unwrap();
+    assert_eq!(default_state.detail_bricks(), 512);
+    assert_eq!(default_state.detail_particles(), 131_072);
+    let default_info = run_query(&default_state, &proj, "detailInfo", json!({"region": default_state.regions[0].domain.id}));
+    assert_eq!(default_info["bricks"], 512);
+    assert_eq!(default_info["particles"], 131_072);
+
+    // Custom detailBricks / detailParticles scale the fitted pool and pack into spec row 79.
+    let mut custom_cfg: FluidsConfig =
+        serde_json::from_str(include_str!("data/presets/burst.json")).unwrap();
+    custom_cfg.detail_bricks = Some(1024);
+    custom_cfg.detail_particles = Some(262_144);
+    custom_cfg.validate().unwrap();
+
+    let custom_state = FluidsState::from_project(&proj, custom_cfg, 11).unwrap();
+    assert_eq!(custom_state.detail_bricks(), 1024);
+    assert_eq!(custom_state.detail_particles(), 262_144);
+    let custom_info = run_query(&custom_state, &proj, "detailInfo", json!({"region": custom_state.regions[0].domain.id}));
+    assert_eq!(custom_info["bricks"], 1024);
+    assert_eq!(custom_info["particles"], 262_144);
+
+    let spec_row_79 = custom_state.gpu_detail.as_ref().unwrap().spec[0][79];
+    assert_eq!(spec_row_79, [1024.0, 262_144.0, 1280.0, 64.0]);
+
+    let snap = custom_state.snapshot();
+    let mut restored = FluidsState::from_project(&proj, FluidsConfig::default(), 0).unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.detail_bricks(), 1024);
+    assert_eq!(restored.detail_particles(), 262_144);
+    assert_eq!(restored.snapshot(), snap);
 }
 
 /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so

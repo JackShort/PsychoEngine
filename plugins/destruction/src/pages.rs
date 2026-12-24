@@ -1,8 +1,7 @@
-//! Cursor over `HistoryComponent` ring + `ContactTailComponent` contiguous overflow appendix.
+//! Cursor over dynamically sized `HistoryComponent` ring + `ContactTailComponent` contiguous overflow appendix.
 
 use crate::events::{CONTACT, Event, event_id};
 use crate::schema::{ContactTailComponent, HistoryComponent};
-use crate::{H, T};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Store {
@@ -14,6 +13,7 @@ pub struct Cursor<'a> {
     target_id: &'a str,
     history: &'a HistoryComponent,
     tail: &'a ContactTailComponent,
+    pub cap: usize,
     pub seq: u32,
     pub lost: u32,
     pub regular: u32,
@@ -31,6 +31,7 @@ impl<'a> Cursor<'a> {
             target_id,
             history,
             tail,
+            cap: history.ring_cap(),
             seq: history.sequence,
             lost: history.lost,
             regular: history.regular,
@@ -41,16 +42,17 @@ impl<'a> Cursor<'a> {
 
     /// Visit only regular ring records in descending logical order.
     pub fn latest_regular(&self, offset: u32) -> Option<(u32, usize)> {
-        if offset >= self.regular.min(H as u32) {
+        let cap_u32 = self.cap as u32;
+        if offset >= self.regular.min(cap_u32) {
             return None;
         }
         let raw = self.seq.checked_sub(offset)?;
-        let seq = if raw <= self.end && self.seq.saturating_sub(self.end) < H as u32 {
+        let seq = if raw <= self.end && self.seq.saturating_sub(self.end) < cap_u32 {
             raw.saturating_sub(self.end.saturating_sub(self.begin))
         } else {
             raw
         };
-        (seq > self.lost).then(|| (seq, (self.regular - offset - 1) as usize % H))
+        (seq > self.lost).then(|| (seq, (self.regular - offset - 1) as usize % self.cap))
     }
 
     fn slot(&self, sequence: u32) -> Option<(Store, usize)> {
@@ -59,18 +61,19 @@ impl<'a> Cursor<'a> {
         }
         if sequence > self.begin && sequence <= self.end {
             let at = (sequence - self.begin - 1) as usize;
-            return (at < T).then_some((Store::Extra, at));
+            return (at < self.tail.part.len()).then_some((Store::Extra, at));
         }
-        let skip = if sequence <= self.begin && self.seq.saturating_sub(self.end) < H as u32 {
+        let cap_u32 = self.cap as u32;
+        let skip = if sequence <= self.begin && self.seq.saturating_sub(self.end) < cap_u32 {
             self.end.saturating_sub(self.begin)
         } else {
             0
         };
         let distance = self.seq.checked_sub(sequence)?.checked_sub(skip)?;
-        if distance >= self.regular.min(H as u32) {
+        if distance >= self.regular.min(cap_u32) {
             return None;
         }
-        let at = (self.regular - distance - 1) as usize % H;
+        let at = (self.regular - distance - 1) as usize % self.cap;
         Some((Store::Ring, at))
     }
 

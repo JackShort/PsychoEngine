@@ -8,8 +8,8 @@ use crate::math::{
 };
 use crate::schema::{
     AdaptationComponent, ContactIndexComponent, FollowerComponent, LibraryComponent,
-    MAX_LIBRARY_PAGES, MotionDetailsComponent, MotionPageComponent, MoverComponent,
-    PostureComponent, RigComponent, WarpComponent,
+    MAX_LIBRARY_PAGES, MAX_LIBRARY_POINTS, MAX_RIG_CHAINS, MotionDetailsComponent,
+    MotionPageComponent, MoverComponent, PostureComponent, RigComponent, WarpComponent,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,12 +17,31 @@ use world::Result;
 use world::arcade::Presentation;
 use world::physics::Physics;
 
-type Sample = [V4; 16];
+type Sample = Vec<V4>;
 type MoverState = [V4; 6];
 
-fn vel(s: &[V4], i: usize) -> V3 {
+#[inline]
+pub(crate) fn vel_block_offset(points: usize) -> usize {
+    if points <= 8 { 8 } else { points }
+}
+
+#[inline]
+pub(crate) fn sample_stride(points: usize) -> usize {
+    let base = vel_block_offset(points);
+    4 + base + base.div_ceil(2)
+}
+
+#[inline]
+fn history_len(points: usize) -> usize {
+    let base = vel_block_offset(points);
+    base + base.div_ceil(2)
+}
+
+fn vel(s: &[V4], i: usize, vel_base: usize) -> V3 {
     let k = (i % 2) * 2;
-    [s[8 + i / 2][k], s[i][3], s[8 + i / 2][k + 1]]
+    let vrow = s.get(vel_base + i / 2).copied().unwrap_or([0.0; 4]);
+    let vy = s.get(i).map_or(0.0, |v| v[3]);
+    [vrow[k], vy, vrow[k + 1]]
 }
 
 fn damped(dp: V3, dv: V3, u: f32, duration: f32) -> (V3, V3) {
@@ -91,7 +110,7 @@ impl Choice {
         }
         self.top[j] = c;
         if j == 0 {
-            self.data = *sample;
+            self.data = sample.clone();
         }
     }
 
@@ -102,8 +121,9 @@ impl Choice {
 
 fn support_pose(
     actor_id: &str,
+    points: usize,
     mover_source_tick: u32,
-    history: &mut [V4; 12],
+    history: &mut [V4],
     adaptations: &BTreeMap<String, AdaptationComponent>,
     postures: &BTreeMap<String, PostureComponent>,
     rigs: &BTreeMap<String, RigComponent>,
@@ -126,21 +146,23 @@ fn support_pose(
     let Some(rig) = posture.rig.as_deref().and_then(|r| rigs.get(r)) else {
         return;
     };
-    for i in 0..12 {
-        let point = ad.landmarks[i] as usize;
-        let Some(chain) = rig.chains.get(i) else {
+    let count = rig.chains.len().min(MAX_RIG_CHAINS);
+    for i in 0..count {
+        if i >= 32 || ad.owned & (1u32 << i) == 0 {
             continue;
-        };
+        }
+        let point = ad.landmarks.get(i).copied().unwrap_or(0) as usize;
+        let chain = rig.chains[i];
         let joint = chain[2] as usize;
         let target_w = posture.targets.get(i).map_or(0.0, |t| t[3]);
-        if ad.owned & (1 << i) != 0
-            && chain[3] == 1.0
+        if chain[3] == 1.0
             && target_w >= 0.999
-            && (1..=8).contains(&point)
+            && (1..=points).contains(&point)
             && let Some(pos) = posture.achieved.get(joint)
+            && let Some(old) = history.get_mut(point - 1)
         {
-            let position = sub(xyz(*pos), xyz(ad.shift[i]));
-            let old = &mut history[point - 1];
+            let shift_i = ad.shift.get(i).copied().unwrap_or([0.0; 4]);
+            let position = sub(xyz(*pos), xyz(shift_i));
             *old = row(position, old[3]);
         }
     }
@@ -152,7 +174,7 @@ fn validate_library(
 ) -> bool {
     let n = lib.count as usize;
     let pts = lib.points as usize;
-    if n == 0 || n > MAX_LIBRARY_PAGES || pts == 0 || pts > 8 {
+    if n == 0 || n > MAX_LIBRARY_PAGES || pts == 0 || pts > MAX_LIBRARY_POINTS {
         return false;
     }
     if lib.pages.len() < n
@@ -193,13 +215,12 @@ fn page_sample(
 ) -> Option<Sample> {
     let page_id = lib.pages.get(page_idx)?.as_deref()?;
     let page = pages.get(page_id)?;
-    let start = local * 16;
-    if start + 16 > page.samples.len() {
+    let stride = sample_stride(lib.points as usize);
+    let start = local * stride;
+    if start + stride > page.samples.len() {
         return None;
     }
-    let mut s = [[0.0; 4]; 16];
-    s.copy_from_slice(&page.samples[start..start + 16]);
-    Some(s)
+    Some(page.samples[start..start + stride].to_vec())
 }
 
 fn ongoing(lib: &LibraryComponent, prev: &MoverState) -> Option<(usize, usize)> {
@@ -246,14 +267,27 @@ fn search_library(
     let [style, action, hold, dist] = req[3];
     let must = hold as u32;
     let full = details.is_some();
-    let history: [V4; 12] = if let Some(d) = details {
-        let mut prior = d.history;
+    let vel_base = vel_block_offset(points);
+    let hist_len = history_len(points);
+    let history: Vec<V4> = if let Some(d) = details {
+        let mut prior = d.history.clone();
+        if prior.len() < hist_len {
+            prior.resize(hist_len, [0.0; 4]);
+        }
         if prev[0][0] > 0.0 && (req[0] != prev[4] || req[3] != prev[5]) {
-            support_pose(actor_id, mover.source_tick, &mut prior, adaptations, postures, rigs);
+            support_pose(
+                actor_id,
+                points,
+                mover.source_tick,
+                &mut prior,
+                adaptations,
+                postures,
+                rigs,
+            );
         }
         prior
     } else {
-        [[0.0; 4]; 12]
+        vec![[0.0; 4]; hist_len]
     };
 
     let incumbent = ongoing(lib, prev);
@@ -368,7 +402,7 @@ fn search_library(
                 || period < 0.04
                 || seconds > period + 0.001
                 || mask < 0.0
-                || mask > 4095.0
+                || mask > 16_777_215.0
             {
                 return false;
             }
@@ -405,7 +439,10 @@ fn search_library(
                 if full && (pose_w > 0.0 || derivative_w > 0.0) {
                     for i in 0..points {
                         landmark += len_sq(sub(xyz(s[i + 4]), xyz(history[i])));
-                        velocity += len_sq(sub(vel(&s[4..], i), vel(&history, i)));
+                        velocity += len_sq(sub(
+                            vel(&s[4..], i, vel_base),
+                            vel(&history, i, vel_base),
+                        ));
                     }
                     landmark *= norm[0] * pose_w / points as f32;
                     velocity *= norm[1] * derivative_w / points as f32;
@@ -473,9 +510,18 @@ fn inertialize(
     postures: &BTreeMap<String, PostureComponent>,
     rigs: &BTreeMap<String, RigComponent>,
 ) {
+    let vel_base = vel_block_offset(points);
+    let hist_len = history_len(points);
+    if det.history.len() < hist_len {
+        det.history.resize(hist_len, [0.0; 4]);
+    }
+    if det.offsets.len() < vel_base * 2 {
+        det.offsets.resize(vel_base * 2, [0.0; 4]);
+    }
     if changed && !initial {
         support_pose(
             actor_id,
+            points,
             mover_source_tick,
             &mut det.history,
             adaptations,
@@ -483,26 +529,26 @@ fn inertialize(
             rigs,
         );
     }
-    let mut pose = [[0.0; 4]; 8];
+    let mut pose = vec![[0.0; 4]; vel_base];
     let span = req[4][2].clamp(0.016, 2.0);
     let u = state[3][3] / world::HZ as f32 / span;
     for i in 0..points {
         let goal = xyz(sample[i + 4]);
-        let velocity = vel(&sample[4..], i);
+        let velocity = vel(&sample[4..], i, vel_base);
         if changed && !initial {
             det.offsets[i] = row(sub(xyz(det.history[i]), goal), 0.0);
-            det.offsets[i + 8] = row(sub(vel(&det.history, i), velocity), 0.0);
+            det.offsets[i + vel_base] = row(sub(vel(&det.history, i, vel_base), velocity), 0.0);
         }
         if req[4][3] > 0.0 || initial || req[4][2] <= 0.0 {
             det.offsets[i] = [0.0; 4];
-            det.offsets[i + 8] = [0.0; 4];
+            det.offsets[i + vel_base] = [0.0; 4];
         }
-        let (d, v) = damped(xyz(det.offsets[i]), xyz(det.offsets[i + 8]), u, span);
+        let (d, v) = damped(xyz(det.offsets[i]), xyz(det.offsets[i + vel_base]), u, span);
         let speed = add(velocity, v);
         pose[i] = row(add(goal, d), length(d));
         det.history[i] = row(xyz(pose[i]), speed[1]);
-        det.history[8 + i / 2][2 * (i % 2)] = speed[0];
-        det.history[8 + i / 2][2 * (i % 2) + 1] = speed[2];
+        det.history[vel_base + i / 2][2 * (i % 2)] = speed[0];
+        det.history[vel_base + i / 2][2 * (i % 2) + 1] = speed[2];
     }
     det.pose = pose;
 }

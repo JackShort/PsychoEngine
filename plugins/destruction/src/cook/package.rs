@@ -3,10 +3,8 @@ use geometry::{Proxy, add, cross, inverse, proxy, scale, sub, turn};
 use graph::Layout;
 use recipe::{Assembly, bit, multiple, names};
 
-fn padded(items: impl Iterator<Item = Value>, count: usize, empty: Value) -> Value {
-    let mut rows: Vec<_> = items.collect();
-    rows.resize(count, empty);
-    Value::Array(rows)
+fn collect_array(items: impl Iterator<Item = Value>) -> Value {
+    Value::Array(items.collect())
 }
 
 fn appearance(name: &str) -> (V, [f64; 4]) {
@@ -45,10 +43,7 @@ fn debris(a: &Assembly, revision: u32) -> Result<Value> {
         finish.push(json!(f));
         counts.push(json!(count));
     }
-    styles.resize(16, json!([0, 0, 0, 0]));
-    finish.resize(16, json!([0, 0, 0, 0]));
-    counts.resize(16, json!(0));
-    let materials = padded(kinds.iter().map(|k| json!(tag(&json!(k)))), 16, json!(0));
+    let materials = collect_array(kinds.iter().map(|k| json!(tag(&json!(k)))));
     let mut values = json!({"revision":revision,"materials":materials,"styles":styles,"finish":finish,
             "counts":counts,"capacity":a.capacity});
     presentation::apply(effects, &mut values)?;
@@ -62,8 +57,17 @@ fn holder(a: &Assembly, i: usize) -> Value {
         json!(format!("{}.pin{i}", a.name))
     }
 }
-fn body(a: &Assembly, m: u32) -> String {
-    format!("{}.piece{m:x}", a.name)
+fn body(a: &Assembly, m: &BitSet) -> String {
+    if m.words().len() <= 1 {
+        format!("{}.piece{:x}", a.name, m.low_u32())
+    } else {
+        let mut hasher = Sha256::new();
+        for &w in m.words() {
+            hasher.update(w.to_le_bytes());
+        }
+        let hex = format!("{:x}", hasher.finalize());
+        format!("{}.piece_{}", a.name, &hex[..12])
+    }
 }
 
 pub fn recipe(a: &Assembly, doc: &Value) -> Value {
@@ -102,12 +106,10 @@ pub fn recipe(a: &Assembly, doc: &Value) -> Value {
     }
     recipe
 }
-fn visual(a: &Assembly, m: u32, p: &Proxy) -> Value {
+fn visual(a: &Assembly, m: &BitSet, p: &Proxy) -> Value {
     let mut parts = vec![];
-    for (i, piece) in a.parts.iter().enumerate() {
-        if m & bit(i) == 0 {
-            continue;
-        }
+    for i in m.iter() {
+        let piece = &a.parts[i];
         let orientation = inverse(p.q);
         let relative = turn(orientation, sub(piece.centre, p.pivot));
         let edge = piece.size.into_iter().fold(0.5f64, f64::min) * 0.018;
@@ -130,11 +132,11 @@ impl Bodies {
     fn new(a: &Assembly, l: &Layout) -> Self {
         let owners = (0..a.parts.len())
             .map(|i| {
-                if l.static_mask & bit(i) != 0 {
+                if l.static_mask.has(i) {
                     holder(a, i)
                 } else {
-                    let set = l.loose.iter().find(|m| **m & bit(i) != 0).unwrap();
-                    json!(body(a, *set))
+                    let set = l.loose.iter().find(|m| m.has(i)).unwrap();
+                    json!(body(a, set))
                 }
             })
             .collect();
@@ -152,7 +154,7 @@ impl Bodies {
         &mut self,
         a: &Assembly,
         name: &str,
-        m: u32,
+        m: &BitSet,
         origin: V,
         dynamic: bool,
         plan: Option<&hull::Plan>,
@@ -176,7 +178,7 @@ impl Bodies {
         };
         let at = add(a.rest, p.pivot);
         let active = self.owners.iter().any(|v| v == name);
-        let material = &a.parts[m.trailing_zeros() as usize].physics;
+        let material = &a.parts[m.first().unwrap()].physics;
         let mut config = json!({"kind":if dynamic{"dynamic"}else{"kinematic"},
               "shape":{"type":"box","halfExtents":p.half},"layer":16,"mask":u32::MAX,
               "friction":material["friction"],"restitution":material["restitution"],"enabled":active});
@@ -228,7 +230,7 @@ impl Bodies {
                     .push(json!({"code":"proxy.reduced","body":name,"coverage":coverage}));
             }
         }
-        self.parts += m.count_ones() as usize;
+        self.parts += m.count() as usize;
         if p.excess > 0.1 {
             self.warnings
                 .push(json!({"code":"proxy.excess","body":name,"excessRatio":p.excess}));
@@ -253,18 +255,18 @@ pub fn compile_with_plan(
     source: &str,
     plan: Option<&hull::Plan>,
 ) -> Result<Outcome> {
-    let intact = proxy(&a.parts, multiple(a.parts.len()), false)?;
+    let intact = proxy(&a.parts, &multiple(a.parts.len()), false)?;
     let revision = u32::from_str_radix(&source[..8], 16).unwrap().max(1);
     let mut b = Bodies::new(a, l);
     let n = a.parts.len();
     let hold = (0..n).map(|i| holder(a, i)).collect::<Vec<_>>();
     for (i, v) in hold.iter().enumerate() {
         if let Some(k) = v.as_str() {
-            b.insert(a, k, bit(i), intact.centre, false, plan)?;
+            b.insert(a, k, &bit(i), intact.centre, false, plan)?;
         }
     }
     for m in &l.slots {
-        b.insert(a, &body(a, *m), *m, intact.centre, true, plan)?;
+        b.insert(a, &body(a, m), m, intact.centre, true, plan)?;
     }
     if !l.complete {
         b.warnings
@@ -291,46 +293,44 @@ pub fn compile_with_plan(
     });
     let mut collection = json!({
        "count":n,"bonds":a.joins.len(),"revision":revision,"free":a.free,
-       "part":padded(a.parts.iter().map(|p|json!(p.key)),N,json!(0)),
-       "local":padded(centres.map(|v|json!(v)),N,json!(ZERO)),
-       "radius":padded(a.parts.iter().map(|p|json!(scale(p.size,0.5))),N,json!(ZERO)),
-       "material":padded(a.parts.iter().map(|p|json!(tag(&json!(p.profile)))),N,json!(0)),
-       "hold":padded(hold.iter().cloned(),N,Value::Null),
+       "part":collect_array(a.parts.iter().map(|p|json!(p.key))),
+       "local":collect_array(centres.map(|v|json!(v))),
+       "radius":collect_array(a.parts.iter().map(|p|json!(scale(p.size,0.5)))),
+       "material":collect_array(a.parts.iter().map(|p|json!(tag(&json!(p.profile))))),
+       "hold":Value::Array(hold.clone()),
        "rest":a.rest,"rotation":UNIT,"support":a.support,"original":a.pins,
        "active":a.active,"rate":a.rate,"impulseScale":a.impulse,
        "impactRadius":a.radius,"impactFloor":a.floor,"layer":16,"mask":u32::MAX
     });
     if plan.is_some() && !a.free {
-        let field = |label: &str, empty: Value| {
-            padded(
+        let field = |label: &str| {
+            collect_array(
                 hold.iter()
                     .map(|key| b.declared[key.as_str().unwrap()][label].clone()),
-                N,
-                empty,
             )
         };
         collection["holderFrames"] = json!(true);
-        collection["holderPivot"] = field("pivot", json!(ZERO));
-        collection["holderRotation"] = field("rotation", json!(UNIT));
+        collection["holderPivot"] = field("pivot");
+        collection["holderRotation"] = field("rotation");
     }
-    let thresholds = padded(a.joins.iter().map(|j| json!(j.strength)), B, json!(0));
+    let thresholds = collect_array(a.joins.iter().map(|j| json!(j.strength)));
     let links = json!({
-       "id":padded(a.joins.iter().map(|j|json!(j.key)),B,json!(0)),
-       "edge":padded(a.joins.iter().map(|j|json!(j.edge)),B,json!(0)),
-       "centre":padded(a.joins.iter().map(|j|json!(j.centre)),B,json!(ZERO)),
-       "material":padded(a.joins.iter().map(|j|json!(tag(&json!(j.material)))),B,json!(0)),
+       "id":collect_array(a.joins.iter().map(|j|json!(j.key))),
+       "edge":collect_array(a.joins.iter().map(|j|json!(j.edge))),
+       "centre":collect_array(a.joins.iter().map(|j|json!(j.centre))),
+       "material":collect_array(a.joins.iter().map(|j|json!(tag(&json!(j.material))))),
        "threshold":thresholds,"original":thresholds,
-       "retention":padded(a.joins.iter().map(|j|json!(j.retention)),B,json!(0)),
-       "brittle":padded(a.joins.iter().map(|j|json!(j.brittle)),B,json!(0))
+       "retention":collect_array(a.joins.iter().map(|j|json!(j.retention))),
+       "brittle":collect_array(a.joins.iter().map(|j|json!(j.brittle)))
     });
     let dispatch = json!({
-       "now":padded(b.owners.iter().cloned(),N,Value::Null),
+       "now":Value::Array(b.owners.clone()),
        "supported":l.static_mask,"pins":a.pins,"goalPins":a.pins,
        "poolSize":l.slots.len(),"load":l.loose.len(),
-       "members":padded(l.slots.iter().map(|m|json!(m)),P,json!(0)),
-       "bodies":padded(l.slots.iter().map(|m|json!(body(a,*m))),P,Value::Null),
-       "centre":padded(l.slots.iter().map(|m|b.declared[body(a,*m)]["pivot"].clone()),P,json!(ZERO)),
-       "orientation":padded(l.slots.iter().map(|m|b.declared[body(a,*m)]["rotation"].clone()),P,json!(UNIT))
+       "members":collect_array(l.slots.iter().map(|m|json!(m))),
+       "bodies":collect_array(l.slots.iter().map(|m|json!(body(a,m)))),
+       "centre":collect_array(l.slots.iter().map(|m|b.declared[body(a,m)]["pivot"].clone())),
+       "orientation":collect_array(l.slots.iter().map(|m|b.declared[body(a,m)]["rotation"].clone()))
     });
     let mut controller = json!({"target":a.name,"revision":revision,"rest":a.rest,"rotation":UNIT,
         "support":a.support,"bodies":b.declared,"groups":a.groups,"n":n,"bonds":bonds});
@@ -407,8 +407,8 @@ fn fragment_policy(a: &Assembly) -> Result<Option<Value>> {
         return Ok(None);
     }
     Ok(Some(json!({"length":rules.len(),
-       "keys":padded(rules.keys().map(|x|json!(x)),N+B,json!(0)),
-       "styles":padded(rules.values().map(|(style,_)|json!(style)),N+B,json!(0)),
-       "counts":padded(rules.values().map(|(_,n)|json!(n)),N+B,json!(0))
+       "keys":collect_array(rules.keys().map(|x|json!(x))),
+       "styles":collect_array(rules.values().map(|(style,_)|json!(style))),
+       "counts":collect_array(rules.values().map(|(_,n)|json!(n)))
     })))
 }

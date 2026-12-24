@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use world::budgets::{SAFE_MAX_COUNT, SAFE_MAX_U32};
 use world::plugin::shift_place;
 use world::{Entity, Issue, Project, Result, valid_id};
 
@@ -285,20 +286,26 @@ fn default_max_garments() -> usize {
 fn default_work_budget() -> u32 {
     DEFAULT_WORK_BUDGET
 }
+fn default_vertex_budget() -> u32 {
+    DEFAULT_VERTEX_BUDGET
+}
+fn default_scene_cast_budget() -> u32 {
+    DEFAULT_SCENE_CAST_BUDGET
+}
 fn default_identity_quat() -> [f32; 4] {
     [0.0, 0.0, 0.0, 1.0]
 }
 
 /// Project-level configuration stored under `game.pluginConfigs["cloth"]`.
 ///
-/// Lifts legacy Wasm fixed garment/panel caps (`MAX = 2`, `LIVE = 4`, `CAPACITY = 240`)
-/// to dynamic `Vec` storage bounded by configurable budgets.
+/// Unconstrained by default (overflow-safe ceilings matching UE5 Chaos Cloth)
+/// with sensible defaults and configurable budgets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClothConfig {
-    /// Default XPBD solver substeps per 60 Hz tick (1..=8).
+    /// Default XPBD solver substeps per 60 Hz tick (default 2, up to 64).
     pub substeps: u32,
-    /// Default XPBD constraint iterations per substep (1..=12).
+    /// Default XPBD constraint iterations per substep (default 2, up to 64).
     pub iterations: u32,
     /// Global cloth stiffness multiplier (`> 1.0` stiffer, `< 1.0` stretchier).
     pub stiffness: f32,
@@ -308,14 +315,20 @@ pub struct ClothConfig {
     pub wind: [f32; 3],
     /// Coupling scale applied to `AtmosphereField` / weather wind (0..=4).
     pub wind_coupling: f32,
-    /// Dynamic cap on procedural 7x8 split-leaf panels (default 64, lifting old cap of 2).
+    /// Dynamic cap on procedural 7x8 split-leaf panels (default 64, unconstrained up to `SAFE_MAX_COUNT`).
     pub max_panels: usize,
-    /// Dynamic cap on indexed triangle-mesh cloth sheets (default 32, lifting old cap of 4).
+    /// Dynamic cap on indexed triangle-mesh cloth sheets (default 32, unconstrained up to `SAFE_MAX_COUNT`).
     pub max_sheets: usize,
-    /// Dynamic cap on cosmetic wardrobe garments (default 512, lifting old cap of 240).
+    /// Dynamic cap on cosmetic wardrobe garments (default 512, unconstrained up to `SAFE_MAX_COUNT`).
     pub max_garments: usize,
-    /// Aggregate per-tick indexed cloth solver work budget.
+    /// Aggregate per-tick indexed cloth solver work budget (default 32,000,000, up to `SAFE_MAX_U32`).
     pub work_budget: u32,
+    /// Aggregate per-tick active cloth vertex budget (default 4,096, scales automatically with configured sheets/panels, up to `SAFE_MAX_U32`).
+    #[serde(default = "default_vertex_budget")]
+    pub vertex_budget: u32,
+    /// Aggregate per-tick scene raycast/overlap budget for `sceneContact` sheets (default 1,024, up to `SAFE_MAX_U32`).
+    #[serde(default = "default_scene_cast_budget")]
+    pub scene_cast_budget: u32,
     /// Analytical sphere and capsule colliders shared with cloth simulation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub colliders: Vec<ClothColliderConfig>,
@@ -340,6 +353,8 @@ impl Default for ClothConfig {
             max_sheets: default_max_sheets(),
             max_garments: default_max_garments(),
             work_budget: default_work_budget(),
+            vertex_budget: default_vertex_budget(),
+            scene_cast_budget: default_scene_cast_budget(),
             colliders: Vec::new(),
             panels: Vec::new(),
             garments: Vec::new(),
@@ -491,11 +506,11 @@ impl ClothConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !(1..=8).contains(&self.substeps) {
-            return Err("cloth.substeps must be within [1, 8]".into());
+        if !(1..=64).contains(&self.substeps) {
+            return Err("cloth.substeps must be within [1, 64]".into());
         }
-        if !(1..=12).contains(&self.iterations) {
-            return Err("cloth.iterations must be within [1, 12]".into());
+        if !(1..=64).contains(&self.iterations) {
+            return Err("cloth.iterations must be within [1, 64]".into());
         }
         if !self.stiffness.is_finite() || !(0.01..=100.0).contains(&self.stiffness) {
             return Err("cloth.stiffness must be within [0.01, 100]".into());
@@ -509,17 +524,25 @@ impl ClothConfig {
         if !self.wind_coupling.is_finite() || !(0.0..=4.0).contains(&self.wind_coupling) {
             return Err("cloth.windCoupling must be within [0, 4]".into());
         }
-        if !(1..=512).contains(&self.max_panels) {
-            return Err("cloth.maxPanels must be within [1, 512]".into());
+        if !(1..=SAFE_MAX_COUNT).contains(&self.max_panels) {
+            return Err(format!("cloth.maxPanels must be within [1, {SAFE_MAX_COUNT}]"));
         }
-        if !(1..=256).contains(&self.max_sheets) {
-            return Err("cloth.maxSheets must be within [1, 256]".into());
+        if !(1..=SAFE_MAX_COUNT).contains(&self.max_sheets) {
+            return Err(format!("cloth.maxSheets must be within [1, {SAFE_MAX_COUNT}]"));
         }
-        if !(1..=4096).contains(&self.max_garments) {
-            return Err("cloth.maxGarments must be within [1, 4096]".into());
+        if !(1..=SAFE_MAX_COUNT).contains(&self.max_garments) {
+            return Err(format!("cloth.maxGarments must be within [1, {SAFE_MAX_COUNT}]"));
         }
-        if !(100_000..=500_000_000).contains(&self.work_budget) {
-            return Err("cloth.workBudget must be within [100000, 500000000]".into());
+        if !(1..=SAFE_MAX_U32).contains(&self.work_budget) {
+            return Err(format!("cloth.workBudget must be within [1, {SAFE_MAX_U32}]"));
+        }
+        if !(1..=SAFE_MAX_U32).contains(&self.vertex_budget) {
+            return Err(format!("cloth.vertexBudget must be within [1, {SAFE_MAX_U32}]"));
+        }
+        if !(1..=SAFE_MAX_U32).contains(&self.scene_cast_budget) {
+            return Err(format!(
+                "cloth.sceneCastBudget must be within [1, {SAFE_MAX_U32}]"
+            ));
         }
 
         let mut collider_ids = BTreeSet::new();
@@ -1185,13 +1208,13 @@ pub struct SurfaceComponent {
     pub version: u32,
     pub topology: u32,
     pub binding: u32,
-    #[pe(min = 3, max = 96)]
+    #[pe(min = 3)]
     pub vertices: u32,
-    #[pe(min = 1, max = 160)]
+    #[pe(min = 1)]
     pub triangles: u32,
-    #[pe(min = 0, max = 256)]
+    #[pe(min = 0)]
     pub edges: u32,
-    #[pe(min = 0, max = 224)]
+    #[pe(min = 0)]
     pub bends: u32,
     pub rest: Vec<[f32; 3]>,
     pub uv: Vec<[f32; 2]>,
@@ -1203,16 +1226,16 @@ pub struct SurfaceComponent {
     pub active: bool,
     #[serde(default = "def_true")]
     pub authority: bool,
-    #[pe(min = 1, max = 4)]
+    #[pe(min = 1, max = 64)]
     #[serde(default = "default_substeps")]
     pub substeps: u32,
-    #[pe(min = 1, max = 6)]
+    #[pe(min = 1, max = 64)]
     #[serde(default = "default_iterations")]
     pub iterations: u32,
     pub self_contact: bool,
     pub continuous: bool,
     pub scene_contact: bool,
-    #[pe(min = 1, max = 256)]
+    #[pe(min = 1)]
     #[serde(default = "def_contact_budget")]
     pub contact_budget: u32,
     #[serde(default = "def_collision_group")]
@@ -1294,7 +1317,7 @@ pub struct TextileComponent {
 )]
 #[serde(default, rename_all = "camelCase")]
 pub struct AnchorsComponent {
-    #[pe(min = 0, max = 16)]
+    #[pe(min = 0)]
     pub count: u32,
     pub ids: Vec<u32>,
     pub targets: Vec<Option<String>>,
@@ -1320,7 +1343,7 @@ pub struct AnchorsComponent {
 )]
 #[serde(default, rename_all = "camelCase")]
 pub struct StitchesComponent {
-    #[pe(min = 0, max = 64)]
+    #[pe(min = 0)]
     pub count: u32,
     pub seam: Vec<u32>,
     pub segment: Vec<u32>,
@@ -1338,14 +1361,18 @@ pub struct StitchesComponent {
 )]
 #[serde(default, rename_all = "camelCase")]
 pub struct RenderComponent {
-    #[pe(min = 0, max = 512)]
+    #[pe(min = 0)]
     pub vertices: u32,
-    #[pe(min = 0, max = 768)]
+    #[pe(min = 0)]
     pub triangles: u32,
     pub uv: Vec<[f32; 2]>,
     pub map_a: Vec<[f32; 4]>,
     pub map_b: Vec<[f32; 4]>,
     pub faces: Vec<u32>,
+    /// Optional unpacked 32-bit triangle vertex indices (`3 * triangles`) used when
+    /// `vertices > 1024` (exceeding 10-bit packed `faces`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indices: Vec<u32>,
 }
 
 /// Render-vertex remap slot projecting cloth onto a bound visual mesh (`cloth.Scatter`).
@@ -1357,7 +1384,7 @@ pub struct RenderComponent {
 #[serde(default, rename_all = "camelCase")]
 pub struct ScatterComponent {
     pub slot: u32,
-    #[pe(min = 0, max = 512)]
+    #[pe(min = 0)]
     pub count: u32,
     pub map: Vec<u32>,
 }
@@ -1384,7 +1411,7 @@ pub struct PlaybackComponent {
     pub pinned: Vec<bool>,
     pub events: u32,
     pub discontinuity: bool,
-    pub opened: [u32; 2],
+    pub opened: Vec<u32>,
 }
 
 /// Independent cosmetic GPU-draped garment anchored on an entity or rig joint (`cloth.Garment`).

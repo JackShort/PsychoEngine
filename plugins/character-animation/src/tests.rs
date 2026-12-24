@@ -838,9 +838,7 @@ fn physical_puppet_ragdoll_cone_projection_and_recovery() {
         [0.0; 3],
         vec![("Rig", serde_json::to_value(&rig).unwrap())],
     ));
-    let mut bodies: [Option<String>; 16] = std::array::from_fn(|_| None);
-    bodies[0] = Some("pelvisBody".into());
-    bodies[1] = Some("spineBody".into());
+    let bodies = vec![Some("pelvisBody".into()), Some("spineBody".into())];
     let puppet = PuppetComponent {
         count: 2,
         root: 0,
@@ -956,12 +954,12 @@ fn ensemble_choreography_and_dialogue_voice_and_bindings() {
         count: 2,
         duration: 20,
         speed: 1.0,
-        people: [Some("alice".into()), Some("bob".into()), None, None],
-        anchors: [Some("alice".into()), Some("alice".into()), None, None],
-        offsets: [[0.0; 4], [0.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0; 4]],
-        clips: [101, 102, 0, 0],
-        seconds: [1.0, 1.0, 0.0, 0.0],
-        windows: [[0.0, 20.0, 2.0, 2.0], [0.0, 20.0, 2.0, 2.0], [0.0; 4], [0.0; 4]],
+        people: vec![Some("alice".into()), Some("bob".into())],
+        anchors: vec![Some("alice".into()), Some("alice".into())],
+        offsets: vec![[0.0; 4], [0.0, 0.0, 1.0, 0.0]],
+        clips: vec![101, 102],
+        seconds: vec![1.0, 1.0],
+        windows: vec![[0.0, 20.0, 2.0, 2.0], [0.0, 20.0, 2.0, 2.0]],
         limits: [5.0, 3.14, 0.0, 0.0],
         ..EnsembleComponent::default()
     };
@@ -1063,7 +1061,7 @@ fn ensemble_choreography_and_dialogue_voice_and_bindings() {
                     source: Some("alice".into()),
                     role: true,
                     mask: 1,
-                    nodes: [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    nodes: vec![7],
                     ..AttachmentsComponent::default()
                 })
                 .unwrap(),
@@ -1218,12 +1216,12 @@ fn poses_in_a_moving_frame(planned: bool) {
         count: 2,
         duration: 120,
         speed: 1.0,
-        people: [Some("alice".into()), Some("bob".into()), None, None],
-        anchors: [Some("alice".into()), Some("alice".into()), None, None],
-        offsets: [[0.0; 4], [0.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0; 4]],
-        clips: [101, 102, 0, 0],
-        seconds: [1.0, 1.0, 0.0, 0.0],
-        windows: [[0.0, 120.0, 2.0, 2.0], [0.0, 120.0, 2.0, 2.0], [0.0; 4], [0.0; 4]],
+        people: vec![Some("alice".into()), Some("bob".into())],
+        anchors: vec![Some("alice".into()), Some("alice".into())],
+        offsets: vec![[0.0; 4], [0.0, 0.0, 1.0, 0.0]],
+        clips: vec![101, 102],
+        seconds: vec![1.0, 1.0],
+        windows: vec![[0.0, 120.0, 2.0, 2.0], [0.0, 120.0, 2.0, 2.0]],
         limits: [5.0, 3.14, 0.0, 0.0],
         ..EnsembleComponent::default()
     };
@@ -1239,12 +1237,10 @@ fn poses_in_a_moving_frame(planned: bool) {
         ..PoseInputComponent::default()
     };
     add("alice", [8.0, 0.0, 0.0], vec![("Role", role.clone()), ("Posture", posture(0)), ("PoseInput", json!(input))]);
-    let attached = AttachmentsComponent { source: Some("alice".into()), role: true, mask: 1, nodes: [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ..AttachmentsComponent::default() };
+    let attached = AttachmentsComponent { source: Some("alice".into()), role: true, mask: 1, nodes: vec![7], ..AttachmentsComponent::default() };
     add("bob", [8.0, 0.0, 1.0], vec![("Role", role), ("Attachments", json!(attached))]);
 
-    let mut bodies: [Option<String>; 16] = std::array::from_fn(|_| None);
-    bodies[0] = Some("pelvis".into());
-    bodies[1] = Some("chest".into());
+    let bodies = vec![Some("pelvis".into()), Some("chest".into())];
     let puppet = PuppetComponent { count: 2, bodies, clearance: [0.25, 0.4, 0.9], recovery_clips: [11, 12], ..PuppetComponent::default() };
     add("ragdoll", [12.0, 0.0, 0.0], vec![("Posture", posture(0)), ("Puppet", json!(puppet))]);
     let drive = |joint: u32, relative_to: Option<String>| json!(DriveComponent { puppet: Some("ragdoll".into()), relative_to, joint, ..DriveComponent::default() });
@@ -1377,6 +1373,326 @@ fn binary_snapshot_restore_bit_exact_replay_and_carry() {
     assert!(next_state.legacy_tracks.contains_key("runner"));
     assert!(next_state.body_room.actors.contains_key("runner"));
     assert!(next_state.joint_world_matrix("runner", 7).is_some());
+}
+
+// ============================================================================
+// 8b. Lifted Caps Verification (120-joint rig, 16-actor ensemble, 32-body puppet)
+// ============================================================================
+
+#[test]
+fn lifted_caps_120_joint_rig_validates_solves_and_snapshots() {
+    let mut proj = base_project(true);
+    let n = 120usize;
+    let mut bind = vec![[0.0f32; 4]; n];
+    bind[0] = [0.0, 0.9, 0.0, 0.0];
+    bind[1] = [0.0, 1.1, 0.0, 1.0];
+    for j in 2..90 {
+        bind[j] = [0.0, 1.1 + (j - 1) as f32 * 0.01, 0.0, j as f32];
+    }
+    // 2-link arm chain on joints 90 -> 91 -> 92 (all > 64) + finger digit on joint 93.
+    bind[90] = [0.2, 1.4, 0.0, 2.0];
+    bind[91] = [0.5, 1.4, 0.0, 91.0];
+    bind[92] = [0.8, 1.4, 0.0, 92.0];
+    bind[93] = [0.9, 1.4, 0.0, 93.0];
+    // Secondary spring chain ending at joint 119.
+    bind[94] = [-0.2, 1.4, 0.0, 2.0];
+    for j in 95..n {
+        bind[j] = [-0.2, 1.4 - (j - 94) as f32 * 0.02, 0.0, j as f32];
+    }
+    let rig = RigComponent {
+        version: 1,
+        joints: n as u32,
+        count: 1,
+        spine: 1,
+        bind,
+        frame: vec![[0.0, 0.0, 0.0, 1.0]; n],
+        limits: vec![[0.0, 0.0, -1.0, 0.62]; n],
+        axis: vec![[1.0, 0.0, 0.0, 0.025]; n],
+        chains: vec![[90.0, 91.0, 92.0, 2.0]],
+        poles: vec![[0.0, 0.0, -1.0, 0.0]],
+        tips: vec![[0.05, 0.0, 0.0, 0.01]],
+        digits: vec![[94.0, 0.0, 0.0, 1.2]],
+        springs: vec![[120.0, 80.0, 8.0, 0.3]],
+        colliders: vec![[2.0, 0.12, 0.0, 0.0]],
+        mirror: (0..n as u32).collect(),
+        control: [0.18, 0.31, 0.2, 0.84],
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "metaRig",
+        [0.0; 3],
+        vec![("Rig", serde_json::to_value(&rig).unwrap())],
+    ));
+    proj.scene.entities.push(entity_with_plugin_data(
+        "metahuman",
+        [0.0; 3],
+        vec![(
+            "Posture",
+            serde_json::to_value(PostureComponent {
+                rig: Some("metaRig".into()),
+                ..PostureComponent::default()
+            })
+            .unwrap(),
+        )],
+    ));
+
+    assert!(
+        AnimationPlugin.validate_project(&proj).is_empty(),
+        "120-joint rig should validate cleanly"
+    );
+
+    let mut h = SimHarness::new(&proj);
+    let reach = h.command(
+        "reach",
+        json!({
+            "actor": "metahuman",
+            "id": 1,
+            "slot": 0,
+            "space": 1,
+            "point": [0.65, 1.55, 0.25],
+            "weight": 1.0,
+            "fadeTicks": 2
+        }),
+    );
+    assert_eq!(reach["accepted"], true);
+    let grip = h.command(
+        "grip",
+        json!({"actor": "metahuman", "id": 1, "fingers": [0.8, 0.7, 0.6, 0.5], "thumb": 0.9}),
+    );
+    assert_eq!(grip["accepted"], true);
+
+    for _ in 0..4 {
+        h.step_one();
+    }
+    let j92 = h.query("joint", json!({"actor": "metahuman", "index": 92}));
+    assert_eq!(j92["found"], true);
+    let j119 = h.query("joint", json!({"actor": "metahuman", "index": 119}));
+    assert_eq!(j119["found"], true);
+    assert!(
+        AnimationPlugin
+            .pose_provider(h.state.as_ref())
+            .unwrap()
+            .joint_world_matrix("metahuman", 119)
+            .is_some()
+    );
+
+    let snap = h.state.snapshot();
+    let mut restored = AnimationState::default();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+}
+
+#[test]
+fn lifted_caps_16_participant_ensemble_validates_and_steps() {
+    let mut proj = base_project(true);
+    let count = 16usize;
+    let mut people = Vec::with_capacity(count);
+    let mut anchors = Vec::with_capacity(count);
+    let mut offsets = Vec::with_capacity(count);
+    let mut clips = Vec::with_capacity(count);
+    let mut seconds = Vec::with_capacity(count);
+    let mut windows = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = format!("dancer_{i}");
+        people.push(Some(name.clone()));
+        anchors.push(Some("dancer_0".to_string()));
+        offsets.push([i as f32 * 0.5, 0.0, 0.0, 0.0]);
+        clips.push(100 + i as u32);
+        seconds.push(1.0);
+        windows.push([0.0, 60.0, 2.0, 2.0]);
+        proj.scene.entities.push(entity_with_plugin_data(
+            &name,
+            [i as f32 * 0.5, 0.0, 0.0],
+            vec![(
+                "Role",
+                serde_json::to_value(RoleComponent {
+                    group: Some("troupe".into()),
+                    ..RoleComponent::default()
+                })
+                .unwrap(),
+            )],
+        ));
+    }
+    // 40 markers (> old 24 cap and > 32 bitmask width) targeting all 16 participants (mask = 65535).
+    let mut markers = Vec::with_capacity(40);
+    for j in 0..40usize {
+        let at = if j < 2 {
+            1.0
+        } else if j == 35 {
+            2.0
+        } else {
+            10.0 + j as f32
+        };
+        markers.push([at, (j + 1) as f32, 65535.0, 0.0]);
+    }
+    let ens = EnsembleComponent {
+        count: count as u32,
+        duration: 60,
+        speed: 1.0,
+        people,
+        anchors,
+        offsets,
+        clips,
+        seconds,
+        windows,
+        markers,
+        limits: [16.0, 3.14, 0.0, 0.0],
+        ..EnsembleComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "troupe",
+        [0.0; 3],
+        vec![("Ensemble", serde_json::to_value(&ens).unwrap())],
+    ));
+
+    assert!(
+        AnimationPlugin.validate_project(&proj).is_empty(),
+        "16-participant ensemble with 40 markers should validate cleanly"
+    );
+
+    let mut h = SimHarness::new(&proj);
+    let entered = h.command("enter", json!({"group": "troupe", "occurrence": 1}));
+    assert_eq!(entered["accepted"], true);
+
+    for _ in 0..5 {
+        h.step_one();
+    }
+    let ph = h.query("phase", json!({"group": "troupe"}));
+    assert_eq!(ph["playing"], true);
+    // Markers 0, 1 (at=1.0) and marker 35 (at=2.0, bit >= 32) each fired once for all 16 actors = 48.
+    assert_eq!(ph["events"], 48);
+    assert_eq!(ph["participants"].as_array().unwrap().len(), 16);
+    assert_eq!(ph["locks"].as_array().unwrap().len(), 16);
+
+    let snap = h.state.snapshot();
+    let mut restored = AnimationState::default();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+}
+
+#[test]
+fn lifted_caps_32_body_puppet_validates_and_steps() {
+    let mut proj = base_project(true);
+    let n = 32usize;
+    let mut bind = vec![[0.0f32; 4]; n];
+    for j in 0..n {
+        bind[j] = [0.0, 0.5 + j as f32 * 0.05, 0.0, j as f32];
+    }
+    let rig = RigComponent {
+        version: 1,
+        joints: n as u32,
+        count: 0,
+        spine: 0,
+        bind,
+        frame: vec![[0.0, 0.0, 0.0, 1.0]; n],
+        limits: vec![[0.0, 0.0, -1.0, 0.62]; n],
+        axis: vec![[0.0, 1.0, 0.0, 0.025]; n],
+        mirror: (0..n as u32).collect(),
+        ..RigComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "ragRig32",
+        [0.0; 3],
+        vec![("Rig", serde_json::to_value(&rig).unwrap())],
+    ));
+    let bodies: Vec<Option<String>> = (0..n).map(|i| Some(format!("pbody_{i}"))).collect();
+    let puppet = PuppetComponent {
+        count: n as u32,
+        root: 0,
+        bodies,
+        axis: [0.0, 0.0, 1.0],
+        clearance: [0.25, 0.4, 0.9],
+        world_mask: 1,
+        recovery_clips: [11, 12],
+        ..PuppetComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "ragdoll32",
+        [0.0; 3],
+        vec![
+            (
+                "Posture",
+                serde_json::to_value(PostureComponent {
+                    rig: Some("ragRig32".into()),
+                    ..PostureComponent::default()
+                })
+                .unwrap(),
+            ),
+            ("Puppet", serde_json::to_value(&puppet).unwrap()),
+        ],
+    ));
+    for i in 0..n {
+        proj.scene.entities.push(entity_with_plugin_data(
+            &format!("pbody_{i}"),
+            [0.0, 0.5 + i as f32 * 0.05, 0.0],
+            vec![(
+                "Drive",
+                serde_json::to_value(DriveComponent {
+                    puppet: Some("ragdoll32".into()),
+                    joint: i as u32,
+                    ..DriveComponent::default()
+                })
+                .unwrap(),
+            )],
+        ));
+    }
+
+    assert!(
+        AnimationPlugin.validate_project(&proj).is_empty(),
+        "32-body puppet should validate cleanly"
+    );
+
+    let mut h = SimHarness::new(&proj);
+    let dyn_body = Rigid {
+        kind: BodyKind::Dynamic,
+        shape: Collider::Sphere { radius: 0.1 },
+        mass: 5.0,
+        layer: 2,
+        ..Rigid::default()
+    };
+    for i in 0..n {
+        h.physics
+            .insert(
+                &format!("pbody_{i}"),
+                &dyn_body,
+                [0.0, 0.5 + i as f32 * 0.05, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            )
+            .unwrap();
+    }
+
+    h.step_one();
+    let enter = h.command(
+        "physical",
+        json!({
+            "actor": "ragdoll32",
+            "mask": u32::MAX,
+            "strength": 1.0,
+            "ticks": 2,
+            "linear": [0.5, 0.0, 0.0]
+        }),
+    );
+    assert_eq!(enter["accepted"], true);
+    for _ in 0..4 {
+        h.step_one();
+    }
+    let st = h.query("physicalState", json!({"actor": "ragdoll32"}));
+    assert_eq!(st["mode"], 2);
+    assert_eq!(st["owner"], 1);
+    assert_eq!(st["mask"], u32::MAX);
+
+    let rec = h.command("recover", json!({"actor": "ragdoll32", "ticks": 3}));
+    assert_eq!(rec["accepted"], true);
+    h.step_one();
+    assert_eq!(h.query("physicalState", json!({"actor": "ragdoll32"}))["blocked"], 0);
+    for _ in 0..5 {
+        h.step_one();
+    }
+    assert_eq!(h.query("physicalState", json!({"actor": "ragdoll32"}))["mode"], 0);
+
+    let snap = h.state.snapshot();
+    let mut restored = AnimationState::default();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
 }
 
 // ============================================================================
@@ -1564,14 +1880,14 @@ mod author_tests {
             .as_object_mut()
             .unwrap();
         let held = node.remove("ContactIndex").unwrap();
-        assert_eq!(held["common"].as_array().unwrap().len(), 128);
+        assert_eq!(held["common"].as_array().unwrap().len(), 2);
         assert_eq!(held["common"][0], 3);
         assert_eq!(held["common"][1], 0);
         assert_eq!(ordinary["entities"], proposed["entities"]);
-        assert_eq!(result["contactIndexBytes"], 512);
+        assert_eq!(result["contactIndexBytes"], 8);
         assert_eq!(
             result["componentBytes"].as_u64().unwrap(),
-            before["componentBytes"].as_u64().unwrap() + 512
+            before["componentBytes"].as_u64().unwrap() + 8
         );
         src["contactBounds"] = json!(1);
         assert!(handle("compile", &json!({"source": src}), &Files::new()).is_err());

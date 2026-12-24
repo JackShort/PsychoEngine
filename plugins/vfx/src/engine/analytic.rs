@@ -28,7 +28,7 @@ pub fn sample_motion(
     if e.flags & LOCAL != 0 {
         return Err(SampleError::Space);
     }
-    if e.inherit != 0. || e.width_param != 0 || e.tint_param != 0 || e.flags & 0xff00 != 0
+    if e.inherit != 0. || e.width_param != 0 || e.tint_param != 0 || e.shape_scale_param != 0 || e.flags & 0xff00 != 0
         || p.magic==plan::CHOICE_MAGIC && p.choices.shapes[ei]!=0 {
         return Err(SampleError::Dynamic);
     }

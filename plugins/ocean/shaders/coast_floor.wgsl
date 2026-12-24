@@ -1,7 +1,7 @@
-// Bathymetry + up to 8 parabolic rock caps -> coastBase (signed still depth, delay, c_rel).
+// Bathymetry + arbitrary parabolic rock caps -> coastBase (signed still depth, delay, c_rel).
 // Dispatch: [32, 32, 1], workgroup_size(8, 8, 1).
 
-@group(0) @binding(0) var<storage, read> sea: array<vec4f, 46>;
+@group(0) @binding(0) var<storage, read> sea: array<vec4f>;
 @group(0) @binding(1) var<storage, read> bed: array<f32>;
 @group(0) @binding(2) var coastBase: texture_storage_2d<rgba16float, write>;
 
@@ -13,9 +13,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var bottom = bed[cell.y * 256u + cell.x];
     let flags = u32(sea[4].y);
     if ((flags & 256u) != 0u || sea[4].z <= 0.0) {
-        let rock_count = min(8u, u32(sea[5].z));
+        let rock_count = u32(sea[5].z);
+        let rock_off = u32(sea[6].z);
         for (var i = 0u; i < rock_count; i++) {
-            let rock = sea[30u + i];
+            let rock = sea[rock_off + i];
             let d = distance(rock.xy, p) / max(0.12, rock.z);
             let rise = max(rock.w - level, 0.12);
             let cap = rock.w - rise * d * d;

@@ -1,5 +1,5 @@
 use super::*;
-use recipe::{Part, bit};
+use recipe::Part;
 
 type Matrix = [V; 3];
 pub fn add(a: V, b: V) -> V {
@@ -101,16 +101,11 @@ fn diagonalize(mut a: Matrix) -> (Q, V) {
     }
     (quaternion(axes), [a[0][0], a[1][1], a[2][2]])
 }
-pub fn proxy(parts: &[Part], mask: u32, dynamic: bool) -> Result<Proxy> {
+pub fn proxy(parts: &[Part], mask: &BitSet, dynamic: bool) -> Result<Proxy> {
     let mut centre = ZERO;
     let mut mass = 0.;
     let mut volume = 0.;
-    let chosen = || {
-        parts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (mask & bit(i) != 0).then_some(p))
-    };
+    let chosen = || mask.iter().map(|i| &parts[i]);
     for p in chosen() {
         mass += p.mass;
         volume += p.volume;
@@ -355,28 +350,24 @@ fn push_unique(dst: &mut Vec<(V, f64)>, n: V, b: f64) {
 // A non-convex joined set cannot be represented by a single tight box.
 // Retain the outer planes and separate it from every non-member by a
 // supporting plane. This bounds the retained volume inside the true union.
-fn constraints(parts: &[Part], mask: u32, anchor: V) -> Option<Vec<(V, f64)>> {
+fn constraints(parts: &[Part], mask: &BitSet, anchor: V) -> Option<Vec<(V, f64)>> {
     let mut result = vec![];
     let vertices = || {
-        parts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| mask & bit(*i) != 0)
-            .flat_map(|(_, p)| p.solid.as_ref().unwrap().vertices.iter())
+        mask.iter()
+            .flat_map(|i| parts[i].solid.as_ref().unwrap().vertices.iter())
     };
-    for (i, p) in parts.iter().enumerate() {
-        let shape = p.solid.as_ref()?;
-        if mask == bit(i) {
-            for &(n, b, _) in &shape.planes {
-                push_unique(&mut result, n, b)
-            }
-            return Some(result);
+    if mask.count() == 1 {
+        let i = mask.first()?;
+        let shape = parts[i].solid.as_ref()?;
+        for &(n, b, _) in &shape.planes {
+            push_unique(&mut result, n, b)
         }
+        return Some(result);
     }
     for (i, p) in parts.iter().enumerate() {
         let mut separator = None;
         let mut best = f64::NEG_INFINITY;
-        let member = mask & bit(i) != 0;
+        let member = mask.has(i);
         for &(n, b, outer) in &p.solid.as_ref()?.planes {
             if outer {
                 push_unique(&mut result, n, b);
@@ -402,20 +393,18 @@ fn constraints(parts: &[Part], mask: u32, anchor: V) -> Option<Vec<(V, f64)>> {
     Some(result)
 }
 
-pub fn fit(parts: &[Part], mask: u32, p: &mut Proxy) -> Result<Q> {
+pub fn fit(parts: &[Part], mask: &BitSet, p: &mut Proxy) -> Result<Q> {
     let principal = p.q;
     let mut anchor = p.centre;
     let cs = if let Some(rows) = constraints(parts, mask, anchor) {
         rows
     } else {
         // The COM of a concave grouping can be inside a required opening.
-        let member = parts
+        let member = mask
             .iter()
-            .enumerate()
-            .filter(|(i, _)| mask & bit(*i) != 0)
-            .max_by(|a, b| a.1.volume.total_cmp(&b.1.volume))
-            .unwrap()
-            .1;
+            .map(|i| &parts[i])
+            .max_by(|a, b| a.volume.total_cmp(&b.volume))
+            .unwrap();
         anchor = member.centre;
         constraints(parts, mask, anchor).ok_or("Cannot separate this owner from its neighbours")?
     };

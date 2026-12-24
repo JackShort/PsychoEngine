@@ -1,19 +1,19 @@
-// One 32-wide workgroup per retained debris source packet (up to 64 groups = 2048 chip lanes).
+// One 32-wide workgroup per retained debris source packet (dynamically sized up to GPU limits).
 // Reconstructs ballistic flight and bounces analytically at sample time so replay,
 // slow playback, and camera cuts never integrate the same chip twice.
 // Linked with shapes.wgsl + render::link_shader(..., false) against core @group(0) Frame (`f`).
 
 struct DestructionUniform {
-    // x = sim tick, y = active packet count (0..=64), z = compact profile flag, w = reserved
+    // x = sim tick, y = active packet count, z = compact profile flag, w = reserved
     ids: vec4u,
     // x = time seconds, y = dt, z = sun strength, w = subframe interpolation alpha
     clock: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> dest: DestructionUniform;
-@group(1) @binding(1) var<storage, read> emitters: array<vec4f, 512>;
-@group(1) @binding(2) var<storage, read_write> pieces: array<vec4f, 10240>;
-@group(1) @binding(3) var<storage, read_write> summary: array<vec4u, 128>;
+@group(1) @binding(1) var<storage, read> emitters: array<vec4f>;
+@group(1) @binding(2) var<storage, read_write> pieces: array<vec4f>;
+@group(1) @binding(3) var<storage, read_write> summary: array<vec4u>;
 
 fn chip_random(x: u32) -> f32 {
     var bits = x + 0x9e3779b9u;
@@ -94,7 +94,9 @@ fn cs_main(
     @builtin(workgroup_id) group: vec3u,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    let active_group = group.x < dest.ids.y;
+    if (group.x >= dest.ids.y) {
+        return;
+    }
     let k = 8u * group.x;
     let origin = emitters[k];
     let palette = emitters[k + 1u];
@@ -117,7 +119,7 @@ fn cs_main(
     let ratio = select(1.0, 0.5, compact) * clamp(pixels / 1.6, 0.0, 1.0);
     let cap = select(u32(ceil(quota.w * ratio)), 0u, preview || pixels < 0.17);
     let o = 5u * (32u * group.x + lane);
-    let enabled = active_group && lane < cap && quota.z > 0.0 && age >= 0.0 && age < lifetime;
+    let enabled = lane < cap && quota.z > 0.0 && age >= 0.0 && age < lifetime;
 
     var counts = vec4u(0u);
     if (enabled) {
@@ -181,8 +183,7 @@ fn cs_main(
     }
     if (lane == 0u) {
         summary[group.x * 2u] = tally[0];
-        let req = select(0u, u32(quota.z), active_group);
-        let admitted = select(0u, cap, active_group);
-        summary[group.x * 2u + 1u] = vec4u(req, admitted, req - min(req, admitted), select(0u, source, active_group));
+        let req = u32(quota.z);
+        summary[group.x * 2u + 1u] = vec4u(req, cap, req - min(req, cap), source);
     }
 }

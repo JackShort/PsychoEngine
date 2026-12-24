@@ -1,12 +1,22 @@
 //! Fitted world-space skeletons become compact parent-first `Rig` records.
 use super::*;
+use crate::schema::{
+    MAX_RIG_CHAINS, MAX_RIG_COLLIDERS, MAX_RIG_DIGITS, MAX_RIG_JOINTS, MAX_RIG_SPRINGS,
+};
 use std::f64::consts::PI;
 
 pub fn schema() -> Value {
     json!({
         "source": "joints:[{name,parent?,position,orientation?,axis?,radius?,tip?}], chains:[{id,nodes:[root,hinge,end],kind,bend,tip?,tolerance?,flex?,swing?,stiffness?,optional?}]",
         "units": "Fitted positions in metres after scale. Orientation is world [x,y,z,w]. Angles in radians. Positive Y up. Parents by name, source index, -1 or null. Joint tips are optional end-site metadata. Chain tips determine solver offsets.",
-        "limits": {"joints": 48, "chains": 12, "pairs": 24, "digits": 16, "springs": 8, "colliders": 8},
+        "limits": {
+            "joints": MAX_RIG_JOINTS,
+            "chains": MAX_RIG_CHAINS,
+            "pairs": MAX_RIG_JOINTS / 2,
+            "digits": MAX_RIG_DIGITS,
+            "springs": MAX_RIG_SPRINGS,
+            "colliders": MAX_RIG_COLLIDERS
+        },
         "extras": "spine, scale, pairs, roles, optional role names, control, digits, springs, colliders, grips, sockets and morphs. See guide.",
         "chains": "Disjoint direct two-link point, support or palm chains. flex:[min,max] and swing restrict reach. Optional missing chains are reported.",
         "compile": "profile has solve indices, skipped roles, metadata and a checked Rig. entities[0].components.Rig is ready for a separate asset entity.",
@@ -49,7 +59,7 @@ fn distance(a: [f64; 4], b: [f64; 4]) -> f64 {
 
 fn keymap<'a>(src: &'a Value, key: &str) -> R<&'a Obj> {
     let fields = obj(&src[key], key)?;
-    need(fields.len() <= 64, key, "up to 64 names")?;
+    need(fields.len() <= MAX_RIG_JOINTS, key, "exceeds maximum entries")?;
     for k in fields.keys() {
         name(&json!(k), key)?;
     }
@@ -64,7 +74,7 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
     )?;
     let scale = scalar(v, "scale", 1.0, 1e-8, 10_000.0)?;
     let control = vec_or(v, "control", [0.18, 0.31, 0.2, 0.84], 0.0, 10.0)?;
-    let joints = array(&v["joints"], "joints", 1, 48)?;
+    let joints = array(&v["joints"], "joints", 1, MAX_RIG_JOINTS)?;
     let n = joints.len();
     let mut source = BTreeMap::new();
     for (i, j) in joints.iter().enumerate() {
@@ -118,7 +128,7 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
     };
     let mut skipped = Vec::new();
     let mut roles = BTreeMap::new();
-    let optional = unique(rows(v, "optional", 64)?, "optional")?;
+    let optional = unique(rows(v, "optional", MAX_RIG_JOINTS)?, "optional")?;
     if v.get("roles").is_some() {
         for (k, node) in keymap(v, "roles")? {
             if optional.contains(&k.as_str()) && !source.contains_key(name(node, "roles")?) {
@@ -128,11 +138,11 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
             }
         }
     }
-    let mut bind = vec![ZERO; 48];
+    let mut bind = vec![ZERO; n];
     let mut axis = bind.clone();
     let mut limits = bind.clone();
-    let mut frame = vec![IDENTITY; 48];
-    let mut mirror = (0..48).collect::<Vec<usize>>();
+    let mut frame = vec![IDENTITY; n];
+    let mut mirror = (0..n).collect::<Vec<usize>>();
     for (k, &index) in order.iter().enumerate() {
         let j = &joints[index];
         let path = format!("joints[{index}]");
@@ -163,7 +173,7 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
         frame[k] = quat(j, "orientation")?;
         limits[k] = [0.0, 0.0, -1.0, 0.62];
     }
-    for pair in rows(v, "pairs", 24)? {
+    for pair in rows(v, "pairs", MAX_RIG_JOINTS / 2)? {
         let nodes = array(pair, "pairs", 2, 2)?;
         let (a, b) = (lookup(&nodes[0], "pairs")?, lookup(&nodes[1], "pairs")?);
         need(
@@ -177,11 +187,14 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
     let mut ids = BTreeSet::new();
     let mut effectors = BTreeMap::new();
     let mut bounds = BTreeMap::new();
-    let mut chains = vec![ZERO; 12];
-    let mut poles = chains.clone();
-    let mut tips = chains.clone();
+    let mut chains = Vec::new();
+    let mut poles = Vec::new();
+    let mut tips = Vec::new();
     let mut plant = 0u32;
-    for (i, q) in array(&v["chains"], "chains", 0, 12)?.iter().enumerate() {
+    for (i, q) in array(&v["chains"], "chains", 0, MAX_RIG_CHAINS)?
+        .iter()
+        .enumerate()
+    {
         let path = format!("chains[{i}]");
         keys(
             q,
@@ -243,17 +256,20 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
         let slot = effectors.len();
         effectors.insert(key, slot);
         bounds.insert(key, [short, long]);
-        if kind == 1 {
-            plant |= 1 << slot;
+        if kind == 1 && slot < 32 {
+            plant |= 1u32 << slot;
         }
-        chains[slot] = [a as f64, b as f64, c as f64, kind as f64];
-        tips[slot] = tip;
-        poles[slot] = point(bend, 1.0, 0.0, &path)?;
+        chains.push([a as f64, b as f64, c as f64, kind as f64]);
+        tips.push(tip);
+        poles.push(point(bend, 1.0, 0.0, &path)?);
     }
-    let mut digits = vec![ZERO; 16];
-    let mut springs = vec![ZERO; 8];
-    let mut colliders = springs.clone();
-    for (i, d) in rows(v, "digits", 16)?.iter().enumerate() {
+    let raw_digits = rows(v, "digits", MAX_RIG_DIGITS)?;
+    let raw_springs = rows(v, "springs", MAX_RIG_SPRINGS)?;
+    let raw_colliders = rows(v, "colliders", MAX_RIG_COLLIDERS)?;
+    let mut digits = Vec::with_capacity(raw_digits.len());
+    let mut springs = Vec::with_capacity(raw_springs.len());
+    let mut colliders = Vec::with_capacity(raw_colliders.len());
+    for d in raw_digits {
         keys(d, "digits", "joint hand finger axis curl")?;
         let j = lookup(&d["joint"], "digits.joint")?;
         let k = *effectors
@@ -279,14 +295,14 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
             vec_or(d, "axis", [1.0, 0.0, 0.0], -10_000.0, 10_000.0)?,
             "digits.axis",
         )?);
-        digits[i] = [
+        digits.push([
             (j + 1) as f64,
             k as f64,
             finger as f64,
             scalar(d, "curl", 1.3, -PI, PI)?,
-        ];
+        ]);
     }
-    for (i, s) in rows(v, "springs", 8)?.iter().enumerate() {
+    for s in raw_springs {
         keys(s, "springs", "joint swing k damping gravity")?;
         let j = lookup(&s["joint"], "springs.joint")?;
         need(
@@ -295,22 +311,22 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
             "spring needs a free child",
         )?;
         limits[j][2] = scalar(s, "swing", 0.7, 0.0, PI)?.cos();
-        springs[i] = [
+        springs.push([
             (j + 1) as f64,
             scalar(s, "k", 75.0, 0.0, 10_000.0)?,
             scalar(s, "damping", 7.0, 0.0, 10_000.0)?,
             scalar(s, "gravity", 0.33, -10_000.0, 10_000.0)?,
-        ];
+        ]);
     }
-    for (i, c) in rows(v, "colliders", 8)?.iter().enumerate() {
+    for c in raw_colliders {
         keys(c, "colliders", "joint radius")?;
         let j = lookup(&c["joint"], "colliders.joint")?;
-        colliders[i] = [
+        colliders.push([
             (j + 1) as f64,
             num(&c["radius"], "colliders.radius", 1e-8, 10_000.0 / scale)? * scale,
             0.0,
             0.0,
-        ];
+        ]);
     }
     for key in ["grips", "sockets", "morphs"] {
         if v.get(key).is_none() {
@@ -342,9 +358,9 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>) -> Rep
         "plantMask": plant,
         "skipped": skipped,
         "scale": scale,
-        "digits": rows(v, "digits", 16)?.len(),
-        "springs": rows(v, "springs", 8)?.len(),
-        "colliders": rows(v, "colliders", 8)?.len()
+        "digits": digits.len(),
+        "springs": springs.len(),
+        "colliders": colliders.len()
     });
     let mut out = Vec::new();
     if compile || probe.is_some() {

@@ -15,7 +15,9 @@ const DROP:u32=4;
 pub(crate) const RIBBON:u32=6;
 #[allow(dead_code)]
 pub(crate) const SPARK:u32=7;
-const CAPACITY:usize=3072;
+const DEFAULT_CAPACITY:usize=3072;
+const DEFAULT_AMBIENT_FLOOR:usize=16_384;
+const COMPACT_AMBIENT_FLOOR:usize=1536;
 #[derive(Clone,Copy)]
 enum Kind{Mist,Smoke,Dust,Motes,Embers}
 #[derive(Clone,Copy)]
@@ -34,11 +36,12 @@ pub struct Effects{
     dropped:usize,
     emitted:usize,
     capacity:usize,
+    per_source_limit:usize,
 }
 impl Effects{
     pub fn new(d:&Device,p:&world::Project,compact:bool)->Self{
         let mut mounts=Vec::new();
-        let sources=p.scene.entities.iter().filter_map(|e|{
+        let sources:Vec<Source>=p.scene.entities.iter().filter_map(|e|{
             let info=e.components.emitter.as_ref()?;
             if info.simulation.is_some(){return None}
             let kind=match info.kind.as_str(){
@@ -49,12 +52,24 @@ impl Effects{
             mounts.push(Mount::new(p,e));
             Some(Source{kind,pos,color:linear(to_rgb(&info.color)),rate:info.rate,spread:e.components.transform.scale[0],seed})
         }).collect();
-        let capacity=if compact{1536}else{CAPACITY};
+        let mut ambient_demand:usize=0;
+        for s in &sources{
+            let life=match s.kind{Kind::Smoke=>6.5,Kind::Dust=>2.,Kind::Mist=>11.,Kind::Motes=>6.,Kind::Embers=>2.7};
+            let rate=s.rate.max(0.)*if compact{0.65}else{1.};
+            ambient_demand=ambient_demand.saturating_add((rate*life).ceil() as usize);
+        }
+        let budget=p.budgets().particles;
+        let floor=if compact{COMPACT_AMBIENT_FLOOR}else{DEFAULT_AMBIENT_FLOOR};
+        let weather_headroom=if compact{COMPACT_AMBIENT_FLOOR}else{DEFAULT_CAPACITY};
+        let desired=ambient_demand.saturating_add(weather_headroom).max(floor);
         let simulation=emission::Simulation::new(d,p);
-        let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(capacity);
-        let total_slots=(capacity+simulation.capacity as usize).min(max_slots);
+        let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(DEFAULT_CAPACITY);
+        let hw_ambient_max=max_slots.saturating_sub(simulation.capacity as usize);
+        let capacity=desired.min(budget.slots as usize).min(hw_ambient_max);
+        let per_source_limit=(budget.per_emitter as usize).min(capacity);
+        let total_slots=(capacity+simulation.capacity as usize).max(1).min(max_slots);
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
-        Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity),dropped:0,emitted:0,capacity}
+        Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity.min(DEFAULT_AMBIENT_FLOOR)),dropped:0,emitted:0,capacity,per_source_limit}
     }
     /// Marks on the ground. They come first in the buffer.
     pub fn marks(&self)->u32{0}
@@ -92,7 +107,7 @@ impl Effects{
             let rate=s.rate*if view.compact{0.65}else{1.};
             let current=time*rate;
             let count=(rate*life).ceil()as usize;
-            let budget=count.min(if view.compact{112}else{224});
+            let budget=count.min(self.per_source_limit);
             let skip=(count-budget)as f32;
             for k in 0..budget{
                 let j=current.floor()as i32-(k as f32+skip*k as f32/budget as f32)as i32;

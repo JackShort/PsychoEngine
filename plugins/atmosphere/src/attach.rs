@@ -81,17 +81,23 @@ impl AtmosphereState {
         if !offset.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0) {
             return Err((2, key("offset"), 100_000));
         }
-        let slot = self
-            .link_index(g, id)
-            .or_else(|| self.links[g].iter().position(|a| a.id == 0))
-            .ok_or((4, key("id"), CAP as u32))?;
-        self.links[g][slot] = Link {
+        let link = Link {
             id,
             target: Some(target_id),
             offset,
             orient,
             available,
         };
+        if let Some(slot) = self
+            .link_index(g, id)
+            .or_else(|| self.links[g].iter().position(|a| a.id == 0))
+        {
+            self.links[g][slot] = link;
+        } else if self.links[g].len() < CAP {
+            self.links[g].push(link);
+        } else {
+            return Err((4, key("id"), CAP as u32));
+        }
         let mask = self.controlled(g, id);
         self.cancel(g, id, mask);
         Ok(())
@@ -162,7 +168,7 @@ impl AtmosphereState {
         poses: &BTreeMap<String, Presentation>,
     ) {
         for g in 0..3 {
-            for i in 0..CAP {
+            for i in 0..self.links[g].len() {
                 let id = self.links[g][i].id;
                 if id == 0 {
                     continue;
@@ -181,7 +187,7 @@ impl AtmosphereState {
                     self.links[g][i].available = false;
                     continue;
                 };
-                let b = at(g, slot);
+                let b = at(&self.p, g, slot);
                 let pos = b + if g == SURFACE { 0 } else { 1 };
                 let offset = if self.links[g][i].orient {
                     rotate_by(self.links[g][i].offset, rotation)

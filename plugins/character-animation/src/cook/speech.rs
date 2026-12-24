@@ -1,14 +1,22 @@
 //! Coarticulation from authored viseme cue labels into `Utterance` + `SpeechPage` records.
 use super::*;
+use crate::schema::{MAX_UTTERANCE_FRAMES, MAX_UTTERANCE_PAGES};
 
-const SAMPLES: usize = 8192;
-const WINDOWS: usize = 262_144;
+const SAMPLES: usize = MAX_UTTERANCE_FRAMES;
+const WINDOWS: usize = 8_388_608;
+const MAX_CUES: usize = 65_536;
 
 pub fn schema() -> Value {
     json!({
         "source": "duration in seconds, fps 10..120, cues:[[centreSeconds,label,radiusSeconds,gain?], ...]. Sorted centres, positive radii, gain 0..1.",
         "labels": ["rest", "AA", "AE", "EE", "OH", "OO", "MBP", "FV", "TL", "SZ"],
-        "limits": {"cues": 4096, "samples": SAMPLES, "pages": 128, "pageFrames": 64, "windowSamples": WINDOWS},
+        "limits": {
+            "cues": MAX_CUES,
+            "samples": SAMPLES,
+            "pages": MAX_UTTERANCE_PAGES,
+            "pageFrames": 64,
+            "windowSamples": WINDOWS
+        },
         "compile": "entities contains Utterance and SpeechPage records. Authored quality 2 uses jaw, round, spread and seal. OH, OO and MBP anticipate their centre. MBP closes over adjacent vowels. Audio analysis is separate.",
         "probe": "time in seconds, default first centre. Returns interpolated mouth, dominant cue and a two-tick Dialogue case."
     })
@@ -74,14 +82,14 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>, sha: &
     keys(v, "speech", "id version kind duration fps cues")?;
     let rate = uint(&v["fps"], "fps", 10, 120)?;
     let fps = rate as f64;
-    let duration = num(&v["duration"], "duration", 0.0001, 819.1)?;
+    let duration = num(&v["duration"], "duration", 0.0001, 86_400.0)?;
     let n = (duration * fps).ceil() as usize + 1;
     need(
         n <= SAMPLES,
         "duration",
-        "split at a pause to stay within 8192 frames",
+        &format!("split at a pause to stay within {SAMPLES} frames"),
     )?;
-    let cues = array(&v["cues"], "cues", 1, 4096)?;
+    let cues = array(&v["cues"], "cues", 1, MAX_CUES)?;
     let mut frames = vec![Frame::default(); n];
     let mut work = 0;
     let mut last = 0.0;
@@ -95,7 +103,7 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>, sha: &
         let symbol = name(&row[1], &format!("{path}.label"))?;
         let shape = viseme(symbol)?;
         *labels.entry(symbol).or_insert(0usize) += 1;
-        let radius = num(&row[2], &format!("{path}.radius"), 0.0001, 819.1)?;
+        let radius = num(&row[2], &format!("{path}.radius"), 0.0001, 86_400.0)?;
         let gain = if row.len() > 3 {
             num(&row[3], &format!("{path}.gain"), 0.0, 1.0)?
         } else {
@@ -141,6 +149,11 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>, sha: &
         }
     }
     let page_count = n.div_ceil(64);
+    need(
+        page_count <= MAX_UTTERANCE_PAGES,
+        "duration",
+        &format!("utterance exceeds {MAX_UTTERANCE_PAGES} pages"),
+    )?;
     let mut report = json!({
         "fps": rate,
         "duration": duration,
@@ -191,7 +204,7 @@ pub fn cook(v: &Value, label: &str, compile: bool, probe: Option<&Value>, sha: &
         selected = Some((a / 64, b / 64));
     }
     let mut entities = vec![Value::Null];
-    let mut pages = vec![Value::Null; 128];
+    let mut pages = vec![Value::Null; page_count];
     for (page, block) in frames.chunks(64).enumerate() {
         if let Some((a, b)) = selected
             && page != a

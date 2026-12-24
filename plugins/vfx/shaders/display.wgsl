@@ -149,7 +149,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     dots[i] = p;
     var last = prior[i];
     previousDisplay[i] = last;
-    let emitter = (flags >> 16u) & 255u;
+    let emitter = vfx_emitter(flags);
     if (p.velocityLife.w <= 0.0 || emitter >= vfx.params.y) {
         return;
     }
@@ -158,7 +158,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (count == 0u || count > 24u) {
         return;
     }
-    let instance = 17u * ((flags >> 24u) & 15u);
+    let inst_idx = vfx_instance(flags);
+    let inst_stride = max(vfx.ids.y, 16u);
+    if (inst_idx >= inst_stride) {
+        return;
+    }
+    let instance = 17u * inst_idx;
     let quality = controls[instance];
     if (quality.x != 0.0 || quality.y == 0.0) {
         return;
@@ -174,7 +179,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         if (slot > 4u) {
             return;
         }
-        let head = 66u * (16u * (slot - 1u) + instance / 17u);
+        let head = 66u * (inst_stride * (slot - 1u) + inst_idx);
         if (fieldTiles[head + 1u].w <= 0.0) {
             return;
         }

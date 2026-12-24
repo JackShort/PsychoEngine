@@ -39,7 +39,9 @@ fn cs_main(@builtin(workgroup_id) id: vec3u) {
     let dt = select(f32(min(gap, 3u)) / 60.0, 0.0, reset);
     let cell = spec[b + 12u][q];
     let volume = spec[b + 12u].w;
-    let room = select(131072.0, 32768.0, q == 1u) / max(1.0, spec[b + 1u].w);
+    let configured_p = max(spec[79].y, spec[159].y);
+    let full_p = select(131072.0, configured_p, configured_p > 0.0);
+    let room = select(full_p, max(256.0, floor(full_p * 0.25)), q == 1u) / max(1.0, spec[b + 1u].w);
     let ids = vec4f(spec[b + 21u].w, spec[b + 26u].w, spec[b + 31u].w, spec[b + 36u].w);
     let now = vec4f(spec[b + 21u][q], spec[b + 26u][q], spec[b + 31u][q], spec[b + 36u][q]);
     let kinds = vec4f(spec[b + 17u].w, spec[b + 22u].w, spec[b + 27u].w, spec[b + 32u].w);

@@ -111,7 +111,7 @@ fn waterfall() {
                 let n = s.rows(&p, &mut out);
                 save(&format!("falls-{cap}-{tick}.channel"), &out[..n]);
                 if tick == 240 || tick == 80 {
-                    save(&format!("falls-{cap}-{tick}.state"), s)
+                    save_state(&format!("falls-{cap}-{tick}.state"), s, &p)
                 }
             }
             assert_eq!(b.requested - last, queued);
@@ -162,6 +162,14 @@ fn save<T: ?Sized>(name: &str, data: &T) {
     };
     std::fs::write(std::path::PathBuf::from(root).join(name), bytes).unwrap();
 }
+fn save_state(name: &str, s: &State, p: &Plan) {
+    if std::env::var_os("VFX_SIM_TRACE").is_none() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    s.encode_canonical(p, &mut bytes);
+    save(name, bytes.as_slice());
+}
 
 fn one(capacity: u32) -> Plan {
     let mut p = Plan {
@@ -196,11 +204,11 @@ fn bounded_pool_and_queue() {
     let h = play_once(&mut s, &p);
     assert_eq!(s.burst(&p, h, 22, key("source"), 2048).status, QUEUED);
     save("full.plan", p.encoded());
-    save("empty.state", &s);
+    save_state("empty.state", &s, &p);
     s.step(&p, 1, &mut Empty);
     let a = s.stats(0);
     assert_eq!((a.live, a.admitted, a.dropped), (2048, 2048, 0));
-    save("full.state", &s);
+    save_state("full.state", &s, &p);
     assert_eq!(s.burst(&p, h, 22, key("source"), 2048).status, DUPLICATE);
     assert_eq!(s.burst(&p, h, 23, key("source"), 1).status, QUEUED);
     s.step(&p, 2, &mut Empty);
@@ -232,20 +240,20 @@ fn bounded_pool_and_queue() {
     let h = play_once(&mut group, &p);
     assert_eq!(group.burst(&p, h, 4, key("source"), 512).status, QUEUED);
     save("events.plan", p.encoded());
-    save("events-before.state", &group);
+    save_state("events-before.state", &group, &p);
     group.step(&p, 1, &mut Empty);
-    assert_eq!(group.queued(), EVENT_GROUPS as u32);
+    assert_eq!(group.queued(), 512);
     assert_eq!(
         (group.stats(1).queued, group.stats(1).queue_dropped),
-        (2048, 2048)
+        (4096, 0)
     );
     assert_eq!(group.stats(1).requested, 0);
-    save("events-after.state", &group);
+    save_state("events-after.state", &group, &p);
     group.step(&p, 2, &mut Empty);
     let q = group.stats(1);
     assert_eq!(
         (q.live, q.child_births, q.delivered, q.dropped),
-        (1536, 1536, 2048, 512)
+        (1536, 1536, 4096, 2560)
     );
     assert_eq!(group.queued(), 0);
 }
@@ -495,7 +503,7 @@ fn missing_dry_and_moving_water() {
         );
         t.step(&plane, tick, &mut Empty);
     }
-    save("water.state", &t);
+    save_state("water.state", &t, &plane);
     let mut rows = [[0; 16]; SLOTS];
     let n = t.rows(&plane, &mut rows);
     save("water.channel", &rows[..n]);
@@ -551,7 +559,7 @@ fn analytic_surface_rows_expire_and_keep_sparse_identity() {
     let mut s = State::EMPTY;
     let h = run(&mut s, &p);
     let other = s.play(&p, 2, 7, [0., 2., 0.], 0).handle;
-    let mut veils = [[0.; 24]; EMITTERS * INSTANCES];
+    let mut veils = vec![[0.; 24]; EMITTERS * INSTANCES];
     s.step(&p, 1, &mut Empty);
     assert_eq!(s.veils(&p, &mut veils), 17);
     assert_eq!(&veils[0][..4], &[-1., 3., 0., 160.]);
@@ -711,7 +719,7 @@ fn adaptive_rate_hysteresis_recovery_and_burst_priority() {
     assert!(x.changes >= 4);
     assert_eq!(x.denied, s.stats(0).quality_dropped);
     assert_eq!(s.stats(0).live, 6);
-    save("quality.state", &s);
+    save_state("quality.state", &s, &p);
     assert_eq!(
         s.quality(
             h,

@@ -85,9 +85,10 @@ pub(super) fn projected(instance: &Instance, a: &Particle, tick: u32, factor: f3
 impl State {
     /// One quality record and sixteen parameter vectors per instance.
     /// Skip unused tails. No additional state enters the checkpoint.
-    pub fn display(&self, plan:&Plan, out: &mut [[Vec4; 17]; INSTANCES]) -> usize {
+    pub fn display(&self, plan:&Plan, out: &mut [[Vec4; 17]]) -> usize {
         let mut count=0;
         for (i,v) in self.instances.iter().enumerate(){
+            if i>=out.len(){break}
             if v.active(){
                 out[i][0]=[v.quality.reduced() as u32 as f32,1.,0.,0.];
                 if plan.flags & plan::VISUAL_GRID != 0 {
@@ -101,7 +102,7 @@ impl State {
         count
     }
     pub(super) fn finish(&mut self, p: &Plan) {
-        for j in 0..INSTANCES {
+        for j in 0..self.instances.len() {
             let v = &mut self.instances[j];
             if !v.active() || v.paused != 0 {
                 continue;
@@ -197,13 +198,16 @@ impl State {
                 }
                 let a = &self.particles[slot(e, self.heads[ei], j)];
                 let b = &a.body;
-                let instance = &self.instances[index(a.handle)];
+                let ix = index(a.handle);
+                let instance = &self.instances[ix];
                 let paused = (instance.paused & 1) << 28;
+                let ix32 = ix as u32;
                 let flags = paused
                     | instance.quality.render(e)
                     | (a.flags & BREAK)
-                    | ((ei as u32) << 16)
-                    | ((index(a.handle) as u32) << 24);
+                    | ((ei as u32 & 15) << 16)
+                    | ((ix32 & 15) << 24)
+                    | (((ix32 >> 4) & 15) << 20);
                 let (position, previous) = if scale_slot != 0 {
                     projected(instance, a, self.tick, instance.factor(scale_slot))
                 } else {
@@ -247,9 +251,10 @@ impl State {
     }
     #[inline(never)]
     fn veil_rows(&self, ei: usize, e: &Emitter, out: &mut [[f32; 24]]) -> usize {
-        let mut count = [0u32; INSTANCES];
-        let mut ages = [[f32::MAX, 0.]; INSTANCES];
-        let mut sample = [0; INSTANCES];
+        let n_inst = self.instances.len();
+        let mut count = vec![0u32; n_inst];
+        let mut ages = vec![[f32::MAX, 0.]; n_inst];
+        let mut sample = vec![0usize; n_inst];
         for j in 0..self.emitters[ei].live {
             let slot = slot(e, self.heads[ei], j);
             let a = &self.particles[slot];
@@ -262,7 +267,7 @@ impl State {
             }
         }
         let mut used = 0;
-        for i in 0..INSTANCES {
+        for i in 0..n_inst {
             let dst = ei + EMITTERS * i;
             if count[i] == 0 || dst >= out.len() {
                 continue;
@@ -297,8 +302,15 @@ impl State {
                     }
                 }
             }
-            let start = v.current.point(e.a);
-            let end = v.current.point(e.b);
+            let sv = spawn::shape_scale(e, v);
+            let (local_a, local_b) = if sv == 1. {
+                (e.a, e.b)
+            } else {
+                let c = scale(add(e.a, e.b), 0.5);
+                (add(c, scale(sub(e.a, c), sv)), add(c, scale(sub(e.b, c), sv)))
+            };
+            let start = v.current.point(local_a);
+            let end = v.current.point(local_b);
             let mut initial = v.current.vector(e.velocity);
             if e.inherit != 0.
                 && (e.teleport == 0. || v.speed * DT <= e.teleport || e.flags & BRIDGE != 0)

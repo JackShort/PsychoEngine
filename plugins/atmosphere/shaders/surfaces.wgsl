@@ -10,9 +10,10 @@ fn localPoint(q: vec4f, p: vec3f) -> vec3f {
 // script's retained wetness, standing-water and frozen surface channels.
 fn surfaceAt(world_p: vec3f) -> vec4f {
     var response = vec4f(0.0);
-    let count = min(8u, u32(storm[2].z));
+    let count = u32(storm[2].z);
+    let base = surfaceOffset();
     for (var i = 0u; i < count; i++) {
-        let k = 180u + 4u * i;
+        let k = base + 4u * i;
         let q = localPoint(storm[k + 2u], world_p - storm[k].xyz);
         if (all(abs(q) <= storm[k + 1u].xyz)) {
             let v = storm[k + 3u].xyz;

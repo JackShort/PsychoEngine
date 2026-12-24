@@ -142,7 +142,10 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
         "Provide a source file, source argument or preset",
     )?;
     let mut doc = if let Some(data) = files.get("source") {
-        require(data.len() <= MAX_SOURCE, "Source document exceeds 512 KiB")?;
+        require(
+            data.len() <= MAX_SOURCE,
+            "Source document exceeds maximum size",
+        )?;
         serde_json::from_slice(data).map_err(|e| format!("Invalid source JSON {e}"))?
     } else if let Some(v) = args.get("source") {
         v.clone()
@@ -158,7 +161,7 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
         require(*h == digest(&doc), "Stale canonical source digest")?
     }
     if method == "edit" {
-        for action in array(&args["ops"], "ops", 1, 48)? {
+        for action in array(&args["ops"], "ops", 1, SAFE_MAX_COUNT)? {
             let mut step = action.clone();
             canonicalize(&mut step);
             patch(&mut doc, &step)?;
@@ -171,7 +174,7 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
     }
     require(
         bytes(&doc).len() <= MAX_SOURCE,
-        "Source document exceeds 512 KiB",
+        "Source document exceeds maximum size",
     )?;
     Ok(doc)
 }
@@ -240,14 +243,14 @@ fn patch(doc: &mut Value, action: &Value) -> Result<()> {
 fn fracture(doc: &mut Value, args: &Value) -> Result<()> {
     let name = id(&args["region"], "region")?;
     let axis = uint(args, "axis", 0, 2, 0)? as usize;
-    let weights = array(&args["weights"], "weights", 2, N)?
+    let weights = array(&args["weights"], "weights", 2, SAFE_MAX_COUNT)?
         .iter()
         .map(|x| number(x, "weight", 1e-4, 1e5))
         .collect::<Result<Vec<f64>>>()?;
     let gap = field(args, "gap", 0., 0.25, 0.)?;
     let total = weights.iter().sum::<f64>();
     require(
-        !optional(doc, "joins", B)?
+        !optional(doc, "joins", SAFE_MAX_COUNT)?
             .iter()
             .any(|j| j["first"] == name || j["second"] == name),
         "Reassign explicit joins to child IDs in an edit before splitting their member",
@@ -259,8 +262,8 @@ fn fracture(doc: &mut Value, args: &Value) -> Result<()> {
         .ok_or("Unknown region")?;
     let piece = list.remove(pos);
     require(
-        list.len() + weights.len() <= N,
-        "Fracture would exceed 32 parts",
+        list.len() + weights.len() <= SAFE_MAX_COUNT,
+        "Fracture exceeds physical part budget",
     )?;
     let mut centre = vector(&piece["centre"], "centre", -1e4, 1e4)?;
     let mut size = vector(&piece["size"], "size", 0.002, 2000.)?;

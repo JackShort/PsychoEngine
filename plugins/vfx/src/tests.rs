@@ -475,7 +475,7 @@ fn sim_plugin_snapshot_restore_light_feed_and_psychoscript_parity() {
     // Canonical binary snapshot/restore with magic b"PEVX" and -0.0 normalization
     let snap = boxed.snapshot();
     assert_eq!(&snap[0..4], b"PEVX");
-    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 2);
 
     let mut fresh = VfxPlugin.init(&init_ctx).unwrap();
     fresh.restore(&snap).unwrap();
@@ -633,6 +633,415 @@ fn sim_plugin_snapshot_restore_light_feed_and_psychoscript_parity() {
         assert_eq!(rec["status"], engine::ACCEPTED);
         assert_eq!(rec["keptInstances"], 2);
     }
+}
+
+#[test]
+fn large_slot_pool_4500_compiles_simulates_packs_and_snapshots_deterministically() {
+    let doc = json!({
+        "schema": 1,
+        "id": "mega_burst",
+        "seed": 73,
+        "emitters": [
+            {
+                "id": "core",
+                "capacity": 3000,
+                "spawn": { "rate": 0, "bursts": [{ "time": 0.0, "count": 3000 }] },
+                "shape": { "type": "sphere", "radius": 1.5 },
+                "init": { "life": 2.0, "width": 0.12, "velocity": [0.0, 2.0, 0.0], "spread": [1.0, 1.0, 1.0] },
+                "render": [{ "type": "sprite" }]
+            },
+            {
+                "id": "embers",
+                "capacity": 1500,
+                "spawn": { "rate": 0, "bursts": [{ "time": 0.0, "count": 1500 }] },
+                "shape": { "type": "sphere", "radius": 2.0 },
+                "init": { "life": 2.0, "width": 0.08, "velocity": [0.0, 1.0, 0.0], "spread": [2.0, 2.0, 2.0] },
+                "render": [{ "type": "sprite", "blend": "add" }]
+            }
+        ]
+    });
+
+    // Leave default VfxBudgets (max_slots = 2048): VfxPlugin must auto-expand to plan.total_slots() = 4500.
+    let proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(doc),
+        instances: vec![VfxInstanceSpec {
+            position: [0.0, 1.0, 0.0],
+            seed: 19,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(VfxPlugin.is_active(&proj));
+    assert!(VfxPlugin.validate_project(&proj).is_empty());
+
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &proj.game.plugin_configs["vfx"],
+        seed: 55,
+    };
+    let mut state_a = VfxPlugin.init(&init_ctx).unwrap();
+    let mut state_b = VfxPlugin.init(&init_ctx).unwrap();
+
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let reg = PluginRegistry::new();
+
+    for tick in 1..=4u32 {
+        for st in [&mut state_a, &mut state_b] {
+            let mut tctx = TickCtx {
+                tick,
+                dt: 1.0 / 60.0,
+                seed: 55,
+                stage: &stage,
+                physics: &mut physics,
+                poses: &mut poses,
+                other_states: &other_states,
+                registry: &reg,
+            };
+            VfxPlugin.pre_physics(st.as_mut(), &mut tctx).unwrap();
+            VfxPlugin.post_physics(st.as_mut(), &mut tctx).unwrap();
+        }
+    }
+
+    let sa = state_a.as_any().downcast_ref::<VfxState>().unwrap();
+    assert_eq!(sa.effective_slots(), 4500);
+    assert_eq!(sa.runtime.stats(0).live, 3000);
+    assert_eq!(sa.runtime.stats(1).live, 1500);
+    assert_eq!(sa.packed_rows.len(), 4500);
+    assert_eq!(sa.packed_extras.len(), 4500);
+
+    let mut ids = std::collections::BTreeSet::new();
+    for row in &sa.packed_rows {
+        assert!(f32::from_bits(row[15]).is_normal(), "particle ID must be a normal f32");
+        ids.insert(row[15]);
+    }
+    assert_eq!(ids.len(), 4500, "all 4500 live particles must have distinct IDs");
+
+    let snap_a = state_a.snapshot();
+    let snap_b = state_b.snapshot();
+    assert_eq!(snap_a, snap_b, "4500-slot simulation must be deterministic");
+
+    let mut restored = VfxPlugin.init(&init_ctx).unwrap();
+    restored.restore(&snap_a).unwrap();
+    assert_eq!(restored.snapshot(), snap_a);
+    let sr = restored.as_any().downcast_ref::<VfxState>().unwrap();
+    assert_eq!(sa.packed_rows, sr.packed_rows);
+}
+
+#[test]
+fn runtime_emitter_shape_resizing_scales_spawn_volumes_live() {
+    let key_of = |s: &str| {
+        s.bytes().fold(2166136261u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(16777619)
+        })
+    };
+
+    // 1. Sphere emitter with shape.radius bound to a parameter
+    let sphere_doc = json!({
+        "schema": 1,
+        "id": "expanding_blast",
+        "seed": 11,
+        "params": {
+            "r": { "type": "number", "min": 0.0, "max": 10.0, "default": 0.5 }
+        },
+        "emitters": [{
+            "id": "fireball",
+            "capacity": 128,
+            "spawn": { "rate": 0 },
+            "shape": { "type": "sphere", "at": [0.0, 0.0, 0.0], "radius": { "param": "r", "scale": 2.0 } },
+            "init": { "life": 4.0, "width": 0.2 },
+            "render": [{ "type": "sprite" }]
+        }]
+    });
+    let compiled = cook::compile_doc(&sphere_doc, &Files::new()).unwrap();
+    assert_eq!(compiled.report["parameters"][0]["changes"]["affects"], "new");
+    assert_eq!(compiled.plan.emitters[0].shape_scale_param, 1);
+    assert_eq!(compiled.plan.emitters[0].radius, 2.0);
+    assert_eq!(compiled.plan.emitters[0].shape_scale, 1.0);
+
+    let mut state = engine::State::boxed_empty();
+    let h = state.play(&compiled.plan, 1, 7, [0.0; 3], 0).handle;
+    assert_ne!(h, 0);
+    // At default r = 0.5, effective radius = 2.0 * 0.5 = 1.0
+    assert_eq!(state.burst(&compiled.plan, h, 2, key_of("fireball"), 32).status, engine::QUEUED);
+    state.step(&compiled.plan, 1, &mut engine::Empty);
+    assert_eq!(state.stats(0).live, 32);
+    for i in 0..32 {
+        let pos = state.particle(&compiled.plan, 0, i).unwrap().origin;
+        let dist = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+        assert!(dist <= 1.0 + 1e-4, "small-radius particle {i} exceeded 1.0: {dist}");
+    }
+
+    // Grow radius live to r = 5.0 -> effective radius = 10.0
+    assert_eq!(
+        state.set(&compiled.plan, h, key_of("r"), [5.0, 0.0, 0.0, 0.0]).status,
+        engine::ACCEPTED
+    );
+    assert_eq!(state.burst(&compiled.plan, h, 3, key_of("fireball"), 32).status, engine::QUEUED);
+    state.step(&compiled.plan, 2, &mut engine::Empty);
+    assert_eq!(state.stats(0).live, 64);
+    // Older 32 particles keep their original <= 1.0 origins
+    for i in 0..32 {
+        let pos = state.particle(&compiled.plan, 0, i).unwrap().origin;
+        let dist = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+        assert!(dist <= 1.0 + 1e-4, "old particle {i} shifted after radius resize: {dist}");
+    }
+    // New 32 particles expand up to radius 10.0
+    let mut max_new = 0.0f32;
+    for i in 32..64 {
+        let pos = state.particle(&compiled.plan, 0, i).unwrap().origin;
+        let dist = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+        assert!(dist <= 10.0 + 1e-4, "large-radius particle {i} exceeded 10.0: {dist}");
+        max_new = max_new.max(dist);
+    }
+    assert!(max_new > 3.0, "expected resized sphere spawns well past old radius 1.0, got max {max_new}");
+
+    // 2. Box emitter with shape.scale bound to a parameter (also verify "both" when also bound to init.width)
+    let mut box_doc = json!({
+        "schema": 1,
+        "id": "scaling_box",
+        "seed": 23,
+        "params": {
+            "s": { "type": "number", "min": 0.0, "max": 5.0, "default": 0.5 }
+        },
+        "emitters": [{
+            "id": "dust",
+            "capacity": 128,
+            "spawn": { "rate": 0 },
+            "shape": { "type": "box", "from": [1.0, 1.0, 1.0], "to": [3.0, 3.0, 3.0], "scale": { "param": "s" } },
+            "init": { "life": 4.0, "width": 0.1 },
+            "render": [{ "type": "sprite" }]
+        }]
+    });
+    let box_compiled = cook::compile_doc(&box_doc, &Files::new()).unwrap();
+    assert_eq!(box_compiled.report["parameters"][0]["changes"]["affects"], "new");
+    let mut bs = engine::State::boxed_empty();
+    let bh = bs.play(&box_compiled.plan, 1, 9, [0.0; 3], 0).handle;
+    bs.burst(&box_compiled.plan, bh, 2, key_of("dust"), 32);
+    bs.step(&box_compiled.plan, 1, &mut engine::Empty);
+    for i in 0..32 {
+        let p = bs.particle(&box_compiled.plan, 0, i).unwrap().origin;
+        for d in 0..3 {
+            assert!((1.5 - 1e-4..=2.5 + 1e-4).contains(&p[d]), "small box axis {d} out of [1.5, 2.5]: {p:?}");
+        }
+    }
+    bs.set(&box_compiled.plan, bh, key_of("s"), [3.0, 0.0, 0.0, 0.0]);
+    bs.burst(&box_compiled.plan, bh, 3, key_of("dust"), 32);
+    bs.step(&box_compiled.plan, 2, &mut engine::Empty);
+    let mut max_offset = 0.0f32;
+    for i in 32..64 {
+        let p = bs.particle(&box_compiled.plan, 0, i).unwrap().origin;
+        for d in 0..3 {
+            assert!((-1.0 - 1e-4..=5.0 + 1e-4).contains(&p[d]), "scaled box axis {d} out of [-1, 5]: {p:?}");
+            max_offset = max_offset.max((p[d] - 2.0).abs());
+        }
+    }
+    assert!(max_offset > 1.5, "expected scaled box extents past 1.0 half-extent, got {max_offset}");
+
+    // When the same param drives both shape.scale and init.width, usage reports "both"
+    box_doc["emitters"][0]["init"]["width"] = json!({"param": "s", "scale": 0.2});
+    let both_compiled = cook::compile_doc(&box_doc, &Files::new()).unwrap();
+    assert_eq!(both_compiled.report["parameters"][0]["changes"]["affects"], "both");
+
+    // 3. Composed library qualifies shape.radius and shape.scale param names cleanly
+    let lib_doc = json!({
+        "schema": 1,
+        "id": "resize_lib",
+        "members": [
+            { "id": "blast", "source": sphere_doc },
+            { "id": "cloud", "source": box_doc }
+        ]
+    });
+    let lib_compiled = cook::compile_doc(&lib_doc, &Files::new()).unwrap();
+    assert!(lib_compiled.param_slots.contains_key("blast.r"));
+    assert!(lib_compiled.param_slots.contains_key("cloud.s"));
+
+    // 4. Reject conflicting dual bindings and invalid shape types for radius param
+    let mut bad_dual = sphere_doc.clone();
+    bad_dual["emitters"][0]["shape"]["scale"] = json!({"param": "r"});
+    assert!(cook::compile_doc(&bad_dual, &Files::new()).is_err());
+
+    let mut bad_box_radius = box_doc.clone();
+    bad_box_radius["emitters"][0]["shape"] = json!({
+        "type": "box", "from": [0, 0, 0], "to": [1, 1, 1], "radius": {"param": "s"}
+    });
+    assert!(cook::compile_doc(&bad_box_radius, &Files::new()).is_err());
+}
+
+#[test]
+fn soft_fade_distance_compiles_validates_and_sets_soft_bit() {
+    let make_doc = |render: Value| {
+        json!({
+            "schema": 1,
+            "id": "smoke_fade",
+            "seed": 5,
+            "emitters": [{
+                "id": "plume",
+                "capacity": 32,
+                "spawn": { "rate": 10 },
+                "init": { "life": 2.0, "width": 0.6 },
+                "render": render
+            }]
+        })
+    };
+
+    // Sprite with explicit softFadeDistance (soft omitted -> auto-sets bit 512)
+    let sprite = cook::compile_doc(
+        &make_doc(json!([{"type": "sprite", "softFadeDistance": 1.75}])),
+        &Files::new(),
+    )
+    .unwrap();
+    assert_ne!(sprite.plan.emitters[0].render & 512, 0);
+    assert_eq!(sprite.plan.emitters[0].soft_fade_distance, 1.75);
+    assert_eq!(sprite.report["emitters"][0]["softFadeDistance"], 1.75);
+
+    // Ribbon with softFadeDistance + soft: true
+    let ribbon = cook::compile_doc(
+        &make_doc(json!([{"type": "ribbon", "soft": true, "softFadeDistance": 0.6}])),
+        &Files::new(),
+    )
+    .unwrap();
+    assert_ne!(ribbon.plan.emitters[0].render & 512, 0);
+    assert_eq!(ribbon.plan.emitters[0].soft_fade_distance, 0.6);
+
+    // Legacy soft: true without softFadeDistance preserves 0.0 sentinel (0.46 * size default)
+    let default_soft = cook::compile_doc(
+        &make_doc(json!([{"type": "sprite", "soft": true}])),
+        &Files::new(),
+    )
+    .unwrap();
+    assert_ne!(default_soft.plan.emitters[0].render & 512, 0);
+    assert_eq!(default_soft.plan.emitters[0].soft_fade_distance, 0.0);
+
+    // Invalid configurations must be rejected
+    for bad_render in [
+        json!([{"type": "sprite", "softFadeDistance": 0.0}]),
+        json!([{"type": "sprite", "softFadeDistance": -0.5}]),
+        json!([{"type": "sprite", "soft": false, "softFadeDistance": 1.0}]),
+        json!([
+            {"type": "sprite", "softFadeDistance": 1.0},
+            {"type": "ribbon", "softFadeDistance": 2.0}
+        ]),
+    ] {
+        assert!(
+            cook::compile_doc(&make_doc(bad_render.clone()), &Files::new()).is_err(),
+            "expected invalid softFadeDistance config to fail: {bad_render}"
+        );
+    }
+}
+
+#[test]
+fn lifted_instances_lamps_and_budgets_work_beyond_legacy_16_cap() {
+    // 1. Validate lifted VfxBudgets ceilings (max_slots, max_lights = 256, max_casts)
+    let budgets = VfxBudgets {
+        max_slots: 100_000,
+        max_lights: 256,
+        max_casts: 4096,
+        ..VfxBudgets::default()
+    };
+    assert!(budgets.validate().is_ok());
+
+    // 2. Launch 256 simultaneous instances (testing > 16 and the wraparound slot index 255)
+    let inst_doc = json!({
+        "schema": 1,
+        "id": "swarm",
+        "seed": 3,
+        "emitters": [{
+            "id": "mote",
+            "capacity": 512,
+            "spawn": { "rate": 0, "bursts": [{ "time": 0.0, "count": 1 }] },
+            "init": { "life": 2.0, "width": 0.1 },
+            "render": [{ "type": "sprite" }]
+        }]
+    });
+    let compiled = cook::compile_doc(&inst_doc, &Files::new()).unwrap();
+    let mut state = engine::State::boxed_empty();
+    let mut handles = Vec::with_capacity(engine::INSTANCES);
+    for i in 0..engine::INSTANCES {
+        let r = state.play(&compiled.plan, (i + 1) as u32, i as u32, [i as f32, 0.0, 0.0], 0);
+        assert_eq!(r.status, engine::ACCEPTED, "failed to launch instance {i}");
+        assert_ne!(r.handle, 0);
+        assert!(state.inspect(r.handle).is_some(), "inspect failed for slot {i}");
+        handles.push(r.handle);
+    }
+    // 257th instance hits FULL cleanly
+    assert_eq!(state.play(&compiled.plan, 999, 0, [0.0; 3], 0).status, engine::FULL);
+
+    state.step(&compiled.plan, 1, &mut engine::Empty);
+    assert_eq!(state.stats(0).live, 256);
+
+    let mut rows = vec![[0u32; 16]; 512];
+    let mut extras = vec![[0u32; 4]; 512];
+    let packed = state.pack(&compiled.plan, &mut rows, &mut extras);
+    assert_eq!(packed, 256);
+
+    // Verify 8-bit instance decoding matches common.wgsl::vfx_instance(flags)
+    let mut decoded_instances = std::collections::BTreeSet::new();
+    for row in &rows[..packed] {
+        let flags = row[14];
+        let emitter = (flags >> 16) & 15;
+        let inst = ((flags >> 24) & 15) | (((flags >> 20) & 15) << 4);
+        assert_eq!(emitter, 0);
+        decoded_instances.insert(inst);
+    }
+    assert_eq!(decoded_instances.len(), 256);
+    assert!(decoded_instances.contains(&0));
+    assert!(decoded_instances.contains(&17));
+    assert!(decoded_instances.contains(&255));
+
+    let mut disp = vec![[[0.0f32; 4]; 17]; engine::INSTANCES];
+    assert_eq!(state.display(&compiled.plan, &mut disp), 256);
+
+    // Stopping instance 255 works cleanly
+    assert_eq!(state.stop(&compiled.plan, handles[255], engine::CLEAR, 0).status, engine::ACCEPTED);
+    assert!(state.inspect(handles[255]).is_none());
+
+    // 3. Native point lights beyond legacy LAMP_CAPACITY = 16 (32 simultaneous native lights)
+    let mut lamp_doc = native_light_effect_doc();
+    lamp_doc["emitters"][0]["capacity"] = json!(64);
+    lamp_doc["emitters"][0]["spawn"]["bursts"] = json!([{"time": 0.0, "count": 32}]);
+    let proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(lamp_doc),
+        instances: vec![VfxInstanceSpec::default()],
+        budgets: VfxBudgets {
+            max_slots: 2048,
+            max_lights: 64,
+            max_casts: 256,
+            ..VfxBudgets::default()
+        },
+        ..Default::default()
+    });
+    assert!(VfxPlugin.validate_project(&proj).is_empty());
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &proj.game.plugin_configs["vfx"],
+        seed: 9,
+    };
+    let mut boxed = VfxPlugin.init(&init_ctx).unwrap();
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let reg = PluginRegistry::new();
+    let mut tctx = TickCtx {
+        tick: 1,
+        dt: 1.0 / 60.0,
+        seed: 9,
+        stage: &stage,
+        physics: &mut physics,
+        poses: &mut poses,
+        other_states: &other_states,
+        registry: &reg,
+    };
+    VfxPlugin.pre_physics(boxed.as_mut(), &mut tctx).unwrap();
+    VfxPlugin.post_physics(boxed.as_mut(), &mut tctx).unwrap();
+    let mut lights: Vec<PluginLight> = Vec::new();
+    VfxPlugin.light_feed(boxed.as_ref()).unwrap().collect_lights(&mut lights);
+    assert_eq!(lights.len(), 32, "must emit > 16 native lights after lifting LAMP_CAPACITY to 256");
 }
 
 // ============================================================================
@@ -852,6 +1261,86 @@ mod author_tests {
         short["graphics"]["sheet"]["columns"] = json!(3);
         assert!(crate::cook::compile_doc(&short, &Default::default()).is_err());
     }
+
+    #[test]
+    fn flipbook_sheet_larger_than_512_and_large_mesh_cook_cleanly() {
+        // 1. 1024x1024 flipbook sheet cooks cleanly (exceeding legacy 512x512 cap)
+        let sheet_png = make_solid_png(1024, 1024, [240, 120, 40, 255]);
+        let sheet_sha = crate::sha256::hex(&sheet_png);
+        // 300 triangles (900 vertices, exceeding legacy 768-vert / 256-tri cap)
+        let mut verts = Vec::with_capacity(900);
+        for i in 0..300 {
+            let a = (i as f32) * 0.02;
+            verts.push(json!([a, 0.0, 0.0]));
+            verts.push(json!([a + 0.01, 0.02, 0.0]));
+            verts.push(json!([a, 0.0, 0.01]));
+        }
+        let doc = json!({
+            "schema": 1,
+            "id": "hi_res_explosion",
+            "graphics": {
+                "geometry": { "fine": verts, "material": [0.5, 0.25, 1.0, 0.8] },
+                "sheet": {
+                    "file": "big_atlas",
+                    "sha256": sheet_sha,
+                    "tileWidth": 256,
+                    "tileHeight": 256,
+                    "columns": 4,
+                    "rows": 4,
+                    "frames": 16,
+                    "padding": 0,
+                    "fps": 24,
+                    "loop": false,
+                    "colorSpace": "srgb"
+                }
+            },
+            "emitters": [{
+                "id": "blast",
+                "capacity": 64,
+                "spawn": { "rate": 10 },
+                "init": { "life": 1.0, "width": 1.0 },
+                "render": [{ "type": "sprite", "appearance": "flipbook" }, { "type": "mesh" }]
+            }]
+        });
+        let made = cook_handle(
+            "create",
+            &json!({"effect": doc, "files": {"big_atlas": STANDARD.encode(&sheet_png)}}),
+        )
+        .unwrap();
+        let source = &made["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "source")
+            .unwrap()["json"];
+        let compiled = crate::cook::compile_doc(source, &Default::default()).unwrap();
+        assert_eq!(compiled.bank.atlas.len(), 32 + 1024 * 1024 * 4);
+        assert_eq!(compiled.bank.forms.len(), 4 * 4 * (2 + 2 * 900));
+
+        // 2. Native atlas bake of 4x 512x512 frames -> 1024x1024 atlas (exceeding legacy 512*1024 cap)
+        let tile = make_solid_png(512, 512, [64, 180, 255, 255]);
+        let tile_b64 = STANDARD.encode(&tile);
+        let baked = cook_handle(
+            "bake",
+            &json!({
+                "preset": "campfire",
+                "files": { "f0": tile_b64 },
+                "atlas": {
+                    "camera": {"eye": [0, 1, 4], "target": [0, 1, 0], "fov": 45},
+                    "width": 512,
+                    "height": 512,
+                    "padding": 0,
+                    "fps": 24,
+                    "columns": 2,
+                    "images": ["f0", "f0", "f0", "f0"],
+                    "alpha": "straight"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(baked["report"]["bake"]["status"], "baked");
+        assert_eq!(baked["report"]["bake"]["size"], json!([1024, 1024]));
+    }
 }
 
 // ============================================================================
@@ -1004,6 +1493,46 @@ fn wgpu_all_vfx_pipelines_bind_groups_and_resize_validate() {
     render_inst.prepare(&gpu, Some(sim_state.as_ref()), &frame);
     render_inst.resize(&gpu, [128, 96]);
     assert_eq!(render_inst.report()["extent"], json!([128, 96]));
+
+    // Exercise dynamic GPU buffer growth past legacy 2048 slots
+    let big_proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(json!({
+            "schema": 1,
+            "id": "gpu_4500",
+            "seed": 1,
+            "emitters": [
+                {
+                    "id": "sparks",
+                    "capacity": 3500,
+                    "spawn": { "rate": 0, "bursts": [{ "time": 0.0, "count": 3500 }] },
+                    "init": { "life": 2.0, "width": 0.1 },
+                    "render": [{ "type": "sprite", "softFadeDistance": 1.2 }]
+                },
+                {
+                    "id": "trails",
+                    "capacity": 1000,
+                    "spawn": { "rate": 0, "bursts": [{ "time": 0.0, "count": 1000 }] },
+                    "init": { "life": 2.0, "width": 0.08 },
+                    "render": [{ "type": "ribbon", "softFadeDistance": 0.8 }]
+                }
+            ]
+        })),
+        instances: vec![VfxInstanceSpec::default()],
+        ..Default::default()
+    });
+    let big_init = InitCtx {
+        project: &big_proj,
+        config: &big_proj.game.plugin_configs["vfx"],
+        seed: 7,
+    };
+    let big_state = VfxPlugin.init(&big_init).unwrap();
+    render_inst.prepare(&gpu, Some(big_state.as_ref()), &frame);
+    assert!(
+        render_inst.report()["slots"].as_u64().unwrap() >= 4500,
+        "GPU slot capacity must grow dynamically for 4500-slot effects: {}",
+        render_inst.report()
+    );
 
     let err = wait(scope.pop());
     assert!(

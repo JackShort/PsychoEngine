@@ -6,9 +6,9 @@ use crate::field::{
 };
 use crate::schema::{
     AtmosphereConfig, CAP, CLOUD, CloudConfig, CloudVolumeComponent, EVENT, FlowConfig,
-    GlobalRegionConfig, LightningAnchorComponent, PrecipConfig, REGION, RegionConfig, STRIDE,
-    SURFACE, StrikeConfig, SurfaceConfig, SurfaceReceiverComponent, U24, WeatherRegionComponent,
-    effect_bits, lane_bits, read_entity_component_raw, region_bits,
+    GlobalRegionConfig, LightningAnchorComponent, MAX_GRID_AXIS, MAX_GRID_CELLS, PrecipConfig,
+    REGION, RegionConfig, STRIDE, SURFACE, StrikeConfig, SurfaceConfig, SurfaceReceiverComponent,
+    U24, WeatherRegionComponent, effect_bits, lane_bits, read_entity_component_raw, region_bits,
 };
 use crate::sim::AtmosphereState;
 use serde_json::{Value, json};
@@ -524,10 +524,13 @@ impl AtmosphereState {
         if !crate::schema::valid_vec3(span, 0.01, 200_000.0) {
             return err(BAD, "span", 200_000);
         }
-        if resolution.iter().any(|&v| !(1..=8).contains(&v))
-            || resolution[0] * resolution[1] * resolution[2] > 256
+        if resolution.iter().any(|&v| !(1..=MAX_GRID_AXIS).contains(&v))
+            || resolution[0]
+                .saturating_mul(resolution[1])
+                .saturating_mul(resolution[2])
+                > MAX_GRID_CELLS
         {
-            return err(BAD, "resolution", 256);
+            return err(BAD, "resolution", MAX_GRID_CELLS);
         }
         if !fade.is_finite() || fade < 0.0 || fade > shortest(span) * 0.5 {
             return err(BAD, "fade", (shortest(span) * 0.5).max(0.0) as u32);
@@ -595,10 +598,16 @@ impl AtmosphereState {
         let seed = read_checked_u32(args, "seed", 73, 0, U24)?;
         let center = read_checked_vec3(args, "center", [0.0, 40.0, 0.0], -100_000.0, 100_000.0)?;
         let span = read_checked_vec3(args, "span", [800.0, 240.0, 600.0], 0.01, 200_000.0)?;
-        let res_f = read_checked_vec3(args, "resolution", [7.0, 5.0, 7.0], 1.0, 8.0)?;
+        let res_f = read_checked_vec3(
+            args,
+            "resolution",
+            [7.0, 5.0, 7.0],
+            1.0,
+            MAX_GRID_AXIS as f32,
+        )?;
         let res_u = res_f.map(|v| v as u32);
         if res_u.map(|v| v as f32) != res_f {
-            return err(BAD, "resolution", 256);
+            return err(BAD, "resolution", MAX_GRID_CELLS);
         }
         let fade = read_checked_f32(args, "fade", 0.0, 0.0, 100_000.0)?;
         let lanes = read_checked_u32(args, "lanes", 251, 1, 255)?;
@@ -621,21 +630,28 @@ impl AtmosphereState {
 
     pub fn delete_row(&mut self, g: usize, i: usize) {
         let len = self.n[g] as usize;
-        self.p.copy_within(at(g, i + 1)..at(g, len), at(g, i));
-        self.p[at(g, len - 1)..at(g, len)].fill([0.0; 4]);
+        let dst = at(&self.p, g, i);
+        let src = at(&self.p, g, i + 1);
+        let end = at(&self.p, g, len);
+        let last = at(&self.p, g, len - 1);
+        self.p.copy_within(src..end, dst);
+        self.p[last..end].fill([0.0; 4]);
         self.n[g] -= 1;
     }
 
     pub fn insert_row(&mut self, g: usize, r: &[Row]) {
         let len = self.n[g] as usize;
+        self.ensure_group_capacity(g, len + 1);
         let ord = order(g, r);
         let mut i = if g == REGION { 1 } else { 0 };
-        while i < len && order(g, &self.p[at(g, i)..]) < ord {
+        while i < len && order(g, &self.p[at(&self.p, g, i)..]) < ord {
             i += 1;
         }
-        let start = at(g, i);
-        self.p.copy_within(start..at(g, len), at(g, i + 1));
-        self.p[start..at(g, i + 1)].copy_from_slice(r);
+        let start = at(&self.p, g, i);
+        let end = at(&self.p, g, len);
+        let dst = at(&self.p, g, i + 1);
+        self.p.copy_within(start..end, dst);
+        self.p[start..dst].copy_from_slice(r);
         self.n[g] += 1;
     }
 
@@ -716,13 +732,15 @@ impl AtmosphereState {
         if prev.is_none() && clear != 0 {
             return err(MISSING, "id", k);
         }
-        if prev.is_none() && self.n[g] as usize >= CAP + usize::from(g == REGION) {
+        if prev.is_none() && self.n[g] as usize >= CAP.saturating_add(usize::from(g == REGION)) {
             return err(FULL, "id", CAP as u32);
         }
         let mut candidate = [[0.0; 4]; 13];
         let r = &mut candidate[..STRIDE[g]];
         if let Some(i) = prev {
-            r.copy_from_slice(&self.p[at(g, i)..at(g, i + 1)]);
+            let start = at(&self.p, g, i);
+            let end = at(&self.p, g, i + 1);
+            r.copy_from_slice(&self.p[start..end]);
         } else {
             init_row(g, r, k);
         }
@@ -779,7 +797,7 @@ impl AtmosphereState {
         let Some(i) = self.find(REGION, k) else {
             return err(MISSING, "id", k);
         };
-        let b = at(REGION, i);
+        let b = at(&self.p, REGION, i);
         let mut r = [[0.0; 4]; 13];
         r.copy_from_slice(&self.p[b..b + 13]);
         for f in if is_flow { FLOW } else { PRECIP } {
@@ -840,7 +858,7 @@ impl AtmosphereState {
         if end > U24 || (switch != 0 && (switch < now || switch > end || d.t < UINT)) {
             return err(TICK, "switchTick", end);
         }
-        let b = at(g, i);
+        let b = at(&self.p, g, i);
         let stride = STRIDE[g];
         let mut trial = [[0.0; 4]; 13];
         trial[..stride].copy_from_slice(&self.p[b..b + stride]);
@@ -859,9 +877,6 @@ impl AtmosphereState {
                 slot = Some(j);
             }
         }
-        let Some(slot) = slot else {
-            return err(FULL, "duration", CAP as u32);
-        };
         let switch = if d.t < UINT {
             0
         } else if switch == 0 {
@@ -870,7 +885,7 @@ impl AtmosphereState {
             switch
         };
         let easing = read_checked_u32(args, "easing", 0, 0, 1)?;
-        self.transitions[slot] = Tween {
+        let tween = Tween {
             field: f,
             g: g as u32,
             id: k,
@@ -881,19 +896,26 @@ impl AtmosphereState {
             from,
             to: target,
         };
+        if let Some(slot) = slot {
+            self.transitions[slot] = tween;
+        } else if self.transitions.len() < CAP {
+            self.transitions.push(tween);
+        } else {
+            return err(FULL, "duration", CAP as u32);
+        }
         Ok(())
     }
 
     pub fn advance(&mut self, tick: u32) {
-        let mut anchored = 0u32;
-        for j in 0..CAP {
+        let mut anchored = vec![false; self.n[CLOUD] as usize];
+        for j in 0..self.transitions.len() {
             let t = self.transitions[j];
             if t.field == 0 {
                 continue;
             }
             let g = t.g as usize;
             if let Some(i) = self.find(g, t.id) {
-                let b = at(g, i);
+                let b = at(&self.p, g, i);
                 let d = FIELDS[g][t.field.trailing_zeros() as usize];
                 let r = &mut self.p[b..b + STRIDE[g]];
                 let value = t.value(tick);
@@ -902,8 +924,8 @@ impl AtmosphereState {
                         r[5][2] += 1.0;
                         self.rebuilds = self.rebuilds.saturating_add(1);
                     }
-                    if t.field == 1 {
-                        anchored |= 1 << i;
+                    if t.field == 1 && i < anchored.len() {
+                        anchored[i] = true;
                     }
                 } else if t.field <= 4096 {
                     r[0][2] = ((r[0][2] as u32) | t.field) as f32;
@@ -925,10 +947,10 @@ impl AtmosphereState {
             }
         }
         for j in 0..self.n[CLOUD] as usize {
-            let b = at(CLOUD, j);
+            let b = at(&self.p, CLOUD, j);
             let drift = xyz(self.p[b + 4]);
             if self.controlled(CLOUD, self.p[b][0] as u32) == 0
-                && (anchored & (1 << j)) == 0
+                && !anchored[j]
                 && drift != [0.0; 3]
                 && tick as f32 != self.p[b + 5][3]
             {
@@ -985,9 +1007,10 @@ impl AtmosphereState {
         r[2] = [intensity, attack as f32, decay as f32, thunder as f32];
         r[3] = [event_id(0), event_id(8), event_id(9), cue as f32];
         r[4] = [base as f32, lumens, light_radius, 0.0];
-        if self.n[EVENT] as usize == CAP {
-            let expire = (0..CAP).find(|&i| {
-                let b = at(EVENT, i);
+        if self.n[EVENT] as usize >= CAP {
+            let ev_len = self.n[EVENT] as usize;
+            let expire = (0..ev_len).find(|&i| {
+                let b = at(&self.p, EVENT, i);
                 let [_, a, d, th] = self.p[b + 2];
                 (self.p[b + 1][0] + a + d).max(th) < now as f32
             });
@@ -1078,7 +1101,7 @@ impl AtmosphereState {
     // ========================================================================
 
     pub fn apply_global_region(&mut self, g: &GlobalRegionConfig) {
-        let b = at(REGION, 0);
+        let b = at(&self.p, REGION, 0);
         let mut mask = self.p[b][2] as u32;
         if let Some(v) = g.density {
             self.p[b + 9][0] = v;
@@ -1158,7 +1181,7 @@ impl AtmosphereState {
     }
 
     pub fn apply_region_config(&mut self, cfg: &RegionConfig) -> world::Result<()> {
-        if self.n[REGION] as usize >= CAP + 1 && self.find(REGION, cfg.id).is_none() {
+        if self.n[REGION] as usize >= CAP.saturating_add(1) && self.find(REGION, cfg.id).is_none() {
             return Err(format!("atmosphere supports at most {CAP} local regions"));
         }
         let mut r = [[0.0; 4]; 13];
@@ -1227,7 +1250,7 @@ impl AtmosphereState {
         }
         self.insert_row(REGION, &r);
         if let Some(slot) = self.find(REGION, cfg.id) {
-            let b = at(REGION, slot);
+            let b = at(&self.p, REGION, slot);
             if let Some(f) = &cfg.flow {
                 self.apply_flow_to_row(b, f);
             }

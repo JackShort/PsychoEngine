@@ -106,10 +106,10 @@ fn source(args: &Value, files: &Files) -> Result<Value> {
             "Select fine or coarse",
         )?;
         let mut prior = None;
-        for index in array(&asset["pieces"], "sourceAsset.pieces", 1, 32)? {
+        for index in array(&asset["pieces"], "sourceAsset.pieces", 1, SAFE_MAX_COUNT)? {
             let current = index
                 .as_u64()
-                .filter(|v| *v < 256)
+                .filter(|v| *v <= SAFE_MAX_U32 as u64)
                 .ok_or("Invalid source piece")?;
             require(
                 prior.map_or(true, |last| last < current),
@@ -332,12 +332,12 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
         parts.insert(cell.name.clone(), refs);
     }
     require(
-        models.as_object().unwrap().len() <= 96,
-        "Use at most 96 distinct piece surfaces",
+        models.as_object().unwrap().len() <= SAFE_MAX_COUNT,
+        "Surface asset count exceeds budget",
     )?;
     require(
-        triangles <= 4096,
-        "Generated mesh exceeds 4,096 triangles. Reduce cuts or simplify the input",
+        triangles <= SAFE_MAX_COUNT,
+        "Generated mesh triangle count exceeds budget",
     )?;
     if let Some(slots) = doc.get("surfaces") {
         for key in slots
@@ -380,7 +380,7 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
     }
     let data = json!({"version":1,"source":source,"models":models,"rights":grants,"pieces":parts});
     require(
-        bytes(&data).len() <= 4 * 1024 * 1024,
+        bytes(&data).len() <= MAX_SOURCE,
         "Split the solid into smaller source regions",
     )?;
     let key = digest(&data);

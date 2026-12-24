@@ -4,8 +4,8 @@
 use crate::air::{combine_wind, sample_air};
 use crate::collision;
 use crate::contact::Obstacle;
-use crate::indexed::{DeformationPacket, Edit, Sheet};
-use crate::records::{Data, EntityClothRecords, VERTS};
+use crate::indexed::{DeformationPacket, Edit, Sheet, SheetLayout};
+use crate::records::{Data, EntityClothRecords};
 use crate::rig::{self, BoneHistory, BonePose};
 use crate::schema::{
     EntityPose, Metrics, PanelFabric, pack_vec4, rotate_xyzw, sqrt_f32, vec_len, vec_limit,
@@ -50,39 +50,51 @@ struct Pin {
 }
 
 pub struct Work {
-    pub x: [Vec3; VERTS],
-    pub inverse: [f32; VERTS],
-    pub materials: [[f32; 4]; VERTS],
-    loads: [Vec3; VERTS],
-    mount: [Vec3; VERTS],
-    pin: [Pin; VERTS],
-    drive_nodes: [usize; VERTS],
+    pub x: Vec<Vec3>,
+    pub inverse: Vec<f32>,
+    pub materials: Vec<[f32; 4]>,
+    loads: Vec<Vec3>,
+    mount: Vec<Vec3>,
+    pin: Vec<Pin>,
+    drive_nodes: Vec<usize>,
     drive_count: usize,
-    links: [Link; 256],
-    folds: [Bend; 224],
-    lambda: [Vec3; 64],
-    center: [Vec3; 16],
-    pub around: [[u32; 3]; VERTS],
+    links: Vec<Link>,
+    folds: Vec<Bend>,
+    lambda: Vec<Vec3>,
+    center: Vec<Vec3>,
+    pub around: Vec<Vec<u32>>,
     pub collisions: collision::World,
 }
 
-impl Default for Work {
-    fn default() -> Self {
+impl Work {
+    fn new(
+        n: usize,
+        edges: usize,
+        bends: usize,
+        mounts: usize,
+        seams: usize,
+        self_contact: bool,
+    ) -> Self {
+        let words = n.div_ceil(32);
         Self {
-            x: [Vec3::ZERO; VERTS],
-            inverse: [0.0; VERTS],
-            materials: [[0.0; 4]; VERTS],
-            loads: [Vec3::ZERO; VERTS],
-            mount: [Vec3::ZERO; VERTS],
-            pin: [Pin::default(); VERTS],
-            drive_nodes: [0; VERTS],
+            x: vec![Vec3::ZERO; n],
+            inverse: vec![0.0; n],
+            materials: vec![[0.0; 4]; n],
+            loads: vec![Vec3::ZERO; n],
+            mount: vec![Vec3::ZERO; n],
+            pin: vec![Pin::default(); n],
+            drive_nodes: vec![0; n],
             drive_count: 0,
-            links: [Link::default(); 256],
-            folds: [Bend::default(); 224],
-            lambda: [Vec3::ZERO; 64],
-            center: [Vec3::ZERO; 16],
-            around: [[0; 3]; VERTS],
-            collisions: collision::World::default(),
+            links: vec![Link::default(); edges],
+            folds: vec![Bend::default(); bends],
+            lambda: vec![Vec3::ZERO; seams],
+            center: vec![Vec3::ZERO; mounts],
+            around: if self_contact {
+                vec![vec![0u32; words]; n]
+            } else {
+                Vec::new()
+            },
+            collisions: collision::World::new(n),
         }
     }
 }
@@ -151,25 +163,24 @@ fn height(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f32 {
     vec_unit((b - a).cross(c - a)).dot(d - a)
 }
 
-fn bend_mask(d: &Data, region: u32) -> [u32; 7] {
+fn bend_mask(d: &Data, region: u32) -> Vec<usize> {
     let (s, t) = (&d.surface, &d.textile);
-    let mut selected = [0u32; 7];
-    let mut adjacent = [[0u32; 3]; VERTS];
+    let n = s.vertices as usize;
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); n];
     for k in 0..s.edges as usize {
         if t.edge_group[k] == region {
             let a = s.links[2 * k] as usize;
             let b = s.links[2 * k + 1] as usize;
-            adjacent[a][b / 32] |= 1 << (b % 32);
-            adjacent[b][a / 32] |= 1 << (a % 32);
+            adjacent[a].push(b);
+            adjacent[b].push(a);
         }
     }
+    let mut selected = Vec::new();
     for k in 0..s.bends as usize {
         let a = s.hinges[4 * k] as usize;
         let b = s.hinges[4 * k + 1] as usize;
-        if (t.region[a] == region && t.region[b] == region)
-            || (adjacent[a][b / 32] & (1 << (b % 32))) != 0
-        {
-            selected[k / 32] |= 1 << (k % 32);
+        if (t.region[a] == region && t.region[b] == region) || adjacent[a].contains(&b) {
+            selected.push(k);
         }
     }
     selected
@@ -195,7 +206,7 @@ pub(crate) fn material_target(d: &Data, region: u32, property: u32) -> bool {
             )
         }),
         8 if region == 0 => s.bends != 0,
-        8 => bend_mask(d, region).iter().any(|&word| word != 0),
+        8 => !bend_mask(d, region).is_empty(),
         _ => false,
     }
 }
@@ -207,16 +218,12 @@ impl Work {
         let n = p.n as usize;
         self.materials[..n].copy_from_slice(&t.fabric[..n]);
         p.masses.fill(0.0);
-        let end = p
-            .edits
-            .iter()
-            .position(|m| m.property == 0)
-            .unwrap_or(p.edits.len());
-        let edits = &p.edits[..end];
-        let mut bend = t.bend;
-        let mut link_edits = [Edit::default(); 16];
-        let mut count = 0;
-        for m in edits {
+        let mut bend = t.bend[..s.bends as usize].to_vec();
+        let mut link_edits: Vec<Edit> = Vec::new();
+        for m in &p.edits {
+            if m.property == 0 {
+                continue;
+            }
             if m.property <= 4 {
                 for i in 0..n {
                     if m.region == 0 || m.region == t.region[i] {
@@ -225,18 +232,14 @@ impl Work {
                 }
             } else if m.property == 8 {
                 if m.region == 0 {
-                    bend[..s.bends as usize].fill(m.value);
+                    bend.fill(m.value);
                 } else {
-                    for (word, mut set) in bend_mask(d, m.region).into_iter().enumerate() {
-                        while set != 0 {
-                            bend[32 * word + set.trailing_zeros() as usize] = m.value;
-                            set &= set - 1;
-                        }
+                    for k in bend_mask(d, m.region) {
+                        bend[k] = m.value;
                     }
                 }
             } else {
-                link_edits[count] = *m;
-                count += 1;
+                link_edits.push(*m);
             }
         }
         for j in 0..s.triangles as usize {
@@ -269,7 +272,7 @@ impl Work {
             p.stats.mass += m;
             self.inverse[i] = 1.0 / m;
         }
-        let directional = &link_edits[..count];
+        let directional = &link_edits[..];
         for k in 0..s.edges as usize {
             let a = s.links[2 * k] as usize;
             let b = s.links[2 * k + 1] as usize;
@@ -357,9 +360,10 @@ impl Work {
         let a = &d.anchors;
         let origin = p.origin;
         p.pinned.fill(0);
-        let mut rotations = [[0.0, 0.0, 0.0, 1.0]; 16];
-        let mut bones = [BonePose::default(); 16];
-        for k in 0..p.mounts as usize {
+        let mounts = p.mounts as usize;
+        let mut rotations = vec![[0.0, 0.0, 0.0, 1.0]; mounts];
+        let mut bones = vec![BonePose::default(); mounts];
+        for k in 0..mounts {
             let g = &mut p.bind[k];
             let pose = pose_of(&g.body)
                 .ok_or_else(|| format!("cloth anchor target entity {:?} has no pose", g.body))?;
@@ -782,7 +786,7 @@ impl Work {
         c: &PanelFabric,
         ctx: &SurfaceStepCtx<'_>,
         physics: &mut Physics,
-        normal: &mut [Vec3; VERTS],
+        normal: &mut [Vec3],
     ) -> Result<()> {
         let s = &d.surface;
         let m = &mut p.m;
@@ -880,12 +884,20 @@ pub fn advance(
     pose_of: &impl Fn(&str) -> Option<EntityPose>,
     bone_history: &mut BoneHistory,
     physics: &mut Physics,
+    layout: SheetLayout,
     out: &mut DeformationPacket,
-    normal: &mut [Vec3; VERTS],
+    normal: &mut [Vec3],
 ) -> Result<Vec3> {
-    let mut w = Box::<Work>::default();
     let s = &d.surface;
     let n = p.n as usize;
+    let mut w = Work::new(
+        n,
+        s.edges as usize,
+        s.bends as usize,
+        p.mounts as usize,
+        p.seams as usize,
+        s.self_contact,
+    );
     let h = ctx.dt / p.substeps as f32;
     let h2 = h * h;
     let origin = pose.translation + rotate_xyzw(c.offset, pose.rotation);
@@ -912,7 +924,7 @@ pub fn advance(
             );
             p.v[i] = Vec3::ZERO;
         } else {
-            out[104 + i] = pack_vec4(p.x[i], 0.0).map(f32::to_bits);
+            out[layout.off_before + i] = pack_vec4(p.x[i], 0.0).map(f32::to_bits);
             p.x[i] += shift;
         }
     }
@@ -920,7 +932,7 @@ pub fn advance(
     w.pins(p, d, h2, shift, reset, ctx, pose_of, bone_history, physics)?;
     if reset {
         for i in 0..n {
-            out[104 + i] = pack_vec4(p.x[i], 0.0).map(f32::to_bits);
+            out[layout.off_before + i] = pack_vec4(p.x[i], 0.0).map(f32::to_bits);
         }
     }
     w.air(p, d, c, ctx);

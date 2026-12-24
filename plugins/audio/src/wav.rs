@@ -186,8 +186,8 @@ impl<'a> Input<'a> {
             );
         }
         let total_frames = data.len() / stride;
-        if graph && total_frames > 180 * rate {
-            return Err("sample exceeds 180 seconds".into());
+        if graph && total_frames > (3 * (MAX_FRAMES / RATE)).saturating_mul(rate) {
+            return Err("sample exceeds 3 hours".into());
         }
         let (start, end) = range.map_or((0, total_frames), |s| (s.start, s.end));
         if start >= end || end > total_frames {

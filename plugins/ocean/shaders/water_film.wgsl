@@ -2,7 +2,7 @@
 // Linked with common.wgsl + render::link_shader(..., true).
 
 @group(1) @binding(0) var<uniform> ocean: OceanUniform;
-@group(1) @binding(1) var<storage, read> sea: array<vec4f, 46>;
+@group(1) @binding(1) var<storage, read> sea: array<vec4f>;
 @group(1) @binding(2) var fftLong: texture_2d<f32>;
 @group(1) @binding(3) var fftMid: texture_2d<f32>;
 @group(1) @binding(4) var fftShort: texture_2d<f32>;

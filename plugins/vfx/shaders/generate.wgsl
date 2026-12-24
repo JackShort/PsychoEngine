@@ -118,9 +118,10 @@ fn vfx_run_op(
 
 @compute @workgroup_size(64)
 fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let inst_stride = max(vfx.ids.y, 16u);
     let head = group.x * 66u;
-    let base = 3200u + (group.x / 16u) * 208u;
-    let instance = 17u * (group.x % 16u);
+    let base = 3200u + (group.x / inst_stride) * 208u;
+    let instance = 17u * (group.x % inst_stride);
     let control = controls[instance];
     let count = code[base];
     let result = code[base + 6u];

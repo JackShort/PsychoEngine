@@ -1,5 +1,5 @@
 // Opaque woven PBR & diagnostic overlay draw shader for indexed cloth surfaces.
-// Deformation ABI 1/2: each slot owns 1,376 vec4 words.
+// Dynamic self-describing sheet packet layout (no fixed vertex/face/stride ceilings).
 // Linked with `lighting.wgsl` + core @group(0) via `render::link_shader(..., true)`.
 
 @group(1) @binding(0) var<uniform> cloth: ClothUniform;
@@ -7,7 +7,7 @@
 @group(1) @binding(2) var<storage, read> remap: array<vec4u>;
 @group(1) @binding(3) var<storage, read> prints: array<vec4u>;
 @group(1) @binding(4) var<storage, read> curves: array<vec4u>;
-@group(1) @binding(5) var<storage, read> draw_ranges: array<u32>;
+@group(1) @binding(5) var<storage, read> draw_ranges: array<vec2u>;
 
 struct FabricVertex {
     @builtin(position) clip: vec4f,
@@ -22,17 +22,39 @@ struct FabricVertex {
     @location(8) bary: vec3f,
 }
 
+fn cloth_offsets_a(base: u32) -> vec4u { return bitcast<vec4u>(fabric[base + 8u]); }
+fn cloth_offsets_b(base: u32) -> vec4u { return bitcast<vec4u>(fabric[base + 9u]); }
+fn sheet_slot(base: u32) -> u32 { return cloth_offsets_b(base).w; }
+
 fn sim_corner(base: u32, j: u32) -> u32 {
-    return bitcast<vec4u>(fabric[base + 296u + j / 4u])[j % 4u];
+    let off = cloth_offsets_a(base).w;
+    return bitcast<vec4u>(fabric[base + off + j / 4u])[j % 4u];
 }
-fn cloth_point(base: u32, idx: u32) -> vec4f { return fabric[base + 8u + idx]; }
-fn before_point(base: u32, idx: u32) -> vec4f { return fabric[base + 104u + idx]; }
-fn normal_point(base: u32, idx: u32) -> vec4f { return fabric[base + 200u + idx]; }
+fn render_corner(base: u32, j: u32) -> u32 {
+    let off = cloth_offsets_b(base).z;
+    return bitcast<vec4u>(fabric[base + off + j / 4u])[j % 4u];
+}
+fn cloth_point(base: u32, idx: u32) -> vec4f {
+    return fabric[base + cloth_offsets_a(base).x + idx];
+}
+fn before_point(base: u32, idx: u32) -> vec4f {
+    return fabric[base + cloth_offsets_a(base).y + idx];
+}
+fn normal_point(base: u32, idx: u32) -> vec4f {
+    return fabric[base + cloth_offsets_a(base).z + idx];
+}
+fn render_uv(base: u32, vertex: u32) -> vec2f {
+    let pair = fabric[base + cloth_offsets_b(base).x + vertex / 2u];
+    return select(pair.xy, pair.zw, vertex % 2u == 1u);
+}
+fn render_binding(base: u32, vertex: u32) -> vec4f {
+    return fabric[base + cloth_offsets_b(base).y + vertex];
+}
 
 fn display_count(base: u32, physical: u32) -> u32 {
     let word = bitcast<u32>(fabric[base + 4u].w);
     let n = word >> 8u;
-    return select(physical, n, (word & 255u) == 2u && n > physical && n <= 96u);
+    return select(physical, n, (word & 255u) == 2u && n > physical);
 }
 
 fn display_face(base: u32, code: u32, limits: vec4u) -> vec3u {
@@ -67,15 +89,26 @@ fn cubic_delta(p: vec3f, a: vec3f, b: vec3f, q: vec3f, t: f32) -> vec3f {
     return x * min(1.0, 0.085 * length(e) * inverseSqrt(max(1e-16, dot(x, x))));
 }
 
+fn curve_lock(lock_base: u32, lock_count: u32, idx: u32) -> bool {
+    let v4 = idx / 128u;
+    if (v4 >= lock_count) { return false; }
+    let lane = (idx / 32u) % 4u;
+    return (curves[lock_base + v4][lane] & (1u << (idx % 32u))) != 0u;
+}
+
 fn curve_sample(base: u32, vertex: u32, now: vec3f, was: vec3f, n: vec3f) -> CurveSample {
     let linear = CurveSample(now, was, n);
-    let slot = base / 1376u;
+    let slot = sheet_slot(base);
     if (slot >= cloth.params.w) { return linear; }
-    let start = slot * 130u;
-    let header = curves[start];
+    let dir = curves[slot];
     let ids = bitcast<vec4u>(fabric[base + 4u]);
-    if (header.x == 0u || any(header.xyz != ids.xyz)) { return linear; }
-    let word = curves[start + 2u + vertex / 4u][vertex % 4u];
+    if (dir.x == 0u || dir.w == 0u || any(dir.xyz != ids.xyz)) { return linear; }
+    let cmeta = curves[dir.w];
+    if (vertex >= cmeta.z) { return linear; }
+    let lock_base = dir.w + 1u;
+    let lock_count = cmeta.y;
+    let word_base = lock_base + lock_count;
+    let word = curves[word_base + vertex / 4u][vertex % 4u];
     if (word == 0u) { return linear; }
     let x = word & 127u;
     let a = (word >> 7u) & 127u;
@@ -85,18 +118,17 @@ fn curve_sample(base: u32, vertex: u32, now: vec3f, was: vec3f, n: vec3f) -> Cur
         return linear;
     }
     let t = f32(word >> 28u) / 12.0;
-    let g = curves[start + 1u];
-    let lock_a = (g[a / 32u] & (1u << (a % 32u))) != 0u;
-    let lock_b = (g[b / 32u] & (1u << (b % 32u))) != 0u;
+    let lock_a = curve_lock(lock_base, lock_count, a);
+    let lock_b = curve_lock(lock_base, lock_count, b);
     let pt_a = cloth_point(base, a);
     let pt_b = cloth_point(base, b);
     let pt_u = before_point(base, a);
     let pt_v = before_point(base, b);
-    let lock_x = (g[x / 32u] & (1u << (x % 32u))) != 0u;
-    let lock_y = (g[y / 32u] & (1u << (y % 32u))) != 0u;
+    let lock_x = curve_lock(lock_base, lock_count, x);
+    let lock_y = curve_lock(lock_base, lock_count, y);
     let left = select(x, a, lock_a && lock_b && !lock_x);
     let right = select(y, b, lock_a && lock_b && !lock_y);
-    let amp = select(bitcast<f32>(header.w), 0.0, pt_a.w > 0.5 && pt_b.w > 0.5);
+    let amp = select(bitcast<f32>(cmeta.x), 0.0, pt_a.w > 0.5 && pt_b.w > 0.5);
     let ca = cubic_delta(cloth_point(base, left).xyz, pt_a.xyz, pt_b.xyz, cloth_point(base, right).xyz, t);
     let cb = cubic_delta(before_point(base, left).xyz, pt_u.xyz, pt_v.xyz, before_point(base, right).xyz, t);
     let normal = cloth_unit(mix(normal_point(base, a).xyz, normal_point(base, b).xyz, t));
@@ -108,12 +140,12 @@ fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) batch: u32) -
     var o: FabricVertex;
     o.clip = vec4f(2.0, 2.0, 2.0, 1.0);
     if (batch >= cloth.params.y) { return o; }
-    let part = draw_ranges[batch];
-    let slot = part >> 8u;
+    let range = draw_ranges[batch];
+    let base = range.x;
+    let slot = sheet_slot(base);
     if (slot >= cloth.ids.y) { return o; }
-    let base = slot * 1376u;
     let limits = bitcast<vec4u>(fabric[base + 5u]);
-    let face = (part & 255u) * 32u + i / 3u;
+    let face = range.y + i / 3u;
     let corner = i % 3u;
     let mode = u32(fabric[base + 6u].w);
     let graph = mode == 2u || mode == 5u;
@@ -126,7 +158,8 @@ fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) batch: u32) -
     let owner = bitcast<u32>(fabric[base + 4u].x);
     var linked = false;
     for (var s = 0u; s < cloth.params.x; s++) {
-        if (remap[s * 129u].z == owner && remap[s * 129u].x > 0u) {
+        let h0 = remap[s * 2u];
+        if (h0.z == owner && h0.x > 0u) {
             linked = true;
             break;
         }
@@ -153,10 +186,9 @@ fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) batch: u32) -
         o.diagnostics = vec3f(a.w, b.w, n.w);
         return o;
     }
-    let packed = bitcast<vec4u>(fabric[base + 1184u + face / 4u])[face % 4u];
-    let vertex = (packed >> (10u * corner)) & 1023u;
+    let vertex = render_corner(base, face * 3u + corner);
     if (vertex >= limits.z) { return o; }
-    let binding = fabric[base + 672u + vertex];
+    let binding = render_binding(base, vertex);
     let tri = display_face(base, u32(binding.x), limits);
     let a = tri.x;
     let b = tri.y;
@@ -185,14 +217,13 @@ fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) batch: u32) -
     let prior = fabric[base + 7u].xyz + fit.prior;
     let factor = select(clamp(cloth.clock.w, 0.0, 1.0), 1.0, fabric[base + 7u].w < 0.0);
     let pos = mix(prior, present, factor);
-    let pair = fabric[base + 416u + vertex / 2u];
     o.clip = f.clip * vec4f(pos, 1.0);
     if (linked) { o.clip.z += 0.00001 * o.clip.w; }
     o.pos = pos;
     o.before = prior;
     o.normal = fit.normal;
     o.tangent = cloth_unit(q.xyz - p.xyz);
-    o.uv = select(pair.xy, pair.zw, vertex % 2u == 1u);
+    o.uv = render_uv(base, vertex);
     o.base = base;
     o.gap = 0.0;
     o.diagnostics = vec3f(now.w, then.w, n.w);
@@ -298,7 +329,7 @@ fn fs_main(i: FabricVertex) -> ClothSurfaceOut {
         let zig = st.x * 54.0 + 0.46 * abs(fract(st.y * 19.0) - 0.5);
         cloth_col *= 1.0 + 0.058 * ripple_yarn(zig, aa * 54.0);
     }
-    let slot = i.base / 1376u;
+    let slot = sheet_slot(i.base);
     let mark_base = slot * 9u;
     if (slot < cloth.params.z
         && prints[mark_base].w == 1u

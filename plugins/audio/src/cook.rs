@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use world::Result;
 
-pub const MAX_WIRE: usize = 32 << 20;
-pub const MAX_HEADER: usize = 1 << 20;
-pub const MAX_FILES: usize = 32;
+pub const MAX_WIRE: usize = 512 << 20;
+pub const MAX_HEADER: usize = 16 << 20;
+pub const MAX_FILES: usize = 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub type Files<'a> = BTreeMap<String, &'a [u8]>;
 
@@ -158,8 +159,8 @@ pub fn handler(method: &str, arguments: &Value, files: &Files<'_>) -> Reply {
     // Serialize through Value so key ordering agrees with the engine's
     // document store. The recipe can outlive a particular private receipt.
     let raw = serde_json::to_vec(&json!(args)).map_err(|e| e.to_string())?;
-    if raw.len() > 512 * 1024 {
-        return Err("audio document exceeds 512 KiB".into());
+    if raw.len() > MAX_DOCUMENT_BYTES {
+        return Err("audio document exceeds 16 MiB".into());
     }
     let digest = hash(&raw);
     let order: Vec<_> = plan
@@ -267,9 +268,9 @@ pub fn describe(args: &Value, files: &Files<'_>) -> Reply {
             "sourceRange": "native frame clock before resampling", "delivery": "PCM16 RIFF/WAVE"
         },
         "limits": {
-            "files": MAX_FILES, "steps": 96, "clipFrames": MAX_FRAMES, "liveFrames": MAX_LIVE,
-            "workUnits": MAX_WORK, "packetBytes": MAX_WIRE, "documentBytes": 512 * 1024,
-            "markers": sound::CUES, "loops": sound::LOOPS, "voicesPerSynth": 32, "pointsPerControl": 64
+            "files": MAX_FILES, "steps": recipe::MAX_STEPS, "clipFrames": MAX_FRAMES, "liveFrames": MAX_LIVE,
+            "workUnits": MAX_WORK, "packetBytes": MAX_WIRE, "documentBytes": MAX_DOCUMENT_BYTES,
+            "markers": sound::CUES, "loops": sound::LOOPS, "voicesPerSynth": crate::synth::MAX_VOICES, "pointsPerControl": crate::synth::MAX_CONTROL_POINTS
         },
         "methods": {
             "arrange": "Compile a music and acoustic controller with its continuous graphs. Set doppler:{} on a sustained emitter to follow motion. See examples.flyby.",

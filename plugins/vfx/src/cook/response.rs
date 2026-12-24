@@ -59,7 +59,7 @@ fn read(v:&Value)->Check<sim::EventView>{
         source:required(v,"emitter",1,u32::MAX)?,
         target:required(v,"target",1,u32::MAX)?,
         count:required(v,"count",1,256)?,
-        parent:required(v,"parent",0x80_0000,0xff_ffff)?,
+        parent:required(v,"parent",0x80_0000,0x7f7f_ffff)?,
         position:lanes(v,"position")?,normal:lanes(v,"normal")?,
         velocity:lanes(v,"velocity")?,tint:lanes(v,"tint")?,attributes:lanes(v,"attributes")?,
     };

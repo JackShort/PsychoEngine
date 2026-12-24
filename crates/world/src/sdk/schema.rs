@@ -33,7 +33,7 @@ pub struct Schema {
 }
 impl Schema{
     pub fn definition(&self,path:&str,depth:usize)->Result<()>{
-        if depth>12||self.properties.len()>128||self.choices.len()>128{return Err(format!("{path}: schema budget exceeded"))}
+        if depth>12||self.properties.len()>4096||self.choices.len()>4096{return Err(format!("{path}: schema budget exceeded"))}
         let error=|msg:&str|Err(format!("{path}: {msg}"));
         if !self.required.iter().all(|k|self.properties.contains_key(k)){return error("unknown required property")}
         if self.kind!="object"&&!self.properties.is_empty(){return error("properties require an object schema")}
@@ -47,7 +47,7 @@ impl Schema{
                 s.definition(&format!("{path}.{k}"),depth+1)?
             },
             "array"=>{
-                if self.max_items.unwrap_or(1024)>8192{return error("collection exceeds 8192 elements")}
+                if self.max_items.unwrap_or(1024)>crate::budgets::SAFE_MAX_COUNT{return error("collection exceeds safe element limit")}
                 self.items.as_deref().ok_or_else(||format!("{path}: array needs items"))?.definition(&format!("{path}[]"),depth+1)?
             }
             "number"|"integer"|"boolean"|"string"|"ref"|"vec2"|"vec3"|"quat"|"null"=>{},

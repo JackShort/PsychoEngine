@@ -17,7 +17,7 @@ pub struct Part {
 pub struct Bond {
     pub label: String,
     pub key: u32,
-    pub edge: u32,
+    pub edge: BitSet,
     pub centre: V,
     pub value: Value,
     pub material: String,
@@ -31,8 +31,8 @@ pub struct Assembly {
     pub name: String,
     pub parts: Vec<Part>,
     pub joins: Vec<Bond>,
-    pub groups: BTreeMap<String, u32>,
-    pub pins: u32,
+    pub groups: BTreeMap<String, BitSet>,
+    pub pins: BitSet,
     pub anchors: Vec<Value>,
     pub support: Option<String>,
     pub rest: V,
@@ -142,23 +142,15 @@ fn piece(collection: &str, x: &Value, default: &str, doc: &Value) -> Result<Part
     })
 }
 
-pub fn bit(i: usize) -> u32 {
-    1u32 << i
+pub fn bit(i: usize) -> BitSet {
+    BitSet::from_bit(i)
 }
-pub fn multiple(n: usize) -> u32 {
-    u32::MAX >> (32 - n)
+pub fn multiple(n: usize) -> BitSet {
+    BitSet::low(n)
 }
-pub fn names(parts: &[Part], mask: u32) -> Vec<&str> {
-    parts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            if mask & bit(i) != 0 {
-                Some(p.name.as_str())
-            } else {
-                None
-            }
-        })
+pub fn names<'a>(parts: &'a [Part], mask: &BitSet) -> Vec<&'a str> {
+    mask.iter()
+        .filter_map(|i| parts.get(i).map(|p| p.name.as_str()))
         .collect()
 }
 
@@ -204,7 +196,7 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
             .position(|p| v == &p.name)
             .ok_or_else(|| format!("Unknown member {v}"))
     };
-    let explicit = optional(doc, "joins", B)?;
+    let explicit = optional(doc, "joins", SAFE_MAX_COUNT)?;
     for item in explicit {
         check_keys(
             item,
@@ -225,7 +217,7 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
         let a = index(&item["first"])?;
         let b = index(&item["second"])?;
         require(
-            a != b && edges.insert(bit(a) | bit(b)),
+            a != b && edges.insert(BitSet::from_pair(a, b)),
             "Use one join per distinct pair",
         )?;
         let n = vector(&item["normal"], "normal", -1., 1.)?;
@@ -243,7 +235,7 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
                 continue;
             }
             if let Some((centre, normal, area)) = pair_contact(a, b, gap)? {
-                if !automatic || edges.contains(&(bit(i) | bit(j))) {
+                if !automatic || edges.contains(&BitSet::from_pair(i, j)) {
                     continue;
                 }
                 let axis = normal
@@ -264,12 +256,15 @@ fn bind(doc: &Value, kind: &str, parts: &[Part]) -> Result<Vec<Bond>> {
             }
         }
     }
-    require(proposed.len() <= B, "Assembly exceeds 96 joins")?;
+    require(
+        proposed.len() <= SAFE_MAX_COUNT,
+        "Assembly exceeds join budget",
+    )?;
     for src in proposed {
         let label = src["id"].as_str().unwrap().to_owned();
         let key = tag(&json!([name, label]));
         require(keys.insert(key), "Join names or numeric keys collide")?;
-        let edge = bit(index(&src["first"])?) + bit(index(&src["second"])?);
+        let edge = BitSet::from_pair(index(&src["first"])?, index(&src["second"])?);
         let centre = vector(&src["centre"], "join.centre", -20000., 20000.)?;
         let area = number(&src["area"], "join.area", 1e-9, 1e8)?;
         let material = profile(&src, kind)?.to_owned();
@@ -382,7 +377,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
     let name = id(&doc["id"], "collection.id")?;
     let kind = profile(doc, "stone")?;
     author::resolve(kind, doc.get("properties"))?;
-    let mut parts = array(&doc["pieces"], "pieces", 1, N)?
+    let mut parts = array(&doc["pieces"], "pieces", 1, SAFE_MAX_COUNT)?
         .iter()
         .map(|p| piece(&name, p, kind, doc))
         .collect::<Result<Vec<_>>>()?;
@@ -406,17 +401,17 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
     }
     if let Some(v) = doc.get("groups") {
         let listed = v.as_object().ok_or("groups expects a mapping")?;
-        require(listed.len() <= 96, "Limit named groups to 96")?;
+        require(listed.len() <= SAFE_MAX_COUNT, "Too many named groups")?;
         for (group, row) in listed {
             id(&json!(group), "group")?;
-            let mut mask = 0;
-            for member in array(row, "members", 1, N)? {
+            let mut mask = BitSet::new();
+            for member in array(row, "members", 1, SAFE_MAX_COUNT)? {
                 let i = parts
                     .iter()
                     .position(|p| member == &p.name)
                     .ok_or("Unknown group member")?;
-                require(mask & bit(i) == 0, "Group contains duplicate members")?;
-                mask |= bit(i);
+                require(!mask.has(i), "Group contains duplicate members")?;
+                mask.insert(i);
             }
             require(
                 groups.insert(group.clone(), mask).is_none(),
@@ -424,7 +419,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
             )?;
         }
     }
-    let mut pins = 0;
+    let mut pins = BitSet::new();
     let free = flag(doc, "free", false)?;
     let target = doc
         .get("support")
@@ -432,19 +427,19 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         .transpose()?
         .unwrap_or_else(|| "world".into());
     let mut anchors = vec![];
-    for g in optional(doc, "anchors", N)? {
+    for g in optional(doc, "anchors", SAFE_MAX_COUNT)? {
         let k = id(g, "anchor")?;
         let m = groups
             .get(&k)
             .ok_or_else(|| format!("Unknown anchor {k}"))?;
-        require(pins & m == 0, "Duplicate anchor on a member")?;
-        pins |= m;
+        require(!pins.intersects(m), "Duplicate anchor on a member")?;
+        pins.union_with(m);
         anchors.push(json!({"group":k,"target":target}));
     }
     let support = (target != "world").then_some(target);
-    require(!free || pins == 0, "Free assemblies cannot have anchors")?;
+    require(!free || pins.is_empty(), "Free assemblies cannot have anchors")?;
     require(
-        support.is_none() || pins != 0,
+        support.is_none() || !pins.is_empty(),
         "An explicit support needs an anchor",
     )?;
     if let Some(s) = &support {
@@ -458,6 +453,8 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         joins.iter().all(|b| keys.insert(b.key)),
         "A part and a connection share a numeric key",
     )?;
+    let default_limit = (parts.len() as u32).max(64);
+    let default_active = (parts.len() as u32).max(32);
     Ok(Assembly {
         name,
         parts,
@@ -472,13 +469,13 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         spin: optional_vector(doc, "spin", 100.)?,
         query_motion: doc["motion"] == "query",
         body: doc.get("body").cloned(),
-        limit: uint(doc, "poolLimit", 1, 64, 64)? as usize,
-        active: uint(doc, "active", 1, 32, 32)?,
-        rate: uint(doc, "rate", 1, 96, 8)?,
+        limit: uint(doc, "poolLimit", 1, SAFE_MAX_U32, default_limit)? as usize,
+        active: uint(doc, "active", 1, SAFE_MAX_U32, default_active)?,
+        rate: uint(doc, "rate", 1, SAFE_MAX_U32, 8)?,
         impulse: field(doc, "impulseScale", 0., 1e4, 0.)?,
         radius: field(doc, "impactRadius", 0., 1e4, 0.)?,
         floor: field(doc, "impactFloor", 0., 1e7, 0.)?,
-        capacity: uint(doc, "cosmeticPieces", 0, 2048, 800)?,
+        capacity: uint(doc, "cosmeticPieces", 0, SAFE_MAX_U32, 800)?,
         effects: doc.get("effects").cloned(),
     })
 }

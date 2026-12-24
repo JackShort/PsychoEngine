@@ -8,9 +8,23 @@ use glam::Vec2;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 pub type Row = [f32; 4];
-pub type Sea = [Row; 46];
+pub type Sea = Vec<Row>;
 pub type ModesPacket = [Row; 823];
 pub type Sample = (f32, [f32; 3], [f32; 3]);
+
+pub const SEA_HEADER_WORDS: usize = 7;
+pub const SEA_MIN_WORDS: usize = 48;
+
+pub fn empty_sea() -> Sea {
+    let mut s = vec![[0.0; 4]; SEA_MIN_WORDS];
+    s[6] = [
+        SEA_HEADER_WORDS as f32,
+        SEA_HEADER_WORDS as f32,
+        SEA_HEADER_WORDS as f32,
+        SEA_HEADER_WORDS as f32,
+    ];
+    s
+}
 
 const G: f32 = 9.81;
 const DK: f32 = TAU / 192.0;
@@ -262,7 +276,7 @@ impl Modes {
 
 /// Prepare 62 directional JONSWAP wind modes + 2 independent swells from the `sea` header.
 /// `frame` is how far the origin has moved in XZ since the level opened.
-pub fn prepare(header: &Sea, frame: [f32; 2]) -> Modes {
+pub fn prepare(header: &[Row], frame: [f32; 2]) -> Modes {
     let [level, time, speed, fetch] = header[0];
     let [wx, wz, cx, cz] = header[1];
     let mut m = Modes {

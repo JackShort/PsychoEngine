@@ -23,35 +23,39 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (p.velocityLife.w <= 0.0 || (flags & 4u) == 0u) {
         return;
     }
+    let words = (n + 31u) / 32u;
     let key = flags & 0x0fff0000u;
-    let word = i / 32u;
-    let base = ((flags >> 24u) & 15u) * 64u;
-    let bit = 1u << (i % 32u);
+    let word = i >> 5u;
+    let base = vfx_instance(flags) * words;
+    let bit = 1u << (i & 31u);
     let lower = bit - 1u;
     let higher = ~(lower | bit);
-    var before = 0u;
-    var after = 64u;
-    for (var k = 0u; k < 64u; k++) {
-        let occupied = atomicLoad(&chainBits[base + k]) != 0u;
-        if (k < word && occupied) {
-            before = max(before, k + 1u);
-        }
-        if (k > word && occupied) {
-            after = min(after, k);
-        }
-    }
     var left = n;
-    var right = n;
     let own = atomicLoad(&chainBits[base + word]);
     if ((own & lower) != 0u) {
         left = word * 32u + firstLeadingBit(own & lower);
-    } else if (before != 0u) {
-        left = (before - 1u) * 32u + firstLeadingBit(atomicLoad(&chainBits[base + before - 1u]));
+    } else {
+        var k = word;
+        while (k > 0u) {
+            k -= 1u;
+            let bits = atomicLoad(&chainBits[base + k]);
+            if (bits != 0u) {
+                left = k * 32u + firstLeadingBit(bits);
+                break;
+            }
+        }
     }
+    var right = n;
     if ((own & higher) != 0u) {
         right = word * 32u + firstTrailingBit(own & higher);
-    } else if (after < 64u) {
-        right = after * 32u + firstTrailingBit(atomicLoad(&chainBits[base + after]));
+    } else {
+        for (var k = word + 1u; k < words; k++) {
+            let bits = atomicLoad(&chainBits[base + k]);
+            if (bits != 0u) {
+                right = k * 32u + firstTrailingBit(bits);
+                break;
+            }
+        }
     }
     if (left < n && ((flags & 2048u) != 0u ||
         (bitcast<u32>(dots[left].data.z) & 0x0fff0000u) != key)) {

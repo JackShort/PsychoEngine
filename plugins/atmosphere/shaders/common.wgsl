@@ -1,5 +1,5 @@
 // Shared Atmosphere helpers linked against core @group(0) Frame (`f`).
-// Expects `@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;` in the pass shader.
+// Expects `@group(1) @binding(0) var<storage, read> storm: array<vec4f>;` in the pass shader.
 
 struct StormSurface {
     @location(0) color: vec4f,
@@ -22,16 +22,49 @@ fn layers() -> u32 {
     return min(u32(storm[3].w), select(2u, 1u, compactProfile()));
 }
 
+fn regionOffset() -> u32 {
+    let off = u32(storm[6].x);
+    return select(12u, off, off >= 12u);
+}
+
+fn cloudOffset() -> u32 {
+    let off = u32(storm[6].y);
+    return select(132u, off, off >= 12u);
+}
+
+fn surfaceOffset() -> u32 {
+    let off = u32(storm[6].z);
+    return select(180u, off, off >= 12u);
+}
+
+fn eventOffset() -> u32 {
+    let off = u32(storm[6].w);
+    return select(212u, off, off >= 12u);
+}
+
+fn cloudAtlasSlots() -> u32 {
+    let slots = u32(storm[8].x);
+    return select(8u, slots, slots > 0u);
+}
+
+fn cloudCount() -> u32 {
+    return min(u32(storm[2].y), cloudAtlasSlots());
+}
+
 fn cloudEnabled(i: u32) -> bool {
-    return effect(1u) && i < u32(storm[2].y) && u32(storm[132u + i * 6u].w) <= layers();
+    if (!effect(1u) || i >= cloudCount()) {
+        return false;
+    }
+    return u32(storm[cloudOffset() + i * 6u].w) <= layers();
 }
 
 fn flashes() -> f32 {
     var peak = 0.0;
     if (effect(8u)) {
-        let count = min(8u, u32(storm[2].w));
+        let count = u32(storm[2].w);
+        let base = eventOffset();
         for (var k = 0u; k < count; k++) {
-            peak = max(peak, storm[213u + 5u * k].w);
+            peak = max(peak, storm[base + 1u + 5u * k].w);
         }
     }
     return peak;

@@ -165,12 +165,10 @@ impl Hull {
     }
 }
 
-pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
-    let members = parts
+pub fn exact(parts: &[Part], mask: &BitSet) -> Result<Hull> {
+    let members = mask
         .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & bit(*i) != 0)
-        .map(|(_, p)| p.solid.as_ref().ok_or_else(|| "No solid".to_string()))
+        .map(|i| parts[i].solid.as_ref().ok_or_else(|| "No solid".to_string()))
         .collect::<Result<Vec<_>>>()?;
     require(!members.is_empty(), "Empty convex set")?;
     let all = || members.iter().flat_map(|s| s.vertices.iter().copied());
@@ -199,10 +197,8 @@ pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
     require(known.len() <= 124, "More than 124 support faces")?;
     let mut mass = 0.;
     let mut pivot = ZERO;
-    for (i, p) in parts.iter().enumerate() {
-        if mask & bit(i) == 0 {
-            continue;
-        }
+    for i in mask.iter() {
+        let p = &parts[i];
         mass += p.mass;
         pivot = geometry::add(pivot, geometry::scale(p.centre, p.mass));
     }
@@ -282,7 +278,7 @@ pub fn exact(parts: &[Part], mask: u32) -> Result<Hull> {
 
 pub struct Plan {
     policy: String,
-    candidates: BTreeMap<u32, Result<compound::Candidate>>,
+    candidates: BTreeMap<BitSet, Result<compound::Candidate>>,
 }
 impl Plan {
     pub fn new(a: &recipe::Assembly, l: &graph::Layout, policy: &str) -> Result<Self> {
@@ -300,17 +296,18 @@ impl Plan {
         for mask in l
             .slots
             .iter()
-            .copied()
+            .cloned()
             .chain((0..a.parts.len()).filter(|_| !a.free).map(bit))
         {
-            let entry = candidates.entry(mask).or_insert_with(|| match &leaves {
-                Some(parts) => compound::combine(&a.parts, parts, mask),
-                None => exact(&a.parts, mask).map(compound::Candidate::one),
+            let entry = candidates.entry(mask.clone()).or_insert_with(|| match &leaves {
+                Some(parts) => compound::combine(&a.parts, parts, &mask),
+                None => exact(&a.parts, &mask).map(compound::Candidate::one),
             });
             if matches!(policy, "convex" | "compound") {
                 if let Err(error) = entry {
                     return Err(format!(
-                        "Owner mask {mask} needs a different collider. {error}"
+                        "Owner mask {} needs a different collider. {error}",
+                        mask.to_json_compact()
                     ));
                 }
             }
@@ -320,11 +317,11 @@ impl Plan {
             policy: policy.to_string(),
         })
     }
-    pub fn selected(&self, mask: u32) -> Option<&compound::Candidate> {
+    pub fn selected(&self, mask: &BitSet) -> Option<&compound::Candidate> {
         if self.policy == "innerBox" {
             None
         } else {
-            self.candidates.get(&mask)?.as_ref().ok()
+            self.candidates.get(mask)?.as_ref().ok()
         }
     }
     pub fn summarize(&self, out: &mut package::Outcome) -> Result<Value> {
@@ -338,7 +335,8 @@ impl Plan {
             .unwrap()
             .clone()
         {
-            let mask = control["members"].as_u64().unwrap() as u32;
+            let mask =
+                BitSet::from_json(&control["members"]).ok_or("Invalid collider member mask")?;
             let candidate = self
                 .candidates
                 .get(&mask)

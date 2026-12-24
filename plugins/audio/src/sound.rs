@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use world::Result;
 
 pub type Frame = [f32; 2];
-pub const CUES: usize = 256;
-pub const LOOPS: usize = 32;
+pub const CUES: usize = 4096;
+pub const LOOPS: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

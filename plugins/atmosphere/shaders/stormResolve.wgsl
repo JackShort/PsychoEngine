@@ -1,6 +1,6 @@
 // Depth-aware cloud volume resolve, cloud ground shadows, wet/snow receiver
 // coatings and lightning flash wash using core @group(0) lighting & shadows.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
 @group(1) @binding(1) var stormMetrics: texture_2d<f32>;
 @group(1) @binding(2) var stormRadiance: texture_2d<f32>;
 @group(1) @binding(3) var background: texture_2d<f32>;
@@ -85,9 +85,10 @@ struct FilmLayer {
 
 fn filmAt(world_p: vec3f) -> FilmLayer {
     var v = FilmLayer(vec3f(0.0), vec3f(0.0));
-    let count = min(8u, u32(storm[2].z));
+    let count = u32(storm[2].z);
+    let base = surfaceOffset();
     for (var i = 0u; i < count; i++) {
-        let k = 180u + 4u * i;
+        let k = base + 4u * i;
         let q = localPoint(storm[k + 2u], world_p - storm[k].xyz);
         if (all(abs(q) <= storm[k + 1u].xyz)) {
             v = FilmLayer(q, storm[k + 3u].xyz);

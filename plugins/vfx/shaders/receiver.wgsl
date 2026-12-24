@@ -30,7 +30,7 @@ fn vfx_projection_flags(bits: u32, layer: u32) -> u32 {
     if (layer != 1u) {
         return bits;
     }
-    let emitter = (bits >> 16u) & 15u;
+    let emitter = vfx_emitter(bits);
     let mode = filterTable[emitter / 4u][emitter % 4u];
     return bits | (mode << 30u);
 }
@@ -46,9 +46,15 @@ fn vfx_receives_decal(bits: u32, pixel: vec2i) -> bool {
     if (receiver == 0u) {
         return false;
     }
-    let start = 4u + 2u * ((bits >> 16u) & 15u);
+    let start = 4u + 8u * vfx_emitter(bits);
     let wanted = vec4u(receiver);
-    let hit = any(wanted == filterTable[start]) || any(wanted == filterTable[start + 1u]);
+    var hit = false;
+    for (var k = 0u; k < 8u; k++) {
+        if (any(wanted == filterTable[start + k])) {
+            hit = true;
+            break;
+        }
+    }
     return select(!hit, hit, mode == 1u);
 }
 
@@ -144,7 +150,7 @@ fn vfx_reconstruct_normal(pixel: vec2i, inv_screen: vec2f, dim: vec2i) -> vec3f 
     result.projection = vec4f(axis, p.positionAge.w - rewind);
     result.water = vec4f(-1e6, 0.0, p.data.x * p.data.y, 1e6);
     if ((flags & 0xf101u) == 0x1101u) {
-        let base = 6u * (((flags >> 16u) & 15u) + 16u * ((flags >> 24u) & 15u));
+        let base = 6u * (vfx_emitter(flags) + vfx.params.y * vfx_instance(flags));
         let cohort = lines[base + 5u];
         if (cohort.x > 0.0) {
             let source = lines[base];
@@ -466,7 +472,9 @@ fn vfx_sheet_body(frag: Vertex) -> VfxOut {
         }
     }
     if (soft && scene.a > 0.0) {
-        alpha *= smoothstep(0.0, max(0.02, 0.46 * frag.params.x), scene.a - radial);
+        let custom_fade = vfx_soft_fade(vfx.softFade, vfx_emitter(frag.flags));
+        let fade_dist = select(max(0.02, 0.46 * frag.params.x), max(0.001, custom_fade), custom_fade > 0.0);
+        alpha *= smoothstep(0.0, fade_dist, scene.a - radial);
     }
     if (alpha <= 0.0) {
         discard;

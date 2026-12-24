@@ -5,12 +5,16 @@
 //! PsychoEngine's core `@group(0)` frame, 5-cascade shadows, cloud shadows, sky IBL,
 //! and clustered local lighting.
 //!
+//! Storage buffers grow dynamically with active debris packet count, bounded only by
+//! WebGPU hardware limits (`device.limits().max_storage_buffer_binding_size` and
+//! `max_compute_workgroups_per_dimension`).
+//!
 //! Dormant scenes (no `destruction` config and no `destruction.*` entity components)
 //! never instantiate this plugin (0 B GPU).
 
 use crate::schema::DestructionConfig;
 use crate::sim::DestructionState;
-use crate::{DestructionPlugin, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS};
+use crate::{CHIPS_PER_PACKET, DEFAULT_DEBRIS_PACKETS, DestructionPlugin};
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
     FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
@@ -21,9 +25,9 @@ use std::num::NonZeroU64;
 use world::Project;
 use world::plugin::{PluginId, PluginState};
 
-const EMITTERS_BYTES: u64 = (MAX_DEBRIS_PACKETS as u64) * 128; // 8,192 B (512 * vec4f)
-const PIECES_BYTES: u64 = (MAX_DEBRIS_CHIPS as u64) * 80; // 163,840 B (10,240 * vec4f)
-const SUMMARY_BYTES: u64 = (MAX_DEBRIS_PACKETS as u64) * 32; // 2,048 B (128 * vec4u)
+const EMITTER_BYTES_PER_PACKET: u64 = 128; // 8 * vec4f
+const PIECES_BYTES_PER_PACKET: u64 = (CHIPS_PER_PACKET as u64) * 80; // 32 * 5 * vec4f = 2,560 B
+const SUMMARY_BYTES_PER_PACKET: u64 = 32; // 2 * vec4u
 
 /// 32-byte uniform matching `DestructionUniform` in `shaders/fragmentPose.wgsl`.
 #[repr(C)]
@@ -72,7 +76,21 @@ pub mod shaders {
     }
 }
 
-fn bgl_uniform(binding: u32, visibility: wgpu::ShaderStages, min_size: u64) -> wgpu::BindGroupLayoutEntry {
+fn hardware_max_packets(device: &wgpu::Device) -> usize {
+    let limits = device.limits();
+    let max_binding = limits.max_storage_buffer_binding_size as u64;
+    let max_buf = limits.max_buffer_size;
+    let max_bytes = max_binding.min(max_buf);
+    let by_pieces = (max_bytes / PIECES_BYTES_PER_PACKET) as usize;
+    let by_workgroups = limits.max_compute_workgroups_per_dimension as usize;
+    by_pieces.min(by_workgroups).max(1)
+}
+
+fn bgl_uniform(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    min_size: u64,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
@@ -129,20 +147,51 @@ fn bg_tex(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+fn create_packet_buffers(
+    device: &wgpu::Device,
+    packet_capacity: usize,
+) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
+    let cap = packet_capacity.max(1) as u64;
+    let emitters = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-destruction.emitters"),
+        size: cap * EMITTER_BYTES_PER_PACKET,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let pieces = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-destruction.pieces"),
+        size: cap * PIECES_BYTES_PER_PACKET,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let summary = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-destruction.summary"),
+        size: cap * SUMMARY_BYTES_PER_PACKET,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    (emitters, pieces, summary)
+}
+
 /// Live GPU instance for `pe-destruction` cosmetic debris rendering.
 pub struct DestructionRenderInstance {
     uniform: wgpu::Buffer,
     emitters: wgpu::Buffer,
     pieces: wgpu::Buffer,
-    _summary: wgpu::Buffer,
+    summary: wgpu::Buffer,
+
+    packet_capacity: usize,
+    max_hardware_packets: usize,
 
     pose_pipe: wgpu::ComputePipeline,
+    pose_bgl: wgpu::BindGroupLayout,
     pose_bg: wgpu::BindGroup,
 
     shade_pipe: wgpu::RenderPipeline,
     shade_bgl: wgpu::BindGroupLayout,
 
     draw_pipe: wgpu::RenderPipeline,
+    draw_bgl: wgpu::BindGroupLayout,
     draw_bg: wgpu::BindGroup,
 
     extent: [u32; 2],
@@ -154,51 +203,32 @@ pub struct DestructionRenderInstance {
 impl DestructionRenderInstance {
     pub fn new(gpu: &GpuCtx<'_>) -> Self {
         let d = gpu.device;
+        let max_hardware_packets = hardware_max_packets(d);
+        let packet_capacity = DEFAULT_DEBRIS_PACKETS.min(max_hardware_packets).max(1);
+
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-destruction.uniform"),
             size: size_of::<DestructionUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let emitters = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-destruction.emitters"),
-            size: EMITTERS_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let pieces = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-destruction.pieces"),
-            size: PIECES_BYTES,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let summary = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-destruction.summary"),
-            size: SUMMARY_BYTES,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let (emitters, pieces, summary) = create_packet_buffers(d, packet_capacity);
 
         // 1. fragmentPose compute pipeline
         let pose_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pe-destruction.pose.bgl"),
             entries: &[
-                bgl_uniform(0, wgpu::ShaderStages::COMPUTE, size_of::<DestructionUniform>() as u64),
+                bgl_uniform(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<DestructionUniform>() as u64,
+                ),
                 bgl_storage(1, wgpu::ShaderStages::COMPUTE, true),
                 bgl_storage(2, wgpu::ShaderStages::COMPUTE, false),
                 bgl_storage(3, wgpu::ShaderStages::COMPUTE, false),
             ],
         });
-        let pose_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pe-destruction.pose.bg"),
-            layout: &pose_bgl,
-            entries: &[
-                bg_buf(0, &uniform),
-                bg_buf(1, &emitters),
-                bg_buf(2, &pieces),
-                bg_buf(3, &summary),
-            ],
-        });
+        let pose_bg = Self::build_pose_bg(d, &pose_bgl, &uniform, &emitters, &pieces, &summary);
         let pose_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pe-destruction.pose.layout"),
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&pose_bgl)],
@@ -289,11 +319,7 @@ impl DestructionRenderInstance {
                 bgl_storage(1, wgpu::ShaderStages::VERTEX, true),
             ],
         });
-        let draw_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pe-destruction.draw.bg"),
-            layout: &draw_bgl,
-            entries: &[bg_buf(0, &emitters), bg_buf(1, &pieces)],
-        });
+        let draw_bg = Self::build_draw_bg(d, &draw_bgl, &emitters, &pieces);
         let draw_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pe-destruction.draw.layout"),
             bind_group_layouts: &[Some(gpu.frame_bind_group_layout), Some(&draw_bgl)],
@@ -347,18 +373,82 @@ impl DestructionRenderInstance {
             uniform,
             emitters,
             pieces,
-            _summary: summary,
+            summary,
+            packet_capacity,
+            max_hardware_packets,
             pose_pipe,
+            pose_bgl,
             pose_bg,
             shade_pipe,
             shade_bgl,
             draw_pipe,
+            draw_bgl,
             draw_bg,
             extent: gpu.extent,
             active_packets: 0,
             last_tick: 0,
             passes_encoded: 0,
         }
+    }
+
+    fn build_pose_bg(
+        d: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        emitters: &wgpu::Buffer,
+        pieces: &wgpu::Buffer,
+        summary: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-destruction.pose.bg"),
+            layout,
+            entries: &[
+                bg_buf(0, uniform),
+                bg_buf(1, emitters),
+                bg_buf(2, pieces),
+                bg_buf(3, summary),
+            ],
+        })
+    }
+
+    fn build_draw_bg(
+        d: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        emitters: &wgpu::Buffer,
+        pieces: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-destruction.draw.bg"),
+            layout,
+            entries: &[bg_buf(0, emitters), bg_buf(1, pieces)],
+        })
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, needed_packets: usize) {
+        if needed_packets <= self.packet_capacity {
+            return;
+        }
+        let target = needed_packets
+            .next_power_of_two()
+            .min(self.max_hardware_packets)
+            .max(needed_packets.min(self.max_hardware_packets));
+        if target <= self.packet_capacity {
+            return;
+        }
+        let (emitters, pieces, summary) = create_packet_buffers(device, target);
+        self.emitters = emitters;
+        self.pieces = pieces;
+        self.summary = summary;
+        self.packet_capacity = target;
+        self.pose_bg = Self::build_pose_bg(
+            device,
+            &self.pose_bgl,
+            &self.uniform,
+            &self.emitters,
+            &self.pieces,
+            &self.summary,
+        );
+        self.draw_bg = Self::build_draw_bg(device, &self.draw_bgl, &self.emitters, &self.pieces);
     }
 }
 
@@ -375,7 +465,8 @@ impl RenderPluginInstance for DestructionRenderInstance {
         let mut count = 0u32;
         if let Some(state) = sim.and_then(|s| s.as_any().downcast_ref::<DestructionState>()) {
             let packets = &state.debris_packets;
-            let n = packets.len().min(MAX_DEBRIS_PACKETS);
+            let n = packets.len().min(self.max_hardware_packets);
+            self.ensure_capacity(gpu.device, n);
             count = n as u32;
             if n > 0 {
                 gpu.queue
@@ -390,7 +481,8 @@ impl RenderPluginInstance for DestructionRenderInstance {
             ids: [self.last_tick, count, u32::from(frame.compact_profile), 0],
             clock: [frame.time_seconds, frame.dt, frame.sun_strength, frame.alpha],
         };
-        gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        gpu.queue
+            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
     }
 
     fn encode(
@@ -402,7 +494,7 @@ impl RenderPluginInstance for DestructionRenderInstance {
         if self.active_packets == 0 {
             return;
         }
-        let instances = (self.active_packets * 32).min(MAX_DEBRIS_CHIPS as u32);
+        let instances = self.active_packets.saturating_mul(CHIPS_PER_PACKET as u32);
         match stage {
             RenderStage::PreCompute => {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -412,7 +504,7 @@ impl RenderPluginInstance for DestructionRenderInstance {
                 pass.set_pipeline(&self.pose_pipe);
                 pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                 pass.set_bind_group(1, &self.pose_bg, &[]);
-                pass.dispatch_workgroups(self.active_packets.min(MAX_DEBRIS_PACKETS as u32), 1, 1);
+                pass.dispatch_workgroups(self.active_packets, 1, 1);
                 self.passes_encoded += 1;
             }
             RenderStage::Opaque => {
@@ -512,8 +604,9 @@ impl RenderPluginInstance for DestructionRenderInstance {
             "plugin": "destruction",
             "extent": self.extent,
             "activePackets": self.active_packets,
-            "maxPackets": MAX_DEBRIS_PACKETS,
-            "maxChips": MAX_DEBRIS_CHIPS,
+            "packetCapacity": self.packet_capacity,
+            "maxPackets": self.max_hardware_packets,
+            "maxChips": self.max_hardware_packets.saturating_mul(CHIPS_PER_PACKET),
             "lastTick": self.last_tick,
             "passesEncoded": self.passes_encoded,
         })

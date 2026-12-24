@@ -11,9 +11,11 @@ fn interval(origin: vec3f, direction: vec3f, k: u32) -> vec2f {
 
 fn castShadow(world_p: vec3f) -> f32 {
     var remaining = 1.0;
-    for (var i = 0u; i < 8u; i++) {
+    let clouds = cloudCount();
+    let base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
         if (cloudEnabled(i)) {
-            let k = 132u + i * 6u;
+            let k = base + i * 6u;
             let span = interval(world_p, f.sun.xyz, k);
             if (span.y > span.x && storm[k + 4u].w > 0.0) {
                 let step_m = (span.y - span.x) * 0.25;

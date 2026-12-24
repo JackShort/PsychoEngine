@@ -1,21 +1,23 @@
 //! View-dependent atlas assembly for verified 8-bit PNG frame artifacts.
 use super::*;
 use png::{BitDepth, ColorType};
-const MAX_PIXELS: u32 = 512 * 1024;
+const MAX_PIXELS: u64 = 8192 * 8192;
+const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EDGE: u32 = 8192;
 
 pub(crate) fn decode(bytes: &[u8], width: u32, height: u32, opaque: bool) -> Check<Vec<u8>> {
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err("PNG exceeds 4 MiB".into());
+    if bytes.len() > MAX_PNG_BYTES {
+        return Err("PNG exceeds 64 MiB".into());
     }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_limits(png::Limits {
-        bytes: 4 * 1024 * 1024,
+        bytes: (MAX_PIXELS as usize) * 4 + 4 * 1024 * 1024,
     });
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let info = reader.info();
-    if info.width != width || info.height != height || width * height > MAX_PIXELS {
+    if info.width != width || info.height != height || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(format!(
             "expected a {width} by {height} frame within bake limits"
         ));
@@ -39,7 +41,7 @@ pub(crate) fn decode(bytes: &[u8], width: u32, height: u32, opaque: bool) -> Che
         }
         return Ok(data);
     }
-    let mut rgba = Vec::with_capacity((4 * width * height) as usize);
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
     for px in data.chunks_exact(3) {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
@@ -85,7 +87,7 @@ pub(super) fn compose(
         v,
         "camera width height padding fps anchor bounds columns frameCount images alpha firstCenter loop",
     )?;
-    let images = arr(v, "images", 0, 8)?;
+    let images = arr(v, "images", 0, 256)?;
     let planned = images.is_empty();
     let count = uint(
         v,
@@ -97,19 +99,20 @@ pub(super) fn compose(
     if !planned && images.len() != count as usize {
         return Err("frameCount must match images".into());
     }
-    let width = uint(v, "width", 256, 1, 4096)?;
-    let height = uint(v, "height", 144, 1, 4096)?;
+    let width = uint(v, "width", 256, 1, MAX_EDGE)?;
+    let height = uint(v, "height", 144, 1, MAX_EDGE)?;
     let padding = uint(v, "padding", 2, 0, 32)?;
     let columns = uint(v, "columns", (count as f32).sqrt().ceil() as u32, 1, count)?;
     let rows = count.div_ceil(columns);
     let stride = width + 2 * padding;
     let step = height + 2 * padding;
-    let (w, h) = (stride * columns, step * rows);
-    if w > 4096 || h > 4096 {
-        return Err("atlas exceeds 4096 pixels per edge".into());
+    let w = stride.checked_mul(columns).ok_or("atlas width overflow")?;
+    let h = step.checked_mul(rows).ok_or("atlas height overflow")?;
+    if w > MAX_EDGE || h > MAX_EDGE {
+        return Err(format!("atlas exceeds {MAX_EDGE} pixels per edge"));
     }
-    if !planned && w * h > MAX_PIXELS {
-        return Err("native bake exceeds 512 Ki pixels. Use smaller frames, page the images or assemble the plan locally".into());
+    if !planned && u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err("native bake exceeds 8192x8192 pixels. Use smaller frames, page the images or assemble the plan locally".into());
     }
     let fps = uint(v, "fps", 24, 1, 120)?;
     let alpha = text(v, "alpha", "opaque")?;
@@ -151,7 +154,7 @@ pub(super) fn compose(
     let mut atlas = if planned {
         Vec::new()
     } else {
-        vec![0; (w * h * 4) as usize]
+        vec![0; (w as usize) * (h as usize) * 4]
     };
     let mut frames = vec![];
     for i in 0..count {

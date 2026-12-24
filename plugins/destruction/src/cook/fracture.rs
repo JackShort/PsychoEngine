@@ -151,7 +151,10 @@ impl Partition {
             if !split {
                 return Err(format!("Plane {} did not divide any part", h.id));
             }
-            require(next.len() <= N, "A cut exceeds 32 physical parts")?;
+            require(
+                next.len() <= SAFE_MAX_COUNT,
+                "A cut exceeds physical part budget",
+            )?;
             pieces = next;
         }
         Ok(pieces)
@@ -159,7 +162,10 @@ impl Partition {
     fn planes(&self, s: &Shell, x: &Value) -> Result<Vec<Shell>> {
         check_keys(x, &["type", "planes"], "pattern")?;
         let mut hs = vec![];
-        for (i, entry) in array(&x["planes"], "planes", 1, N - 1)?.iter().enumerate() {
+        for (i, entry) in array(&x["planes"], "planes", 1, SAFE_MAX_COUNT)?
+            .iter()
+            .enumerate()
+        {
             check_keys(entry, &["normal", "point"], "plane")?;
             hs.push(Plane {
                 id: i as i32 + 1,
@@ -176,8 +182,8 @@ impl Partition {
             "pattern",
         )?;
         let (lo, hi) = bounds(s.iter().flat_map(|f| f.ring.iter().map(|v| v.p)));
-        let rows = uint(x, "courses", 1, 16, 2)?;
-        let blocks = uint(x, "blocks", 1, 16, 3)?;
+        let rows = uint(x, "courses", 1, SAFE_MAX_U32, 2)?;
+        let blocks = uint(x, "blocks", 1, SAFE_MAX_U32, 3)?;
         let step = (hi[0] - lo[0]) / blocks as f64;
         let height = (hi[1] - lo[1]) / rows as f64;
         let jitter = field(x, "variation", 0., 0.17, 0.)?;
@@ -216,7 +222,10 @@ impl Partition {
                 });
             }
             cells.extend(self.partition_planes(vec![row], heads)?);
-            require(cells.len() <= N, "Masonry exceeds 32 physical blocks")?;
+            require(
+                cells.len() <= SAFE_MAX_COUNT,
+                "Masonry exceeds physical block budget",
+            )?;
         }
         Ok(cells)
     }
@@ -237,7 +246,7 @@ impl Partition {
         let point = vector(&x["centre"], "centre", -1e4, 1e4)?;
         let axis = unit(vector(&x["normal"], "normal", -1e4, 1e4)?)?;
         let (u, v) = basis(axis)?;
-        let divisions = uint(x, "divisions", 3, N as u32, 5)? as usize;
+        let divisions = uint(x, "divisions", 3, SAFE_MAX_U32, 5)? as usize;
         let variation = field(x, "variation", 0., 0.2, 0.)?;
         let offset = field(x, "offset", -1e4, 1e4, 0.)?;
         let mut seed = uint(x, "seed", 0, u32::MAX, 1)?;
@@ -313,11 +322,11 @@ impl Partition {
                     .all(|n| x.get(*n).is_none()),
                 "Explicit sites replace count, clusters, spread and seed",
             )?;
-            for item in array(explicit, "sites", 2, N)? {
+            for item in array(explicit, "sites", 2, SAFE_MAX_COUNT)? {
                 sites.push(hits(item)?)
             }
         } else {
-            let count = uint(x, "count", 2, N as u32, 5)? as usize;
+            let count = uint(x, "count", 2, SAFE_MAX_U32, 5)? as usize;
             let clusters = optional(x, "clusters", count)?
                 .iter()
                 .map(hits)
@@ -371,7 +380,14 @@ impl Partition {
                     ),
                 ))?;
                 let point = scale(add(a, b), 0.5);
-                let pair = (i.min(j) * N + i.max(j) + 1) as i32;
+                let stride = sites.len().max(1);
+                let pair = i32::try_from(
+                    i.min(j)
+                        .saturating_mul(stride)
+                        .saturating_add(i.max(j))
+                        .saturating_add(1),
+                )
+                .map_err(|_| "Voronoi pair ID overflow".to_string())?;
                 let h = Plane {
                     n: normal,
                     point,
@@ -398,8 +414,8 @@ impl Partition {
             }
         };
         require(
-            (2..=N).contains(&rings.len()),
-            "Use a pattern with 2–32 physical pieces",
+            (2..=SAFE_MAX_COUNT).contains(&rings.len()),
+            "Use a pattern with at least 2 physical pieces",
         )?;
         let mut out = vec![];
         let mut volume = 0.;
@@ -514,8 +530,8 @@ pub fn interfaces(parts: &[Cell], eps: f64) -> Result<Vec<Value>> {
         }
     }
     require(
-        joins.len() <= B,
-        "The chosen pattern needs more than 96 joins",
+        joins.len() <= SAFE_MAX_COUNT,
+        "The chosen pattern exceeds join budget",
     )?;
     Ok(joins)
 }

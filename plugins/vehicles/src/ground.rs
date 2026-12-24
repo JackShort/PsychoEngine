@@ -3,10 +3,11 @@
 
 use crate::math::{Q, V, norm_f32, norm_q, norm_v, sqrt_f32};
 use crate::schema::{
-    GroundEntry, N, VehicleEntry, VehiclesConfig, medium_provider,
+    DEFAULT_SLOTS, GroundEntry, VehicleEntry, VehiclesConfig, medium_provider,
 };
 use glam::Vec3;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use world::plugin::TickCtx;
 use world::plugin::services::{TerrainWaterRef, WaterField, WaterSurfaceSample};
 
@@ -15,18 +16,18 @@ use world::plugin::services::{TerrainWaterRef, WaterField, WaterSurfaceSample};
 #[derive(Clone, Debug)]
 pub struct StepReport {
     pub assisted: Q,
-    pub aids: [[f32; 2]; N],
-    pub wet: [f32; N],
-    pub contact_limit: [u32; N],
-    pub wheels: [Q; N],
-    pub forces: [Q; N],
-    pub slip: [Q; N],
-    pub torques: [Q; N],
-    pub points: [V; N],
-    pub normals: [V; N],
-    pub support: [u32; N],
-    pub material: [u32; N],
-    pub road_speed: [V; N],
+    pub aids: Vec<[f32; 2]>,
+    pub wet: Vec<f32>,
+    pub contact_limit: Vec<u32>,
+    pub wheels: Vec<Q>,
+    pub forces: Vec<Q>,
+    pub slip: Vec<Q>,
+    pub torques: Vec<Q>,
+    pub points: Vec<V>,
+    pub normals: Vec<V>,
+    pub support: Vec<u32>,
+    pub material: Vec<u32>,
+    pub road_speed: Vec<V>,
     pub contacts: u32,
     pub rack: f32,
     pub rpm: f32,
@@ -38,22 +39,23 @@ pub struct StepReport {
     pub downforce: f32,
 }
 
-impl Default for StepReport {
-    fn default() -> Self {
+impl StepReport {
+    pub fn for_count(count: usize) -> Self {
+        let n = count.max(DEFAULT_SLOTS);
         Self {
             assisted: [0.0; 4],
-            aids: [[0.0; 2]; N],
-            wet: [0.0; N],
-            contact_limit: [0; N],
-            wheels: [[0.0; 4]; N],
-            forces: [[0.0; 4]; N],
-            slip: [[0.0; 4]; N],
-            torques: [[0.0; 4]; N],
-            points: [[0.0; 3]; N],
-            normals: [[0.0; 3]; N],
-            support: [0; N],
-            material: [0; N],
-            road_speed: [[0.0; 3]; N],
+            aids: vec![[0.0; 2]; n],
+            wet: vec![0.0; n],
+            contact_limit: vec![0; n],
+            wheels: vec![[0.0; 4]; n],
+            forces: vec![[0.0; 4]; n],
+            slip: vec![[0.0; 4]; n],
+            torques: vec![[0.0; 4]; n],
+            points: vec![[0.0; 3]; n],
+            normals: vec![[0.0; 3]; n],
+            support: vec![0; n],
+            material: vec![0; n],
+            road_speed: vec![[0.0; 3]; n],
             contacts: 0,
             rack: 0.0,
             rpm: 0.0,
@@ -67,19 +69,25 @@ impl Default for StepReport {
     }
 }
 
+impl Default for StepReport {
+    fn default() -> Self {
+        Self::for_count(DEFAULT_SLOTS)
+    }
+}
+
 impl StepReport {
     pub fn store_into(&self, entry: &mut VehicleEntry) {
         let rt = &mut entry.runtime;
         rt.ready = true;
-        rt.wheels = self.wheels.map(norm_q);
-        rt.forces = self.forces.map(norm_q);
-        rt.slip = self.slip.map(norm_q);
-        rt.torques = self.torques.map(norm_q);
-        rt.points = self.points.map(norm_v);
-        rt.normals = self.normals.map(norm_v);
-        rt.support = self.support;
-        rt.material = self.material;
-        rt.contact_speed = self.road_speed.map(norm_v);
+        rt.wheels = self.wheels.iter().copied().map(norm_q).collect();
+        rt.forces = self.forces.iter().copied().map(norm_q).collect();
+        rt.slip = self.slip.iter().copied().map(norm_q).collect();
+        rt.torques = self.torques.iter().copied().map(norm_q).collect();
+        rt.points = self.points.iter().copied().map(norm_v).collect();
+        rt.normals = self.normals.iter().copied().map(norm_v).collect();
+        rt.support = self.support.clone();
+        rt.material = self.material.clone();
+        rt.contact_speed = self.road_speed.iter().copied().map(norm_v).collect();
         rt.contacts = self.contacts;
         rt.rack = norm_f32(self.rack);
         rt.motor_rpm = norm_f32(self.rpm);
@@ -91,9 +99,13 @@ impl StepReport {
         rt.downforce = norm_f32(self.downforce);
 
         if let Some(g) = &mut entry.ground {
-            g.runtime.assistance = self.aids.map(|[a, b]| [norm_f32(a), norm_f32(b)]);
-            g.runtime.condition = self.wet.map(norm_f32);
-            g.runtime.contact_limit = self.contact_limit;
+            g.runtime.assistance = self
+                .aids
+                .iter()
+                .map(|&[a, b]| [norm_f32(a), norm_f32(b)])
+                .collect();
+            g.runtime.condition = self.wet.iter().copied().map(norm_f32).collect();
+            g.runtime.contact_limit = self.contact_limit.clone();
         }
     }
 }
@@ -166,18 +178,18 @@ pub fn sample_water(ctx: &TickCtx<'_>, point: Vec3) -> Option<(WaterSurfaceSampl
 #[derive(Clone, Debug)]
 pub struct GroundView {
     pub present: bool,
-    pub active: u32,
-    pub ids: [u32; N],
-    pub width: [f32; N],
-    pub axes: [V; N],
-    pub groups: [u32; N],
+    pub active: Vec<bool>,
+    pub ids: Vec<u32>,
+    pub width: Vec<f32>,
+    pub axes: Vec<V>,
+    pub groups: Vec<u32>,
     pub inputs: V,
-    pub axle: [u32; N],
-    pub curve: [Q; N],
-    pub drive: [f32; N],
-    pub wet: [f32; N],
-    pub stamp: [u32; N],
-    pub source: [u32; N],
+    pub axle: Vec<u32>,
+    pub curve: Vec<Q>,
+    pub drive: Vec<f32>,
+    pub wet: Vec<f32>,
+    pub stamp: Vec<u32>,
+    pub source: Vec<u32>,
     pub wind: V,
     pub ambient: V,
     pub point: V,
@@ -186,22 +198,23 @@ pub struct GroundView {
 }
 
 impl GroundView {
-    pub fn from_entry(ground: Option<&GroundEntry>, tick: u32) -> Self {
+    pub fn from_entry(ground: Option<&GroundEntry>, wheel_count: usize, tick: u32) -> Self {
+        let n = wheel_count.max(DEFAULT_SLOTS);
         let Some(g) = ground else {
             return Self {
                 present: false,
-                active: u32::MAX,
-                ids: core::array::from_fn(|j| j as u32 + 1),
-                width: [0.0; N],
-                axes: [[0.0, -1.0, 0.0]; N],
-                groups: [0; N],
+                active: vec![true; n],
+                ids: (0..n).map(|j| j as u32 + 1).collect(),
+                width: vec![0.0; n],
+                axes: vec![[0.0, -1.0, 0.0]; n],
+                groups: vec![0; n],
                 inputs: [0.0; 3],
-                axle: core::array::from_fn(|j| (j as u32) / 2 + 1),
-                curve: [[0.1, 0.75, 1.0, 0.1]; N],
-                drive: [1.0; N],
-                wet: [0.0; N],
-                stamp: [0; N],
-                source: [0; N],
+                axle: (0..n).map(|j| (j as u32) / 2 + 1).collect(),
+                curve: vec![[0.1, 0.75, 1.0, 0.1]; n],
+                drive: vec![1.0; n],
+                wet: vec![0.0; n],
+                stamp: vec![0; n],
+                source: vec![0; n],
                 wind: [0.0; 3],
                 ambient: [0.0; 3],
                 point: [0.0; 3],
@@ -212,18 +225,44 @@ impl GroundView {
         let fresh = tick.saturating_sub(g.runtime.wind_stamp) <= 3;
         Self {
             present: true,
-            active: g.config.active,
-            ids: g.config.ids,
-            width: g.config.widths,
-            axes: g.config.axes,
-            groups: g.config.groups,
+            active: (0..n).map(|i| g.is_slot_active(i)).collect(),
+            ids: (0..n)
+                .map(|i| g.config.ids.get(i).copied().unwrap_or(i as u32 + 1))
+                .collect(),
+            width: (0..n)
+                .map(|i| g.config.widths.get(i).copied().unwrap_or(0.22))
+                .collect(),
+            axes: (0..n)
+                .map(|i| g.config.axes.get(i).copied().unwrap_or([0.0, -1.0, 0.0]))
+                .collect(),
+            groups: (0..n)
+                .map(|i| g.config.groups.get(i).copied().unwrap_or(0))
+                .collect(),
             inputs: g.config.group_inputs,
-            axle: g.config.axle,
-            curve: g.config.curve,
-            drive: g.config.drive_scale,
-            wet: g.config.surface_wet,
-            stamp: g.runtime.wet_stamp,
-            source: g.runtime.wet_source,
+            axle: (0..n)
+                .map(|i| g.config.axle.get(i).copied().unwrap_or((i as u32) / 2 + 1))
+                .collect(),
+            curve: (0..n)
+                .map(|i| {
+                    g.config
+                        .curve
+                        .get(i)
+                        .copied()
+                        .unwrap_or([0.11, 0.75, 0.88, 0.1])
+                })
+                .collect(),
+            drive: (0..n)
+                .map(|i| g.config.drive_scale.get(i).copied().unwrap_or(1.0))
+                .collect(),
+            wet: (0..n)
+                .map(|i| g.config.surface_wet.get(i).copied().unwrap_or(0.0))
+                .collect(),
+            stamp: (0..n)
+                .map(|i| g.runtime.wet_stamp.get(i).copied().unwrap_or(0))
+                .collect(),
+            source: (0..n)
+                .map(|i| g.runtime.wet_source.get(i).copied().unwrap_or(0))
+                .collect(),
             wind: g.config.wind,
             ambient: g.config.ambient,
             point: g.config.aero_point,
@@ -233,12 +272,12 @@ impl GroundView {
     }
 
     pub fn valid(&self, count: usize) -> bool {
-        let n = count.min(N);
-        for i in 0..n {
+        let mut seen = BTreeSet::new();
+        for i in 0..count {
             let ax = self.axes[i];
             let len = sqrt_f32(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
             if self.ids[i] == 0
-                || self.ids[..i].contains(&self.ids[i])
+                || !seen.insert(self.ids[i])
                 || len < 0.01
                 || ax[1] >= -0.1
                 || self.curve[i][1] <= self.curve[i][0]
@@ -272,11 +311,13 @@ pub fn apply_wheel_medium(
     {
         return 4;
     }
-    let mut wet = g.config.surface_wet;
-    let mut stamps = g.runtime.wet_stamp;
-    let mut source = g.runtime.wet_source;
+    g.config.ensure_len(count);
+    g.runtime.ensure_len(count);
+    let mut wet = g.config.surface_wet.clone();
+    let mut stamps = g.runtime.wet_stamp.clone();
+    let mut source = g.runtime.wet_source.clone();
     let mut changed = false;
-    for i in 0..count.min(N) {
+    for i in 0..count {
         if part_id == 0 || part_id == g.config.ids[i] {
             if stamp < stamps[i] && source[i] != 0 {
                 return 4;
@@ -305,20 +346,20 @@ pub fn apply_wheel_medium(
 pub fn wheel_query_json(entry: &VehicleEntry, by_id: bool, index_or_id: u32) -> Value {
     let count = entry.vehicle.count as usize;
     let slot = if by_id {
-        let ids = match &entry.ground {
-            Some(g) => g.config.ids,
-            None => core::array::from_fn(|i| i as u32 + 1),
-        };
-        ids[..count.min(N)]
-            .iter()
-            .position(|&v| v == index_or_id)
-            .unwrap_or(N)
+        match &entry.ground {
+            Some(g) => (0..count)
+                .find(|&i| g.config.ids.get(i).copied().unwrap_or(i as u32 + 1) == index_or_id)
+                .unwrap_or(count),
+            None => (0..count)
+                .find(|&i| i as u32 + 1 == index_or_id)
+                .unwrap_or(count),
+        }
     } else {
         index_or_id as usize
     };
 
     let tick = entry.runtime.tick;
-    if slot >= count.min(N) {
+    if slot >= count {
         return json!({
             "found": false,
             "id": if by_id { index_or_id } else { 0u32 },
@@ -346,33 +387,35 @@ pub fn wheel_query_json(entry: &VehicleEntry, by_id: bool, index_or_id: u32) -> 
 
     let i = slot;
     let name = match &entry.ground {
-        Some(g) => g.config.ids[i],
+        Some(g) => g.config.ids.get(i).copied().unwrap_or(i as u32 + 1),
         None => i as u32 + 1,
     };
     let active = entry
         .ground
         .as_ref()
-        .is_none_or(|g| g.config.active & (1 << i) != 0);
-    let contact = entry.runtime.support[i] != 0;
+        .is_none_or(|g| g.is_slot_active(i));
+    let support_val = entry.runtime.support.get(i).copied().unwrap_or(0);
+    let contact = support_val != 0;
     let wet = match &entry.ground {
-        Some(g) => g.runtime.condition[i],
+        Some(g) => g.runtime.condition.get(i).copied().unwrap_or(0.0),
         None => entry.runtime.previous[3],
     };
     let (provider, stamp, assist, contact_limit) = match &entry.ground {
         Some(g) => {
-            let st = g.runtime.wet_stamp[i];
-            let src = g.runtime.wet_source[i];
+            let st = g.runtime.wet_stamp.get(i).copied().unwrap_or(0);
+            let src = g.runtime.wet_source.get(i).copied().unwrap_or(0);
             let fresh = src != 0 && st <= tick && tick.saturating_sub(st) <= 3;
             (
                 if fresh { src } else { 0 },
                 if fresh { st } else { tick },
-                g.runtime.assistance[i],
-                g.runtime.contact_limit[i],
+                g.runtime.assistance.get(i).copied().unwrap_or([0.0, 0.0]),
+                g.runtime.contact_limit.get(i).copied().unwrap_or(0),
             )
         }
         None => (0, tick, [0.0, 0.0], 0),
     };
-    let [_, _, load, limit] = entry.runtime.forces[i];
+    let forces_i = entry.runtime.forces.get(i).copied().unwrap_or([0.0; 4]);
+    let [_, _, load, limit] = forces_i;
 
     json!({
         "found": true,
@@ -383,18 +426,18 @@ pub fn wheel_query_json(entry: &VehicleEntry, by_id: bool, index_or_id: u32) -> 
         "wetness": wet,
         "assist": assist,
         "contactLimit": contact_limit,
-        "support": entry.runtime.support[i],
-        "material": entry.runtime.material[i],
+        "support": support_val,
+        "material": entry.runtime.material.get(i).copied().unwrap_or(0),
         "provider": provider,
         "stamp": stamp,
         "loaded": load > 0.0,
         "grip": if load > 0.0 { limit / load } else { 0.0 },
-        "state": entry.runtime.wheels[i],
-        "force": entry.runtime.forces[i],
-        "slip": entry.runtime.slip[i],
-        "torque": entry.runtime.torques[i],
-        "point": entry.runtime.points[i],
-        "normal": entry.runtime.normals[i],
-        "contactSpeed": entry.runtime.contact_speed[i],
+        "state": entry.runtime.wheels.get(i).copied().unwrap_or([0.0; 4]),
+        "force": forces_i,
+        "slip": entry.runtime.slip.get(i).copied().unwrap_or([0.0; 4]),
+        "torque": entry.runtime.torques.get(i).copied().unwrap_or([0.0; 4]),
+        "point": entry.runtime.points.get(i).copied().unwrap_or([0.0; 3]),
+        "normal": entry.runtime.normals.get(i).copied().unwrap_or([0.0; 3]),
+        "contactSpeed": entry.runtime.contact_speed.get(i).copied().unwrap_or([0.0; 3]),
     })
 }

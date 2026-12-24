@@ -407,6 +407,16 @@ fn component_schemas_and_validation_rules() {
     );
     let issues = VehiclesPlugin.validate_project(&bad_proj);
     assert!(issues.len() >= 4, "expected >= 4 validation issues, got {issues:?}");
+
+    // Lifted budgets above the old 4096 / 12 / 32768 / 1e9 ceilings validate cleanly.
+    let big_budgets = VehiclesBudgets {
+        max_vehicles: 10_000,
+        max_wheels: 32,
+        max_parts: 48,
+        max_probes: 100_000,
+        max_fuel: 5_000_000_000,
+    };
+    big_budgets.validate().unwrap();
 }
 
 // ============================================================================
@@ -1203,7 +1213,7 @@ fn snapshot_restore_bit_exact_replay_and_carry() {
 
     let snap_bytes = h1.state.snapshot();
     assert_eq!(&snap_bytes[0..4], b"PEVH");
-    assert_eq!(u32::from_le_bytes(snap_bytes[4..8].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(snap_bytes[4..8].try_into().unwrap()), 2);
     let mid_physics = h1.physics.clone();
     let mid_tick = h1.tick;
 
@@ -1376,12 +1386,25 @@ fn author_plugin_cooker_all_presets_edits_fleet_and_patch_ops() {
         .is_err()
     );
 
-    // Fleet capacity calculation
-    let fleet = author::cook_handle("fleet", &json!({"entries": [{"preset": "coupe", "count": 17}]}))
-        .unwrap();
-    assert_eq!(fleet["ok"], false);
-    assert_eq!(fleet["remaining"]["vehicles"], -1);
-    assert_eq!(fleet["errors"][0]["path"], "capacity.vehicles");
+    // Fleet capacity calculation (lifted past legacy 16-vehicle Wasm cap)
+    let fleet_ok =
+        author::cook_handle("fleet", &json!({"entries": [{"preset": "coupe", "count": 17}]}))
+            .unwrap();
+    assert_eq!(fleet_ok["ok"], true);
+    assert_eq!(fleet_ok["demand"]["vehicles"], 17);
+
+    // Exceeding the lifted capacity still reports structured capacity errors.
+    let fleet_over = author::cook_handle(
+        "fleet",
+        &json!({"entries": [
+            {"preset": "coupe", "count": 40_000},
+            {"preset": "coupe", "count": 40_000}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(fleet_over["ok"], false);
+    assert!(fleet_over["remaining"]["vehicles"].as_i64().unwrap() < 0);
+    assert_eq!(fleet_over["errors"][0]["path"], "capacity.vehicles");
 
     // Patch ops (`vehicles.configure` / `vehicles.clear`)
     let mut proj = make_project(flat_terrain(), vec![], None);
@@ -1548,6 +1571,203 @@ fn aerofoil_propwash_moving_belt_secondary_steer_setmedium_and_ts_decl() {
     assert!(dts.contains("wheelById("));
     assert!(dts.contains("setMedium("));
     assert!(dts.contains("VehiclesVehiclesVehicleData"));
+}
+
+#[test]
+fn eighteen_wheel_twelve_gear_sixteen_part_heavy_rig_validates_steps_and_snapshots() {
+    // 18 wheels across 9 axles (2 wheels per axle).
+    let wheel_count = 18usize;
+    let mut mounts = Vec::with_capacity(wheel_count);
+    let mut struts = Vec::with_capacity(wheel_count);
+    let mut rubber = Vec::with_capacity(wheel_count);
+    let mut roles = Vec::with_capacity(wheel_count);
+    let mut axles = Vec::with_capacity(wheel_count);
+    let mut wheel_ids = Vec::with_capacity(wheel_count);
+    for axle in 0..9usize {
+        let z = -6.0 + (axle as f32) * 1.5;
+        for side in 0..2usize {
+            let x = if side == 0 { -1.1 } else { 1.1 };
+            mounts.push([x, 0.12, z, 0.42]);
+            struts.push([0.52, 0.28, 42_000.0, 3_600.0]);
+            rubber.push([2.2, 1.05, 14.0, 16.0]);
+            let steer = if axle == 0 { 1.0 } else { 0.0 };
+            let drive = if axle >= 1 { 1.0 } else { 0.0 };
+            roles.push([steer, drive, 1.0, if axle >= 5 { 1.0 } else { 0.0 }]);
+            axles.push(axle as u32 + 1);
+            wheel_ids.push((axle * 2 + side + 1) as u32);
+        }
+    }
+    let anti_roll = vec![8500.0f32; 9];
+
+    // 12-speed heavy transmission with 10-point combustion torque curve.
+    let ratios: Vec<f32> = vec![
+        12.8, 9.6, 7.2, 5.4, 4.1, 3.1, 2.4, 1.85, 1.42, 1.12, 0.90, 0.74,
+    ];
+    let curve: Vec<[f32; 2]> = vec![
+        [0.0, 320.0],
+        [600.0, 680.0],
+        [1000.0, 1450.0],
+        [1300.0, 1950.0],
+        [1600.0, 2100.0],
+        [1900.0, 2000.0],
+        [2200.0, 1780.0],
+        [2500.0, 1400.0],
+        [2800.0, 800.0],
+        [3100.0, 0.0],
+    ];
+
+    // 16 modular thruster parts (> old 12 cap).
+    let part_count = 16usize;
+    let part_ids: Vec<u32> = (1..=part_count as u32).collect();
+    let part_kinds = vec![1u32; part_count]; // THRUSTER
+    let part_mounts: Vec<[f32; 3]> = (0..part_count)
+        .map(|i| [if i % 2 == 0 { -0.9 } else { 0.9 }, 0.8, -5.0 + (i as f32) * 0.7])
+        .collect();
+    let part_tuning = vec![[250.0f32, 0.0, 0.0, 0.0]; part_count];
+
+    let truck_body = Body {
+        kind: BodyKind::Dynamic,
+        shape: Shape::Box {
+            half_extents: [1.25, 0.6, 7.0],
+        },
+        mass: 12_000.0,
+        can_sleep: false,
+        ccd: true,
+        ..Body::default()
+    };
+
+    let proj = make_project(
+        flat_terrain(),
+        vec![make_entity(
+            "hauler",
+            [0.0, 0.72, 0.0],
+            truck_body,
+            BTreeMap::from([
+                (
+                    "vehicles.Vehicle".into(),
+                    json!({
+                        "count": wheel_count,
+                        "mounts": mounts,
+                        "struts": struts,
+                        "rubber": rubber,
+                        "roles": roles,
+                        "antiRoll": anti_roll,
+                        "brakeTorque": 48000.0,
+                        "parkTorque": 32000.0
+                    }),
+                ),
+                (
+                    "vehicles.Ground".into(),
+                    json!({
+                        "ids": wheel_ids,
+                        "axle": axles
+                    }),
+                ),
+                (
+                    "vehicles.Drive".into(),
+                    json!({
+                        "model": 1,
+                        "automatic": false,
+                        "curve": curve,
+                        "idleRPM": 600.0,
+                        "redline": 3000.0,
+                        "upRPM": 2200.0,
+                        "downRPM": 1000.0,
+                        "gearCount": 12,
+                        "gear": 1,
+                        "ratios": ratios,
+                        "shiftTicks": 2,
+                        "capacity": 2600.0
+                    }),
+                ),
+                (
+                    "vehicles.Parts".into(),
+                    json!({
+                        "count": part_count,
+                        "ids": part_ids,
+                        "kind": part_kinds,
+                        "mounts": part_mounts,
+                        "tuning": part_tuning
+                    }),
+                ),
+            ]),
+        )],
+        Some(VehiclesConfig {
+            budgets: VehiclesBudgets {
+                max_vehicles: 8192,
+                max_wheels: 24,
+                max_parts: 24,
+                max_probes: 65536,
+                max_fuel: 2_000_000_000,
+            },
+            ..Default::default()
+        }),
+    );
+
+    let issues = VehiclesPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "18-wheel heavy rig should validate cleanly: {issues:?}");
+
+    let mut h = Harness::new(&proj, vec![]);
+    // Accelerate in 1st gear and fire 16th thruster (> old 12-part ceiling), then shift to 12th gear (> old 8-gear ceiling).
+    assert_eq!(
+        h.command("drive", json!({"target": "hauler", "throttle": 0.9}))["accepted"],
+        true
+    );
+    assert_eq!(
+        h.command("setInputs", json!({"target": "hauler", "id": 16, "value": [1.0, 0.0]}))["accepted"],
+        true
+    );
+    h.step_n(20);
+    assert_eq!(
+        h.command("shift", json!({"target": "hauler", "gear": 12}))["accepted"],
+        true
+    );
+    h.step_n(4);
+
+    let tel = h.query("telemetry", json!({"target": "hauler"}));
+    assert_eq!(tel["contacts"], 18);
+    assert_eq!(tel["gear"], 12);
+    assert!(tel["speed"].as_f64().unwrap() > 0.2, "unexpected speed: {tel}");
+
+    // Inspect 18th wheel (index 17, > old 11 ceiling) and 16th part (id 16, > old 12 ceiling).
+    let w17 = h.query("wheel", json!({"target": "hauler", "index": 17}));
+    assert_eq!(w17["found"], true);
+    assert_eq!(w17["id"], 18);
+    assert_eq!(w17["airborne"], false);
+
+    let p16 = h.query("part", json!({"target": "hauler", "id": 16}));
+    assert_eq!(p16["found"], true);
+    assert!((p16["force"][2].as_f64().unwrap() + 250.0).abs() < 1e-3);
+
+    // Emit > 16 events (detach/activate wheel 18 repeatedly) and verify dynamic ring retains > 16 events.
+    for _ in 0..10 {
+        assert_eq!(
+            h.command("detach", json!({"target": "hauler", "id": 18, "wheel": true}))["accepted"],
+            true
+        );
+        assert_eq!(
+            h.command("activate", json!({"target": "hauler", "id": 18, "wheel": true}))["accepted"],
+            true
+        );
+    }
+    let first_ev = h.query("events", json!({"target": "hauler", "after": 0}));
+    assert_eq!(first_ev["found"], true);
+    assert_eq!(first_ev["truncated"], false);
+    assert_eq!(first_ev["sequence"], 1);
+
+    // Verify PEVH v2 snapshot/restore bit-exact parity for 18 wheels, 12 gears, 16 parts, > 16 events.
+    let snap = h.state.snapshot();
+    let mid_physics = h.physics.clone();
+    let mid_tick = h.tick;
+    h.step_n(10);
+    let end_digest = h.state.digest();
+
+    let mut h2 = Harness::new(&proj, vec![]);
+    h2.state.restore(&snap).unwrap();
+    h2.physics = mid_physics;
+    h2.tick = mid_tick;
+    h2.step_n(10);
+    assert_eq!(h2.state.digest(), end_digest);
 }
 
 #[cfg(feature = "render")]

@@ -55,7 +55,6 @@ const PAUSE_SLIP: f32 = 1.01 / world::HZ as f32;
 
 const STATS_BYTES: u64 = 32;
 const STATS_PER_FRAME_CLEAR_BYTES: u64 = 24;
-const MAX_SUB_POOL: u32 = 4096;
 
 fn sprite_kind(source: &world::Emitter, config: &world::particles::Config) -> u32 {
     let kind = match source.kind.as_str() {
@@ -521,6 +520,9 @@ impl Simulation {
         let max_rows = (max_storage / std::mem::size_of::<Block>()).max(1);
         let max_trail_slots = (max_storage / std::mem::size_of::<TrailSampleGpu>()).max(1);
         let max_state_slots = (max_storage / std::mem::size_of::<ParticleStateGpu>()).max(1);
+        let max_sub_pool: u32 = (limits.slots as usize)
+            .min(max_state_slots / 2)
+            .min(u32::MAX as usize) as u32;
         let mut analytic_capacity = 0u32;
         let mut rows = 0u32;
         let mut trail_slots = 0usize;
@@ -576,15 +578,16 @@ impl Simulation {
                     .map_or(0u32, |s| {
                         config
                             .capacity
-                            .min(64)
                             .saturating_mul(s.burst_count)
-                            .clamp(64, 1024)
+                            .max(64)
+                            .min(limits.per_emitter.max(64))
+                            .min(max_sub_pool)
                     });
                 let next_state = primary_slots
                     .saturating_add(config.capacity)
                     .saturating_add(total_trail_history)
                     .saturating_add(add_trail_hist)
-                    .saturating_add(sub_demand.saturating_add(add_sub).min(MAX_SUB_POOL));
+                    .saturating_add(sub_demand.saturating_add(add_sub).min(max_sub_pool));
                 if (next_state as usize) > max_state_slots {
                     adapter_clamped = true;
                     continue;
@@ -593,7 +596,7 @@ impl Simulation {
                 primary_slots = primary_slots.saturating_add(config.capacity);
                 let first_trail_slot = total_trail_history;
                 total_trail_history = total_trail_history.saturating_add(add_trail_hist);
-                sub_demand = sub_demand.saturating_add(add_sub).min(MAX_SUB_POOL);
+                sub_demand = sub_demand.saturating_add(add_sub).min(max_sub_pool);
                 stateful_sprite_primary = stateful_sprite_primary.saturating_add(sprite_slots);
                 stateful_sites.push(StatefulSite {
                     site,

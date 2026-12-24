@@ -1,5 +1,6 @@
 // Radix-8 pointer-jumping arc-length prefix scan across ribbon predecessors.
-// Four passes span 4096 predecessors without crossing broken chains or instances.
+// Dispatched for ceil(log8(slots)) passes (rounded up to even) without crossing
+// broken chains or instances.
 // Linked with common.wgsl.
 
 @group(0) @binding(0) var<uniform> vfx: VfxUniform;

@@ -9,9 +9,9 @@
 
 use crate::AtmospherePlugin;
 use crate::schema::{
-    AtmosphereConfig, CAP, CloudVolumeComponent, LightningAnchorComponent, MAX_GRID_CELLS,
-    STORM_GPU_BYTES, SurfaceReceiverComponent, TRAVEL_GPU_BYTES, U24, WeatherRegionComponent,
-    read_entity_component_raw,
+    AtmosphereConfig, CAP, CloudVolumeComponent, LightningAnchorComponent, MAX_GRID_AXIS,
+    MAX_GRID_CELLS, STORM_GPU_BYTES, SurfaceReceiverComponent, TRAVEL_GPU_BYTES, U24,
+    WeatherRegionComponent, read_entity_component_raw,
 };
 use crate::sim::AtmosphereState;
 use anyhow::{Context, Result, ensure};
@@ -30,7 +30,7 @@ pub const PRESET_MOUNTAIN: &str = include_str!("../presets/mountain.json");
 pub const PRESET_THUNDER_AUDIO: &str = include_str!("../presets/thunder.json");
 
 const LAST: u64 = U24 as u64;
-const DOC: usize = 512 * 1024;
+const DOC: usize = 64 * 1024 * 1024;
 type Check<T> = std::result::Result<T, String>;
 
 const REGION_BITS: &str = "density extinction wind coverage rain snow direct ambient hail gust turbulence scale period center radii shape rotation priority fade";
@@ -226,7 +226,7 @@ pub fn register_project_commands(reg: &mut CommandRegistry) -> Result<()> {
         effect: "read",
         signature: "revision? tick?:integer points:array",
         result: "revision tick:integer samples:array",
-        summary: "Sample up to 256 world XYZ points against the authored atmosphere configuration at a fixed tick.",
+        summary: "Sample world XYZ points against the authored atmosphere configuration at a fixed tick.",
         handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
             let (rev, proj) = ctx.read_project(args.opt("revision"))?;
             sample_authored(&proj, &rev, args)
@@ -239,7 +239,7 @@ pub fn register_project_commands(reg: &mut CommandRegistry) -> Result<()> {
         effect: "read",
         signature: "run points:array",
         result: "tick:integer samples:array lights:array status:object",
-        summary: "Sample up to 256 world XYZ points and active lightning lights against a live run's atmosphere state.",
+        summary: "Sample world XYZ points and active lightning lights against a live run's atmosphere state.",
         handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
             let run_id = args.text("run")?;
             let (_rev, run) = ctx.inspect_run(run_id)?;
@@ -351,10 +351,10 @@ fn parse_points(args: &Value) -> Result<Vec<[f32; 3]>> {
     let arr = args
         .get("points")
         .and_then(Value::as_array)
-        .context("points must be an array of 1..=256 XYZ coordinates")?;
+        .context("points must be a non-empty array of XYZ coordinates")?;
     ensure!(
-        !arr.is_empty() && arr.len() <= 256,
-        "points expects 1..=256 entries"
+        !arr.is_empty() && arr.len() <= world::budgets::SAFE_MAX_COUNT,
+        "points expects at least 1 entry"
     );
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -601,7 +601,7 @@ fn wire_schema() -> Value {
             "flashGain": {"default": 1, "max": 1, "min": 0, "type": "f32"},
             "lanes": {"default": 251, "max": 255, "min": 1, "type": "u32"},
             "layers": {"default": 1, "max": 2, "min": 1, "type": "u32"},
-            "resolution": {"default": [7, 5, 7], "max": 8, "min": 1, "type": "vec3"},
+            "resolution": {"default": [7, 5, 7], "max": MAX_GRID_AXIS, "min": 1, "type": "vec3"},
             "seed": {"default": 73, "max": 16777215, "min": 0, "type": "u32"},
             "span": {"default": [800, 240, 600], "max": 200000, "min": 0.01, "type": "vec3"},
             "windAxis": {"default": [0, 0, 0], "max": 1, "min": -1, "type": "vec3"}
@@ -911,10 +911,15 @@ fn validate_together(data: &Value) -> Check<()> {
 fn validate_grid(cfg: &Value) -> Check<u64> {
     let span = xyz(&cfg["span"], "configure.span", 0.01, 2e5)?;
     let center = xyz(&cfg["center"], "configure.center", -1e5, 1e5)?;
-    let mut total = 1;
+    let mut total: u64 = 1;
     for i in 0..3 {
-        let n = integer(&cfg["resolution"][i], "configure.resolution", 1, 8)?;
-        total *= n;
+        let n = integer(
+            &cfg["resolution"][i],
+            "configure.resolution",
+            1,
+            MAX_GRID_AXIS as u64,
+        )?;
+        total = total.saturating_mul(n);
         let c = center[i] as f32;
         let h = span[i] as f32 * 0.5;
         let (lo, hi) = (c - h, c + h);
@@ -930,7 +935,11 @@ fn validate_grid(cfg: &Value) -> Check<u64> {
             "must fit half the shortest span",
         )?;
     }
-    check(total <= 256, "configure.resolution", "more than 256 cells")?;
+    check(
+        total <= MAX_GRID_CELLS as u64,
+        "configure.resolution",
+        &format!("more than {MAX_GRID_CELLS} cells"),
+    )?;
     if cfg["lanes"].as_u64().unwrap() & 4 != 0 {
         validate_axis(&cfg["windAxis"], "configure.windAxis")?;
     }
@@ -962,8 +971,11 @@ fn validate_tracks(d: &Value, wire: &Value) -> Check<()> {
         )?;
     }
     let mut previous = 0;
-    let mut count = 0;
-    for (i, track) in list(&d["tracks"], "tracks", 0, 64)?.iter().enumerate() {
+    let mut count = 0usize;
+    for (i, track) in list(&d["tracks"], "tracks", 0, world::budgets::SAFE_MAX_COUNT)?
+        .iter()
+        .enumerate()
+    {
         let p = format!("tracks[{i}]");
         fields(track, &p, "section start ticks ease fields switchTick")?;
         let s = track["section"].as_str().unwrap_or_default();
@@ -992,11 +1004,11 @@ fn validate_tracks(d: &Value, wire: &Value) -> Check<()> {
             integer(t, &format!("{p}.switchTick"), start, end)?;
         }
         let values = obj(&track["fields"], &p)?;
-        count += values.len();
+        count = count.saturating_add(values.len());
         check(
-            !values.is_empty() && count <= 256,
+            !values.is_empty() && count <= world::budgets::SAFE_MAX_COUNT,
             &p,
-            "require at least one field, up to 256 across all tracks",
+            "require at least one field",
         )?;
         for (k, target) in values {
             let original = d[s]
@@ -1211,7 +1223,7 @@ fn validate_source_deck(d: &Value, wire: &Value) -> Check<u64> {
         "IDs must be distinct",
     )?;
     let mut seen = BTreeSet::new();
-    for e in list(&d["strikes"], "strikes", 0, 8)? {
+    for e in list(&d["strikes"], "strikes", 0, CAP)? {
         validate_section("strikes", e, wire)?;
         if e["lightLumens"].as_f64().unwrap_or(0.0) > 0.0 {
             xyz(&e["point"], "strikes.point", -10_000.0, 10_000.0)?;
@@ -1514,13 +1526,14 @@ pub fn cook_handle(method: &str, args: &Value) -> Check<Value> {
             },
             "limits": {
                 "sourceBytes": DOC,
-                "tracks": 64,
-                "strikes": 8,
-                "keys": 256,
+                "tracks": world::budgets::SAFE_MAX_COUNT,
+                "strikes": CAP,
+                "keys": world::budgets::SAFE_MAX_COUNT,
                 "lastTick": LAST,
-                "cells": 256,
-                "commandTicks": 64,
-                "sampleTicks": 16
+                "cells": MAX_GRID_CELLS,
+                "maxGridAxis": MAX_GRID_AXIS,
+                "commandTicks": world::budgets::SAFE_MAX_COUNT,
+                "sampleTicks": world::budgets::SAFE_MAX_COUNT
             },
             "units": {
                 "space": "XYZ metres, Y up",
@@ -1555,7 +1568,7 @@ pub fn cook_handle(method: &str, args: &Value) -> Check<Value> {
     }
     let grid = validate_source_deck(&data, &wire)?;
     let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
-    check(bytes.len() <= DOC, "source", "exceeds 512 KiB")?;
+    check(bytes.len() <= DOC, "source", "exceeds source document limit")?;
     let mut report = json!({
         "name": data["name"],
         "version": data["version"],
@@ -1577,7 +1590,7 @@ pub fn cook_handle(method: &str, args: &Value) -> Check<Value> {
         "frames" => {
             let director = Director::new(&data);
             let mut items = Vec::new();
-            for x in list(&args["ticks"], "ticks", 1, 16)? {
+            for x in list(&args["ticks"], "ticks", 1, world::budgets::SAFE_MAX_COUNT)? {
                 let t = integer(x, "tick", 0, LAST)?;
                 items.push(json!({"tick": t, "frame": director.frame(t)?}));
             }
@@ -1618,7 +1631,7 @@ pub fn cook_handle(method: &str, args: &Value) -> Check<Value> {
                 args.get("count").unwrap_or(&json!(1)),
                 "count",
                 1,
-                64.min(LAST + 1 - start),
+                (world::budgets::SAFE_MAX_COUNT as u64).min(LAST + 1 - start),
             )?;
             let layers = integer(
                 args.get("layers").unwrap_or(&data["configure"]["layers"]),

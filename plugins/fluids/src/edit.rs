@@ -11,10 +11,12 @@ use crate::math::{
 };
 use crate::radiation::Thermal;
 use crate::schema::{
-    DetailConfig, GPU_CELLS, GPU_FLOW_ROWS_PER_SLOT, GPU_PARCELS, MAX_CELLS, MAX_COLLIDERS,
-    MAX_FIELDS, MAX_NOZZLES, MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS, MAX_SENSORS,
-    MAX_SOURCES, MAX_TRANSFERS, MODE_VISUAL, MaterialProps, RadiatorConfig, SOLVER_FLIP2D,
-    SOLVER_FLIP3D, SOLVER_GAS3D, SOLVER_SHALLOW, solver_channels,
+    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, DetailConfig, GPU_CELLS,
+    GPU_FLOW_ROWS_PER_SLOT, GPU_PARCELS, MAX_CELLS, MAX_COLLIDERS, MAX_DETAIL_BRICKS,
+    MAX_DETAIL_PARTICLES, MAX_FIELDS, MAX_NOZZLES, MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS,
+    MAX_SENSORS, MAX_SOURCES, MAX_TRANSFERS, MIN_DETAIL_BRICKS, MIN_DETAIL_PARTICLES, MODE_VISUAL,
+    MaterialProps, RadiatorConfig, SOLVER_FLIP2D, SOLVER_FLIP3D, SOLVER_GAS3D, SOLVER_SHALLOW,
+    solver_channels,
 };
 use crate::sim::FluidsState;
 use crate::solve::{
@@ -36,10 +38,9 @@ use serde_json::{Value, json};
 pub type EditError = (u32, u32, u32);
 pub type EditResult = Result<(), EditError>;
 
-/// Native aggregate work ceiling (replaces legacy 3.52M Wasm VM fuel cap so
-/// high-resolution native grids up to `MAX_CELLS` / `MAX_PARCELS` run freely
-/// while still rejecting pathological multi-region overload).
-pub const NATIVE_WORK_CEILING: u32 = 500_000_000;
+/// Overflow-safe aggregate work ceiling (2^53 - 1, exact in JSON/JS). Replaces the
+/// legacy Wasm fuel cap so large native fluid grids and multi-region scenes run freely.
+pub const NATIVE_WORK_CEILING: u64 = 9_007_199_254_740_991;
 
 pub fn invalid(field: &str, max: u32) -> EditError {
     (2, field_key(field), max)
@@ -341,7 +342,7 @@ impl FluidsState {
             id: arg_id(args, "region", 1)?,
             solver: arg_u32(args, "solver", SOLVER_SHALLOW, 1, 5)?,
             size: arg_vec3(args, "size", [4.0, 2.0, 5.0], 0.01, 1000.0)?,
-            count: arg_u32(args, "particles", 0, 0, 65_536)? as usize,
+            count: arg_u32(args, "particles", 0, 0, MAX_PARCELS as u32)? as usize,
             iterations: arg_u32(args, "iterations", 3, 1, 16)?,
             interval: arg_u32(args, "interval", 1, 1, 12)?,
             max_steps: arg_u32(args, "maxSubsteps", 1, 1, 8)?,
@@ -415,8 +416,8 @@ impl FluidsState {
                 aggregate = aggregate.saturating_add(u64::from(r.domain.work));
             }
         }
-        if aggregate > u64::from(NATIVE_WORK_CEILING) {
-            return Err((7, field_key("work"), NATIVE_WORK_CEILING));
+        if aggregate > NATIVE_WORK_CEILING {
+            return Err((7, field_key("work"), u32::MAX));
         }
         Ok(a)
     }
@@ -585,6 +586,28 @@ impl FluidsState {
                 return Err(capacity("share", 2));
             }
         }
+        let bricks = if args.get("bricks").is_some_and(|v| !v.is_null()) {
+            Some(arg_u32(
+                args,
+                "bricks",
+                DEFAULT_DETAIL_BRICKS,
+                MIN_DETAIL_BRICKS,
+                MAX_DETAIL_BRICKS,
+            )?)
+        } else {
+            None
+        };
+        let particles = if args.get("particles").is_some_and(|v| !v.is_null()) {
+            Some(arg_u32(
+                args,
+                "particles",
+                DEFAULT_DETAIL_PARTICLES,
+                MIN_DETAIL_PARTICLES,
+                MAX_DETAIL_PARTICLES,
+            )?)
+        } else {
+            None
+        };
         let cfg = DetailConfig {
             enabled,
             share,
@@ -605,10 +628,21 @@ impl FluidsState {
             splash: arg_f32(args, "splash", 0.95, 0.0, 1.0)?,
             foam: arg_f32(args, "foam", 0.6, 0.0, 4.0)?,
             capacity: arg_f32(args, "capacity", 0.0, 0.0, 1_000_000.0)?,
+            bricks,
+            particles,
         };
+        let pool_bricks = self.detail_bricks();
+        let pool_particles = self.detail_particles();
         let region = &mut self.regions[idx];
         let prev = region.detail.clone();
-        region.detail = Detail::from_config(&cfg, &region.domain, region.ledger.contained, Some(&prev));
+        region.detail = Detail::from_config(
+            &cfg,
+            &region.domain,
+            region.ledger.contained,
+            Some(&prev),
+            pool_bricks,
+            pool_particles,
+        );
         if region.detail.on() {
             self.detailed = true;
             if let Some(w) = world {

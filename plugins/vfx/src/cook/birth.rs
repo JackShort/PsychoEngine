@@ -24,13 +24,14 @@ pub(super) fn describe(s: &mut System, i: usize, e: &Emitter, spawn: &Value) -> 
             "reads":report["reads"],"writes":report["writes"],"units":units}));
     }
     let charge = sim::spawn_charge(&s.plan, e);
-    if charge > sim::SPAWN_CREDITS {
+    let budget_credits = sim::spawn_credits(&s.plan);
+    if charge > budget_credits {
         return Err(format!(
             "spawn.modules: {charge} credits exceed the shared limit of {} even for a single birth",
-            sim::SPAWN_CREDITS
+            budget_credits
         ));
     }
-    let limit = sim::SPAWN_CREDITS / charge;
+    let limit = budget_credits / charge;
     if e.bursts[..e.burst_count as usize]
         .iter()
         .any(|b| b[1] > limit)
@@ -41,7 +42,7 @@ pub(super) fn describe(s: &mut System, i: usize, e: &Emitter, spawn: &Value) -> 
     s.info[i]["spawnPrograms"] = json!({
         "steps":steps,"slots":slots,"writesLifetime":writes_lifetime,"unitsPerBirth":cost,
         "unitsAtTickBirthLimit":cost*u64::from(limit),
-        "creditsPerBirth":charge,"sharedCreditsPerTick":sim::SPAWN_CREDITS,"maxBirthsIfAlone":limit,
+        "creditsPerBirth":charge,"sharedCreditsPerTick":budget_credits,"maxBirthsIfAlone":limit,
         "limits":"8 credits per call plus 1 per instruction. Shared in admission order. See stats.birthLimited.",
         "basis":"VIR1 instruction weights. Excludes scheduling, shape sampling, stream setup and appearance.",
         "execution":"Once on each accepted birth, after attachment and event inheritance, before appearance.",

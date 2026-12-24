@@ -1,8 +1,8 @@
 //! Cosmetic GPU debris packet publisher, cue/retire commands, landing forecast,
 //! and per-source fragment policy lookup.
 //!
-//! Only compact 128-byte source packets (`DebrisPacket = [[f32; 4]; 8]`) cross into
-//! WebGPU presentation; individual chips never allocate physics bodies or save rows.
+//! Compact 128-byte source packets (`DebrisPacket = [[f32; 4]; 8]`) cross into
+//! WebGPU presentation with dynamic CPU/GPU capacity (no fixed 64-packet or 16-palette wall).
 
 use crate::damage::{self, sqrt_f32};
 use crate::events::{self, Event};
@@ -10,12 +10,11 @@ use crate::pages::Cursor;
 use crate::requests::{self, arg_bool, arg_f32, arg_u32, arg_vec3};
 use crate::schema::FragmentPolicyComponent;
 use crate::sim::CollectionRuntime;
-use crate::{
-    ABSENT, H, ID, MALFORMED, MAX_DEBRIS_PACKETS, N, NO_MATCH, RANGE, Reply, STALE,
-};
+use crate::{ABSENT, CHIPS_PER_PACKET, ID, MALFORMED, NO_MATCH, RANGE, Reply, STALE};
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use world::budgets::SAFE_MAX_COUNT;
 use world::plugin::services::AtmosphereField;
 
 /// 128-byte impact packet (`8 * vec4f`) consumed by `fragmentPose.wgsl`,
@@ -34,7 +33,10 @@ fn emits(kind: u32) -> bool {
     )
 }
 
-fn policy_select(policy: Option<&FragmentPolicyComponent>, source_key: u32) -> Result<Option<(u32, u32)>, u32> {
+fn policy_select(
+    policy: Option<&FragmentPolicyComponent>,
+    source_key: u32,
+) -> Result<Option<(u32, u32)>, u32> {
     let Some(p) = policy else {
         return Ok(None);
     };
@@ -42,7 +44,11 @@ fn policy_select(policy: Option<&FragmentPolicyComponent>, source_key: u32) -> R
     if len == 0 {
         return Ok(None);
     }
-    if len > N + crate::B || p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
+    if len > SAFE_MAX_COUNT
+        || p.keys.len() < len
+        || p.styles.len() < len
+        || p.counts.len() < len
+    {
         return Err(RANGE);
     }
     if p.keys[0] == 0 || p.keys[..len].windows(2).any(|w| w[0] >= w[1]) {
@@ -72,7 +78,7 @@ pub fn command(rt: &mut CollectionRuntime, method: &str, args: &Value, tick: u32
     let payload = requests::signature(method, args);
     let mid = requests::method_id(method);
     if n == old {
-        if debris.last_payload.as_slice() != payload.as_slice() || debris.last_method != mid {
+        if debris.last_payload != payload || debris.last_method != mid {
             return Reply::fail(ID);
         }
         return Reply::ok(debris.last_affected, debris.last_tick);
@@ -85,7 +91,7 @@ pub fn command(rt: &mut CollectionRuntime, method: &str, args: &Value, tick: u32
     if answer.code == 0
         && let Some(ref mut d) = rt.debris
     {
-        d.last_payload = payload.to_vec();
+        d.last_payload = payload;
         d.last_method = mid;
         d.last_request = n;
         d.last_tick = answer.tick;
@@ -132,13 +138,14 @@ fn retire(rt: &mut CollectionRuntime, args: &Value, tick: u32) -> Reply {
         return Reply::fail(code);
     }
     rt.history.normalize();
+    let ring_cap = rt.history.ring_cap();
     let Some(ref mut debris) = rt.debris else {
         return Reply::fail(ABSENT);
     };
-    debris.normalize();
+    debris.normalize_for(ring_cap);
     let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
     let mut count = 0u32;
-    for offset in 0..H as u32 {
+    for offset in 0..ring_cap as u32 {
         let Some((seq, i)) = log.latest_regular(offset) else {
             break;
         };
@@ -172,6 +179,7 @@ fn retire(rt: &mut CollectionRuntime, args: &Value, tick: u32) -> Reply {
     Reply::ok(count, tick)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_packet(
     target_id: &str,
     source: u32,
@@ -228,13 +236,14 @@ fn collect_mut(
     couple_atmosphere: bool,
 ) -> Result<usize, u32> {
     rt.history.normalize();
+    let ring_cap = rt.history.ring_cap();
     let Some(ref mut debris) = rt.debris else {
         return Ok(0);
     };
     if debris.revision == 0 {
         return Ok(0);
     }
-    debris.normalize();
+    debris.normalize_for(ring_cap);
     let physics = debris.physics;
     let control = debris.cleanup;
     if physics[0] <= 0.0
@@ -280,7 +289,7 @@ fn collect_mut(
         (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut written = 0usize;
 
-    for offset in 0..H as u32 {
+    for offset in 0..ring_cap as u32 {
         let Some((source, i)) = log.latest_regular(offset) else {
             break;
         };
@@ -344,8 +353,12 @@ fn collect_mut(
             dropped += requested;
             continue;
         }
-        let upper = if previous { debris.admitted[i] } else { 32 };
-        let cap = requested.min(upper).min(budget).min(32);
+        let upper = if previous {
+            debris.admitted[i]
+        } else {
+            CHIPS_PER_PACKET as u32
+        };
+        let cap = requested.min(upper).min(budget).min(CHIPS_PER_PACKET as u32);
         let reason = if cap < requested { REDUCED } else { 0 };
         if !previous || debris.admitted[i] != cap || debris.reason[i] != reason {
             debris.generation[i] = source;
@@ -395,7 +408,7 @@ fn collect_mut(
     Ok(written)
 }
 
-/// Publish up to `max_packets` (<= 64) GPU debris packets across all debris-enabled collections.
+/// Publish up to `max_packets` GPU debris packets across all debris-enabled collections.
 pub fn publish(
     collections: &mut BTreeMap<String, CollectionRuntime>,
     tick: u32,
@@ -403,7 +416,7 @@ pub fn publish(
     atmosphere_field: Option<&dyn AtmosphereField>,
     couple_atmosphere: bool,
 ) -> Result<Vec<DebrisPacket>, u32> {
-    let cap = max_packets.min(MAX_DEBRIS_PACKETS);
+    let cap = max_packets;
     let active_ids: Vec<String> = collections
         .iter()
         .filter(|(_, rt)| rt.has_debris())
@@ -413,7 +426,7 @@ pub fn publish(
         return Ok(Vec::new());
     }
     let count = active_ids.len();
-    let mut packets = Vec::with_capacity(cap);
+    let mut packets = Vec::with_capacity(cap.min(1024));
     for (k, id) in active_ids.iter().enumerate() {
         let remaining = cap.saturating_sub(packets.len());
         if remaining == 0 {
@@ -440,7 +453,7 @@ pub fn rebuild_packets(
     tick: u32,
     max_packets: usize,
 ) -> Vec<DebrisPacket> {
-    let cap = max_packets.min(MAX_DEBRIS_PACKETS);
+    let cap = max_packets;
     let active: Vec<&CollectionRuntime> = collections
         .values()
         .filter(|rt| rt.has_debris())
@@ -449,7 +462,7 @@ pub fn rebuild_packets(
         return Vec::new();
     }
     let count = active.len();
-    let mut packets = Vec::with_capacity(cap);
+    let mut packets = Vec::with_capacity(cap.min(1024));
     for (k, rt) in active.iter().enumerate() {
         let remaining = cap.saturating_sub(packets.len());
         if remaining == 0 {
@@ -464,7 +477,7 @@ pub fn rebuild_packets(
         }
         let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
         let mut written = 0usize;
-        for offset in 0..H as u32 {
+        for offset in 0..log.cap as u32 {
             if written >= allowed {
                 break;
             }
@@ -631,7 +644,11 @@ pub fn landings(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
     let gen_i = d.generation.get(i).copied().unwrap_or(0);
     let ok = witness.is_some() && gen_i == seq;
     let cap = if ok {
-        d.admitted.get(i).copied().unwrap_or(0).min(32)
+        d.admitted
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .min(CHIPS_PER_PACKET as u32)
     } else {
         0
     };
@@ -644,8 +661,8 @@ pub fn landings(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
     let [gain, measured, z] = drift;
     let x = if measured == 0.0 { wind * gain } else { gain };
 
-    let mut points = [[0.0f32; 3]; N];
-    let mut times = [0u32; N];
+    let mut points = [[0.0f32; 3]; CHIPS_PER_PACKET];
+    let mut times = [0u32; CHIPS_PER_PACKET];
     let mut lanes = 0u32;
     let cues = if splash { 0 } else { d.cues };
     let launch = d.launch;
@@ -716,7 +733,7 @@ fn empty_landings() -> Value {
         "splash": false,
         "count": 0,
         "lanes": 0,
-        "offsetSamples": vec![0u32; N],
-        "points": vec![[0.0f32; 3]; N],
+        "offsetSamples": vec![0u32; CHIPS_PER_PACKET],
+        "points": vec![[0.0f32; 3]; CHIPS_PER_PACKET],
     })
 }

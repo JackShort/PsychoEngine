@@ -1,10 +1,10 @@
 // Depth-tested instanced precipitation, splash crowns, flow tracers and lightning arcs.
 // All attributes come from stormMotion. Core @group(0) shadow & local-light lookups
 // run in the fragment stage so vertex stage reads only @group(0) Frame uniform + @group(1).
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
 @group(1) @binding(1) var stormMetrics: texture_2d<f32>;
 @group(1) @binding(2) var stormLayers: texture_2d<f32>;
-@group(1) @binding(3) var<storage, read> stormSprites: array<vec4f, 52224>;
+@group(1) @binding(3) var<storage, read> stormSprites: array<vec4f>;
 @group(1) @binding(4) var stormNoise3D: texture_2d<f32>;
 @group(1) @binding(5) var tile: sampler;
 
@@ -21,6 +21,9 @@ struct Vertex {
     var out: Vertex;
     out.clip = vec4f(3.0, 3.0, 0.0, 1.0);
     let b = 3u * slot;
+    if (b + 2u >= arrayLength(&stormSprites)) {
+        return out;
+    }
     let sprite = stormSprites[b + 2u];
     if (sprite.y <= 0.0001) {
         return out;

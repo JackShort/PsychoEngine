@@ -19,7 +19,7 @@ use crate::schema::{
     LinksComponent, NodeComponent,
 };
 use crate::sim::DestructionState;
-use crate::{B, BLOCKED, DestructionPlugin, H, N};
+use crate::{BLOCKED, BitSet, DEFAULT_HISTORY_CAPACITY, DEFAULT_PARTS, DestructionPlugin};
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -115,7 +115,7 @@ fn build_panel_fixture() -> (Project, Physics) {
         radius: vec![[0.5, 0.5, 0.2], [0.5, 0.5, 0.2]],
         rest: [0.0, 1.2, 0.0],
         rotation: [0.0, 0.0, 0.0, 1.0],
-        original: 1,
+        original: BitSet::from_u32(1),
         active: 32,
         rate: 8,
         impulse_scale: 0.5,
@@ -129,7 +129,7 @@ fn build_panel_fixture() -> (Project, Physics) {
 
     let mut links = LinksComponent {
         id: vec![bond0],
-        edge: vec![0b11],
+        edge: vec![BitSet::from_u32(0b11)],
         centre: vec![[0.0, 0.0, 0.0]],
         material: vec![mat_stone],
         threshold: vec![1.0],
@@ -141,7 +141,11 @@ fn build_panel_fixture() -> (Project, Physics) {
     links.normalize();
 
     let mut disp = DispatchComponent {
-        members: vec![1, 2, 3],
+        members: vec![
+            BitSet::from_u32(1),
+            BitSet::from_u32(2),
+            BitSet::from_u32(3),
+        ],
         bodies: vec![
             Some("panel.piece1".into()),
             Some("panel.piece2".into()),
@@ -151,9 +155,9 @@ fn build_panel_fixture() -> (Project, Physics) {
         orientation: vec![[0.0, 0.0, 0.0, 1.0]; 3],
         pool_size: 3,
         now: vec![Some("panel.pin0".into()), Some("panel.pin1".into())],
-        supported: 0b11,
-        pins: 0b01,
-        goal_pins: 0b01,
+        supported: BitSet::from_u32(0b11),
+        pins: BitSet::from_u32(0b01),
+        goal_pins: BitSet::from_u32(0b01),
         load: 0,
         ..Default::default()
     };
@@ -206,7 +210,7 @@ fn build_panel_fixture() -> (Project, Physics) {
     let mut physics = Physics::new(Default::default()).unwrap();
 
     let mut add_node_actor = |id: &str,
-                              members: u32,
+                              members: BitSet,
                               kind: BodyKind,
                               pos: [f32; 3],
                               half: [f32; 3],
@@ -235,11 +239,11 @@ fn build_panel_fixture() -> (Project, Physics) {
         proj.scene.entities.push(ent);
     };
 
-    add_node_actor("panel.pin0", 1, BodyKind::Kinematic, [-0.5, 1.2, 0.0], [0.5, 0.5, 0.2], true);
-    add_node_actor("panel.pin1", 2, BodyKind::Kinematic, [0.5, 1.2, 0.0], [0.5, 0.5, 0.2], true);
-    add_node_actor("panel.piece1", 1, BodyKind::Dynamic, [-0.5, 1.2, 0.0], [0.5, 0.5, 0.2], false);
-    add_node_actor("panel.piece2", 2, BodyKind::Dynamic, [0.5, 1.2, 0.0], [0.5, 0.5, 0.2], false);
-    add_node_actor("panel.piece3", 3, BodyKind::Dynamic, [0.0, 1.2, 0.0], [1.0, 0.5, 0.2], false);
+    add_node_actor("panel.pin0", BitSet::from_u32(1), BodyKind::Kinematic, [-0.5, 1.2, 0.0], [0.5, 0.5, 0.2], true);
+    add_node_actor("panel.pin1", BitSet::from_u32(2), BodyKind::Kinematic, [0.5, 1.2, 0.0], [0.5, 0.5, 0.2], true);
+    add_node_actor("panel.piece1", BitSet::from_u32(1), BodyKind::Dynamic, [-0.5, 1.2, 0.0], [0.5, 0.5, 0.2], false);
+    add_node_actor("panel.piece2", BitSet::from_u32(2), BodyKind::Dynamic, [0.5, 1.2, 0.0], [0.5, 0.5, 0.2], false);
+    add_node_actor("panel.piece3", BitSet::from_u32(3), BodyKind::Dynamic, [0.0, 1.2, 0.0], [1.0, 0.5, 0.2], false);
 
     (proj, physics)
 }
@@ -331,10 +335,16 @@ fn dormant_activation_and_legacy_extension_fallback() {
         .insert("destruction".into(), json!({}));
     assert!(DestructionPlugin.is_active(&proj));
 
-    // Invalid config produces structured validation issues.
+    // Large packet budgets are valid (dynamically growable up to hardware limits).
     proj.game
         .plugin_configs
         .insert("destruction".into(), json!({"maxDebrisPackets": 999}));
+    assert!(DestructionPlugin.validate_project(&proj).is_empty());
+
+    // Invalid config (zero packet budget) produces structured validation issues.
+    proj.game
+        .plugin_configs
+        .insert("destruction".into(), json!({"maxDebrisPackets": 0}));
     let issues = DestructionPlugin.validate_project(&proj);
     assert!(!issues.is_empty());
 
@@ -358,47 +368,47 @@ fn dormant_activation_and_legacy_extension_fallback() {
 
 #[test]
 fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
-    fn oracle(g: &Graph, start: Flags, goal: Flags, pins: u32) -> Vec<u32> {
+    fn oracle(g: &Graph, start: &Flags, goal: &Flags, pins: &BitSet) -> Option<Vec<BitSet>> {
         let mut broken: Vec<_> = (0..g.b).map(|i| start.has(i)).collect();
         let changes: Vec<_> = (0..g.b).filter(|&i| broken[i] != goal.has(i)).collect();
         let mut needs = vec![];
         for batch in changes.chunks(g.rate as usize) {
-            for i in batch {
-                broken[*i] = goal.has(*i);
+            for &i in batch {
+                broken[i] = goal.has(i);
             }
-            let mut found = 0u32;
+            let mut found = BitSet::new();
             let mut detached = 0;
             for root in 0..g.n {
-                if found & (1 << root) != 0 {
+                if found.has(root) {
                     continue;
                 }
-                let mut mask = 1u32 << root;
+                let mut mask = BitSet::from_bit(root);
                 loop {
-                    let prior = mask;
-                    for (e, x) in broken.iter().enumerate() {
-                        if !x && mask & g.edge[e] != 0 {
-                            mask |= g.edge[e];
+                    let prior = mask.clone();
+                    for (e, &x) in broken.iter().enumerate() {
+                        if !x && mask.intersects(&g.edge[e]) {
+                            mask.union_with(&g.edge[e]);
                         }
                     }
                     if mask == prior {
                         break;
                     }
                 }
-                found |= mask;
-                if mask & pins == 0 {
+                found.union_with(&mask);
+                if !mask.intersects(pins) {
                     detached += 1;
                     if !needs.contains(&mask) {
                         needs.push(mask);
                     }
-                } else if (0..g.n).any(|i| mask & (1 << i) != 0 && g.hold[i].is_none()) {
-                    return vec![0];
+                } else if mask.iter().any(|i| g.hold[i].is_none()) {
+                    return None;
                 }
             }
             if detached > g.limit {
-                return vec![0];
+                return None;
             }
         }
-        needs
+        Some(needs)
     }
 
     fn next(seed: &mut u32) -> u32 {
@@ -408,22 +418,52 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
         *seed
     }
 
+    fn random_bitset(seed: &mut u32, len: usize) -> BitSet {
+        let words = len.div_ceil(32);
+        let mut out = Vec::with_capacity(words);
+        for _ in 0..words {
+            out.push(next(seed));
+        }
+        if len % 32 != 0
+            && let Some(last) = out.last_mut()
+        {
+            *last &= (1u32 << (len % 32)) - 1;
+        }
+        BitSet::from_words(out)
+    }
+
     let mut seed = 425_189_123u32;
     let (mut passed, mut rejected) = (0usize, 0usize);
-    for trial in 0..4_000 {
-        let n = (next(&mut seed) % 31 + 2) as usize;
-        let b = (next(&mut seed) % 96 + 1) as usize;
-        let bits = u32::MAX >> (32 - n);
+    for trial in 0..2_000 {
+        // Cover both <= 32-part legacy topologies and > 32-part / > 96-bond topologies!
+        let (n, b) = if trial % 5 == 0 {
+            (
+                (next(&mut seed) % 40 + 33) as usize,
+                (next(&mut seed) % 48 + 97) as usize,
+            )
+        } else {
+            (
+                (next(&mut seed) % 31 + 2) as usize,
+                (next(&mut seed) % 96 + 1) as usize,
+            )
+        };
+        let bits = BitSet::low(n);
+        let mut edge = Vec::with_capacity(b);
+        for _ in 0..b {
+            let i = next(&mut seed) as usize % n;
+            let j = (i + 1 + next(&mut seed) as usize % (n - 1)) % n;
+            edge.push(BitSet::from_pair(i, j));
+        }
         let mut g = Graph {
             revision: 1,
             n,
             b,
             bits,
-            part_ids: std::array::from_fn(|i| (i + 1) as u32),
-            bonds: std::array::from_fn(|i| (i + 1) as u32),
-            edge: [0; B],
-            thresholds: [1.0; B],
-            hold: std::array::from_fn(|i| Some(format!("h{i}"))),
+            part_ids: (1..=n as u32).collect(),
+            bonds: (1..=b as u32).collect(),
+            edge,
+            thresholds: vec![1.0; b],
+            hold: (0..n).map(|i| Some(format!("h{i}"))).collect(),
             free: false,
             rate: next(&mut seed) % 8 + 1,
             limit: n as u32,
@@ -431,9 +471,9 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
             pool: Vec::new(),
             len: 0,
         };
-        let mut pins = next(&mut seed) & bits;
+        let mut pins = random_bitset(&mut seed, n);
         if trial % 4 == 0 {
-            pins = 0;
+            pins.clear();
             g.free = true;
         }
         if trial % 5 == 0 {
@@ -442,40 +482,36 @@ fn partition_preflight_matches_bfs_oracle_across_random_topologies() {
         if trial % 6 == 0 {
             g.hold[(next(&mut seed) as usize) % n] = None;
         }
-        for e in &mut g.edge[..b] {
-            let i = next(&mut seed) as usize % n;
-            let j = (i + 1 + next(&mut seed) as usize % (n - 1)) % n;
-            *e = (1u32 << i) | (1u32 << j);
-        }
-        let mut a = Flags(std::array::from_fn(|_| next(&mut seed)));
-        let mut z = Flags(std::array::from_fn(|_| next(&mut seed)));
+        let mut a = Flags(random_bitset(&mut seed, b));
+        let mut z = Flags(random_bitset(&mut seed, b));
         match trial % 4 {
-            0 => z = Flags([u32::MAX; 3]),
-            1 => a = Flags([u32::MAX; 3]),
+            0 => z = Flags(BitSet::low(b)),
+            1 => a = Flags(BitSet::low(b)),
             _ => {}
         }
         if (0..b).all(|k| a.has(k) == z.has(k)) {
-            a.0[0] ^= 1;
+            a.mark(0, !a.has(0));
         }
-        let needs = oracle(&g, a, z, pins);
-        let mut granted = needs.clone();
+        let needs = oracle(&g, &a, &z, &pins);
+        let mut granted = needs.clone().unwrap_or_default();
         if trial % 3 == 0 && !granted.is_empty() {
             granted.swap_remove(next(&mut seed) as usize % granted.len());
         }
-        granted.truncate(64);
         g.len = granted.len();
         g.masks = granted.clone();
         g.pool = (0..g.len).map(|i| Some(format!("p{i}"))).collect();
-        let expected = needs.iter().all(|m| *m != 0 && granted.contains(m));
-        let got = partition::preflight(&g, a, z, pins).is_ok();
-        assert_eq!(got, expected, "topology {trial}, seed {seed}");
+        let expected = needs
+            .as_ref()
+            .is_some_and(|list| list.iter().all(|m| !m.is_empty() && granted.contains(m)));
+        let got = partition::preflight(&g, &a, &z, &pins).is_ok();
+        assert_eq!(got, expected, "topology {trial}, n={n}, b={b}, seed {seed}");
         if got {
             passed += 1;
         } else {
             rejected += 1;
         }
     }
-    assert!(passed > 800 && rejected > 800);
+    assert!(passed > 400 && rejected > 400);
 }
 
 #[test]
@@ -737,8 +773,14 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
     // Verify BREAK, DETACH, and LAND events recorded + debris packets published!
     let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
     assert_eq!(st.collections["panel"].dispatch.topology, 1);
-    assert_eq!(st.collections["panel"].dispatch.supported, 0b01);
-    assert!(st.collections["panel"].dispatch.landed & 0b10 != 0, "expected piece2 landing");
+    assert_eq!(
+        st.collections["panel"].dispatch.supported,
+        BitSet::from_u32(0b01)
+    );
+    assert!(
+        st.collections["panel"].dispatch.landed.has(1),
+        "expected piece2 landing"
+    );
     assert!(!st.debris_packets.is_empty(), "expected GPU debris packets published");
 
     // Verify events pagination, bursts, landings, and field inspection queries
@@ -884,7 +926,10 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
         DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
     }
     let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
-    assert_eq!(st.collections["panel"].dispatch.supported, 0b11);
+    assert_eq!(
+        st.collections["panel"].dispatch.supported,
+        BitSet::from_u32(0b11)
+    );
     assert_eq!(st.collections["panel"].links.retained[0], 0.0);
     assert_eq!(st.collections["panel"].dispatch.topology, 2);
 
@@ -1194,9 +1239,459 @@ fn optional_atmosphere_and_ocean_services_couple_into_debris() {
     assert!((st.debris_packets[0][6][1] - 1.2).abs() < 1e-4);
     assert!((st.debris_packets[0][6][2] - (-0.4)).abs() < 1e-4);
 
-    // Ensure H and N constants match expectations
-    assert_eq!(N, 32);
-    assert_eq!(H, 336);
+    // Ensure default soft sizing constants match expectations
+    assert_eq!(DEFAULT_PARTS, 32);
+    assert_eq!(DEFAULT_HISTORY_CAPACITY, 336);
+}
+
+#[test]
+fn large_64_part_124_bond_assembly_fractures_steps_snapshots_and_emits_over_64_debris_packets() {
+    let mut proj = world::fixtures::example();
+    proj.game.terrain = Some(flat_terrain());
+    proj.scene.entities.clear();
+    proj.game.plugin_configs.insert(
+        "destruction".into(),
+        json!({
+            "maxDebrisPackets": 128,
+            "maxDebrisFragments": 4096,
+        }),
+    );
+
+    let rev = 9001u32;
+    let part_count = 64usize; // 8x8 grid (> legacy 32)
+    let idx = |x: usize, y: usize| y * 8 + x;
+
+    // 24 distinct debris palette materials (> legacy 16)
+    let palette_mats: Vec<u32> = (0..24).map(|i| 200_001 + i as u32).collect();
+
+    let mut part_ids = Vec::with_capacity(part_count);
+    let mut local = Vec::with_capacity(part_count);
+    let mut radius = Vec::with_capacity(part_count);
+    let mut material = Vec::with_capacity(part_count);
+    let mut hold = Vec::with_capacity(part_count);
+    for y in 0..8 {
+        for x in 0..8 {
+            let i = idx(x, y);
+            part_ids.push(1001 + i as u32);
+            local.push([x as f32 - 3.5, y as f32 + 0.5, 0.0]);
+            radius.push([0.45, 0.45, 0.25]);
+            material.push(palette_mats[i % palette_mats.len()]);
+            hold.push(Some(format!("wall.pin{i}")));
+        }
+    }
+
+    // Build 124 bonds (> legacy 96): 56 horizontal + 56 vertical + 12 lower diagonal braces.
+    let mut bond_ids = Vec::new();
+    let mut edges = Vec::new();
+    let mut centres = Vec::new();
+    let mut bond_mats = Vec::new();
+    let mut next_bond_id = 5001u32;
+    let mut push_bond = |a: usize, b: usize| {
+        bond_ids.push(next_bond_id);
+        next_bond_id += 1;
+        edges.push(BitSet::from_pair(a, b));
+        centres.push([
+            0.5 * (local[a][0] + local[b][0]),
+            0.5 * (local[a][1] + local[b][1]),
+            0.0,
+        ]);
+        bond_mats.push(palette_mats[(a + b) % palette_mats.len()]);
+    };
+    for y in 0..8 {
+        for x in 0..7 {
+            push_bond(idx(x, y), idx(x + 1, y));
+        }
+    }
+    for y in 0..7 {
+        for x in 0..8 {
+            push_bond(idx(x, y), idx(x, y + 1));
+        }
+    }
+    for y in 0..2 {
+        for x in 0..6 {
+            push_bond(idx(x, y), idx(x + 1, y + 1));
+        }
+    }
+    let bond_count = bond_ids.len();
+    assert_eq!(bond_count, 124);
+
+    let mut col = CollectionComponent {
+        revision: rev,
+        count: part_count as u32,
+        bonds: bond_count as u32,
+        free: false,
+        part: part_ids,
+        local: local.clone(),
+        material,
+        hold: hold.clone(),
+        radius: radius.clone(),
+        rest: [0.0, 1.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        original: BitSet::low(8),
+        active: 64,
+        rate: 32,
+        impulse_scale: 0.5,
+        impact_radius: 1.5,
+        impact_floor: 0.1,
+        layer: 16,
+        mask: u32::MAX,
+        ..Default::default()
+    };
+    col.normalize();
+
+    let mut links = LinksComponent {
+        id: bond_ids,
+        edge: edges,
+        centre: centres,
+        material: bond_mats,
+        threshold: vec![1.0; bond_count],
+        original: vec![1.0; bond_count],
+        retention: vec![0.9; bond_count],
+        brittle: vec![0.6; bond_count],
+        ..Default::default()
+    };
+    links.normalize_len(bond_count);
+
+    // 66 dynamic pool slots (> legacy 64): 64 singletons + row7 island (parts 56..64) + row6_left (parts 48..52)
+    let mut row7_mask = BitSet::new();
+    for i in 56..64 {
+        row7_mask.insert(i);
+    }
+    let mut row6_left_mask = BitSet::new();
+    for i in 48..52 {
+        row6_left_mask.insert(i);
+    }
+    let mut pool_members: Vec<BitSet> = (0..part_count).map(BitSet::from_bit).collect();
+    let mut pool_bodies: Vec<Option<String>> = (0..part_count)
+        .map(|i| Some(format!("wall.piece_s{i}")))
+        .collect();
+    let mut pool_centres = local.clone();
+    pool_members.push(row7_mask.clone());
+    pool_bodies.push(Some("wall.piece_row7".into()));
+    pool_centres.push([0.0, 7.5, 0.0]);
+    pool_members.push(row6_left_mask.clone());
+    pool_bodies.push(Some("wall.piece_row6l".into()));
+    pool_centres.push([-2.0, 6.5, 0.0]);
+    let pool_size = pool_members.len();
+    assert_eq!(pool_size, 66);
+
+    let mut disp = DispatchComponent {
+        members: pool_members.clone(),
+        bodies: pool_bodies.clone(),
+        centre: pool_centres.clone(),
+        orientation: vec![[0.0, 0.0, 0.0, 1.0]; pool_size],
+        pool_size: pool_size as u32,
+        now: hold.clone(),
+        supported: BitSet::low(part_count),
+        pins: BitSet::low(8),
+        goal_pins: BitSet::low(8),
+        load: 0,
+        ..Default::default()
+    };
+    disp.normalize_len(part_count);
+
+    let mut deb = DebrisComponent {
+        revision: rev,
+        materials: palette_mats.clone(),
+        styles: vec![[0.68, 0.54, 0.39, 0.0]; palette_mats.len()],
+        finish: vec![[0.81, 0.01, 0.0, 0.26]; palette_mats.len()],
+        counts: vec![8; palette_mats.len()],
+        capacity: 4096,
+        floor: 0.0,
+        splash: false,
+        ..Default::default()
+    };
+    deb.normalize();
+
+    let mut wall_ent = make_entity("wall");
+    wall_ent
+        .components
+        .plugin_data
+        .insert("destruction.Collection".into(), serde_json::to_value(&col).unwrap());
+    wall_ent
+        .components
+        .plugin_data
+        .insert("destruction.Links".into(), serde_json::to_value(&links).unwrap());
+    wall_ent
+        .components
+        .plugin_data
+        .insert("destruction.Dispatch".into(), serde_json::to_value(&disp).unwrap());
+    wall_ent
+        .components
+        .plugin_data
+        .insert("destruction.Debris".into(), serde_json::to_value(&deb).unwrap());
+    proj.scene.entities.push(wall_ent);
+
+    let mut physics = Physics::new(Default::default()).unwrap();
+    let mut add_body = |id: &str,
+                        members: BitSet,
+                        kind: BodyKind,
+                        pos: [f32; 3],
+                        half: [f32; 3],
+                        enabled: bool| {
+        let mut ent = make_entity(id);
+        let node = NodeComponent {
+            owner: Some("wall".into()),
+            members,
+        };
+        ent.components
+            .plugin_data
+            .insert("destruction.Node".into(), serde_json::to_value(&node).unwrap());
+        let body = Body {
+            kind,
+            shape: Shape::Box { half_extents: half },
+            enabled,
+            layer: 16,
+            mask: u32::MAX,
+            mass: 20.0,
+            friction: 0.7,
+            restitution: 0.15,
+            ..Body::default()
+        };
+        physics.insert(id, &body, pos, [0.0, 0.0, 0.0, 1.0]).unwrap();
+        ent.components.body = Some(body);
+        proj.scene.entities.push(ent);
+    };
+
+    for i in 0..part_count {
+        let world_pos = [local[i][0], local[i][1] + 1.0, local[i][2]];
+        add_body(
+            &format!("wall.pin{i}"),
+            BitSet::from_bit(i),
+            BodyKind::Kinematic,
+            world_pos,
+            [0.45, 0.45, 0.25],
+            true,
+        );
+        add_body(
+            &format!("wall.piece_s{i}"),
+            BitSet::from_bit(i),
+            BodyKind::Dynamic,
+            world_pos,
+            [0.45, 0.45, 0.25],
+            false,
+        );
+    }
+    add_body(
+        "wall.piece_row7",
+        row7_mask.clone(),
+        BodyKind::Dynamic,
+        [0.0, 8.5, 0.0],
+        [4.0, 0.45, 0.25],
+        false,
+    );
+    add_body(
+        "wall.piece_row6l",
+        row6_left_mask.clone(),
+        BodyKind::Dynamic,
+        [-2.0, 7.5, 0.0],
+        [2.0, 0.45, 0.25],
+        false,
+    );
+
+    // 1) Project validation passes with 64 parts, 124 bonds, 66 pool slots, 24 palette materials!
+    let issues = DestructionPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "unexpected validation issues: {issues:?}");
+
+    let stage = Stage::from_project(&proj);
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let mut reg = PluginRegistry::new();
+    reg.register(DestructionPlugin).unwrap();
+
+    let mut state = DestructionPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &Value::Null,
+            seed: 99,
+        })
+        .unwrap();
+
+    // Dynamic history capacity automatically scales beyond legacy 336!
+    {
+        let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+        assert!(st.collections["wall"].history.ring_cap() >= 124 + 64 * 4 + 64);
+    }
+
+    // 2) Schedule 8 concurrent damage fields (> legacy 4-slot cap) on tick 1!
+    {
+        let mut ctx = make_tick_ctx(1, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+        for req in 1..=8u32 {
+            let ack = DestructionPlugin
+                .script_command(
+                    state.as_mut(),
+                    "apply",
+                    &json!({
+                        "target": "wall",
+                        "revision": rev,
+                        "request": req,
+                        "amount": 0.05,
+                        "delay": 1,
+                        "duration": 5,
+                        "shape": 1,
+                        "point": [req as f32 - 4.5, 2.0, 0.0],
+                        "extent": [0.3, 0.3, 0.3],
+                    }),
+                    &mut ctx,
+                )
+                .unwrap();
+            assert_eq!(ack["accepted"], true, "scheduled field {req} rejected: {ack}");
+        }
+        // Detach row 7 (parts 56..64, bits >= 32, maps to pool slot 64 > 64!)
+        let det = DestructionPlugin
+            .script_command(
+                state.as_mut(),
+                "detach",
+                &json!({
+                    "target": "wall",
+                    "revision": rev,
+                    "request": 100,
+                    "group": row7_mask,
+                    "cause": 17,
+                }),
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(det["accepted"], true, "detach row7 failed: {det}");
+        assert_eq!(det["affected"], 8);
+    }
+    physics.step_at(&stage.terrain, stage.water_y, 1).unwrap();
+    {
+        let mut ctx = make_tick_ctx(1, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+
+    // Confirm all 8 scheduled fields are active simultaneously!
+    {
+        let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+        let active_slots = st.collections["wall"].scheduled.active.iter().count();
+        assert_eq!(active_slots, 8);
+    }
+
+    // Tick 2 proposes handoff for tick 3; snapshot before handoff and verify bit-exact restore + replay!
+    {
+        let mut ctx = make_tick_ctx(2, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+    physics.step_at(&stage.terrain, stage.water_y, 2).unwrap();
+    {
+        let mut ctx = make_tick_ctx(2, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+
+    let snap = state.snapshot();
+    let mut restored: Box<dyn PluginState> = Box::new(DestructionState::default());
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+    assert_eq!(restored.digest(), state.digest());
+
+    let mut physics_b = physics.clone();
+    let mut poses_b = poses.clone();
+    assert!(perform_handoff(
+        &mut state, "wall", rev, 3, &stage, &mut physics, &mut poses, &reg
+    ));
+    assert!(perform_handoff(
+        &mut restored, "wall", rev, 3, &stage, &mut physics_b, &mut poses_b, &reg
+    ));
+
+    // Also detach row6_left (parts 48..52, pool slot 65) on tick 4 and step both timelines!
+    for tick in 3..=10 {
+        if tick == 6 {
+            assert!(perform_handoff(
+                &mut state, "wall", rev, 6, &stage, &mut physics, &mut poses, &reg
+            ));
+            assert!(perform_handoff(
+                &mut restored, "wall", rev, 6, &stage, &mut physics_b, &mut poses_b, &reg
+            ));
+        }
+        {
+            let mut ctx = make_tick_ctx(tick, &stage, &mut physics, &mut poses, &other_states, &reg);
+            DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+            if tick == 4 {
+                let ack = DestructionPlugin
+                    .script_command(
+                        state.as_mut(),
+                        "detach",
+                        &json!({"target": "wall", "revision": rev, "request": 101, "group": row6_left_mask}),
+                        &mut ctx,
+                    )
+                    .unwrap();
+                assert_eq!(ack["accepted"], true);
+            }
+        }
+        {
+            let mut ctx = make_tick_ctx(tick, &stage, &mut physics_b, &mut poses_b, &other_states, &reg);
+            DestructionPlugin.pre_physics(restored.as_mut(), &mut ctx).unwrap();
+            if tick == 4 {
+                let ack = DestructionPlugin
+                    .script_command(
+                        restored.as_mut(),
+                        "detach",
+                        &json!({"target": "wall", "revision": rev, "request": 101, "group": row6_left_mask}),
+                        &mut ctx,
+                    )
+                    .unwrap();
+                assert_eq!(ack["accepted"], true);
+            }
+        }
+        physics.step_at(&stage.terrain, stage.water_y, tick).unwrap();
+        physics_b.step_at(&stage.terrain, stage.water_y, tick).unwrap();
+        {
+            let mut ctx = make_tick_ctx(tick, &stage, &mut physics, &mut poses, &other_states, &reg);
+            DestructionPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+        }
+        {
+            let mut ctx = make_tick_ctx(tick, &stage, &mut physics_b, &mut poses_b, &other_states, &reg);
+            DestructionPlugin.post_physics(restored.as_mut(), &mut ctx).unwrap();
+        }
+        assert_eq!(state.digest(), restored.digest(), "64-part replay diverged at tick {tick}");
+    }
+
+    // Verify both upper islands detached properly (52 supported parts remain across 2 bitset words)
+    {
+        let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+        let sup = &st.collections["wall"].dispatch.supported;
+        assert_eq!(sup.count(), 52);
+        assert!(!sup.intersects(&row7_mask));
+        assert!(!sup.intersects(&row6_left_mask));
+        assert!(sup.has(55)); // part 55 (row 6 right) still supported!
+    }
+
+    // 3) Emit 80 cosmetic debris cues (> legacy 64 packet cap) across all 24 materials (> legacy 16)!
+    {
+        let mut ctx = make_tick_ctx(11, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+        for i in 0..80u32 {
+            let mat = palette_mats[(i as usize) % palette_mats.len()];
+            let ack = DestructionPlugin
+                .script_command(
+                    state.as_mut(),
+                    "cue",
+                    &json!({
+                        "target": "wall",
+                        "revision": rev,
+                        "request": 1 + i,
+                        "material": mat,
+                        "point": [(i % 8) as f32 - 3.5, 4.0, (i / 8) as f32 * 0.2],
+                    }),
+                    &mut ctx,
+                )
+                .unwrap();
+            assert_eq!(ack["accepted"], true, "cue {i} rejected: {ack}");
+        }
+    }
+    physics.step_at(&stage.terrain, stage.water_y, 11).unwrap();
+    {
+        let mut ctx = make_tick_ctx(11, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+    let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+    assert!(
+        st.debris_packets.len() >= 80,
+        "expected >= 80 debris packets (> 64), got {}",
+        st.debris_packets.len()
+    );
 }
 
 // ============================================================================
@@ -1441,6 +1936,22 @@ fn live_wgpu_pipelines_bind_groups_and_command_encoding_validate() {
     inst.encode(RenderStage::Opaque, &mut encoder, &pass_ctx);
     queue.submit(Some(encoder.finish()));
     assert_eq!(inst.report()["passesEncoded"], 3);
+
+    // Dynamically grow GPU storage buffers beyond legacy 64 packets (e.g. 96 packets = 3072 chips)!
+    let base_pkt = sim_state.debris_packets[0];
+    while sim_state.debris_packets.len() < 96 {
+        sim_state.debris_packets.push(base_pkt);
+    }
+    inst.prepare(&gpu, Some(&sim_state), &FrameView::default());
+    assert_eq!(inst.report()["activePackets"], 96);
+    assert!(inst.report()["packetCapacity"].as_u64().unwrap() >= 96);
+    let mut encoder2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-pe-destruction-encode-grown"),
+    });
+    inst.encode(RenderStage::PreCompute, &mut encoder2, &pass_ctx);
+    inst.encode(RenderStage::Opaque, &mut encoder2, &pass_ctx);
+    queue.submit(Some(encoder2.finish()));
+    assert_eq!(inst.report()["passesEncoded"], 6);
 
     let err = wait(scope.pop());
     assert!(

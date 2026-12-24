@@ -32,9 +32,18 @@ struct LightVertex {
     let gas = flow[b].y < 3.0;
     let hit = select(cell.nearSum, cell.farSum, (v.index & 1u) != 0u);
     if ((gas && cell.scatter.w < 0.0003) || (!gas && hit.x < 0.00001)) { discard; }
-    let other = gatherFlow(layer ^ 1u, uv, stop);
-    let behind = other.front < cell.front || (other.front == cell.front && layer == 1u);
-    let cover = select(1.0, 1.0 - other.rgba.a, behind);
+    let n_slots = coarseSlots();
+    var cover = 1.0;
+    for (var other_l = 0u; other_l < n_slots; other_l++) {
+        if (other_l == layer) { continue; }
+        let other = gatherFlow(other_l, uv, stop);
+        if (other.total > 0.0 && other.rgba.a > 0.0) {
+            let behind = other.front < cell.front || (other.front == cell.front && other_l < layer);
+            if (behind) {
+                cover *= (1.0 - other.rgba.a);
+            }
+        }
+    }
     if (cover < 0.0003) { discard; }
     let ray = fluid_ray(uv);
     let tint = flow[b + 5u];

@@ -7,6 +7,7 @@
 @group(1) @binding(3) var<storage, read> neighbors: array<vec2u>;
 @group(1) @binding(4) var<storage, read> spans: array<vec2u>;
 @group(1) @binding(5) var<storage, read> sampleSlots: array<u32>;
+@group(1) @binding(6) var background: texture_2d<f32>;
 
 struct TrailPoint {
     @builtin(position) clip: vec4f,
@@ -14,6 +15,7 @@ struct TrailPoint {
     @location(1) color: vec4f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) flags: u32,
+    @location(4) width: f32,
 }
 
 fn vfx_trail_surface(color_rgb: vec3f, world_pos: vec3f, prev_pos: vec3f, react: f32) -> VfxOut {
@@ -81,13 +83,15 @@ fn vfx_tangent(i: u32) -> vec3f {
     let left = select(1.0, smoothstep(0.0, 1.0, t), neighbors[i].x >= vfx.params.x);
     let right = select(1.0, smoothstep(0.0, 1.0, u), neighbors[j].y >= vfx.params.x);
     let taper = left * right;
-    let width = 0.5 * mix(a.data.x, b.data.x, t) * (0.05 + 0.95 * taper);
+    let raw_width = mix(a.data.x, b.data.x, t);
+    let width = 0.5 * raw_width * (0.05 + 0.95 * taper);
     out.center = c + normalize(side) * uv.y * width;
     out.clip = f.clip * vec4f(out.center, 1.0);
     out.color = mix(a.color, b.color, t);
     out.color.a *= taper;
     out.uv = vec2f(mix(bitcast<f32>(spans[i].y), bitcast<f32>(spans[j].y), t), uv.y);
     out.flags = flags;
+    out.width = raw_width;
     return out;
 }
 
@@ -97,11 +101,23 @@ fn vfx_tangent(i: u32) -> vec3f {
     let core = exp2(-16.0 * d * d);
     let fibers = 0.88 + 0.12 * sin(phase + 15.0 * d);
     let haze = (1.0 - smoothstep(0.08, 1.0, d)) * fibers;
-    let attenuation = aerial_transmittance(f.eye.xyz, frag.center, distance(f.eye.xyz, frag.center));
+    let radial = distance(f.eye.xyz, frag.center);
+    let attenuation = aerial_transmittance(f.eye.xyz, frag.center, radial);
     let gain = select(0.18 + 0.44 * max(f.direct.w, f.sun.w * 0.6), 1.0, (frag.flags & 128u) != 0u);
     let out_rgb = frag.color.rgb * (0.79 + 0.86 * core) * gain * attenuation;
     var result = vfx_trail_surface(out_rgb, frag.center, frag.center, 0.9);
-    result.color.a = clamp(frag.color.a * (0.63 * haze + 0.36 * core), 0.0, 1.0);
+    var alpha = clamp(frag.color.a * (0.63 * haze + 0.36 * core), 0.0, 1.0);
+    if ((frag.flags & 512u) != 0u) {
+        let dim = vec2i(textureDimensions(background, 0));
+        let pixel = clamp(vec2i(frag.clip.xy), vec2i(0), max(dim - vec2i(1), vec2i(0)));
+        let scene_dist = textureLoad(background, pixel, 0).a;
+        if (scene_dist > 0.0) {
+            let custom_fade = vfx_soft_fade(vfx.softFade, vfx_emitter(frag.flags));
+            let fade_dist = select(max(0.02, 0.46 * frag.width), max(0.001, custom_fade), custom_fade > 0.0);
+            alpha *= smoothstep(0.0, fade_dist, scene_dist - radial);
+        }
+    }
+    result.color.a = alpha;
     if (vfx.params.w != 0u) {
         result.color = vec4f(0.0, 0.0, 0.0, result.color.a);
     }

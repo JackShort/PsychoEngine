@@ -73,8 +73,9 @@ pub(super) fn world(
         })
     });
     let mut bytes = Vec::new();
-    let mut particles = vec![[0; 16]; SLOTS];
-    let mut prior = vec![[0; 4]; SLOTS];
+    let slot_cap = s.plan.total_slots().max(SLOTS as u32) as usize;
+    let mut particles = vec![[0; 16]; slot_cap];
+    let mut prior = vec![[0; 4]; slot_cap];
     let mut rows = Vec::new();
     let mut env = sim::Empty;
     let mut lo = [f32::INFINITY; 3];
@@ -91,9 +92,9 @@ pub(super) fn world(
         let active = state.pack(&s.plan, &mut particles, &mut prior);
         let start = bytes.len();
         let length = active * 80;
-        if start + length > 4 * 1024 * 1024 {
+        if start + length > 64 * 1024 * 1024 {
             return Err(format!(
-                "cache exceeds 4 MiB at step {step}. Shorten cache.count or page with cache.startStep"
+                "cache exceeds 64 MiB at step {step}. Shorten cache.count or page with cache.startStep"
             ));
         }
         packed(

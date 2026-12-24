@@ -13,6 +13,7 @@ use crate::piece;
 use crate::schema::{
     MAX_COMPOUND_PARTS, PieceComponent, PieceDiagnostics, PiecePartsComponent,
 };
+use crate::trail::DipoleSet;
 use crate::waves::{Sample, sqrt_f32};
 
 pub const EXACT_STATUS: u32 = 11;
@@ -36,8 +37,8 @@ pub(crate) fn solve(
     parts_cfg: Option<&PiecePartsComponent>,
     diag: &mut PieceDiagnostics,
     frame: &StepFrame,
-    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, V) -> Sample,
+    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> DipoleSet,
+    sample: &mut impl FnMut(&DipoleSet, V) -> Sample,
 ) -> Result<Option<Wrench>, u32> {
     let indexed: Vec<(&[[f32; 3]], &[[u16; 3]])> = b.shape.indexed_parts().collect();
     let count = indexed.len();
@@ -45,20 +46,16 @@ pub(crate) fn solve(
         return Err(INVALID_RANGE);
     }
     let prepared = cfg.model == 1;
-    let (orientations, columns, extents) = if prepared {
+    let parts_ref = if prepared {
         let Some(p) = parts_cfg else {
             return Err(piece::INVALID);
         };
         if p.count as usize != count {
             return Err(piece::INVALID);
         }
-        (p.orientations, p.columns, p.half_extents)
+        Some(p)
     } else {
-        (
-            [[0.0, 0.0, 0.0, 1.0]; MAX_COMPOUND_PARTS],
-            [[0.0; 4]; MAX_COMPOUND_PARTS],
-            [[0.0; 3]; MAX_COMPOUND_PARTS],
-        )
+        None
     };
     let principal = axes(b.inertia_orientation);
     let a = axes(b.rotation);
@@ -68,7 +65,7 @@ pub(crate) fn solve(
         status: if prepared { PROXY_STATUS } else { EXACT_STATUS },
         ..Default::default()
     };
-    let mut contacts = [Contact::default(); MAX_COMPOUND_PARTS];
+    let mut contacts = vec![Contact::default(); count];
     let mut pressure_moment = [0.0; 3];
     let mut volume = 0.0;
     let mut area = 0.0;
@@ -79,13 +76,20 @@ pub(crate) fn solve(
             return Err(INVALID_RANGE);
         }
         let mut bounds = geometry::Bounds::default();
-        if prepared && piece::prepare(columns[i], extents[i], &mut bounds) != Some(piece::COLUMN) {
-            return Err(piece::INVALID);
+        let orientation = parts_ref
+            .and_then(|p| p.orientations.get(i).copied())
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        if let Some(p) = parts_ref {
+            let col = p.columns.get(i).copied().unwrap_or([0.0; 4]);
+            let ext = p.half_extents.get(i).copied().unwrap_or([0.0; 3]);
+            if piece::prepare(col, ext, &mut bounds) != Some(piece::COLUMN) {
+                return Err(piece::INVALID);
+            }
         }
         let subshape = geometry::Part {
             vertices: verts,
             triangles: tris,
-            orientation: orientations[i],
+            orientation,
             pivot: b.center_of_mass,
             principal,
         };
@@ -121,7 +125,7 @@ pub(crate) fn solve(
             plane.incident
         } else {
             let p = add(b.translation, world_vec(&a, point));
-            sample(plane.mask, p)
+            sample(&plane.mask, p)
         };
         contacts[i] = Contact {
             point,

@@ -12,15 +12,25 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use world::{Issue, Project, Result, valid_id};
 
-pub const MAX_PLOTS: usize = 128;
-pub const MAX_DORMANT: usize = 128;
-pub const MAX_RETIRED: usize = 128;
-pub const MAX_SPECIES: usize = 16;
-pub const MAX_VISITS: usize = 12;
-pub const MAX_STANDS: usize = 32;
-pub const MAX_CANOPIES: usize = 64;
-pub const MAX_BEND_CONTACTS: usize = 16;
-pub const MAX_GPU_INSTANCES: u32 = 16_384;
+pub const DEFAULT_MAX_PLOTS: usize = 128;
+pub const DEFAULT_MAX_DORMANT: usize = 128;
+pub const DEFAULT_MAX_RETIRED: usize = 128;
+pub const DEFAULT_MAX_SPECIES: usize = 16;
+pub const DEFAULT_MAX_VISITS: usize = 12;
+pub const DEFAULT_MAX_STANDS: usize = 32;
+pub const DEFAULT_MAX_CANOPIES: usize = 64;
+pub const DEFAULT_MAX_BEND_CONTACTS: usize = 16;
+pub const DEFAULT_MAX_GPU_INSTANCES: u32 = 4_096;
+
+pub const MAX_PLOTS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_DORMANT: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_RETIRED: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_SPECIES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_VISITS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_STANDS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_CANOPIES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_BEND_CONTACTS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_GPU_INSTANCES: u32 = world::budgets::SAFE_MAX_U32;
 
 pub const GUILD_BROADLEAF: u32 = 1;
 pub const GUILD_NEEDLE: u32 = 2;
@@ -106,19 +116,22 @@ fn default_translucency() -> f32 {
     0.38
 }
 fn default_max_plots() -> u32 {
-    MAX_PLOTS as u32
+    world::budgets::SAFE_MAX_U32
 }
 fn default_max_dormant() -> u32 {
-    MAX_DORMANT as u32
+    world::budgets::SAFE_MAX_U32
 }
 fn default_max_retired() -> u32 {
-    MAX_RETIRED as u32
+    world::budgets::SAFE_MAX_U32
 }
 fn default_max_gpu_instances() -> u32 {
-    4096
+    world::budgets::SAFE_MAX_U32
 }
 fn default_max_bend_contacts() -> u32 {
-    MAX_BEND_CONTACTS as u32
+    world::budgets::SAFE_MAX_U32
+}
+fn default_max_visits() -> u32 {
+    DEFAULT_MAX_VISITS as u32
 }
 fn default_plot_initial() -> f32 {
     0.55
@@ -210,16 +223,16 @@ pub struct VegetationConfig {
     /// Procedural instanced groundcover & grass layer settings.
     #[serde(default)]
     pub groundcover: GroundcoverConfig,
-    /// Authored procedural vegetation stands / groves (up to 32).
+    /// Authored procedural vegetation stands / groves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stands: Vec<StandConfig>,
-    /// Authored canopy clusters / shade patches (up to 64).
+    /// Authored canopy clusters / shade patches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canopies: Vec<CanopyConfig>,
-    /// Optional preloaded species trait profiles (slots `1..=16`).
+    /// Optional preloaded species trait profiles (1-based slots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub species: Vec<SpeciesProfileConfig>,
-    /// Hard simulation and GPU rendering caps.
+    /// Simulation and GPU rendering budgets (unconstrained by default unless explicitly set).
     #[serde(default)]
     pub budgets: VegetationBudgets,
 }
@@ -414,7 +427,7 @@ pub struct TramplingConfig {
     /// Smoothstep recovery duration in fixed 60 Hz ticks (`1..=600`).
     #[serde(default = "default_recover_ticks")]
     pub recover_ticks: u32,
-    /// Maximum simultaneous swept contact sources evaluated per frame (`1..=16`).
+    /// Maximum simultaneous swept contact sources evaluated per frame (`>= 1`).
     #[serde(default = "default_max_sources")]
     pub max_sources: u32,
     /// Multiplier applied to physics body radii when generating automatic contacts (`0.1..=4`).
@@ -466,7 +479,7 @@ pub struct GroundcoverConfig {
     /// Relative density multiplier (`0..=4`).
     #[serde(default = "default_one")]
     pub density: f32,
-    /// Maximum draw/cull distance from camera in metres (`2..=256`).
+    /// Maximum draw/cull distance from camera in metres (`>= 2`).
     #[serde(default = "default_max_distance")]
     pub max_distance_m: f32,
     /// Blade height range `[min, max]` in metres (`0.02..=6`).
@@ -522,8 +535,8 @@ impl GroundcoverConfig {
         if !valid_range(self.density, 0.0, 4.0) {
             return Err("vegetation.groundcover.density must be within [0, 4]".into());
         }
-        if !valid_range(self.max_distance_m, 2.0, 256.0) {
-            return Err("vegetation.groundcover.maxDistanceM must be within [2, 256] m".into());
+        if !valid_range(self.max_distance_m, 2.0, 100_000.0) {
+            return Err("vegetation.groundcover.maxDistanceM must be within [2, 100000] m".into());
         }
         if !valid_vec2(self.blade_height_m, 0.02, 6.0)
             || self.blade_height_m[0] > self.blade_height_m[1]
@@ -804,6 +817,8 @@ pub struct VegetationBudgets {
     pub max_gpu_instances: u32,
     #[serde(default = "default_max_bend_contacts")]
     pub max_bend_contacts: u32,
+    #[serde(default = "default_max_visits")]
+    pub max_visits: u32,
 }
 
 impl Default for VegetationBudgets {
@@ -814,6 +829,7 @@ impl Default for VegetationBudgets {
             max_retired: default_max_retired(),
             max_gpu_instances: default_max_gpu_instances(),
             max_bend_contacts: default_max_bend_contacts(),
+            max_visits: default_max_visits(),
         }
     }
 }
@@ -841,6 +857,11 @@ impl VegetationBudgets {
         if !(1..=MAX_BEND_CONTACTS as u32).contains(&self.max_bend_contacts) {
             return Err(format!(
                 "vegetation.budgets.maxBendContacts must be within [1, {MAX_BEND_CONTACTS}]"
+            ));
+        }
+        if !(1..=MAX_VISITS as u32).contains(&self.max_visits) {
+            return Err(format!(
+                "vegetation.budgets.maxVisits must be within [1, {MAX_VISITS}]"
             ));
         }
         Ok(())
@@ -934,6 +955,7 @@ impl VegetationConfig {
     pub fn validate_project_issues(project: &Project) -> Vec<Issue> {
         let mut issues = Vec::new();
         let mut max_plots = MAX_PLOTS;
+        let mut max_bend_contacts = MAX_BEND_CONTACTS;
         let mut stand_count = 0usize;
 
         if let Some(raw) = project.game.plugin_configs.get("vegetation")
@@ -949,6 +971,7 @@ impl VegetationConfig {
                         });
                     }
                     max_plots = cfg.budgets.max_plots as usize;
+                    max_bend_contacts = cfg.budgets.max_bend_contacts as usize;
                     stand_count += cfg.stands.len();
                 }
                 Err(msg) => {
@@ -1052,12 +1075,12 @@ impl VegetationConfig {
                 ),
             });
         }
-        if trampler_count > MAX_BEND_CONTACTS {
+        if trampler_count > max_bend_contacts {
             issues.push(Issue {
                 rule: "vegetation.capacity".into(),
                 path: "scene.entities".into(),
                 message: format!(
-                    "vegetation supports at most {MAX_BEND_CONTACTS} Trampler entities (found {trampler_count})"
+                    "vegetation supports at most {max_bend_contacts} Trampler entities (found {trampler_count})"
                 ),
             });
         }
@@ -1110,8 +1133,8 @@ pub struct PlotComponent {
     pub species: u32,
     /// Nonzero project-stable specimen identity persisted across cell transitions.
     pub stable: u32,
-    /// Species profile slot (`0` default guild archetype, `1..=16` registered profile).
-    #[pe(min = 0, max = 16)]
+    /// Species profile slot (`0` default guild archetype, `>= 1` registered profile).
+    #[pe(min = 0)]
     pub profile: u32,
     /// True when this plot represents a multi-stem patch/colony rather than a single specimen.
     pub patch: bool,

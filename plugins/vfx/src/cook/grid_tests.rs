@@ -150,7 +150,7 @@ fn linked_slots_route_only_matching_instances_and_pause() {
     s.step(plan, 1, &mut sim::Empty);
     s.pause(a);
     s.step(plan, 2, &mut sim::Empty);
-    let mut data = [[[0.; 4]; 17]; sim::INSTANCES];
+    let mut data = vec![[[0.; 4]; 17]; sim::INSTANCES];
     assert_eq!(s.display(plan, &mut data), 2);
     assert_eq!(data[0][0], [0., 1., sim::DT, 1.]);
     assert_eq!(data[1][0], [0., 1., 2. * sim::DT, 2.]);

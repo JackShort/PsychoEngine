@@ -13,19 +13,23 @@ use std::collections::BTreeSet;
 use std::f32::consts::TAU;
 use world::{Issue, Project, Result, valid_id};
 
-pub const MAX_TILES: usize = 24;
-pub const MAX_WAVES: usize = 32;
-pub const MAX_WAVES_PER_BODY: usize = 4;
-pub const MAX_DRY: usize = 12;
-pub const MAX_WAKES: usize = 16;
-pub const MAX_HULLS: usize = 4;
-pub const MAX_PIECES: usize = 40;
-pub const MAX_COMPOUND_PARTS: usize = 16;
-pub const MAX_ROCKS: usize = 8;
-pub const MAX_IMPULSES: usize = 8;
-pub const MAX_RIPPLES_PER_PLAN: usize = 96;
+pub const MAX_TILES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_WAVES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_WAVES_PER_BODY: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_DRY: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_WAKES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_HULLS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_PIECES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_COMPOUND_PARTS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_ROCKS: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_IMPULSES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const MAX_RIPPLES_PER_PLAN: usize = world::budgets::SAFE_MAX_COUNT;
+/// Minimum/initial GPU hydrology storage buffer word count (`256 × vec4f` = 4 KiB).
+/// Grows dynamically whenever a scene has more patches, waves, dry decks, or wakes.
 pub const HYDRO_GPU_WORDS: usize = 256;
 pub const HYDRO_GPU_BYTES: u64 = (HYDRO_GPU_WORDS as u64) * 16;
+pub const DEFAULT_SPRAY_CAPACITY: u32 = 12_288;
+pub const MAX_SPRAY_CAPACITY: u32 = 16_777_216;
 
 /// Bitmask for `SpectralConfig::sources` (`0..=511`).
 pub mod source_bits {
@@ -63,6 +67,13 @@ pub struct OceanConfig {
     pub ripples: Vec<ScheduledRipple>,
 }
 
+fn default_spray_capacity() -> u32 {
+    DEFAULT_SPRAY_CAPACITY
+}
+fn is_default_spray_capacity(v: &u32) -> bool {
+    *v == DEFAULT_SPRAY_CAPACITY
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct SpectralConfig {
@@ -77,6 +88,9 @@ pub struct SpectralConfig {
     pub weather: f32,
     pub foam_life: f32,
     pub density: f32,
+    /// GPU spray droplet pool capacity (defaults to 12,288; growable up to hardware limits).
+    #[serde(default = "default_spray_capacity", skip_serializing_if = "is_default_spray_capacity")]
+    pub spray_capacity: u32,
 }
 
 impl Default for SpectralConfig {
@@ -93,6 +107,7 @@ impl Default for SpectralConfig {
             weather: 0.25,
             foam_life: 1.0,
             density: 1025.0,
+            spray_capacity: DEFAULT_SPRAY_CAPACITY,
         }
     }
 }
@@ -132,6 +147,11 @@ impl SpectralConfig {
         }
         if !self.density.is_finite() || !(1.0..=2000.0).contains(&self.density) {
             return Err("ocean.spectral.density must be within [1, 2000] kg/m^3".into());
+        }
+        if !(64..=MAX_SPRAY_CAPACITY).contains(&self.spray_capacity) {
+            return Err(format!(
+                "ocean.spectral.sprayCapacity must be within [64, {MAX_SPRAY_CAPACITY}]"
+            ));
         }
         Ok(())
     }
@@ -286,20 +306,22 @@ impl OceanConfig {
             spectral.validate()?;
         }
         if self.bodies.len() > MAX_TILES || self.dry.len() > MAX_DRY {
-            return Err("hydrology supports at most 24 water bodies and up to 12 dry boxes".into());
+            return Err(format!(
+                "hydrology supports at most {MAX_TILES} water bodies and {MAX_DRY} dry boxes"
+            ));
         }
         if self.spectral.is_none() && self.bodies.is_empty() && !self.dry.is_empty() {
-            return Err("hydrology requires 1–24 water bodies or spectral ocean alongside dry boxes".into());
+            return Err("hydrology requires at least 1 water body or spectral ocean alongside dry boxes".into());
         }
         self.validate_bodies_and_dry()?;
         self.validate_ripples()?;
         Ok(())
     }
 
-    /// Strict validation used by `water.configure`: requires spectral config or 1–24 water bodies.
+    /// Strict validation used by `water.configure`: requires spectral config or >= 1 water body.
     pub fn validate_non_empty(&self) -> Result<()> {
         if self.spectral.is_none() && self.bodies.is_empty() {
-            return Err("hydrology requires 1–24 water bodies and up to 12 dry boxes".into());
+            return Err("hydrology requires at least 1 water body or spectral ocean".into());
         }
         self.validate()
     }
@@ -342,10 +364,10 @@ impl OceanConfig {
                     width,
                     speed,
                 } => {
-                    if !(2..=MAX_TILES + 1).contains(&points.len()) {
-                        return Err(format!("water {id}: expected 2–25 river points"));
+                    if points.len() < 2 || points.len() - 1 > MAX_TILES {
+                        return Err(format!("water {id}: expected at least 2 river points"));
                     }
-                    tiles += points.len() - 2;
+                    tiles = tiles.saturating_add(points.len() - 2);
                     valid_size(*width)
                         && speed.is_finite()
                         && speed.abs() <= 100.0
@@ -380,10 +402,12 @@ impl OceanConfig {
                     "water {id}: invalid finite geometry or flow. Use distinct horizontal points and waterfall top above bottom"
                 ));
             }
-            tiles += 1;
-            waves += b.waves.len();
+            tiles = tiles.saturating_add(1);
+            waves = waves.saturating_add(b.waves.len());
             if tiles > MAX_TILES || waves > MAX_WAVES || b.waves.len() > MAX_WAVES_PER_BODY {
-                return Err("hydrology supports 24 patches including river segments and 32 waves with at most 4 per body".into());
+                return Err(format!(
+                    "hydrology exceeds overflow guard (patches={tiles}, waves={waves})"
+                ));
             }
             let mut steepness = 0.0f32;
             for w in &b.waves {
@@ -428,23 +452,17 @@ impl OceanConfig {
                 "ocean.ripples supports at most {MAX_RIPPLES_PER_PLAN} scheduled ripples"
             ));
         }
-        let mut recent: Vec<u32> = Vec::new();
+        let mut prev_tick: Option<u32> = None;
         for (i, r) in self.ripples.iter().enumerate() {
             if r.tick == 0 {
                 return Err(format!("ocean.ripples[{i}].tick must be >= 1"));
             }
-            if recent.last().is_some_and(|&prev| r.tick < prev) {
+            if prev_tick.is_some_and(|prev| r.tick < prev) {
                 return Err(format!(
                     "ocean.ripples[{i}] precedes an earlier entry; sort by tick"
                 ));
             }
-            recent.retain(|&t| r.tick - t < 20);
-            if recent.len() >= MAX_IMPULSES {
-                return Err(format!(
-                    "ocean.ripples[{i}] exceeds eight ripple events in 20 ticks"
-                ));
-            }
-            recent.push(r.tick);
+            prev_tick = Some(r.tick);
             if !valid_xy(r.point)
                 || !r.amplitude.is_finite()
                 || !(-3.0..=3.0).contains(&r.amplitude)
@@ -871,64 +889,54 @@ pub struct PieceDiagnostics {
     pub moment: [f32; 3],
 }
 
-fn default_part_orientations() -> [[f32; 4]; MAX_COMPOUND_PARTS] {
-    [[0.0, 0.0, 0.0, 1.0]; MAX_COMPOUND_PARTS]
-}
-fn default_part_columns() -> [[f32; 4]; MAX_COMPOUND_PARTS] {
-    [[0.0; 4]; MAX_COMPOUND_PARTS]
-}
-fn default_part_extents() -> [[f32; 3]; MAX_COMPOUND_PARTS] {
-    [[0.0; 3]; MAX_COMPOUND_PARTS]
-}
-
 /// Prepared buoyancy prisms for multi-part compound `ocean.Piece` bodies (`model = 1`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "ocean.PieceParts",
-    summary = "Prepared buoyancy prisms for compound ocean.Piece bodies (up to 16 disjoint parts)."
+    summary = "Prepared buoyancy prisms for compound ocean.Piece bodies."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PiecePartsComponent {
-    #[pe(min = 0, max = 16)]
+    #[pe(min = 0)]
     pub count: u32,
-    pub orientations: [[f32; 4]; MAX_COMPOUND_PARTS],
+    pub orientations: Vec<[f32; 4]>,
     #[pe(min = -1000.0, max = 1000000000.0)]
-    pub columns: [[f32; 4]; MAX_COMPOUND_PARTS],
+    pub columns: Vec<[f32; 4]>,
     #[pe(min = 0.0, max = 1000.0)]
-    pub half_extents: [[f32; 3]; MAX_COMPOUND_PARTS],
-}
-
-impl Default for PiecePartsComponent {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            orientations: default_part_orientations(),
-            columns: default_part_columns(),
-            half_extents: default_part_extents(),
-        }
-    }
+    pub half_extents: Vec<[f32; 3]>,
 }
 
 impl PiecePartsComponent {
     pub fn validate(&self) -> Result<()> {
-        if self.count as usize > MAX_COMPOUND_PARTS {
-            return Err("ocean.PieceParts.count must be <= 16".into());
+        if self.count as usize > MAX_COMPOUND_PARTS
+            || self.orientations.len() > MAX_COMPOUND_PARTS
+            || self.columns.len() > MAX_COMPOUND_PARTS
+            || self.half_extents.len() > MAX_COMPOUND_PARTS
+        {
+            return Err(format!(
+                "ocean.PieceParts count exceeds limit {MAX_COMPOUND_PARTS}"
+            ));
         }
-        for i in 0..MAX_COMPOUND_PARTS {
-            let q = self.orientations[i];
+        for (i, &q) in self.orientations.iter().enumerate() {
             let len2: f32 = q.iter().map(|v| v * v).sum();
             if !q.iter().all(|v| v.is_finite()) || (libm::sqrtf(len2) - 1.0).abs() > 0.001 {
-                return Err(format!("ocean.PieceParts.orientations[{i}] must be a unit quaternion"));
+                return Err(format!(
+                    "ocean.PieceParts.orientations[{i}] must be a unit quaternion"
+                ));
             }
-            if !self.columns[i][0..3]
+        }
+        for (i, col) in self.columns.iter().enumerate() {
+            if !col[0..3]
                 .iter()
                 .all(|v| v.is_finite() && (-1000.0..=1000.0).contains(v))
-                || !self.columns[i][3].is_finite()
-                || !(0.0..=1.0e9).contains(&self.columns[i][3])
+                || !col[3].is_finite()
+                || !(0.0..=1.0e9).contains(&col[3])
             {
                 return Err(format!("ocean.PieceParts.columns[{i}] out of range"));
             }
-            if !self.half_extents[i]
+        }
+        for (i, ext) in self.half_extents.iter().enumerate() {
+            if !ext
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1000.0).contains(v))
             {

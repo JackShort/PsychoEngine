@@ -8,7 +8,7 @@
 use crate::VfxPlugin;
 use crate::cook;
 use crate::engine::{self, Anchor, Environment, Policy, Skin, Socket, Surface};
-use crate::plan::{self, EMITTERS, LAMP_CAPACITY, Plan, SLOTS};
+use crate::plan::{self, EMITTERS, LAMP_CAPACITY, Plan};
 use crate::schema::{
     self, VfxBudgets, VfxDecalComponent, VfxEmitterComponent, VfxSourceComponent,
 };
@@ -27,7 +27,7 @@ use world::plugin::{
 use world::{Issue, Project, Result, Stage};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEVX";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Deterministic native runtime state for `pe-vfx`.
 #[derive(Clone)]
@@ -48,7 +48,7 @@ pub struct VfxState {
     pub entity_keys: BTreeMap<u32, String>,
     pub runtime: Box<engine::State>,
     /// Previous tick's emitted native lamps `(particle_id, lumens)` for motion/flux continuity.
-    pub prior_lamps: [(u32, f32); LAMP_CAPACITY],
+    pub prior_lamps: Vec<(u32, f32)>,
     /// Current tick's dynamic point lights exposed via `LightFeed`.
     pub active_lights: Vec<PluginLight>,
     /// Derived packed GPU staging buffers rebuilt on every step and restore.
@@ -59,30 +59,38 @@ pub struct VfxState {
 }
 
 impl VfxState {
-    fn rebuild_derived_outputs(&mut self, prev_lamps: &[(u32, f32); LAMP_CAPACITY]) {
-        let mut rows = vec![[0u32; 16]; SLOTS];
-        let mut extras = vec![[0u32; 4]; SLOTS];
+    /// Effective slot capacity: at least the plan's total authored slots and the configured budget.
+    pub fn effective_slots(&self) -> usize {
+        self.plan.total_slots().max(self.budgets.max_slots).max(1) as usize
+    }
+
+    fn rebuild_derived_outputs(&mut self, prev_lamps: &[(u32, f32)]) {
+        let slot_cap = self.effective_slots();
+        let mut rows = vec![[0u32; 16]; slot_cap];
+        let mut extras = vec![[0u32; 4]; slot_cap];
         let live_count = self.runtime.pack(&self.plan, &mut rows, &mut extras);
         rows.truncate(live_count);
         extras.truncate(live_count);
 
-        let mut veils = vec![[0.0f32; 24]; engine::INSTANCES * EMITTERS];
+        let inst_cap = self.runtime.instance_len().max(1);
+        let mut veils = vec![[0.0f32; 24]; inst_cap * EMITTERS];
         let veil_count = self.runtime.veils(&self.plan, &mut veils);
         veils.truncate(veil_count);
 
-        let mut display = [[[0.0f32; 4]; 17]; engine::INSTANCES];
+        let mut display = vec![[[0.0f32; 4]; 17]; inst_cap];
         let display_count = if self.plan.flags & plan::PRESENTATION != 0 {
             self.runtime.display(&self.plan, &mut display)
         } else {
             0
         };
+        display.truncate(display_count);
 
         let max_lights = (self.budgets.max_lights as usize).min(LAMP_CAPACITY);
-        let mut lights = Vec::with_capacity(max_lights);
-        let mut current_lamps = [(0u32, 0.0f32); LAMP_CAPACITY];
+        let mut lights = Vec::new();
+        let mut ranked_lamps: Vec<(usize, u32, f32)> = Vec::new();
         self.runtime.lamps(&self.plan, |rank, a, spec, row_idx| {
             let lumens = spec.lumens * a.tint[3];
-            current_lamps[rank] = (a.id, lumens);
+            ranked_lamps.push((rank, a.id, lumens));
             if rank < max_lights && row_idx < rows.len() {
                 let row = &rows[row_idx];
                 let extra = &extras[row_idx];
@@ -117,22 +125,28 @@ impl VfxState {
                 });
             }
         });
+        ranked_lamps.sort_unstable_by_key(|&(rank, _, _)| rank);
+        let current_lamps: Vec<(u32, f32)> = ranked_lamps
+            .into_iter()
+            .map(|(_, id, lumens)| (id, lumens))
+            .collect();
 
         self.prior_lamps = current_lamps;
         self.active_lights = lights;
         self.packed_rows = rows;
         self.packed_extras = extras;
         self.packed_veils = veils;
-        self.packed_display = display[..display_count].to_vec();
+        self.packed_display = display;
     }
 
     /// Move every place in the world, in the state and in what is made from it.
     fn shift(&mut self, delta: [f32; 3]) {
         self.runtime.shift(delta);
-        let mut previous = [(0, 0.0); LAMP_CAPACITY];
-        for (lamp, light) in previous.iter_mut().zip(&self.active_lights) {
-            *lamp = (light.id, light.previous_lumens);
-        }
+        let previous: Vec<(u32, f32)> = self
+            .active_lights
+            .iter()
+            .map(|light| (light.id, light.previous_lumens))
+            .collect();
         self.rebuild_derived_outputs(&previous);
     }
 
@@ -169,11 +183,13 @@ impl VfxState {
         let report = self.runtime.reconfigure(&old_plan, &self.plan);
         if report.status == engine::ACCEPTED {
             self.previous_plan = Some(old_plan);
+            self.budgets.max_slots = self.budgets.max_slots.max(self.plan.total_slots());
+            self.runtime.ensure_slots(self.effective_slots());
             self.presentation_code = new.presentation;
             self.surfaces_table = new.surfaces;
             self.bank = new.bank;
             self.config_hash = hash;
-            let prev = self.prior_lamps;
+            let prev = self.prior_lamps.clone();
             self.rebuild_derived_outputs(&prev);
         } else {
             self.plan = old_plan;
@@ -213,6 +229,7 @@ impl PluginState for VfxState {
         out.extend_from_slice(&self.tick.to_le_bytes());
         out.extend_from_slice(&self.world_seed.to_le_bytes());
         out.extend_from_slice(&self.config_hash);
+        out.extend_from_slice(&(self.prior_lamps.len() as u32).to_le_bytes());
         for &(id, lumens) in &self.prior_lamps {
             out.extend_from_slice(&id.to_le_bytes());
             out.extend_from_slice(&canon_f32(lumens).to_bits().to_le_bytes());
@@ -222,7 +239,7 @@ impl PluginState for VfxState {
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() < 48 + LAMP_CAPACITY * 8 {
+        if bytes.len() < 52 {
             return Err("VFX snapshot truncated".into());
         }
         if &bytes[0..4] != SNAPSHOT_MAGIC {
@@ -238,23 +255,28 @@ impl PluginState for VfxState {
         if hash != self.config_hash {
             return Err("VFX snapshot config hash mismatch with active plan".into());
         }
-        let mut off = 48usize;
-        let mut prior_lamps = [(0u32, 0.0f32); LAMP_CAPACITY];
-        for slot in &mut prior_lamps {
+        let lamp_count = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+        if lamp_count > LAMP_CAPACITY || bytes.len() < 52 + lamp_count * 8 {
+            return Err("VFX snapshot prior_lamps truncated or out of range".into());
+        }
+        let mut off = 52usize;
+        let mut prior_lamps = Vec::with_capacity(lamp_count);
+        for _ in 0..lamp_count {
             let id = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
             let lum = canon_f32(f32::from_bits(u32::from_le_bytes(
                 bytes[off + 4..off + 8].try_into().unwrap(),
             )));
-            *slot = (id, lum);
+            prior_lamps.push((id, lum));
             off += 8;
         }
-        let restored = engine::State::decode_canonical(&self.plan, bytes, &mut off)?;
+        let mut restored = engine::State::decode_canonical(&self.plan, bytes, &mut off)?;
         if off != bytes.len() {
             return Err("VFX snapshot has trailing unexpected bytes".into());
         }
         if !engine::valid(&self.plan) {
             return Err("VFX snapshot plan failed invariant check".into());
         }
+        restored.ensure_slots(self.effective_slots());
         self.tick = tick;
         self.world_seed = world_seed;
         self.runtime = restored;
@@ -641,7 +663,16 @@ impl SimPlugin for VfxPlugin {
             entity_keys.insert(cook::key(&e.id), e.id.clone());
         }
 
+        let effective_slots = bundle
+            .compiled
+            .plan
+            .total_slots()
+            .max(bundle.config.budgets.max_slots);
+        let mut budgets = bundle.config.budgets;
+        budgets.max_slots = effective_slots;
+
         let mut runtime = engine::State::boxed_empty();
+        runtime.ensure_slots(effective_slots as usize);
         for (idx, inst) in bundle.auto_instances.iter().enumerate() {
             let effect_key = inst.effect.as_deref().map(cook::key).unwrap_or(0);
             let owner_key = inst.owner.as_deref().map(cook::key).unwrap_or(0);
@@ -692,7 +723,7 @@ impl SimPlugin for VfxPlugin {
             tick: 0,
             world_seed: ctx.seed,
             config_hash: bundle.config_hash,
-            budgets: bundle.config.budgets,
+            budgets,
             plan: bundle.compiled.plan,
             previous_plan: None,
             presentation_code: bundle.compiled.presentation,
@@ -702,15 +733,14 @@ impl SimPlugin for VfxPlugin {
             param_slots: bundle.compiled.param_slots,
             entity_keys,
             runtime,
-            prior_lamps: [(0, 0.0); LAMP_CAPACITY],
+            prior_lamps: Vec::new(),
             active_lights: Vec::new(),
             packed_rows: Vec::new(),
             packed_extras: Vec::new(),
             packed_veils: Vec::new(),
             packed_display: Vec::new(),
         };
-        let zero_lamps = [(0, 0.0); LAMP_CAPACITY];
-        state.rebuild_derived_outputs(&zero_lamps);
+        state.rebuild_derived_outputs(&[]);
         Ok(Box::new(state))
     }
 
@@ -764,10 +794,15 @@ impl SimPlugin for VfxPlugin {
             .ok_or("pe-vfx state type mismatch")?;
         s.refresh_entity_keys(ctx.stage, ctx.physics, ctx.poses);
 
-        let mut prior_lamps = [(0u32, 0.0f32); LAMP_CAPACITY];
+        let mut ranked_prior: Vec<(usize, u32, f32)> = Vec::new();
         s.runtime.lamps(&s.plan, |rank, a, spec, _| {
-            prior_lamps[rank] = (a.id, spec.lumens * a.tint[3]);
+            ranked_prior.push((rank, a.id, spec.lumens * a.tint[3]));
         });
+        ranked_prior.sort_unstable_by_key(|&(rank, _, _)| rank);
+        let prior_lamps: Vec<(u32, f32)> = ranked_prior
+            .into_iter()
+            .map(|(_, id, lumens)| (id, lumens))
+            .collect();
 
         let mut env = WorldEnv::from_tick(ctx, &s.entity_keys, s.budgets.max_casts);
         s.runtime.step(&s.plan, ctx.tick, &mut env);

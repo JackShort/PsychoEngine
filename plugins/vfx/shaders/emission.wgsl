@@ -128,10 +128,14 @@ fn quat_rotate(q:vec4f,v:vec3f)->vec3f{
 }
 // Self-contained bounded-water immersion test matching pe-ocean hydrology::pack_gpu:
 // word 0 = [patch_count, wave_count, dry_count, wake_count], word 1 = [enabled, eye_depth, 0, 0],
-// patches at word 4 (stride 5), waves at word 124 (stride 2), dry cutouts at word 188 (stride 3).
+// word 2 = [patch_offset, wave_offset, dry_offset, wake_offset] (falling back to 4/124/188/224 when zero).
+fn water_patch_offset()->u32{let o=u32(water_records[2].x);return select(4u,o,o>=4u);}
+fn water_wave_offset()->u32{let o=u32(water_records[2].y);return select(124u,o,o>=4u);}
+fn water_dry_offset()->u32{let o=u32(water_records[2].z);return select(188u,o,o>=4u);}
 fn water_clipped(p:vec3f)->bool{
-    let end=188u+3u*u32(water_records[0].z);
-    for(var k=188u;k<end;k+=3u){
+    let base=water_dry_offset();
+    let end=base+3u*u32(water_records[0].z);
+    for(var k=base;k<end;k+=3u){
         let v=p-water_records[k].xyz;
         let q=water_records[k+2u];
         let t=2.*cross(q.xyz,v);
@@ -154,13 +158,13 @@ fn water_patch_immersed(p:vec3f,head:vec4f,span:vec4f,params:vec4f)->bool{
         let u=dot(v,span.zw)*params.w;
         let x=clamp(u,0.,1.);
         edge=params.z-length(v-x*span.zw);
-        let ends=u32(head.w)>>5u;
+        let ends=(u32(head.w)>>5u)&3u;
         if (ends&1u)!=0u{edge=min(edge,u*length(span.zw));}
         if (ends&2u)!=0u{edge=min(edge,(1.-u)*length(span.zw));}
         height+=params.y*x;
     }
     if edge<0.{return false;}
-    let start=124u+2u*u32(head.y);
+    let start=water_wave_offset()+2u*u32(head.y);
     let end=start+2u*u32(head.z);
     for(var j=start;j<end;j+=2u){
         let w=water_records[j];
@@ -172,8 +176,9 @@ fn water_patch_immersed(p:vec3f,head:vec4f,span:vec4f,params:vec4f)->bool{
 fn immersed(p:vec3f)->bool{
     if water_records[1].x>.5{
         if water_clipped(p){return false;}
-        let end=4u+5u*u32(water_records[0].x);
-        for(var k=4u;k<end;k+=5u){
+        let base=water_patch_offset();
+        let end=base+5u*u32(water_records[0].x);
+        for(var k=base;k<end;k+=5u){
             let head=water_records[k];
             let bounds=water_records[k+4u];
             if head.x==4.||any(p.xz<bounds.xy)||any(p.xz>bounds.zw){continue;}

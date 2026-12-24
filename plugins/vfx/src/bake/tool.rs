@@ -22,8 +22,8 @@ fn lineage(args: &Value, doc: &Value, system: &System) -> Check<Value> {
         "position":xyz(args,"position",[0.;3])?,"params":args["params"],"member":args["member"]});
     if let Some(d) = args.get("dependencies") {
         let map = obj(d, "dependencies")?;
-        if map.len() > 32 {
-            return Err("at most 32 additional dependencies".into());
+        if map.len() > 128 {
+            return Err("at most 128 additional dependencies".into());
         }
         for (k, v) in map {
             name(k)?;

@@ -256,7 +256,21 @@ fn validation_catches_bad_configs_duplicate_stables_and_capacity_overflows() {
     let issues = VegetationPlugin.validate_project(&dup_stable);
     assert!(issues.iter().any(|i| i.rule == "vegetation.duplicate_stable"));
 
-    let mut over_cap = flat_project(Some(json!({})));
+    // Default budgets are unconstrained: 129 plots validate cleanly out of the box.
+    let mut over_default = flat_project(Some(json!({})));
+    for i in 0..129 {
+        add_plot_entity(
+            &mut over_default,
+            &format!("p{i:03}"),
+            [i as f32 * 2.0, 0.0, 0.0],
+            json!({"stable": 1000 + i}),
+            false,
+        );
+    }
+    assert!(VegetationPlugin.validate_project(&over_default).is_empty());
+
+    // Opt-in explicit budget limits are still enforced when configured.
+    let mut over_cap = flat_project(Some(json!({"budgets": {"maxPlots": 128}})));
     for i in 0..129 {
         add_plot_entity(
             &mut over_cap,
@@ -516,10 +530,24 @@ fn cross_cell_carry_freezes_dormant_plots_and_enforces_dormant_capacity() {
     assert_eq!(before, after);
     assert_eq!(hill_back.dormant.len(), 3);
 
-    // Overflow test: 128 active + 128 dormant -> loading a 3rd cell triggers status 25!
-    let full_a = build_cell("a", 10_000, 128);
-    let full_b = build_cell("b", 20_000, 128);
-    let full_c = build_cell("c", 30_000, 1);
+    // Explicit dormant budget test: with budgets.maxDormant = 128, 128 active + 128 dormant -> 3rd cell triggers status 25!
+    let build_cell_with_cfg = |prefix: &str, base_stable: u32, count: usize, cfg: Value| {
+        let mut p = flat_project(Some(cfg));
+        for i in 0..count {
+            add_plot_entity(
+                &mut p,
+                &format!("{prefix}{i}"),
+                [(i % 12) as f32 * 4.0, 0.0, (i / 12) as f32 * 4.0],
+                json!({"stable": base_stable + i as u32, "guild": 1, "initial": 0.62}),
+                false,
+            );
+        }
+        p
+    };
+    let capped_cfg = json!({"budgets": {"maxDormant": 128}});
+    let full_a = build_cell_with_cfg("a", 10_000, 128, capped_cfg.clone());
+    let full_b = build_cell_with_cfg("b", 20_000, 128, capped_cfg.clone());
+    let full_c = build_cell_with_cfg("c", 30_000, 1, capped_cfg);
     let stage_a = Stage::from_project(&full_a);
     let stage_b = Stage::from_project(&full_b);
     let stage_c = Stage::from_project(&full_c);
@@ -535,6 +563,190 @@ fn cross_cell_carry_freezes_dormant_plots_and_enforces_dormant_capacity() {
     VegetationPlugin.carry(&sb, &mut sc, &carry).unwrap();
     let err = step_tick(&mut sc, 3, 1, &stage_c, &mut physics, &mut poses, &other, &reg).unwrap_err();
     assert!(err.contains("status 25"), "expected status 25 overflow, got {err}");
+
+    // Default unconstrained budgets carry > 128 dormant plots cleanly!
+    let unc_a = build_cell("ua", 40_000, 140);
+    let unc_b = build_cell("ub", 50_000, 140);
+    let unc_c = build_cell("uc", 60_000, 5);
+    let mut usa = init_state(&unc_a, 1);
+    step_tick(&mut usa, 1, 1, &Stage::from_project(&unc_a), &mut physics, &mut poses, &other, &reg).unwrap();
+    let mut usb = init_state(&unc_b, 1);
+    VegetationPlugin.carry(&usa, &mut usb, &carry).unwrap();
+    step_tick(&mut usb, 2, 1, &Stage::from_project(&unc_b), &mut physics, &mut poses, &other, &reg).unwrap();
+    assert_eq!(usb.dormant.len(), 140);
+    let mut usc = init_state(&unc_c, 1);
+    VegetationPlugin.carry(&usb, &mut usc, &carry).unwrap();
+    step_tick(&mut usc, 3, 1, &Stage::from_project(&unc_c), &mut physics, &mut poses, &other, &reg).unwrap();
+    assert_eq!(usc.dormant.len(), 280);
+}
+
+#[test]
+fn lifted_caps_support_over_128_plots_over_16_species_and_over_16384_gpu_budget() {
+    // > 16 species (24), > 32 stands (40), > 64 canopies (72), > 16,384 GPU instance budget (65,536),
+    // > 16 bend contacts (24), > 12 visit limit (24), and > 256 plots (300, verifying u32 spatial links).
+    let species: Vec<Value> = (1..=24u32)
+        .map(|slot| oak_profile(slot, 1000 + slot))
+        .collect();
+    let stands: Vec<Value> = (0..40u32)
+        .map(|i| {
+            let x = (i as f32) * 10.0;
+            json!({
+                "id": format!("stand_{i}"),
+                "biome": "woodland",
+                "bounds": [x, 0.0, x + 8.0, 8.0],
+                "density": 1.0
+            })
+        })
+        .collect();
+    let canopies: Vec<Value> = (0..72u32)
+        .map(|i| {
+            json!({
+                "id": format!("canopy_{i}"),
+                "center": [(i as f32) * 5.0, 0.0, 20.0],
+                "radiusM": 4.0,
+                "heightM": 6.0,
+                "guild": 1
+            })
+        })
+        .collect();
+
+    let mut proj = flat_project(Some(json!({
+        "species": species,
+        "stands": stands,
+        "canopies": canopies,
+        "trampling": {"maxSources": 24},
+        "groundcover": {"enabled": true, "maxDistanceM": 260.0, "density": 1.5},
+        "budgets": {
+            "maxPlots": 512,
+            "maxDormant": 512,
+            "maxRetired": 512,
+            "maxGpuInstances": 65536,
+            "maxBendContacts": 32,
+            "maxVisits": 24
+        }
+    })));
+    for i in 0..300u32 {
+        let x = ((i % 20) as f32) * 2.5;
+        let z = ((i / 20) as f32) * 2.5;
+        add_plot_entity(
+            &mut proj,
+            &format!("p{i:03}"),
+            [x, 0.0, z],
+            json!({"stable": 8000 + i, "profile": (i % 24) + 1, "initial": 0.7}),
+            false,
+        );
+    }
+    assert!(
+        VegetationPlugin.validate_project(&proj).is_empty(),
+        "lifted vegetation config should validate cleanly: {:?}",
+        VegetationPlugin.validate_project(&proj)
+    );
+
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(Default::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other = BTreeMap::new();
+    let reg = PluginRegistry::new();
+    let mut state = init_state(&proj, 42);
+
+    // Register an additional 25th species profile dynamically via script command.
+    let reg25 = run_cmd(
+        &mut state,
+        1,
+        42,
+        "species",
+        poppy_profile(25, 2025),
+        &stage,
+        &mut physics,
+        &mut poses,
+        &other,
+        &reg,
+    );
+    assert_eq!(reg25["accepted"], true);
+
+    // Emit 24 distinct trampling contacts (> old 16 ceiling).
+    for c in 0..24u32 {
+        let tr = run_cmd(
+            &mut state,
+            1,
+            42,
+            "trample",
+            json!({"from": [c as f32 * 2.0, 0.0], "to": [c as f32 * 2.0 + 0.5, 0.0], "radius": 1.0, "strength": 0.9}),
+            &stage,
+            &mut physics,
+            &mut poses,
+            &other,
+            &reg,
+        );
+        assert_eq!(tr["accepted"], true);
+    }
+    assert_eq!(state.contacts.len(), 24);
+    assert_eq!(state.gpu_bend_sources.len(), 24);
+
+    run_cmd(
+        &mut state,
+        1,
+        42,
+        "calendar",
+        json!({"day": 150, "days": 4, "interval": 1}),
+        &stage,
+        &mut physics,
+        &mut poses,
+        &other,
+        &reg,
+    );
+    step_tick(&mut state, 1, 42, &stage, &mut physics, &mut poses, &other, &reg).unwrap();
+    step_tick(&mut state, 2, 42, &stage, &mut physics, &mut poses, &other, &reg).unwrap();
+
+    assert_eq!(state.plants.len(), 300);
+    assert!(
+        state.gpu_instances.len() > 16_384,
+        "expected > 16384 GPU instances, got {}",
+        state.gpu_instances.len()
+    );
+
+    // Pagination works past 128 and 256.
+    let page = run_query(
+        &state,
+        3,
+        42,
+        "page",
+        json!({"offset": 288}),
+        &stage,
+        &physics,
+        &poses,
+        &other,
+        &reg,
+    );
+    assert_eq!(page["total"], 300);
+    assert_eq!(page["count"], 12);
+    assert_eq!(page["plots"][11], "p299");
+
+    // Species profile in slot 24 (> 16) resolves cleanly in phenotype query.
+    let pheno24 = run_query(
+        &state,
+        3,
+        42,
+        "phenotype",
+        json!({"plot": "p023"}),
+        &stage,
+        &physics,
+        &poses,
+        &other,
+        &reg,
+    );
+    assert_eq!(pheno24["found"], true);
+    assert_eq!(pheno24["profile"], 24);
+    assert_eq!(pheno24["species"], 1024);
+
+    // PEVG snapshot & restore round-trips > 128 plots, > 16 species, and > 16 bend contacts bit-exact.
+    let snap = state.snapshot();
+    let mut restored = init_state(&proj, 42);
+    restored.restore(&snap).unwrap();
+    assert_eq!(state.digest(), restored.digest());
+    assert_eq!(restored.plants.len(), 300);
+    assert_eq!(restored.book.len(), 25);
+    assert_eq!(restored.contacts.len(), 24);
 }
 
 // ============================================================================
@@ -1183,7 +1395,7 @@ fn wgpu_all_pipelines_bind_groups_and_passes_validate_cleanly() {
         "groundcover": {"enabled": true, "density": 0.5},
         "stands": [{"id": "grove", "biome": "woodland", "bounds": [-12, -12, 12, 12]}]
     })));
-    let state = init_state(&proj, 73);
+    let mut state = init_state(&proj, 73);
     assert!(!state.gpu_instances.is_empty());
 
     let mut inst = VegetationPlugin.create(&gpu, &proj).unwrap();
@@ -1333,6 +1545,31 @@ fn wgpu_all_pipelines_bind_groups_and_passes_validate_cleanly() {
     inst.encode(RenderStage::Opaque, &mut encoder, &pass_ctx);
     queue.submit(Some(encoder.finish()));
     assert_eq!(inst.report()["passesEncoded"], 4);
+
+    // Dynamically grow GPU storage buffers past the old 16,384 instance / 16 bend ceilings.
+    let sample_inst = state.gpu_instances[0];
+    state.gpu_instances.resize(20_000, sample_inst);
+    state.gpu_instances_generation = state.gpu_instances_generation.wrapping_add(1);
+    state.gpu_bend_sources = (0..32)
+        .map(|i| crate::bend::GpuBendSource {
+            segment: [i as f32, 0.0, i as f32 + 0.5, 0.0],
+            params: [1.0, 0.8, 1.0, 0.0],
+        })
+        .collect();
+    inst.prepare(&gpu, Some(&state), &FrameView::default());
+    assert!(inst.report()["capacity"].as_u64().unwrap() >= 20_000);
+    assert!(inst.report()["bendCapacity"].as_u64().unwrap() >= 32);
+    assert_eq!(inst.report()["sourceInstances"], 20_000);
+    assert_eq!(inst.report()["bendContacts"], 32);
+
+    let mut encoder2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-pe-vegetation-encode-grown"),
+    });
+    inst.encode(RenderStage::PreCompute, &mut encoder2, &pass_ctx);
+    inst.encode(RenderStage::PreShadow, &mut encoder2, &pass_ctx);
+    inst.encode(RenderStage::Opaque, &mut encoder2, &pass_ctx);
+    queue.submit(Some(encoder2.finish()));
+    assert_eq!(inst.report()["passesEncoded"], 8);
 
     let err = wait(scope.pop());
     assert!(

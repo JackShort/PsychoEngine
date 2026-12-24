@@ -2,7 +2,7 @@
 // fullscreen pass. Migrated from crates/world/src/water/surface.wgsl + crates/render/src/shaders/water.wgsl.
 // Linked with render::link_shader(..., true).
 
-@group(1) @binding(0) var<storage, read> hydro_records: array<vec4f, 256>;
+@group(1) @binding(0) var<storage, read> hydro_records: array<vec4f>;
 @group(1) @binding(1) var sceneColor: texture_2d<f32>;
 @group(1) @binding(2) var depth_map: texture_depth_2d;
 @group(1) @binding(3) var oClamp: sampler;
@@ -156,10 +156,15 @@ struct HydroShape {
 
 fn hydro_enabled() -> bool { return hydro_records[1].x > 0.5; }
 fn hydro_underwater() -> f32 { return hydro_records[1].y; }
+fn hydro_patch_offset() -> u32 { let o = u32(hydro_records[2].x); return select(4u, o, o >= 4u); }
+fn hydro_wave_offset() -> u32 { let o = u32(hydro_records[2].y); return select(124u, o, o >= 4u); }
+fn hydro_dry_offset() -> u32 { let o = u32(hydro_records[2].z); return select(188u, o, o >= 4u); }
+fn hydro_wake_offset() -> u32 { let o = u32(hydro_records[2].w); return select(224u, o, o >= 4u); }
 
 fn hydro_clipped(p: vec3f) -> bool {
-    let end = 188u + 3u * u32(hydro_records[0].z);
-    for (var k = 188u; k < end; k += 3u) {
+    let start = hydro_dry_offset();
+    let end = start + 3u * u32(hydro_records[0].z);
+    for (var k = start; k < end; k += 3u) {
         let v = p - hydro_records[k].xyz;
         let q = hydro_records[k + 2u];
         let t = 2.0 * cross(q.xyz, v);
@@ -170,9 +175,10 @@ fn hydro_clipped(p: vec3f) -> bool {
 }
 
 fn hydro_wake(xz: vec2f, body: f32) -> f32 {
-    let end = 224u + 2u * u32(hydro_records[0].w);
+    let start = hydro_wake_offset();
+    let end = start + 2u * u32(hydro_records[0].w);
     var result = 0.0;
-    for (var k = 224u; k < end; k += 2u) {
+    for (var k = start; k < end; k += 2u) {
         let w = hydro_records[k + 1u];
         if (w.w != body) { continue; }
         let data = hydro_records[k];
@@ -191,24 +197,29 @@ fn hydro_wake(xz: vec2f, body: f32) -> f32 {
 }
 
 struct HydroBand {
-    gain: vec4f,
+    projection: vec3f,
+    pixel: f32,
     variance: f32,
     resolved: f32,
     spread: f32,
+}
+
+fn hydro_wave_gain(wxy: vec2f, projection: vec3f, ray: vec3f, pixel: f32) -> f32 {
+    let wave = vec3f(wxy.x, 0.0, wxy.y);
+    let k = (wave - projection * dot(wave, ray)) * pixel;
+    return exp(-dot(k, k) * (1.0 / 12.0));
 }
 
 fn hydro_band(header: vec4f, slope: vec2f, ray: vec3f, signed_cos: f32, pixel: f32) -> HydroBand {
     let normal = vec3f(-slope.x, 1.0, -slope.y);
     let incidence = select(signed_cos, select(-1e-6, 1e-6, signed_cos >= 0.0), abs(signed_cos) < 1e-6);
     let projection = normal / incidence;
-    var band = HydroBand(vec4f(1.0), 0.0, 0.0, 0.0);
-    let start = 124u + 2u * u32(header.y);
-    for (var j = 0u; j < u32(header.z); j++) {
+    var band = HydroBand(projection, pixel, 0.0, 0.0, 0.0);
+    let start = hydro_wave_offset() + 2u * u32(header.y);
+    let count = u32(header.z);
+    for (var j = 0u; j < count; j++) {
         let w = hydro_records[start + 2u * j];
-        let wave = vec3f(w.x, 0.0, w.y);
-        let k = (wave - projection * dot(wave, ray)) * pixel;
-        let gain = exp(-dot(k, k) * (1.0 / 12.0));
-        band.gain[j] = gain;
+        let gain = hydro_wave_gain(w.xy, projection, ray, pixel);
         let power = 0.5 * w.z * w.z * dot(w.xy, w.xy);
         band.variance += (1.0 - gain * gain) * power;
         if (header.x == 1.0) {
@@ -221,7 +232,7 @@ fn hydro_band(header: vec4f, slope: vec2f, ray: vec3f, signed_cos: f32, pixel: f
     return band;
 }
 
-fn hydro_profile(q: vec2f, header: vec4f, span: vec4f, params: vec4f, gain: vec4f) -> HydroShape {
+fn hydro_profile(q: vec2f, header: vec4f, span: vec4f, params: vec4f, band: HydroBand, ray: vec3f) -> HydroShape {
     let v = q - span.xy;
     var result: HydroShape;
     result.height = params.x;
@@ -241,13 +252,13 @@ fn hydro_profile(q: vec2f, header: vec4f, span: vec4f, params: vec4f, gain: vec4
         result.height += params.y * x;
         if (u >= 0.0 && u <= 1.0) { result.gradient = span.zw * (params.y * params.w); }
     }
-    let start = 124u + 2u * u32(header.y);
+    let start = hydro_wave_offset() + 2u * u32(header.y);
     let end = start + 2u * u32(header.z);
     let mean = result.height;
     for (var k = start; k < end; k += 2u) {
         let w = hydro_records[k];
         let a = dot(q, w.xy) + (w.w * f.eye.w + hydro_records[k + 1u].x);
-        let amplitude = w.z * gain[(k - start) / 2u];
+        let amplitude = w.z * hydro_wave_gain(w.xy, band.projection, ray, band.pixel);
         let term = amplitude * cos(a);
         result.height += amplitude * sin(a);
         result.gradient += w.xy * term;
@@ -261,8 +272,9 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
     var hit: HydroHit;
     hit.distance = limit;
     let inv = 1.0 / select(ray, vec3f(1e-9), abs(ray) < vec3f(1e-9));
-    let end = 4u + 5u * u32(hydro_records[0].x);
-    for (var k = 4u; k < end; k += 5u) {
+    let patch_start = hydro_patch_offset();
+    let end = patch_start + 5u * u32(hydro_records[0].x);
+    for (var k = patch_start; k < end; k += 5u) {
         let header = hydro_records[k];
         let span = hydro_records[k + 1u];
         let params = hydro_records[k + 2u];
@@ -278,7 +290,8 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
         let farT = min(hit.distance, min(h.x, min(h.y, h.z)) + 0.001);
         if (nearT > farT) { continue; }
 
-        let shore = 1.0 - f32(u32(header.w) >> 7u) / 255.0;
+        let tag = u32(header.w);
+        let shore = 1.0 - f32((tag >> 7u) & 255u) / 255.0;
         if (header.x == 4.0) {
             let n = normalize(vec3f(-span.w, 0.0, span.z));
             let side = dot(ray, n);
@@ -304,7 +317,7 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
         }
         let band = hydro_band(header, slope, ray, projected, pixel_angle * t);
         var p = origin + ray * t;
-        var shape = hydro_profile(p.xz, header, span, params, band.gain);
+        var shape = hydro_profile(p.xz, header, span, params, band, ray);
         if (header.z > 0.0 || header.x == 3.0) {
             for (var j = 0; j < 5; j++) {
                 let gap = p.y - shape.height;
@@ -314,22 +327,22 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
                 if (abs(next - t) < 0.00001) { break; }
                 t = next;
                 p = origin + ray * t;
-                shape = hydro_profile(p.xz, header, span, params, band.gain);
+                shape = hydro_profile(p.xz, header, span, params, band, ray);
             }
             if (abs(p.y - shape.height) > 0.002) {
                 var lT = nearT;
                 var left = origin + ray * lT;
-                var startGap = left.y - hydro_profile(left.xz, header, span, params, band.gain).height;
+                var startGap = left.y - hydro_profile(left.xz, header, span, params, band, ray).height;
                 for (var j = 1; j <= 8; j++) {
                     var rT = mix(nearT, farT, f32(j) * 0.125);
                     let right = origin + ray * rT;
-                    var endGap = right.y - hydro_profile(right.xz, header, span, params, band.gain).height;
+                    var endGap = right.y - hydro_profile(right.xz, header, span, params, band, ray).height;
                     if (startGap * endGap <= 0.0) {
                         for (var iter = 0; iter < 9; iter++) {
                             let ratio = clamp(abs(startGap) / max(1e-9, abs(startGap) + abs(endGap)), 0.125, 0.875);
                             t = mix(lT, rT, ratio);
                             p = origin + ray * t;
-                            shape = hydro_profile(p.xz, header, span, params, band.gain);
+                            shape = hydro_profile(p.xz, header, span, params, band, ray);
                             let gap = p.y - shape.height;
                             if (abs(gap) < 0.0003) { break; }
                             if (gap * startGap > 0.0) { lT = t; startGap = gap; } else { rT = t; endGap = gap; }
@@ -345,7 +358,8 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
         let n = normalize(vec3f(-shape.gradient.x, 1.0, -shape.gradient.y));
         let velocity = flow.xyz + vec3f(0.0, shape.rate + dot(flow.xz, shape.gradient), 0.0);
         let crest = smoothstep(0.55, 1.0, shape.crest / max(flow.w, 0.001));
-        let wake = hydro_wake(p.xz, f32(u32(header.w) & 31u));
+        let body_id = (tag & 31u) | ((tag >> 15u) << 5u);
+        let wake = hydro_wake(p.xz, f32(body_id));
         let foam = max(wake, min(1.0, (1.0 - smoothstep(0.0, 0.85, shape.edge)) * 0.7 + crest * 0.3));
         let coherence = sqrt(clamp(1.0 - band.spread / max(1e-12, band.resolved), 0.0, 1.0));
         hit = HydroHit(u32(header.x), t, p, n, velocity, shape.edge, foam, wake, band.variance + band.spread, coherence, shore);

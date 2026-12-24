@@ -411,7 +411,9 @@ impl AnimationState {
         }
         for body in self.body_room.actors.values_mut() {
             shift_all(&mut [&mut body.root]);
-            shift_all(&mut body.prev.each_mut());
+            for prev in &mut body.prev {
+                shift_all(&mut [prev]);
+            }
             for goal in body.goals.iter_mut().filter(|g| g.id != 0) {
                 shift_all(&mut [&mut goal.endpoint, &mut goal.achieved]);
                 if goal.space == 0 {
@@ -523,8 +525,8 @@ impl PluginState for AnimationState {
         let world_seed = r.u32()?;
 
         let cfg_len = r.u32()? as usize;
-        if cfg_len > 512 * 1024 {
-            return Err("pe-animation snapshot config exceeds 512 KiB".into());
+        if cfg_len > 16 * 1024 * 1024 {
+            return Err("pe-animation snapshot config exceeds 16 MiB".into());
         }
         let cfg_bytes = r.take(cfg_len)?;
         let config: AnimationConfig = world::parse_json_slice(cfg_bytes)?;
@@ -1017,7 +1019,7 @@ impl SimPlugin for AnimationPlugin {
                         "properties": {
                             "actor": {"type": "string"},
                             "id": {"type": "integer", "minimum": 1, "maximum": 16777215},
-                            "slot": {"type": "integer", "minimum": 0, "maximum": 11},
+                            "slot": {"type": "integer", "minimum": 0, "maximum": 127},
                             "space": {"type": "integer", "minimum": 0, "maximum": 3},
                             "relativeTo": {"type": ["string", "null"]},
                             "point": vec3,
@@ -1069,7 +1071,7 @@ impl SimPlugin for AnimationPlugin {
                         "required": ["actor", "slot"],
                         "properties": {
                             "actor": {"type": "string"},
-                            "slot": {"type": "integer", "minimum": 0, "maximum": 11}
+                            "slot": {"type": "integer", "minimum": 0, "maximum": 127}
                         }
                     }),
                     json!({"type": "object"}),
@@ -1082,7 +1084,7 @@ impl SimPlugin for AnimationPlugin {
                         "required": ["actor", "index"],
                         "properties": {
                             "actor": {"type": "string"},
-                            "index": {"type": "integer", "minimum": 0, "maximum": 47}
+                            "index": {"type": "integer", "minimum": 0, "maximum": 1023}
                         }
                     }),
                     json!({"type": "object"}),
@@ -1187,7 +1189,9 @@ impl SimPlugin for AnimationPlugin {
                         "required": ["actor", "mask"],
                         "properties": {
                             "actor": {"type": "string"},
-                            "mask": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "mask": {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                            "all": {"type": "boolean"},
+                            "bodies": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}},
                             "strength": {"type": "number", "minimum": 0, "maximum": 1},
                             "ticks": {"type": "integer", "minimum": 0, "maximum": 600},
                             "linear": vec3,
@@ -1308,7 +1312,7 @@ impl SimPlugin for AnimationPlugin {
                         "required": ["actor", "node"],
                         "properties": {
                             "actor": {"type": "string"},
-                            "node": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "node": {"type": "integer", "minimum": 0, "maximum": 1023},
                             "asset": {"type": "integer"},
                             "part": {"type": "integer"}
                         }

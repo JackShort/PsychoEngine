@@ -12,7 +12,8 @@ use crate::math::{
     signed_angle_2d, smooth, sub, turn, turn_vector, xyz,
 };
 use crate::schema::{
-    DriveComponent, MAX_RIG_JOINTS, PostureComponent, PuppetComponent, RigComponent,
+    DriveComponent, MAX_PUPPET_BODIES, MAX_RIG_JOINTS, PostureComponent, PuppetComponent,
+    RigComponent,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -46,7 +47,8 @@ fn validate_puppet_bodies(
 ) -> bool {
     let n = puppet.count as usize;
     if n == 0
-        || n > 16
+        || n > MAX_PUPPET_BODIES
+        || puppet.bodies.len() < n
         || puppet.root as usize >= n
         || actor_pose(puppet_id, physics, poses).is_none()
     {
@@ -340,12 +342,12 @@ pub fn update_pre_physics(
         for index in 0..n {
             let body_id = puppet.bodies[index].as_deref().unwrap();
             let enter = puppet.start == tick
-                && puppet.prior & (1 << index) == 0
-                && puppet.mask & (1 << index) != 0;
+                && !puppet.body_prior(index)
+                && puppet.body_active(index);
             let weight = if puppet.mode == 3 || puppet.mode == 5 {
                 drives[body_id].weight
             } else {
-                let blend = if puppet.mask & (1 << index) != 0 {
+                let blend = if puppet.body_active(index) {
                     puppet.strength
                 } else {
                     0.0
@@ -391,7 +393,7 @@ pub fn update_post_physics(
                 puppet.mode = 4;
                 puppet.owner = 2;
                 puppet.start = tick;
-                puppet.mask = 0;
+                puppet.clear_mask();
             } else {
                 puppet.mode = 5;
             }
@@ -413,7 +415,7 @@ pub fn update_post_physics(
         }
         puppet.sample_tick = tick;
         puppet.transition = progress;
-        if (mode == 4 || (mode == 1 && puppet.mask == 0)) && progress == 1.0 {
+        if (mode == 4 || (mode == 1 && !puppet.any_active())) && progress == 1.0 {
             puppet.mode = 0;
             puppet.owner = 0;
         }
@@ -446,8 +448,10 @@ pub fn project_all(
             continue;
         }
         let frame = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
-        let n = (puppet.count as usize).min(16);
-        let mut by_joint: [Option<String>; MAX_RIG_JOINTS] = std::array::from_fn(|_| None);
+        let n = (puppet.count as usize)
+            .min(MAX_PUPPET_BODIES)
+            .min(puppet.bodies.len());
+        let mut by_joint: Vec<Option<String>> = vec![None; count];
         for i in 0..n {
             let Some(body_id) = puppet.bodies[i].as_deref().filter(|s| !s.is_empty()) else {
                 continue;
@@ -465,10 +469,10 @@ pub fn project_all(
         let old = posture.achieved.clone();
         let basis = posture.orientation.clone();
         let mut active = 0u32;
-        let mut owned = 0u64;
+        let mut owned = vec![false; count];
         for j in 0..count {
             let link = posture.achieved[j][3] as usize;
-            if link > 0 && owned & (1u64 << (link - 1)) != 0 {
+            if link > 0 && owned[link - 1] {
                 let k = link - 1;
                 let turn_q = qmul(posture.orientation[k], qinv(basis[k]));
                 let here = add(
@@ -477,7 +481,7 @@ pub fn project_all(
                 );
                 posture.achieved[j] = row(here, posture.achieved[j][3]);
                 posture.orientation[j] = qmul(turn_q, basis[j]);
-                owned |= 1u64 << j;
+                owned[j] = true;
             }
             let Some(body_id) = by_joint[j].as_deref() else {
                 continue;
@@ -532,7 +536,7 @@ pub fn project_all(
                 );
                 posture.orientation[j] = desired;
             }
-            owned |= 1u64 << j;
+            owned[j] = true;
             active += 1;
         }
         driven_counts.insert(actor_id.clone(), active);
@@ -559,7 +563,8 @@ pub fn handle_command(
     if !validate_puppet_bodies(actor, puppet, drives, physics, poses) {
         return Ok(json!({"accepted": false, "code": 1}));
     }
-    let before = puppet.mask;
+    let before_mask = puppet.mask;
+    let before_words = puppet.mask_words.clone();
     let n = puppet.count as usize;
     let ticks = args
         .get("ticks")
@@ -575,7 +580,6 @@ pub fn handle_command(
         }
         puppet.mode = 3;
     } else {
-        let mask = args.get("mask").and_then(Value::as_u64).unwrap_or(0) as u32;
         let strength = args.get("strength").and_then(Value::as_f64).unwrap_or(1.0) as f32;
         let linear: V3 = match args.get("linear") {
             Some(v) => world::parse_json_value(v)
@@ -594,21 +598,65 @@ pub fn handle_command(
         {
             return Err("character-animation.physical: parameter out of bounds".into());
         }
-        let full_mask = (1u32 << n) - 1;
-        if mask > full_mask {
-            return Ok(json!({"accepted": false, "code": 3}));
+
+        let all_flag = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let bodies_list: Option<Vec<u32>> = match args.get("bodies") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(
+                world::parse_json_value(v)
+                    .map_err(|e| format!("physical.bodies: {e}"))?,
+            ),
+        };
+        let words_len = n.div_ceil(64);
+        let mut words = vec![0u64; words_len];
+        let mut use_words = n > 32 || all_flag || bodies_list.is_some();
+        if all_flag {
+            for idx in 0..n {
+                words[idx / 64] |= 1u64 << (idx % 64);
+            }
+        } else if let Some(indices) = bodies_list {
+            for idx in indices {
+                let idx = idx as usize;
+                if idx >= n {
+                    return Ok(json!({"accepted": false, "code": 3}));
+                }
+                words[idx / 64] |= 1u64 << (idx % 64);
+            }
+        } else {
+            let mask_u64 = args.get("mask").and_then(Value::as_u64).unwrap_or(0);
+            if mask_u64 > u32::MAX as u64 {
+                return Ok(json!({"accepted": false, "code": 3}));
+            }
+            let mask = mask_u64 as u32;
+            let full_mask_u32 = if n >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << n) - 1
+            };
+            if mask > full_mask_u32 {
+                return Ok(json!({"accepted": false, "code": 3}));
+            }
+            words[0] = u64::from(mask);
+            use_words = false;
         }
-        let root_bit = 1u32 << puppet.root;
-        if (mask != 0 && strength <= 0.0)
-            || (mask & root_bit != 0 && (mask != full_mask || strength < 1.0))
-        {
+
+        let root_idx = puppet.root as usize;
+        let root_active = (words[root_idx / 64] & (1u64 << (root_idx % 64))) != 0;
+        let any_active = words.iter().any(|&w| w != 0);
+        let all_active = (0..n).all(|idx| (words[idx / 64] & (1u64 << (idx % 64))) != 0);
+
+        if (any_active && strength <= 0.0) || (root_active && (!all_active || strength < 1.0)) {
             return Ok(json!({"accepted": false, "code": 4}));
         }
-        if puppet.owner == 1 && mask & root_bit == 0 {
+        if puppet.owner == 1 && !root_active {
             return Ok(json!({"accepted": false, "code": 5}));
         }
-        let full = mask & root_bit != 0;
-        puppet.mask = mask;
+        let full = root_active;
+        if use_words {
+            puppet.set_mask_words(words);
+        } else {
+            puppet.set_mask_u32(words[0] as u32);
+        }
         puppet.strength = strength;
         puppet.owner = u32::from(full);
         puppet.mode = if full { 2 } else { 1 };
@@ -624,7 +672,8 @@ pub fn handle_command(
             drv.initial = drv.weight;
         }
     }
-    puppet.prior = before;
+    puppet.prior = before_mask;
+    puppet.prior_words = before_words;
     puppet.start = tick;
     puppet.span = ticks;
     Ok(json!({"accepted": true, "code": 0}))

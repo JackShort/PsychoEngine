@@ -18,7 +18,7 @@ impl AtmosphereState {
     pub fn update_strikes(&mut self, tick: u32) {
         let active_f = if self.active { 1.0 } else { 0.0 };
         for j in 0..self.n[EVENT] as usize {
-            let b = at(EVENT, j);
+            let b = at(&self.p, EVENT, j);
             let elapsed = tick as f32 - self.p[b + 1][0];
             let [v, a, d, _] = self.p[b + 2];
             let env = if elapsed < 0.0 {
@@ -36,7 +36,7 @@ impl AtmosphereState {
         let visible = self.active && (self.p[3][0] as u32 & effect_bits::LIGHTNING) != 0;
         self.lights.clear();
         for i in 0..self.n[EVENT] as usize {
-            let b = at(EVENT, i);
+            let b = at(&self.p, EVENT, i);
             let row = self.p[b + 4];
             let peak = row[1];
             if peak <= 0.0 {
@@ -71,7 +71,7 @@ impl AtmosphereState {
         let visible = self.active && (self.p[3][0] as u32 & effect_bits::LIGHTNING) != 0;
         self.lights.clear();
         for i in 0..self.n[EVENT] as usize {
-            let b = at(EVENT, i);
+            let b = at(&self.p, EVENT, i);
             let row = self.p[b + 4];
             let peak = row[1];
             let lumens = row[3];

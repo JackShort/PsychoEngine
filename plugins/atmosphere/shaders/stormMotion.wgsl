@@ -1,12 +1,12 @@
 // Fixed slots and committed trajectories keep cuts, seeking and additional
 // offline samples independent of display rate. A sprite is three vec4f:
 // centre/type, tangent/half-width, half-length/opacity/lifetime phase/jitter.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
-@group(1) @binding(1) var<storage, read> stormTravel: array<vec4f, 144>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormTravel: array<vec4f>;
 @group(1) @binding(2) var background: texture_2d<f32>;
 @group(1) @binding(3) var zbuffer: texture_depth_2d;
 @group(1) @binding(4) var<storage, read_write> stormStats: array<atomic<u32>, 32>;
-@group(1) @binding(5) var<storage, read_write> stormSprites: array<vec4f, 52224>;
+@group(1) @binding(5) var<storage, read_write> stormSprites: array<vec4f>;
 
 fn writeSprite(slot: u32, p: vec3f, kind: u32, axis: vec3f, r: f32, h: f32, a: f32, u: f32, j: f32) {
     let b = slot * 3u;
@@ -25,12 +25,14 @@ fn wrapToCamera(base: vec3f, span: vec3f) -> vec3f {
 // current shape for intensity, but samples its centre at birth for travel.
 // Sorted table indices may change. Simulation keys elapsed travel by region ID.
 fn integratedFall(anchor: vec3f, offset: u32, kind: u32) -> vec4f {
+    let reg_base = regionOffset();
     var d = stormTravel[offset + kind];
     var flow = vec3f(0.0);
-    var response = storm[24][kind];
-    let count = min(8u, u32(storm[2].x));
+    var response = storm[reg_base + 12u][kind];
+    let travel_regions = arrayLength(&stormTravel) / 16u;
+    let count = min(u32(storm[2].x), select(0u, travel_regions - 1u, travel_regions > 0u));
     for (var i = 0u; i < count; i++) {
-        let k = 25u + i * 13u;
+        let k = reg_base + 13u + i * 13u;
         let j = 16u * (i + 1u) + offset;
         let fixed = storm[k + 1u].xyz + (anchor - stormTravel[j + 3u].xyz);
         let a = inward(k, fixed);
@@ -122,13 +124,13 @@ fn fall(slot: u32, seed: u32, t: f32) {
     atomicAdd(&stormStats[kind], 1u);
 }
 
-fn impact(slot: u32, t: f32) {
-    let idx = slot - 12288u;
+fn impact(slot: u32, t: f32, impact_start: u32) {
+    let idx = slot - impact_start;
     let i = idx / 256u;
     if (i >= u32(storm[2].z)) {
         return;
     }
-    let k = 180u + 4u * i;
+    let k = surfaceOffset() + 4u * i;
     let kind = (idx % 256u) % 3u;
     let seed = hash32((idx % 256u) ^ hash32(u32(storm[k].w)) ^ u32(storm[1].w));
     let cycle = t * select(2.95, 3.98, kind == 0u) + rand1(seed);
@@ -151,11 +153,15 @@ fn impact(slot: u32, t: f32) {
         return;
     }
     if (surfaceAt(p).w > 0.5) {
-        atomicAdd(&stormStats[20u + i], 1u);
+        if (i < 8u) {
+            atomicAdd(&stormStats[20u + i], 1u);
+        }
         return;
     }
     atomicAdd(&stormStats[3u + kind], 1u);
-    atomicAdd(&stormStats[12u + i], 1u);
+    if (i < 8u) {
+        atomicAdd(&stormStats[12u + i], 1u);
+    }
     let n = rotateBy(q, vec3f(0.0, 1.0, 0.0));
     let clip = f.clip * vec4f(p, 1.0);
     if (clip.w <= 0.0) {
@@ -204,13 +210,14 @@ fn impact(slot: u32, t: f32) {
     }
 }
 
-fn advect(slot: u32, t: f32) {
-    let idx = slot - 14336u;
+fn advect(slot: u32, t: f32, tracer_start: u32) {
+    let idx = slot - tracer_start;
     let i = idx / 256u;
-    if (i >= u32(storm[2].x)) {
+    let travel_regions = arrayLength(&stormTravel) / 16u;
+    if (i >= u32(storm[2].x) || i + 1u >= travel_regions) {
         return;
     }
-    let k = 25u + 13u * i;
+    let k = regionOffset() + 13u + 13u * i;
     let flow_field = storm[k + 6u];
     let speed = length(flow_field.yz);
     if (speed < 0.02) {
@@ -254,13 +261,13 @@ fn knot(node: u32, seed: u32) -> vec3f {
     return vec3f(v.x, fraction, v.y);
 }
 
-fn discharge(slot: u32) {
-    let idx = slot - 16384u;
+fn discharge(slot: u32, bolt_start: u32) {
+    let idx = slot - bolt_start;
     let i = idx / 128u;
     if (i >= u32(storm[2].w)) {
         return;
     }
-    let k = 212u + 5u * i;
+    let k = eventOffset() + 5u * i;
     let charge = storm[k + 1u];
     if (charge.w <= 0.0001) {
         return;
@@ -296,29 +303,36 @@ fn discharge(slot: u32) {
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let slot = gid.x;
-    if (slot >= 17408u) {
+    let precip_end = select(12288u, u32(storm[7].x), storm[7].x > 0.0);
+    let impact_end = select(14336u, u32(storm[7].y), storm[7].y > 0.0);
+    let tracer_end = select(16384u, u32(storm[7].z), storm[7].z > 0.0);
+    let sprite_limit = min(
+        select(17408u, u32(storm[7].w), storm[7].w > 0.0),
+        arrayLength(&stormSprites) / 3u,
+    );
+    if (slot >= sprite_limit) {
         return;
     }
     stormSprites[3u * slot] = vec4f(0.0);
     stormSprites[3u * slot + 1u] = vec4f(0.0);
     stormSprites[3u * slot + 2u] = vec4f(0.0);
     let t = storm[3].z;
-    if (slot < 16384u && compactProfile() && (slot & 1u) != 0u) {
+    if (slot < tracer_end && compactProfile() && (slot & 1u) != 0u) {
         return;
     }
-    if (slot < 12288u) {
+    if (slot < precip_end) {
         if (effect(2u)) {
             fall(slot, hash32(slot + u32(storm[1].w) * 17u), t);
         }
-    } else if (slot < 14336u) {
+    } else if (slot < impact_end) {
         if (effect(32u)) {
-            impact(slot, t);
+            impact(slot, t, precip_end);
         }
-    } else if (slot < 16384u) {
+    } else if (slot < tracer_end) {
         if (effect(16u)) {
-            advect(slot, t);
+            advect(slot, t, impact_end);
         }
     } else if (effect(8u)) {
-        discharge(slot);
+        discharge(slot, tracer_end);
     }
 }

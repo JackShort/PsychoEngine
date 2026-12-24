@@ -28,28 +28,36 @@ pub mod author;
 #[cfg(test)]
 mod tests;
 
-/// Maximum physical parts per destructible assembly (bitmask width).
-pub const N: usize = 32;
-/// Maximum structural bonds per destructible assembly (`3 * 32` flag bits).
-pub const B: usize = 96;
-/// Default dynamic collider pool capacity per assembly.
-pub const P: usize = 64;
-/// Regular event ring capacity per assembly (`>= B + 4*N + 64`).
-pub const H: usize = 336;
-/// Common-tick contact overflow appendix capacity per assembly.
-pub const T: usize = B + 4 * N + 64 + rank::KEEP * N - H;
-/// Number of concurrent scheduled damage field slots per assembly.
-pub const S: usize = 4;
-/// Number of material palette slots per debris emitter.
-pub const DEBRIS_PALETTE: usize = 16;
-/// Number of u32 words in a normalized idempotent request signature.
-pub const PAYLOAD_WORDS: usize = 20;
-/// Maximum GPU debris impact packets emitted per frame (`64 * 128 = 8192 B`).
-pub const MAX_DEBRIS_PACKETS: usize = 64;
-/// Maximum cosmetic chip lanes simulated in GPU compute (`64 * 32 = 2048`).
-pub const MAX_DEBRIS_CHIPS: usize = MAX_DEBRIS_PACKETS * 32;
+pub use graph::{BitSet, Flags};
 
-const _: () = assert!(H >= B + N * 4 + 64 && H * 3 <= 1024);
+/// Default active dynamic fragment body budget per assembly (soft default, not a hard ceiling).
+pub const DEFAULT_PARTS: usize = 32;
+/// Default structural bond rate/sizing reference (soft default, not a hard ceiling).
+pub const DEFAULT_BONDS: usize = 96;
+/// Default dynamic collider pool capacity per assembly (soft default, not a hard ceiling).
+pub const DEFAULT_POOL_CAPACITY: usize = 64;
+/// Minimum regular event ring capacity per assembly.
+pub const DEFAULT_HISTORY_CAPACITY: usize = 336;
+/// Default material palette slot count per debris emitter (soft default, not a hard ceiling).
+pub const DEFAULT_DEBRIS_PALETTE: usize = 16;
+/// Number of base u32 words in a normalized idempotent request signature.
+pub const PAYLOAD_WORDS: usize = 20;
+/// Number of GPU compute lanes (chips) per debris impact packet (`@workgroup_size(32, 1, 1)`).
+pub const CHIPS_PER_PACKET: usize = 32;
+/// Default GPU debris impact packets emitted per frame (soft default, dynamically growable).
+pub const DEFAULT_DEBRIS_PACKETS: usize = 64;
+/// Default cosmetic chip lanes simulated in GPU compute (`64 * 32 = 2048`, dynamically growable).
+pub const DEFAULT_DEBRIS_CHIPS: usize = DEFAULT_DEBRIS_PACKETS * CHIPS_PER_PACKET;
+
+/// Compute the required regular event ring capacity for an assembly with `parts` physical parts
+/// and `bonds` structural bonds so a worst-case tick never evicts its own structural events.
+#[inline]
+pub fn history_capacity(parts: usize, bonds: usize) -> usize {
+    bonds
+        .saturating_add(parts.saturating_mul(4))
+        .saturating_add(64)
+        .max(DEFAULT_HISTORY_CAPACITY)
+}
 
 // Authoritative status / rejection codes (exact Psychoscript ABI parity).
 pub const ABSENT: u32 = 1;

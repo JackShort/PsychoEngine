@@ -48,7 +48,7 @@ fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) la
     let j = lane.x;
     let ix = j + 64u * lane.y;
     let px = vec2u(group.x * 2u + lane.y, group.y);
-    let pixel = px + vec2u(0u, layer * 288u);
+    let pixel = px + layerTileOrigin(layer, textureDimensions(radiance));
     let size = windowSize();
     if (2u * group.x >= size.x || group.y >= size.y) { return; }
     if (ix == 0u) { wg_active = select(0u, 1u, enabled(b)); }

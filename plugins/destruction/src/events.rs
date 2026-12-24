@@ -1,9 +1,9 @@
 //! Stable event journal (`HistoryComponent` ring + `ContactTailComponent` overflow appendix).
 //! Event identity survives replay, snapshot/restore, and re-delivery.
 
+use crate::entity_key;
 use crate::pages::Cursor;
 use crate::schema::{ContactTailComponent, HistoryComponent};
-use crate::{H, T, entity_key};
 use serde_json::{Value, json};
 
 pub const BREAK: u32 = 1;
@@ -37,14 +37,18 @@ pub struct Event {
 }
 
 pub fn count_this_tick(history: &HistoryComponent, tick: u32) -> usize {
-    let n = (history.regular as usize).min(H);
+    let cap = history.ring_cap();
+    if history.tick.len() < cap {
+        return 0;
+    }
+    let n = (history.regular as usize).min(cap);
     (0..n)
-        .take_while(|offset| history.tick[(history.regular as usize - 1 - offset) % H] == tick)
+        .take_while(|offset| history.tick[(history.regular as usize - 1 - offset) % cap] == tick)
         .count()
 }
 
-fn gap(history: &HistoryComponent) -> u32 {
-    if history.sequence.saturating_sub(history.extra_to) < H as u32 {
+fn gap(history: &HistoryComponent, cap: usize) -> u32 {
+    if history.sequence.saturating_sub(history.extra_to) < cap as u32 {
         history.extra_to.saturating_sub(history.extra_from)
     } else {
         0
@@ -53,7 +57,8 @@ fn gap(history: &HistoryComponent) -> u32 {
 
 pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
     history.normalize();
-    let k = history.regular as usize % H;
+    let cap = history.ring_cap();
+    let k = history.regular as usize % cap;
     history.regular = history.regular.wrapping_add(1);
     history.sequence = history
         .sequence
@@ -61,7 +66,7 @@ pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
         .expect("event sequence exhausted");
     history.lost = history
         .lost
-        .max(history.sequence.saturating_sub(H as u32 + gap(history)));
+        .max(history.sequence.saturating_sub(cap as u32 + gap(history, cap)));
     history.tick[k] = tick;
     history.kind[k] = event.kind;
     history.part[k] = event.part;
@@ -74,7 +79,7 @@ pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
 }
 
 /// Collector for post-physics observations (`SLEEP`, `WAKE`, `LAND`, `CONTACT`, `ENTER`).
-/// Reserves lifecycle slots first; extra `CONTACT` events spill cleanly into `ContactTailComponent`.
+/// Reserves lifecycle slots first; extra `CONTACT` events spill cleanly into unbounded `ContactTailComponent`.
 pub struct Observations {
     tick: u32,
     reserve: usize,
@@ -85,7 +90,6 @@ pub struct Observations {
 
 struct TailBuffer {
     tick: u32,
-    count: u32,
     part: Vec<u32>,
     cause: Vec<u32>,
     material: Vec<u32>,
@@ -99,30 +103,24 @@ impl TailBuffer {
     fn new(tick: u32) -> Self {
         Self {
             tick,
-            count: 0,
-            part: vec![0; T],
-            cause: vec![0; T],
-            material: vec![0; T],
-            input: vec![0.0; T],
-            x: vec![0.0; T],
-            y: vec![0.0; T],
-            z: vec![0.0; T],
+            part: Vec::new(),
+            cause: Vec::new(),
+            material: Vec::new(),
+            input: Vec::new(),
+            x: Vec::new(),
+            y: Vec::new(),
+            z: Vec::new(),
         }
     }
 
     fn push(&mut self, e: Event) {
-        let i = self.count as usize;
-        if i >= T {
-            return;
-        }
-        self.count += 1;
-        self.part[i] = e.part;
-        self.cause[i] = e.cause;
-        self.material[i] = e.material;
-        self.input[i] = e.input;
-        self.x[i] = e.point[0];
-        self.y[i] = e.point[1];
-        self.z[i] = e.point[2];
+        self.part.push(e.part);
+        self.cause.push(e.cause);
+        self.material.push(e.material);
+        self.input.push(e.input);
+        self.x.push(e.point[0]);
+        self.y.push(e.point[1]);
+        self.z.push(e.point[2]);
     }
 
     fn write_to(&self, dst: &mut ContactTailComponent) {
@@ -151,7 +149,8 @@ impl Observations {
     pub fn push(&mut self, history: &mut HistoryComponent, event: Event) {
         if !self.initialized {
             history.normalize();
-            self.remaining = H.saturating_sub(self.reserve + count_this_tick(history, self.tick));
+            let cap = history.ring_cap();
+            self.remaining = cap.saturating_sub(self.reserve + count_this_tick(history, self.tick));
             self.initialized = true;
         }
         if event.kind == CONTACT {
@@ -174,18 +173,19 @@ impl Observations {
         let Some(ref tail) = self.overflow else {
             return 0;
         };
-        if tail.count == 0 {
+        let count = tail.part.len() as u32;
+        if count == 0 {
             return 0;
         }
         history.lost = history.lost.max(history.extra_to);
         history.extra_from = history.sequence;
         history.sequence = history
             .sequence
-            .checked_add(tail.count)
+            .checked_add(count)
             .expect("event sequence exhausted");
         history.extra_to = history.sequence;
         tail.write_to(tail_comp);
-        tail.count
+        count
     }
 }
 

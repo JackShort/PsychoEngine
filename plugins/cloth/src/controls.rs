@@ -1,8 +1,7 @@
 //! Psychoscript query, command, and schema parity for `pe-cloth` (all 22 methods).
 
-use crate::indexed::{DEFORMATION_STRIDE, Edit, Measured, Sheet};
+use crate::indexed::{Edit, Measured, Sheet};
 use crate::pattern::{N, ROWS, fixed, node};
-use crate::records::VERTS;
 use crate::rig::BoneHistory;
 use crate::schema::{
     AnchorsComponent, EdgeCurvesComponent, EmblemComponent, FabricComponent, GarmentComponent,
@@ -14,6 +13,7 @@ use crate::sim::ClothState;
 use crate::solve::Panel;
 use glam::Vec3;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use world::Result;
 use world::plugin::{
     ComponentSchemaDesc, PluginScriptSchema, QueryCtx, ScriptMethodDesc, TickCtx,
@@ -167,25 +167,26 @@ fn query_sheet(
             }
         }
         "nodes" => {
-            let mut pos = [[0.0f32; 3]; VERTS];
-            let mut vel = [[0.0f32; 3]; VERTS];
-            let mut pins = [false; VERTS];
+            let n = p.n as usize;
+            let mut pos = vec![[0.0f32; 3]; n];
+            let mut vel = vec![[0.0f32; 3]; n];
+            let mut pins = vec![false; n];
             if available {
-                for i in 0..p.n as usize {
+                for i in 0..n {
                     pos[i] = (p.origin + p.x[i]).to_array();
                     vel[i] = p.v[i].to_array();
                     pins[i] = p.pinned[i] != 0;
                 }
             }
             let strain = if available {
-                p.strain.to_vec()
+                p.strain.clone()
             } else {
-                vec![0.0; VERTS]
+                vec![0.0; n]
             };
             let mass = if available {
-                p.masses.to_vec()
+                p.masses.clone()
             } else {
-                vec![0.0; VERTS]
+                vec![0.0; n]
             };
             Ok(json!({
                 "ready": available,
@@ -193,26 +194,27 @@ fn query_sheet(
                 "instance": instance_tok,
                 "authority": p.authority,
                 "count": p.n,
-                "positions": pos.to_vec(),
-                "velocities": vel.to_vec(),
-                "pinned": pins.to_vec(),
+                "positions": pos,
+                "velocities": vel,
+                "pinned": pins,
                 "strain": strain,
                 "mass": mass,
             }))
         }
         "mesh" => {
-            let mut x = vec![[0.0f32; 3]; N];
-            let mut v = vec![[0.0f32; 3]; N];
-            let mut b = vec![false; N];
-            if available && p.n as usize <= N {
-                for i in 0..p.n as usize {
+            let n = p.n as usize;
+            let mut x = vec![[0.0f32; 3]; n];
+            let mut v = vec![[0.0f32; 3]; n];
+            let mut b = vec![false; n];
+            if available {
+                for i in 0..n {
                     x[i] = (p.origin + p.x[i]).to_array();
                     v[i] = p.v[i].to_array();
                     b[i] = p.pinned[i] != 0;
                 }
             }
             Ok(json!({
-                "ready": available && p.n as usize <= N,
+                "ready": available,
                 "tick": p.tick,
                 "torn": if available { p.broken } else { 0 },
                 "positions": x,
@@ -270,9 +272,9 @@ fn query_sheet(
                 Measured::default()
             };
             let depth = if available {
-                p.depth.to_vec()
+                p.depth.clone()
             } else {
-                vec![0.0; VERTS]
+                vec![0.0; p.n as usize]
             };
             Ok(json!({
                 "ready": available,
@@ -331,7 +333,11 @@ fn query_sheet(
             let mut seams = [0u32; 16];
             let mut segments = [0u32; 16];
             let offset = arg_u32(args, "offset");
-            let count = if available { p.events } else { 0 };
+            let count = if available {
+                p.events.min(p.history.len() as u32)
+            } else {
+                0
+            };
             let n = count.saturating_sub(offset).min(16);
             for j in 0..n as usize {
                 let s = p.weld[p.history[offset as usize + j] as usize];
@@ -372,7 +378,7 @@ fn query_sheet(
                 "substeps": p.substeps,
                 "iterations": p.iterations,
                 "active": p.active,
-                "bytes": if p.active { (DEFORMATION_STRIDE * 16) as u32 } else { 0 },
+                "bytes": if p.active { p.packet_bytes } else { 0 },
                 "mass": s.mass,
                 "contactLimit": p.limit,
                 "limitation": s.limiting,
@@ -567,13 +573,13 @@ fn handle_sheet_command(
                 let first = arg_u32(args, "first");
                 let last = arg_u32(args, "last");
                 if first <= last && seam != 0 {
-                    let mut matches = 0u64;
+                    let mut matches = BTreeSet::new();
                     for s in &sheet.weld[..sheet.seams as usize] {
                         if s.id == seam && (first..=last).contains(&s.segment) {
-                            matches |= 1u64 << s.segment;
+                            matches.insert(s.segment);
                         }
                     }
-                    if matches.count_ones() == last - first + 1 {
+                    if matches.len() as u64 == (last as u64) - (first as u64) + 1 {
                         for k in 0..sheet.seams as usize {
                             let s = sheet.weld[k];
                             if s.id == seam && (first..=last).contains(&s.segment) {
@@ -588,7 +594,7 @@ fn handle_sheet_command(
                 if !arg_bool(args, "preserve") {
                     sheet.broken = 0;
                     sheet.events = 0;
-                    sheet.history.fill(0);
+                    sheet.history.clear();
                     for s in &mut sheet.weld {
                         s.at = 0;
                         s.cause = 0;
@@ -634,16 +640,20 @@ fn handle_sheet_command(
                 if let Some((lo, hi)) = bounds
                     && (lo..=hi).contains(&value)
                     && crate::surface::material_target(&d, region, property)
-                    && let Some(slot) = sheet
+                {
+                    if let Some(slot) = sheet
                         .edits
                         .iter_mut()
-                        .find(|e| e.property == 0 || (e.property == property && e.region == region))
-                {
-                    *slot = Edit {
-                        region,
-                        property,
-                        value,
-                    };
+                        .find(|e| e.property == property && e.region == region)
+                    {
+                        slot.value = value;
+                    } else {
+                        sheet.edits.push(Edit {
+                            region,
+                            property,
+                            value,
+                        });
+                    }
                     changed = 1;
                 }
             }

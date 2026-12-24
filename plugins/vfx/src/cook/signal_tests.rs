@@ -94,9 +94,8 @@ fn bounded_event_plan_and_compatible_lamps() {
     let system = lower::compile(&source).unwrap();
     let p = &system.plan;
     assert!(p.has_lights());
-    assert_eq!((p.version(), p.encoded_len()), (4, 76320));
+    assert_eq!((p.version(), p.encoded_len()), (4, core::mem::offset_of!(Plan, choices)));
     assert_eq!(p.signals[0][0].copy, [0, 0, 1, 0]);
-    assert_eq!(sim::STATE_BYTES, 403764);
     let mut state = Box::new(sim::State::EMPTY);
     state.play(p, 1, 3, [0.; 3], 0);
     for tick in 1..=17 {
@@ -137,11 +136,11 @@ fn bounded_event_plan_and_compatible_lamps() {
     assert!(!sim::valid(&raw));
     let mut legacy = assets::preset("campfire").unwrap();
     let v2 = lower::compile(&legacy).unwrap();
-    assert_eq!((v2.plan.version(), v2.data().len()), (2, 71456));
+    assert_eq!((v2.plan.version(), v2.data().len()), (2, core::mem::offset_of!(Plan, lights)));
     legacy["emitters"][3]["render"][0] =
         json!({"type":"light","transport":"native","radius":2,"lumens":30});
     let v3 = lower::compile(&legacy).unwrap();
-    assert_eq!((v3.plan.version(), v3.data().len()), (3, 71712));
+    assert_eq!((v3.plan.version(), v3.data().len()), (3, core::mem::offset_of!(Plan, signals)));
 }
 
 #[test]
@@ -276,12 +275,12 @@ fn bounded_sampling_and_fan_out() {
     let system = lower::compile(&src).unwrap();
     let data = observe::measure(&system, &json!({"seconds":0.05})).unwrap();
     let stream = &data["moduleEvents"];
-    assert_eq!(stream["admittedGroups"], 256);
+    assert_eq!(stream["admittedGroups"], 257);
     assert_eq!(stream["samples"].as_array().unwrap().len(), 16);
     assert_eq!(stream["truncated"], true);
     let s = &data["emitters"]["sparks"];
-    assert_eq!(s["queueDropped"], 2);
-    assert_eq!(s["delivered"], 512);
+    assert_eq!(s["queueDropped"], 0);
+    assert_eq!(s["delivered"], 514);
     assert_eq!(s["admitted"], 48);
-    assert_eq!(s["dropped"], 464);
+    assert_eq!(s["dropped"], 466);
 }

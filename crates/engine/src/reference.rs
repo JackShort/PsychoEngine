@@ -34,7 +34,7 @@ pub fn component(name:&str)->Result<Value>{
                 {"type":"object","properties":{"type":{"const":"capsule"},"radius":range(0.001,1000.,"metres"),"halfHeight":range(0.,1000.,"metres")},"required":["type","radius","halfHeight"]},
                 revolved,
                 convex,
-                {"type":"object","description":"One 3D body with nonoverlapping convex, cylinder or cone parts in body-local coordinates. Convex parts have up to 256 vertices and 496 triangles in total. Validate with geometry.compound.",
+                {"type":"object","description":"One 3D body with nonoverlapping convex, cylinder or cone parts in body-local coordinates. Convex parts support up to 256 parts, 16384 vertices and 32768 triangles in total. Validate with geometry.compound.",
                  "properties":{"type":{"const":"compound"},"parts":{"type":"array","items":{"oneOf":[convex,revolved]},"minItems":1,"maxItems":16}},"required":["type","parts"]},
                 {"type":"object","description":"Two-sided triangles for a static or kinematic body. 3–65,536 vertices and 1–131,072 triangles.","properties":{"type":{"const":"mesh"},"vertices":{"type":"array","items":point},"triangles":{"type":"array","items":point}},"required":["type","vertices","triangles"]}
             ]},

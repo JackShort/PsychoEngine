@@ -19,10 +19,10 @@ use crate::schema::{
 };
 use crate::service::{self, InteractionPoint};
 use crate::steer::{self, SpatialGrid};
-use crate::transit::{DISTRICT_HEAD, District, Lane};
+use crate::transit::{District, Lane};
 use serde_json::{Value, json};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use world::physics::{BodyKind, Shape};
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
@@ -284,7 +284,7 @@ pub struct CrowdsState {
     pub obstacles: Vec<ObstacleReg>,
     pub planner: Planner,
     pub district: District,
-    pub events: [CrowdEvent; EVENT_RING_SIZE],
+    pub events: Vec<CrowdEvent>,
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub grid: SpatialGrid,
@@ -295,7 +295,20 @@ pub struct CrowdsState {
 }
 
 impl CrowdsState {
-    pub fn from_project(project: &Project, config: CrowdsConfig, seed: u32) -> Result<Self> {
+    pub fn ensure_group(&mut self, gi: usize) {
+        if gi >= self.groups.len() && gi <= self.max_groups {
+            self.groups.resize(gi + 1, Group::init());
+        }
+    }
+
+    pub fn ensure_point(&mut self, pt: usize) {
+        if pt >= self.points.len() && pt <= self.max_points {
+            self.points.resize(pt + 1, InteractionPoint::default());
+        }
+    }
+
+    pub fn from_project(project: &Project, mut config: CrowdsConfig, seed: u32) -> Result<Self> {
+        config.auto_grow_for_project(project);
         config.validate()?;
         let max_members = config.budgets.max_members as usize;
         let max_groups = config.budgets.max_groups as usize;
@@ -308,8 +321,13 @@ impl CrowdsState {
         let max_streams = config.budgets.max_streams as usize;
         let max_obstacles = config.budgets.max_obstacles as usize;
 
-        let mut members = vec![Member::default(); max_members + 1];
-        let mut groups = vec![Group::init(); max_groups + 1];
+        let mut members = vec![Member::default(); 1];
+        let mut max_group_used = config
+            .groups
+            .iter()
+            .map(|g| g.group as usize)
+            .max()
+            .unwrap_or(0);
         let mut obstacles = Vec::new();
         let mut member_count = 0usize;
 
@@ -325,9 +343,13 @@ impl CrowdsState {
                     .map_err(|e| format!("entity {} crowds.Member: {e}", entity.id))?;
                 comp.validate_for_budgets(max_members, max_groups)?;
                 let id = comp.id as usize;
+                if id >= members.len() {
+                    members.resize(id + 1, Member::default());
+                }
                 if members[id].actor_key != 0 {
                     return Err(format!("duplicate crowds.Member id {id}"));
                 }
+                max_group_used = max_group_used.max(comp.group as usize);
                 let pos = project.position_on_ground(entity);
                 let rot = entity.components.transform.rotation;
                 let actor_key = fnv1a_key(&entity.id);
@@ -428,48 +450,52 @@ impl CrowdsState {
             }
         }
 
-        // Reserve explicitly authored slots before assigning implicit slots.
-        let mut occupied = vec![vec![false; max_members + 1]; max_groups + 1];
+        // Reserve explicitly authored slots before assigning implicit slots (O(M log M), no O(M*G) table).
+        let mut occupied: BTreeSet<(u32, u32)> = BTreeSet::new();
         for m in members.iter().skip(1) {
             if m.actor_key == 0 || m.slot == 0 || m.group == 0 {
                 continue;
             }
-            let seat = &mut occupied[m.group as usize][m.slot as usize];
-            if *seat {
+            if !occupied.insert((m.group, m.slot)) {
                 return Err(format!(
                     "duplicate crowds.Member slot {} in group {}",
                     m.slot, m.group
                 ));
             }
-            *seat = true;
         }
 
-        let mut cursor = vec![1usize; max_groups + 1];
+        let mut cursor: BTreeMap<u32, u32> = BTreeMap::new();
         let mut ids = Vec::with_capacity(member_count);
-        for id in 1..=max_members {
+        for id in 1..members.len() {
             if members[id].actor_key == 0 {
                 continue;
             }
             let partner = members[id].partner as usize;
-            if partner != 0 && (partner > max_members || members[partner].partner != id as u32) {
+            if partner != 0 && (partner >= members.len() || members[partner].partner != id as u32) {
                 return Err(format!(
                     "crowds.Member {id} partner {partner} must be reciprocal"
                 ));
             }
             ids.push(id as u32);
-            let g = members[id].group as usize;
+            let g = members[id].group;
             if g != 0 && members[id].slot == 0 {
-                while cursor[g] <= max_members && occupied[g][cursor[g]] {
-                    cursor[g] += 1;
+                let c = cursor.entry(g).or_insert(1);
+                while (*c as usize) <= max_members && occupied.contains(&(g, *c)) {
+                    *c += 1;
                 }
-                if cursor[g] > max_members {
+                if (*c as usize) > max_members {
                     return Err(format!("crowd group {g} out of slots"));
                 }
-                members[id].slot = cursor[g] as u32;
-                occupied[g][cursor[g]] = true;
-                cursor[g] += 1;
+                members[id].slot = *c;
+                occupied.insert((g, *c));
+                *c += 1;
             }
         }
+
+        let initial_groups = max_group_used
+            .max(crate::schema::DEFAULT_MAX_GROUPS.min(max_groups))
+            .min(max_groups);
+        let mut groups = vec![Group::init(); initial_groups + 1];
 
         // Apply declarative group profiles from game.pluginConfigs["crowds"].
         for gc in &config.groups {
@@ -492,7 +518,7 @@ impl CrowdsState {
             max_logical,
             max_ambient,
             max_streams,
-            max_members as u32 + 1,
+            (max_members as u32).saturating_add(1),
         );
         for sc in &config.streams {
             district
@@ -543,6 +569,8 @@ impl CrowdsState {
             config.flow_field.expansions_per_tick,
         );
 
+        let member_table_len = members.len();
+        let grid_cap = member_table_len.saturating_sub(1).max(1);
         let mut state = Self {
             tick: 0,
             world_seed: seed,
@@ -553,16 +581,16 @@ impl CrowdsState {
             sequence: 0,
             token: 0,
             ids,
-            reports: vec![ContactReport::default(); max_members + 1],
+            reports: vec![ContactReport::default(); member_table_len],
             members,
             groups,
             offsets: Vec::new(),
-            points: vec![InteractionPoint::default(); max_points + 1],
+            points: vec![InteractionPoint::default(); 1],
             obstacles,
             planner,
             district,
-            events: [CrowdEvent::default(); EVENT_RING_SIZE],
-            grid: SpatialGrid::with_capacity(max_members),
+            events: vec![CrowdEvent::default(); EVENT_RING_SIZE],
+            grid: SpatialGrid::with_capacity(grid_cap),
             gpu_figures: vec![[0.0; 4]],
             gpu_district: Vec::new(),
             gpu_draw_rows: Vec::new(),
@@ -577,7 +605,8 @@ impl CrowdsState {
     pub fn emit_event(&mut self, id: usize, kind: u32, source: u32, value: u32) {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let generation = self.members.get(id).map_or(0, |m| m.generation);
-        self.events[((self.sequence - 1) as usize) % EVENT_RING_SIZE] = CrowdEvent {
+        let ring_len = self.events.len().max(1);
+        self.events[((self.sequence - 1) as usize) % ring_len] = CrowdEvent {
             sequence: self.sequence,
             tick: self.tick,
             id: id as u32,
@@ -861,6 +890,7 @@ impl PluginState for CrowdsState {
         w.u32(self.max_points as u32);
         w.u32(self.sequence);
         w.u32(self.token);
+        w.u32(self.members.len() as u32);
 
         // Active member IDs.
         w.u32(self.ids.len() as u32);
@@ -1025,6 +1055,7 @@ impl PluginState for CrowdsState {
         }
 
         // Interaction points (only configured points).
+        w.u32(self.points.len() as u32);
         let active_pts: Vec<usize> = (1..self.points.len())
             .filter(|&i| self.points[i].capacity != 0)
             .collect();
@@ -1155,6 +1186,9 @@ impl PluginState for CrowdsState {
         w.u32(d.max_ambient as u32);
         w.u32(d.max_streams as u32);
         w.u32(d.base_id);
+        for row in d.header {
+            w.f32s(row);
+        }
         w.u32(d.n);
         w.u32(d.ambient);
         w.u32(d.paused);
@@ -1221,21 +1255,21 @@ impl PluginState for CrowdsState {
             w.u32(z.baseline);
             w.u32(z.previous);
         }
-        for (si, lane) in d.lanes.iter().enumerate() {
-            let cols = lane.columns.min(256) as usize;
-            w.u32(cols as u32);
-            for c in 0..cols {
-                w.u16(d.balance[si][c][0]);
-                w.u16(d.balance[si][c][1]);
+        for bal in &d.balance {
+            w.u32(bal.len() as u32);
+            for &[b0, b1] in bal {
+                w.u16(b0);
+                w.u16(b1);
             }
         }
-        let rec_len = (DISTRICT_HEAD + d.n as usize).min(d.records.len());
+        let rec_len = (d.n as usize).min(d.records.len());
         w.u32(rec_len as u32);
         for r in &d.records[..rec_len] {
             w.f32s(*r);
         }
 
         // Event ring buffer.
+        w.u32(self.events.len() as u32);
         for ev in &self.events {
             w.u32(ev.sequence);
             w.u32(ev.tick);
@@ -1273,29 +1307,33 @@ impl PluginState for CrowdsState {
         }
         let sequence = r.u32()?;
         let token = r.u32()?;
+        let members_len = r.u32()? as usize;
+        if members_len == 0 || members_len > max_members.saturating_add(1) {
+            return Err("invalid member table length in PECR snapshot".into());
+        }
 
         let ids_len = r.u32()? as usize;
-        if ids_len > max_members {
-            return Err("member id count exceeds max_members in PECR snapshot".into());
+        if ids_len >= members_len {
+            return Err("member id count exceeds member table in PECR snapshot".into());
         }
         let mut ids = Vec::with_capacity(ids_len);
         for _ in 0..ids_len {
             let id = r.u32()?;
-            if id == 0 || id as usize > max_members {
+            if id == 0 || id as usize >= members_len {
                 return Err("out-of-range member id in PECR snapshot".into());
             }
             ids.push(id);
         }
 
-        let mut members = vec![Member::default(); max_members + 1];
-        let mut reports = vec![ContactReport::default(); max_members + 1];
+        let mut members = vec![Member::default(); members_len];
+        let mut reports = vec![ContactReport::default(); members_len];
         let pop_len = r.u32()? as usize;
-        if pop_len > max_members {
-            return Err("populated member count exceeds max_members in PECR snapshot".into());
+        if pop_len >= members_len {
+            return Err("populated member count exceeds member table in PECR snapshot".into());
         }
         for _ in 0..pop_len {
             let idx = r.u32()? as usize;
-            if idx == 0 || idx > max_members {
+            if idx == 0 || idx >= members_len {
                 return Err("out-of-range member slot in PECR snapshot".into());
             }
             members[idx] = Member {
@@ -1381,7 +1419,7 @@ impl PluginState for CrowdsState {
         }
 
         let groups_len = r.u32()? as usize;
-        if groups_len != max_groups + 1 {
+        if groups_len == 0 || groups_len > max_groups.saturating_add(1) {
             return Err("mismatched group table length in PECR snapshot".into());
         }
         let mut groups = Vec::with_capacity(groups_len);
@@ -1448,7 +1486,7 @@ impl PluginState for CrowdsState {
         }
 
         let off_len = r.u32()? as usize;
-        if off_len > max_members * 2 {
+        if off_len > max_members.saturating_mul(2) {
             return Err("excessive offsets in PECR snapshot".into());
         }
         let mut offsets = Vec::with_capacity(off_len);
@@ -1461,14 +1499,18 @@ impl PluginState for CrowdsState {
             });
         }
 
-        let mut points = vec![InteractionPoint::default(); max_points + 1];
+        let points_len = r.u32()? as usize;
+        if points_len == 0 || points_len > max_points.saturating_add(1) {
+            return Err("invalid interaction point table length in PECR snapshot".into());
+        }
+        let mut points = vec![InteractionPoint::default(); points_len];
         let pt_len = r.u32()? as usize;
-        if pt_len > max_points {
+        if pt_len >= points_len {
             return Err("excessive interaction points in PECR snapshot".into());
         }
         for _ in 0..pt_len {
             let idx = r.u32()? as usize;
-            if idx == 0 || idx > max_points {
+            if idx == 0 || idx >= points_len {
                 return Err("out-of-range point id in PECR snapshot".into());
             }
             let capacity = r.u32()?;
@@ -1545,6 +1587,9 @@ impl PluginState for CrowdsState {
         planner.available = r.u32()?;
         planner.blocked = r.u32()?;
         planner.accepted = r.u32()?;
+        planner
+            .nodes
+            .resize(planner.n as usize + 1, NavNode::default());
         for j in 1..=planner.n as usize {
             planner.nodes[j] = NavNode {
                 pos: r.f32s()?,
@@ -1553,6 +1598,9 @@ impl PluginState for CrowdsState {
                 valid: r.u32()?,
             };
         }
+        planner
+            .edges
+            .resize(planner.e as usize + 1, NavEdge::default());
         for j in 1..=planner.e as usize {
             planner.edges[j] = NavEdge {
                 from: r.u32()?,
@@ -1568,9 +1616,10 @@ impl PluginState for CrowdsState {
             };
         }
         let alias_len = r.u32()? as usize;
-        if alias_len != p_max_fields + 1 {
+        if alias_len == 0 || alias_len > p_max_fields.saturating_add(1) {
             return Err("mismatched planner alias length in PECR snapshot".into());
         }
+        planner.alias.resize(alias_len, 0);
         for j in 0..alias_len {
             planner.alias[j] = r.u32()?;
         }
@@ -1583,7 +1632,10 @@ impl PluginState for CrowdsState {
             if k == 0 || k > p_max_fields {
                 return Err("out-of-range flow field slot in PECR snapshot".into());
             }
-            let mut f = FlowField::new(p_max_nodes);
+            if k >= planner.fields.len() {
+                planner.fields.resize(k + 1, FlowField::empty());
+            }
+            let mut f = FlowField::new(planner.n as usize);
             f.goal = r.u32()?;
             f.profile = r.u32()?;
             f.region = r.u32()?;
@@ -1620,17 +1672,21 @@ impl PluginState for CrowdsState {
         let d_base_id = r.u32()?;
         let mut district =
             District::with_capacities(d_max_logical, d_max_ambient, d_max_streams, d_base_id);
+        for row in &mut district.header {
+            *row = r.f32s()?;
+        }
         district.n = r.u32()?;
         district.ambient = r.u32()?;
         district.paused = r.u32()?;
         district.integrated = r.u32()?;
         district.had_gpu_data = r.bool()?;
         let lanes_len = r.u32()? as usize;
-        if lanes_len != d_max_streams {
+        if lanes_len > d_max_streams {
             return Err("mismatched district lanes length in PECR snapshot".into());
         }
-        for i in 0..lanes_len {
-            district.lanes[i] = Lane {
+        district.lanes = Vec::with_capacity(lanes_len);
+        for _ in 0..lanes_len {
+            district.lanes.push(Lane {
                 first: r.u32()?,
                 n: r.u32()?,
                 columns: r.u32()?,
@@ -1658,14 +1714,15 @@ impl PluginState for CrowdsState {
                 reached: r.u32()?,
                 busiest: r.u32()?,
                 least: r.f32()?,
-            };
+            });
         }
         let arms_len = r.u32()? as usize;
-        if arms_len != d_max_streams {
+        if arms_len != lanes_len {
             return Err("mismatched district arms length in PECR snapshot".into());
         }
-        for i in 0..arms_len {
-            district.arms[i] = Arm {
+        district.arms = Vec::with_capacity(arms_len);
+        for _ in 0..arms_len {
+            district.arms.push(Arm {
                 zone: r.u32()?,
                 other: r.u32()?,
                 closed: r.u32()?,
@@ -1681,14 +1738,15 @@ impl PluginState for CrowdsState {
                 oldest: r.u32()?,
                 peak: r.u32()?,
                 checks: r.u32()?,
-            };
+            });
         }
         let zones_len = r.u32()? as usize;
-        if zones_len != district.zones.len() {
+        if zones_len > (d_max_streams / 2).max(1) {
             return Err("mismatched district zones length in PECR snapshot".into());
         }
-        for i in 0..zones_len {
-            district.zones[i] = Zone {
+        district.zones = Vec::with_capacity(zones_len);
+        for _ in 0..zones_len {
+            district.zones.push(Zone {
                 pair: r.u32s()?,
                 center: r.f32s()?,
                 clearance: r.f32()?,
@@ -1699,19 +1757,22 @@ impl PluginState for CrowdsState {
                 draining: r.u32()?,
                 baseline: r.u32()?,
                 previous: r.u32()?,
-            };
+            });
         }
-        for si in 0..lanes_len {
+        district.balance = Vec::with_capacity(lanes_len);
+        for _ in 0..lanes_len {
             let cols = r.u32()? as usize;
-            if cols > 256 {
-                return Err("column balance exceeds 256 in PECR snapshot".into());
+            if cols > d_max_logical.max(256) {
+                return Err("column balance exceeds logical budget in PECR snapshot".into());
             }
-            for c in 0..cols {
-                district.balance[si][c] = [r.u16()?, r.u16()?];
+            let mut bal = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                bal.push([r.u16()?, r.u16()?]);
             }
+            district.balance.push(bal);
         }
         let rec_len = r.u32()? as usize;
-        if rec_len < DISTRICT_HEAD || rec_len > DISTRICT_HEAD + d_max_logical {
+        if rec_len > d_max_logical {
             return Err("invalid district record length in PECR snapshot".into());
         }
         district.records = Vec::with_capacity(rec_len);
@@ -1719,9 +1780,13 @@ impl PluginState for CrowdsState {
             district.records.push(r.f32s()?);
         }
 
-        let mut events = [CrowdEvent::default(); EVENT_RING_SIZE];
-        for ev in &mut events {
-            *ev = CrowdEvent {
+        let ev_len = r.u32()? as usize;
+        if ev_len == 0 || ev_len > world::budgets::SAFE_MAX_COUNT {
+            return Err("invalid event ring length in PECR snapshot".into());
+        }
+        let mut events = Vec::with_capacity(ev_len);
+        for _ in 0..ev_len {
+            events.push(CrowdEvent {
                 sequence: r.u32()?,
                 tick: r.u32()?,
                 id: r.u32()?,
@@ -1729,7 +1794,7 @@ impl PluginState for CrowdsState {
                 kind: r.u32()?,
                 source: r.u32()?,
                 value: r.u32()?,
-            };
+            });
         }
 
         r.finish()?;
@@ -1752,7 +1817,7 @@ impl PluginState for CrowdsState {
         self.planner = planner;
         self.district = district;
         self.events = events;
-        self.grid = SpatialGrid::with_capacity(max_members);
+        self.grid = SpatialGrid::with_capacity(members_len.saturating_sub(1).max(1));
         steer::rebuild_derived(self);
         Ok(())
     }
@@ -1954,6 +2019,7 @@ impl CrowdsState {
                 let slope = arg_f32(args, "slope", Some(50.0), 0.0, 89.0)?;
                 let slides = arg_u32(args, "slides", Some(5), 1, 8)?;
                 let carry = arg_bool(args, "carry", true)?;
+                self.ensure_group(gi);
                 let g = &mut self.groups[gi];
                 g.motor = [step_h, snap, slope, slides as f32];
                 g.carry = u32::from(carry);
@@ -1976,6 +2042,7 @@ impl CrowdsState {
                 if bounds[0] >= bounds[1] || radii[1] < 0.05 {
                     Err((4, 0))
                 } else {
+                    self.ensure_group(gi);
                     let g = &mut self.groups[gi];
                     g.profile = profile;
                     g.volume = u32::from(volume);
@@ -2002,6 +2069,7 @@ impl CrowdsState {
                 let distances = arg_vec(args, "distances", Some([5.0, 1.0, 2.0, 2.0]), 0.001, 200.0)?;
                 let weights = arg_vec(args, "weights", Some([0.38, 0.0, 0.0, 0.84]), 0.0, 10.0)?;
                 let radii = arg_vec(args, "radii", Some([0.12, 2.6, 1.05, 1.2]), 0.0, 20.0)?;
+                self.ensure_group(gi);
                 let g = &mut self.groups[gi];
                 g.weights = weights;
                 g.radii = radii;
@@ -2045,9 +2113,10 @@ impl CrowdsState {
             "offsets" => {
                 let gi = arg_u32(args, "group", None, 1, max_g)? as usize;
                 let first = arg_u32(args, "first", None, 1, max_m)? as usize;
-                let count = arg_u32(args, "count", None, 1, 16)? as usize;
-                let points = arg_vec3_list(args, "points", count, 16)?;
-                let roles = arg_u32_list(args, "roles", 16)?;
+                let count = arg_u32(args, "count", None, 1, max_m)? as usize;
+                let list_cap = (max_m as usize).max(16);
+                let points = arg_vec3_list(args, "points", count, list_cap)?;
+                let roles = arg_u32_list(args, "roles", list_cap)?;
                 formation::set_offsets(self, gi, first, count, &points, &roles)
             }
             "gate" => {
@@ -2071,6 +2140,7 @@ impl CrowdsState {
                 let goal = arg_vec(args, "destination", None, -100_000.0, 100_000.0)?;
                 let field = arg_u32(args, "field", Some(0), 0, max_f)? as usize;
                 let stamp = arg_u32(args, "stamp", Some(0), 0, u32::MAX)?;
+                self.ensure_group(gi);
                 let g = &self.groups[gi];
                 if g.volume != 0 && (goal[1] < g.bounds[0] || goal[1] > g.bounds[1]) {
                     Err((4, gi as u32))
@@ -2099,6 +2169,7 @@ impl CrowdsState {
             }
             "stop" => {
                 let gi = arg_u32(args, "group", None, 1, max_g)? as usize;
+                self.ensure_group(gi);
                 let g = &mut self.groups[gi];
                 g.active = 0;
                 g.order = g.order.wrapping_add(1).max(1);
@@ -2112,6 +2183,7 @@ impl CrowdsState {
                 if gi == 0 {
                     self.district.pause(paused);
                 } else {
+                    self.ensure_group(gi);
                     self.groups[gi].paused = paused;
                     self.groups[gi].changed = self.tick;
                 }
@@ -2199,7 +2271,7 @@ impl CrowdsState {
                 service::release_cmd(self, id, generation, token)
             }
             "surface" => {
-                let index = arg_u32(args, "index", Some(0), 0, 31)? as usize;
+                let index = arg_u32(args, "index", Some(0), 0, world::budgets::SAFE_MAX_U32)? as usize;
                 let ignore = arg_opt_str(args, "ignore")?;
                 let baked = arg_bool(args, "baked", false)?;
                 self.planner
@@ -2207,16 +2279,18 @@ impl CrowdsState {
             }
             "nodes" => {
                 let first = arg_u32(args, "first", None, 1, max_c)? as usize;
-                let count = arg_u32(args, "count", None, 1, 32)? as usize;
-                let points = arg_vec3_list(args, "points", count, 32)?;
-                let floors = arg_u32_list(args, "floors", 32)?;
+                let count = arg_u32(args, "count", None, 1, max_c)? as usize;
+                let list_cap = (max_c as usize).max(32);
+                let points = arg_vec3_list(args, "points", count, list_cap)?;
+                let floors = arg_u32_list(args, "floors", list_cap)?;
                 self.planner.set_nodes(first, count, &points, &floors, self.tick)
             }
             "links" => {
                 let first = arg_u32(args, "first", None, 1, max_e)? as usize;
-                let count = arg_u32(args, "count", None, 1, 32)? as usize;
-                let rows = arg_vec4_list(args, "rows", count, 32)?;
-                let flags = arg_u32_list(args, "flags", 32)?;
+                let count = arg_u32(args, "count", None, 1, max_e)? as usize;
+                let list_cap = (max_e as usize).max(32);
+                let rows = arg_vec4_list(args, "rows", count, list_cap)?;
+                let flags = arg_u32_list(args, "flags", list_cap)?;
                 self.planner.set_links(first, count, &rows, &flags, self.tick)
             }
             "link" => {
@@ -2232,7 +2306,7 @@ impl CrowdsState {
                 let region = arg_u32(args, "region", Some(0), 0, 65_535)?;
                 let policy = arg_u32(args, "policy", Some(0), 0, 65_535)?;
                 let allow = arg_u32(args, "allow", Some(u32::MAX), 0, u32::MAX)?;
-                let budget = arg_u32(args, "budget", Some(8), 1, 80)?;
+                let budget = arg_u32(args, "budget", Some(8), 1, world::budgets::SAFE_MAX_U32)?;
                 let interval = arg_u32(args, "interval", Some(0), 0, 3600)?;
                 let smoothing = arg_f32(args, "smoothing", Some(0.4), 0.0, 1.0)?;
                 let penalty = arg_f32(args, "penalty", Some(0.0), 0.0, 50.0)?;
@@ -2257,7 +2331,7 @@ impl CrowdsState {
                 let film_ids = arg_bool(args, "filmIds", false)?;
                 let stream = arg_u32(args, "stream", Some(1), 1, max_s)? as usize;
                 let count = arg_u32(args, "count", None, 1, max_l)?;
-                let columns = arg_u32(args, "columns", None, 1, 256)?;
+                let columns = arg_u32(args, "columns", None, 1, count)?;
                 let origin = arg_vec(args, "origin", None, -100_000.0, 100_000.0)?;
                 let direction = arg_vec(args, "direction", Some(Z), -100_000.0, 100_000.0)?;
                 let spacing = arg_vec(args, "spacing", Some([1.4, 1.55]), 0.1, 80.0)?;
@@ -2276,7 +2350,8 @@ impl CrowdsState {
             "audience" => {
                 let film_ids = arg_bool(args, "filmIds", false)?;
                 let count = arg_u32(args, "count", Some(0), 0, max_a)?;
-                let columns = arg_u32(args, "columns", Some(100), 1, 1000)?;
+                let columns =
+                    arg_u32(args, "columns", Some(100), 1, world::budgets::SAFE_MAX_U32)?;
                 let origin = arg_vec(args, "origin", None, -100_000.0, 100_000.0)?;
                 let step = arg_vec(args, "step", Some([1.0, 0.0, 1.0]), -100_000.0, 100_000.0)?;
                 let tint = arg_vec(args, "tint", Some([0.39, 0.18, 0.07]), 0.0, 4.0)?;
@@ -2307,7 +2382,7 @@ impl CrowdsState {
             "redirect" => {
                 let stream = arg_u32(args, "stream", Some(1), 1, max_s)? as usize;
                 let min_id = self.district.base_id;
-                let max_id = min_id + max_l - 1;
+                let max_id = min_id.saturating_add(max_l).saturating_sub(1);
                 let id = arg_u32(args, "id", None, min_id, max_id)?;
                 let distance = arg_f32(args, "distance", None, -10_000.0, 10_000.0)?;
                 self.district.redirect(stream, id, distance)
@@ -2335,6 +2410,9 @@ impl CrowdsState {
         replace: bool,
         physics: &world::Physics,
     ) -> Ack {
+        if id == 0 || id >= self.members.len() {
+            return Err((1, id as u32));
+        }
         let prev = self.members[id].clone();
         if replace {
             if prev.owner == 2 {
@@ -2349,29 +2427,25 @@ impl CrowdsState {
 
         let mut slot = 0u32;
         if group != 0 {
-            let mut seats = vec![false; self.max_members + 1];
+            self.ensure_group(group as usize);
+            let mut seats: BTreeSet<u32> = BTreeSet::new();
             for &i in &self.ids {
                 let m = &self.members[i as usize];
-                if m.enabled != 0 && m.group == group && i as usize != id {
-                    if (m.slot as usize) < seats.len() {
-                        seats[m.slot as usize] = true;
-                    }
+                if m.enabled != 0 && m.group == group && i as usize != id && m.slot != 0 {
+                    seats.insert(m.slot);
                 }
             }
             slot = req_slot;
             if slot == 0 {
-                slot = if prev.group == group
-                    && prev.slot != 0
-                    && !seats[prev.slot as usize]
-                {
+                slot = if prev.group == group && prev.slot != 0 && !seats.contains(&prev.slot) {
                     prev.slot
                 } else {
-                    (1..=self.max_members)
-                        .find(|&i| !seats[i])
-                        .unwrap_or(0) as u32
+                    (1..=self.max_members as u32)
+                        .find(|s| !seats.contains(s))
+                        .unwrap_or(0)
                 };
             }
-            if slot == 0 || seats[slot as usize] {
+            if slot == 0 || seats.contains(&slot) {
                 return Err((8, slot));
             }
             if self.groups[group as usize].shape >= 8
@@ -2586,7 +2660,10 @@ impl SimPlugin for CrowdsPlugin {
         };
         let carry_all = carry.extensions.contains("crowds");
         if carry_all {
-            let shared_groups = src.groups.len().min(dst.groups.len());
+            let shared_groups = src.groups.len().min(dst.max_groups.saturating_add(1));
+            if dst.groups.len() < shared_groups {
+                dst.groups.resize(shared_groups, Group::init());
+            }
             for gi in 1..shared_groups {
                 dst.groups[gi] = src.groups[gi];
                 dst.groups[gi].field = 0;
@@ -2594,7 +2671,7 @@ impl SimPlugin for CrowdsPlugin {
             }
             dst.sequence = src.sequence;
             dst.token = src.token;
-            dst.events = src.events;
+            dst.events = src.events.clone();
         }
         let src_by_entity: BTreeMap<&str, &Member> = src
             .ids
@@ -2604,15 +2681,18 @@ impl SimPlugin for CrowdsPlugin {
                 (m.entity_id.as_str(), m)
             })
             .collect();
-        for &id in &dst.ids {
-            let m = &mut dst.members[id as usize];
-            if !carry_all && !carry.entities.contains(&m.entity_id) {
+        let dst_ids = dst.ids.clone();
+        for id in dst_ids {
+            let entity_id = dst.members[id as usize].entity_id.clone();
+            if !carry_all && !carry.entities.contains(&entity_id) {
                 continue;
             }
-            if let Some(old) = src_by_entity.get(m.entity_id.as_str()) {
+            if let Some(old) = src_by_entity.get(entity_id.as_str()) {
                 if (old.group as usize) <= dst.max_groups {
-                    m.group = old.group;
+                    dst.ensure_group(old.group as usize);
+                    dst.members[id as usize].group = old.group;
                 }
+                let m = &mut dst.members[id as usize];
                 if (old.slot as usize) <= dst.max_members {
                     m.slot = old.slot;
                 }
@@ -2694,7 +2774,7 @@ impl SimPlugin for CrowdsPlugin {
                 ),
                 ScriptMethodDesc::command(
                     "offsets",
-                    "Upload a page of up to 16 local XYZ custom formation offsets and optional role IDs for shapes 8 and 9.",
+                    "Upload a page of local XYZ custom formation offsets and optional role IDs for shapes 8 and 9.",
                     obj(json!({"group": int, "first": int, "count": int, "points": vec3_arr, "roles": int_arr})),
                     ack.clone(),
                 ),
@@ -2766,13 +2846,13 @@ impl SimPlugin for CrowdsPlugin {
                 ),
                 ScriptMethodDesc::command(
                     "nodes",
-                    "Upload a page of up to 32 corridor navigation nodes with XYZ coordinates and floor IDs.",
+                    "Upload a page of corridor navigation nodes with XYZ coordinates and floor IDs.",
                     obj(json!({"first": int, "count": int, "points": vec3_arr, "floors": int_arr})),
                     ack.clone(),
                 ),
                 ScriptMethodDesc::command(
                     "links",
-                    "Upload a page of up to 32 directed corridor edges [from, to, cost, width] with flag masks.",
+                    "Upload a page of directed corridor edges [from, to, cost, width] with flag masks.",
                     obj(json!({"first": int, "count": int, "rows": vec4_arr, "flags": int_arr})),
                     ack.clone(),
                 ),
@@ -2875,7 +2955,7 @@ impl SimPlugin for CrowdsPlugin {
                 ),
                 ScriptMethodDesc::query(
                     "events",
-                    "Read the next event after a sequence cursor from the 96-entry crowd event ring.",
+                    "Read the next event after a sequence cursor from the crowd event ring.",
                     obj(json!({"after": int})),
                     obj(json!({"sequence": int, "tick": int, "id": int, "generation": int, "kind": int, "source": int, "value": int, "latest": int, "lost": int})),
                 ),

@@ -1,7 +1,7 @@
 // Broad footprint mirrors field.rs. Fine cellular erosion and non-rigid
 // deformation live in feature coordinates. Neither depends on the camera.
-@group(1) @binding(0) var<storage, read> storm: array<vec4f, 256>;
-@group(1) @binding(1) var<storage, read> stormCache: array<vec4f, 40>;
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormCache: array<vec4f>;
 @group(1) @binding(2) var stormNoise3D: texture_2d<f32>;
 @group(1) @binding(3) var linearClamp: sampler;
 @group(1) @binding(4) var stormShape3D: texture_storage_2d<rgba8unorm, write>;
@@ -50,7 +50,7 @@ fn towers(xz: vec2f, h: f32, cap: f32, warp: vec3f) -> f32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let k = 132u + 6u * gid.z;
+    let k = cloudOffset() + 6u * gid.z;
     let refresh = cloudEnabled(gid.z) && !sameShape(gid.z);
     if (lane < 8u && refresh && storm[k].y == 4.0 && riseFactor(k) > 0.0) {
         turret(lane, u32(storm[k].z), storm[k + 3u].x);

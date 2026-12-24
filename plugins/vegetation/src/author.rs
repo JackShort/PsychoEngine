@@ -30,7 +30,7 @@ use world::{Project, Run};
 pub const PRESET_SPECIES: &str = include_str!("../presets/species.json");
 pub const PRESET_BIOMES: &str = include_str!("../presets/biomes.json");
 
-const DOC_MAX: usize = 512 * 1024;
+const DOC_MAX: usize = 16 * 1024 * 1024;
 type ResultOf<T> = std::result::Result<T, String>;
 
 // ============================================================================
@@ -206,7 +206,7 @@ pub fn register_project_commands(reg: &mut CommandRegistry) -> Result<()> {
         effect: "read",
         signature: "revision? day?:integer points:array",
         result: "revision day:integer samples:array",
-        summary: "Evaluate terrain habitat suitability, shoreline bank flood, soil moisture, and guild scores at 1..=256 XZ points.",
+        summary: "Evaluate terrain habitat suitability, shoreline bank flood, soil moisture, and guild scores at XZ points.",
         handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
             let (rev, proj) = ctx.read_project(args.opt("revision"))?;
             site_authored(&proj, &rev, args)
@@ -326,8 +326,11 @@ pub fn site_authored(project: &Project, revision: &str, args: &Value) -> Result<
     let arr = args
         .get("points")
         .and_then(Value::as_array)
-        .context("points must be an array of 1..=256 [x, z] coordinates")?;
-    ensure!(!arr.is_empty() && arr.len() <= 256, "points expects 1..=256 entries");
+        .context("points must be a non-empty array of [x, z] coordinates")?;
+    ensure!(
+        !arr.is_empty() && arr.len() <= world::budgets::SAFE_MAX_COUNT,
+        "points expects at least 1 entry"
+    );
 
     let cfg = VegetationConfig::from_project(project)
         .map_err(anyhow::Error::msg)?
@@ -537,7 +540,7 @@ fn tools_metadata() -> Value {
             "example": {}
         },
         "compile": {
-            "description": "Compile one species to a methods.species argument object, or one population to geometry.scatter batches and ordered metadata plus a pluginConfig. Slot is 1–16, species ID 5–4294967295, guild 1–4.",
+            "description": "Compile one species to a methods.species argument object, or one population to geometry.scatter batches and ordered metadata plus a pluginConfig. Slot is >= 1, species ID 5–4294967295, guild 1–4.",
             "example": {}
         },
         "sample": {
@@ -588,14 +591,15 @@ pub fn cook_handle(method: &str, args: &Value) -> ResultOf<Value> {
             },
             "limits": {
                 "documentBytes": DOC_MAX,
-                "cells": 256,
-                "candidates": 4200,
+                "cells": 16_384,
+                "candidates": world::budgets::SAFE_MAX_U32,
+                "defaultCandidateLimit": 4200,
                 "scatterCentresPerBatch": 2048,
                 "samples": 32,
-                "masks": 128,
+                "masks": world::budgets::SAFE_MAX_COUNT,
                 "maskGridSide": 128,
-                "holes": 128,
-                "exclusions": 256,
+                "holes": world::budgets::SAFE_MAX_COUNT,
+                "exclusions": world::budgets::SAFE_MAX_COUNT,
                 "propagationSteps": 3,
                 "unmatchedPreview": 32
             },
@@ -616,7 +620,7 @@ pub fn cook_handle(method: &str, args: &Value) -> ResultOf<Value> {
             .get("source")
             .ok_or_else(|| fail("source", "supply a source JSON object"))?;
         let raw_bytes = serde_json::to_vec(src).map_err(|e| fail("source", &e.to_string()))?;
-        ensure_ok(raw_bytes.len() <= DOC_MAX, "source", "maximum 512 KiB")?;
+        ensure_ok(raw_bytes.len() <= DOC_MAX, "source", "maximum 16 MiB")?;
         object(src, "source")?;
         src.clone()
     };
@@ -951,7 +955,12 @@ mod species {
     }
 
     fn traits(r: &Value, args: &Value) -> ResultOf<Value> {
-        let slot = integer(args.get("slot").unwrap_or(&json!(1)), "slot", 1, 16)?;
+        let slot = integer(
+            args.get("slot").unwrap_or(&json!(1)),
+            "slot",
+            1,
+            MAX_SPECIES as u64,
+        )?;
         let id = integer(
             args.get("species").unwrap_or(&json!(100 + slot)),
             "species",
@@ -1279,14 +1288,20 @@ mod population {
                 ring(out, "region.outer")?;
             }
             if let Some(h) = r.get("holes") {
-                for (i, v) in array(h, "region.holes", 0, 128)?.iter().enumerate() {
+                for (i, v) in array(h, "region.holes", 0, world::budgets::SAFE_MAX_COUNT)?
+                    .iter()
+                    .enumerate()
+                {
                     ring(v, &format!("region.holes[{i}]"))?;
                     holes += 1;
                 }
             }
         }
         if let Some(es) = doc.get("exclusions") {
-            for (i, e) in array(es, "exclusions", 0, 256)?.iter().enumerate() {
+            for (i, e) in array(es, "exclusions", 0, world::budgets::SAFE_MAX_COUNT)?
+                .iter()
+                .enumerate()
+            {
                 let path = &format!("exclusions[{i}]");
                 if let Some(c) = e.get("center") {
                     fields(e, path, "center radiusM")?;
@@ -1303,7 +1318,10 @@ mod population {
             }
         }
         if let Some(ms) = doc.get("masks") {
-            for (i, m) in array(ms, "masks", 0, 128)?.iter().enumerate() {
+            for (i, m) in array(ms, "masks", 0, world::budgets::SAFE_MAX_COUNT)?
+                .iter()
+                .enumerate()
+            {
                 let path = &format!("masks[{i}]");
                 fields(m, path, "kind bounds value grid")?;
                 ensure_ok(
@@ -1461,9 +1479,9 @@ mod population {
         let nx = ((bounds[2] - bounds[0]) / cell).ceil() as usize;
         let nz = ((bounds[3] - bounds[1]) / cell).ceil() as usize;
         ensure_ok(
-            (1..=256).contains(&nx.saturating_mul(nz)),
+            (1..=16_384).contains(&nx.saturating_mul(nz)),
             "bounds",
-            "expected ordered [x0,z0,x1,z1] spanning 1..256 cells",
+            "expected ordered [x0,z0,x1,z1] spanning 1..16384 cells",
         )?;
         let mut communities = vec![key(&doc["biome"], "biome")?];
         if let Some(blend) = doc.get("blend") {
@@ -1511,7 +1529,7 @@ mod population {
             doc.get("candidateLimit").unwrap_or(&json!(4200)),
             "candidateLimit",
             1,
-            4200,
+            world::budgets::SAFE_MAX_U32 as u64,
         )? as usize;
         let spread = propagation(doc)?;
         let can_seed = |community: usize| {
@@ -1520,7 +1538,7 @@ mod population {
         let mut propagated = 0usize;
         let mut landmarks = BTreeSet::new();
         if let Some(rows) = doc.get("landmarks") {
-            for row in array(rows, "landmarks", 0, 128)? {
+            for row in array(rows, "landmarks", 0, world::budgets::SAFE_MAX_COUNT)? {
                 fields(row, "landmark", "at key species layer scale age yaw")?;
                 ensure_ok(
                     landmarks.insert(key(&row["key"], "landmark.key")?),
@@ -1584,22 +1602,17 @@ mod population {
                     continue;
                 }
                 ensure_ok(
-                    wanted <= 8192,
+                    wanted <= limit,
                     &cell_key,
-                    "placement count exceeds 8192 in this cell and layer",
+                    &format!("placement count exceeds limit {limit} in this cell and layer"),
                 )?;
                 let cluster = s["cluster"].as_u64().unwrap() as usize;
                 let n = wanted.div_ceil(cluster);
-                ensure_ok(
-                    n <= 2048,
-                    &cell_key,
-                    "more than 2048 scatter centres in this cell and layer",
-                )?;
                 candidates += wanted;
                 ensure_ok(
-                    candidates <= 4200,
+                    candidates <= limit,
                     "candidates",
-                    "exceeds 4200 including landmarks, reduce density or bounds",
+                    &format!("exceeds {limit} including landmarks, reduce density or bounds"),
                 )?;
                 let seeds = *label == "canopy" && can_seed(*community);
                 if seeds || !unmatched.is_empty() {
@@ -1641,7 +1654,10 @@ mod population {
             let mut n = 0;
             let mut items = Vec::new();
             let mut records = Vec::new();
-            while start < work.len() && items.len() < 64 && n + work[start].2 <= 2048 {
+            while start < work.len()
+                && items.len() < 64
+                && (items.is_empty() || n + work[start].2 <= 2048)
+            {
                 let (item, info, c) = &work[start];
                 items.push(item);
                 records.push(info);

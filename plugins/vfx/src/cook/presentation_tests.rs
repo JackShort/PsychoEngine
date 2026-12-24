@@ -170,7 +170,7 @@ fn sparse_slots_and_full_controls_stay_in_bounds() {
     s.comfort(handles[15], true);
     s.set(plan, handles[15], plan.params[0].key, [0.5, 0., 0., 0.]);
     s.step(plan, 1, &mut sim::Empty);
-    let mut out = [[[0.; 4]; 17]; sim::INSTANCES];
+    let mut out = vec![[[0.; 4]; 17]; sim::INSTANCES];
     assert_eq!(s.display(plan,&mut out), 16);
     assert_eq!(out[1], [[0.; 4]; 17]);
     assert_eq!(out[15][0], [1., 1., 0., 0.]);

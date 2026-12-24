@@ -7,8 +7,9 @@
 
 use crate::math::{Axes, BodySnapshot, MassFrameData, Q, V, norm_q, norm_v};
 use crate::principal;
-use crate::schema::{MassComponent, N, VehicleEntry};
+use crate::schema::{MassComponent, VehicleEntry};
 use glam::Vec3;
+use std::collections::BTreeSet;
 use world::{BodyAction, BodyKind, Physics};
 
 fn point(row: Q) -> Vec3 {
@@ -104,8 +105,8 @@ impl Tensor {
     }
 }
 
-fn aggregate(cfg: &MassComponent, mask: u32) -> Result<(f32, V, Tensor), u32> {
-    let count = (cfg.count as usize).min(N);
+fn aggregate(cfg: &MassComponent, attached: &[bool]) -> Result<(f32, V, Tensor), u32> {
+    let count = (cfg.count as usize).min(attached.len());
     let mut mass = f64::from(cfg.base[0]);
     let mut center = [
         mass * f64::from(cfg.base[1]),
@@ -113,7 +114,7 @@ fn aggregate(cfg: &MassComponent, mask: u32) -> Result<(f32, V, Tensor), u32> {
         mass * f64::from(cfg.base[3]),
     ];
     for i in 0..count {
-        if mask & (1 << cfg.slots[i]) == 0 {
+        if !attached[i] {
             continue;
         }
         let solid = cfg.solids[i];
@@ -132,7 +133,7 @@ fn aggregate(cfg: &MassComponent, mask: u32) -> Result<(f32, V, Tensor), u32> {
     let mut tensor = Tensor::empty();
     tensor.add(cfg.base, cfg.inertia, cfg.fixed_products, center);
     for i in 0..count {
-        if mask & (1 << cfg.slots[i]) != 0 {
+        if attached[i] {
             tensor.add(cfg.solids[i], cfg.moments[i], cfg.products[i], center);
         }
     }
@@ -176,29 +177,66 @@ pub fn prepare(
 ) -> Result<MassFrameData, String> {
     let previous = MassFrameData::from_physics(physics, &body.id)
         .ok_or_else(|| format!("vehicles.mass(40): missing mass frame on {}", body.id))?;
-    let parts_active = entry.parts.as_ref().map_or(0, |p| p.config.active);
-    let ground_active = entry.ground.as_ref().map_or(0, |g| g.config.active);
+    let Some(mass_ref) = &entry.mass else {
+        return Ok(previous);
+    };
+    let count = mass_ref.config.count as usize;
+    let wheel_offset = mass_ref.config.wheel_slot_offset.max(1) as usize;
+    let wheel_count = entry.vehicle.count as usize;
+    let current_attached: Vec<bool> = (0..count)
+        .map(|i| {
+            let slot = mass_ref.config.slots.get(i).copied().unwrap_or(0) as usize;
+            if slot < wheel_offset {
+                entry
+                    .parts
+                    .as_ref()
+                    .is_some_and(|p| slot < p.config.count as usize && p.is_slot_active(slot))
+            } else {
+                let w = slot - wheel_offset;
+                entry
+                    .ground
+                    .as_ref()
+                    .is_some_and(|g| w < wheel_count && g.is_slot_active(w))
+            }
+        })
+        .collect();
+    let mut low_mask = 0u32;
+    for (i, &on) in current_attached.iter().enumerate() {
+        let slot = mass_ref.config.slots.get(i).copied().unwrap_or(0);
+        if on && slot < 32 {
+            low_mask |= 1u32 << slot;
+        }
+    }
+
     let Some(mass_entry) = &mut entry.mass else {
         return Ok(previous);
     };
+    mass_entry.config.ensure_len();
 
-    let flags = parts_active | (ground_active << N);
     let first = mass_entry.runtime.updated == 0;
-    let old = if first {
-        u32::MAX
+    let old: Vec<bool> = if first {
+        vec![true; count]
+    } else if mass_entry.runtime.attached.len() == count {
+        mass_entry.runtime.attached.clone()
     } else {
-        mass_entry.runtime.mask
+        (0..count)
+            .map(|i| {
+                let slot = mass_entry.config.slots[i];
+                slot < 32 && (mass_entry.runtime.mask & (1u32 << slot)) != 0
+            })
+            .collect()
     };
-    if !first && old == flags {
+    if !first && old == current_attached {
         return Ok(previous);
     }
 
     let cfg = &mass_entry.config;
-    let count = (cfg.count as usize).min(N);
     let axes = Axes::of(body.rotation);
     let mut departing_j = 0.0f64;
     let mut release = false;
     let mut attached = false;
+    let mut seen_slots = BTreeSet::new();
+    let mut seen_free = BTreeSet::new();
 
     for i in 0..count {
         let slot = cfg.slots[i];
@@ -208,20 +246,20 @@ pub fn prepare(
         };
         if solid[0] < 0.001
             || child_id == body.id
-            || cfg.free[..i].iter().any(|p| p.as_deref() == Some(child_id))
-            || cfg.slots[..i].contains(&slot)
+            || !seen_free.insert(child_id)
+            || !seen_slots.insert(slot)
         {
             return Err(format!("vehicles.mass(41): invalid detachable solid config at slot {i}"));
         }
-        let bit = 1u32 << slot;
-        if !first && ((old ^ flags) & bit == 0) {
+        let is_attached = current_attached[i];
+        if !first && old[i] == is_attached {
             continue;
         }
         let Some(child) = BodySnapshot::from_physics(physics, child_id) else {
             return Err(format!("vehicles.mass(42): unknown release body {child_id}"));
         };
         let live = child.enabled;
-        if (flags & bit == 0) != live
+        if (!is_attached) != live
             || child.kind != BodyKind::Dynamic
             || !close(child.mass, solid[0])
         {
@@ -256,7 +294,7 @@ pub fn prepare(
     let previous_tensor = Tensor::project(previous.inertia, Axes::of(previous.inertia_orientation));
     if release {
         let (mass, center, expected) =
-            aggregate(cfg, old).map_err(|c| format!("vehicles.mass({c}): invalid prior assembly"))?;
+            aggregate(cfg, &old).map_err(|c| format!("vehicles.mass({c}): invalid prior assembly"))?;
         if !close(previous.mass, mass)
             || !same(
                 Vec3::from_array(previous.center_of_mass),
@@ -268,8 +306,8 @@ pub fn prepare(
         }
     }
 
-    let (mass, center, tensor) =
-        aggregate(cfg, flags).map_err(|c| format!("vehicles.mass({c}): invalid retained assembly"))?;
+    let (mass, center, tensor) = aggregate(cfg, &current_attached)
+        .map_err(|c| format!("vehicles.mass({c}): invalid retained assembly"))?;
     let update = release
         || attached
         || !close(previous.mass, mass)
@@ -333,7 +371,8 @@ pub fn prepare(
 
     let c = frame.center_of_mass;
     mass_entry.runtime.updated = tick;
-    mass_entry.runtime.mask = flags;
+    mass_entry.runtime.mask = low_mask;
+    mass_entry.runtime.attached = current_attached;
     mass_entry.runtime.current = norm_q([frame.mass, c[0], c[1], c[2]]);
     mass_entry.runtime.current_inertia = norm_v(body.axis_inertia);
     mass_entry.runtime.current_principal = norm_v(frame.inertia);

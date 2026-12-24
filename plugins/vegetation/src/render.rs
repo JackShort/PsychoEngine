@@ -15,7 +15,9 @@
 
 use crate::VegetationPlugin;
 use crate::bend::{GpuBendSource, GpuFoliageInstance};
-use crate::schema::{MAX_BEND_CONTACTS, MAX_GPU_INSTANCES, VegetationConfig};
+use crate::schema::{
+    DEFAULT_MAX_BEND_CONTACTS, DEFAULT_MAX_GPU_INSTANCES, MAX_GPU_INSTANCES, VegetationConfig,
+};
 use crate::sim::VegetationState;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
@@ -28,6 +30,30 @@ use world::plugin::{PluginId, PluginState};
 
 const BLADE_VERTICES: u32 = 18;
 const SELF_SHADOW_SIZE: u32 = 256;
+
+fn max_instance_capacity(device: &wgpu::Device) -> u32 {
+    let limits = device.limits();
+    let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    let stride = size_of::<GpuFoliageInstance>() as u64;
+    let by_gpu = (max_binding / stride).min(u64::from(MAX_GPU_INSTANCES)) as u32;
+    by_gpu.max(64)
+}
+
+fn max_bend_capacity(device: &wgpu::Device) -> u32 {
+    let limits = device.limits();
+    let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    let stride = size_of::<GpuBendSource>() as u64;
+    let by_gpu = (max_binding / stride).min(u64::from(world::budgets::SAFE_MAX_U32)) as u32;
+    by_gpu.max(16)
+}
+
+fn grow_capacity(needed: u32, max_cap: u32) -> u32 {
+    needed
+        .checked_next_power_of_two()
+        .unwrap_or(max_cap)
+        .min(max_cap)
+        .max(needed.min(max_cap))
+}
 
 /// 128-byte uniform matching `VegUniform` in `shaders/common.wgsl`.
 #[repr(C)]
@@ -184,6 +210,8 @@ fn create_compute_pipe(
 pub struct VegetationRenderInstance {
     extent: [u32; 2],
     capacity: u32,
+    bend_capacity: u32,
+    max_workgroups_x: u32,
     active: bool,
     source_count: u32,
     bend_count: u32,
@@ -196,22 +224,25 @@ pub struct VegetationRenderInstance {
     uniform: wgpu::Buffer,
     sources: wgpu::Buffer,
     bends: wgpu::Buffer,
-    _visible: wgpu::Buffer,
+    visible: wgpu::Buffer,
     indirect: wgpu::Buffer,
 
     // Plugin-owned self-shadow depth texture
     _self_shadow_tex: wgpu::Texture,
     self_shadow_view: wgpu::TextureView,
-    _self_shadow_cmp: wgpu::Sampler,
+    self_shadow_cmp: wgpu::Sampler,
 
-    // Pipelines & bind groups
+    // Pipelines, layouts & bind groups
     clear_pipe: wgpu::ComputePipeline,
     clear_bg: wgpu::BindGroup,
     cull_pipe: wgpu::ComputePipeline,
+    cull_bgl: wgpu::BindGroupLayout,
     cull_bg: wgpu::BindGroup,
     shadow_pipe: wgpu::RenderPipeline,
+    shadow_bgl: wgpu::BindGroupLayout,
     shadow_bg: wgpu::BindGroup,
     draw_pipe: wgpu::RenderPipeline,
+    draw_bgl: wgpu::BindGroupLayout,
     draw_bg: wgpu::BindGroup,
 }
 
@@ -223,7 +254,19 @@ impl VegetationRenderInstance {
             .ok()
             .flatten()
             .unwrap_or_default();
-        let capacity = cfg.budgets.max_gpu_instances.clamp(64, MAX_GPU_INSTANCES);
+        let gpu_max_inst = max_instance_capacity(d);
+        let capacity = cfg
+            .budgets
+            .max_gpu_instances
+            .min(DEFAULT_MAX_GPU_INSTANCES)
+            .clamp(64, gpu_max_inst);
+        let gpu_max_bend = max_bend_capacity(d);
+        let bend_capacity = cfg
+            .budgets
+            .max_bend_contacts
+            .min(DEFAULT_MAX_BEND_CONTACTS as u32)
+            .clamp(16, gpu_max_bend);
+        let max_workgroups_x = d.limits().max_compute_workgroups_per_dimension.max(1);
 
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-vegetation.uniform"),
@@ -240,7 +283,7 @@ impl VegetationRenderInstance {
         });
         let bends = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-vegetation.bends"),
-            size: (MAX_BEND_CONTACTS as u64) * (size_of::<GpuBendSource>() as u64),
+            size: (bend_capacity as u64) * (size_of::<GpuBendSource>() as u64),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -459,6 +502,8 @@ impl VegetationRenderInstance {
         Ok(Self {
             extent: [gpu.extent[0].max(1), gpu.extent[1].max(1)],
             capacity,
+            bend_capacity,
+            max_workgroups_x,
             active: false,
             source_count: 0,
             bend_count: 0,
@@ -469,20 +514,100 @@ impl VegetationRenderInstance {
             uniform,
             sources,
             bends,
-            _visible: visible,
+            visible,
             indirect,
             _self_shadow_tex: self_shadow_tex,
             self_shadow_view,
-            _self_shadow_cmp: self_shadow_cmp,
+            self_shadow_cmp,
             clear_pipe,
             clear_bg,
             cull_pipe,
+            cull_bgl,
             cull_bg,
             shadow_pipe,
+            shadow_bgl,
             shadow_bg,
             draw_pipe,
+            draw_bgl,
             draw_bg,
         })
+    }
+
+    fn rebuild_cull_bg(&mut self, device: &wgpu::Device) {
+        self.cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-vegetation.cull.bg"),
+            layout: &self.cull_bgl,
+            entries: &[
+                bg_buf(0, &self.uniform),
+                bg_buf(1, &self.sources),
+                bg_buf(2, &self.bends),
+                bg_buf(3, &self.visible),
+                bg_buf(4, &self.indirect),
+            ],
+        });
+    }
+
+    fn ensure_instance_capacity(&mut self, device: &wgpu::Device, needed: u32) -> bool {
+        let max_cap = max_instance_capacity(device);
+        let target = needed.min(max_cap);
+        if target <= self.capacity {
+            return false;
+        }
+        let new_cap = grow_capacity(target, max_cap);
+        let inst_bytes = (new_cap as u64) * (size_of::<GpuFoliageInstance>() as u64);
+        self.sources = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-vegetation.sources"),
+            size: inst_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.visible = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-vegetation.visible"),
+            size: inst_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.capacity = new_cap;
+        self.rebuild_cull_bg(device);
+        self.shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-vegetation.shadow.bg"),
+            layout: &self.shadow_bgl,
+            entries: &[bg_buf(0, &self.uniform), bg_buf(1, &self.visible)],
+        });
+        self.draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-vegetation.draw.bg"),
+            layout: &self.draw_bgl,
+            entries: &[
+                bg_buf(0, &self.uniform),
+                bg_buf(1, &self.visible),
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.self_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.self_shadow_cmp),
+                },
+            ],
+        });
+        true
+    }
+
+    fn ensure_bend_capacity(&mut self, device: &wgpu::Device, needed: u32) {
+        let max_cap = max_bend_capacity(device);
+        let target = needed.min(max_cap);
+        if target <= self.bend_capacity {
+            return;
+        }
+        let new_cap = grow_capacity(target, max_cap);
+        self.bends = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pe-vegetation.bends"),
+            size: (new_cap as u64) * (size_of::<GpuBendSource>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.bend_capacity = new_cap;
+        self.rebuild_cull_bg(device);
     }
 }
 
@@ -507,14 +632,16 @@ impl RenderPluginInstance for VegetationRenderInstance {
             return;
         };
 
-        let count = state.gpu_instances.len().min(self.capacity as usize);
+        let gpu_max_inst = max_instance_capacity(gpu.device) as usize;
+        let count = state.gpu_instances.len().min(gpu_max_inst);
         self.active = state.config.active && count > 0;
         self.source_count = count as u32;
         if !self.active {
             return;
         }
 
-        if state.gpu_instances_generation != self.last_generation {
+        let grown = self.ensure_instance_capacity(gpu.device, self.source_count);
+        if grown || state.gpu_instances_generation != self.last_generation {
             gpu.queue.write_buffer(
                 &self.sources,
                 0,
@@ -523,9 +650,11 @@ impl RenderPluginInstance for VegetationRenderInstance {
             self.last_generation = state.gpu_instances_generation;
         }
 
-        let bend_count = state.gpu_bend_sources.len().min(MAX_BEND_CONTACTS);
+        let gpu_max_bend = max_bend_capacity(gpu.device) as usize;
+        let bend_count = state.gpu_bend_sources.len().min(gpu_max_bend);
         self.bend_count = bend_count as u32;
         if bend_count > 0 {
+            self.ensure_bend_capacity(gpu.device, self.bend_count);
             gpu.queue.write_buffer(
                 &self.bends,
                 0,
@@ -607,7 +736,8 @@ impl RenderPluginInstance for VegetationRenderInstance {
                     pass.set_pipeline(&self.cull_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.cull_bg, &[]);
-                    pass.dispatch_workgroups(self.source_count.div_ceil(64), 1, 1);
+                    let groups = self.source_count.div_ceil(64).min(self.max_workgroups_x).max(1);
+                    pass.dispatch_workgroups(groups, 1, 1);
                 }
                 self.passes_encoded += 2;
             }
@@ -687,6 +817,7 @@ impl RenderPluginInstance for VegetationRenderInstance {
             "active": self.active,
             "extent": self.extent,
             "capacity": self.capacity,
+            "bendCapacity": self.bend_capacity,
             "sourceInstances": self.source_count,
             "bendContacts": self.bend_count,
             "passesEncoded": self.passes_encoded,

@@ -1,13 +1,14 @@
 //! Reduce beginning physics contacts into one deterministic load pulse per bond
 //! once per fixed step. All inputs are observed normal impulses in N·s.
 
+use crate::NO_MATCH;
 use crate::damage::{self, Selection, sqrt_f32};
 use crate::events;
-use crate::graph::{Flags, Graph, Poses, take};
+use crate::graph::{BitSet, Flags, Graph, Poses};
 use crate::rank;
 use crate::sim::CollectionRuntime;
-use crate::{B, N, NO_MATCH};
 use glam::Vec3;
+use std::collections::BTreeMap;
 use world::Physics;
 use world::physics::{ContactEvent, ContactPhase};
 
@@ -15,35 +16,35 @@ use world::physics::{ContactEvent, ContactPhase};
 pub const PAGE: usize = 64;
 
 struct Binding {
-    incident: [Flags; N],
-    centre: [[f32; 3]; B],
+    incident: Vec<Flags>,
+    centre: Vec<[f32; 3]>,
 }
 
 impl Binding {
-    fn new(rt: &CollectionRuntime, g: &Graph, owners: &[Option<String>; N], pose: &Poses) -> Self {
-        let mut incident = [Flags::default(); N];
-        let mut centre = [[0.0f32; 3]; B];
-        for i in 0..B.min(rt.links.centre.len()) {
+    fn new(rt: &CollectionRuntime, g: &Graph, owners: &[Option<String>], pose: &Poses) -> Self {
+        let mut incident = vec![Flags::new(); g.n];
+        let mut centre = vec![[0.0f32; 3]; g.b];
+        for i in 0..g.b.min(rt.links.centre.len()) {
             centre[i] = rt.links.centre[i];
         }
-        let goals = Flags(rt.links.goal);
-        let mut first = [0usize; N];
+        let goals = &rt.links.goal;
+        let mut first = vec![0usize; g.n];
+        let mut owner_first: BTreeMap<Option<&str>, usize> = BTreeMap::new();
         for i in 0..g.n {
-            first[i] = owners[..i]
-                .iter()
-                .position(|x| x == &owners[i])
-                .unwrap_or(i);
+            let key = owners.get(i).and_then(|o| o.as_deref());
+            first[i] = *owner_first.entry(key).or_insert(i);
         }
         for i in 0..g.b {
             if goals.has(i) {
                 continue;
             }
-            let mut edge = g.edge[i];
-            let a = take(&mut edge);
-            let b = take(&mut edge);
-            incident[first[a]].mark(i, true);
-            incident[first[b]].mark(i, true);
-            centre[i] = pose.world(a, centre[i]);
+            if let Some((a, b)) = g.edge[i].pair()
+                && b < g.n
+            {
+                incident[first[a]].mark(i, true);
+                incident[first[b]].mark(i, true);
+                centre[i] = pose.world(a, centre[i]);
+            }
         }
         Self { incident, centre }
     }
@@ -55,15 +56,15 @@ pub struct Impacts {
     floor: f32,
     binding: Option<Binding>,
     poses: Option<Poses>,
-    inputs: [f32; B],
-    doses: [f32; B],
+    inputs: Vec<f32>,
+    doses: Vec<f32>,
     count: u32,
 }
 
 impl Impacts {
     pub fn new(rt: &CollectionRuntime, g: &Graph, min_impact_floor: f32) -> Self {
         Self {
-            rate: if g.b > 0 && rt.dispatch.restoring == 0 {
+            rate: if g.b > 0 && rt.dispatch.restoring.is_empty() {
                 rt.collection.impulse_scale
             } else {
                 0.0
@@ -72,8 +73,8 @@ impl Impacts {
             floor: rt.collection.impact_floor.max(min_impact_floor),
             binding: None,
             poses: None,
-            inputs: [0.0; B],
-            doses: [0.0; B],
+            inputs: vec![0.0; g.b],
+            doses: vec![0.0; g.b],
             count: 0,
         }
     }
@@ -83,13 +84,13 @@ impl Impacts {
     pub fn member(
         &mut self,
         rt: &CollectionRuntime,
-        owners: &[Option<String>; N],
-        mut group: u32,
+        owners: &[Option<String>],
+        group: &BitSet,
         point: [f32; 3],
         physics: &Physics,
     ) -> usize {
-        let mut best = group.trailing_zeros() as usize;
-        if group.count_ones() == 1 {
+        let mut best = group.first().unwrap_or(0);
+        if group.count() <= 1 {
             return best;
         }
         let pose = self
@@ -97,8 +98,7 @@ impl Impacts {
             .get_or_insert_with(|| Poses::read(rt, owners, physics));
         let p = pose.rotation[best].conjugate() * (Vec3::from(point) - pose.origin[best]);
         let mut nearest = f32::MAX;
-        while group != 0 {
-            let i = take(&mut group);
+        for i in group.iter() {
             let centre = Vec3::from(rt.collection.local.get(i).copied().unwrap_or([0.0; 3]));
             let half = Vec3::from(rt.collection.radius.get(i).copied().unwrap_or([0.0; 3]));
             let d = ((p - centre).abs() - half).max(Vec3::ZERO);
@@ -116,7 +116,7 @@ impl Impacts {
         &mut self,
         rt: &CollectionRuntime,
         g: &Graph,
-        owners: &[Option<String>; N],
+        owners: &[Option<String>],
         i: usize,
         peer: Option<usize>,
         point: [f32; 3],
@@ -136,13 +136,19 @@ impl Impacts {
         let p = Vec3::from(point);
         let r2 = self.radius * self.radius;
         let mut any = false;
-        for slab in 0..3 {
-            let mut mask = links.incident[i].0[slab];
-            if let Some(j) = peer {
-                mask |= links.incident[j].0[slab];
-            }
+        let a_words = links.incident[i].0.words();
+        let b_words = peer.map_or(&[][..], |j| links.incident[j].0.words());
+        let word_count = a_words.len().max(b_words.len());
+        for slab in 0..word_count {
+            let mut mask = a_words.get(slab).copied().unwrap_or(0)
+                | b_words.get(slab).copied().unwrap_or(0);
             while mask != 0 {
-                let k = slab * 32 + take(&mut mask);
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let k = slab * 32 + bit;
+                if k >= g.b {
+                    continue;
+                }
                 let d2 = (Vec3::from(links.centre[k]) - p).length_squared();
                 if d2 >= r2 {
                     continue;
@@ -161,7 +167,7 @@ impl Impacts {
     pub fn finish(mut self, rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
         let mut count = 0u32;
         if self.count > 0 {
-            let mut selected = Selection::new();
+            let mut selected = Selection::with_bonds(g.b);
             for i in 0..g.b {
                 if self.inputs[i] > 0.0 {
                     selected.mark(i, self.doses[i] / self.inputs[i]);

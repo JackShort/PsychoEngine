@@ -125,6 +125,7 @@ pub fn edit_point(
     } else {
         (origin, [0.0, 0.0, 0.0, 1.0], 0)
     };
+    state.ensure_point(point_id);
     let p = &mut state.points[point_id];
     p.capacity = capacity as u32;
     p.owner_entity = owner_clean;
@@ -154,7 +155,7 @@ pub fn reserve(
     ttl: u32,
 ) -> Ack {
     state.check_member_active(id, generation)?;
-    if point_id == 0 || point_id > state.max_points {
+    if point_id == 0 || point_id > state.max_points || point_id >= state.points.len() {
         return Err((10, point_id as u32));
     }
     let m = &state.members[id];

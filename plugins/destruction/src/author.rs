@@ -16,7 +16,11 @@ use crate::schema::{
     ScheduledComponent, read_entity_component_raw,
 };
 use crate::sim::DestructionState;
-use crate::{B, DestructionPlugin, H, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS, N, P, S, T};
+use crate::{
+    DEFAULT_BONDS, DEFAULT_DEBRIS_CHIPS, DEFAULT_DEBRIS_PACKETS, DEFAULT_HISTORY_CAPACITY,
+    DEFAULT_PARTS, DEFAULT_POOL_CAPACITY, DestructionPlugin,
+};
+use world::budgets::SAFE_MAX_COUNT;
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
 use engine::plugin::{
@@ -434,14 +438,22 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
         "config": config,
         "entities": by_component,
         "limits": {
-            "partsPerAssembly": N,
-            "bondsPerAssembly": B,
-            "poolSlots": P,
-            "historySlots": H,
-            "contactTailSlots": T,
-            "scheduledFields": S,
-            "maxDebrisPackets": MAX_DEBRIS_PACKETS,
-            "maxDebrisChips": MAX_DEBRIS_CHIPS,
+            "partsPerAssembly": SAFE_MAX_COUNT,
+            "bondsPerAssembly": SAFE_MAX_COUNT,
+            "poolSlots": SAFE_MAX_COUNT,
+            "historySlots": SAFE_MAX_COUNT,
+            "contactTailSlots": SAFE_MAX_COUNT,
+            "scheduledFields": SAFE_MAX_COUNT,
+            "maxDebrisPackets": SAFE_MAX_COUNT,
+            "maxDebrisChips": SAFE_MAX_COUNT,
+        },
+        "defaults": {
+            "partsPerAssembly": DEFAULT_PARTS,
+            "bondsPerAssembly": DEFAULT_BONDS,
+            "poolSlots": DEFAULT_POOL_CAPACITY,
+            "historySlots": DEFAULT_HISTORY_CAPACITY,
+            "maxDebrisPackets": DEFAULT_DEBRIS_PACKETS,
+            "maxDebrisChips": DEFAULT_DEBRIS_CHIPS,
         }
     }))
 }

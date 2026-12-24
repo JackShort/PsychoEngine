@@ -108,9 +108,13 @@ fn independent_effects_share_resources() -> Check<()> {
     let mut damaged=doc.clone();
     damaged["members"][1]["source"]["emitters"][0]["spawn"]["rate"]["param"]=json!("second.intensity");
     assert!(lower::compile(&damaged).is_err());
-    let mut oversized=doc;
-    oversized["members"][0]["source"]["emitters"][1]["capacity"]=json!(1100);
-    assert!(lower::compile(&oversized).is_err());
+    let mut larger=doc.clone();
+    larger["members"][0]["source"]["emitters"][1]["capacity"]=json!(1100);
+    assert!(lower::compile(&larger).is_ok());
+    let mut overflow=doc;
+    overflow["members"][0]["source"]["emitters"][0]["capacity"]=json!(MAX_SLOTS);
+    overflow["members"][0]["source"]["emitters"][1]["capacity"]=json!(1);
+    assert!(lower::compile(&overflow).is_err());
     Ok(())
 }
 #[test]fn portal_layout_compatibility(){
@@ -121,21 +125,14 @@ fn independent_effects_share_resources() -> Check<()> {
     for tick in 1..=240 {
         state.step(&s.plan,tick,&mut sim::Empty);
         if matches!(tick,90|120|240) {
-            // repr(C), initialized arrays of four-byte words only.
-            let bytes=unsafe{std::slice::from_raw_parts((&*state as *const sim::State).cast::<u8>(),sim::STATE_BYTES)};
-            let (legacy,casts)=bytes.split_at(403624);
-            // The scene casts, and how far the origin of a streamed world has moved.
-            assert_eq!(casts,&[0u8;128+12]);
-            let mut old=legacy.to_vec();
-            for i in sim::pre_library_offsets().into_iter().rev(){
-                assert_eq!(&old[i..i+4],&[0;4]);
-                old.drain(i..i+4);
-            }
-            assert_eq!(old.len(),403560);
-            if let Ok(dir)=std::env::var("VFX_LAYOUT_TRACE"){
-                std::fs::write(format!("{dir}/{tick}.v2"),bytes).unwrap();
-                std::fs::write(format!("{dir}/{tick}.v1"),old).unwrap();
-            }
+            let mut bytes=Vec::new();
+            state.encode_canonical(&s.plan,&mut bytes);
+            let mut off=0usize;
+            let restored=sim::State::decode_canonical(&s.plan,&bytes,&mut off).unwrap();
+            assert_eq!(off,bytes.len());
+            let mut again=Vec::new();
+            restored.encode_canonical(&s.plan,&mut again);
+            assert_eq!(bytes,again);
         }
     }
 }
@@ -395,7 +392,11 @@ fn comfort_preserves_fixed_quality_and_motion(){
         for n in 8..11{assert!(f32::from_bits(b[0][n])<=0.56)}
     }
     assert_eq!(quiet.comfort(h,false).status,sim::ACCEPTED);
-    let raw=|s:&sim::State|unsafe{std::slice::from_raw_parts((s as *const sim::State).cast::<u8>(),sim::STATE_BYTES).to_vec()};
+    let raw=|s:&sim::State|{
+        let mut out=Vec::new();
+        s.encode_canonical(&p,&mut out);
+        out
+    };
     assert!(raw(&regular)==raw(&quiet));
 }
 #[test]

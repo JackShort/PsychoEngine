@@ -12,9 +12,9 @@
 //! `render::plugin::link_shader`. Dormant scenes allocate 0 bytes of GPU memory.
 
 use crate::CrowdsPlugin;
-use crate::schema::CrowdsConfig;
+use crate::schema::{CrowdsConfig, read_entity_component_raw};
 use crate::sim::CrowdsState;
-use crate::transit::{DISTRICT_HEAD, DRAW_LAYERS};
+use crate::transit::{DISTRICT_HEADER_ROWS, DRAW_LAYERS, STREAM_HEADER_ROWS};
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
     FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
@@ -115,6 +115,74 @@ fn bg_buf(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+fn max_storage_bytes(device: &wgpu::Device) -> u64 {
+    let limits = device.limits();
+    limits
+        .max_buffer_size
+        .min(u64::from(limits.max_storage_buffer_binding_size))
+}
+
+fn hw_max_figures(device: &wgpu::Device) -> u32 {
+    let rows = max_storage_bytes(device) / 16;
+    rows.saturating_sub(1)
+        .div_euclid(4)
+        .min(u32::MAX as u64)
+        .max(1) as u32
+}
+
+fn hw_max_district_rows(device: &wgpu::Device) -> u32 {
+    (max_storage_bytes(device) / 16).min(u32::MAX as u64).max(1) as u32
+}
+
+fn hw_max_draw_rows(device: &wgpu::Device) -> u32 {
+    (max_storage_bytes(device) / 4).min(u32::MAX as u64).max(1) as u32
+}
+
+fn grown_capacity(needed: u32, hw_max: u32) -> u32 {
+    let capped = needed.min(hw_max).max(1);
+    capped
+        .checked_next_power_of_two()
+        .unwrap_or(hw_max)
+        .min(hw_max)
+        .max(capped)
+}
+
+fn create_figures_buf(device: &wgpu::Device, cap: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-crowds.figures"),
+        size: (1 + u64::from(cap) * 4) * 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_levels_buf(device: &wgpu::Device, cap: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-crowds.levels"),
+        size: u64::from(cap) * 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_district_buf(device: &wgpu::Device, row_cap: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-crowds.district"),
+        size: u64::from(row_cap) * 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_draw_rows_buf(device: &wgpu::Device, stride: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pe-crowds.draw_rows"),
+        size: u64::from(stride) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 pub struct CrowdsRenderInstance {
     extent: [u32; 2],
     figure_cap: u32,
@@ -122,6 +190,7 @@ pub struct CrowdsRenderInstance {
     draw_row_stride: u32,
     active: bool,
     contact_shadows: bool,
+    levels_reset: bool,
     figure_count: u32,
     logical_count: u32,
     ambient_count: u32,
@@ -129,21 +198,25 @@ pub struct CrowdsRenderInstance {
     last_generation: u64,
     passes_encoded: u64,
 
-    // GPU buffers
+    // GPU buffers (grown dynamically to match active counts, bounded by adapter/device limits)
     uniform: wgpu::Buffer,
     figures_buf: wgpu::Buffer,
-    _levels_buf: wgpu::Buffer,
+    levels_buf: wgpu::Buffer,
     district_buf: wgpu::Buffer,
     draw_rows_buf: wgpu::Buffer,
 
-    // Pipelines & bind groups
+    // Pipelines, bind group layouts & bind groups
     tiers_pipe: wgpu::ComputePipeline,
+    tiers_bgl: wgpu::BindGroupLayout,
     tiers_bg: wgpu::BindGroup,
     district_pipe: wgpu::RenderPipeline,
+    district_bgl: wgpu::BindGroupLayout,
     district_bg: wgpu::BindGroup,
     shadows_pipe: wgpu::RenderPipeline,
+    shadows_bgl: wgpu::BindGroupLayout,
     shadows_bg: wgpu::BindGroup,
     figures_pipe: wgpu::RenderPipeline,
+    figures_bgl: wgpu::BindGroupLayout,
     figures_bg: wgpu::BindGroup,
 }
 
@@ -156,11 +229,35 @@ impl CrowdsRenderInstance {
             .flatten()
             .unwrap_or_default();
 
-        let figure_cap = cfg.budgets.max_members.max(64);
-        let logical_cap = cfg.budgets.max_logical.max(64);
-        let ambient_cap = cfg.budgets.max_ambient;
-        let district_row_cap = DISTRICT_HEAD as u32 + logical_cap;
-        let draw_row_stride = (logical_cap + ambient_cap).div_ceil(DRAW_LAYERS as u32).max(64);
+        let member_hint = project
+            .scene
+            .entities
+            .iter()
+            .filter(|e| read_entity_component_raw(e, "Member").is_some())
+            .count()
+            .min(u32::MAX as usize) as u32;
+        let figure_cap = member_hint
+            .max(cfg.budgets.max_members.min(256))
+            .max(64)
+            .min(hw_max_figures(d));
+        let logical_hint = cfg
+            .streams
+            .iter()
+            .map(|s| s.count)
+            .fold(0u32, u32::saturating_add);
+        let ambient_hint = cfg.audience.as_ref().map_or(0, |a| a.count);
+        let stream_header_hint =
+            (cfg.streams.len() as u32).saturating_mul(STREAM_HEADER_ROWS as u32);
+        let district_row_cap = (DISTRICT_HEADER_ROWS as u32)
+            .saturating_add(stream_header_hint)
+            .saturating_add(logical_hint.max(cfg.budgets.max_logical.min(256)))
+            .max(128)
+            .min(hw_max_district_rows(d));
+        let draw_row_stride = logical_hint
+            .saturating_add(ambient_hint)
+            .div_ceil(DRAW_LAYERS as u32)
+            .max(64)
+            .min(hw_max_draw_rows(d));
 
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-crowds.uniform"),
@@ -168,30 +265,10 @@ impl CrowdsRenderInstance {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let figures_buf = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-crowds.figures"),
-            size: (1 + figure_cap as u64 * 4) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let levels_buf = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-crowds.levels"),
-            size: (figure_cap as u64) * 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let district_buf = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-crowds.district"),
-            size: (district_row_cap as u64) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_rows_buf = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pe-crowds.draw_rows"),
-            size: (draw_row_stride as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let figures_buf = create_figures_buf(d, figure_cap);
+        let levels_buf = create_levels_buf(d, figure_cap);
+        let district_buf = create_district_buf(d, district_row_cap);
+        let draw_rows_buf = create_draw_rows_buf(d, draw_row_stride);
 
         let cs = wgpu::ShaderStages::COMPUTE;
         let vs = wgpu::ShaderStages::VERTEX;
@@ -430,26 +507,102 @@ impl CrowdsRenderInstance {
             draw_row_stride,
             active: false,
             contact_shadows: cfg.lod.contact_shadows,
+            levels_reset: true,
             figure_count: 0,
             logical_count: 0,
             ambient_count: 0,
             draw_rows_count: 0,
-            last_generation: 0,
+            last_generation: u64::MAX,
             passes_encoded: 0,
             uniform,
             figures_buf,
-            _levels_buf: levels_buf,
+            levels_buf,
             district_buf,
             draw_rows_buf,
             tiers_pipe,
+            tiers_bgl,
             tiers_bg,
             district_pipe,
+            district_bgl,
             district_bg,
             shadows_pipe,
+            shadows_bgl,
             shadows_bg,
             figures_pipe,
+            figures_bgl,
             figures_bg,
         })
+    }
+
+    fn ensure_figure_capacity(&mut self, device: &wgpu::Device, needed: u32) {
+        let hw_max = hw_max_figures(device);
+        let target = needed.min(hw_max);
+        if target <= self.figure_cap {
+            return;
+        }
+        self.figure_cap = grown_capacity(target, hw_max);
+        self.figures_buf = create_figures_buf(device, self.figure_cap);
+        self.levels_buf = create_levels_buf(device, self.figure_cap);
+        self.tiers_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-crowds.tiers.bg"),
+            layout: &self.tiers_bgl,
+            entries: &[
+                bg_buf(0, &self.uniform),
+                bg_buf(1, &self.figures_buf),
+                bg_buf(2, &self.levels_buf),
+            ],
+        });
+        self.shadows_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-crowds.shadows.bg"),
+            layout: &self.shadows_bgl,
+            entries: &[bg_buf(0, &self.uniform), bg_buf(1, &self.figures_buf)],
+        });
+        self.figures_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pe-crowds.figures.bg"),
+            layout: &self.figures_bgl,
+            entries: &[
+                bg_buf(0, &self.uniform),
+                bg_buf(1, &self.figures_buf),
+                bg_buf(2, &self.levels_buf),
+            ],
+        });
+        self.levels_reset = true;
+        self.last_generation = u64::MAX;
+    }
+
+    fn ensure_district_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        needed_rows: u32,
+        needed_draw_rows: u32,
+    ) {
+        let hw_dist = hw_max_district_rows(device);
+        let hw_draw = hw_max_draw_rows(device);
+        let target_rows = needed_rows.min(hw_dist);
+        let target_draw = needed_draw_rows.min(hw_draw);
+        let mut rebind = false;
+        if target_rows > self.district_row_cap {
+            self.district_row_cap = grown_capacity(target_rows, hw_dist);
+            self.district_buf = create_district_buf(device, self.district_row_cap);
+            rebind = true;
+        }
+        if target_draw > self.draw_row_stride {
+            self.draw_row_stride = grown_capacity(target_draw, hw_draw);
+            self.draw_rows_buf = create_draw_rows_buf(device, self.draw_row_stride);
+            rebind = true;
+        }
+        if rebind {
+            self.district_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pe-crowds.district.bg"),
+                layout: &self.district_bgl,
+                entries: &[
+                    bg_buf(0, &self.uniform),
+                    bg_buf(1, &self.district_buf),
+                    bg_buf(2, &self.draw_rows_buf),
+                ],
+            });
+            self.last_generation = u64::MAX;
+        }
     }
 }
 
@@ -474,6 +627,18 @@ impl RenderPluginInstance for CrowdsRenderInstance {
         };
 
         self.contact_shadows = state.config.lod.contact_shadows;
+        let max_member_id = state
+            .members
+            .len()
+            .saturating_sub(1)
+            .min(u32::MAX as usize) as u32;
+        self.ensure_figure_capacity(gpu.device, state.figure_count().max(max_member_id));
+        self.ensure_district_capacity(
+            gpu.device,
+            state.gpu_district.len().min(u32::MAX as usize) as u32,
+            state.gpu_draw_rows.len().min(u32::MAX as usize) as u32,
+        );
+
         let fig_count = state.figure_count().min(self.figure_cap);
         let logical = state.district.n;
         let ambient = state.district.ambient;
@@ -518,9 +683,10 @@ impl RenderPluginInstance for CrowdsRenderInstance {
             self.last_generation = state.gpu_generation;
         }
 
-        let flag_bits = u32::from(frame.reset || frame.camera_cut)
+        let flag_bits = u32::from(frame.reset || frame.camera_cut || self.levels_reset)
             | (u32::from(frame.offline) << 1)
             | (u32::from(frame.compact_profile) << 2);
+        self.levels_reset = false;
         let u = CrowdUniform {
             clock: [
                 frame.time_seconds,
@@ -534,7 +700,12 @@ impl RenderPluginInstance for CrowdsRenderInstance {
                 state.config.lod.hysteresis,
                 0.0,
             ],
-            flags: [flag_bits, frame.gpu_frame, self.figure_cap, self.draw_row_stride],
+            flags: [
+                flag_bits,
+                frame.gpu_frame,
+                self.figure_cap,
+                draw_rows.max(1),
+            ],
             counts: [fig_count, logical, ambient, draw_rows],
         };
         gpu.queue
@@ -604,7 +775,7 @@ impl RenderPluginInstance for CrowdsRenderInstance {
                     pass.set_pipeline(&self.district_pipe);
                     pass.set_bind_group(0, ctx.frame_bind_group, &[]);
                     pass.set_bind_group(1, &self.district_bg, &[]);
-                    let instances = self.draw_row_stride * DRAW_LAYERS as u32;
+                    let instances = self.draw_rows_count * DRAW_LAYERS as u32;
                     pass.draw(0..DISTRICT_VERTICES, 0..instances);
                     self.passes_encoded += 1;
                 }

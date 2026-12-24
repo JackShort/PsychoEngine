@@ -9,28 +9,28 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use world::{Issue, Project, Result};
 
-// Default capacities matching legacy runtime contracts while allowing larger native budgets.
+// Default capacities matching legacy runtime contracts while allowing unconstrained native budgets.
 pub const DEFAULT_MAX_MEMBERS: usize = 256;
-pub const MAX_CONFIGURABLE_MEMBERS: usize = 4096;
+pub const MAX_CONFIGURABLE_MEMBERS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_GROUPS: usize = 16;
-pub const MAX_CONFIGURABLE_GROUPS: usize = 64;
+pub const MAX_CONFIGURABLE_GROUPS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_POINTS: usize = 32;
-pub const MAX_CONFIGURABLE_POINTS: usize = 128;
+pub const MAX_CONFIGURABLE_POINTS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_FIELDS: usize = 8;
-pub const MAX_CONFIGURABLE_FIELDS: usize = 32;
+pub const MAX_CONFIGURABLE_FIELDS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_NODES: usize = 256;
-pub const MAX_CONFIGURABLE_NODES: usize = 4096;
+pub const MAX_CONFIGURABLE_NODES: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_EDGES: usize = 2048;
-pub const MAX_CONFIGURABLE_EDGES: usize = 16_384;
+pub const MAX_CONFIGURABLE_EDGES: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_LOGICAL: usize = 5000;
-pub const MAX_CONFIGURABLE_LOGICAL: usize = 20_000;
+pub const MAX_CONFIGURABLE_LOGICAL: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_AMBIENT: usize = 10_000;
-pub const MAX_CONFIGURABLE_AMBIENT: usize = 40_000;
+pub const MAX_CONFIGURABLE_AMBIENT: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_STREAMS: usize = 8;
-pub const MAX_CONFIGURABLE_STREAMS: usize = 16;
+pub const MAX_CONFIGURABLE_STREAMS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_OBSTACLES: usize = 32;
-pub const MAX_CONFIGURABLE_OBSTACLES: usize = 256;
-pub const EVENT_RING_SIZE: usize = 96;
+pub const MAX_CONFIGURABLE_OBSTACLES: usize = world::budgets::SAFE_MAX_COUNT;
+pub const EVENT_RING_SIZE: usize = 1024;
 
 // Member status codes (100% parity with Psychoscript contract).
 pub const STATUS_IDLE: u32 = 0;
@@ -424,8 +424,8 @@ impl StreamConfig {
         if self.count == 0 || self.count as usize > max_logical {
             return Err(format!("{path}.count must be within 1..={max_logical}"));
         }
-        if self.columns == 0 || self.columns > 256 || self.columns > self.count {
-            return Err(format!("{path}.columns must be within 1..=min(256, count)"));
+        if self.columns == 0 || self.columns > self.count {
+            return Err(format!("{path}.columns must be within 1..=count"));
         }
         if !valid_vec3(self.origin, -100_000.0, 100_000.0) {
             return Err(format!("{path}.origin out of bounds"));
@@ -509,8 +509,10 @@ impl AudienceConfig {
                 "crowds.audience.count must be <= {max_ambient}"
             ));
         }
-        if !(1..=1000).contains(&self.columns) {
-            return Err("crowds.audience.columns must be within 1..=1000".into());
+        if self.columns == 0 || self.columns as usize > MAX_CONFIGURABLE_AMBIENT {
+            return Err(format!(
+                "crowds.audience.columns must be within 1..={MAX_CONFIGURABLE_AMBIENT}"
+            ));
         }
         if !valid_vec3(self.origin, -100_000.0, 100_000.0) {
             return Err("crowds.audience.origin out of bounds".into());
@@ -576,7 +578,7 @@ impl AvoidanceConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FlowFieldDefaults {
-    /// Global node expansions settled per tick across all pending flow fields (`1..=512`).
+    /// Global node expansions settled per tick across all pending flow fields (`>= 1`).
     #[serde(default = "default_expansions_per_tick")]
     pub expansions_per_tick: u32,
 }
@@ -591,8 +593,12 @@ impl Default for FlowFieldDefaults {
 
 impl FlowFieldDefaults {
     pub fn validate(&self) -> Result<()> {
-        if !(1..=512).contains(&self.expansions_per_tick) {
-            return Err("crowds.flowField.expansionsPerTick must be within 1..=512".into());
+        if self.expansions_per_tick == 0 || self.expansions_per_tick > world::budgets::SAFE_MAX_U32
+        {
+            return Err(format!(
+                "crowds.flowField.expansionsPerTick must be within 1..={}",
+                world::budgets::SAFE_MAX_U32
+            ));
         }
         Ok(())
     }
@@ -742,13 +748,80 @@ impl CrowdsBudgets {
 }
 
 impl CrowdsConfig {
+    /// Auto-grow default or smaller budgets when config explicitly declares more groups,
+    /// streams, logical travellers, or audience members.
+    pub fn auto_grow_budgets(&mut self) {
+        if self.budgets.max_groups >= 1
+            && let Some(max_g) = self.groups.iter().map(|g| g.group).max()
+            && max_g <= MAX_CONFIGURABLE_GROUPS as u32
+        {
+            self.budgets.max_groups = self.budgets.max_groups.max(max_g);
+        }
+        if self.budgets.max_streams >= 1
+            && let Some(max_s) = self.streams.iter().map(|s| s.stream).max()
+            && max_s <= MAX_CONFIGURABLE_STREAMS as u32
+        {
+            self.budgets.max_streams = self.budgets.max_streams.max(max_s);
+        }
+        if self.budgets.max_logical >= 1 {
+            let total_logical: u64 = self.streams.iter().map(|s| s.count as u64).sum();
+            if total_logical <= MAX_CONFIGURABLE_LOGICAL as u64 {
+                self.budgets.max_logical = self.budgets.max_logical.max(total_logical as u32);
+            }
+        }
+        if self.budgets.max_ambient >= 1
+            && let Some(aud) = &self.audience
+            && aud.count <= MAX_CONFIGURABLE_AMBIENT as u32
+        {
+            self.budgets.max_ambient = self.budgets.max_ambient.max(aud.count);
+        }
+    }
+
+    /// Auto-grow budgets to accommodate all declared config entries and project entities
+    /// (`crowds.Member` and `crowds.Obstacle`) up to `SAFE_MAX_COUNT`.
+    pub fn auto_grow_for_project(&mut self, project: &Project) {
+        self.auto_grow_budgets();
+        let mut member_count = 0u64;
+        let mut obstacle_count = 0u64;
+        let mut max_member_ref = 0u32;
+        let mut max_group = 0u32;
+        for entity in &project.scene.entities {
+            if let Some(raw) = read_entity_component_raw(entity, "Member") {
+                member_count += 1;
+                if let Ok(comp) = world::parse_json_value::<MemberComponent>(raw) {
+                    max_member_ref = max_member_ref
+                        .max(comp.id)
+                        .max(comp.slot)
+                        .max(comp.partner);
+                    max_group = max_group.max(comp.group);
+                }
+            }
+            if read_entity_component_raw(entity, "Obstacle").is_some() {
+                obstacle_count += 1;
+            }
+        }
+        if self.budgets.max_members >= 1 {
+            let need = member_count.max(u64::from(max_member_ref));
+            if need <= MAX_CONFIGURABLE_MEMBERS as u64 {
+                self.budgets.max_members = self.budgets.max_members.max(need as u32);
+            }
+        }
+        if self.budgets.max_groups >= 1 && max_group <= MAX_CONFIGURABLE_GROUPS as u32 {
+            self.budgets.max_groups = self.budgets.max_groups.max(max_group);
+        }
+        if self.budgets.max_obstacles >= 1 && obstacle_count <= MAX_CONFIGURABLE_OBSTACLES as u64 {
+            self.budgets.max_obstacles = self.budgets.max_obstacles.max(obstacle_count as u32);
+        }
+    }
+
     /// Parse `CrowdsConfig` from an arbitrary JSON value (`Null` -> defaults).
     pub fn from_value(value: &Value) -> Result<Self> {
         if value.is_null() {
             return Ok(Self::default());
         }
-        let cfg: Self = world::parse_json_value(value)
+        let mut cfg: Self = world::parse_json_value(value)
             .map_err(|e| format!("invalid crowds config: {e}"))?;
+        cfg.auto_grow_budgets();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -795,7 +868,7 @@ impl CrowdsConfig {
         }
 
         let mut seen_streams = BTreeSet::new();
-        let mut total_logical = 0usize;
+        let mut total_logical = 0u64;
         for (i, s) in self.streams.iter().enumerate() {
             s.validate(
                 self.budgets.max_streams as usize,
@@ -808,9 +881,9 @@ impl CrowdsConfig {
                     s.stream
                 ));
             }
-            total_logical += s.count as usize;
+            total_logical = total_logical.saturating_add(u64::from(s.count));
         }
-        if total_logical > self.budgets.max_logical as usize {
+        if total_logical > u64::from(self.budgets.max_logical) {
             return Err(format!(
                 "crowds.streams total count {total_logical} exceeds budgets.maxLogical ({})",
                 self.budgets.max_logical
@@ -827,7 +900,7 @@ impl CrowdsConfig {
     /// Full project-level validation issues for `SimPlugin::validate_project` and `AuthorPlugin::validate_project`.
     pub fn validate_project_issues(project: &Project) -> Vec<Issue> {
         let mut issues = Vec::new();
-        let cfg = match Self::from_project(project) {
+        let mut cfg = match Self::from_project(project) {
             Ok(Some(c)) => c,
             Ok(None) => Self::default(),
             Err(msg) => {
@@ -839,6 +912,7 @@ impl CrowdsConfig {
                 Self::default()
             }
         };
+        cfg.auto_grow_for_project(project);
 
         let max_members = cfg.budgets.max_members as usize;
         let max_groups = cfg.budgets.max_groups as usize;
@@ -1032,17 +1106,17 @@ pub fn read_entity_component_raw<'a>(
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemberComponent {
     /// Stable 1-based member identity (`1..=maxMembers`).
-    #[pe(min = 1, max = 4096)]
+    #[pe(min = 1, max = 2147483647)]
     pub id: u32,
     /// Crowd group membership (`0` detached, `1..=maxGroups` active group).
-    #[pe(min = 0, max = 64)]
+    #[pe(min = 0, max = 2147483647)]
     pub group: u32,
     /// Monotonic reuse generation (`>= 1`).
     #[pe(min = 1, max = 4294967295)]
     #[serde(default = "default_one_u32")]
     pub generation: u32,
     /// Optional 1-based formation slot (`0` auto-assigns first free slot).
-    #[pe(min = 0, max = 4096)]
+    #[pe(min = 0, max = 2147483647)]
     pub slot: u32,
     /// Role identifier for role-aware custom slot assignment (`0..=65535`).
     #[pe(min = 0, max = 65535)]
@@ -1058,7 +1132,7 @@ pub struct MemberComponent {
     #[pe(min = 0, max = 2)]
     pub owner: u32,
     /// Optional reciprocal partner member ID excluded from neighbour checks (`0` none).
-    #[pe(min = 0, max = 4096)]
+    #[pe(min = 0, max = 2147483647)]
     pub partner: u32,
     /// Passive observer sampling period in ticks (`1..=16`).
     #[pe(min = 1, max = 16)]

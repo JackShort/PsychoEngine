@@ -1,23 +1,14 @@
 //! Use a bounded breadth-first frontier. Never enumerate all 2^N subsets.
 use super::*;
-use recipe::{Assembly, bit, multiple, names};
+use recipe::{Assembly, bit, names};
 use std::collections::VecDeque;
+
 pub struct Layout {
-    pub static_mask: u32,
-    pub loose: Vec<u32>,
-    pub slots: Vec<u32>,
+    pub static_mask: BitSet,
+    pub loose: Vec<BitSet>,
+    pub slots: Vec<BitSet>,
     pub complete: bool,
     pub summary: Value,
-}
-fn each(mut mask: u32) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(i)
-    })
 }
 
 pub fn layout(a: &Assembly, failed: &[Value]) -> Result<Layout> {
@@ -30,59 +21,73 @@ pub fn layout(a: &Assembly, failed: &[Value]) -> Result<Layout> {
             &format!("Duplicate or unknown join {name}"),
         )?;
     }
-    let mut adj = [0u32; N];
-    let mut bonds = [[0u32; N]; N];
+    let mut adj: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     for j in &a.joins {
         if blocked.contains(j.label.as_str()) {
             continue;
         }
-        for k in each(j.edge) {
-            let peer = j.edge ^ bit(k);
-            adj[k] |= peer;
-            bonds[k][peer.trailing_zeros() as usize] = j.key;
+        if let Some((u, v)) = j.edge.pair() {
+            adj[u].push((v, j.key));
+            adj[v].push((u, j.key));
         }
     }
-    let next = |m: u32| each(m).fold(0, |set, i| set | adj[i]) & !m;
-    let mut rest = multiple(n);
-    let mut static_mask = 0u32;
+    for neighbors in &mut adj {
+        neighbors.sort_by_key(|&(v, _)| v);
+    }
+
+    let mut visited = vec![false; n];
+    let mut static_mask = BitSet::new();
     let mut sets = vec![];
     let mut loose = vec![];
-    while rest != 0 {
-        let mut cur = bit(rest.trailing_zeros() as usize);
-        loop {
-            let delta = next(cur);
-            if delta == 0 {
-                break;
+    let mut queue = VecDeque::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.push_back(start);
+        let mut cur = BitSet::new();
+        while let Some(u) = queue.pop_front() {
+            cur.insert(u);
+            for &(v, _) in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
             }
-            cur |= delta;
         }
-        let supported = cur & a.pins != 0;
+        let supported = cur.intersects(&a.pins);
         if supported {
-            static_mask |= cur
+            static_mask.union_with(&cur);
         } else {
-            loose.push(cur)
+            loose.push(cur.clone());
         }
-        sets.push(
-            json!({"members":names(&a.parts,cur),"mask":cur,"attached":supported,
-               "pins":names(&a.parts,a.pins&cur)}),
-        );
-        rest &= !cur;
+        let cur_pins = a.pins.intersection(&cur);
+        sets.push(json!({
+            "members": names(&a.parts, &cur),
+            "mask": cur,
+            "attached": supported,
+            "pins": names(&a.parts, &cur_pins),
+        }));
     }
+
     // Seed the search with every anchor, in canonical stable part order.
     let mut paths = BTreeMap::new();
-    let mut distance = [N; N];
-    let mut parent = [N; N];
-    let mut queue: VecDeque<_> = each(a.pins).collect();
-    for i in each(a.pins) {
+    let mut distance = vec![usize::MAX; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut parent_bond = vec![0u32; n];
+    let mut bfs: VecDeque<usize> = a.pins.iter().collect();
+    for i in a.pins.iter() {
         distance[i] = 0;
-        parent[i] = i
+        parent[i] = i;
     }
-    while let Some(u) = queue.pop_front() {
-        for v in each(adj[u]) {
+    while let Some(u) = bfs.pop_front() {
+        for &(v, bond_key) in &adj[u] {
             if distance[v] > distance[u] + 1 {
                 distance[v] = distance[u] + 1;
                 parent[v] = u;
-                queue.push_back(v);
+                parent_bond[v] = bond_key;
+                bfs.push_back(v);
             }
         }
     }
@@ -90,30 +95,39 @@ pub fn layout(a: &Assembly, failed: &[Value]) -> Result<Layout> {
         let mut u = i;
         let mut via = vec![];
         let mut nodes = vec![p.name.as_str()];
-        while parent[u] != N && parent[u] != u {
-            via.push(bonds[u][parent[u]]);
+        while parent[u] != usize::MAX && parent[u] != u {
+            via.push(parent_bond[u]);
             u = parent[u];
             nodes.push(&a.parts[u].name);
         }
         paths.insert(
             &p.name,
-            json!({"attached":distance[i]<N,"parts":nodes,"bonds":via}),
+            json!({"attached": distance[i] < usize::MAX, "parts": nodes, "bonds": via}),
         );
     }
 
-    let mut pending: VecDeque<_> = (0..n).map(bit).collect();
-    let mut known: BTreeSet<_> = pending.iter().copied().collect();
-    let mut selected: BTreeSet<_> = loose.iter().copied().collect();
+    let mut pending: VecDeque<BitSet> = (0..n).map(bit).collect();
+    let mut known: BTreeSet<BitSet> = pending.iter().cloned().collect();
+    let mut selected: BTreeSet<BitSet> = loose.iter().cloned().collect();
     let mut complete = true;
     while let Some(m) = pending.pop_front() {
         if selected.len() >= a.limit && !selected.contains(&m) {
             complete = false;
             break;
         }
-        selected.insert(m);
-        for i in each(next(m)) {
-            let target = m | bit(i);
-            if known.insert(target) {
+        selected.insert(m.clone());
+        let mut frontier = BitSet::new();
+        for u in m.iter() {
+            for &(v, _) in &adj[u] {
+                if !m.has(v) {
+                    frontier.insert(v);
+                }
+            }
+        }
+        for i in frontier.iter() {
+            let mut target = m.clone();
+            target.insert(i);
+            if known.insert(target.clone()) {
                 pending.push_back(target);
             }
         }
@@ -122,8 +136,14 @@ pub fn layout(a: &Assembly, failed: &[Value]) -> Result<Layout> {
     if failed.is_empty() {
         require(fits, "Initial configuration exceeds the available owners")?
     }
-    let summary = json!({"components":sets,"paths":paths,"supported":static_mask,
-        "failed":failed,"initialCapacity":fits,"detached":loose.len()});
+    let summary = json!({
+        "components": sets,
+        "paths": paths,
+        "supported": static_mask,
+        "failed": failed,
+        "initialCapacity": fits,
+        "detached": loose.len(),
+    });
     Ok(Layout {
         static_mask,
         loose,

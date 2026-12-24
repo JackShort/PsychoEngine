@@ -1,14 +1,13 @@
 //! Cosmetic distant-clip continuation and motion capture without global mutable state.
 
 use crate::indexed::{SOLVER, Sheet};
-use crate::records::{ClipFrameData, ClipMotionData, Data, EntityClothRecords, VERTS};
+use crate::records::{ClipFrameData, ClipMotionData, Data, EntityClothRecords};
 use crate::schema::{EntityPose, PanelFabric, QualityRangeComponent, fnv1a_32, pack_vec4, vec_limit};
 use glam::Vec3;
 use serde_json::{Value, json};
 use world::Result;
 
-pub const MOTION_ROWS: usize = 98;
-pub type MotionLane = [[u32; 4]; MOTION_ROWS];
+pub type MotionLane = Vec<[u32; 4]>;
 
 pub fn enabled(qr: Option<&QualityRangeComponent>) -> bool {
     qr.is_some_and(|q| q.distant[1] > 0.0)
@@ -111,7 +110,7 @@ fn unpack(
     p: &Sheet,
     d: &mut Data,
     clip: Option<&ClipFrameData>,
-    velocities: &mut [[f32; 3]; VERTS],
+    velocities: &mut Vec<[f32; 3]>,
 ) -> std::result::Result<Option<(u32, u32)>, u32> {
     let Some(clip) = clip else {
         return Ok(None);
@@ -121,7 +120,7 @@ fn unpack(
     }
     let frame = d.frame;
     let b = &mut d.playback;
-    if b.enabled || clip.words.len() < 896 {
+    if b.enabled || p.n > 96 || clip.words.len() < 896 {
         return Err(13);
     }
     let w = &clip.words;
@@ -144,6 +143,7 @@ fn unpack(
     let vec = |i: usize| -> std::result::Result<[f32; 3], u32> {
         Ok([scalar(i)?, scalar(i + 1)?, scalar(i + 2)?])
     };
+    let n = p.n as usize;
     b.solver = w[1];
     b.topology = w[2];
     b.binding = w[3];
@@ -154,15 +154,26 @@ fn unpack(
     b.pressure = scalar(17)?;
     b.events = w[18];
     b.discontinuity = w[19] != 0;
-    b.opened = [w[20], w[21]];
-    for i in 0..VERTS {
-        b.pinned[i] = (w[22 + i / 32] >> (i % 32)) & 1;
-        if i >= p.n as usize {
-            if b.pinned[i] != 0 {
+    b.opened = vec![w[20], w[21]];
+    if b.pinned.len() < n {
+        b.pinned.resize(n, 0);
+    }
+    if b.current.len() < n {
+        b.current.resize(n, [0.0; 3]);
+    }
+    if b.previous.len() < n {
+        b.previous.resize(n, [0.0; 3]);
+    }
+    velocities.resize(n, [0.0; 3]);
+    for i in 0..96 {
+        let pin_bit = (w[22 + i / 32] >> (i % 32)) & 1;
+        if i >= n {
+            if pin_bit != 0 {
                 return Err(13);
             }
             continue;
         }
+        b.pinned[i] = pin_bit;
         let offset = 32 + i * 9;
         b.current[i] = vec(offset)?;
         b.previous[i] = vec(offset + 3)?;
@@ -182,7 +193,7 @@ fn compatible(
     gravity: Vec3,
     clip_frame: Option<&ClipFrameData>,
     clip_motion: Option<&ClipMotionData>,
-    velocities: &mut [[f32; 3]; VERTS],
+    velocities: &mut Vec<[f32; 3]>,
 ) -> std::result::Result<u32, u32> {
     let proof = unpack(p, d, clip_frame, velocities)?;
     let b = &d.playback;
@@ -198,16 +209,20 @@ fn compatible(
     if b.discontinuity || p.restart || !p.active {
         return Err(4);
     }
-    let mut opened = 0u64;
+    let words_needed = (p.seams as usize).div_ceil(32).max(2).max(b.opened.len());
+    let mut opened = vec![0u32; words_needed];
     for (k, w) in p.weld[..p.seams as usize].iter().enumerate() {
         if w.cause != 0 {
-            opened |= 1 << k;
+            opened[k / 32] |= 1u32 << (k % 32);
         }
         if w.at == tick || d.stitches.load[k] > 0.0 {
             return Err(5);
         }
     }
-    if p.events != b.events || [opened as u32, (opened >> 32) as u32] != b.opened {
+    let opened_match = (0..words_needed).all(|wi| {
+        opened[wi] == b.opened.get(wi).copied().unwrap_or(0)
+    });
+    if p.events != b.events || !opened_match {
         return Err(5);
     }
     if pose.translation + c.offset != p.origin
@@ -248,8 +263,10 @@ fn compatible(
     let (from, to) = if let Some(pair) = proof {
         pair
     } else if let Some(cm) = clip_motion {
-        let n = cm.velocity.len().min(VERTS);
-        velocities[..n].copy_from_slice(&cm.velocity[..n]);
+        let n = p.n as usize;
+        velocities.resize(n, [0.0; 3]);
+        let copy_n = cm.velocity.len().min(n);
+        velocities[..copy_n].copy_from_slice(&cm.velocity[..copy_n]);
         (cm.before, cm.after)
     } else {
         return Err(7);
@@ -294,7 +311,7 @@ fn compatible(
 
 pub struct GuardedMotion {
     pub fingerprint: u32,
-    pub velocities: [[f32; 3]; VERTS],
+    pub velocities: Vec<[f32; 3]>,
 }
 
 pub fn prepare(
@@ -308,7 +325,7 @@ pub fn prepare(
 ) -> Result<GuardedMotion> {
     let mut guarded = GuardedMotion {
         fingerprint: 0,
-        velocities: [[0.0; 3]; VERTS],
+        velocities: vec![[0.0; 3]; p.n as usize],
     };
     if d.level == 0 {
         return Ok(guarded);
@@ -383,7 +400,7 @@ impl Samples {
             return;
         }
         if d.playback.enabled {
-            for (i, &value) in guarded.velocities[..p.n as usize].iter().enumerate() {
+            for (i, &value) in guarded.velocities.iter().take(p.n as usize).enumerate() {
                 p.v[i] = Vec3::from_array(value);
             }
             p.restart = false;
@@ -391,16 +408,17 @@ impl Samples {
         if !d.capture {
             return;
         }
-        let mut lane = [[0u32; 4]; MOTION_ROWS];
-        lane[0] = [p.tick, fnv1a_32(&p.owner), p.topology, p.binding];
-        lane[1] = [
+        let n = p.n as usize;
+        let mut lane = Vec::with_capacity(2 + n);
+        lane.push([p.tick, fnv1a_32(&p.owner), p.topology, p.binding]);
+        lane.push([
             guarded.fingerprint,
             digest(p, guarded.fingerprint),
             p.n,
             SOLVER,
-        ];
-        for i in 0..p.n as usize {
-            lane[2 + i] = pack_vec4(p.v[i], 0.0).map(f32::to_bits);
+        ]);
+        for i in 0..n {
+            lane.push(pack_vec4(p.v[i], 0.0).map(f32::to_bits));
         }
         self.frames.push(lane);
     }

@@ -5,8 +5,8 @@
 //! Horizontal coordinates use XZ and Y points up.
 
 use crate::schema::{
-    DryDeck, HYDRO_GPU_WORDS, HarmonicWave, MAX_DRY, MAX_TILES, MAX_WAKES, MAX_WAVES, WaterBody,
-    WaterKind, WaterShape, valid_altitude,
+    DryDeck, HYDRO_GPU_WORDS, HarmonicWave, MAX_WAKES, WaterBody, WaterKind, WaterShape,
+    valid_altitude,
 };
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles, vec2, vec3};
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,14 @@ use std::f32::consts::TAU;
 use world::{Physics, Result, Terrain, Water};
 
 pub const PATCH_OFFSET: usize = 4;
-pub const WAVE_OFFSET: usize = PATCH_OFFSET + MAX_TILES * 5;
-pub const DRY_OFFSET: usize = WAVE_OFFSET + MAX_WAVES * 2;
-pub const WAKE_OFFSET: usize = DRY_OFFSET + MAX_DRY * 3;
-const _: () = assert!(WAKE_OFFSET + MAX_WAKES * 2 == HYDRO_GPU_WORDS);
+const LEGACY_MAX_TILES: usize = 24;
+const LEGACY_MAX_WAVES: usize = 32;
+const LEGACY_MAX_DRY: usize = 12;
+const LEGACY_MAX_WAKES: usize = 16;
+pub const WAVE_OFFSET: usize = PATCH_OFFSET + LEGACY_MAX_TILES * 5;
+pub const DRY_OFFSET: usize = WAVE_OFFSET + LEGACY_MAX_WAVES * 2;
+pub const WAKE_OFFSET: usize = DRY_OFFSET + LEGACY_MAX_DRY * 3;
+const _: () = assert!(WAKE_OFFSET + LEGACY_MAX_WAKES * 2 == HYDRO_GPU_WORDS);
 
 pub fn validate_point(point: [f32; 3]) -> Result<()> {
     if point.into_iter().all(valid_altitude) {
@@ -106,11 +110,13 @@ pub struct Patch {
 }
 
 impl Patch {
-    /// The last word of the GPU record: body, flat ends, and what the shoreline
-    /// foam lacks from full in steps of 1/255.
+    /// The last word of the GPU record: body (low 5 bits in 0..5, high 9 bits in 15..24),
+    /// flat ends (bits 5..7), and what the shoreline foam lacks from full in steps of 1/255 (bits 7..15).
     fn tag(&self) -> f32 {
         let lacking = ((1.0 - self.shore_foam) * 255.0).round() as usize;
-        (self.body | usize::from(self.ends) << 5 | lacking << 7) as f32
+        let body_lo = self.body & 31;
+        let body_hi = (self.body >> 5) & 0x1ff;
+        (body_lo | (usize::from(self.ends) << 5) | (lacking << 7) | (body_hi << 15)) as f32
     }
 
     fn segment(mut self, a: Vec2, b: Vec2, h: f32, rise: f32, width: f32) -> Self {
@@ -771,27 +777,57 @@ impl CompiledHydrology {
         }
     }
 
-    /// Pack the 4 KiB (`256 × vec4f`) GPU hydrology record buffer.
+    /// Pack the dynamically sized GPU hydrology record buffer (`Vec<[f32; 4]>`).
+    ///
+    /// Uses the compact 256-word (4 KiB) legacy offset table `[4, 124, 188, 224]` whenever
+    /// counts fit within the legacy slot counts, and dynamically computes tight offsets
+    /// (stored in word 2) whenever any section exceeds legacy counts.
     pub fn pack_gpu(
         &self,
         terrain: &Terrain,
         seconds: f32,
         eye: [f32; 3],
-    ) -> [[f32; 4]; HYDRO_GPU_WORDS] {
-        let mut output = [[0.0; 4]; HYDRO_GPU_WORDS];
+    ) -> Vec<[f32; 4]> {
         if !self.configured {
-            return output;
+            return vec![[0.0; 4]; HYDRO_GPU_WORDS];
         }
+        let fits_legacy = self.patches.len() <= LEGACY_MAX_TILES
+            && self.waves.len() <= LEGACY_MAX_WAVES
+            && self.dry.len() <= LEGACY_MAX_DRY
+            && self.wakes.len() <= LEGACY_MAX_WAKES;
+        let (patch_off, wave_off, dry_off, wake_off, total_words) = if fits_legacy {
+            (
+                PATCH_OFFSET,
+                WAVE_OFFSET,
+                DRY_OFFSET,
+                WAKE_OFFSET,
+                HYDRO_GPU_WORDS,
+            )
+        } else {
+            let patch_off = PATCH_OFFSET;
+            let wave_off = patch_off + self.patches.len() * 5;
+            let dry_off = wave_off + self.waves.len() * 2;
+            let wake_off = dry_off + self.dry.len() * 3;
+            let total_words = (wake_off + self.wakes.len() * 2).max(HYDRO_GPU_WORDS);
+            (patch_off, wave_off, dry_off, wake_off, total_words)
+        };
+        let mut output = vec![[0.0; 4]; total_words];
         let depth = self.sample(terrain, eye, seconds).map_or(0.0, |v| v.depth);
         output[0] = [
-            self.patches.len().min(MAX_TILES) as f32,
-            self.waves.len().min(MAX_WAVES) as f32,
-            self.dry.len().min(MAX_DRY) as f32,
-            self.wakes.len().min(MAX_WAKES) as f32,
+            self.patches.len() as f32,
+            self.waves.len() as f32,
+            self.dry.len() as f32,
+            self.wakes.len() as f32,
         ];
         output[1] = [1.0, depth, 0.0, 0.0];
-        for (i, t) in self.patches.iter().take(MAX_TILES).enumerate() {
-            let k = PATCH_OFFSET + i * 5;
+        output[2] = [
+            patch_off as f32,
+            wave_off as f32,
+            dry_off as f32,
+            wake_off as f32,
+        ];
+        for (i, t) in self.patches.iter().enumerate() {
+            let k = patch_off + i * 5;
             output[k] = [
                 t.kind as u8 as f32,
                 t.first as f32,
@@ -803,18 +839,18 @@ impl CompiledHydrology {
             output[k + 3] = t.velocity.extend(t.amplitude).to_array();
             output[k + 4] = [t.lo.x, t.lo.y, t.hi.x, t.hi.y];
         }
-        for (i, w) in self.waves.iter().take(MAX_WAVES).enumerate() {
-            output[WAVE_OFFSET + i * 2] = [w.k.x, w.k.y, w.amplitude, w.omega];
-            output[WAVE_OFFSET + i * 2 + 1] = [w.phase, 0.0, 0.0, 0.0];
+        for (i, w) in self.waves.iter().enumerate() {
+            output[wave_off + i * 2] = [w.k.x, w.k.y, w.amplitude, w.omega];
+            output[wave_off + i * 2 + 1] = [w.phase, 0.0, 0.0, 0.0];
         }
-        for (i, d) in self.dry.iter().take(MAX_DRY).enumerate() {
-            output[DRY_OFFSET + i * 3] = d.center.extend(0.0).to_array();
-            output[DRY_OFFSET + i * 3 + 1] = d.half.extend(0.0).to_array();
-            output[DRY_OFFSET + i * 3 + 2] = d.inverse.to_array();
+        for (i, d) in self.dry.iter().enumerate() {
+            output[dry_off + i * 3] = d.center.extend(0.0).to_array();
+            output[dry_off + i * 3 + 1] = d.half.extend(0.0).to_array();
+            output[dry_off + i * 3 + 2] = d.inverse.to_array();
         }
-        for (i, w) in self.wakes.iter().take(MAX_WAKES).enumerate() {
-            output[WAKE_OFFSET + i * 2] = [w.center.x, w.center.y, w.dir.x, w.dir.y];
-            output[WAKE_OFFSET + i * 2 + 1] = [w.radius, w.length, w.strength, w.body as f32];
+        for (i, w) in self.wakes.iter().enumerate() {
+            output[wake_off + i * 2] = [w.center.x, w.center.y, w.dir.x, w.dir.y];
+            output[wake_off + i * 2 + 1] = [w.radius, w.length, w.strength, w.body as f32];
         }
         output
     }

@@ -5,7 +5,7 @@ use crate::contact::{Road, Wheel};
 use crate::ground::{GroundView, StepReport};
 use crate::math::{Motion, Q, StepFrame, angle, approach, sin_cos, sqrt_f32};
 use crate::power;
-use crate::schema::{N, VehicleEntry};
+use crate::schema::VehicleEntry;
 use glam::Vec3;
 
 #[inline(always)]
@@ -24,15 +24,18 @@ pub struct ArcadeWrench {
 #[allow(clippy::too_many_arguments)]
 fn drive(
     car: &Motion,
-    ws: &mut [Wheel; N],
+    ws: &mut [Wheel],
     roads: &[Road],
     entry: &mut VehicleEntry,
     ground: &GroundView,
-    roles: &[[f32; 4]; N],
+    roles: &[Q],
     frame: &StepFrame,
     out: &mut StepReport,
 ) -> ArcadeWrench {
-    let count = (entry.vehicle.count as usize).min(N);
+    let count = (entry.vehicle.count as usize).min(ws.len());
+    if count == 0 {
+        return ArcadeWrench::default();
+    }
     let dt = frame.dt;
     let [_, _, brake, park] = entry.vehicle.controls;
     let mut shaft = 0.0f32;
@@ -180,15 +183,18 @@ fn patch(car: &Motion, road: &Motion, w: &mut Wheel, dt: f32) -> Vec3 {
 #[allow(clippy::too_many_arguments)]
 pub fn solve(
     car: &mut Motion,
-    ws: &mut [Wheel; N],
+    ws: &mut [Wheel],
     roads: &mut [Road],
     entry: &mut VehicleEntry,
     ground: &GroundView,
-    roles: &[[f32; 4]; N],
+    roles: &[Q],
     frame: &StepFrame,
     out: &mut StepReport,
 ) -> ArcadeWrench {
-    let count = (entry.vehicle.count as usize).min(N);
+    let count = (entry.vehicle.count as usize).min(ws.len());
+    if count == 0 {
+        return ArcadeWrench::default();
+    }
     let dt = frame.dt;
     let arcade = drive(car, ws, roads, entry, ground, roles, frame, out);
 

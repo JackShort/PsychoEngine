@@ -3,9 +3,9 @@
 //! volume moments and never manufacture a hull across a gap or a doorway.
 use super::*;
 
-pub const MAX_PARTS: usize = 16;
-pub const MAX_VERTICES: usize = 256;
-pub const MAX_TRIANGLES: usize = 496;
+pub const MAX_PARTS: usize = 256;
+pub const MAX_VERTICES: usize = 16_384;
+pub const MAX_TRIANGLES: usize = 32_768;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

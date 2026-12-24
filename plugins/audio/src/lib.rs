@@ -43,9 +43,9 @@ mod tests;
 
 /// Canonical 48 kHz audio sample rate shared with `world::audio::RATE`.
 pub const RATE: usize = world::audio::RATE as usize;
-pub const MAX_FRAMES: usize = RATE * 60;
-pub const MAX_LIVE: usize = RATE * 160;
-pub const MAX_WORK: u64 = 96_000_000;
+pub const MAX_FRAMES: usize = RATE * 3600;
+pub const MAX_LIVE: usize = RATE * 7200;
+pub const MAX_WORK: u64 = 10_000_000_000;
 
 /// Embedded version 1 DSP library JSON (`reed`, `glass`, `air`, `echo`, `bloom`, `tremolo`).
 pub const DSP_LIBRARY_JSON: &str = include_str!("../dsp.json");

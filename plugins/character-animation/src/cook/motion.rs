@@ -1,9 +1,11 @@
 //! Compact motion tables into paged `Library` + `MotionPage` (+ optional `ContactIndex`) records.
 use super::*;
+use crate::matcher::{sample_stride, vel_block_offset};
+use crate::schema::{MAX_LIBRARY_PAGES, MAX_LIBRARY_POINTS, MAX_RIG_CHAINS};
 
 type V = [f64; 4];
-type Sample = [V; 16];
-const CAP: usize = 128;
+type Sample = Vec<V>;
+const CAP: usize = MAX_LIBRARY_PAGES;
 
 pub const INPUTS: [&str; 7] = [
     "samples", "samples2", "samples3", "samples4", "samples5", "samples6", "samples7",
@@ -14,9 +16,16 @@ pub fn schema() -> Value {
         "source": "features, contacts, clips, fallback, required?, contactBounds?, rows? or asset plus digest. Features are fitted landmark names. Contacts set mask order. Required action IDs report gaps.",
         "clip": "{name,style?,action?,mirror?,distance?:[[time,metres]],contacts?:{node:[[start,end]]}}. mirror tags already reflected rows.",
         "samples": "Inline rows keyed by clip, or files.samples:{asset,digest,rows} from models.inspect table motion. One digest across all clips. To feed large sets, use samples, samples2 through samples7 containing disjoint clips. Each can be a saved motion source with inline rows. Each row has seconds, path [x,z,yaw], points {node:[x,y,z]}, contacts and looping. Include the final endpoint.",
-        "limits": {"features": 8, "contacts": 12, "clips": 128, "pages": 128, "samplesPerPage": 16, "externalBytes": MAX_SAMPLES},
+        "limits": {
+            "features": MAX_LIBRARY_POINTS,
+            "contacts": MAX_RIG_CHAINS,
+            "clips": CAP,
+            "pages": CAP,
+            "samplesPerPage": 16,
+            "externalBytes": MAX_SAMPLES
+        },
         "units": "Metres, radians, seconds, uniform sampling up to 120 Hz. Positive Z forward. Trajectory horizons 0.2, 0.4 and 0.7 seconds.",
-        "compile": "entities starts with Library then MotionPage records. Set contactBounds:true for a 512-byte ContactIndex alongside Library to rank pages by unavoidable support changes during clip switches. Sorted clip numbers start at 1. Fallback must be included.",
+        "compile": "entities starts with Library then MotionPage records. Set contactBounds:true for a ContactIndex alongside Library to rank pages by unavoidable support changes during clip switches. Sorted clip numbers start at 1. Fallback must be included.",
         "probe": "velocity [x,z] m/s, facing [x,z], optional style, action, mandatory contact mask, pages 1..4. Optionally supply distance (metres), segment (1-based), slope [x,z] or path [[x,z],[x,z],[x,z]] at 0.2, 0.4 and 0.7 seconds. Calls the match method."
     })
 }
@@ -73,7 +82,7 @@ pub fn preset() -> Value {
 struct Point {
     time: f64,
     path: [f64; 3],
-    landmarks: [[f64; 3]; 8],
+    landmarks: Vec<[f64; 3]>,
     mask: usize,
 }
 
@@ -92,10 +101,10 @@ fn descriptor<'a>(v: &'a Value, nodes: &[&str]) -> R<Descriptor<'a>> {
     let mut curve = Vec::new();
     if let Some(a) = v.get("distance") {
         let mut previous = -1.0;
-        for (i, q) in array(a, "distance", 2, 256)?.iter().enumerate() {
+        for (i, q) in array(a, "distance", 2, 4096)?.iter().enumerate() {
             let key = vecn::<2>(q, "distance point", -10_000.0, 10_000.0)?;
             need(
-                key[0] > previous && (i != 0 || key[0] == 0.0) && key[0] <= 512.0,
+                key[0] > previous && (i != 0 || key[0] == 0.0) && key[0] <= 86_400.0,
                 "distance",
                 "times must begin at zero and increase",
             )?;
@@ -111,8 +120,8 @@ fn descriptor<'a>(v: &'a Value, nodes: &[&str]) -> R<Descriptor<'a>> {
                 .position(|x| *x == key)
                 .ok_or("clip.contacts: unknown landmark")?;
             let mut windows = Vec::new();
-            for span in array(overrides, "clip.contacts", 0, 64)? {
-                let pair = vecn::<2>(span, "contact span", 0.0, 512.0)?;
+            for span in array(overrides, "clip.contacts", 0, 1024)? {
+                let pair = vecn::<2>(span, "contact span", 0.0, 86_400.0)?;
                 need(pair[1] >= pair[0], "clip.contacts", "reversed contact span")?;
                 windows.push(pair);
             }
@@ -144,12 +153,12 @@ struct Cycle {
 
 impl Cycle {
     fn read(data: &Value, desc: &Descriptor<'_>, features: &[&str], contacts: &[&str]) -> R<Self> {
-        let rows = array(data, desc.name, 2, 2049)?;
+        let rows = array(data, desc.name, 2, 65_537)?;
         let looping = rows[0]["looping"]
             .as_bool()
             .ok_or("rows.looping: expected a boolean")?;
         let n = rows.len() - 1;
-        let duration = num(&rows[n]["seconds"], "duration", 0.04, 512.0)?;
+        let duration = num(&rows[n]["seconds"], "duration", 0.04, 86_400.0)?;
         let step = duration / n as f64;
         need(
             (0.01..=120.00001).contains(&(1.0 / step)),
@@ -184,12 +193,12 @@ impl Cycle {
             }
             if let Some(f) = row.get("frame") {
                 need(
-                    uint(f, "frame", 0, 2048)? == i,
+                    uint(f, "frame", 0, 65_536)? == i,
                     &path,
                     "missing or duplicate frame",
                 )?;
             }
-            let time = num(&row["seconds"], &path, 0.0, 512.0)?;
+            let time = num(&row["seconds"], &path, 0.0, 86_400.0)?;
             need(
                 time > previous
                     && (time - i as f64 * step).abs() <= 0.0001
@@ -199,26 +208,31 @@ impl Cycle {
             )?;
             previous = time;
             let map = obj(&row["points"], "row.points")?;
-            let mut landmarks = [[0.0; 3]; 8];
+            let mut landmarks = vec![[0.0; 3]; features.len()];
             for (j, node) in features.iter().enumerate() {
                 let vec = map
                     .get(*node)
                     .ok_or_else(|| format!("{path}: missing feature {node}"))?;
                 landmarks[j] = vecn(vec, node, -10_000.0, 10_000.0)?;
             }
-            let planted = array(&row["contacts"], "row.contacts", 0, 64)?;
-            let mut mask = 0;
+            let planted = array(&row["contacts"], "row.contacts", 0, MAX_RIG_CHAINS)?;
+            let mut mask = 0usize;
             for contact in planted {
                 let k = name(contact, "row.contacts")?;
-                if let Some(j) = contacts.iter().position(|node| *node == k) {
-                    mask |= 1 << j;
+                if let Some(j) = contacts.iter().position(|node| *node == k)
+                    && j < 24
+                {
+                    mask |= 1usize << j;
                 }
             }
             for (&j, ranges) in &desc.contacts {
+                if j >= 24 {
+                    continue;
+                }
                 if ranges.iter().any(|[a, b]| *a <= time && time <= *b) {
-                    mask |= 1 << j;
+                    mask |= 1usize << j;
                 } else {
-                    mask &= !(1 << j);
+                    mask &= !(1usize << j);
                 }
             }
             points.push(Point {
@@ -297,7 +311,9 @@ impl Cycle {
                 sign = delta;
             }
             previous = metric;
-            let mut sample = [ZERO; 16];
+            let stride = sample_stride(feature_count);
+            let vel_row_base = 4 + vel_block_offset(feature_count);
+            let mut sample = vec![ZERO; stride];
             sample[0] = [r.time, self.duration, r.mask as f64, metric];
             sample[1] = [
                 velocity[0] / self.step,
@@ -322,8 +338,8 @@ impl Cycle {
                 let next = self.points[b].landmarks[k];
                 let [x, y, z] = r.landmarks[k];
                 sample[k + 4] = [x, y, z, (next[1] - prior[1]) / dt];
-                sample[12 + k / 2][(k % 2) * 2] = (next[0] - prior[0]) / dt;
-                sample[12 + k / 2][(k % 2) * 2 + 1] = (next[2] - prior[2]) / dt;
+                sample[vel_row_base + k / 2][(k % 2) * 2] = (next[0] - prior[0]) / dt;
+                sample[vel_row_base + k / 2][(k % 2) * 2 + 1] = (next[2] - prior[2]) / dt;
             }
             need(
                 sample.iter().flatten().all(|x| x.abs() <= 10_000.0),
@@ -349,9 +365,14 @@ fn case(mut items: Vec<Value>, label: &str, args: &Value, contacts: usize) -> R<
         count(args, "style", 0, 0, 10_000)?,
         count(args, "action", 0, 0, 10_000)?,
     );
-    let mask = count(args, "mandatory", 0, 0, (1 << contacts) - 1)?;
+    let max_mask = if contacts >= 24 {
+        (1usize << 24) - 1
+    } else {
+        (1usize << contacts) - 1
+    };
+    let mask = count(args, "mandatory", 0, 0, max_mask)?;
     let pages = count(args, "pages", 2, 1, 4)?;
-    let segment = count(args, "segment", 0, 0, 2048)?;
+    let segment = count(args, "segment", 0, 0, 65_536)?;
     let distance = scalar(args, "distance", 0.0, -10_000.0, 10_000.0)?;
     let [gx, gz] = vec_or(args, "slope", [0.0; 2], -100.0, 100.0)?;
     let mut path = [[0.2 * x, 0.2 * z], [0.4 * x, 0.4 * z], [0.7 * x, 0.7 * z]];
@@ -401,8 +422,11 @@ pub fn cook(
         "motion",
         "id version kind features contacts clips fallback required rows asset digest contactBounds",
     )?;
-    let features = unique(array(&v["features"], "features", 1, 8)?, "features")?;
-    let contacts = unique(rows(v, "contacts", 12)?, "contacts")?;
+    let features = unique(
+        array(&v["features"], "features", 1, MAX_LIBRARY_POINTS)?,
+        "features",
+    )?;
+    let contacts = unique(rows(v, "contacts", MAX_RIG_CHAINS)?, "contacts")?;
     let bounded = flag(v, "contactBounds")?;
     let mut clips = BTreeMap::new();
     let mut actions = BTreeSet::new();
@@ -416,7 +440,7 @@ pub fn cook(
         )?;
     }
     let mut missing = BTreeSet::new();
-    for a in rows(v, "required", 128)? {
+    for a in rows(v, "required", CAP)? {
         let action = uint(a, "required", 1, 10_000)?;
         if !actions.contains(&action) {
             missing.insert(action);
@@ -474,7 +498,7 @@ pub fn cook(
             need(
                 bytes <= MAX_SAMPLES,
                 "samples",
-                "combined input exceeds 2 MiB",
+                "combined input exceeds sample byte limit",
             )?;
             let mut part = read(data, input, MAX_SAMPLES)?;
             if part.get("kind").is_some() {
@@ -522,12 +546,13 @@ pub fn cook(
         "rows",
         "clip set mismatch",
     )?;
-    let mut tags = vec![ZERO; CAP];
-    let mut common = vec![0usize; CAP];
-    let mut format = tags.clone();
-    let mut centroid = tags.clone();
-    let mut span = tags.clone();
-    let mut page_names = vec![Value::Null; CAP];
+    let stride = sample_stride(features.len());
+    let mut tags = Vec::new();
+    let mut common = Vec::new();
+    let mut format = Vec::new();
+    let mut centroid = Vec::new();
+    let mut span = Vec::new();
+    let mut page_names = Vec::new();
     let mut items = vec![Value::Null];
     let mut analysis = Obj::new();
     let mut count = 0;
@@ -538,7 +563,7 @@ pub fn cook(
         need(
             count + n.div_ceil(16) <= CAP,
             "clips",
-            "library exceeds 128 pages, split by style",
+            &format!("library exceeds {CAP} pages, split by style"),
         )?;
         let (samples, sections) = cycle.samples(meta, features.len())?;
         total += samples.len();
@@ -559,48 +584,59 @@ pub fn cook(
                 mask |= 8192;
             }
             let (mut low, mut high) = (f64::MAX, f64::MIN);
-            common[count] = 4095;
+            let mut page_common = chunk
+                .first()
+                .map_or(0usize, |s| s[0][2] as usize);
+            let mut page_centroid = ZERO;
             for sample in chunk {
-                common[count] &= sample[0][2] as usize;
+                page_common &= sample[0][2] as usize;
                 mask |= sample[0][2] as usize;
                 low = low.min(sample[0][3]);
                 high = high.max(sample[0][3]);
-                for (x, y) in centroid[count].iter_mut().zip(sample[1]) {
+                for (x, y) in page_centroid.iter_mut().zip(sample[1]) {
                     *x += y;
                 }
             }
-            for x in &mut centroid[count] {
+            for x in &mut page_centroid {
                 *x /= chunk.len() as f64;
             }
-            tags[count] = [
+            common.push(page_common);
+            centroid.push(page_centroid);
+            tags.push([
                 (clip + 1) as f64,
                 meta.style as f64,
                 meta.action as f64,
                 mask as f64,
-            ];
-            span[count] = [low, high, chunk[0][3][2], chunk.last().unwrap()[3][2]];
-            format[count] = [
+            ]);
+            span.push([low, high, chunk[0][3][2], chunk.last().unwrap()[3][2]]);
+            format.push([
                 chunk.len() as f64,
                 (part * 16) as f64,
                 (1.0 / cycle.step).min(120.0),
                 n as f64,
-            ];
+            ]);
             if compile || probe.is_some() {
-                let mut data = chunk.iter().flatten().copied().collect::<Vec<_>>();
-                data.resize(256, ZERO);
-                page_names[count] = json!(id);
+                let mut data = chunk
+                    .iter()
+                    .flat_map(|s| s.iter().copied())
+                    .collect::<Vec<_>>();
+                data.resize(16 * stride, ZERO);
+                page_names.push(json!(id));
                 items.push(json!({"id": id, "components": {"MotionPage": {"samples": data}}}));
+            } else {
+                page_names.push(Value::Null);
             }
             count += 1;
         }
     }
+    let page_bytes = 16 * stride * 16;
+    let contact_index_bytes = if bounded { 4 * count } else { 0 };
     report["analysis"] = Value::Object(analysis);
     report["pages"] = json!(count);
     report["samples"] = json!(total);
-    report["componentBytes"] =
-        json!(4096 * count + 4 * (17 * 128 + 7) + if bounded { 512 } else { 0 });
+    report["componentBytes"] = json!(page_bytes * count + 4 * (17 * count + 7) + contact_index_bytes);
     if bounded {
-        report["contactIndexBytes"] = json!(512);
+        report["contactIndexBytes"] = json!(contact_index_bytes);
     }
     let mut products = vec![];
     if compile || probe.is_some() {

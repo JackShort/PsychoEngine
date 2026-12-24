@@ -8,7 +8,7 @@ use crate::field::{
     Reading, Vec3, at, bank, box_distance, flow, hash, id, id_at, key, local, scale, sub, weight,
     xyz,
 };
-use crate::schema::{CAP, CLOUD, EVENT, REGION, SURFACE, U24, UNSUPPORTED_FIELD_V1_BITS};
+use crate::schema::{CLOUD, EVENT, REGION, SURFACE, U24, UNSUPPORTED_FIELD_V1_BITS};
 use crate::sim::AtmosphereState;
 use serde_json::{Map, Value, json};
 
@@ -185,7 +185,7 @@ impl AtmosphereState {
             "work": self.work,
             "hostCalls": self.calls,
             "climateBytes": 48 * active_u + 32 * self.cells(),
-            "stormBytes": 4096 * active_u,
+            "stormBytes": if self.active { (self.p.len() * 16) as u32 } else { 0 },
             "travelBytes": self.travel_len * 16,
             "lightBytes": self.light_count * 64,
             "rebuilds": self.rebuilds,
@@ -220,7 +220,7 @@ impl AtmosphereState {
         let i = if k == 0 {
             arg_u32(args, "cursor", 0) as usize
         } else {
-            self.find(g, k).unwrap_or(CAP + 1)
+            self.find(g, k).unwrap_or(usize::MAX)
         };
         let found = i < self.n[g] as usize;
         let mut empty = [[0.0; 4]; 13];
@@ -230,7 +230,7 @@ impl AtmosphereState {
             empty[2][3] = 1.0;
         }
         let r = if found {
-            &self.p[at(g, i)..]
+            &self.p[at(&self.p, g, i)..]
         } else {
             &empty[..]
         };
@@ -278,7 +278,7 @@ impl AtmosphereState {
         let end = arg_u32(args, "to", U24);
         let cursor = arg_u32(args, "cursor", 0) as usize;
         let matches = |&j: &usize| {
-            let t = self.p[at(EVENT, j) + 1][0] as u32;
+            let t = self.p[at(&self.p, EVENT, j) + 1][0] as u32;
             t >= start && t <= end
         };
         let mut all = (cursor..self.n[EVENT] as usize).filter(matches);
@@ -286,7 +286,7 @@ impl AtmosphereState {
         let more = all.next().is_some();
         let empty = [[0.0; 4]; 5];
         let r = if let Some(i) = found {
-            &self.p[at(EVENT, i)..]
+            &self.p[at(&self.p, EVENT, i)..]
         } else {
             &empty[..]
         };
@@ -325,7 +325,7 @@ impl AtmosphereState {
         let mut branch = 0u32;
         let mut tick = 0u32;
         if let Some(i) = found {
-            let b = at(EVENT, i);
+            let b = at(&self.p, EVENT, i);
             seed = self.p[b + 4][0] as u32;
             tick = self.p[b + 1][0] as u32;
             branch = (hash(seed ^ idx) & U24).max(1);
@@ -351,7 +351,7 @@ impl AtmosphereState {
         let mut shadow = 0.0;
         if self.active {
             for j in cursor..self.n[g] as usize {
-                let b = at(g, j);
+                let b = at(&self.p, g, j);
                 let mut density = (0.0, 0.0);
                 let influence = match g {
                     REGION => weight(&self.p, b, x),
@@ -392,7 +392,7 @@ impl AtmosphereState {
         let mut velocity = [0.0; 3];
         let mut seed = 0u32;
         if let Some(j) = found {
-            let b = at(g, j);
+            let b = at(&self.p, g, j);
             if g == REGION {
                 r = &self.p[b..];
                 velocity = scale(flow(&self.p, b, x), t);
