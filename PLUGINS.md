@@ -76,12 +76,14 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 
 `pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, a DSP node of the plugin in `play.audio` (`audio`), and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg`, `importers`, and `terrain` serve only the authoring tool. No player needs them (0 bytes in shipped web/desktop players), and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
 
+`--target desktop` makes the whole desktop player: `crates/desktop` is a library whose `launch(register_plugins)` runs it, and both the stock `psychoengine-player` and a custom build call it with their own plugins. The result opens a game window, exports with `export.native` and serves previews (`--preview-worker`) exactly like the stock one. `--plugins` and `--about` make it list what it links. Give the project's own crates with `--add-plugin crate=path`, and build all three targets with the same list: `pe` checks and cooks the project, `web` and `desktop` play it.
+
 ### Static registration in engine targets
 
 Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register_render()`, `#[cfg(feature = "author")] register_author()`, and a convenience `register_all()` helper. Engine binaries register all compiled workspace plugins once at startup via their `register_plugins()` entry point:
 
 - **`crates/pe`** (`crates/pe/src/main.rs`): Enables `author` features (100% `wgpu`-free CLI, daemon, MCP, simulation, and offline cooking; headless GPU previews and `pe-terrain` WGSL compute erosion run on the warm `psychoengine-player --preview-worker` binary).
-- **`crates/desktop`** (`crates/desktop/src/main.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player and warm headless preview/compute worker).
+- **`crates/desktop`** (`crates/desktop/src/bin/psychoengine-player.rs`, a thin program around the library in `src/lib.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player and warm headless preview/compute worker).
 - **`crates/player`** (`crates/player/src/lib.rs`): Enables `render` feature (exported `wasm32-unknown-unknown` WebGPU browser player).
 
 ### Shipped compiled plugin crates

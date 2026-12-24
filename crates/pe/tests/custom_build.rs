@@ -488,7 +488,7 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
 
     // Execute the freshly compiled custom desktop binary and verify it registers
     // ONLY `atmosphere` + `my_custom_plugin` (and zero unused first-party plugins!).
-    let bin_out = Command::new(&artifact_path).output().unwrap();
+    let bin_out = Command::new(&artifact_path).arg("--plugins").output().unwrap();
     assert!(
         bin_out.status.success(),
         "compiled custom desktop binary failed: {}",
@@ -518,6 +518,10 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
         .filter_map(Value::as_str)
         .collect();
     assert_eq!(render_ids, vec!["atmosphere"]);
+
+    // It is the whole player, which takes the player's arguments.
+    let help = Command::new(&artifact_path).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--preview-worker"), "{help:?}");
 
     // A route without a seed plays with the game's, as in the engine's own runner.
     let game = engine_root().join("tests/fixtures/bell-yard");

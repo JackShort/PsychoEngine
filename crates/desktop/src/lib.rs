@@ -1,7 +1,7 @@
 //! The native desktop player: a window, an event loop and device adapters
 //! around the same sealed build, simulation and renderer the browser runs.
-// Opening a game on Windows must not open a console. See console.rs.
-#![windows_subsystem = "windows"]
+//! A program names its plugins and calls [`launch`]: `src/bin/psychoengine-player.rs` with all of
+//! the engine's own, and the player that `pe build --custom --target desktop` writes with a game's.
 mod audio;
 mod awake;
 mod backdrop;
@@ -826,7 +826,6 @@ impl ApplicationHandler for Host {
 }
 
 fn run() -> Res<()> {
-    register_plugins();
     let Some(cli) = arguments()? else {
         return Ok(());
     };
@@ -860,26 +859,10 @@ fn run() -> Res<()> {
     drop(host);
     failure.map_or(Ok(()), Err)
 }
-/// Register all statically compiled first-party plugins (`SimPlugin` and `RenderPlugin`)
-/// for the native desktop player target.
-fn register_plugins() {
-    pe_atmosphere::register_all();
-    pe_ocean::register_all();
-    pe_vfx::register_all();
-    pe_animation::register_all();
-    pe_cloth::register_all();
-    pe_fluids::register_all();
-    pe_vegetation::register_all();
-    pe_audio::register_all();
-    pe_vehicles::register_all();
-    pe_destruction::register_all();
-    pe_crowds::register_all();
-    pe_navigation::register_all();
-    pe_npc::register_all();
-    pe_ui::register_all();
-}
 
-fn main() -> ExitCode {
+/// The whole player, from the program's arguments to its exit code. `register_plugins` adds the
+/// compiled plugins (`SimPlugin` and `RenderPlugin`) before anything asks for them.
+pub fn launch(register_plugins: fn()) -> ExitCode {
     // Launch stages count from here.
     render::timestamp();
     register_plugins();

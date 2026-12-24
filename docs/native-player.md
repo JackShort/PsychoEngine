@@ -14,6 +14,8 @@ Build the desktop player once for the platform you are on. The first build compi
 
 This writes `target/native/psychoengine-player`, with `NATIVE-THIRD-PARTY-NOTICES.txt` and a receipt beside it. `scripts/build.sh` does not call it, so the web toolchain is unaffected. A Mac can also build the player for Windows. See [Export for Windows from a Mac](#export-for-windows-from-a-mac).
 
+A game with a Rust plugin of its own needs a player that links it. `pe build --custom PROJECT --target desktop --add-plugin crate=path --release --compile --output DIR` makes one (see [PLUGINS.md](../PLUGINS.md#players-with-only-the-plugins-a-game-uses)).
+
 For a project on disk, export in one step:
 
 ```sh
