@@ -46,6 +46,7 @@ pub struct Run{
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
  pub horizon:u32,pub paused_error:Option<String>,
+ pub(crate) exchange:crate::progress::Exchange,
 }
 impl Run{
  pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
@@ -91,7 +92,7 @@ impl Run{
      let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -105,6 +106,7 @@ impl Run{
         (self.initial,self.nav)=crate::levels::start_with_plugins(&self.template,seed,seat,self.stream_world(),self.native_plugins.clone())?;
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
     self.state=self.initial.clone();
+    self.exchange=Default::default();
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
     self.paused_error=None;self.cross_epoch()?;self.cross_edits()
  }
@@ -248,6 +250,7 @@ impl Run{
  }
  pub fn step(&mut self)->Result<()>{
     if let Some(e)=&self.paused_error{return Err(e.clone())}
+    self.hand_progress();
     let next=self.state.tick+1;
     let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
@@ -264,6 +267,7 @@ impl Run{
         }
     };
     self.events.extend(step.events);self.receipts.extend(step.receipts);
+    self.keep_progress(next,next>self.horizon,step.progress);
     self.horizon=self.horizon.max(next);self.write_inputs();
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
@@ -319,7 +323,7 @@ impl Run{
     while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
     fresh.state.invariant()?;
     if !fresh.recorded(r){return Err("recording_mismatch".into())}
-    *self=fresh; Ok(())
+    fresh.exchange=Default::default();*self=fresh; Ok(())
  }
  /// Restore what any version of this game recorded, if its inputs lead to the same state here.
  /// The digest covers the whole state, so an equal one proves that the run can go on. Another
@@ -341,7 +345,7 @@ impl Run{
     if now.ticks!=r.ticks||!equal||now.inputs!=r.inputs||now.seat!=r.seat{
         return Err(format!("{OTHER_VERSION}: the same inputs lead to another state here"))
     }
-    *self=fresh; Ok(())
+    fresh.exchange=Default::default();*self=fresh; Ok(())
  }
  /// Restore without a replay, from what an earlier run had at the last tick of `r`: what it
  /// `saved`, its events and its receipts. Debug drawing is not there until the next tick.
@@ -414,7 +418,7 @@ impl Run{
  }
  fn fork_empty(&self)->Result<Self>{
     Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
-        rules:Rules::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
+        rules:Rules::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
     if tick>self.horizon{return Err("seek_past_recording".into())}

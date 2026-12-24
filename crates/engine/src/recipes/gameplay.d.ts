@@ -464,8 +464,10 @@ interface RenderTargetChange {
   active?:boolean, eye?:Vec3, target?:Vec3, fov?:number, roll?:number, cut?:boolean,
   nearMeters?:number, farMeters?:number, exposure?:number, every?:number, refresh?:boolean
 }
+type ProgressSections=Record<string,{version:number,data:Data}>
+interface StoredProgress { format:number, serial:number, sections:ProgressSections, resumed?:boolean }
 interface GameFrame extends GameContext {
-  actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
+  actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[], progress?:StoredProgress,
   joints?:Record<string,JointReading>, jointBreaks?:JointBreakEvent[],
   params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
@@ -566,7 +568,7 @@ interface BendPatch {
 /** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 8 at once. */
 interface BendChanges { clear?:boolean, remove?:string[], set?:Record<string,BendPatch> }
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null,
+  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null, progress?:{sections:ProgressSections},
   materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
   decals?:DecalChanges|null, bends?:BendChanges|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},

@@ -4,7 +4,7 @@ The `dialogue` kit runs branching conversations. A node holds a line and its cho
 
 ## Install
 
-Apply [saves](../kits/saves/1.0.0.json), [inventory](../kits/inventory/1.0.0.json), [quest](../kits/quest/1.0.0.json) and then [the dialogue manifest](../kits/dialogue/1.0.0.json) with `kit.apply`. Run `python3 kits/dialogue/bundle.py` after editing [rules.psy](../kits/dialogue/rules.psy).
+Apply [saves](../kits/saves/1.1.0.json), [inventory](../kits/inventory/1.0.0.json), [quest](../kits/quest/1.0.0.json) and then [the dialogue manifest](../kits/dialogue/1.0.0.json) with `kit.apply`. Run `python3 kits/dialogue/bundle.py` after editing [rules.psy](../kits/dialogue/rules.psy).
 
 ## Catalog
 

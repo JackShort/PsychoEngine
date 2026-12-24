@@ -862,6 +862,8 @@ function state(all=false,listener) {
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.receipt?[hud.receipt]:[]
+  const write = g.takeProgress()
+  if(write)send('progress',{write:JSON.parse(write)})
   // Occlusion for the sounds now playing, measured beside the simulation.
   if(all)occlusion?.jump()
   const acoustics = occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
@@ -1121,6 +1123,10 @@ async function handle(data) {
     case 'reset':
       try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
+    case 'progress':
+      try{g.offerProgress(JSON.stringify(data.document))}
+      catch(e){send('notice',{text:'Your progress could not be read. '+message(e)})}
+      return
     case 'save': return checkpoint(id)
     case 'restore':
       try {

@@ -4,7 +4,7 @@ The `inventory` kit tracks items in stacks, limits a holder by stack count and w
 
 ## Install
 
-Apply [saves](../kits/saves/1.0.0.json) and then [the inventory manifest](../kits/inventory/1.0.0.json) with `kit.apply`, or pass a `kit.bundle` that pins both. Run `python3 kits/inventory/bundle.py` after editing [rules.psy](../kits/inventory/rules.psy).
+Apply [saves](../kits/saves/1.1.0.json) and then [the inventory manifest](../kits/inventory/1.0.0.json) with `kit.apply`, or pass a `kit.bundle` that pins both. Run `python3 kits/inventory/bundle.py` after editing [rules.psy](../kits/inventory/rules.psy).
 
 ## Catalog
 

@@ -10,7 +10,7 @@ def event(**fields):
 
 def manifest():
     stored=event(slot=text,serial=count,tick=count,bytes=count)
-    return dict(id="saves",version="1.0.0",engineApi=1,
+    return dict(id="saves",version="1.1.0",engineApi=1,
         targets=["headless","web"],permissions=[],
         license="Original engine example. Permission granted to use, modify and distribute with games.",
         description="Named save slots with versioned sections, size limits, migrations and portable documents.",
@@ -21,4 +21,4 @@ def manifest():
                          "saves.deleted":event(slot=text)}))
 
 if __name__=="__main__":
-    (base/"1.0.0.json").write_text(json.dumps(manifest(),indent=2)+"\n")
+    (base/"1.1.0.json").write_text(json.dumps(manifest(),indent=2)+"\n")

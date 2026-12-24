@@ -431,6 +431,14 @@ impl Game{
         let spared=self.run.open(&r,state,build).map_err(err)?;
         self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()?;Ok(spared)
     }
+    /// Hand the stored progress of the player to the game, on its next live tick.
+    #[wasm_bindgen(js_name=offerProgress)]
+    pub fn offer_progress(&mut self,text:&str)->JsResult<()>{
+        self.run.offer_progress(world::parse_json(text).map_err(err)?).map_err(err)
+    }
+    /// What the game wants stored since the last call, or nothing. See `Run::take_progress`.
+    #[wasm_bindgen(js_name=takeProgress)]
+    pub fn take_progress(&mut self)->Option<String>{self.run.take_progress().map(|v|v.to_string())}
     /// The recording and the state at its end, for a save that opens at once.
     pub fn keep(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep().map_err(err)?))}
     pub fn save(&self)->String{self.run.recording_text()}

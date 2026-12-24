@@ -23,6 +23,9 @@ mod pacing;
 mod placement;
 mod platform;
 mod preview_worker;
+// The player is to hand it to the run, so for now only the tests use it.
+#[allow(dead_code)]
+mod progress;
 mod relief;
 mod route;
 mod runtime;

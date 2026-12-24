@@ -4,6 +4,7 @@ import {PlayerInput,keyName,padName} from './dom-input.mjs'
 import {afterRules} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
+import {Progress,Keeper} from './progress.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
 
 const $=id=>document.getElementById(id)
@@ -38,7 +39,7 @@ const profile=()=>['mobile','compact','standard','high','ultra'].includes(prefs.
 const reduced=()=>quality==='compact'||quality==='mobile'
 let quality=profile(),width,height,scale
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
-let cameraArm
+let cameraArm,progress
 let mode='loading',ready=false,frameJob,operation,replay,recovery,sequence=0
 let stamp=0,deadline=0,tick=0,cut=true,lastAuto=0,capture,noticeTimeout,run=0,neutral=false
 const records=new Map()
@@ -122,6 +123,7 @@ function menu(){
   if(rewind){
     run++
     post('reset',{id:'menu-'+(++sequence),seed:game.seed,seat:0})
+    progress.start()
   }
   cut=true
   $('begin').querySelector('span').textContent=ui.start||s('play','Play')
@@ -362,6 +364,7 @@ function start(item,watch=false){
   gesture(!watch)
   if(item)post('restore',{record:item.record,state:item.state,id})
   else post('reset',{id,seed:game.seed,seat:0})
+  progress.start(!!item,item?.slot==='imported')
 }
 function opened(id){
   if(operation?.id!==id)return
@@ -593,7 +596,7 @@ function bindPage(){
   $('scrub').oninput=e=>{replayPaused(true);seek(e.target.valueAsNumber)}
   document.addEventListener('visibilitychange',()=>{
     stamp=deadline=0;metrics.visibility++
-    if(document.hidden){pause();audio?.suspend()}
+    if(document.hidden){pause();progress?.flush();audio?.suspend()}
   })
   // A controller can start play before the browser permits Web Audio. The
   // first trusted interaction on the page can unlock it without a restart.
@@ -601,12 +604,14 @@ function bindPage(){
     if(e.isTrusted&&playing()&&prefs.sound&&audio?.ctx?.state!=='running')audio?.unlock()
   })
   window.addEventListener('blur',pause)
-  window.addEventListener('pagehide',pause)
+  window.addEventListener('pagehide',()=>{pause();progress?.flush()})
   watchViewport(resize)
 }
 
 function configure(data){
   game=data.game;hud=data.initial;sim=data.simulation
+  progress=new Keeper(new Progress(game.id,build),document=>post('progress',{document}))
+  progress.start()
   config=game.play||{}
   ui=config.ui||{}
   const cameras=data.landmarks?.filter(l=>l.components?.Camera)||[]
@@ -727,10 +732,12 @@ function receive({data:d}){
       $('load').value=.92;announce('progress','Drawing the first frame');break
     case 'frame':receivedFrame(d);break
     case 'state':changed(d);break
-    case 'reset':case 'restored':opened(d.id);break
+    case 'progress':progress.take(d.write);break
+    case 'reset':case 'restored':progress.begun();opened(d.id);break
     case 'snapshot':store(d);break
     case 'seeked':seeked(d);break
     case 'invalid':{
+      progress.failed()
       const other=operation?.item&&String(d.reason).includes('other_version')
       if(other)refuse(operation.item)
       else if(operation?.item)operation.item.invalid=true

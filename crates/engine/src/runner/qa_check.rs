@@ -155,6 +155,21 @@ fn map_project_issue_kind(rule: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The script that returns `progress:{sections:...}` in a game where none reads `.progress`.
+pub(super) fn stores_progress_unread(p: &Project) -> Option<String> {
+    let mut writer = None;
+    for (name, source) in &p.scripts {
+        let bare: String = strip_comments_and_strings(source).split_whitespace().collect();
+        if bare.contains(".progress") || bare.contains("progress}=") {
+            return None;
+        }
+        if bare.contains("progress:{sections") {
+            writer.get_or_insert_with(|| name.clone());
+        }
+    }
+    writer
+}
+
 /// Lightweight deterministic extraction of identifier property reads such as `f.input.jump`
 /// or `f.pressed.dash` from Psychoscript source. Ignores comments and string literals.
 pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
@@ -562,6 +577,15 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
 
     // 2. Script compilation & behavior/library cross-checks.
     checked += p.scripts.len();
+    if let Some(script) = stores_progress_unread(p) {
+        audit.push(
+            "warning",
+            "progress_never_read",
+            format!("scripts/{script}"),
+            "The game returns progress to store but never reads f.progress, so each new run writes over what the player kept",
+            "When f.progress is there, join it with the state and return the result as progress. See docs/progress.md.",
+        );
+    }
     if !p.scripts.contains_key(&p.game.rules) {
         audit.push(
             "error",

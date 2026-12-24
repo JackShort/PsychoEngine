@@ -117,6 +117,10 @@ impl Proposal {
                 "seat {owner} UI event list exceeds per-seat budget"
             );
         }
+        ensure!(
+            !world::hands_progress(&p.input),
+            "a room takes no progress from its players"
+        );
         for key in p.input.as_object().unwrap().keys() {
             ensure!(
                 seat.axes.contains(key) || (seat.ui && key == "uiEvents"),

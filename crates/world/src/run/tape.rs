@@ -17,6 +17,8 @@ pub struct Tape {
     hash: blake3::Hasher,
     /// What a recording of this run starts with.
     head: String,
+    /// The serial of the progress that each tick was handed.
+    handed: BTreeMap<u32, u64>,
 }
 impl Deref for Tape {
     type Target = BTreeMap<u32, Vec<Command>>;
@@ -38,11 +40,19 @@ impl Tape {
     /// Forget the commands after `tick`.
     pub(super) fn cut(&mut self, tick: u32) {
         self.rows.split_off(&(tick + 1));
+        self.handed.split_off(&(tick + 1));
         self.unwrite(tick);
     }
     pub(super) fn push(&mut self, command: Command) {
         self.unwrite(command.tick.saturating_sub(1));
+        if hands_progress(&command.input) && let Ok(serial) = check_progress(&command.input[PROGRESS]) {
+            self.handed.insert(command.tick, serial);
+        }
         self.rows.entry(command.tick).or_default().push(command);
+    }
+    /// The serial of the last progress that was handed in up to `tick`, or 0.
+    pub(crate) fn handed(&self, tick: u32) -> u64 {
+        self.handed.range(..=tick).next_back().map_or(0, |(_, serial)| *serial)
     }
     /// The commands after `tick`, to change them.
     pub(super) fn after(&mut self, tick: u32) -> impl Iterator<Item = &mut Command> {

@@ -1815,6 +1815,10 @@ impl ShardRuntime {
         let Some(obj) = payload.as_object() else {
             return;
         };
+        // A client can write anything into its own store.
+        if world::hands_progress(obj.get("input").unwrap_or(payload)) {
+            return;
+        }
 
         // 1. Batch `{"commands": [...]}` payload.
         if let Some(items) = obj.get("commands").and_then(Value::as_array) {

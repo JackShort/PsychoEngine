@@ -768,6 +768,10 @@ fn validate_reserved_fields(name: &str, v: &Value) -> Result<bool> {
         crate::arcade::xr::parse_opt(v)?;
         return Ok(true);
     }
+    if name == crate::PROGRESS && v.is_object() {
+        crate::check_progress(v)?;
+        return Ok(true);
+    }
     Ok(false)
 }
 

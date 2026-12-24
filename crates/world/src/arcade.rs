@@ -729,6 +729,7 @@ struct Changes{
     bends:Option<bends::BendChanges>,
     finish:Option<Finish>,
     debug:Option<Value>,
+    progress:Option<Value>,
 }
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1910,7 +1911,7 @@ impl State{
             let reason=if cmd.seat!=self.player{"foreign"}else if !accepted{"invalid_action"}else{"accept"};
             if accepted{
                 let parsed=crate::network_view::parse_controls(&cmd.input)?;
-                let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")));
+                let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")||o[k].is_object()&&k==PROGRESS));
                 if !params_only{
                     game.controls=parsed.flat;
                     if parsed.version==crate::network_view::INPUT_RECORD_V2{game.seat_controls=parsed.by_seat;}
@@ -1945,6 +1946,9 @@ impl State{
         if !messages.is_empty(){
             if messages.len()>MAX_UI_EVENTS{return Err("UI event budget exceeded".into())}
             view["uiEvents"]=json!(messages);
+        }
+        if let Some(cmd)=commands.iter().rfind(|c|c.action==Action::Input&&c.seat==self.player&&hands_progress(&c.input)){
+            view[PROGRESS]=cmd.input[PROGRESS].clone();
         }
         if !game.params.values.is_empty(){view["params"]=game.params.to_frame_json();}
         if !fired_triggers.is_empty(){view["triggers"]=json!(fired_triggers);}
@@ -1983,6 +1987,7 @@ impl State{
             crate::state_size::check_for_budgets("state",&state,64,&stage.budgets)?;
             game.state=state;
         }
+        if let Some(value)=changes.progress.take(){step.progress=Some(crate::progress::returned(value,&stage.budgets)?);}
         if let Some(ui)=changes.ui.take(){
             if !ui.is_object(){return Err("ui must be an object".into())}
             if !stage.budgets.simulation.is_unconstrained(){

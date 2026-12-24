@@ -6,7 +6,7 @@ The kit is a Psychoscript [library](libraries.md) named `saves.slots`. It reads 
 
 ## Install
 
-Apply [the manifest](../kits/saves/1.0.0.json) with `kit.apply` as described in [kits](kits.md). The other three gameplay kits declare `saves@1` in `requires`. Run `python3 kits/saves/bundle.py` after editing [slots.psy](../kits/saves/slots.psy) to rebuild the manifest.
+Apply [the manifest](../kits/saves/1.1.0.json) with `kit.apply` as described in [kits](kits.md). The other three gameplay kits declare `saves@1` in `requires`. Run `python3 kits/saves/bundle.py` after editing [slots.psy](../kits/saves/slots.psy) to rebuild the manifest.
 
 Put a store in the starting state and, if the game uses a typed state, add its shape to `play.sdk.stateSchema`.
 
@@ -62,13 +62,15 @@ const reply=saves.load(store,"camp",contract)
 
 A step applies `rename`, then `remove`, then `defaults` to the top-level fields of the section data, the same vocabulary as [kit migrations](kits.md). A step may instead carry `apply(data)` for deeper changes when the contract is built in game script. Steps run in order from the stored version. A missing step or a rename onto an existing field answers `migration`. Data newer than the reader answers `newer`. A section the slot lacks answers `absent` unless the contract marks it `optional`. `reply.migrated` lists each converted section with its old and new version.
 
-`upgrade(section,want)` performs the same conversion on one section. The gameplay kits call it from their own `restore`, and a game can call it for its own sections.
+`progress(document,contract)` does this for the sections of [`f.progress`](progress.md), each on its own. `upgrade(section,want)` performs the same conversion on one section. The gameplay kits call it from their own `restore`, and a game can call it for its own sections.
 
 The store and every document carry `format`, now 1. `adopt(store)` returns a store converted to the current format for use in a reload `migrate` hook, and answers `newer` for a store written by a later release. A later format adds one conversion step to the table at the top of the library.
 
 ## Carry a slot between runs
 
-A recording is tied to one simulation, so it cannot move a save to a patched game. A document can. `exportSlot(store,name)` returns `{format,name,label,tick,bytes,sections}`. The example puts it in `ui.document`, where a host reads it with `play.inspect` and stores it wherever it keeps player data.
+For what a player keeps across runs and updates, such as unlocks, use [progress](progress.md). The player stores it for you. The documents here are for a host of your own.
+
+A recording is tied to one simulation, so it may not open in a patched game. A document does. `exportSlot(store,name)` returns `{format,name,label,tick,bytes,sections}`. The example puts it in `ui.document`, where a host reads it with `play.inspect` and stores it wherever it keeps player data.
 
 To bring it back, the host sends `{type:"saves",kind:"importSlot",document}` as a UI event. `importSlot(store,document,{as,overwrite})` checks the format and field set, compares `bytes` with the size of the sections and stores the slot. It answers `exists` unless `overwrite` is true. The document is part of the recorded input, so the second run replays without the first.
 

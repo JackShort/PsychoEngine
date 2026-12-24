@@ -3,6 +3,7 @@
 import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States} from './storage.mjs'
+import {Progress,Keeper} from './progress.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
@@ -37,7 +38,7 @@ function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence
 let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
-let saves,states,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
+let saves,states,progress,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
 let speed=1,nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
@@ -410,8 +411,10 @@ function restore(item,mode,external=false,slot=''){
   persistence.error=null
   const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,external}
   const open=state=>{
-    if(restoring===request)send('restore',{id:mode,record:item.record,state,rewind:mode==='replay',restoredView,
+    if(restoring!==request)return
+    send('restore',{id:mode,record:item.record,state,rewind:mode==='replay',restoredView,
       interface:mode==='load'&&item.build===build?item.interface:undefined})
+    progress.start(true,external)
   }
   if(external)open()
   else states.read(slot,item).then(open)
@@ -445,10 +448,10 @@ function command(c,list){
     case 'start':case 'restart':
       cursor.set(cursorPreference||cursorDefault)
       rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;speed=1;nextId=1
-      send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});break
+      send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});progress.start();break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
-    case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
+    case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});progress.start();break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
     case 'speed':speed=Math.min(16,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
@@ -716,11 +719,11 @@ function actions(){
   document.addEventListener('fullscreenchange',()=>{
     windowError=null;cut=true;resetPresentation();view=size()
   })
-  addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
+  addEventListener('pagehide',()=>{cursor.release();closeQuietOutput();progress?.flush()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
      loadUnseen()
-     if(document.hidden){cursor.release();haptics?.stop();bindingState.listening=null;resetInput();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+     if(document.hidden){progress?.flush();cursor.release();haptics?.stop();bindingState.listening=null;resetInput();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
   })
 }
 // A hidden tab draws no loading screen, but goes on loading behind it.
@@ -771,6 +774,8 @@ function receive({data:d}){
       camera=baseCamera=cameras[presentation.camera]
       saves=new Saves(game.id,build,d.simulation)
       states=new States(saves)
+      progress=new Keeper(new Progress(game.id,build),document=>send('progress',{document}))
+      progress.start()
       const openable=saves.openable('local'),storedSave=openable?.from?null:openable
       otherSaves=saves.others()
       slotAvailable=!!storedSave
@@ -848,7 +853,9 @@ function receive({data:d}){
       }catch(e){persistence={...persistence,error:e.message}}
       break
    }
+   case 'progress':progress.take(d.write);break
    case 'reset':case 'restored':
+      progress.begun()
       sentControls='';actionTrace.length=0;deviceTrace.length=0
       if(d.restoredView){
         restoring=false
@@ -864,7 +871,7 @@ function receive({data:d}){
    case 'invalid':case 'rejected':
       if(d.id==='load'||d.id==='replay'){
         const {slot,item,external}=restoring
-        restoring=false;previous=0
+        restoring=false;previous=0;progress.failed()
         if(!String(d.reason).includes('other_version'))persistence={...persistence,error:d.reason}
         else if(external)persistence={...persistence,error:'This recording is from another version of the game and does not fit this one.'}
         else{
@@ -965,7 +972,7 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view
@@ -1038,7 +1045,7 @@ export function inspect(){
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
     display:{...windowDisplay(),...graphicsDisplay(),resolution:resolution.mode,scale:view?.scale},
     ...(startupGate&&{startup:{...startupGate.status}}),
-    persistence,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
+    persistence,progress:progress?.progress.status,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},

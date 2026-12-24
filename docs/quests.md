@@ -4,7 +4,7 @@ The `quest` kit runs quests with ordered stages, counted objectives, prerequisit
 
 ## Install
 
-Apply [saves](../kits/saves/1.0.0.json) and then [the quest manifest](../kits/quest/1.0.0.json) with `kit.apply`. Run `python3 kits/quest/bundle.py` after editing [rules.psy](../kits/quest/rules.psy).
+Apply [saves](../kits/saves/1.1.0.json) and then [the quest manifest](../kits/quest/1.0.0.json) with `kit.apply`. Run `python3 kits/quest/bundle.py` after editing [rules.psy](../kits/quest/rules.psy).
 
 ## Catalog
 

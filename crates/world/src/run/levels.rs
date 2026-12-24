@@ -300,6 +300,7 @@ impl Run {
         staged.invariant()?;
         entry.events.append(&mut step.events);
         entry.receipts = step.receipts;
+        entry.progress = step.progress;
         if let Some(nav) = navigation {
             self.nav = nav
         }
@@ -321,6 +322,7 @@ impl Run {
         next.horizon = self.horizon;
         next.cache = self.cache.clone();
         next.applied = self.applied;
+        next.exchange = self.exchange.clone();
         next.paused_error = self.paused_error.clone();
         Ok(next)
     }

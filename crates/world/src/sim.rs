@@ -104,7 +104,9 @@ impl State{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Receipt{pub tick:u32,pub id:String,pub accepted:bool,pub reason:String}
 #[derive(Default)]
-pub struct Step {pub events:Vec<Event>,pub receipts:Vec<Receipt>}
+pub struct Step {pub events:Vec<Event>,pub receipts:Vec<Receipt>,
+ /// The sections that the game wants stored. See `Run::take_progress`.
+ pub progress:Option<Value>}
 
 impl State {
  /// All fallible script calls and input planning precede the commit barrier.

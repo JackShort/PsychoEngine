@@ -3,7 +3,7 @@
 use super::*;
 use world::{OrderPolicy, Run};
 
-const SAVES: &str = include_str!("../../../../kits/saves/1.0.0.json");
+const SAVES: &str = include_str!("../../../../kits/saves/1.1.0.json");
 const INVENTORY: &str = include_str!("../../../../kits/inventory/1.0.0.json");
 const ITEMS: &str = include_str!("../../../../kits/inventory/example.json");
 const QUEST: &str = include_str!("../../../../kits/quest/1.0.0.json");
@@ -123,6 +123,51 @@ fn replays(p: &Project, run: &mut Run) -> Result<()> {
     run.seek(end).map_err(anyhow::Error::msg)?;
     ensure!(run.state.digest() == saved.digest, "seeking reached a different state");
     Ok(())
+}
+
+/// Coins and the best round outlive the run. The older game had one field for the coins.
+const KEEPER: &str = r#"
+const saves=useLibrary("saves.slots")
+const contract={purse:{version:2,migrations:[{from:1,to:2,rename:{gold:"coins"}}]},best:{version:1}}
+return {step(f){
+  const s=f.state
+  let keep=false
+  if(f.progress){
+    const known=saves.progress(f.progress,contract)
+    s.coins=Math.max(s.coins,known.sections.purse?.data.coins??0)
+    s.best=Math.max(s.best,known.sections.best?.data.round??0)
+    s.refused=known.refused
+    keep=true
+  }
+  if(f.uiEvents){s.coins+=10;keep=true}
+  return {state:s,...(keep&&{progress:{sections:{purse:{version:2,data:{coins:s.coins}},best:{version:1,data:{round:s.best}}}}})}
+}}"#;
+
+/// Progress written by an older version of a game reaches the next one through the kit's
+/// migrations, and loading an old snapshot does not take back what was earned since.
+#[test]
+fn progress_outlives_the_run_and_the_version() -> Result<()> {
+    let mut p = blank(&[SAVES])?;
+    let opening = json!({"coins":0,"best":0,"refused":{}});
+    let mut run = start(&mut p, KEEPER, opening.clone())?;
+    let hand = |run: &mut Run, serial: u32, resumed: bool, sections: Value| {
+        run.offer_progress(json!({"format":1,"serial":serial,"resumed":resumed,"sections":sections})).map_err(anyhow::Error::msg)
+    };
+    hand(&mut run, 1, false, json!({"purse":{"version":1,"data":{"gold":40}},"best":{"version":3,"data":{}},"other":{"version":1,"data":{}}}))?;
+    run.advance(1).map_err(anyhow::Error::msg)?;
+    assert_eq!(state(&run), &json!({"coins":40,"best":0,"refused":{"best":"newer"}}));
+    assert_eq!(run.take_progress().unwrap()["sections"]["purse"], json!({"version":2,"data":{"coins":40}}));
+    run.advance(20).map_err(anyhow::Error::msg)?;
+    let monday = run.recording();
+    // Tuesday's run earns more. Then the player goes back to Monday's save.
+    send(&mut run, json!({"type":"coin"}))?;
+    let tuesday = run.take_progress().unwrap()["sections"].clone();
+    let mut again = start(&mut p, KEEPER, opening)?;
+    again.restore_across(&monday).map_err(anyhow::Error::msg)?;
+    hand(&mut again, 2, true, tuesday)?;
+    again.advance(1).map_err(anyhow::Error::msg)?;
+    assert_eq!(state(&again)["coins"], 50);
+    replays(&p, &mut again)
 }
 
 const PURSE: &str = include_str!("../../../../kits/saves/example.psy");

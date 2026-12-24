@@ -45,6 +45,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [sdk.md](sdk.md) | Fixed-step 60 Hz Psychoscript gameplay SDK: behaviors, custom components, events, pools, timers, and state migration. |
 | [libraries.md](libraries.md) | Register and invoke shared Psychoscript gameplay libraries (`play.sdk.libraries`, `useLibrary`, `sdk.invoke`). |
 | [kits.md](kits.md) | Install, bundle, generate from, and migrate versioned local Psychoscript SDK kits (`kit.*`). |
+| [progress.md](progress.md) | What a player keeps from one run and version to the next: unlocks, coins, records. |
 | [saves.md](saves.md) | Versioned named save slots stored deterministically inside game state via the `saves` kit. |
 | [inventory.md](inventory.md) | Item stacks, weight/capacity limits, equipment slots, and holder transfers via the `inventory` kit. |
 | [quests.md](quests.md) | Ordered stages, counted objectives, prerequisites, timers, and status queries via the `quest` kit. |

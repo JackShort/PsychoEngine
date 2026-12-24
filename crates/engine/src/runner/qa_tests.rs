@@ -257,6 +257,23 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
 }
 
 #[test]
+fn a_game_that_stores_progress_and_never_reads_it_is_named() -> Result<()> {
+    let mut p = project::template("blank")?;
+    let found = |p: &world::Project| super::qa_check::stores_progress_unread(p);
+    assert_eq!(found(&p), None);
+    let mut game = |text: &str| {
+        p.scripts.insert("game".into(), text.into());
+        found(&p)
+    };
+    let writes = "return {step(f){return {progress: {\n sections:{a:{version:1,data:{}}}}}}}";
+    assert_eq!(game(writes), Some("game".into()));
+    assert_eq!(game(&format!("// f.progress\n{writes}")), Some("game".into()));
+    assert_eq!(game(&writes.replace("step(f){", "step(f){if(f.progress)f.state.a=1;")), None);
+    assert_eq!(game("return {step(f){return {ui:{progress:{done:1}}}}}"), None);
+    Ok(())
+}
+
+#[test]
 fn qa_check_catches_dead_ui_unfocusable_nodes_and_unmapped_controls() -> Result<()> {
     let lab = QaLab::new()?;
     let base = lab.head()?;

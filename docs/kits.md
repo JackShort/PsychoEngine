@@ -32,7 +32,7 @@ These kits ship as [libraries](libraries.md) in the same package format. Each pa
 
 | Kit | Library | Use |
 | --- | --- | --- |
-| [saves](saves.md) | `saves.slots` | Named save slots with versioned sections, migrations and portable documents. |
+| [saves](saves.md) | `saves.slots` | Named save slots with versioned sections, migrations and portable documents. Also reads [progress](progress.md). |
 | [inventory](inventory.md) | `inventory.rules` | Items in stacks, slot and weight capacity, equipment slots and transfers between holders. |
 | [quest](quests.md) | `quest.rules` | Staged objectives, prerequisites, completion, failure, time limits and progress queries. |
 | [dialogue](dialogue.md) | `dialogue.rules` | Branching lines and choices with conditions and effects over flags, inventories and quests. |
