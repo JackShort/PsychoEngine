@@ -113,7 +113,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
     4. cards that lie behind their own crown as seen from the sun, or trees shade themselves,
     5. no card for a tree whose model already stands past the live cells, because that casts.
     - Estimate for 24 trees in each 32 m cell: 3,500 and 24,500 cards, about 1 ms for each redraw of a layer, every second and fourth frame at most. Not measured.
-- **A thin dashed line between live and far ground** *(owner: Claude (gaps-work), in progress)* shows in some pictures at night. *Small, low priority.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Reflection probes stay where the level opened** when the origin of a streamed world moves. *Owner: Claude (Mac), done, comes to `main` with the sea of streamed worlds.* Fog volumes, lamps and still water follow since 23 December. *Small.*
 - **Patterns of custom materials change once every 16 km** in a streamed world, unless their period divides 16,384 m (`opening_place` in `global.wgsl`, described in [custom materials](custom-materials.md)). *Low priority.*
