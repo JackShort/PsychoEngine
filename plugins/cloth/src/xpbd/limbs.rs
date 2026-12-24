@@ -17,6 +17,13 @@ pub(super) struct Shape {
     pub capsule: ClothCollider,
 }
 
+impl Shape {
+    /// Nowhere for a bone of no size, which hides what it moves.
+    pub fn at(&self, bone: Mat4) -> ClothCollider {
+        if bone.determinant() == 0. { super::NOWHERE } else { self.capsule.transform(bone) }
+    }
+}
+
 /// A limb of a placed model.
 #[derive(Clone, Copy)]
 pub(super) struct Limb {
@@ -132,6 +139,16 @@ mod tests {
         let mut limbs: Vec<_> = shapes.iter().rev().map(|&shape| Limb { root: 0, part: 0, shape }).collect();
         keep_largest(&mut limbs);
         assert_eq!(limbs.iter().map(|l| l.shape.joint).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn a_bone_of_no_size_has_no_limb() {
+        let capsule = ClothCollider::Capsule { a: Vec3::ZERO, b: Vec3::Y, radius: 0.1 };
+        let limb = Shape { skin: 0, joint: 0, capsule };
+        for none in [Mat4::ZERO, Mat4::from_scale(Vec3::ZERO)] {
+            assert_eq!(limb.at(none), super::super::NOWHERE);
+        }
+        assert_eq!(limb.at(Mat4::from_translation(Vec3::X)).endpoints_radius(), (Vec3::X, vec3(1., 1., 0.), 0.1));
     }
 
     #[test]

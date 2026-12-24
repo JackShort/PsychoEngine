@@ -4287,8 +4287,8 @@ impl PresentationSim {
                 .collect();
             for limb in &entry.limbs {
                 let now = (around.bones)(limb.root, limb.part, limb.shape.skin, limb.shape.joint);
-                let now = now.filter(Mat4::is_finite).map(|m| limb.shape.capsule.transform(m));
-                // One that is hidden for a while stays where it was.
+                let now = now.filter(Mat4::is_finite).map(|bone| limb.shape.at(bone));
+                // Those of a hidden wearer stay where they were.
                 let last = || held.map_or(&entry.sim.colliders, |h| &h.0.colliders).get(world_cols.len()).copied();
                 let last = || last().filter(|_| entry.initialized || held.is_some());
                 world_cols.push(now.or_else(last).unwrap_or(NOWHERE));
