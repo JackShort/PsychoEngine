@@ -32,7 +32,7 @@ mod timing;
 mod locomotion;
 pub use timing::separate_motion;
 #[path = "bundle.rs"]
-mod bundle;
+pub(crate) mod bundle;
 #[path = "layers.rs"]
 mod layers;
 #[path = "fbx_scene.rs"]

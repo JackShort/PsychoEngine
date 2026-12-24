@@ -17,13 +17,13 @@ fn hit(h: &mut Hit, d: [f32; 3]) {
 impl Physics {
     /// Remove one body. Joints may not name a streamed body, so the
     /// remaining configuration stays valid.
-    #[allow(dead_code)]
     pub(crate) fn remove(&mut self, id: &str) -> Result<()> {
         if self.0.config.joints.iter().any(|j| j.a == id || j.b == id) {
             return Err(format!("{id}: a jointed body cannot leave a streamed region"));
         }
         self.0.bodies.remove(id).ok_or_else(|| format!("unknown streamed body {id}"))?;
         self.0.cell_owners.remove(id);
+        self.0.piece_owners.remove(id);
         self.0.events.retain(|c| c.a != id && c.b != id);
         self.0.contact_impulses.retain(|m| m.a != id && m.b != id);
         for entry in self.0.bodies.values_mut() {
@@ -71,6 +71,7 @@ impl Physics {
                 .remove(id)
                 .ok_or_else(|| format!("unknown streamed body {id}"))?;
             self.0.cell_owners.remove(id);
+            self.0.piece_owners.remove(id);
         }
         self.0
             .events

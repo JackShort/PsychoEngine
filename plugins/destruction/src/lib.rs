@@ -16,6 +16,7 @@ pub mod schema;
 pub mod sets;
 pub mod sim;
 pub mod timeline;
+pub mod wreck;
 
 #[cfg(feature = "render")]
 pub mod render;

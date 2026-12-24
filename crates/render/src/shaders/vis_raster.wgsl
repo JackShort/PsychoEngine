@@ -490,6 +490,9 @@ fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
         let bone = cluster_node_bones[span.x + k];
         let j = bitcast<u32>(bone.min_joint.w);
         let m = model_joints[base + j].current;
+        // A joint of no size hides what it moves.
+        let stretch = matrix_stretch(m);
+        if stretch == 0. { continue; }
         let bmin = bone.min_joint.xyz;
         let bmax = bone.max_pad.xyz;
         let center = (m * vec4f((bmin + bmax) * 0.5, 1.)).xyz;
@@ -500,8 +503,9 @@ fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
         let ext = vec3f(dot(rx, half), dot(ry, half), dot(rz, half));
         lo = min(lo, center - ext);
         hi = max(hi, center + ext);
-        scale = max(scale, matrix_stretch(m));
+        scale = max(scale, stretch);
     }
+    if lo.x > hi.x { lo = vec3f(0.); hi = lo; }
     if lo.x <= hi.x {
         var posed = rest;
         posed.lower = vec4f(lo, rest.lower.w * scale);

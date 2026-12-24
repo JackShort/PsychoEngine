@@ -14,7 +14,7 @@ use std::{
     ops::Range,
 };
 use wgpu::{Buffer, BufferUsages as B, Device, Queue};
-use world::{Project, Visual, visual::placement};
+use world::{Project, Visual, visual::{Form, placement}};
 #[path = "visual_planes.rs"]
 mod planes;
 #[path = "visual_demand.rs"]
@@ -474,10 +474,15 @@ impl Volume {
         };
         let mut bounds = Bounds::default();
         for &(bone, b) in &self.bones {
-            bounds.union(
-                b.displaced(offset)
-                    .transform(model * pose.joints[pose.starts[skin] + bone]),
-            )
+            let joint = pose.joints[pose.starts[skin] + bone];
+            // A joint of no size hides what it moves.
+            if joint != Mat4::ZERO {
+                bounds.union(b.displaced(offset).transform(model * joint));
+            }
+        }
+        if bounds.lo.x > bounds.hi.x {
+            let at = model.w_axis.truncate();
+            bounds = Bounds { lo: at, hi: at };
         }
         bounds
     }
@@ -706,6 +711,33 @@ struct Part {
     /// What the traced scene was told since the actor came to rest, and the
     /// value of `Planner::traced_sent` then.
     told: Option<(u64, bool)>,
+    /// The state of a breakable model that it shows, see `world::visual::Form`.
+    form: Option<Form>,
+    /// Since it is not shown, the value of `Planner::traced_sent` at the start.
+    gone: Option<u64>,
+}
+impl Part {
+    /// Whether it shows in this state of the model.
+    fn stands(&self, state: &world::Presentation) -> bool {
+        self.shows() && world::visual::Pieces::shows(state.pieces.as_ref(), self.form)
+    }
+    /// Forget how it was drawn while it is not. All of this holds until it shows again, once the
+    /// traced scene has heard of it.
+    fn withdraw(&mut self, controlled: bool, sent: u64, updates: &mut Vec<crate::traced::DynamicUpdate>) {
+        if *self.gone.get_or_insert(sent) < sent {
+            return;
+        }
+        self.drawn = false;
+        self.last_shadow_stamp = 0;
+        self.last_non_lod_stamp = 0;
+        self.dynamic_ttl = 0;
+        self.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
+        if let Some(slot) = self.traced_slot
+            && controlled
+        {
+            updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+        }
+    }
 }
 /// Whether anything from an entity up to its root moves it. The way up has an
 /// end: `placement::Anchor` refuses a loop first.
@@ -739,6 +771,10 @@ struct Root {
     look: Option<rest::Look>,
     /// Since it is hidden, the value of `Planner::traced_sent` at the start.
     hidden: Option<u64>,
+    /// Whether a part shows the pieces of a broken model, and whether it is
+    /// broken now.
+    breaks: bool,
+    broken: bool,
     /// Last evaluated root parent matrix, used for bone-attached and local-space decals.
     last_parent: Mat4,
 }
@@ -759,6 +795,8 @@ impl Root {
             parts: vec![],
             look: None,
             hidden: None,
+            breaks: false,
+            broken: false,
             last_parent: fallback,
         })
     }
@@ -779,6 +817,7 @@ impl Root {
         viewmodel: bool,
         viewmodel_shadow: bool,
         root: bool,
+        form: Option<Form>,
         path: &str,
     ) -> Result<(), String> {
         if !root && !v.visible && self.home.is_some() {
@@ -796,6 +835,8 @@ impl Root {
         let shadow_only = shadow_only || v.shadow_only;
         let decals = decals && v.receives_decals;
         let gi = gi && v.gi && !shadow_only;
+        let form = v.form.or(form);
+        self.breaks |= form == Some(Form::Broken);
         if v.kind != "group" {
             let slot = slots(v).ok_or("missing visual slot")? as usize;
             let model = manifest
@@ -897,6 +938,8 @@ impl Root {
                 visual_materials: v.materials.clone(),
                 piece_materials,
                 rtt_slot,
+                form,
+                gone: None,
                 speed: v.speed,
                 looping: v.looping,
                 clip,
@@ -921,7 +964,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, decals, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, decals, gi, viewmodel, viewmodel_shadow, false, form, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1454,6 +1497,7 @@ impl Planner {
                     false,
                     false,
                     true,
+                    None,
                     "Visual",
                 )?;
                 roots.push(root);
@@ -1468,7 +1512,8 @@ impl Planner {
             let lookup=catalog.hierarchy.iter().enumerate().map(|(i,g)|((g.slot as usize,g.piece as usize),i)).collect::<std::collections::BTreeMap<_,_>>();
             for root in &mut roots{
                 for part in &mut root.parts{
-                    if part.viewmodel {
+                    // Pieces take rows of the tables once their model breaks.
+                    if part.viewmodel || part.form == Some(Form::Broken) {
                         continue;
                     }
                     part.cluster_jobs=(0..catalog.models[part.slot].pieces.len()).map(|piece|
@@ -1476,7 +1521,8 @@ impl Planner {
                 }
             }
         }
-        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &jobs)?;
+        let breaks = roots.iter().flat_map(|r| &r.parts).filter(|p| p.form == Some(Form::Broken) && !p.viewmodel).map(|p| p.slot).collect();
+        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &jobs, &breaks)?;
         let mut models = vec![];
         let mut ids = BTreeSet::new();
         let copies=catalog.copies()?;
@@ -1803,26 +1849,8 @@ impl Planner {
             if absent {
                 self.stats.hidden += 1;
                 root.look = None;
-                // All of this holds until it shows again, once the traced
-                // scene has heard of it.
-                let known = *root.hidden.get_or_insert(self.traced_sent) < self.traced_sent;
-                for part in root.parts.iter_mut().filter(|_| !known) {
-                    part.drawn = false;
-                    part.last_shadow_stamp = 0;
-                    part.last_non_lod_stamp = 0;
-                    part.dynamic_ttl = 0;
-                    part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-                    if let Some(slot) = part.traced_slot
-                        && root.controller.is_some()
-                    {
-                        self.traced_updates.push(crate::traced::DynamicUpdate {
-                            slot,
-                            world: Mat4::IDENTITY,
-                            tint: Vec3::ONE,
-                            emission: 0.,
-                            active: false,
-                        });
-                    }
+                for part in &mut root.parts {
+                    part.withdraw(root.controller.is_some(), self.traced_sent, &mut self.traced_updates);
                 }
                 if audit {
                     self.marks
@@ -1830,7 +1858,6 @@ impl Planner {
                 }
                 continue;
             }
-            root.hidden = None;
             // What rested in the last frame as well is drawn as it was then.
             let look = if advancing { None } else { rest::Look::new(root, &state, parent, driven) };
             let rests = look.is_some() && root.look == look;
@@ -1844,9 +1871,13 @@ impl Planner {
             let mut contacts = vec![];
             let mut pelvis_drop = 0f32;
             for (part_index, part) in root.parts.iter_mut().enumerate() {
-                if !part.shows() {
+                if !part.stands(&state) {
+                    part.withdraw(root.controller.is_some(), self.traced_sent, &mut self.traced_updates);
                     continue;
                 }
+                part.gone = None;
+                // The simulation places the pieces of a broken model.
+                let broken = state.pieces.as_ref().filter(|_| part.form == Some(Form::Broken));
                 let model = &catalog.models[part.slot];
                 let gpu = &mut self.models[part.slot];
                 let (selected,animation,looping,missing) = placement::select(
@@ -1871,7 +1902,17 @@ impl Planner {
                     part.turn_pose();
                 }
                 let mut clock=None;
-                if !model.rig.is_empty() {
+                if let Some(pieces) = broken {
+                    part.pose.starts.clear();
+                    part.pose.joints.clear();
+                    for skin in &model.rig.skins {
+                        part.pose.starts.push(part.pose.joints.len());
+                        part.pose.joints.extend(skin.joints.iter().map(|&i| pieces.joints.get(i).copied().unwrap_or(Mat4::ZERO)));
+                    }
+                    if part.previous_joints.len() != part.pose.joints.len() {
+                        part.previous_joints.clone_from(&part.pose.joints);
+                    }
+                } else if !model.rig.is_empty() {
                     let ready::Made { stats, clock: key, reused } = made.unwrap_or_else(|| {
                         let controls = Playback {
                             model: world,
@@ -2072,7 +2113,8 @@ impl Planner {
                 let section_mask = if driven { state.section_mask } else { part.section_mask };
                 // Classify rigid driven parts dynamically while they move, fade or
                 // switch LOD so they do not thrash cached static village depth.
-                let part_rigged = !model.rig.is_empty();
+                // One whose pieces lie still keeps its place in the static depth.
+                let part_rigged = !model.rig.is_empty() && broken.is_none();
                 let part_dynamic = if part_rigged {
                     true
                 } else if root.controller.is_some() && any_sun {
@@ -2084,6 +2126,7 @@ impl Planner {
                         h.write(bytemuck::bytes_of(&world));
                         h.write_u32(state.opacity.to_bits());
                         h.write_u32(section_mask);
+                        h.write_u64(broken.map_or(0, |p| p.version));
                         let non_lod_stamp = h.finish().max(1);
                         h.write_u8(part.high as u8);
                         (non_lod_stamp, h.finish().max(1))
@@ -2568,12 +2611,8 @@ impl Planner {
                         } else if let Some(skin) = piece.skin {
                             let start = part.pose.starts[skin];
                             volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
-                                leaf(
-                                    bounds
-                                        .displaced(offset)
-                                        .transform(matrix * part.pose.joints[start + bone]),
-                                    fill, None,
-                                )
+                                let joint = Some(part.pose.joints[start + bone]).filter(|j| *j != Mat4::ZERO)?;
+                                leaf(bounds.displaced(offset).transform(matrix * joint), fill, None)
                             }).collect()
                         } else {
                             piece.boxes.iter().filter_map(|&[lo, hi]| {
@@ -2811,7 +2850,9 @@ impl Planner {
                         if has_pres_sim {
                             hash.write_u32(self.pres_sim.epoch());
                         }
-                        if let Some(skin) = piece.skin {
+                        if let Some(pieces) = broken {
+                            hash.write_u64(pieces.version);
+                        } else if let Some(skin) = piece.skin {
                             let a = part.pose.starts[skin];
                             let n = model.rig.skins[skin].joints.len();
                             hash.write_u64(self.stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
@@ -2929,8 +2970,10 @@ impl Planner {
                             }
                         }
                     }
+                    let bends = piece.skin.is_some() && part_rigged;
                     let moving = matrix != old
-                        || piece.skin.is_some()
+                        || bends
+                        || part_dynamic && broken.is_some()
                         || morph != 0
                         || has_pres_sim
                         || wind_moving
@@ -3028,6 +3071,12 @@ impl Planner {
                         self.stats.skinned += piece.skin.is_some() as usize;
                     } else {
                         self.stats.culled += 1;
+                        // Its shadow is cut by the same posed bounds.
+                        if let Some(&Some(job)) = part.cluster_jobs.get(i)
+                            && piece.skin.is_some()
+                        {
+                            self.jobs.pose(job, joints);
+                        }
                     }
                     let mut piece_stamp = 0u64;
                     let compute_stamp = |wind_moving: bool| {
@@ -3073,7 +3122,7 @@ impl Planner {
                     let cut = part.cluster_jobs.get(i).copied().flatten().filter(|_| !has_wpo && !made.clear);
                     if sun_frustums.is_some() && piece_any_sun {
                         let piece_non_wind_dynamic = part_dynamic
-                            || piece.skin.is_some()
+                            || bends
                             || morph != 0
                             || has_pres_sim
                             || (bent && self.bends_moving)
@@ -3096,7 +3145,7 @@ impl Planner {
                             };
                             let (bucket, reasons) = if piece_dynamic {
                                 let mut r = CasterReasons::EMPTY;
-                                if piece.skin.is_some() {
+                                if bends {
                                     r.insert(CasterReasons::SKINNED);
                                 }
                                 if has_pres_sim {

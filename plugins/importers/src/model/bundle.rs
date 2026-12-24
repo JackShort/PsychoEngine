@@ -105,6 +105,21 @@ impl Package {
         })
     }
 }
+/// Give a model other geometry and keep its images.
+pub fn derive(
+    asset: &world::Asset,
+    bytes: &[u8],
+    change: &mut dyn FnMut(Imported) -> Result<Imported>,
+) -> Result<Vec<u8>> {
+    let mut package = Package::for_asset(asset, bytes)?;
+    package.imported = change(package.imported)?;
+    let used = package.imported.model.pieces.iter().filter_map(|p| p.material.texture);
+    ensure!(
+        used.max().is_none_or(|t| (t as usize) < package.maps.len()),
+        "a derived model names an image that its source does not have"
+    );
+    package.encode()
+}
 /// Hold the blend shapes and animation of a scene to what the project's target
 /// can carry.
 pub(super) fn check_records(name: &str, deltas: usize, keys: usize, native: bool) -> Result<()> {

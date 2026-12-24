@@ -19,6 +19,7 @@ pub mod presentation;
 pub mod recipe;
 pub mod solid;
 pub mod surface;
+pub mod wreck;
 
 #[cfg(test)]
 mod tests;

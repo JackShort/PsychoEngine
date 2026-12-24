@@ -59,6 +59,9 @@ pub struct Visual {
     /// Per-instance 32-bit visibility bitmask over authored model pieces (bit `i` = piece `i`).
     #[serde(default = "all_sections", skip_serializing_if = "is_all_sections")]
     pub section_mask: u32,
+    /// The state of a breakable model that this part shows, or always if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
     #[serde(skip_serializing_if = "default_segments")]
     pub segments: u32,
     #[serde(skip_serializing_if = "default_tube")]
@@ -159,6 +162,7 @@ impl Default for Visual {
             viewmodel: false,
             viewmodel_shadow: false,
             section_mask: u32::MAX,
+            form: None,
             segments: 24,
             tube: 0.12,
             bevel: 0.,
@@ -186,6 +190,11 @@ impl Visual {
             || self.material.as_deref() == Some(id)
             || self.materials.values().any(|v| v == id)
             || self.parts.iter().any(|p| p.uses(id))
+    }
+
+    /// Whether any part of it waits for the model to break.
+    pub fn breaks(&self) -> bool {
+        self.form == Some(Form::Broken) || self.parts.iter().any(Self::breaks)
     }
 
     /// Names the mesh this part draws, apart from its placement and material.
@@ -287,6 +296,9 @@ impl Visual {
             .is_some_and(|v| !v.valid() || self.kind == "group")
         {
             return Err("Shading belongs on geometry. Expected weight and roughness in [0,1], ior in [1,2.5] and skinSpecular in [0,1] on skin only".into());
+        }
+        if self.form == Some(Form::Broken) && self.kind != "model" {
+            return Err("form broken belongs on a model, made with destruction.breakable".into());
         }
         if self.uv_meters.is_some_and(|m| {
             !matches!(
@@ -685,7 +697,9 @@ pub mod evaluator;
 pub mod film;
 pub mod joints;
 pub mod material_override;
+pub mod pieces;
 pub mod placement;
 mod animation;
 pub use animation::*;
 pub use material_override::*;
+pub use pieces::{Form, Pieces};

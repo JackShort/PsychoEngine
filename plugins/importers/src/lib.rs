@@ -79,6 +79,15 @@ impl ImporterHost for ImportersHost {
         crate::model::pipeline::prep::mesh::decode(asset, bytes)
     }
 
+    fn derive_model(
+        &self,
+        asset: &world::Asset,
+        bytes: &[u8],
+        change: &mut dyn FnMut(art::visual::Imported) -> Result<art::visual::Imported>,
+    ) -> Result<Vec<u8>> {
+        crate::model::pipeline::bundle::derive(asset, bytes, change)
+    }
+
     fn from_fab(&self, root: &Path, project: &mut Project, args: &Value) -> Result<Value> {
         crate::model::pipeline::from_fab(root, project, args)
     }

@@ -27,6 +27,8 @@ pub(super) struct Look {
     layer_blend: Option<f32>,
     layer_blend_offset: Option<f32>,
     beyond: bool,
+    /// Where the pieces of a broken model are.
+    pieces: Option<u64>,
 }
 impl Look {
     /// `None` for an actor whose look is more than plain numbers.
@@ -45,6 +47,7 @@ impl Look {
             layer_blend: state.layer_blend,
             layer_blend_offset: state.layer_blend_offset,
             beyond: root.home.as_ref().is_some_and(|h| h.far),
+            pieces: state.pieces.as_ref().map(|p| p.version),
         })
     }
 }

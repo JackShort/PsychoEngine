@@ -535,12 +535,17 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
     let mut reg = PluginRegistry::new();
     reg.register(DestructionPlugin).unwrap();
 
-    // Verify all 9 components and 25 methods in script_schema & generated .d.ts!
+    // Verify all components and methods in script_schema & generated .d.ts!
     let schema = DestructionPlugin.script_schema();
-    assert_eq!(schema.components.len(), 9);
-    assert_eq!(schema.methods.len(), 25);
+    assert_eq!(schema.components.len(), 10);
+    assert_eq!(schema.methods.len(), 30);
     let dts = typescript_declarations(&reg);
     for method in [
+        "condition",
+        "breaks",
+        "strike",
+        "collapse",
+        "repair",
         "event",
         "events",
         "ownerMotion",
@@ -1460,13 +1465,13 @@ fn live_wgpu_pipelines_bind_groups_and_command_encoding_validate() {
 
 #[cfg(feature = "author")]
 #[test]
-fn author_plugin_registers_16_commands_9_schemas_and_executes_cooker_and_patch_ops() {
+fn author_plugin_registers_its_commands_and_schemas_and_executes_cooker_and_patch_ops() {
     use engine::plugin::AuthorPluginRegistry;
 
     let mut reg = AuthorPluginRegistry::new();
     reg.register(DestructionPlugin).unwrap();
-    assert_eq!(reg.commands().len(), 16);
-    assert_eq!(reg.schemas().len(), 9);
+    assert_eq!(reg.commands().len(), 17);
+    assert_eq!(reg.schemas().len(), 10);
 
     for cmd in [
         "destruction.describe",
@@ -1481,6 +1486,7 @@ fn author_plugin_registers_16_commands_9_schemas_and_executes_cooker_and_patch_o
         "destruction.inspectSolid",
         "destruction.compileSolid",
         "destruction.compile",
+        "destruction.breakable",
         "destruction.configure",
         "destruction.clear",
         "destruction.status",
@@ -1499,6 +1505,7 @@ fn author_plugin_registers_16_commands_9_schemas_and_executes_cooker_and_patch_o
         "destruction.Node",
         "destruction.FragmentPolicy",
         "destruction.Debris",
+        "destruction.Breakable",
     ] {
         assert!(reg.schema(schema_name).is_some(), "missing schema {schema_name}");
     }
@@ -1781,4 +1788,105 @@ fn without_gpu(why: impl std::fmt::Display) {
     let thread = std::thread::current();
     let test = thread.name().unwrap_or("test");
     let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{test}: skipped without a graphics card: {why}\n").as_bytes());
+}
+
+/// A glTF file of boxes, each its own solid.
+#[cfg(feature = "author")]
+fn boxes_glb(boxes: &[(Vec3, Vec3)]) -> Vec<u8> {
+    let (mut places, mut normals, mut indices) = (vec![], vec![], vec![]);
+    for &(lo, hi) in boxes {
+        for axis in 0..3 {
+            for side in [0., 1.] {
+                let mut n = Vec3::ZERO;
+                n[axis] = side * 2. - 1.;
+                let first = places.len() as u32;
+                for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                    let mut p = Vec3::ZERO;
+                    (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3]) = (side, u, v);
+                    places.push((lo + (hi - lo) * p).to_array());
+                    normals.push(n.to_array());
+                }
+                let q = if side > 0. { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+                indices.extend(q.map(|i| first + i));
+            }
+        }
+    }
+    let (n, k) = (places.len(), indices.len());
+    let (lo, hi) = places.iter().fold((Vec3::MAX, Vec3::MIN), |b, p| (b.0.min((*p).into()), b.1.max((*p).into())));
+    let bytes = |v: &[[f32; 3]]| v.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    let mut bin = [bytes(&places), bytes(&normals)].concat();
+    bin.extend(indices.iter().flat_map(|i| i.to_le_bytes()));
+    let mut text = json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}], "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": n * 12}, {"buffer": 0, "byteOffset": n * 12, "byteLength": n * 12}, {"buffer": 0, "byteOffset": n * 24, "byteLength": k * 4}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": n, "type": "VEC3", "min": lo.to_array(), "max": hi.to_array()},
+            {"bufferView": 1, "componentType": 5126, "count": n, "type": "VEC3"}, {"bufferView": 2, "componentType": 5125, "count": k, "type": "SCALAR"}]})
+    .to_string()
+    .into_bytes();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut out = b"glTF\x02\0\0\0".to_vec();
+    out.extend((28 + text.len() as u32 + bin.len() as u32).to_le_bytes());
+    for (kind, part) in [(b"JSON", &text), (b"BIN\0", &bin)] {
+        out.extend((part.len() as u32).to_le_bytes());
+        out.extend(kind);
+        out.extend(part);
+    }
+    out
+}
+
+/// From a plain glTF file to a building that loses pieces.
+#[cfg(feature = "author")]
+#[test]
+fn a_finished_model_is_cut_attached_and_breaks_in_a_run() {
+    pe_importers::register_all();
+    let root = std::env::temp_dir().join(format!("pe-breakable-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    let v = Vec3::new;
+    let glb = boxes_glb(&[
+        (v(-6., 0., -6.), v(6., 0.3, 6.)),
+        (v(-6., 0.3, -6.), v(6., 9., -5.6)),
+        (v(-6., 0.3, 5.6), v(6., 9., 6.)),
+        (v(-6., 0.3, -5.6), v(-5.6, 9., 5.6)),
+        (v(5.6, 0.3, -5.6), v(6., 9., 5.6)),
+        (v(-6., 9., -6.), v(6., 9.3, 6.)),
+    ]);
+    let digest = world::digest(&glb);
+    engine::assets::persist(&root, &digest, &glb).unwrap();
+    let mut p = world::fixtures::example();
+    p.game.terrain = Some(flat_terrain());
+    p.scene.entities.clear();
+    let asset = json!({"source": engine::assets::source_name(&digest, "glb"), "digest": digest, "format": "glb", "bytes": glb.len(),
+        "license": "own", "author": "own", "distribute": true, "settings": {"visual": true, "pivot": "source"}});
+    p.assets.insert("hut".into(), serde_json::from_value(asset).unwrap());
+    let mut e = make_entity("hut");
+    e.components.transform.translation = [20., 0., 0.];
+    e.components.visual = serde_json::from_value(json!({"kind": "model", "asset": "hut"})).unwrap();
+    p.scene.entities.push(e);
+    let made = crate::author::breakable(&root, &mut p, &json!({"asset": "hut", "health": 500, "recipe": {"pieces": 40, "seed": 5}})).unwrap();
+    assert_eq!((&made["asset"], &made["entities"]), (&json!("hut.broken"), &json!(["hut"])), "{made}");
+    let pieces = made["report"]["pieces"].as_u64().unwrap();
+    assert!((20..80).contains(&pieces) && made["report"]["onGround"] == 1, "{made}");
+    assert!(DestructionPlugin.validate_project(&p).is_empty(), "{:?}", DestructionPlugin.validate_project(&p));
+    // A second cut replaces the first and attaches only once.
+    crate::author::breakable(&root, &mut p, &json!({"asset": "hut", "health": 500, "recipe": {"pieces": 40, "seed": 5}})).unwrap();
+    assert_eq!(p.scene.entities[0].components.visual.as_ref().unwrap().parts.len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let mut state = DestructionPlugin.init(&InitCtx { project: &p, config: &json!({}), seed: 7 }).unwrap();
+    let (stage, registry, others) = (Stage::from_project(&p), PluginRegistry::new(), BTreeMap::new());
+    let mut physics = Physics::new(Default::default()).unwrap();
+    let mut poses = BTreeMap::from([("hut".to_owned(), Presentation { translation: [20., 0., 0.], ..Default::default() })]);
+    let args = json!({"target": "hut", "point": [26, 5, 0], "radius": 3, "damage": 60});
+    let state = state.as_mut();
+    let reply = DestructionPlugin.script_command(state, "strike", &args, &mut make_tick_ctx(0, &stage, &mut physics, &mut poses, &others, &registry)).unwrap();
+    assert!(reply["accepted"] == true && reply["affected"] == 1, "{reply}");
+    for tick in 1..400 {
+        DestructionPlugin.pre_physics(state, &mut make_tick_ctx(tick, &stage, &mut physics, &mut poses, &others, &registry)).unwrap();
+        physics.step(&stage.terrain, -100.).unwrap();
+        DestructionPlugin.post_physics(state, &mut make_tick_ctx(tick, &stage, &mut physics, &mut poses, &others, &registry)).unwrap();
+    }
+    let now = DestructionPlugin.script_query(state, "condition", &json!({"target": "hut"}), &make_query_ctx(400, &stage, &physics, &poses, &others, &registry)).unwrap();
+    assert!(now["broken"] == true && now["moving"] == 0 && now["health"].as_f64().unwrap() <= 440., "{now}");
+    let shown = state.pieces("hut", 1.).unwrap();
+    assert_eq!(shown.joints.len() as u64, pieces + made["report"]["heaps"].as_u64().unwrap());
 }

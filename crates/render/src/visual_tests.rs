@@ -570,6 +570,54 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
 }
 
 #[test]
+fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
+    use world::visual::Pieces;
+    let p = project(json!([{"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"wall","form":"whole",
+        "parts":[{"kind":"model","asset":"pieces","form":"broken"},{"kind":"box","form":"whole"},{"kind":"sphere"}]}}}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "wall");
+    triangle(&mut manifest, &mut stream, "box");
+    triangle(&mut manifest, &mut stream, "sphere");
+    manifest.visuals.slots = vec![0, 3, 1, 2];
+    let first = stream.indices.len();
+    for joint in 0..2 {
+        for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+            stream.indices.push(stream.vertices.len() as u32);
+            let mut v = ModelVertex::new(pos + Vec3::X * 3. * joint as f32, Vec3::Z, Vec2::ZERO);
+            v.joints[0] = joint;
+            stream.vertices.push(v);
+        }
+    }
+    let mut model = Model { source: "pieces".into(), pieces: vec![Piece::measure(&stream, first).unwrap()], ..Default::default() };
+    model.pieces[0].skin = Some(0);
+    model.rig.nodes = vec![Node::default(), Node::default()];
+    model.rig.skins.push(Skin { joints: vec![0, 1], inverse: vec![Mat4::IDENTITY.to_cols_array(); 2] });
+    manifest.visuals.models.push(model);
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    let mut state = Presentation::default();
+    let mut look = |state: &Presentation, reset| {
+        plan.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| Some(state.clone()));
+        (plan.opaque.draws.iter().map(|d| d.instances.len()).sum::<usize>(), plan.stats.skinned, plan.joints.iter().map(|j| (j.previous, j.current)).collect::<Vec<_>>())
+    };
+    // The wall, its box and the sphere, which belongs to the whole like its parent.
+    assert_eq!(look(&state, true), (3, 0, vec![]));
+    let moved = Mat4::from_translation(vec3(0., 2., 0.));
+    state.pieces = Some(Pieces { version: 1, joints: vec![Mat4::IDENTITY, moved].into() });
+    let (n, skinned, joints) = look(&state, false);
+    assert_eq!((n, skinned), (1, 1));
+    assert_eq!(joints, [(Mat4::IDENTITY, Mat4::IDENTITY), (moved, moved)], "pieces that just appeared have not moved yet");
+    let further = Mat4::from_translation(vec3(0., 5., 0.));
+    state.pieces = Some(Pieces { version: 2, joints: vec![Mat4::ZERO, further].into() });
+    let (_, _, joints) = look(&state, false);
+    assert_eq!(joints[1], (moved, further));
+    assert_eq!(joints[0].1, Mat4::ZERO);
+    // Put together again.
+    state.pieces = None;
+    assert_eq!(look(&state, false).0, 3);
+}
+
+#[test]
 fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
     let p = project(json!([{"id":"rig","name":"Rig","components":{
         "Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"lift"}

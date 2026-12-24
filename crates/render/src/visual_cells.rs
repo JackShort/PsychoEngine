@@ -92,10 +92,11 @@ impl Want {
 
 impl Cells {
     /// Count the room that `catalog` sets aside. `jobs` are the cluster rows of
-    /// the scene itself.
-    pub(super) fn new(catalog: &Catalog, shared: usize, first_tag: u32, jobs: &Jobs) -> Result<Self, String> {
+    /// the scene itself, `breaks` its models that only show once they broke.
+    pub(super) fn new(catalog: &Catalog, shared: usize, first_tag: u32, jobs: &Jobs, breaks: &BTreeSet<usize>) -> Result<Self, String> {
         let copies = catalog.copies()?;
-        let reserved = (0..catalog.hierarchy.len()).filter(|&i| copies[catalog.hierarchy[i].slot as usize][1] > 0).collect();
+        let slot = |i: usize| catalog.hierarchy[i].slot as usize;
+        let reserved = (0..catalog.hierarchy.len()).filter(|&i| copies[slot(i)][1] > 0 || breaks.contains(&slot(i))).collect();
         Ok(Self {
             shared,
             rows: Ledger::new(&catalog.hierarchy, reserved, jobs),
@@ -317,11 +318,13 @@ impl Planner {
             parts: vec![],
             look: None,
             hidden: None,
+            breaks: false,
+            broken: false,
             last_parent: anchor.fallback,
         };
         let rtt: BTreeMap<&str, u32> = self.rtt_slots.iter().map(|(k, &v)| (k.as_str(), v)).collect();
         let mut slots = |v: &Visual| manifest.visuals.cells.get(&v.geometry_key()).map(|c| c.slot);
-        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, false, true, true, false, false, true, "Visual")?;
+        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, false, true, true, false, false, true, None, "Visual")?;
         Ok(root)
     }
 

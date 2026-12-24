@@ -2199,6 +2199,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
           v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
+      }
+      if let Some(v)=&mut r.world.visuals{
+          v.watch_breaks(|id|game.run.state.broken(id));
           if v.follow_cells(&self.queue,&r.world.manifest.visuals,!camera.live){
               let vm_u=self.bind.viewmodel_uniform();
               self.targets.rebind_models(&self.device,&self.program,&self.steady,vm_u);

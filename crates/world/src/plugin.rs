@@ -42,6 +42,11 @@ pub trait PluginState: Any + Send + Sync {
     fn digest(&self) -> String {
         crate::digest(&self.snapshot())
     }
+    /// Where the pieces of an entity's broken model are, or `None` while it is whole.
+    /// `alpha` runs from the tick before to this one. See [`crate::visual::Form`].
+    fn pieces(&self, _entity: &str, _alpha: f32) -> Option<crate::visual::Pieces> {
+        None
+    }
 }
 
 impl Clone for Box<dyn PluginState> {

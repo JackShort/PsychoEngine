@@ -1,5 +1,10 @@
 # Destruction
 
+Two tools for things that break:
+
+- **A finished model**, such as a detailed building, that takes damage, loses pieces and comes down. One command prepares it. See [Break a finished model](BREAKABLE.md).
+- **An assembly** of prepared parts that a game script controls one by one. This page and [RUNTIME.md](RUNTIME.md) describe it.
+
 Walls, arches and vehicles that break into prepared pieces. A piece carries its mass and speed when it comes loose, and the support of the rest is computed again. Chips and dust are drawn on the GPU.
 
 ## Use it

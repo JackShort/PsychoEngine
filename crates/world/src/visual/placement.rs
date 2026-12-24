@@ -48,7 +48,8 @@ impl Anchor {
         let mut current = entity;
         loop {
             let c = &current.components;
-            if controller.is_none() && (c.driver.is_some() || c.body.is_some()) {
+            let breaks = c.visual.as_ref().is_some_and(Visual::breaks);
+            if controller.is_none() && (c.driver.is_some() || c.body.is_some() || breaks) {
                 controller = Some(current.id.clone());
             }
             let t = &c.transform;

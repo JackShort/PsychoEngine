@@ -259,6 +259,7 @@ impl Physics {
         self.0.config.validate()?;
         self.check_links()?;
         for (id,owner) in &self.0.cell_owners {self.validate_cell(id,owner)?;}
+        self.validate_pieces()?;
         let stored = &self.0.joint_impulses;
         if (!stored.is_empty() && stored.len() != self.0.config.joints.len())
             || stored.iter().flatten().any(|x| !x.is_finite())

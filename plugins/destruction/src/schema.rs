@@ -20,7 +20,7 @@ use world::{Issue, Project, Result, valid_id};
 
 /// Short component names recognized under `PluginData["destruction.<Name>"]`
 /// and legacy `Extensions["destruction"]["<Name>"]`.
-pub const COMPONENT_NAMES: [&str; 9] = [
+pub const COMPONENT_NAMES: [&str; 10] = [
     "Collection",
     "Links",
     "Dispatch",
@@ -30,6 +30,7 @@ pub const COMPONENT_NAMES: [&str; 9] = [
     "Node",
     "FragmentPolicy",
     "Debris",
+    "Breakable",
 ];
 
 fn is_false(value: &bool) -> bool {
@@ -211,6 +212,17 @@ pub struct DestructionConfig {
     /// Optional inline destructible assemblies (merged with entity-attached components).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assemblies: Vec<AssemblySpec>,
+    /// Lumps of breakable models that may be physics bodies at one time (`0..=4096`, default
+    /// `160`). More of them fall on their own and hit only the ground.
+    #[serde(default = "default_loose_bodies", skip_serializing_if = "is_default_loose_bodies")]
+    pub loose_bodies: u32,
+}
+
+fn default_loose_bodies() -> u32 {
+    160
+}
+fn is_default_loose_bodies(n: &u32) -> bool {
+    *n == default_loose_bodies()
 }
 
 impl Default for DestructionConfig {
@@ -226,6 +238,7 @@ impl Default for DestructionConfig {
             min_impact_floor: 0.0,
             materials: BTreeMap::new(),
             assemblies: Vec::new(),
+            loose_bodies: default_loose_bodies(),
         }
     }
 }
@@ -296,6 +309,9 @@ impl DestructionConfig {
             }
             mat.validate(name)?;
         }
+        if self.loose_bodies > 4096 {
+            return Err("destruction.looseBodies must be within [0, 4096]".into());
+        }
         let mut seen = BTreeSet::new();
         for asm in &self.assemblies {
             if !seen.insert(asm.id.as_str()) {
@@ -330,6 +346,11 @@ impl DestructionConfig {
             }
         }
 
+        issues.extend(crate::wreck::Wrecks::check(project).into_iter().map(|(id, message)| Issue {
+            rule: "destruction.breakable".into(),
+            path: format!("scene.entities.{id}.components.PluginData.destruction.Breakable"),
+            message,
+        }));
         for entity in &project.scene.entities {
             let eid = &entity.id;
             if let Some(val) = read_entity_component_raw(entity, "Collection") {
@@ -1114,6 +1135,46 @@ impl NodeComponent {
             return Err(format!("destruction.Node.owner {o:?} is not a valid id"));
         }
         Ok(())
+    }
+}
+
+/// A finished model that hits knock pieces off, until what is left cannot stand.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
+#[pe(
+    name = "destruction.Breakable",
+    summary = "A finished model that breaks into pieces where it is hit and falls when it loses its support. destruction.breakable makes the pieces."
+)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct BreakableComponent {
+    /// The asset with the pieces.
+    pub model: String,
+    /// Damage that wears all of it down. Each piece holds a share that grows with its size.
+    pub health: f32,
+    /// How many times its own load a join carries before it gives way.
+    pub reserve: f32,
+    /// Share of the pieces' health at which the rest comes down by itself. 0 never does that.
+    pub collapse: f32,
+    /// Make what still stands solid. An authored Body keeps its layers and is replaced once a
+    /// piece is gone.
+    pub collision: bool,
+}
+
+impl Default for BreakableComponent {
+    fn default() -> Self {
+        Self { model: String::new(), health: 1000., reserve: 2.5, collapse: 0.3, collision: true }
+    }
+}
+
+impl BreakableComponent {
+    pub fn read(raw: &Value) -> Result<Self> {
+        let c: Self = world::parse_json_value(raw).map_err(|e| format!("destruction.Breakable: {e}"))?;
+        if !valid_id(&c.model) {
+            return Err("destruction.Breakable.model must name the asset that destruction.breakable made".into());
+        }
+        if !(0.001..=1e9).contains(&c.health) || !(1.0..=1000.).contains(&c.reserve) || !(0.0..=1.).contains(&c.collapse) {
+            return Err("destruction.Breakable needs health above 0, reserve of 1 or more and collapse in 0..=1".into());
+        }
+        Ok(c)
     }
 }
 

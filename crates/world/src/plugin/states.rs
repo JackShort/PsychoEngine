@@ -67,6 +67,11 @@ impl PluginStates {
         self.0.get_mut(id).map(Box::as_mut)
     }
 
+    /// Where the pieces of an entity's broken model are, from the plugin that broke it.
+    pub fn pieces(&self, entity: &str, alpha: f32) -> Option<crate::visual::Pieces> {
+        self.0.values().find_map(|state| state.pieces(entity, alpha))
+    }
+
     pub fn get<T: PluginState + 'static>(&self, id: &str) -> Option<&T> {
         self.0.get(id)?.as_any().downcast_ref::<T>()
     }

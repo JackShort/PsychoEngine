@@ -1,5 +1,5 @@
 //! Unified simulation runtime (`DestructionState` + `SimPlugin` + canonical `b"PEDE"`
-//! binary snapshot/restore + 25-method Psychoscript API parity).
+//! binary snapshot/restore + Psychoscript API parity).
 
 use crate::contact;
 use crate::damage;
@@ -9,11 +9,12 @@ use crate::events;
 use crate::graph::{self, Graph};
 use crate::requests::{self, arg_set, arg_u32, arg_vec3};
 use crate::schema::{
-    CollectionComponent, ContactTailComponent, DebrisComponent, DestructionConfig,
+    BreakableComponent, CollectionComponent, ContactTailComponent, DebrisComponent, DestructionConfig,
     DispatchComponent, FragmentPolicyComponent, HistoryComponent, LinksComponent, NodeComponent,
     ScheduledComponent, read_entity_component_raw,
 };
 use crate::sets::{self, Edge, Flags, PartSet, Size};
+use crate::wreck::{self, Wrecks};
 use crate::{
     ABSENT, CONFLICT, DestructionPlugin, ID, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL, N,
     PAYLOAD_WORDS, RANGE, Reply, STALE, canon_f32,
@@ -33,6 +34,8 @@ const SNAPSHOT_MAGIC: &[u8; 4] = b"PEDE";
 const SNAPSHOT_VERSION: u32 = 1;
 /// Sets with their length, and arrays without the zeros at their end.
 const SNAPSHOT_VERSION_WIDE: u32 = 2;
+/// One of the above, followed by the breakable models that were struck.
+const SNAPSHOT_VERSION_WRECKS: u32 = 3;
 const MAX_SNAPSHOT_COLLECTIONS: usize = 4096;
 const MAX_SNAPSHOT_NODES: usize = 1 << 20;
 const MAX_SNAPSHOT_CONFIG: usize = 256 << 20;
@@ -140,6 +143,9 @@ pub struct DestructionState {
     pub config: DestructionConfig,
     pub collections: BTreeMap<String, CollectionRuntime>,
     pub nodes: BTreeMap<String, NodeComponent>,
+
+    /// Finished models that break, and what has become of them.
+    pub wrecks: Wrecks,
 
     // --- Derived deterministic cache (rebuilt on post_physics and restore) ---
     pub debris_packets: Vec<DebrisPacket>,
@@ -295,6 +301,7 @@ impl DestructionState {
             config,
             collections,
             nodes,
+            wrecks: Wrecks::from_project(project)?,
             debris_packets: Vec::new(),
         };
         state.rebuild_derived();
@@ -675,7 +682,46 @@ impl PluginState for DestructionState {
         Box::new(self.clone())
     }
 
+    fn pieces(&self, entity: &str, alpha: f32) -> Option<world::visual::Pieces> {
+        self.wrecks.pieces(entity, alpha)
+    }
+
     fn snapshot(&self) -> Vec<u8> {
+        let own = self.snapshot_assemblies();
+        if self.wrecks.is_empty() {
+            return own;
+        }
+        let mut w = Writer::new(false);
+        w.bytes(SNAPSHOT_MAGIC);
+        w.u32(SNAPSHOT_VERSION_WRECKS);
+        w.u32(own.len() as u32);
+        w.bytes(&own);
+        w.bytes(&self.wrecks.save());
+        w.out
+    }
+
+    fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut r = Reader::new(bytes);
+        if r.take(4)? != SNAPSHOT_MAGIC {
+            return Err("invalid pe-destruction snapshot magic".into());
+        }
+        if r.u32()? != SNAPSHOT_VERSION_WRECKS {
+            self.restore_assemblies(bytes)?;
+            self.wrecks.clear();
+            return Ok(());
+        }
+        let own = r.u32()? as usize;
+        let own = r.take(own)?;
+        let mut wrecks = self.wrecks.clone();
+        wrecks.load(&bytes[12 + own.len()..])?;
+        self.restore_assemblies(own)?;
+        self.wrecks = wrecks;
+        Ok(())
+    }
+}
+
+impl DestructionState {
+    fn snapshot_assemblies(&self) -> Vec<u8> {
         let wide = self.collections.values().any(|rt| !rt.small())
             || self
                 .nodes
@@ -908,7 +954,7 @@ impl PluginState for DestructionState {
         w.out
     }
 
-    fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+    fn restore_assemblies(&mut self, bytes: &[u8]) -> Result<()> {
         let mut r = Reader::new(bytes);
         if r.take(4)? != SNAPSHOT_MAGIC {
             return Err("invalid pe-destruction snapshot magic".into());
@@ -1491,7 +1537,8 @@ impl SimPlugin for DestructionPlugin {
                 ));
             }
         }
-        Ok(())
+        let most = dest.config.loose_bodies as usize;
+        dest.wrecks.before(ctx, most)
     }
 
     fn post_physics(&self, state: &mut dyn PluginState, ctx: &mut TickCtx<'_>) -> Result<()> {
@@ -1535,8 +1582,7 @@ impl SimPlugin for DestructionPlugin {
             couple_atmo,
         )
         .map_err(|code| format!("destruction.debris.publish failed (code {code})"))?;
-
-        Ok(())
+        dest.wrecks.after(ctx)
     }
 
     fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
@@ -1545,6 +1591,7 @@ impl SimPlugin for DestructionPlugin {
             .downcast_mut::<DestructionState>()
             .ok_or("invalid DestructionState")?;
         destruction.shift(delta);
+        destruction.wrecks.shift(delta);
         Ok(())
     }
 
@@ -1578,6 +1625,7 @@ impl SimPlugin for DestructionPlugin {
                 }
             }
         }
+        new.wrecks.carry(&old.wrecks, |id| carry_all || carry.entities.iter().any(|e| e == id));
         new.rebuild_derived();
         Ok(())
     }
@@ -1656,9 +1704,14 @@ impl SimPlugin for DestructionPlugin {
                     summary: DebrisComponent::COMPONENT_SUMMARY,
                     schema: DebrisComponent::component_schema(),
                 },
+                ComponentSchemaDesc {
+                    name: BreakableComponent::COMPONENT_NAME,
+                    summary: BreakableComponent::COMPONENT_SUMMARY,
+                    schema: BreakableComponent::component_schema(),
+                },
             ],
-            methods: vec![
-                // --- 14 Queries ---
+            methods: [wreck::methods(), vec![
+                // --- Queries ---
                 ScriptMethodDesc::query(
                     "event",
                     "Query a single committed destruction event by sequence number.",
@@ -1815,7 +1868,7 @@ impl SimPlugin for DestructionPlugin {
                         "count": {"type": "integer"}, "lanes": {"type": "integer"}, "offsetSamples": u32_arr, "points": vec3_arr
                     }}),
                 ),
-                // --- 11 Commands ---
+                // --- Commands ---
                 ScriptMethodDesc::command(
                     "apply",
                     "Apply immediate or scheduled damage/weakening/break/repair load across selected bonds.",
@@ -1917,7 +1970,8 @@ impl SimPlugin for DestructionPlugin {
                     }}),
                     ack,
                 ),
-            ],
+            ]]
+            .concat(),
         }
     }
 
@@ -1985,7 +2039,7 @@ impl SimPlugin for DestructionPlugin {
             "emission" => Ok(debris::emission(rt, args)),
             "bursts" => Ok(debris::bursts(rt)),
             "landings" => Ok(debris::landings(rt, args)),
-            _ => Err(format!("unknown destruction query destruction.{method}")),
+            _ => wreck::query(&dest.wrecks, method, args).ok_or_else(|| format!("unknown destruction query destruction.{method}")),
         }
     }
 
@@ -2026,7 +2080,7 @@ impl SimPlugin for DestructionPlugin {
                 };
                 Ok(reply.to_json())
             }
-            _ => Err(format!("unknown destruction command destruction.{method}")),
+            _ => wreck::command(&mut dest.wrecks, method, args, ctx)?.ok_or_else(|| format!("unknown destruction command destruction.{method}")),
         }
     }
 }

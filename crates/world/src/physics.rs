@@ -27,6 +27,7 @@ mod mesh;
 use mesh::SharedBody;
 pub(crate) use mesh::text;
 mod motion;
+mod pieces;
 mod planar;
 pub use planar::Plane;
 mod query;
@@ -1036,6 +1037,9 @@ struct Snapshot {
     bodies: BTreeMap<String, Entry>,
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
     cell_owners: BTreeMap<String,String>,
+    /// Bodies that came off an entity, see `pieces`.
+    #[serde(default, rename = "pieceOwners", skip_serializing_if = "BTreeMap::is_empty")]
+    piece_owners: BTreeMap<String,String>,
     events: Vec<ContactEvent>,
     /// Joints broken during the most recent physics tick, in joint index order.
     #[serde(default, rename = "brokenJoints", skip_serializing_if = "Vec::is_empty")]

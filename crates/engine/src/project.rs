@@ -246,7 +246,7 @@ pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Lo
 /// stores the author's settings directly and a prepared model stores them as its
 /// recipe, so look in both. The player finds them at the top level.
 fn live_simulation(settings:&Value)->Vec<(&'static str,Value)>{
-    ["liveCloth","cloth","liveGroom","groomSim"].into_iter().filter_map(|key|{
+    ["liveCloth","cloth","liveGroom","groomSim","breakable"].into_iter().filter_map(|key|{
         let value=[Some(settings),settings.get("recipe")].into_iter().flatten().find_map(|v|v.get(key))?;
         (value.is_boolean()||value.is_object()).then(||(key,value.clone()))
     }).collect()

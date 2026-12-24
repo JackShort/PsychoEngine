@@ -76,10 +76,14 @@ impl Jobs{
         entry
     }
     pub fn reset(&mut self){
-        for row in &mut self.rows{row.instance=None;row.wind=false;}
+        for row in &mut self.rows{row.instance=None;row.wind=false;row.joint_base=0;}
     }
     pub fn set_wind(&mut self,index:usize,wind:bool){
         self.rows[index].wind=wind;
+    }
+    /// Pose the bounds of a skinned placement that only casts a shadow this frame.
+    pub fn pose(&mut self,index:usize,joint_base:u32){
+        self.rows[index].joint_base=joint_base;
     }
     pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
         self.submit_cluster(index,instance,matrix,Style::default(),0,false,false)
@@ -633,7 +637,7 @@ impl Cuts{
         if let Some(sk)=&mut self.skinned_gpu{
             sk.upload_meta.clear();
             for (entry,job) in self.elements.iter().zip(&jobs.rows){
-                let jb=if entry.instance.is_some()&&entry.skinned{job.joint_base}else{0};
+                let jb=if entry.skinned{job.joint_base}else{0};
                 sk.upload_meta.push([jb,entry.nodes[0],entry.roots,entry.nodes[1]]);
             }
             q.write_buffer(&sk.skin_meta,0,bytemuck::cast_slice(&sk.upload_meta));

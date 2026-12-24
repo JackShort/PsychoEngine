@@ -11,7 +11,7 @@
 
 use crate::cook;
 use crate::schema::{
-    COMPONENT_NAMES, CollectionComponent, ContactTailComponent, DebrisComponent, DestructionConfig,
+    BreakableComponent, COMPONENT_NAMES, CollectionComponent, ContactTailComponent, DebrisComponent, DestructionConfig,
     DispatchComponent, FragmentPolicyComponent, HistoryComponent, LinksComponent, NodeComponent,
     ScheduledComponent, read_entity_component_raw,
 };
@@ -101,6 +101,12 @@ impl AuthorPlugin for DestructionPlugin {
             plugin: "destruction",
             summary: FragmentPolicyComponent::COMPONENT_SUMMARY,
             schema: FragmentPolicyComponent::component_schema(),
+        })?;
+        reg.register(SchemaDef {
+            name: BreakableComponent::COMPONENT_NAME,
+            plugin: "destruction",
+            summary: BreakableComponent::COMPONENT_SUMMARY,
+            schema: BreakableComponent::component_schema(),
         })?;
         reg.register(SchemaDef {
             name: DebrisComponent::COMPONENT_NAME,
@@ -323,6 +329,19 @@ pub fn register_project_commands(reg: &mut CommandRegistry) -> Result<()> {
         }),
     })?;
     reg.register(CommandDef {
+        name: "destruction.breakable",
+        domain: "destruction",
+        grant: "stage",
+        effect: "edit",
+        signature: "base level? asset into? recipe?:object health?:number attach?:boolean",
+        result: "revision details:object",
+        summary: "Cut a finished model into pieces that a hit can knock off, with closed breaks, supports, falling shapes and rubble, and give it to every entity that shows the model.",
+        handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
+            let root = ctx.root()?.to_path_buf();
+            ctx.edit("destruction.breakable", args, |proj| breakable(&root, proj, args))
+        }),
+    })?;
+    reg.register(CommandDef {
         name: "destruction.clear",
         domain: "destruction",
         grant: "stage",
@@ -418,6 +437,80 @@ pub fn apply_destruction_edit(project: &mut Project, op: &str, args: &Value) -> 
         }
         _ => bail!("unsupported destruction edit op {op}"),
     }
+}
+
+/// Make the pieces of a model as an asset of its own and put them on the entities that show it.
+pub fn breakable(root: &std::path::Path, project: &mut Project, args: &Value) -> Result<Value> {
+    let asset = args.text("asset")?;
+    let source = project.assets.get(asset).cloned().with_context(|| format!("unknown asset {asset}"))?;
+    ensure!(
+        matches!(source.format.as_str(), "model" | "glb" | "gltf") && source.settings.get("breakable").is_none(),
+        "asset {asset} must be a whole model"
+    );
+    let own = format!("{asset}.broken");
+    let into = engine::error::id(args.opt("into").unwrap_or(&own))?.to_owned();
+    ensure!(into != asset, "into must name another asset");
+    let recipe: cook::wreck::Recipe = match args.get("recipe") {
+        None | Some(Value::Null) => Default::default(),
+        Some(v) => serde_json::from_value(v.clone()).context("recipe")?,
+    };
+    cook::author::resolve(&recipe.material, None).map_err(anyhow::Error::msg)?;
+    let bytes = engine::assets::bytes(root, &source)?;
+    let mut made = None;
+    let packed = engine::importers::derive_model(&source, &bytes, &mut |data| {
+        let wreck = cook::wreck::cut(&data, &recipe)?;
+        made = Some((wreck.table, wreck.report));
+        Ok(wreck.model)
+    })?;
+    let (table, report) = made.context("the importer made no model")?;
+    let digest = world::digest(&packed);
+    engine::assets::persist(root, &digest, &packed)?;
+    let mut settings = json!({ "breakable": table, "recipe": recipe, "of": asset, "report": report });
+    // It is drawn like its source: with clusters, near support and detail as chosen there.
+    for key in ["clustered", "nearSupportKiB", "vertexColors"] {
+        if let Some(v) = source.settings.get(key) {
+            settings[key] = v.clone();
+        }
+    }
+    project.assets.insert(
+        into.clone(),
+        world::Asset {
+            source: engine::assets::source_name(&digest, "model"),
+            digest,
+            format: "model".into(),
+            bytes: packed.len(),
+            settings,
+            ..source
+        },
+    );
+    if !project.game.plugin_configs.contains_key("destruction") {
+        project.game.plugin_configs.insert("destruction".into(), json!({}));
+    }
+    let mut entities = vec![];
+    if args.get("attach") != Some(&Value::Bool(false)) {
+        for e in &mut project.scene.entities {
+            let Some(v) = e.components.visual.as_mut().filter(|v| v.asset.as_deref() == Some(asset)) else { continue };
+            v.form = Some(world::visual::Form::Whole);
+            v.parts.retain(|p| p.form != Some(world::visual::Form::Broken));
+            v.parts.push(world::Visual {
+                kind: "model".into(),
+                form: Some(world::visual::Form::Broken),
+                asset: Some(into.clone()),
+                size: v.size,
+                material: v.material.clone(),
+                materials: v.materials.clone(),
+                ..Default::default()
+            });
+            let mut component = json!({ "model": into });
+            if let Some(h) = args.get("health").filter(|h| !h.is_null()) {
+                component["health"] = h.clone();
+            }
+            BreakableComponent::read(&component).map_err(anyhow::Error::msg)?;
+            e.components.plugin_data.insert(BreakableComponent::COMPONENT_NAME.into(), component);
+            entities.push(e.id.clone());
+        }
+    }
+    Ok(json!({ "op": "destruction.breakable", "asset": into, "bytes": packed.len(), "entities": entities, "report": report }))
 }
 
 pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {

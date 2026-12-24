@@ -195,7 +195,7 @@ impl Ready {
                 let direct = root.direct();
                 for i in 0..root.parts.len() {
                     let model = &catalog.models[root.parts[i].slot];
-                    if model.rig.is_empty() || !root.parts[i].shows() {
+                    if model.rig.is_empty() || !root.parts[i].stands(&stand.state) || root.parts[i].form == Some(Form::Broken) {
                         continue;
                     }
                     let names = Names::new(joints, &root.id, root.parts[i].part_key, model);

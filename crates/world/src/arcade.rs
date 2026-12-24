@@ -115,9 +115,11 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
  #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub materials:BTreeMap<String,MaterialOverride>,
+ /// Set only in what [`State::presentation`] returns, for a model that has broken.
+ #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new()}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new(),pieces:None}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -125,7 +127,12 @@ impl State {
     let current=frame.poses.get(id)?;
     let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
     pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
+    pose.pieces=frame.native_states.pieces(id,alpha.clamp(0.,1.));
     Some(pose)
+ }
+ /// Whether a simulation shows the pieces of this entity's model instead of the whole. See [`crate::visual::Form`].
+ pub fn broken(&self,id:&str)->bool{
+    self.play.as_ref().is_some_and(|f|f.native_states.pieces(id,1.).is_some())
  }
  pub fn material_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
     self.play.as_ref().map_or(default,|g|g.material_param(id,default,alpha))
@@ -2155,7 +2162,7 @@ impl State{
             for(id,body)in game.physics.poses(){
                 while targets.next_if(|(key,_)|key.as_str()<id).is_some(){}
                 let Some((_,target))=targets.next_if(|(key,_)|*key==id)else{
-                    if game.physics.cell_owner(id).is_some(){continue}
+                    if game.physics.cell_owner(id).is_some()||game.physics.piece_owner(id).is_some(){continue}
                     return Err("missing actor in physics step".into())
                 };
                 target.translation=body.translation;

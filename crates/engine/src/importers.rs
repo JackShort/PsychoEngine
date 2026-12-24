@@ -60,6 +60,14 @@ pub trait ImporterHost: Send + Sync + 'static {
         asset: &world::Asset,
         bytes: &[u8],
     ) -> Result<art::visual::Imported>;
+    /// A model package with other geometry and the same images. `change` gets the decoded model
+    /// and returns the new one, whose materials name their images by the same numbers.
+    fn derive_model(
+        &self,
+        asset: &world::Asset,
+        bytes: &[u8],
+        change: &mut dyn FnMut(art::visual::Imported) -> Result<art::visual::Imported>,
+    ) -> Result<Vec<u8>>;
     fn from_fab(&self, root: &Path, project: &mut Project, args: &Value) -> Result<Value>;
     fn import_local_with_limit(
         &self,
@@ -208,6 +216,19 @@ pub fn decode_imported_mesh(asset: &world::Asset, bytes: &[u8]) -> Result<art::v
         return host.decode_imported_mesh(asset, bytes);
     }
     bail!("imported mesh decoding requires the pe-importers plugin")
+}
+
+/// Build a new model package from an imported one. Its images are carried over as they are, so
+/// both share one set of textures at run time.
+pub fn derive_model(
+    asset: &world::Asset,
+    bytes: &[u8],
+    change: &mut dyn FnMut(art::visual::Imported) -> Result<art::visual::Imported>,
+) -> Result<Vec<u8>> {
+    if let Some(host) = importer_host() {
+        return host.derive_model(asset, bytes, change);
+    }
+    bail!("deriving a model requires the pe-importers plugin")
 }
 
 pub fn from_fab(root: &Path, project: &mut Project, args: &Value) -> Result<Value> {

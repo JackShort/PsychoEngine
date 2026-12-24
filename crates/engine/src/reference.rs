@@ -79,6 +79,7 @@ pub fn component(name:&str)->Result<Value>{
             "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"},
             "shadowOnly":{"type":"boolean","default":false,"description":"Cast shadows without appearing in any view or in bounce light. Inherited by nested parts."},
             "receivesDecals":{"type":"boolean","default":true,"description":"Let projected decals paint this geometry. False keeps ground marks off things that move over them. Inherited by nested parts."},
+            "form":{"type":["string","null"],"enum":["whole","broken",null],"description":"State of a breakable model that this node shows. The simulation swaps whole for broken when the first piece comes off. destruction.breakable makes the broken model and sets both."},
             "viewmodel":{"type":"boolean","default":false,"description":"Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip, isolated depth). Inherited by nested parts."},
             "viewmodelShadow":{"type":"boolean","default":false,"description":"Allow a viewmodel piece to cast world shadows (requires viewmodel: true on this node or an ancestor group)."}
         }),json!([])),

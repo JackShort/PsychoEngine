@@ -4,6 +4,7 @@ use crate::{
     Mesh,
     visual::{Imported, ModelVertex, Stream},
 };
+use world::visual::Form;
 use world::{Project, Visual};
 
 struct Packed<V> {
@@ -162,11 +163,15 @@ impl Models {
         !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some())
     }
     pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
-        fn visit(p: &Project, v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
+        fn visit(p: &Project, v: &Visual, moving: bool, opaque: bool, form: Option<Form>, out: &mut BTreeMap<String, Use>) {
             let opaque = opaque && v.opacity >= 0.9999;
+            let form = v.form.or(form);
             if let Some(name) = &v.asset {
                 let u = out.entry(name.clone()).or_default();
-                u.placements += 1;
+                // Most breaking things stand whole. Those that do not borrow their place at run time.
+                if form != Some(Form::Broken) || u.placements == 0 {
+                    u.placements += 1;
+                }
                 u.moving |= moving;
                 u.clip |= v.clip.is_some();
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
@@ -176,7 +181,7 @@ impl Models {
                 }
             }
             for child in &v.parts {
-                visit(p, child, moving, opaque, out)
+                visit(p, child, moving, opaque, form, out)
             }
         }
         let mut uses = BTreeMap::new();
@@ -198,7 +203,7 @@ impl Models {
                         .is_some_and(|b| b.kind != world::physics::BodyKind::Static);
                 entity = e.parent.as_deref().and_then(|s| p.by_id(s));
             }
-            visit(p, v, moving, true, &mut uses);
+            visit(p, v, moving, true, None, &mut uses);
         }
         let geom = p.budgets().geometry;
         let max_vertices = geom.vertices.min(u32::MAX as usize);
