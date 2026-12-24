@@ -313,26 +313,39 @@ fn outward<const N: usize>(link: &mut Link, push: &mut [[f64; DIRECTIONS]]) {
     link.rest[..N].copy_from_slice(&impulse);
 }
 
-/// How many joints between these pairs close a loop. Bodies that cannot move
-/// close none.
-pub(super) fn loops(pairs: &[LocalPair], bodies: &[SolverBody]) -> usize {
-    fn root(parent: &mut [u32], mut i: u32) -> u32 {
+/// Which bodies hang together by joints. Bodies that cannot move join nothing.
+pub(super) struct Bonds(Vec<u32>);
+
+impl Bonds {
+    pub fn new(bodies: usize) -> Self {
+        Self((0..bodies as u32).collect())
+    }
+
+    /// One body that stands for all that hang together with `i`.
+    pub fn root(&mut self, mut i: u32) -> u32 {
+        let parent = &mut self.0;
         while parent[i as usize] != i {
             parent[i as usize] = parent[parent[i as usize] as usize];
             i = parent[i as usize];
         }
         i
     }
-    let mut parent: Vec<u32> = (0..bodies.len() as u32).collect();
-    let closes = |&&(a, b): &&LocalPair| {
+
+    /// Note a joint. Returns whether it closes a loop.
+    pub fn join(&mut self, (a, b): LocalPair, bodies: &[SolverBody]) -> bool {
         if !bodies[a as usize].dynamic || !bodies[b as usize].dynamic {
             return false;
         }
-        let (a, b) = (root(&mut parent, a), root(&mut parent, b));
-        parent[a as usize] = b;
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[a as usize] = b;
         a == b
-    };
-    pairs.iter().filter(closes).count()
+    }
+}
+
+/// How many joints between these pairs close a loop.
+pub(super) fn loops(pairs: &[LocalPair], bodies: &[SolverBody]) -> usize {
+    let mut bonds = Bonds::new(bodies.len());
+    pairs.iter().filter(|&&pair| bonds.join(pair, bodies)).count()
 }
 
 impl JointTree {

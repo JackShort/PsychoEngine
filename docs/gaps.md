@@ -195,18 +195,18 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Speed of rigid bodies
 
-- **Nets and large piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: solving the trees of a pile on several threads, then keeping each joint's inverted matrix for a substep.* An island ends its passes over joints once they change little, and joints without loops are solved exactly if that takes more than three passes. On a Windows laptop with other builds running, `7d2f91e9` against `6a98ebee` (early end only) and this state, in ms a tick. Compare within a row only:
+- **Nets and large piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: keeping each joint's inverted matrix for a substep, if that still gains something.* An island ends its passes over joints once they change little, and joints without loops are solved exactly if that takes more than three passes. Each ragdoll of a pile now runs its passes on its own until it has settled, and in a large island the threads share the ragdolls. Medians of 9 rounds in turns on a Windows laptop with other builds running: `7d2f91e9`, the state before this change, and this state, in ms a tick. Compare within a row only:
 
   | Scene | 1 thread: old, before, now | 16 threads: old, before, now |
   | --- | --- | --- |
-  | 17 ragdoll bodies | 0.32, 0.37, 0.33 | 0.35, 0.37, 0.31 |
-  | 516 ragdoll bodies | 17.0, 20.0, 16.7 | 4.4, 10.0, 6.3 |
-  | 2,052 ragdoll bodies | 60.3, 107, 80.2 | 11.9, 54.3, 46.3 |
-  | 1,000 machine bodies | 11.4, 6.4, 6.8 | 4.3, 2.2, 2.2 |
-  | 1,088 chain bodies | 5.5, 17.2, 6.8 | 2.8, 3.9, 2.6 |
-  | net of 2,964 ropes | 7.7, 31.5, 39.3 | 8.5, 18.5, 16.8 |
+  | 17 ragdoll bodies | 0.15, 0.19, 0.16 | 0.16, 0.16, 0.17 |
+  | 516 ragdoll bodies | 16.6, 16.9, 16.1 | 4.5, 6.2, 5.5 |
+  | 2,052 ragdoll bodies | 55.0, 73.4, 50.7 | 12.4, 44.1, 17.0 |
+  | 1,000 machine bodies | 11.3, 7.6, 6.7 | 3.8, 2.0, 1.9 |
+  | 1,088 chain bodies | 6.2, 8.3, 8.3 | 2.7, 2.3, 2.4 |
 
-  The net and the machines run as before. Over 13 more rounds the net took 15.3 and 15.4 ms, and the machines 4.8 both times.
+  A net of 2,964 ropes took 7.7 ms with the old solver and 39.3 ms before this change on one thread, 8.5 and 16.8 ms on 16. Its passes are the same now.
+  - **What holds back 516 bodies on 16 threads.** The largest heap has about a quarter of all the work. It is below the size from which threads share an island, so it runs on one. Sharing islands from 48 or 80 joints on gained nothing. Most ragdolls settle after two to five passes, so what is left is the price of one pass, the exact solve and building the rows.
   - **Cause.** A load travels one joint at a time, so nets take all 16 passes before their bodies move and 12 after, each in both directions. The old solver made 16 sweeps a tick, this one makes up to 224.
   - **Fewer passes are no way out.** With at most 8 before the bodies move, all tests of joints and ragdolls passed, but in a chain with a heavy end 22 of 119 breaks came in another tick or not at all, with up to 50 % more or less force. *Medium.*
 - **Nets of joints cost more in motion.** *Owner: Claude (Windows).* Where more than a quarter of the joints close loops, and in every large group with loops, each pass is now a guess for a step of conjugate gradients (`joint_gradient.rs`). Before, a net of 4 by 4 balls of 1 kg set down at rest reached 71 m/s within 600 ticks with the default of 4 `iterations`, one of 5 by 5 with 20 kg at its lower edge left the bounds, and a rope bridge of 24 planks reached 160 m/s under its own weight. Now nets of up to 12 by 12 with 20 kg and 5 by 5 with 100 kg stay below 0.001 m/s, and bridges below 0.03 m/s. A bridge of 12 planks also carries 80 kg.

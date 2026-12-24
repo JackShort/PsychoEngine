@@ -437,6 +437,14 @@ impl JointRow {
         }
     }
 
+    /// Whether the row is a stop that does not push and that its bodies, at this
+    /// speed towards or away from it, do not reach. Most stops are.
+    #[inline]
+    fn is_idle(&self, speed: f64, inv_h: f64, use_bias: bool) -> bool {
+        let target = if use_bias { self.target(inv_h) } else { 0. };
+        self.kind == RowKind::Limit && self.impulse == 0. && (target - speed) * self.limit_sign <= 0.
+    }
+
     #[inline]
     fn can_warm_start(&self) -> bool {
         match self.kind {
@@ -542,6 +550,12 @@ impl JointWorkspace {
         solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, true, true);
     }
 
+    /// Contacts change the speeds now, with no way there before them.
+    pub fn forget(&mut self) {
+        self.guided = false;
+        self.gradient.interrupt();
+    }
+
     /// Run one pass over all rows in one direction.
     pub fn solve_dir(&mut self, bodies: &mut [SolverBody], inv_h: f64, use_bias: bool, forward: bool) {
         solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, use_bias, forward);
@@ -569,6 +583,21 @@ impl JointWorkspace {
         change
     }
 
+    /// Passes `first` to the last but one over the joints alone, before the bodies
+    /// move. Returns whether the joints settled.
+    pub fn settle(&mut self, bodies: &mut [SolverBody], inv_h: f64, first: usize, passes: &JointPasses) -> bool {
+        (first..passes.bias - 1).any(|pass| {
+            if self.tangled(bodies) {
+                self.solve_there(bodies, inv_h, true);
+                return passes.settled(self.solve_back(bodies, inv_h, pass, passes, true));
+            }
+            // After an exact solve the way there mostly shows that nothing is left.
+            passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, true))
+                || passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, false))
+                || self.solve_trees(bodies, inv_h, true, pass, true)
+        })
+    }
+
     /// Relax the joints after the bodies have moved.
     pub fn relax(
         &mut self,
@@ -580,17 +609,17 @@ impl JointWorkspace {
         self.gradient.interrupt();
         let guided = self.tangled(bodies);
         for pass in 0..passes.relax {
-            if guided {
+            let settled = if guided {
                 self.gradient.before(joints(&self.rows), bodies, inv_h, false);
-            }
-            self.solve_dir(bodies, inv_h, false, false);
-            let change = if guided {
+                solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, false);
                 solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, true);
-                self.gradient.after(&mut [&mut self.rows], bodies, false)
+                passes.settled(self.gradient.after(&mut [&mut self.rows], bodies, false))
             } else {
-                solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true)
+                passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, false))
+                    || passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true))
+                    || self.solve_trees(bodies, inv_h, false, pass, alone)
             };
-            if passes.settled(change) || !guided && self.solve_trees(bodies, inv_h, false, pass, alone) {
+            if settled {
                 break;
             }
         }
@@ -1409,6 +1438,11 @@ fn solve_coupled_angular_row(
         return;
     }
 
+    let vn = row.axis.speed(a, b);
+    if row.is_idle(vn, inv_h, use_bias) {
+        return;
+    }
+
     let c = coupling.coupling_vec(pin, &row.axis);
     let p = coupling.pin_reaction(c);
     let ms_p = coupling.ms_p;
@@ -1420,7 +1454,6 @@ fn solve_coupled_angular_row(
     };
     let eff_mass = 1.0 / eff_inv_mass;
 
-    let vn = row.axis.speed(a, b);
     let delta = match row.kind {
         RowKind::Rigid => {
             if use_bias {

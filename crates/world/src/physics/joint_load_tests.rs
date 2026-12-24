@@ -94,6 +94,30 @@ fn chain(links: usize, load: f32) -> Physics {
     w
 }
 
+/// `count` chains of six links that fall across each other onto a floor.
+fn heap(count: usize) -> Physics {
+    let name = |i: usize, k: usize| format!("chain{i:02}{k}");
+    let link = |i: usize, k: usize| Joint {
+        a: name(i, k),
+        b: name(i, k - 1),
+        anchor_a: [-0.15, 0., 0.],
+        anchor_b: [0.15, 0., 0.],
+        ..Joint::default()
+    };
+    let joints = (0..count).flat_map(|i| (1..6).map(move |k| link(i, k))).collect();
+    let mut w = Physics::new(PhysicsConfig { joints, ..Default::default() }).unwrap();
+    w.insert("floor", &solid(cube(5., 0.5, 5.)), [0., -0.5, 0.], IDENTITY).unwrap();
+    for i in 0..count {
+        let turn = Q::from_rotation_y(i as f64 * 1.1);
+        for k in 0..6 {
+            let at = turn * V::new(0.3 * k as f64 - 0.75, 0.2 + 0.12 * i as f64, 0.);
+            let rotation = turn.to_array().map(|x| x as f32);
+            w.insert(&name(i, k), &body(cube(0.12, 0.05, 0.05)), arr(at).map(|x| x as f32), rotation).unwrap();
+        }
+    }
+    w
+}
+
 /// The fastest that a body moves and turns within `ticks`.
 fn fastest(w: &mut Physics, ticks: u32) -> [f32; 2] {
     let length = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -416,15 +440,31 @@ fn a_rope_bridge_hangs_at_rest_and_carries_a_load() {
 }
 
 #[test]
+fn a_heap_of_chains_comes_to_rest() {
+    // The first is a small group, the second a large one in a debug build.
+    for count in [3, 12] {
+        let mut w = heap(count);
+        fastest(&mut w, 300);
+        let [speed, turn] = fastest(&mut w, 60);
+        assert!(speed < 0.2 && turn < 1., "{count} chains: {speed} m/s, {turn} rad/s");
+        for (id, pose) in w.poses().filter(|(id, _)| *id != "floor") {
+            let at = pose.translation;
+            assert!((0.03..0.8).contains(&at[1]) && at[0].hypot(at[2]) < 3., "{count} chains: {id} at {at:?}");
+        }
+    }
+}
+
+#[test]
 fn joints_are_the_same_on_every_number_of_threads_and_after_a_restore() {
     // Two groups below the size for large ones, and one above that touches a wall.
-    // Then groups with loops, the last above that size.
+    // Then groups with loops, the last above that size, and heaps of groups.
     let mut start = vec![chain(17, 20.), boom(5., Some(1.)), chain(70, 20.)];
     start.extend([bridge(8, 80., 0., Some([-0.1, 0.1])), net(4, 20., true), net(8, 20., false), net(8, 20., true)]);
+    start.extend([heap(3), heap(12)]);
     start[2].insert("wall", &solid(cube(0.1, 1., 1.)), [0.1401, -1., 0.], IDENTITY).unwrap();
     push(&mut start[0], "link000", [0.5, 0., 0.]);
     push(&mut start[2], "link010", [0.5, 0., 0.]);
-    for w in &mut start[4..] {
+    for w in &mut start[4..7] {
         push(w, "knot0202", [0.5, 0., 2.]);
     }
     let run = |threads: usize, restore: bool| {

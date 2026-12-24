@@ -14,8 +14,8 @@
 use super::contact_solver::{ContactConstraint, ContactPoint};
 use super::graph::{COLOR_COUNT, ColorGraph};
 use super::joint_gradient::Gradient;
-use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
-use super::joint_tree;
+use super::joint_solver::{self, JointPasses, JointRow, JointState, JointWorkspace};
+use super::joint_tree::{self, Bonds};
 use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
 use super::wide::{self, WIDE_LANES, WideColorBatch, WideContact1};
 use super::*;
@@ -102,6 +102,9 @@ struct IslandRows {
     contacts: Vec<ContactConstraint>,
     joint_states: Vec<JointState>,
     joint_ws: JointWorkspace,
+    assemblies: Vec<Assembly>,
+    /// How many of them are in use.
+    assembled: usize,
     /// Maps each contact slot in `contacts` back to its global `touch` index.
     touch_indices: Vec<u32>,
 }
@@ -213,15 +216,21 @@ impl Scratch {
         fn of<T>(list: &Vec<T>) -> usize {
             list.capacity() * size_of::<T>()
         }
+        fn assembly(a: &Assembly) -> usize {
+            of(&a.states) + a.ws.bytes() + of(&a.bodies) + of(&a.places)
+        }
         fn island_rows(r: &IslandRows) -> usize {
             let IslandRows {
                 moving,
                 contacts,
                 joint_states,
                 joint_ws,
+                assemblies,
+                assembled: _,
                 touch_indices,
             } = r;
-            of(moving) + of(contacts) + of(joint_states) + joint_ws.bytes() + of(touch_indices)
+            let rows = joint_ws.bytes() + assemblies.iter().map(assembly).sum::<usize>();
+            of(moving) + of(contacts) + of(joint_states) + rows + of(assemblies) + of(touch_indices)
         }
         fn joint_batch(b: &JointColorBatch) -> usize {
             of(&b.rows) + of(&b.groups)
@@ -371,6 +380,8 @@ unsafe fn prepare_island_ptr<'a>(
         contacts,
         joint_states,
         joint_ws,
+        assemblies: _,
+        assembled: _,
         touch_indices,
     } = rows;
     moving.clear();
@@ -1099,13 +1110,14 @@ impl<'a> TickPass<'_, '_, 'a> {
             moving,
             contacts,
             joint_states,
-            joint_ws,
+            joint_ws: _,
+            assemblies,
+            assembled: _,
             touch_indices,
         } = rows;
         moving.clear();
         contacts.clear();
         joint_states.clear();
-        joint_ws.clear();
         touch_indices.clear();
 
         for &i in &self.island_bodies[island.bodies.clone()] {
@@ -1173,6 +1185,9 @@ impl<'a> TickPass<'_, '_, 'a> {
             joint_states.push(JointState::from_impulses(pair, l_idx, stored));
         }
 
+        let assembled = Assembly::divide(assemblies, joint_states, moving, usize::MAX);
+        let assemblies = &mut assemblies[..assembled.unwrap_or(0)];
+
         // Execute all substeps of the tick in L1 cache for this island.
         for s in 0..substeps {
             // 1. Velocity kick (gravity / frame-local gravity / buoyancy / external forces / damping).
@@ -1203,61 +1218,17 @@ impl<'a> TickPass<'_, '_, 'a> {
             }
 
             // 3. Build substep joint rows and warm-start joints & contacts.
-            if !joint_states.is_empty() {
-                joint_ws.build_substep_with(
-                    |idx| self.scene.links[idx as usize].joint,
-                    joint_states,
-                    moving,
-                    h,
-                    self.scene.tick_dt,
-                    s == 0,
-                );
-                joint_ws.warm_start(moving);
-            }
+            Assembly::each(assemblies, moving, false, true, |Assembly { states, ws, .. }, bodies| {
+                let joint = |idx| self.scene.links[idx as usize].joint;
+                ws.build_substep_with(joint, states, bodies, h, self.scene.tick_dt, s == 0);
+                ws.warm_start(bodies);
+            });
             for c in &mut *contacts {
                 c.warm_start(moving, 1.0);
             }
 
             // 4. Biased Soft Step symmetric Gauss–Seidel solve passes.
-            let joint_iters = if joint_ws.rows.is_empty() {
-                0
-            } else {
-                self.scene.joint_passes.bias
-            };
-            let contact_iters = self.scene.bias_iters;
-            let passes = contact_iters.max(joint_iters);
-            let mut done = false;
-            for p in 0..passes {
-                let run_joints = !joint_ws.rows.is_empty();
-                let run_contacts =
-                    p < contact_iters || (run_joints && (done || p + 1 == passes));
-                let mut change = 0f64;
-                if run_joints {
-                    joint_ws.solve_there(moving, inv_h, !run_contacts || contacts.is_empty());
-                }
-                if run_contacts {
-                    for c in &mut *contacts {
-                        c.solve(moving, inv_h, true);
-                    }
-                    if contacts.len() > 1 {
-                        for c in contacts.iter_mut().rev() {
-                            c.solve(moving, inv_h, true);
-                        }
-                    }
-                }
-                if run_joints {
-                    change = joint_ws.solve_back(moving, inv_h, p, &self.scene.joint_passes, contacts.is_empty());
-                }
-                if done {
-                    break;
-                }
-                // The contacts have the last word, so they get one more pass if this
-                // one left them out.
-                done = run_joints && p + 1 >= contact_iters && self.scene.joint_passes.settled(change);
-                if done && (run_contacts || contacts.is_empty()) {
-                    break;
-                }
-            }
+            solve_small(assemblies, moving, contacts, inv_h, self.scene);
 
             // 5. Integrate positions & orientations (dynamic + kinematic partners).
             for sb in &mut moving[..dynamic_count] {
@@ -1289,9 +1260,9 @@ impl<'a> TickPass<'_, '_, 'a> {
             }
 
             // 7. Bias-free velocity relaxation (symmetric pass).
-            if !joint_ws.rows.is_empty() {
-                joint_ws.relax(moving, inv_h, &self.scene.joint_passes, contacts.is_empty());
-            }
+            Assembly::each(assemblies, moving, false, true, |Assembly { ws, .. }, bodies| {
+                ws.relax(bodies, inv_h, &self.scene.joint_passes, true);
+            });
             for c in contacts.iter_mut().rev() {
                 c.solve(moving, inv_h, false);
             }
@@ -1307,8 +1278,8 @@ impl<'a> TickPass<'_, '_, 'a> {
             }
 
             // 9. Commit substep impulses into JointState and event totals.
-            if !joint_states.is_empty() {
-                joint_ws.commit_impulses(joint_states);
+            for assembly in &mut *assemblies {
+                assembly.ws.commit_impulses(&mut assembly.states);
             }
             for c in &mut *contacts {
                 c.record_substep_impulse();
@@ -1336,7 +1307,7 @@ impl<'a> TickPass<'_, '_, 'a> {
         }
 
         // Write back joint warm-start impulses and peak substep magnitudes.
-        for state in joint_states.iter() {
+        for state in assemblies.iter().flat_map(|assembly| &assembly.states) {
             // SAFETY: Each joint belongs exclusively to this island.
             unsafe {
                 *self.impulses.add(state.joint_index as usize) = state.impulses;
@@ -1750,6 +1721,206 @@ fn colored_joints<'a>(
     })
 }
 
+/// Joints of an island that share no moving body with its other joints, like one
+/// ragdoll in a pile.
+#[derive(Default)]
+struct Assembly {
+    states: Vec<JointState>,
+    ws: JointWorkspace,
+    /// Copies of its bodies, and their places in the island. Empty if it is the
+    /// only one, which works on the bodies of the island.
+    bodies: Vec<SolverBody>,
+    places: Vec<u32>,
+    /// Whether the contacts of this substep need another pass.
+    busy: bool,
+}
+
+impl Assembly {
+    /// Sort the joints of an island into `assemblies` and return how many of them
+    /// are in use, or `None` if one would have at least `most` joints.
+    fn divide(
+        assemblies: &mut Vec<Self>,
+        states: &[JointState],
+        bodies: &[SolverBody],
+        most: usize,
+    ) -> Option<usize> {
+        if states.is_empty() {
+            return Some(0);
+        }
+        let mut bonds = Bonds::new(bodies.len());
+        for state in states {
+            bonds.join(state.pair, bodies);
+        }
+        let mut owner = vec![NONE; bodies.len()];
+        let mut count = 0;
+        for state in states {
+            let (a, b) = state.pair;
+            let own = &mut owner[bonds.root(if bodies[a as usize].dynamic { a } else { b }) as usize];
+            if *own == NONE {
+                *own = count as u32;
+                if assemblies.len() == count {
+                    assemblies.push(Self::default());
+                }
+                assemblies[count].states.clear();
+                count += 1;
+            }
+            assemblies[*own as usize].states.push(*state);
+        }
+        let used = &mut assemblies[..count];
+        if used.iter().any(|assembly| assembly.states.len() >= most) {
+            return None;
+        }
+        for Self { states, ws, places, .. } in used {
+            ws.clear();
+            places.clear();
+            if count == 1 {
+                break;
+            }
+            places.extend(states.iter().flat_map(|state| [state.pair.0, state.pair.1]));
+            places.sort_unstable();
+            places.dedup();
+            let place = |i: u32| places.partition_point(|&place| place < i) as u32;
+            for state in states {
+                state.pair = (place(state.pair.0), place(state.pair.1));
+            }
+        }
+        Some(count)
+    }
+
+    /// Run `f` on every assembly and its bodies. If `parallel`, threads share them.
+    /// Only the speeds of the bodies may have changed since the last time, unless
+    /// they are `moved`.
+    fn each(
+        assemblies: &mut [Self],
+        moving: &mut [SolverBody],
+        parallel: bool,
+        moved: bool,
+        f: impl Fn(&mut Self, &mut [SolverBody]) + Sync,
+    ) {
+        if let [only] = assemblies {
+            f(only, moving);
+            return;
+        }
+        let moving = SyncMutPtr::new(moving);
+        par_for_each_mut_dynamic(assemblies, if parallel { 2 } else { usize::MAX }, |_, assembly| {
+            let mut bodies = std::mem::take(&mut assembly.bodies);
+            // SAFETY: No two assemblies share a dynamic body, and only those are
+            // written.
+            let island = |i: u32| unsafe { moving.add(i as usize) };
+            if moved {
+                bodies.clear();
+                bodies.extend(assembly.places.iter().map(|&i| unsafe { *island(i) }));
+            } else {
+                for (body, &i) in bodies.iter_mut().zip(&assembly.places) {
+                    let from = unsafe { &*island(i) };
+                    (body.v, body.w, body.woken) = (from.v, from.w, from.woken);
+                }
+            }
+            f(assembly, &mut bodies);
+            for (body, &i) in bodies.iter().zip(&assembly.places) {
+                if body.dynamic {
+                    let to = unsafe { &mut *island(i) };
+                    (to.v, to.w, to.woken) = (body.v, body.w, body.woken);
+                }
+            }
+            assembly.bodies = bodies;
+        });
+    }
+
+    /// All passes of an island before its bodies move. `contacts` solves the
+    /// contacts once, in each of the first `contact_passes` between the way there
+    /// and back over the joints, and after the passes over joints that follow. As
+    /// those leave the contacts out, each assembly runs them alone until it has
+    /// settled. `free` tells that there are no contacts.
+    fn solve(
+        assemblies: &mut [Self],
+        moving: &mut [SolverBody],
+        inv_h: f64,
+        passes: &JointPasses,
+        free: bool,
+        parallel: bool,
+        contact_passes: usize,
+        mut contacts: impl FnMut(&mut [SolverBody]),
+    ) {
+        for pass in 0..contact_passes {
+            Self::each(assemblies, moving, parallel, false, |Self { ws, .. }, bodies| {
+                ws.solve_there(bodies, inv_h, free);
+            });
+            contacts(moving);
+            Self::each(assemblies, moving, parallel, false, |Self { ws, busy, .. }, bodies| {
+                let settled = passes.settled(ws.solve_back(bodies, inv_h, pass, passes, free));
+                *busy = !settled && passes.bias > contact_passes;
+                if *busy && pass + 1 == contact_passes {
+                    if !ws.settle(bodies, inv_h, contact_passes, passes) {
+                        ws.solve_there(bodies, inv_h, free);
+                    } else if free {
+                        *busy = false;
+                    } else {
+                        ws.forget();
+                    }
+                }
+            });
+        }
+        if assemblies.iter().any(|assembly| assembly.busy) {
+            contacts(moving);
+            Self::each(assemblies, moving, parallel, false, |Self { ws, busy, .. }, bodies| {
+                if *busy {
+                    ws.solve_back(bodies, inv_h, passes.bias - 1, passes, free);
+                } else {
+                    ws.solve_dir(bodies, inv_h, true, false);
+                }
+            });
+        }
+    }
+}
+
+/// All passes of a small island before its bodies move. Those over contacts go
+/// there and back.
+fn solve_small(
+    assemblies: &mut [Assembly],
+    moving: &mut [SolverBody],
+    contacts: &mut [ContactConstraint],
+    inv_h: f64,
+    scene: &Scene,
+) {
+    let free = contacts.is_empty();
+    Assembly::solve(assemblies, moving, inv_h, &scene.joint_passes, free, false, scene.bias_iters, |moving| {
+        for c in &mut *contacts {
+            c.solve(moving, inv_h, true);
+        }
+        if contacts.len() > 1 {
+            for c in contacts.iter_mut().rev() {
+                c.solve(moving, inv_h, true);
+            }
+        }
+    });
+}
+
+/// Solve all contacts of a large island once before its bodies move.
+fn solve_contacts(
+    batches: &mut [WideColorBatch],
+    overflow: &[u32],
+    contacts: &mut [ContactConstraint],
+    moving: &mut [SolverBody],
+    inv_h: f64,
+    max_threads: usize,
+) {
+    for batch in batches {
+        let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+        if workers > 1 {
+            // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+            with_threads(workers, || unsafe {
+                batch.solve_parallel(contacts, moving, inv_h, true);
+            });
+        } else {
+            batch.solve(contacts, moving, inv_h, true);
+        }
+    }
+    for &idx in overflow {
+        contacts[idx as usize].solve(moving, inv_h, true);
+    }
+}
+
 /// Replace the pass over coloured joints that has run by a better step. Returns
 /// the largest change of the pass.
 fn improve_colored(
@@ -1762,6 +1933,9 @@ fn improve_colored(
     let mut parts: Vec<_> = batches.iter_mut().chain([overflow]).map(|batch| &mut batch.rows[..]).collect();
     gradient.after(&mut parts, bodies, parallel)
 }
+
+/// Fewer joints than this are not worth waking other threads for.
+const SHARED_JOINTS: usize = if cfg!(debug_assertions) { 2 } else { 32 };
 
 /// The exact solve of coloured joints runs on one thread, so it takes turns with
 /// this many passes.
@@ -1992,10 +2166,18 @@ fn solve_large_island(
     let body_count = rows.moving.len();
     // Joints without loops can be solved exactly. If nothing touches them, that
     // leaves no passes for the threads to share.
-    let many_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
-    let loops = many_joints && joint_tree::loops(joint_pairs, &rows.moving) > 0;
-    let trees = many_joints && !loops;
-    let use_colored_joints = many_joints && !(trees && touch_count == 0);
+    let loops = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD
+        && joint_tree::loops(joint_pairs, &rows.moving) > 0;
+    let trees = !loops;
+    let most = if trees && touch_count == 0 { usize::MAX } else { LARGE_JOINT_ISLAND_GRAPH_THRESHOLD };
+    let assembled = Assembly::divide(&mut rows.assemblies, &rows.joint_states, &rows.moving, most);
+    let use_colored_joints = assembled.is_none();
+    let assemblies = &mut rows.assemblies[..assembled.unwrap_or(0)];
+    let free = touch_count == 0;
+    let share_joints = use_parallel && link_ids.len() >= SHARED_JOINTS;
+    if !use_colored_joints {
+        rows.joint_states.clear();
+    }
     {
         let moving_ref: &[SolverBody] = &rows.moving;
         let is_dynamic = |idx: u32| moving_ref[idx as usize].dynamic;
@@ -2056,7 +2238,8 @@ fn solve_large_island(
             .any(|b| color_workers(b, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER) > 1);
         let any_joint_parallel = use_colored_joints
             && (0..active_joint_colors)
-                .any(|c| color_graph.joint_bucket(c).len() >= JOINT_COLOR_PARALLEL_THRESHOLD);
+                .any(|c| color_graph.joint_bucket(c).len() >= JOINT_COLOR_PARALLEL_THRESHOLD)
+            || assemblies.len() > 1;
         if any_wide_parallel || any_joint_parallel {
             GRAPH_SPLITS.with(|n| n.set(n.get() + 1));
         }
@@ -2125,9 +2308,7 @@ fn solve_large_island(
         }
 
         // 2. Build substep joint rows (if any) & warm-start joints and contacts.
-        let has_joint_rows = if rows.joint_states.is_empty() {
-            false
-        } else if use_colored_joints {
+        let has_joint_rows = if use_colored_joints {
             if use_parallel && active_joint_colors > 1 {
                 let states_ptr = SyncMutPtr::new(&mut rows.joint_states);
                 let moving_ref: &[SolverBody] = &rows.moving;
@@ -2188,16 +2369,12 @@ fn solve_large_island(
                 .any(|b| !b.groups.is_empty())
                 || !joint_overflow.groups.is_empty()
         } else {
-            rows.joint_ws.build_substep_with(
-                |idx| scene.links[idx as usize].joint,
-                &mut rows.joint_states,
-                &rows.moving,
-                h,
-                scene.tick_dt,
-                s == 0,
-            );
-            rows.joint_ws.warm_start(&mut rows.moving);
-            !rows.joint_ws.rows.is_empty()
+            Assembly::each(assemblies, &mut rows.moving, share_joints, true, |Assembly { states, ws, .. }, bodies| {
+                let joint = |idx| scene.links[idx as usize].joint;
+                ws.build_substep_with(joint, states, bodies, h, scene.tick_dt, s == 0);
+                ws.warm_start(bodies);
+            });
+            assemblies.iter().any(|assembly| !assembly.ws.rows.is_empty())
         };
 
         for batch in &mut wide_batches[..active_contact_colors] {
@@ -2217,81 +2394,54 @@ fn solve_large_island(
         }
 
         // 3. Bias solve (`use_bias = true`): color-by-color parallel contacts + joints.
-        let joint_iters = if !has_joint_rows {
-            0
-        } else {
-            scene.joint_passes.bias
+        let (contact_iters, joint_passes) = (scene.bias_iters, &scene.joint_passes);
+        let mut solve = |moving: &mut [SolverBody]| {
+            let batches = &mut wide_batches[..active_contact_colors];
+            solve_contacts(batches, overflow_contacts, contacts, moving, inv_h, max_threads);
         };
-        let contact_iters = scene.bias_iters;
-        let passes = contact_iters.max(joint_iters);
-        let mut done = false;
-        for p in 0..passes {
-            let run_joints = has_joint_rows;
-            let run_contacts = p < contact_iters || (run_joints && (done || p + 1 == passes));
-            let mut change = 0f64;
-            let mut guided = false;
-            if run_joints {
-                if use_colored_joints {
-                    let gradient = &mut rows.joint_ws.gradient;
-                    guided = loops && (!run_contacts || touch_count == 0);
-                    if guided {
-                        let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
-                        gradient.before(joints, &rows.moving, inv_h, true);
-                    } else {
-                        gradient.interrupt();
-                    }
-                    for batch in &mut joint_batches[..active_joint_colors] {
-                        batch.solve::<false>(&mut rows.moving, inv_h, true, true, use_parallel);
-                    }
-                    joint_overflow.solve::<false>(&mut rows.moving, inv_h, true, true, false);
+        if !has_joint_rows {
+            (0..contact_iters).for_each(|_| solve(&mut rows.moving));
+        } else if !use_colored_joints {
+            Assembly::solve(assemblies, &mut rows.moving, inv_h, joint_passes, free, share_joints, contact_iters, solve);
+        } else {
+            let passes = contact_iters.max(joint_passes.bias);
+            let mut done = false;
+            for p in 0..passes {
+                let run_contacts = p < contact_iters || done || p + 1 == passes;
+                let gradient = &mut rows.joint_ws.gradient;
+                let guided = loops && (!run_contacts || free);
+                if guided {
+                    let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
+                    gradient.before(joints, &rows.moving, inv_h, true);
                 } else {
-                    rows.joint_ws.solve_there(&mut rows.moving, inv_h, !run_contacts || touch_count == 0);
+                    gradient.interrupt();
                 }
-            }
-            if run_contacts {
-                for batch in &mut wide_batches[..active_contact_colors] {
-                    let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
-                    if workers > 1 {
-                        // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
-                        with_threads(workers, || unsafe {
-                            batch.solve_parallel(contacts, &mut rows.moving, inv_h, true);
-                        });
-                    } else {
-                        batch.solve(contacts, &mut rows.moving, inv_h, true);
-                    }
+                for batch in &mut joint_batches[..active_joint_colors] {
+                    batch.solve::<false>(&mut rows.moving, inv_h, true, true, use_parallel);
                 }
-                for &idx in overflow_contacts {
-                    contacts[idx as usize].solve(&mut rows.moving, inv_h, true);
+                joint_overflow.solve::<false>(&mut rows.moving, inv_h, true, true, false);
+                if run_contacts {
+                    solve(&mut rows.moving);
                 }
-            }
-            if run_joints {
-                if use_colored_joints {
-                    let joints = joint_overflow.solve::<true>(&mut rows.moving, inv_h, true, false, false);
-                    change = change.max(joints);
-                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
-                        let joints = batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel);
-                        change = change.max(joints);
-                    }
-                    if guided {
-                        let batches = &mut joint_batches[..active_joint_colors];
-                        change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
-                    }
-                    if trees && !scene.joint_passes.settled(change) {
-                        let batches = &mut joint_batches[..active_joint_colors];
-                        solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, true, p);
-                    }
-                } else {
-                    change = rows.joint_ws.solve_back(&mut rows.moving, inv_h, p, &scene.joint_passes, touch_count == 0);
+                let mut change = joint_overflow.solve::<true>(&mut rows.moving, inv_h, true, false, false);
+                for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
+                    change = change.max(batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel));
                 }
-            }
-            if done {
-                break;
-            }
-            // The contacts have the last word, so they get one more pass if this
-            // one left them out.
-            done = run_joints && p + 1 >= contact_iters && scene.joint_passes.settled(change);
-            if done && (run_contacts || contacts.is_empty()) {
-                break;
+                let batches = &mut joint_batches[..active_joint_colors];
+                if guided {
+                    change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
+                } else if trees && !joint_passes.settled(change) {
+                    solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, true, p);
+                }
+                if done {
+                    break;
+                }
+                // The contacts have the last word, so they get one more pass if this
+                // one left them out.
+                done = p + 1 >= contact_iters && joint_passes.settled(change);
+                if done && (run_contacts || free) {
+                    break;
+                }
             }
         }
 
@@ -2448,7 +2598,9 @@ fn solve_large_island(
                     }
                 }
             } else {
-                rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes, touch_count == 0);
+                Assembly::each(assemblies, &mut rows.moving, share_joints, true, |Assembly { ws, .. }, bodies| {
+                    ws.relax(bodies, inv_h, &scene.joint_passes, true);
+                });
             }
         }
         for &idx in overflow_contacts.iter().rev() {
@@ -2485,15 +2637,14 @@ fn solve_large_island(
         }
 
         // 7. Record substep impulses & commit joint impulses.
-        if !rows.joint_states.is_empty() {
-            if use_colored_joints {
-                for batch in &joint_batches[..active_joint_colors] {
-                    batch.commit(&mut rows.joint_states);
-                }
-                joint_overflow.commit(&mut rows.joint_states);
-            } else {
-                rows.joint_ws.commit_impulses(&mut rows.joint_states);
+        if use_colored_joints {
+            for batch in &joint_batches[..active_joint_colors] {
+                batch.commit(&mut rows.joint_states);
             }
+            joint_overflow.commit(&mut rows.joint_states);
+        }
+        for assembly in &mut *assemblies {
+            assembly.ws.commit_impulses(&mut assembly.states);
         }
         for batch in &mut wide_batches[..active_contact_colors] {
             batch.record_substep_impulse(contacts);
@@ -2558,7 +2709,7 @@ fn solve_large_island(
         }
     }
 
-    for state in &rows.joint_states {
+    for state in rows.joint_states.iter().chain(assemblies.iter().flat_map(|assembly| &assembly.states)) {
         let idx = state.joint_index as usize;
         impulses[idx] = state.impulses;
         peak_impulses[idx][0] = peak_impulses[idx][0].max(state.peak_push);
@@ -3115,59 +3266,18 @@ pub(super) fn step_substep(
                         rows,
                     );
                 }
-                if !rows.joint_states.is_empty() {
-                    rows.joint_ws.build_substep_with(
-                        |idx| scene.links[idx as usize].joint,
-                        &mut rows.joint_states,
-                        &rows.moving,
-                        h,
-                        scene.tick_dt,
-                        is_first_substep,
-                    );
-                    rows.joint_ws.warm_start(&mut rows.moving);
+                let IslandRows { moving, contacts, joint_states, assemblies, assembled, .. } = rows;
+                *assembled = Assembly::divide(assemblies, joint_states, moving, usize::MAX).unwrap_or(0);
+                let assemblies = &mut assemblies[..*assembled];
+                Assembly::each(assemblies, moving, false, true, |Assembly { states, ws, .. }, bodies| {
+                    let joint = |idx| scene.links[idx as usize].joint;
+                    ws.build_substep_with(joint, states, bodies, h, scene.tick_dt, is_first_substep);
+                    ws.warm_start(bodies);
+                });
+                for c in &mut *contacts {
+                    c.warm_start(moving, 1.0);
                 }
-                for c in &mut rows.contacts {
-                    c.warm_start(&mut rows.moving, 1.0);
-                }
-                let joint_iters = if rows.joint_ws.rows.is_empty() {
-                    0
-                } else {
-                    scene.joint_passes.bias
-                };
-                let contact_iters = scene.bias_iters;
-                let passes = contact_iters.max(joint_iters);
-                let mut done = false;
-                for p in 0..passes {
-                    let run_joints = !rows.joint_ws.rows.is_empty();
-                    let run_contacts =
-                        p < contact_iters || (run_joints && (done || p + 1 == passes));
-                    let mut change = 0f64;
-                    if run_joints {
-                        rows.joint_ws.solve_there(&mut rows.moving, inv_h, !run_contacts || rows.contacts.is_empty());
-                    }
-                    if run_contacts {
-                        for c in &mut rows.contacts {
-                            c.solve(&mut rows.moving, inv_h, true);
-                        }
-                        if rows.contacts.len() > 1 {
-                            for c in rows.contacts.iter_mut().rev() {
-                                c.solve(&mut rows.moving, inv_h, true);
-                            }
-                        }
-                    }
-                    if run_joints {
-                        change = rows.joint_ws.solve_back(&mut rows.moving, inv_h, p, &scene.joint_passes, rows.contacts.is_empty());
-                    }
-                    if done {
-                        break;
-                    }
-                    // The contacts have the last word, so they get one more pass if this
-                    // one left them out.
-                    done = run_joints && p + 1 >= contact_iters && scene.joint_passes.settled(change);
-                    if done && (run_contacts || rows.contacts.is_empty()) {
-                        break;
-                    }
-                }
+                solve_small(assemblies, moving, contacts, inv_h, scene);
                 let dynamic_count = island.bodies.len();
                 for sb in &rows.moving[..dynamic_count] {
                     // SAFETY: Dynamic bodies belong exclusively to this island.
@@ -3258,9 +3368,10 @@ pub(super) fn step_substep(
                 }
 
                 // Bias-free velocity relaxation (symmetric pass).
-                if !rows.joint_ws.rows.is_empty() {
-                    rows.joint_ws.relax(&mut rows.moving, inv_h, &scene.joint_passes, rows.contacts.is_empty());
-                }
+                let assemblies = &mut rows.assemblies[..rows.assembled];
+                Assembly::each(assemblies, &mut rows.moving, false, true, |Assembly { ws, .. }, bodies| {
+                    ws.relax(bodies, inv_h, &scene.joint_passes, true);
+                });
                 for c in rows.contacts.iter_mut().rev() {
                     c.solve(&mut rows.moving, inv_h, false);
                 }
@@ -3272,9 +3383,9 @@ pub(super) fn step_substep(
                 for c in &mut rows.contacts {
                     c.apply_restitution(&mut rows.moving);
                 }
-                if !rows.joint_states.is_empty() {
-                    rows.joint_ws.commit_impulses(&mut rows.joint_states);
-                    for state in &rows.joint_states {
+                for assembly in assemblies {
+                    assembly.ws.commit_impulses(&mut assembly.states);
+                    for state in &assembly.states {
                         // SAFETY: Each joint belongs exclusively to this island.
                         unsafe {
                             *impulses_ptr.add(state.joint_index as usize) = state.impulses;
