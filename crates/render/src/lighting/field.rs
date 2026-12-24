@@ -21,6 +21,15 @@ pub(super) const REST: u8 = 40;
 /// Samples a resting probe goes on to hold from its occasional updates, which
 /// steadies light from a small bright spot that few rays meet.
 const MOST: u8 = 56;
+/// A probe that nothing has woken for so many turns after that, about half a minute, holds
+/// `MORE_HELD` samples more every `EVERY` turns, up to `STEPS` times. Its few rays would
+/// otherwise keep moving the light of a still wall by a percent. What no rule below foresaw
+/// then takes a minute and a half to show instead of half a minute.
+const QUIET: u8 = 14;
+const EVERY: u8 = 6;
+const STEPS: u8 = 5;
+#[cfg(test)]
+const MORE_HELD: u32 = 22;
 /// Sample counts a probe goes back to when the light around it changes. At
 /// three, six updates replace 95 percent of the old light. At eighteen it
 /// follows a slow change such as the time of day without a visible step.
@@ -93,6 +102,12 @@ impl Level {
     }
     fn held(&self, updates: u8) -> u8 {
         if updates > AROUND { updates.saturating_sub(self.hold).max(AROUND) } else { updates }
+    }
+    /// The samples that a list entry names. Its 6 bits have no room for the largest numbers,
+    /// so each one past `MOST` stands for a step of `MORE_HELD`.
+    fn named(&self, updates: u8) -> u8 {
+        let quiet = updates.saturating_sub(self.updates(MOST) + QUIET);
+        self.held(updates).min(MOST) + quiet.div_ceil(EVERY).min(STEPS)
     }
     /// The place that cells in the frame's own coordinates count from.
     fn base(&self) -> Vec3 {
@@ -180,7 +195,7 @@ fn share(entry: u32) -> f32 {
     match entry >> 18 & 63 {
         FILM => 0.157,
         FILM_CHANGED => 0.542,
-        held => 4. / (held as f32 + 4.),
+        held => 4. / ((held + held.saturating_sub(MOST.into()) * (MORE_HELD - 1)) as f32 + 4.),
     }
 }
 
@@ -432,19 +447,22 @@ impl Field {
         let turn = &mut self.turns[i];
         *turn = if *n == 0 { 0 } else { turn.wrapping_add(1) };
         let [from, to] = self.clouds[k];
-        let most = if to > from { REST } else { MOST };
-        let held = u32::from(level.held(*n).min(most));
+        let (held, last) = if to > from {
+            (level.held(*n).min(REST), level.updates(MOST))
+        } else {
+            (level.named(*n), level.updates(MOST) + QUIET + EVERY * STEPS)
+        };
         let before = *n;
         *n += if factor == MORE && *n < AROUND { 3 } else { 1 };
         // Fewer updates than this since it entered: nothing has changed since.
         if before <= AROUND && *n > AROUND && *turn <= AROUND {
             *n += level.hold;
         }
-        *n = (*n).min(level.updates(MOST));
+        *n = (*n).min(last);
         self.waited[i] = 0;
         self.void[i] = false;
         self.scheduled += if factor == MORE { self.rays * 4 } else { self.rays };
-        self.list.push(entry(i as u32, factor, held, *turn));
+        self.list.push(entry(i as u32, factor, held.into(), *turn));
     }
     fn film(&mut self, rays: u32) {
         let mut start = 0;
@@ -659,6 +677,7 @@ mod tests {
         assert!(include_str!("../shaders/global.wgsl").contains("-vec3f(1.,.75,1.)"));
         let shader = include_str!("../shaders/probes.wgsl");
         assert!(shader.contains(&format!("select(select(4./(held+4.),.157,held=={FILM}.),.542,held=={FILM_CHANGED}.)")));
+        assert!(shader.contains(&format!("select(0.,(named-{MOST}.)*{}.,named>{MOST}.&&named<{FILM}.)", MORE_HELD - 1)));
     }
     #[test]
     fn a_new_probe_averages_straight_on_and_a_relit_one_forgets_first() {
@@ -747,11 +766,16 @@ mod tests {
             let rest = *run(&mut f, at, 1200..1500).iter().max().unwrap();
             assert!(rest < 2750, "{rest}");
             assert_eq!(f.awake(), 0);
+            // After two quiet minutes every probe holds three times as much, for the same
+            // rays, and that makes none of them slower to follow what wakes it.
+            let quiet = *run(&mut f, at, 1500..9000).iter().max().unwrap();
+            assert!(quiet <= rest, "{quiet}");
+            f.list.iter().for_each(|e| assert!((0.02..0.025).contains(&share(*e)), "{}", share(*e)));
             f.wake_all(CHANGED);
             let mut old = vec![1f32; f.count()];
             let mut keeps = vec![];
             let rays = if compact { 9 } else { 12 };
-            for i in 1500..1590 {
+            for i in 9000..9090 {
                 f.follow(at);
                 f.schedule(i, rays, false, &[]);
                 assert!(f.scheduled <= f.limit);
@@ -763,7 +787,7 @@ mod tests {
                     let far = |i: usize| cells_from_centre(&f, i) > cells;
                     old.iter().enumerate().filter(|(i, _)| !far(*i)).map(|(_, v)| *v).fold(0., f32::max)
                 };
-                if [1529, 1559, 1589].contains(&i) {
+                if [9029, 9059, 9089].contains(&i) {
                     keeps.push([left(4.), left(8.), left(99.)]);
                 }
             }

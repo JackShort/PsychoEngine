@@ -362,7 +362,9 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // The record of a probe that just entered lies elsewhere.
     let prev=field[id];
     let inv=1./f32(total);
-    let held=f32((entry>>18u)&63u);
+    // Six bits have no room for the samples that a long quiet time gathers.
+    let named=f32((entry>>18u)&63u);
+    let held=named+select(0.,(named-56.)*21.,named>56.&&named<62.);
     let can_reuse=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
     let blend=select(1.,select(select(4./(held+4.),.157,held==62.),.542,held==63.),can_reuse);
     // One ray in a few dozen that meets the wall behind a lamp would light a whole
