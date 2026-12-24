@@ -102,7 +102,9 @@ impl Progress {
         }
         Some(out)
     }
-    /// The run that got the last offer has begun. The one before it may have written since.
+    /// The run that got the last offer has begun. The one before it may have written since. Only
+    /// a page needs this, because its worker answers later. `Keeper::start` waits for nobody.
+    #[cfg(test)]
     pub fn begin(&mut self) -> Option<Value> {
         self.own = 0;
         let now = self.look().document.as_ref().map_or(0, serial);

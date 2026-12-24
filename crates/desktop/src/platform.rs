@@ -12,6 +12,7 @@ use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::journal::Journal;
 use crate::pacing::{Cadence, Memory, Resolution};
+use crate::progress::{Keeper, Progress};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::screen_reader::ScreenReader;
 use crate::storage::{Recovery, Saves, Store};
@@ -327,6 +328,8 @@ pub struct Platform {
     /// Runs that keep nothing have none.
     journal: Option<Journal>,
     saves: Saves,
+    /// What the player keeps from one run to the next.
+    progress: Keeper,
     persistence: Value,
     recoveries: VecDeque<Value>,
     /// Saves that this version of the game cannot open, once a thread has read them.
@@ -464,6 +467,7 @@ impl Platform {
         if let Some(journal) = &journal {
             journal.take(&mut saves);
         }
+        let progress = Keeper::new(Progress::new(&game_id, &build, store.clone()));
         let stored = saves.open("local").filter(|_| saves.openable("local").is_some_and(|item| item["from"].is_null()));
         let other_saves = Arc::new(Mutex::new(vec![]));
         if remember {
@@ -524,6 +528,7 @@ impl Platform {
             played: false,
             journal,
             saves,
+            progress,
             persistence,
             recoveries: VecDeque::new(),
             other_saves,
@@ -1067,11 +1072,34 @@ impl Platform {
             _ => "playing",
         });
     }
+    /// Pass on what the game wants stored, and give it a newer document if there is one.
+    fn keep_progress(&mut self, now: bool) {
+        let write = self.runtime.game.take_progress().and_then(|text| serde_json::from_str(&text).ok());
+        let mut newer = match write {
+            Some(write) => self.progress.take(write),
+            None => self.progress.tick(),
+        };
+        if now {
+            newer = self.progress.flush().or(newer);
+        }
+        self.hand_progress(newer);
+    }
+    fn hand_progress(&mut self, document: Option<Value>) {
+        let Some(document) = document else { return };
+        if let Err(reason) = self.runtime.game.offer_progress(&document.to_string()) {
+            self.note(format!("Your progress could not be read. {reason}"));
+        }
+    }
     /// Requests the page posts to its worker. They run between frames.
     fn run(&mut self, op: Op) {
+        if matches!(op, Op::Reset { .. } | Op::Restore { .. }) {
+            self.keep_progress(true);
+        }
         match op {
             Op::Reset { id, seed, seat } => match self.runtime.reset(seed, seat) {
                 Ok(()) => {
+                    let document = self.progress.start(false, false);
+                    self.hand_progress(document);
                     self.drain();
                     self.entered(id);
                 }
@@ -1102,6 +1130,8 @@ impl Platform {
                 let record = item["record"].as_str().unwrap_or_default();
                 match self.runtime.restore(record, mode == "replay", interface) {
                     Ok(until) => {
+                        let document = self.progress.start(true, external);
+                        self.hand_progress(document);
                         self.drain();
                         let continued = external.then(|| {
                             let inputs = serde_json::from_str::<Value>(record).unwrap_or_default();
@@ -1459,6 +1489,7 @@ impl Platform {
                 }
             });
         }
+        closing::write(|| self.keep_progress(true));
         if self.phase != "failure" {
             if self.played {
                 self.saves.recovery_seen();
@@ -1750,7 +1781,7 @@ impl Platform {
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
-            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
+            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"progress":self.progress.progress.status,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }
@@ -1811,6 +1842,7 @@ impl Platform {
         }
         self.cut = false;
         self.drain();
+        self.keep_progress(false);
         let Some(out) = out else {
             return Ok(false);
         };
@@ -1953,7 +1985,7 @@ impl Platform {
             "levels":self.last_input,"dropped":self.input.queue.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
-            "display":self.display.inspect(&self.window),"errors":self.errors,"failure":null,"persistence":self.persistence,
+            "display":self.display.inspect(&self.window),"errors":self.errors,"failure":null,"persistence":self.persistence,"progress":self.progress.progress.status,
             "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics.iter().cloned().chain(self.runtime.cell_report()).collect::<Vec<_>>(),
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back(),"frameTime":self.runtime.times.report()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},

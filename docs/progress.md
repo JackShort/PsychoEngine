@@ -2,8 +2,6 @@
 
 A save is the list of what the player did, so it belongs to one version of a game. Progress is what a player keeps whatever they play next: unlocked levels, coins, records. The player stores it apart from the saves, one small document per game, and an update can carry it on.
 
-> The browser does this now. The desktop player has the store but does not hand it to the game yet. See [gaps](gaps.md).
-
 ## Read and store it
 
 The document arrives as `f.progress` on one tick. Join it with the state, and return what to keep as `progress`.
