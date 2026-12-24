@@ -9,6 +9,7 @@ use crate::storage::{Recovery, Saves};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -113,7 +114,8 @@ impl Shared {
                 let work = queue.waiting.remove(0);
                 (queue.busy, queue.saving) = (true, matches!(work, Work::Save(_)));
                 drop(queue);
-                self.work(work);
+                // The released player ends on a panic. A test goes on, and nobody may wait forever then.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.work(work)));
                 queue = lock(&self.queue);
                 (queue.busy, queue.saving) = (false, false);
                 self.turn.notify_all();
@@ -146,10 +148,12 @@ impl Saving {
             return self.shared.work(work);
         }
         let mut queue = lock(&self.shared.queue);
-        if let Work::Save(job) = &work {
-            queue.waiting.retain(|older| !matches!(older, Work::Save(older) if older.slot == job.slot));
+        let same = |older: &Work| matches!((older, &work), (Work::Save(older), Work::Save(job)) if older.slot == job.slot);
+        // In the place of the older one, so that it stays before the end of a journal that comes after that.
+        match queue.waiting.iter().position(same) {
+            Some(at) => queue.waiting[at] = work,
+            None => queue.waiting.push(work),
         }
-        queue.waiting.push(work);
         self.shared.turn.notify_all();
     }
     pub fn save(&self, job: Job) {
@@ -233,7 +237,7 @@ mod tests {
         let item = saving.saves().open("local").unwrap();
         assert_eq!((&item["tick"], &item["generation"]), (&json!(6), &json!(2)));
         assert_eq!(saving.saves().state("local", &item), [6; 3]);
-        assert_eq!(ticks(&saving), [("camp".into(), 5), ("local".into(), 6)]);
+        assert_eq!(ticks(&saving), [("local".into(), 6), ("camp".into(), 5)]);
         // A recording that does not fit is refused, and what an error left behind is looked at again.
         saving.save(Job { data: json!({"tick":7,"record":"{}"}), ..job("local", 7) });
         saving.save(Job { recovery: true, ..job("recovery", 9) });
@@ -274,6 +278,23 @@ mod tests {
         saving.settle();
         assert!(!path.exists());
         assert_eq!(saving.saves().open("local").unwrap()["tick"], 4);
+        // Nor does a newer save of a slot let the end of the journal pass.
+        saving.note(Some(path.clone()), "1\n".into());
+        let (first, go, at) = held("camp", 5);
+        saving.save(first);
+        at.recv().unwrap();
+        saving.save(job("local", 6));
+        saving.forget(path.clone());
+        let journal = path.clone();
+        let there = move || {
+            assert!(journal.exists(), "the journal goes after the save");
+            vec![]
+        };
+        saving.save(Job { state: Some(Box::new(there)), ..job("local", 7) });
+        go();
+        saving.settle();
+        assert!(!path.exists());
+        assert_eq!(saving.saves().open("local").unwrap()["tick"], 7);
         // Without a first line there is no journal to add to, and a new run begins a new one.
         saving.note(None, "5\n".into());
         saving.settle();
@@ -283,6 +304,43 @@ mod tests {
         }
         saving.settle();
         assert_eq!(text(), "7\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn journal_lines_stay_whole_and_in_order_around_saves() {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-journal-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let saving = Saving::new(Saves::new("game", "build", "sim", Store::new(&dir)));
+        let path = dir.join("storage").join("a.journal.jsonl");
+        let line = |n: usize| format!("{n} {}\n", "x".repeat(n * 997 % 9000));
+        let all = |n: usize| (0..n).map(line).collect::<String>();
+        for n in 0..60 {
+            if n % 20 == 10 {
+                let (save, go, at) = held("last", n as u64);
+                saving.save(save);
+                at.recv().unwrap();
+                // Lines come while that save is being written.
+                saving.note(None, line(n));
+                assert_eq!(fs::read_to_string(&path).unwrap(), all(n), "whole lines up to the save");
+                go();
+            } else {
+                saving.note((n == 0).then(|| path.clone()), line(n));
+                saving.save(job(["camp", "local"][n % 2], n as u64));
+            }
+        }
+        saving.settle();
+        assert_eq!(fs::read_to_string(&path).unwrap(), all(60));
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_panic_while_a_save_is_written_holds_up_nobody() {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-saving-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let saving = Saving::new(Saves::new("game", "build", "sim", Store::new(&dir)));
+        saving.save(Job { state: Some(Box::new(|| panic!("on purpose"))), ..job("camp", 1) });
+        saving.save(job("local", 2));
+        assert_eq!(saving.saves().open("local").unwrap()["tick"], 2);
+        saving.settle();
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
