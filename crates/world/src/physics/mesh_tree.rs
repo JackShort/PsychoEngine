@@ -211,7 +211,7 @@ fn build_adjacency(
                     if x2 < -1.0 + 1.0e-4 && y2.abs() < 1.5e-2 {
                         continue;
                     }
-                    let theta = y2.atan2(x2);
+                    let theta = angle(y2, x2);
                     upper = upper.max(theta);
                     lower = lower.min(theta);
                 }
@@ -262,6 +262,12 @@ fn build_adjacency(
     (tri_normals, tri_edges, canon, vertex_flat)
 }
 
+/// The angle of a direction. The standard library's functions of angles round
+/// differently in the browser and on each system, but those of `glam` do not.
+fn angle(y: f64, x: f64) -> f64 {
+    glam::DVec2::new(x, y).to_angle()
+}
+
 fn filter_single_edge(
     edge: EdgeData,
     p_a: V,
@@ -288,8 +294,8 @@ fn filter_single_edge(
 
     let has_ref = rx * rx + ry * ry > 1.0e-12;
     let has_n = nx * nx + ny * ny > 1.0e-12;
-    let alpha_ref = if has_ref { ry.atan2(rx) } else { 0.0 };
-    let alpha_n = if has_n { ny.atan2(nx) } else { 0.0 };
+    let alpha_ref = if has_ref { angle(ry, rx) } else { 0.0 };
+    let alpha_n = if has_n { angle(ny, nx) } else { 0.0 };
 
     // Identify whether the collider sits in the Upper Sector `(upper, +π)`
     // (`+n_t` side) or Lower Sector `(-π, lower)` (`-n_t` side).
@@ -318,7 +324,8 @@ fn filter_single_edge(
         if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
             return (EdgeFilter::ConvexValid, e_hat, u_1);
         }
-        let neighbor_n = (-upper.sin() * u_1 + upper.cos() * n_t).normalize();
+        let (cos, sin) = glam::DVec2::from_angle(upper).into();
+        let neighbor_n = (-sin * u_1 + cos * n_t).normalize();
         let clamped = if has_n {
             let n_2d = (u_1 * nx + n_t * ny).normalize();
             if n_2d.dot(neighbor_n) > n_2d.dot(n_t) {
@@ -342,7 +349,8 @@ fn filter_single_edge(
         if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
             return (EdgeFilter::ConvexValid, e_hat, u_1);
         }
-        let neighbor_n = (lower.sin() * u_1 - lower.cos() * n_t).normalize();
+        let (cos, sin) = glam::DVec2::from_angle(lower).into();
+        let neighbor_n = (sin * u_1 - cos * n_t).normalize();
         let clamped = if has_n {
             let n_2d = (u_1 * nx + n_t * ny).normalize();
             if n_2d.dot(neighbor_n) > n_2d.dot(face_n) {
@@ -841,6 +849,33 @@ mod tests;
 #[cfg(test)]
 mod adjacency_tests {
     use super::*;
+
+    /// These bits are the same on every system and in the browser. With the
+    /// standard library's functions of angles they are not, and a world with a
+    /// mesh then takes another course on each.
+    #[test]
+    fn normals_at_edges_are_the_same_on_every_platform() {
+        let mut bits = 0u64;
+        let mut note = |x: f64| bits = bits.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ x.to_bits();
+        let mut clamped = 0;
+        for k in 1..2000 {
+            let k = f64::from(k);
+            let (y, x) = (-0.001 * k, 1. - 0.0009 * k);
+            let upper = angle(y, x);
+            note(upper);
+            let edge = EdgeData { upper, lower: -upper };
+            for side in [1., -1.] {
+                let away = V::new(0.3 * side, side, 0.);
+                let (found, ..) = filter_single_edge(edge, V::ZERO, V::Z, V::Y, V::ZERO, V::new(side, -side, 0.), away);
+                if let EdgeFilter::ConvexClamped(n) = found {
+                    clamped += 1;
+                    n.to_array().map(&mut note);
+                }
+            }
+        }
+        assert!(clamped > 500, "{clamped}");
+        assert_eq!(bits, 0xEA47_8881_1C8D_B61A, "{bits:#x}");
+    }
     use std::f64::consts::FRAC_PI_2;
 
     fn tri_pts(vertices: &[[f32; 3]], tri: [u16; 3]) -> [V; 3] {
