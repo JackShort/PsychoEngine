@@ -2,6 +2,7 @@
 use super::*;
 use crate::rules::values::{self, Take};
 use crate::rules::{FrameActors, component, set};
+use crate::sdk::ActorView;
 use psychoscript::{HostCtx, Val};
 
 /// What a script sees of a body besides its pose.
@@ -50,9 +51,12 @@ impl Arcade {
 /// One actor, with everything worked out that can fail or that takes its time.
 struct Row<'a> {
     key: &'a str,
+    /// The fields to show. All of them without a view.
+    view: Option<&'a ActorView>,
     pose: &'a Presentation,
     navigation: Option<Value>,
-    body: Option<(&'a physics::Pose, Mass)>,
+    body: Option<&'a physics::Pose>,
+    mass: Option<Mass>,
     /// Its animation as scripts see it, and what the clip adds behind all other fields.
     animation: serde_json::Map<String, Value>,
     data: &'a Value,
@@ -61,33 +65,45 @@ struct Row<'a> {
 /// The actors that a frame shows, in the order of their names.
 pub(crate) struct Rows<'a>(Vec<Row<'a>>);
 
+const MASS: [&str; 6] = [
+    "mass",
+    "inertia",
+    "inertiaOrientation",
+    "centerOfMass",
+    "worldCenterOfMass",
+    "autoInertia",
+];
+const ANIMATION: [&str; 6] = ["animation", "clipTime", "clipDuration", "clipEnded", "rootDelta", "markers"];
+
 impl<'a> Rows<'a> {
-    pub fn new(
-        game: &'a Arcade,
-        stage: &'a Stage,
-        shown: &[(&'a String, &'a Driver)],
-    ) -> Result<Self> {
+    pub fn new(game: &'a Arcade, stage: &'a Stage, shown: &[(&'a String, &'a Driver)]) -> Result<Self> {
+        let view = stage.actor_view.as_ref();
+        let any = |fields: &[&str]| view.is_none_or(|v| fields.iter().any(|f| v.shows(f)));
+        let (mass, animated, routed) = (any(&MASS), any(&ANIMATION), any(&["navigation"]));
+        if !shown.is_empty() {
+            stage.timelines.check()?;
+        }
         crate::parallel::par_try_map_indexed(shown, 32, |_, &(key, spec)| {
             let pose = game.poses.get(key).ok_or("missing scripted actor")?;
-            let body = match game.physics.pose(key) {
-                Some(body) => Some((body, game.mass(key).ok_or("missing scripted actor")?)),
-                None => None,
-            };
             let mut animation = json!({});
-            if let Some(a) = &pose.animation {
-                animation["animation"] = json!(a);
+            if animated {
+                if let Some(a) = &pose.animation {
+                    animation["animation"] = json!(a);
+                }
+                stage.timelines.decorate(key, &mut animation, game.previous.get(key), pose)?;
             }
-            stage
-                .timelines
-                .decorate(key, &mut animation, game.previous.get(key), pose)?;
-            let Value::Object(animation) = animation else {
-                unreachable!("made as an object")
-            };
+            let Value::Object(animation) = animation else { unreachable!("made as an object") };
+            let body = game.physics.pose(key);
             Ok(Row {
                 key,
+                view,
                 pose,
-                navigation: game.navigation.as_ref().and_then(|s| s.report(key)),
+                navigation: game.navigation.as_ref().filter(|_| routed).and_then(|s| s.report(key)),
                 body,
+                mass: match body {
+                    Some(_) if mass => Some(game.mass(key).ok_or("missing scripted actor")?),
+                    _ => None,
+                },
                 animation,
                 data: &spec.data,
                 handle: game.level_handle(stage, key),
@@ -98,35 +114,43 @@ impl<'a> Rows<'a> {
 }
 
 impl Row<'_> {
+    fn shows(&self, field: &str) -> bool {
+        self.view.is_none_or(|v| v.shows(field))
+    }
+    fn own(&self, field: &str) -> Take<'static> {
+        if self.shows(field) { Take::Own } else { Take::Nothing }
+    }
     fn write<'a>(&self, c: &mut HostCtx<'a>, depth: usize) -> Result<Val<'a>> {
-        let actor = c.object_with_capacity(32);
+        let actor = c.object_with_capacity(if self.view.is_some() { 8 } else { 32 });
         // A body has a position and a rotation of its own. They stand where those of the pose do.
-        values::fields(c, actor, self.pose, depth, &|key| match (key, &self.body) {
-            ("translation", Some((body, _))) => Take::Numbers(&body.translation),
-            ("rotation", Some((body, _))) => Take::Numbers(&body.rotation),
-            ("animation", _) => self
-                .animation
-                .get("animation")
-                .map_or(Take::Own, Take::Json),
+        values::fields(c, actor, self.pose, depth, &|key| match (key, self.body) {
+            _ if !self.shows(key) => Take::Nothing,
+            ("translation", Some(body)) => Take::Numbers(&body.translation),
+            ("rotation", Some(body)) => Take::Numbers(&body.rotation),
+            ("animation", _) => self.animation.get("animation").map_or(Take::Own, Take::Json),
             _ => Take::Own,
         })?;
         if let Some(v) = &self.navigation {
             let v = component(c, v, depth)?;
             set(c, actor, "navigation", v)?;
         }
-        if let Some((body, mass)) = &self.body {
-            values::fields(c, actor, *body, depth, &|key| match key {
+        if let Some(body) = self.body {
+            values::fields(c, actor, body, depth, &|key| match key {
                 "translation" | "rotation" => Take::Nothing,
-                _ => Take::Own,
+                _ => self.own(key),
             })?;
-            values::fields(c, actor, mass, depth, &|_| Take::Own)?;
         }
-        for (key, v) in self.animation.iter().filter(|(key, _)| *key != "animation") {
+        if let Some(mass) = &self.mass {
+            values::fields(c, actor, mass, depth, &|key| self.own(key))?;
+        }
+        for (key, v) in self.animation.iter().filter(|(key, _)| *key != "animation" && self.shows(key)) {
             let v = component(c, v, depth)?;
             set(c, actor, key, v)?;
         }
-        let v = component(c, self.data, depth)?;
-        set(c, actor, "data", v)?;
+        if self.shows("data") {
+            let v = component(c, self.data, depth)?;
+            set(c, actor, "data", v)?;
+        }
         if let Some(handle) = &self.handle {
             let v = values::value(c, handle, depth)?;
             set(c, actor, "handle", v)?;
@@ -142,11 +166,9 @@ impl Row<'_> {
             actor["navigation"] = v.clone();
         }
         let fields = actor.as_object_mut().ok_or("a pose has fields")?;
-        if let Some((body, mass)) = &self.body {
-            for part in [serde_json::to_value(body), serde_json::to_value(mass)] {
-                if let Value::Object(part) = part.map_err(|e| e.to_string())? {
-                    fields.extend(part);
-                }
+        for part in [self.body.map(serde_json::to_value), self.mass.as_ref().map(serde_json::to_value)] {
+            if let Some(Value::Object(part)) = part.transpose().map_err(|e| e.to_string())? {
+                fields.extend(part);
             }
         }
         fields.extend(
@@ -156,6 +178,9 @@ impl Row<'_> {
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
         fields.insert("data".into(), self.data.clone());
+        if let Some(view) = self.view {
+            fields.retain(|key, _| view.shows(key));
+        }
         if let Some(handle) = &self.handle {
             fields.insert("handle".into(), json!(handle));
         }
@@ -289,5 +314,51 @@ mod tests {
             same(c, a, b, "actors");
             Ok(())
         });
+    }
+
+    #[test]
+    fn a_view_shows_the_fields_it_names_and_changes_no_other() {
+        let mut p = crate::fixtures::example();
+        let source = "return {step(f){const seen={};for(const id in f.actors)seen[id]=Object.keys(f.actors[id]);return {state:{seen}}}}";
+        p.scripts.insert(p.game.rules.clone(), source.into());
+        for id in ["a", "b"] {
+            let body = json!({"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.5}});
+            let parts = json!({"Transform": {"translation": [5, 2, 30]}, "Driver": {"data": {"n": 1}}, "Body": body});
+            p.scene.entities.push(serde_json::from_value(json!({"id": id, "name": id, "components": parts})).unwrap());
+        }
+        let play = |view: Value| {
+            let mut p = p.clone();
+            p.game.play.get_or_insert_default().actor_view = serde_json::from_value(view).unwrap();
+            assert!(p.validate().is_ok(), "{:?}", p.issues());
+            let mut run = Run::new(&p, &cook_rules(&crate::sdk::link(&p, source).unwrap()).unwrap(), 1, 0).unwrap();
+            run.advance(3).unwrap();
+            let stage = Stage::from_project(&p);
+            let game = run.state.play.as_ref().unwrap();
+            let shown = stage.actors.iter().filter(|(k, _)| ["a", "b"].contains(&k.as_str())).collect::<Vec<_>>();
+            let rows = FrameActors::json(&Rows::new(game, &stage, &shown).unwrap()).unwrap();
+            (game.state["seen"].clone(), rows)
+        };
+        let (seen, all) = play(Value::Null);
+        assert_eq!(seen["a"].as_array().unwrap().len(), all["a"].as_object().unwrap().len());
+        let names = ["mass", "translation", "velocity", "data", "wheels"];
+        let (seen, some) = play(json!({"ids": ["a", "gone"], "fields": names}));
+        assert_eq!(seen, json!({"a": ["translation", "velocity", "mass", "data"]}));
+        for key in ["translation", "velocity", "mass", "data"] {
+            assert_eq!(some["a"][key], all["a"][key], "{key}");
+        }
+        assert_eq!(some["a"].as_object().unwrap().len(), 4);
+        assert_eq!(play(json!("none")).0, json!({}));
+        assert_eq!(play(json!("handles")).0["b"], json!([]));
+
+        for (view, sdk, told) in [
+            (json!({"fields": ["speed"]}), None, "unknown actorView field speed"),
+            (json!({"components": ["Transform"]}), None, "play.actorView.components needs play.sdk"),
+            (json!("none"), Some(json!({"version": 1})), "Set play.sdk.actorView instead"),
+        ] {
+            let mut play = Play { actor_view: serde_json::from_value(view).unwrap(), ..Default::default() };
+            play.sdk = sdk.map(|v| serde_json::from_value(v).unwrap());
+            let error = play.validate().unwrap_err();
+            assert!(error.contains(told), "{error}");
+        }
     }
 }

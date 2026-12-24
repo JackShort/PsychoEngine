@@ -499,7 +499,9 @@ pub fn library_factories(project:&Project)->Result<crate::Program>{
 pub fn link(project:&Project,game:&str)->Result<crate::Program>{
     let file=script_file(&project.game.rules);
     let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{
-        return Ok(crate::Program::script(&file,game));
+        let mut script=crate::Program::script(&file,game);
+        script.actor_view=project.game.play.as_ref().and_then(|p|p.actor_view.clone());
+        return Ok(script);
     };
     sdk.validate_project(project)?;
     let mut text=crate::Program::default();

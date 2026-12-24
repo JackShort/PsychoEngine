@@ -61,6 +61,8 @@ pub(super) struct ExtensionMetrics {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ProjectHints {
     pub has_actor_view: bool,
+    /// The world script runs without the SDK, so its view is `game.play.actorView`.
+    pub plain_script: bool,
     pub unbatched_behaviors: BTreeSet<String>,
     pub npc_unstaggered_profiles: Vec<String>,
     pub nav_cell: Option<f32>,
@@ -70,6 +72,8 @@ impl ProjectHints {
     fn from_project(p: &Project) -> Self {
         let mut hints = Self::default();
         if let Some(play) = &p.game.play {
+            hints.plain_script = play.sdk.is_none();
+            hints.has_actor_view = play.actor_view.is_some();
             if let Some(sdk) = &play.sdk {
                 hints.has_actor_view = sdk.actor_view.is_some();
                 let mut counts = BTreeMap::<String, usize>::new();
@@ -852,11 +856,16 @@ fn build_remediation(
         } else {
             0.35
         };
+        let (view, components) = if hints.plain_script {
+            ("game.play.actorView", "")
+        } else {
+            ("game.play.sdk.actorView", " and minimal read components")
+        };
         advice.push(json!({
             "action": "narrow_actor_view",
-            "summary": "Narrow game.play.sdk.actorView to required fields",
+            "summary": format!("Narrow {view} to required fields"),
             "detail": format!(
-                "Host marshaling ({id}) accounts for {:.2} ms/step (avg {:.1} KiB input/call). Declare game.play.sdk.actorView with compact/projected fields and minimal read components.",
+                "Host marshaling ({id}) accounts for {:.2} ms/step (avg {:.1} KiB input/call). Declare {view} with compact/projected fields{components}.",
                 self_ms,
                 bytes_per_call / 1024.0
             ),

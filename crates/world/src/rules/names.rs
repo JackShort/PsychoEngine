@@ -9,6 +9,8 @@
 //! shares between calls is also made read-only before the script runs. Writes
 //! to it that can be seen are refused with their place.
 
+#[path = "unseen.rs"]
+mod unseen;
 use super::Source;
 use crate::Result;
 use oxc_allocator::Allocator;
@@ -181,7 +183,10 @@ fn parse_and_check(script: &(impl Source + ?Sized), source: &str, head: usize) -
     let mut uses = Uses { own: head as u32.., shown: &shown, semantic: &semantic, first: None };
     uses.visit_program(&parsed.program);
     let Some((at, refusal)) = uses.first else {
-        return Ok(());
+        return match script.actor_view() {
+            Some(view) => unseen::check(script, &parsed.program, &semantic, head, view),
+            None => Ok(()),
+        };
     };
     let at = at as usize - head;
     Err(match refusal {

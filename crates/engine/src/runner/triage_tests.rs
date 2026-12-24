@@ -90,6 +90,7 @@ fn synthetic_triage_ranks_cpu_vm_marshaling_queries_extensions_and_gpu_passes() 
         step_unit: "frame",
         hints: ProjectHints {
             has_actor_view: false,
+            plain_script: false,
             unbatched_behaviors: BTreeSet::from(["ai".to_string()]),
             npc_unstaggered_profiles: vec!["guard".to_string()],
             nav_cell: Some(0.25),

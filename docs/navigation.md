@@ -160,6 +160,8 @@ Followers plan against the static mesh and against bodies at rest. Two followers
 
 The arithmetic is single-precision addition, subtraction, multiplication, division and square root, each of which rounds the same way on every target. The same scene and inputs give the same positions and digests natively and in WebAssembly, and a snapshot restore in the middle of a crossing changes nothing.
 
+With hundreds of followers, most of a tick goes into giving the script every field of every actor. Name the ones it reads, as in `"play": {"actorView": {"fields": ["translation", "navigation"]}}`. See [the world actor view](sdk.md#without-the-sdk).
+
 The engine has two other crowd systems, and this one works beside them instead of replacing them. The battle solver in `crowd.rs` moves formation units on the 2D battlefield. It has no walk mesh and no kinematic bodies. The [`crowds` plugin](../PLUGINS.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
 
 ## Jumps, drops, climbs and ladders

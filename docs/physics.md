@@ -447,7 +447,7 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | 200 characters between 4,096 sleeping boxes | 4.14 → 1.15 | 2.67 → 0.92 |
 
   A powered ragdoll gives its joints a new target in every tick. Eight of them beside 4,096 sleeping boxes took 24 to 26 ms a tick on 16 threads, most of it for copies of the whole world, and now take about 2.1 ms. Without the boxes they take about 2.0 ms.
-- Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
+- Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive`, [named fields](sdk.md#choose-the-world-actor-view) and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 
 

@@ -562,6 +562,11 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                             set(cx, o, "clip", v)?;
                         }
                         "seconds" => set(cx, o, "seconds", Val::num(f64::from(pose.seconds)))?,
+                        "sectionMask" => {
+                            if pose.section_mask != u32::MAX {
+                                set(cx, o, "sectionMask", Val::num(f64::from(pose.section_mask)))?;
+                            }
+                        }
                         "tint" => {
                             let v = vec3_val(cx, pose.tint);
                             set(cx, o, "tint", v)?;

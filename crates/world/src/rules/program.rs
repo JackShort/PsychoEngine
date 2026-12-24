@@ -18,6 +18,10 @@ pub trait Source: Sync {
     fn linked(&self) -> bool {
         false
     }
+    /// The view of actors that a world script without the SDK is given.
+    fn actor_view(&self) -> Option<&crate::sdk::ActorView> {
+        None
+    }
 }
 impl Source for str {
     fn text(&self) -> &str {
@@ -48,6 +52,9 @@ impl<T: Source + ?Sized> Source for &T {
     fn linked(&self) -> bool {
         (**self).linked()
     }
+    fn actor_view(&self) -> Option<&crate::sdk::ActorView> {
+        (**self).actor_view()
+    }
 }
 impl Source for Program {
     fn text(&self) -> &str {
@@ -64,6 +71,9 @@ impl Source for Program {
     }
     fn linked(&self) -> bool {
         true
+    }
+    fn actor_view(&self) -> Option<&crate::sdk::ActorView> {
+        self.actor_view.as_ref()
     }
 }
 
@@ -82,6 +92,7 @@ pub struct Program {
     pieces: Vec<Piece>,
     /// Where each string of shown text starts, in order.
     shown: Vec<usize>,
+    pub(crate) actor_view: Option<crate::sdk::ActorView>,
 }
 #[derive(Debug, Clone)]
 struct Piece {

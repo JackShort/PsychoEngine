@@ -1,5 +1,6 @@
 //! The root can opt into a narrow actor snapshot. Behavior-specific views
 //! continue to use their own read sets against the same committed barrier.
+//! A world script without the SDK uses the same views through `play.actorView`.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -63,6 +64,26 @@ impl TryFrom<Value> for ActorView {
 
 impl ActorView {
     pub fn validate(&self, config: &Config) -> Result<()> {
+        self.validate_fields()?;
+        if let Self::Fields(spec) = self {
+            for key in &spec.components {
+                if !config.components.contains_key(key) && !BUILTINS.contains(&key.as_str()) {
+                    return Err(format!("unknown SDK actorView component {key}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// For a script without the SDK, whose actors have no components.
+    pub fn validate_plain(&self) -> Result<()> {
+        if matches!(self, Self::Fields(spec) if !spec.components.is_empty()) {
+            return Err("play.actorView.components needs play.sdk. A script without it reads fields only".into());
+        }
+        self.validate_fields()
+    }
+
+    fn validate_fields(&self) -> Result<()> {
         if let Self::Fields(spec) = self {
             if spec
                 .ids
@@ -72,8 +93,18 @@ impl ActorView {
                 return Err("actorView.ids permits at most 512 valid actor IDs".into());
             }
             for key in &spec.fields {
-                if !matches!(
-                    key.as_str(),
+                if !Self::knows(key) {
+                    return Err(format!("unknown actorView field {key}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a view can name this field of an actor.
+    pub(crate) fn knows(field: &str) -> bool {
+        matches!(
+                    field,
                     "translation"
                         | "rotation"
                         | "scale"
@@ -115,17 +146,13 @@ impl ActorView {
                         | "clipEnded"
                         | "markers"
                         | "rootDelta"
-                ) {
-                    return Err(format!("unknown SDK actorView field {key}"));
-                }
-            }
-            for key in &spec.components {
-                if !config.components.contains_key(key) && !BUILTINS.contains(&key.as_str()) {
-                    return Err(format!("unknown SDK actorView component {key}"));
-                }
-            }
-        }
-        Ok(())
+                        | "sectionMask"
+        )
+    }
+
+    /// Whether actors in this view show a field.
+    pub(crate) fn shows(&self, field: &str) -> bool {
+        matches!(self, Self::Fields(p) if p.fields.contains(field))
     }
 
     pub fn empty(&self) -> bool {
@@ -185,70 +212,6 @@ impl ActorView {
                     })
             }
         }
-    }
-
-    pub fn pose(&self, pose: &Presentation, spec: &Driver) -> Value {
-        let mut value = json!({});
-        if let Self::Fields(projection) = self {
-            for field in &projection.fields {
-                value[field] = match field.as_str() {
-                    "translation" => json!(pose.translation),
-                    "rotation" => json!(pose.rotation),
-                    "scale" => json!(pose.scale),
-                    "visible" => json!(pose.visible),
-                    "clip" => json!(pose.clip),
-                    "seconds" => json!(pose.seconds),
-                    "tint" => json!(pose.tint),
-                    "emission" => json!(pose.emission),
-                    "opacity" => json!(pose.opacity),
-                    "roughness" => {
-                        if let Some(v) = pose.roughness {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "metallic" => {
-                        if let Some(v) = pose.metallic {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "wetness" => {
-                        if let Some(v) = pose.wetness {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "wetnessDirect" => {
-                        if let Some(v) = pose.wetness_direct {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "layerBlend" => {
-                        if let Some(v) = pose.layer_blend {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "layerBlendOffset" => {
-                        if let Some(v) = pose.layer_blend_offset {
-                            value[field] = json!(v);
-                        }
-                        continue;
-                    }
-                    "materials" => {
-                        if !pose.materials.is_empty() {
-                            value[field] = json!(pose.materials);
-                        }
-                        continue;
-                    }
-                    "data" => spec.data.clone(),
-                    _ => unreachable!("only called for validated pose fields"),
-                }
-            }
-        }
-        value
     }
 
     pub fn project(&self, actor: &Value) -> Value {

@@ -175,6 +175,8 @@ pub struct Play{
     #[serde(skip_serializing_if="Option::is_none")]pub levels:Option<crate::levels::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Config>,
+    /// The fields of actors that a world script without the SDK gets. All of them if absent.
+    #[serde(skip_serializing_if="Option::is_none")]pub actor_view:Option<crate::sdk::ActorView>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub params:BTreeMap<String,crate::params::ParamSpec>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub triggers:BTreeMap<String,crate::params::TriggerSpec>,
     pub state:Value,
@@ -198,6 +200,10 @@ impl Play {
         self.animation.validate()?;
         if let Some(npc)=&self.npc{npc.validate()?}
         if let Some(net)=&self.network{net.validate()?}
+        if let Some(view)=&self.actor_view{
+            if self.sdk.is_some(){return Err("play.actorView is for a script without the SDK. Set play.sdk.actorView instead".into())}
+            view.validate_plain()?
+        }
         crate::params::validate_specs(&self.params,&self.triggers)?;
         let unconstrained=budgets.simulation.is_unconstrained();
         if !self.state.is_null(){crate::state_size::check_for_budgets("play.state",&self.state,32,budgets)?}
@@ -464,6 +470,8 @@ pub struct Stage{
     pub atmosphere:crate::climate::Atmosphere,
     pub day_cycle:f32,
     pub plan:Option<crate::sdk::Plan>,
+    /// What a world script without the SDK sees of its actors.
+    pub actor_view:Option<crate::sdk::ActorView>,
     pub hierarchy:SceneHierarchy,
     pub timelines:crate::visual::Timelines,
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
@@ -515,7 +523,7 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
         let mut bound=Default::default();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,bound)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,bound)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -1281,7 +1289,7 @@ impl Arcade{
                 if bodies.peek().is_some_and(|(id,b,_)|id==key&&b.kind==BodyKind::Static){continue}
             }
             receiving+=1;
-            if sdk_managed{continue}
+            if sdk_managed||stage.actor_view.as_ref().is_some_and(|v|!v.includes(key)){continue}
             shown.push((key,spec));
         }
         let rows=rows::Rows::new(self,stage,&shown)?;

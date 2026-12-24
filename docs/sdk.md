@@ -59,9 +59,21 @@ The world script sees the selected IDs in `f.actors` and `f.query`. For omitted 
 
 A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
 
-Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity`, `materials` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
+Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity`, `materials`, `sectionMask` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
 
 Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the setting for existing games. The field was added after Core 176.
+
+### Without the SDK
+
+A game without `game.play.sdk` sets the same view as `game.play.actorView`. The values, the names of the fields and `ids` are the ones above. `components` must stay empty, because these actors have none, and a project cannot set both places.
+
+```json
+{"play": {"actorView": {"fields": ["translation"]}}}
+```
+
+- Each actor in `f.actors` then has only the fields named, and its `handle` where the game has levels. Everything else about the frame stays as it is, `f.npc` and `f.hits` too.
+- The engine does not prepare or copy what the view leaves out. That is worth it from about a hundred characters.
+- The build refuses a script that reads a field it did not name, and says where: `game/main.psy:4:31 actors have no velocity here: add "velocity" to game.play.actorView.fields`. It follows `f.actors` of `step(f)` through constants and `const {translation} = f.actors.hero`. It cannot follow an actor into another function or a `let`. There the field is absent, as in the SDK.
 
 ## Execution contract
 

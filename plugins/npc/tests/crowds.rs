@@ -199,7 +199,32 @@ fn a_crowd_does_the_same_on_any_number_of_threads_and_after_a_save() {
     }
 }
 
-/// `N`, `SCENE`, `T` (threads) and `TICKS` choose the case. Each stage has its median and 99 % in ms.
+/// The scripts here read the position of an actor and nothing else of it.
+fn named(mut p: Project) -> Project {
+    p.game.play.as_mut().unwrap().actor_view =
+        serde_json::from_value(json!({"fields":["translation"]})).unwrap();
+    p
+}
+
+#[test]
+fn a_crowd_does_the_same_when_the_script_names_its_fields() {
+    register();
+    for kind in ["street", "square", "door", "ghosts", "watch", "hunt"] {
+        let all = scene(kind, 36);
+        let some = named(all.clone());
+        let mut runs = [&all, &some].map(|p| Run::new(p, &cooked(p), 345, 0).unwrap());
+        for _ in 0..4 {
+            let [a, b] = runs.each_mut().map(|r| {
+                r.advance(30).unwrap();
+                r.state.digest()
+            });
+            assert_eq!(a, b, "{kind}");
+        }
+    }
+}
+
+/// `N`, `SCENE`, `T` (threads) and `TICKS` choose the case. With `VIEW=named` the script gets only
+/// the field that it reads. Each stage has its median and 99 % in ms.
 #[test]
 #[ignore = "a measurement"]
 fn cost() {
@@ -215,7 +240,10 @@ fn cost() {
     for kind in pick("SCENE", "street,square,watch,hunt") {
         for n in pick("N", "100,300,1000") {
             let n: usize = n.parse().unwrap();
-            let p = scene(&kind, n);
+            let mut p = scene(&kind, n);
+            if pick("VIEW", "all")[0] == "named" {
+                p = named(p);
+            }
             let code = cooked(&p);
             for t in pick("T", "1,16") {
                 with_threads(t.parse().unwrap(), || {

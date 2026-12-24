@@ -7,6 +7,7 @@ Groups of people, birds or fish that keep formations, follow shared routes, queu
 - `crowds.configure` turns the plugin on for a project and `crowds.clear` removes it. `crowds.create` starts a group recipe, `crowds.plan` checks its capacity and `crowds.query` reads a run.
 - Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("crowds").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
+- With hundreds of members, name the actor fields that the game script reads. The engine then prepares no others. See [the world actor view](../../docs/sdk.md#choose-the-world-actor-view).
 
 ## Examples
 
