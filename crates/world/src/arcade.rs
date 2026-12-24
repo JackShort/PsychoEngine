@@ -16,7 +16,7 @@ mod seats;
 pub mod xr;
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
-pub use seats::{SeatView,MAX_VIEWS};
+pub use seats::{Cuts,SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 pub use xr::{ReferenceSpace,XrController,XrHand,XrPose,XrState};
 pub use crate::visual::{MaterialOverride,MaterialOverridePatch,MAX_MATERIAL_OVERRIDES_PER_ACTOR};
@@ -696,6 +696,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="RuntimeDecals::is_empty")]pub decals:RuntimeDecals,
     /// Volumes pressing foliage down, authored and scripted. Visual only.
     #[serde(default,skip_serializing_if="RuntimeBends::is_empty")]pub bends:RuntimeBends,
+    #[serde(skip)]pub last_cuts:seats::LastCuts,
     /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
     #[serde(skip)]pub debug:crate::debug_draw::Layer,
     /// Non-authoritative live simulation budget watermarks for F1 telemetry.
@@ -1050,7 +1051,7 @@ impl Arcade{
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1890,13 +1891,14 @@ impl Arcade{
     }
     /// Interpolated render-to-texture cameras for a display frame `alpha` of the
     /// way from the previous tick.
-    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{self.render_targets_across(alpha,false)}
+    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{self.render_targets_across(alpha,None)}
     /// With `moved` as in `seat_views_across`.
-    pub fn render_targets_across(&self,alpha:f32,moved:bool)->BTreeMap<String,RenderTargetState>{
+    pub fn render_targets_across(&self,alpha:f32,moved:Option<&Cuts>)->BTreeMap<String,RenderTargetState>{
         let alpha=alpha.clamp(0.,1.);
+        let cuts=self.cuts(moved).targets;
         self.render_targets.iter().map(|(id,cur)|{
             let state=match self.previous_render_targets.get(id){
-                Some(prev)=>RenderTargetState{cut:cur.cut&&(!moved||seats::leaped([prev.eye,prev.target],[cur.eye,cur.target])),..cur.clone()}.interpolated(prev,alpha),
+                Some(prev)=>RenderTargetState{cut:cuts.contains(id),..cur.clone()}.interpolated(prev,alpha),
                 None=>RenderTargetState{cut:true,..cur.clone()},
             };
             (id.clone(),state)
@@ -2230,6 +2232,7 @@ impl State{
         }
         game.advance_cells(stage,tick,&changes.distant,&mut step)?;
         if game.level.as_ref().is_some_and(|v|v.entered==tick&&!v.cells.as_ref().is_some_and(|s|s.continuous_camera)){game.camera.cut=true;}
+        game.note_cuts(tick,Cuts::moved(&step.events,tick).as_ref());
         let end=changes.finish.or_else(||(tick==self.limit).then_some(Finish{win:false,reason:"time_limit".into()}));
         if let Some(end)=end{
             if end.reason.trim().is_empty()||end.reason.len()>256{return Err("finish needs a reason of 1–256 bytes".into())}

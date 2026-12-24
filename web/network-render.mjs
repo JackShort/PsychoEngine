@@ -205,6 +205,7 @@ export class NetworkView{
     const lens=camera??JSON.parse(actor.game_camera(alpha))??this.#camera
     const corrected=peer.revision!==this.#revision
     const changed=this.#cut||tick<this.#lastTick||corrected||cut||Boolean(lens?.cut&&tick!==this.#lastTick)
+      ||!camera&&!!JSON.parse(actor.missed_cuts?.(this.#lastTick)||'null')?.camera
     const opts={...lens,alpha,seconds:Math.max(0,tick-1+alpha)/60,scale:this.#scale,
       cut:changed,clearGi:this.#cut||corrected||tick<this.#lastTick,live:true}
     this.#feedback=null

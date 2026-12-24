@@ -61,10 +61,11 @@ impl Run {
         let moved = || levels::stream::moved(&*self.stream_world()?, self.active_level()?);
         moved().unwrap_or_default().map(|v| v as f32)
     }
-    /// True in a tick in which a streamed world has moved its origin. That marks every camera as cut.
-    /// Who draws moves what it keeps of the last picture along, so there only a camera that leaped as well is.
-    pub fn origin_moved(&self) -> bool {
-        self.events.iter().rev().take_while(|e| e.tick == self.state.tick).any(|e| e.kind == "level.rebased")
+    /// The game's own cuts in a tick in which a streamed world has moved its origin, or `None` in any
+    /// other tick. The move marks every camera as cut. Who draws moves what it keeps of the last
+    /// picture along, so there only a camera that the game cut or that leaped is.
+    pub fn origin_moved(&self) -> Option<crate::Cuts> {
+        crate::Cuts::moved(&self.events, self.state.tick)
     }
     /// True in a tick whose camera cut comes from a move of the frame alone. In the world the
     /// camera went on as before, so a listener there glides.
@@ -77,7 +78,7 @@ impl Run {
         play.camera.cut
             && !entered
             && now.distance(last) < LEAP
-            && self.origin_moved()
+            && self.origin_moved().is_some_and(|own| !own.camera)
     }
     /// True in a tick in which a listener at the camera jumps and doesn't glide. In the first tick
     /// the game's camera takes over from the scene's, with or without a cut.

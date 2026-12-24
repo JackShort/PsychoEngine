@@ -40,7 +40,7 @@ Loading a cell inserts its actors (and Scene Graph subtrees when `play.sdk.scene
 
 Live-set changes update physics, stage/SDK metadata and the joined navigation mesh incrementally, inserting/removing only the changed cells and shifting coordinates on rebase while remaining bit-identical to a fresh region build across seek and snapshot restore.
 
-Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parked` reports a parked actor and whether its pose was kept. `level.rebased` gives the old and new origin and the shift in metres.
+Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parked` reports a parked actor and whether its pose was kept. `level.rebased` gives the old and new origin and the shift in metres. When the game also cut a camera in that tick, `cuts` names it: `camera`, places in `views`, and ids of render `targets`.
 
 ## Floating frame
 

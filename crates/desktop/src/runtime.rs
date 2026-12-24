@@ -21,6 +21,10 @@ use winit::window::Window;
 pub fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
+/// Whether a list of a report holds `item`.
+fn listed(list: &Value, item: &Value) -> bool {
+    list.as_array().is_some_and(|l| l.contains(item))
+}
 fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     if v.is_finite() { v.clamp(lo, hi) } else { lo.max(0f64.min(hi)) }
 }
@@ -1900,6 +1904,8 @@ pub struct Runtime {
     cut_tick: i64,
     view_cut_tick: i64,
     rtt_cut_tick: i64,
+    /// The tick of the last picture.
+    shown_tick: i64,
     must_refresh: bool,
     hold: Option<Hold>,
     /// How the last wait of that kind went.
@@ -2071,6 +2077,7 @@ impl Runtime {
             cut_tick: -1,
             view_cut_tick: -1,
             rtt_cut_tick: -1,
+            shown_tick: -1,
             must_refresh: true,
             hold: None,
             restored: Value::Null,
@@ -2264,6 +2271,7 @@ impl Runtime {
         self.rebuild_level = true;
         self.level_held = false;
         self.cut_tick = -1;
+        self.shown_tick = -1;
         self.control_key = None;
     }
     /// Create the device and every resident resource. Also used after a
@@ -3274,6 +3282,7 @@ impl Runtime {
         self.must_refresh = true;
         self.control_key = None;
         self.cut_tick = -1;
+        self.shown_tick = -1;
         self.state(true, None);
     }
     fn apply_controls(game: &mut Game, key: &mut Option<String>, input: &Map<String, Value>, pulse: Option<&Map<String, Value>>) -> Res<()> {
@@ -3350,7 +3359,7 @@ impl Runtime {
     }
     /// One camera per local player when the game returns `views`, each with
     /// its screen area. A view's history restarts once per tick, like `camera.cut`.
-    fn seat_views(&mut self, chosen: bool, menu: bool, reduced_motion: bool, alpha: f64, size: Size) -> Vec<Value> {
+    fn seat_views(&mut self, chosen: bool, menu: bool, reduced_motion: bool, alpha: f64, size: Size, missed: &Value) -> Vec<Value> {
         // The planar renderer draws one camera.
         if chosen || menu || !self.source["game"]["play"].is_object() || !matches!(self.view, Some(View::Spatial(_))) {
             return vec![];
@@ -3361,16 +3370,16 @@ impl Runtime {
         if fresh && views.iter().any(|v| v["cut"] == true) {
             self.view_cut_tick = tick;
         }
-        for v in &mut views {
+        for (i, v) in views.iter_mut().enumerate() {
             v["fov"] = json!(clamp(v["fov"].as_f64().unwrap_or(60.), 5., 155.));
             if reduced_motion {
                 v["roll"] = json!(0);
             }
-            v["cut"] = json!(v["cut"] == true && fresh);
+            v["cut"] = json!(v["cut"] == true && fresh || listed(&missed["views"], &json!(i)));
         }
         views
     }
-    fn render_targets(&mut self, alpha: f64) -> Option<Map<String, Value>> {
+    fn render_targets(&mut self, alpha: f64, missed: &Value) -> Option<Map<String, Value>> {
         if !self.scripted || !matches!(self.view, Some(View::Spatial(_))) {
             return None;
         }
@@ -3385,8 +3394,8 @@ impl Runtime {
         if fresh && map.values().any(|v| v["cut"] == true) {
             self.rtt_cut_tick = tick;
         }
-        for v in map.values_mut() {
-            v["cut"] = json!(v["cut"] == true && fresh);
+        for (id, v) in &mut map {
+            v["cut"] = json!(v["cut"] == true && fresh || listed(&missed["targets"], &json!(id)));
         }
         Some(map)
     }
@@ -3514,6 +3523,8 @@ impl Runtime {
         let ended = self.game.ended();
         let alpha = if rate != 0. && !self.level_held && !ended { self.carry.min(1.) } else { 1. };
         let chosen = args.camera.as_ref().is_some_and(|c| !c.is_null());
+        // Cameras that were cut in a tick since the last picture and that no picture has shown.
+        let missed = parse(&self.game.missed_cuts(self.shown_tick as i32));
         let mut lens = match args.camera {
             Some(lens) if !lens.is_null() => lens,
             _ if self.scripted => parse(&self.game.game_camera(alpha as f32)),
@@ -3523,6 +3534,7 @@ impl Runtime {
         if cut {
             self.cut_tick = tick as i64;
         }
+        let cut = cut || !chosen && missed["camera"] == true;
         if lens.is_object() && self.scripted && !args.menu && args.reduced_motion {
             lens["roll"] = json!(0);
         }
@@ -3544,12 +3556,12 @@ impl Runtime {
         if let Some(shading) = args.shading {
             opts.insert("shading".into(), shading);
         }
-        let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size);
+        let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size, &missed);
         let split = !views.is_empty();
         if split {
             opts.insert("views".into(), Value::Array(views));
         }
-        if let Some(rtt) = self.render_targets(alpha) {
+        if let Some(rtt) = self.render_targets(alpha, &missed) {
             opts.insert("renderTargets".into(), Value::Object(rtt));
         }
         let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
@@ -3598,6 +3610,7 @@ impl Runtime {
             }
             return Ok(None);
         }
+        self.shown_tick = tick as i64;
         if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
             feed.tick(&self.bundle, renderer, &self.game);
             if feed.frame % 240 == 1 {

@@ -11,11 +11,13 @@ const module=[
   "const self={},messages=[],postMessage=message=>messages.push(message)",
   code,
   "export const calls=[]",
+  "let missed=''",
+  "export function miss(cuts,shown){missed=JSON.stringify(cuts);shownTick=shown}",
   "export function setup(lens,planar=false){",
   "  wasm={memory:{buffer:new ArrayBuffer(0)}}",
   "  manifest={renderer:planar?'planar':'spatial'}; source={game:{play:true}}",
   "  width=640;height=360;scale=1;base=new Uint8Array(4);mustRefresh=true;rebuildLevel=false",
-  "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',takeProgress(){},timings:()=>new Float32Array(4),",
+  "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',takeProgress(){},missed_cuts:shown=>shown<30?missed:'',timings:()=>new Float32Array(4),",
   "     hud:()=>JSON.stringify({tick:42,play:{camera:lens}})}",
   "  renderer={draw(game,opts){calls.push(JSON.parse(opts));return true},matrix:()=>new Float32Array(16),",
   "      cpu:()=>[],report:()=>JSON.stringify({lighting:{}}),timings:()=>new Float32Array(4),frame_number:()=>calls.length}",
@@ -51,6 +53,11 @@ test('unarmed and menu views never construct an index',async()=>{
   assert.ok(!('cameraArm' in menu.frame))
   assert.deepEqual(menu.draw.eye,armed.eye)
   assert.equal(worker.calls.length,2)
+  // A cut in a tick between two pictures restarts the history of the next one, and no later one.
+  const cuts=async(shown,data)=>{worker.miss({camera:true},shown);return [await worker.frame(data),await worker.frame(data)].map(f=>f.draw.cut)}
+  assert.deepEqual(await cuts(29),[true,false])
+  assert.deepEqual(await cuts(30),[false,false])
+  assert.deepEqual(await cuts(29,{camera:request}),[false,false],'a camera of the page is not the one that was cut')
 })
 
 test('scripted lens and explicit overrides stay isolated and reset on navigation',async()=>{

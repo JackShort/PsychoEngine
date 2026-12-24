@@ -792,7 +792,9 @@ impl Director<'_> {
                         *place = (Vec3::from_array(*place) + shift).to_array();
                     }
                 }
-                let lens = now.across(&old, alpha as f32, moved);
+                // A cut of the game's own shows as a jump of the listener.
+                let cut = self.take.jumps[last as usize] != self.take.jumps[tick as usize];
+                let lens = now.across(&old, alpha as f32, moved.then_some(cut));
                 eye = Vec3::from_array(lens.eye).as_dvec3();
                 target = Vec3::from_array(lens.target).as_dvec3();
                 roll = lens.roll as f64;

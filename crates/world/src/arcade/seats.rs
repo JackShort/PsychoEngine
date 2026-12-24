@@ -57,15 +57,71 @@ pub(super) fn leaped(from:[[f32;3];2],to:[[f32;3];2])->bool{
     a.distance(c)>8.||(b-a).normalize_or_zero().dot((d-c).normalize_or_zero())<0.866
 }
 impl Lens{
-    /// The camera between two ticks, with `moved` as in `seat_views_across`. `old` counts in the frame of `self`.
-    pub fn across(&self,old:&Self,alpha:f32,moved:bool)->Self{
-        Self{cut:self.cut&&(!moved||leaped([old.eye,old.target],[self.eye,self.target])),..self.clone()}.interpolated(old,alpha)
+    /// The camera between two ticks. In a tick that moved the origin, `moved` says whether the game
+    /// cut this camera itself. `old` counts in the frame of `self`.
+    pub fn across(&self,old:&Self,alpha:f32,moved:Option<bool>)->Self{
+        Self{cut:self.cut&&(moved.is_none_or(|own|own)||leaped([old.eye,old.target],[self.eye,self.target])),..self.clone()}.interpolated(old,alpha)
     }
 }
+/// Cameras that a tick cut. When the origin of a streamed world moves, every camera is marked as
+/// cut, so the `level.rebased` event names the ones that the game cut itself in that tick.
+#[derive(Debug,Clone,Default,PartialEq,Serialize,Deserialize)]
+#[serde(default)]
+pub struct Cuts{
+    #[serde(skip_serializing_if="std::ops::Not::not")]pub camera:bool,
+    /// Places in the list of `views`.
+    #[serde(skip_serializing_if="Vec::is_empty")]pub views:Vec<usize>,
+    #[serde(skip_serializing_if="Vec::is_empty")]pub targets:Vec<String>,
+}
+impl Cuts{
+    pub fn is_empty(&self)->bool{!self.camera&&self.views.is_empty()&&self.targets.is_empty()}
+    /// The game's own cuts of a tick that moved the origin, or `None` in every other tick.
+    pub fn moved(events:&[Event],tick:u32)->Option<Self>{
+        let e=events.iter().rev().take_while(|e|e.tick==tick).find(|e|e.kind=="level.rebased")?;
+        Some(serde_json::from_str::<Value>(&e.detail).ok().and_then(|mut v|serde_json::from_value(v["cuts"].take()).ok()).unwrap_or_default())
+    }
+}
+/// The last tick in which each camera was cut, for a player that draws after several ticks.
+/// Presentation only: never serialized, hashed or compared.
+#[derive(Debug,Clone,Default)]
+pub struct LastCuts{camera:u32,views:[u32;MAX_VIEWS],targets:BTreeMap<String,u32>}
+impl PartialEq for LastCuts{fn eq(&self,_:&Self)->bool{true}}
 impl Arcade{
+    /// The cameras that this tick cut, with `moved` as in `seat_views_across`.
+    pub(crate) fn cuts(&self,moved:Option<&Cuts>)->Cuts{
+        let leap=|own:bool,old:[[f32;3];2],now:[[f32;3];2]|moved.is_none()||own||leaped(old,now);
+        let (now,old)=(&self.camera,&self.previous_camera);
+        let same=self.previous_views.len()==self.views.len();
+        Cuts{
+            camera:now.cut&&leap(moved.is_some_and(|m|m.camera),[old.eye,old.target],[now.eye,now.target]),
+            views:self.views.iter().enumerate().filter(|(i,v)|!same||v.cut&&{
+                let old=&self.previous_views[*i];
+                leap(moved.is_some_and(|m|m.views.contains(i)),[old.eye,old.target],[v.eye,v.target])
+            }).map(|(i,_)|i).collect(),
+            targets:self.render_targets.iter().filter(|(id,v)|self.previous_render_targets.get(*id).is_none_or(|old|v.cut
+                &&leap(moved.is_some_and(|m|m.targets.contains(id)),[old.eye,old.target],[v.eye,v.target]))).map(|(id,_)|id.clone()).collect(),
+        }
+    }
+    /// Remember the cuts of a finished tick.
+    pub(super) fn note_cuts(&mut self,tick:u32,moved:Option<&Cuts>){
+        let cuts=self.cuts(moved);
+        if cuts.camera{self.last_cuts.camera=tick}
+        for i in cuts.views{self.last_cuts.views[i]=tick}
+        for id in cuts.targets{self.last_cuts.targets.insert(id,tick);}
+    }
+    /// The cameras whose last cut came after tick `shown` and before the present one, so that no
+    /// picture has shown it. A player that draws once in several ticks would smear them.
+    pub fn missed_cuts(&self,shown:u32,tick:u32)->Cuts{
+        let missed=|at:u32|at>shown&&at<tick;
+        Cuts{
+            camera:missed(self.last_cuts.camera),
+            views:(0..self.views.len()).filter(|&i|missed(self.last_cuts.views[i])).collect(),
+            targets:self.last_cuts.targets.iter().filter(|(_,at)|missed(**at)).map(|(id,_)|id.clone()).collect(),
+        }
+    }
     /// The camera for a display frame, with `moved` as in `seat_views_across`.
-    pub fn camera_across(&self,alpha:f32,moved:bool)->Lens{
-        self.camera.across(&self.previous_camera,alpha,moved)
+    pub fn camera_across(&self,alpha:f32,moved:Option<&Cuts>)->Lens{
+        self.camera.across(&self.previous_camera,alpha,moved.map(|m|m.camera))
     }
     /// Carry the cameras into the next tick and apply a step's replacement.
     /// A camera lock holds the current list, as it holds `camera`.
@@ -86,12 +142,13 @@ impl Arcade{
     }
     /// The cameras for a display frame `alpha` of the way from the previous
     /// tick. A view with no counterpart in the previous tick starts in place.
-    pub fn seat_views(&self,alpha:f32)->Vec<SeatView>{self.seat_views_across(alpha,false)}
-    /// The same, where `moved` says that the origin of a streamed world moved in this tick. That
-    /// marks every view as cut, but only one that leaped by itself is.
-    pub fn seat_views_across(&self,alpha:f32,moved:bool)->Vec<SeatView>{
+    pub fn seat_views(&self,alpha:f32)->Vec<SeatView>{self.seat_views_across(alpha,None)}
+    /// The same, where `moved` holds the game's own cuts if the origin of a streamed world moved in
+    /// this tick. That marks every view as cut, but only one that the game cut or that leaped is.
+    pub fn seat_views_across(&self,alpha:f32,moved:Option<&Cuts>)->Vec<SeatView>{
+        let cuts=self.cuts(moved).views;
         self.views.iter().enumerate().map(|(i,v)|match self.previous_views.get(i){
-            Some(old) if self.previous_views.len()==self.views.len()=>SeatView{cut:v.cut&&(!moved||leaped([old.eye,old.target],[v.eye,v.target])),..v.clone()}.interpolated(old,alpha),
+            Some(old) if self.previous_views.len()==self.views.len()=>SeatView{cut:cuts.contains(&i),..v.clone()}.interpolated(old,alpha),
             _=>SeatView{cut:true,..v.clone()},
         }).collect()
     }
@@ -139,13 +196,18 @@ mod tests{
             (g.camera.eye,g.camera.target,g.camera.cut)=(eye,target,true);
             (g.views[0].eye,g.views[0].target,g.views[0].cut)=(eye,target,true);
             g.render_targets.insert("cctv".into(),RenderTargetState{eye,target,..monitor.clone()});
-            for moved in [false,true]{
+            let own=Cuts{camera:true,views:vec![0],targets:vec!["cctv".into()]};
+            for (moved,cut) in [(None,true),(Some(Cuts::default()),leaps),(Some(own),true)]{
+                let moved=moved.as_ref();
                 let (a,b)=(g.camera_across(0.5,moved),&g.seat_views_across(0.5,moved)[0]);
                 let c=&g.render_targets_across(0.5,moved)["cctv"];
-                let at=if moved&&!leaps{[5.5,2.,6.]}else{eye};
-                assert_eq!([(a.eye,a.cut),(b.eye,b.cut),(c.eye,c.cut)],[(at,leaps||!moved);3]);
+                let at=if cut{eye}else{[5.5,2.,6.]};
+                assert_eq!([(a.eye,a.cut),(b.eye,b.cut),(c.eye,c.cut)],[(at,cut);3]);
             }
         }
+        // A player that last drew before the views appeared in tick 3 hears of it, and no other does.
+        assert_eq!([2,3].map(|shown|play(&r).missed_cuts(shown,4).views),[vec![0,1],vec![]]);
+        assert!(play(&r).missed_cuts(2,3).is_empty(),"the present tick shows its own cuts");
         // The list persists until a step replaces it.
         r.advance(3).unwrap();
         assert_eq!(play(&r).seat_views(1.)[0].eye,[8.,2.,6.]);

@@ -9,7 +9,7 @@ let rendererOptions
 let antiAliasing='tsr'
 let timeline=null
 let coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
+let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let nextTile=0,program
 let CameraController
@@ -22,29 +22,32 @@ function discardArm(){
   armFoundation=null
   armActive=false
 }
+// Cameras of the game that were cut in a tick since the last picture and that
+// no picture has shown, for frames that follow several ticks.
+function missedCuts(){return JSON.parse(g.missed_cuts?.(shownTick)||'null')}
 // One camera per local player when the game returns `views`, each with its
 // screen area. A view's history restarts once per tick, like `camera.cut`.
-function seatViews(data,sample,alpha){
+function seatViews(data,sample,alpha,missed){
   // The planar renderer draws one camera.
   if(sample||data.camera||data.menu||!source.game.play||!g.game_views||!renderer.viewLayout)return []
   const views=JSON.parse(g.game_views(alpha,width,height))
   const fresh=viewCutTick!==g.tick()
   if(views.some(v=>v.cut)&&fresh)viewCutTick=g.tick()
-  for(const v of views){
+  for(const [i,v] of views.entries()){
     v.fov=normal(v.fov*normal(data.fovScale??1,.6,1.5),5,155)
     if(data.reducedMotion)v.roll=0
-    v.cut=v.cut&&fresh
+    v.cut=v.cut&&fresh||!!missed?.views?.includes(i)
   }
   return views
 }
-function renderTargetViews(alpha){
+function renderTargetViews(alpha,missed){
   if(!source.game.play||typeof g.game_render_targets!=='function'||!renderer.viewLayout)return null
   const rtt=JSON.parse(g.game_render_targets(alpha))
   const keys=Object.keys(rtt)
   if(!keys.length)return null
   const fresh=rttCutTick!==g.tick()
   if(fresh&&keys.some(k=>rtt[k].cut))rttCutTick=g.tick()
-  for(const k of keys)rtt[k].cut=Boolean(rtt[k].cut)&&fresh
+  for(const k of keys)rtt[k].cut=Boolean(rtt[k].cut)&&fresh||!!missed?.targets?.includes(k)
   return rtt
 }
 // Headset eyes for this frame, or null. The planar renderer draws one camera.
@@ -354,7 +357,7 @@ function publishLevel(bundle,game){
     skyMap=bundle.sky
     queueMaterials(renderer.residentMaterials?.())
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -911,7 +914,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;mustRefresh=true
+    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -972,8 +975,10 @@ async function render(data) {
   const sample=timeline?.sample
   const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1)
   const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
-  const cut = lens?.cut && cutTick !== g.tick()
-  if(cut)cutTick=g.tick()
+  const missed=missedCuts()
+  const fresh = lens?.cut && cutTick !== g.tick()
+  if(fresh)cutTick=g.tick()
+  const cut = fresh || !sample&&!data.camera&&missed?.camera
   if (!sample && lens && source.game.play && !data.menu) {
     lens.fov *= normal(data.fovScale ?? 1,.6,1.5)
     if (data.reducedMotion) lens.roll=0
@@ -991,10 +996,10 @@ async function render(data) {
   if(data.freezeShadowAttribution||data.liveEdit?.freezeShadowAttribution)opts.freezeShadowAttribution=true
   // Headset eyes sit at the game camera, after the spring arm has placed it.
   const stereo=headset(data)
-  const views=stereo?[]:seatViews(data,sample,alpha)
+  const views=stereo?[]:seatViews(data,sample,alpha,missed)
   if(views.length)opts.views=views
   if(stereo)opts.stereo=stereo
-  const renderTargets=renderTargetViews(alpha)
+  const renderTargets=renderTargetViews(alpha,missed)
   if(renderTargets)opts.renderTargets=renderTargets
   const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack){
@@ -1018,6 +1023,7 @@ async function render(data) {
     if(found||ms>(hold.until??compileMs)){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
     send('skip',{sequence:data.sequence,tick:g.tick()});return
   }
+  shownTick=g.tick()
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -1077,7 +1083,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1
+  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){

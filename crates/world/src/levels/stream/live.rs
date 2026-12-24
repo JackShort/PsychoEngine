@@ -579,17 +579,18 @@ impl Arcade {
         if cells::distance(target, live.origin) > w.stream.recenter() {
             let from = live.origin;
             let delta = std::array::from_fn(|i| ((i64::from(from[i]) - i64::from(target[i])) * i64::from(size)) as f32);
+            let cuts = self.cuts(None);
             self.shift_frame(stage, tick, delta)?;
             live.origin = target;
             live.rebases += 1;
             if let Some(storage) = self.level.as_mut().and_then(|l| l.cells.as_mut()) {
                 storage.recenter(target);
             }
-            step.events.push(crate::Event::new(
-                tick,
-                "level.rebased",
-                &json!({"from":from,"to":target,"shift":delta}).to_string(),
-            ));
+            let mut detail = json!({"from":from,"to":target,"shift":delta});
+            if !cuts.is_empty() {
+                detail["cuts"] = json!(cuts);
+            }
+            step.events.push(crate::Event::new(tick, "level.rebased", &detail.to_string()));
             self.camera.cut = true;
             changed = true;
         }
