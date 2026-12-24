@@ -1698,6 +1698,82 @@ return o;"#
     );
 }
 
+/// A card that plays a sheet through a surface parameter counts toward that sheet's
+/// streaming, whether its material names the sheet or the actor does.
+#[test]
+fn surface_params_count_toward_the_demand_of_their_layers() {
+    let Some((d, _q)) = request_test_device() else {
+        return;
+    };
+    let mut project = flat_project();
+    let asset = |v: serde_json::Value| serde_json::from_value(v).unwrap();
+    project.assets.insert(
+        "quad".into(),
+        asset(json!({"format": "model", "digest": "cmsheet", "source": "quad.glb", "license": "fixture"})),
+    );
+    for id in ["smoke", "fire", "idle"] {
+        project.assets.insert(
+            id.into(),
+            asset(json!({"format": "surface", "digest": id, "source": format!("{id}.png"), "license": "fixture"})),
+        );
+    }
+    project.materials.insert(
+        "film".into(),
+        MaterialAsset {
+            blend: BlendMode::Translucent,
+            params: BTreeMap::from([("fade".into(), scalar_spec(1.0)), ("sheet".into(), surface_spec("smoke"))]),
+            surface: Some("var o = oe_surface(p); o.base = oe_sample(params.sheet, p.uv).base; return o;".into()),
+            ..Default::default()
+        },
+    );
+    let mut stream = Stream::default();
+    let quad = push_quad(&mut stream, -0.5, -0.5, 0.5, 0.5, 0.0);
+    let mut manifest = Manifest::default();
+    for (slot, id) in ["smoke", "fire", "idle"].into_iter().enumerate() {
+        manifest.materials.push(art::material::Layer { id: id.into(), slot: slot as u32, ..Default::default() });
+    }
+    manifest.visuals.models.push(Model { source: "quad".into(), pieces: vec![quad], ..Default::default() });
+    manifest.visuals.slots = vec![0];
+    project.scene = serde_json::from_value(json!({
+        "schema": 1,
+        "scene": project.game.scene,
+        "entities": [{
+            "id": "card",
+            "name": "Card",
+            "components": {
+                "Transform": {"translation": [0, 0, 0]},
+                "Visual": {"kind": "model", "asset": "quad", "material": "film"}
+            }
+        }]
+    }))
+    .unwrap();
+
+    let slot = |id: &str| match id {
+        "smoke" => 0,
+        "fire" => 1,
+        "idle" => 2,
+        _ => crate::materials::custom::UNBOUND_SURFACE_SLOT,
+    };
+    let mut custom = CustomMaterials::new(&d, &project);
+    custom.begin_frame_with(&project, &init_state(&project), 1.0, slot);
+    let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
+    let cam = ortho_camera();
+    plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
+    let seen = plan.demand.translucent_scores[..3].to_vec();
+    assert!(seen[0] > 0.1 && seen[1] == 0.0 && seen[2] == 0.0, "{seen:?}");
+    assert_eq!(plan.demand.scores[0], seen[0]);
+
+    // An actor's own sheet takes the place of the material's.
+    let [_, base, ..] = plan.instances[0].custom_mat;
+    let own = BTreeMap::from([("sheet".to_string(), world::materials::ParamValue::Text("fire".into()))]);
+    let [master, other, ..] = custom.resolve_slot("film", Some(&own), slot).unwrap();
+    assert_ne!(base, other);
+    assert_eq!(custom.surfaces(master, other).collect::<Vec<_>>(), [1]);
+    assert_eq!(custom.surfaces(master, base).collect::<Vec<_>>(), [0]);
+    // A slot without parameters names no layer.
+    assert_eq!(custom.surfaces(master, 0).count(), 0);
+}
+
 /// 6. 60 Hz named-param update (`State::named_material_params` + per-actor
 /// `MaterialOverride.params`) changes rendered pixel color with ZERO shader recompilation.
 #[test]
