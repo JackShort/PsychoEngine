@@ -18,7 +18,7 @@ A probe keeps its record while a grid moves. A step of one cell replaces one pla
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
-A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m.
+A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
 ## Rest and wake
 

@@ -9,6 +9,7 @@ mod rigid;
 mod partition;
 mod field;
 mod relief;
+pub(crate) use relief::Cells;
 #[cfg(test)]
 mod visibility_tests;
 
@@ -67,7 +68,8 @@ pub struct Frame {
     /// stored (now, and the frame before in the high half), the frame
     /// before's origin with whether it left records, and the smooth centre.
     pub dims2:[u32;4],pub grid_shift:[[u32;4];3],pub grid_old:[Vec4;3],pub grid_reach:[Vec4;3],
-    /// Origin x and z of the wide terrain samples and metres between them.
+    /// Origin x and z of the wide terrain samples and metres between them, and 1
+    /// where both squares hold the ground of a streamed world with its colour.
     pub terrain_wide:Vec4,
     /// How far the origin of a streamed world has moved since the level opened, in metres. See `lens::settle`.
     pub origin:Vec4,
@@ -538,7 +540,9 @@ pub struct Transport{
  rigid:rigid::Records,pub traced:Traced,
  /// Records of every probe: those the frame reads, and those the update
  /// writes, which `publish` copies over the first.
- field:field::Field,relief:relief::Relief,drift:field::Drift,pub count:usize,pub buffers:[Buffer;2],
+ field:field::Field,relief:relief::Relief,
+ /// The ground of a streamed world, which has no terrain of its own.
+ pub(crate) cells:Option<Cells>,drift:field::Drift,pub count:usize,pub buffers:[Buffer;2],
  /// Set when a frame could not run its update, so its list has to come again.
  pub skipped:std::sync::atomic::AtomicBool,
  /// Origin of a streamed world in the last update, and the pass that moves
@@ -602,7 +606,7 @@ impl Transport{
    let reflection_map=Image{texture,view,bytes:(side*side*layers*8) as usize,name,width:side,height:side};
    let field=field::Field::new(compact);
    let count=field.count();
-   let (relief,terrain)=relief::Relief::new(relief::Ground{terrain:t,water_y,water:water_field.as_deref()});
+   let (relief,terrain)=relief::Relief::new(relief::Ground{terrain:t,water_y,water:water_field.as_deref(),cells:None});
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance",common|B::COPY_SRC,size),empty(d,"updated irradiance",common|B::COPY_SRC,size)];
@@ -640,7 +644,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -774,7 +778,10 @@ impl Transport{
     self.carried=self.origin!=f.origin.truncate();
     if self.carried{self.shift(q,f.origin.truncate())}
     self.field.follow(focus);
-    for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref()},film||f.counts[3]==0){
+    let cells=self.cells.as_ref();
+    // Under another layer's ground, no probe sees what it saw.
+    let invalidate=self.relief.settle(cells)||invalidate;
+    for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref(),cells},film||f.counts[3]==0){
         q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
@@ -785,7 +792,7 @@ impl Transport{
     self.tile_origin=tile_origin;
     self.cluster_focus=[focus.x,focus.y,focus.z];
     f.domain=vec4(tile_origin[0],tile_origin[1],self.relief.near[0],self.relief.near[1]);
-    f.terrain_wide=vec4(self.relief.wide[0],self.relief.wide[1],relief::WIDE_STEP,0.);
+    f.terrain_wide=vec4(self.relief.wide[0],self.relief.wide[1],relief::WIDE_STEP,self.cells.is_some()as u32 as f32);
     self.place(f,probes_at);
     // The nearest boxes in place of ones that are far for their size. Both are too
     // small to see in the light, so the probes keep what they hold.
@@ -996,7 +1003,8 @@ impl Transport{
         let head=self.seen.iter().zip(raw).take_while(|(a,b)|alike(a,b)).count();
         (head,self.seen[head..].iter().rev().zip(raw[head..].iter().rev()).take_while(|(a,b)|alike(a,b)).count())
     };
-    let floor=|x:f32,z:f32|if t.form==world::Landform::Void{f32::MIN}else{t.height(x,z)};
+    let cells=self.cells.as_ref();
+    let floor=|x:f32,z:f32|if let Some(cells)=cells{cells.height(x,z)}else if t.form==world::Landform::Void{f32::MIN}else{t.height(x,z)};
     let sun=f.sun.truncate();
     let ends=|b:&BoxProxy|[&b.min,&b.max].map(|v|Vec4::from_array(*v).truncate());
     let mut moved=vec![];

@@ -2088,4 +2088,58 @@ mod headless_tests {
         control_game.advance(game.tick()).unwrap();
         assert_eq!(game.digest(), control_game.digest());
     }
+
+    /// The light from all around on a wall in its own shade, with sunlit grass
+    /// before it: ground of a level's own, or of a streamed world.
+    fn light_on_a_shaded_wall(streamed: bool) -> Vec3 {
+        let (game, manifest, _) = test_scene();
+        let mut stream = art::visual::Stream::default();
+        let mut wall = |n: Vec3| {
+            let first = stream.indices.len();
+            let v = stream.vertices.len() as u32;
+            let corners = [vec3(-5. * n.z, 0., 0.), vec3(5. * n.z, 0., 0.), vec3(5. * n.z, 5., 0.), vec3(-5. * n.z, 5., 0.)];
+            stream.vertices.extend(corners.map(|p| art::visual::ModelVertex::new(p + n * 0.1, n, Vec2::ZERO)));
+            stream.indices.extend([v, v + 1, v + 2, v, v + 2, v + 3]);
+            let mut piece = art::visual::Piece::measure(&stream, first).unwrap();
+            piece.material = art::visual::Finish { color: [0.8, 0.8, 0.8, 1.], roughness: 0.9, ..Default::default() };
+            piece
+        };
+        let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
+        manifest.visuals.models[0].pieces = vec![wall(Vec3::Z), wall(-Vec3::Z)];
+        let (page, base) = art::scene::Geometry { visuals: stream, ..Default::default() }.encode(0, "base.bin", 0);
+        manifest.pages = vec![page];
+        let mut project = game.project.clone();
+        project.game.environment = serde_json::from_value(json!({"sun": [0.3, 0.75, 0.6], "clouds": 0})).unwrap();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry", "turf": "#5f9a35", "beach": "#5f9a35"})).unwrap());
+        let mut levels = json!({
+            "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
+            "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8}}
+        });
+        if streamed {
+            levels["cells"]["stream"] = json!({"extent": {"min": [-12, 0, -12], "max": [12, 0, 12]}, "assign": true});
+        }
+        project.game.play = Some(serde_json::from_value(json!({"levels": levels})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        assert_eq!(game.run.stream_region().is_some(), streamed);
+        const SIZE: [usize; 2] = [120, 80];
+        let manifest = serde_json::to_string(&manifest).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, SIZE[0] as u32, SIZE[1] as u32, 1.0, false, None, None, None, level).expect("open_headless");
+        for _ in 0..90 {
+            assert!(renderer.draw(&game, r#"{"eye":[0,2,-9],"target":[0,2,0],"fov":40}"#).expect("draw"));
+        }
+        let light = renderer.diagnostic_frame_now(&game, r#"{"passes":["bounce"]}"#).unwrap().buffers["bounce"].clone();
+        let light = light.as_chunks::<2>().0.iter().map(|&b| half::f16::from_le_bytes(b).to_f32()).collect::<Vec<_>>();
+        // The middle of the picture, a metre or more from the wall's edges.
+        let pixels = (20..60).flat_map(|y| (40..80).map(move |x| (y * SIZE[0] + x) * 4));
+        pixels.map(|k| Vec3::from_slice(&light[k..])).sum::<Vec3>() / 1600.
+    }
+
+    #[test]
+    fn a_wall_takes_the_light_of_streamed_ground_as_that_of_a_level() {
+        let [level, streamed] = [false, true].map(light_on_a_shaded_wall);
+        assert!(level.y > 1.4 * level.x && level.y > 1.2 * level.z, "the grass gives no light: {level}");
+        assert!((streamed / level - 1.).abs().max_element() < 0.08, "{streamed} in a streamed world, {level} in a level");
+    }
 }

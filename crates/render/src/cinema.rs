@@ -300,6 +300,7 @@ impl Renderer {
             if r.fx.collides() {
                 let moving = r.world.visuals.as_ref().map(|models| models.proxies()).unwrap_or(&[]);
                 let planes = r.world.visuals.as_ref().map(|m| m.planes()).unwrap_or_default();
+                r.transport.cells = crate::lighting::Cells::of(&game.run, f.eye.truncate());
                 r.transport.update(&self.queue, &mut f, center, game.project.game.terrain(), game.project.game.environment.water_y,
                     moving, &camera.boxes, &[], true, camera.rays, (0, planes), false);
             }

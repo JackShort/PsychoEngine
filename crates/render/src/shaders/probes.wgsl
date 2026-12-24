@@ -7,7 +7,8 @@
 // `mesh` any traced triangle hit.
 struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
 // Near heights a metre apart, then wide ones around them, then the surface
-// shares of both in the same order: see lighting/relief.rs.
+// shares of both in the same order: see lighting/relief.rs. The ground of a
+// streamed world has its colour in place of the shares.
 const FLOOR_CELLS:u32=16641u;
 fn floor_square(p:vec2f)->vec4f{
     let near=p-f.domain.zw;
@@ -30,10 +31,15 @@ fn floor_open(p:vec2f)->bool{
     let u=vec2u(floor(s.xy));
     return floor_samples[u.x+u.y*129u+select(0u,FLOOR_CELLS,s.z>0.)]<-32768.;
 }
+fn floor_streamed()->bool{return f.terrain_wide.w>0.;}
 fn ground_reflectance(xz:vec2f)->vec3f{
     let s=floor_square(xz);
     let u=vec2u(round(s.xy));
     let packed=u32(floor_samples[select(2u,3u,s.z>0.)*FLOOR_CELLS+u.x+u.y*129u]);
+    if floor_streamed(){
+        let c=vec3f((vec3u(packed)>>vec3u(0u,8u,16u))&vec3u(255u))/255.;
+        return c*c;
+    }
     let w=vec4f((vec4u(packed)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
     let tiles=f.ground_albedo;
     var c=mix(tiles[0].rgb,tiles[2].rgb,w.w*tiles[2].a);
@@ -63,7 +69,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         let t2=(floor_at(o.xz+d.xz*min(ground,t))-o.y)/d.y;
         if t2>.012&&t2<ground&&!floor_open(o.xz+d.xz*t2){
            far=t2;h.d=min(range,t2);h.albedo=select(f.land.rgb,vec3f(.279,.375,.071),f.land.w>.5)*(1.-.27*f.weather.z);
-           if f.ground_layers[0].x!=0u{
+           if f.ground_layers[0].x!=0u||floor_streamed(){
                let pos=o.xz+d.xz*t2;
                h.albedo=ground_reflectance(pos);
                let k=vec2f(.5,0.);

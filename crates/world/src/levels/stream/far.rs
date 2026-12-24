@@ -502,10 +502,23 @@ pub fn stands(w: &World, content: &Content) -> Vec<Stand> {
     }
     out
 }
+/// Lattice intervals between the samples of a catalogue page.
+fn stride(w: &World) -> i64 {
+    (i64::from(w.tiles.segments) / i64::from(FAR_SAMPLES)).max(1)
+}
+/// The sRGB colour of the ground of layer `y` at a lattice point: that of the page sample at or before it.
+pub fn tint(w: &World, at: [i64; 2], y: i32) -> u32 {
+    let n = i64::from(w.tiles.segments);
+    let [gx, gz] = at.map(|g| g - (g + n / 2).rem_euclid(stride(w)));
+    let c = [(gx + n / 2).div_euclid(n) as i32, y, (gz + n / 2).div_euclid(n) as i32];
+    // Past the last cell the ground goes on as the game's own, as its height does.
+    let t = w.source(c).map_or_else(|| w.project.game.terrain(), |(_, t)| t);
+    rgb(if noise(gx, gz, 8, w.tiles.seed ^ 151) > 0.82 { &t.beach } else { &t.turf })
+}
 /// One catalogue page: far terrain heights and stand-ins for 16 x 16 cells.
 pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {
     let n = i64::from(w.tiles.segments);
-    let stride = (n / i64::from(FAR_SAMPLES)).max(1);
+    let stride = stride(w);
     let side = PAGE as i64 * n / stride + 1;
     let base = [i64::from(p[0]) * PAGE as i64, i64::from(p[1]) * PAGE as i64];
     let mut heights = Vec::with_capacity((side * side) as usize);
@@ -516,12 +529,7 @@ pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {
             let gx = base[0] * n - n / 2 + i * stride;
             let gz = base[1] * n - n / 2 + j * stride;
             heights.push(w.lattice(gx, gz, y));
-            let c = [(gx + n / 2).div_euclid(n) as i32, y, (gz + n / 2).div_euclid(n) as i32];
-            // Past the last cell the ground goes on as the game's own, as its height does.
-            let t = w.source(c).map_or_else(|| w.project.game.terrain(), |(_, t)| t);
-            let (turf, beach) = (rgb(&t.turf), rgb(&t.beach));
-            let k = noise(gx, gz, 8, w.tiles.seed ^ 151);
-            colors.push(if k > 0.82 { beach } else { turf });
+            colors.push(tint(w, [gx, gz], y));
         }
     }
     let mut cells = vec![];

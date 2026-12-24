@@ -2077,7 +2077,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           grid_params:vec4(0.,0.,0.,self.surface_white()),
           counts:[self.steady.world.ranges.len()as u32,0,0,self.light_frame],
           land:linear(to_rgb(&t.turf)).extend(t.legacy()as u32 as f32),
-          trail:linear(to_rgb(&t.trail)).extend((t.form==world::Landform::Void)as u32 as f32),
+          trail:linear(to_rgb(&t.trail)).extend((t.form==world::Landform::Void&&game.run.stream_region().is_none())as u32 as f32),
           lake:linear(to_rgb(&t.water_color)).extend(match t.water{world::Water::Dry=>0.,world::Water::River=>1.,world::Water::Sea=>2.}),
           sky:env.sky.as_ref().map_or(Vec4::ZERO,|s|vec4(if self.steady.dome.ready{2.}else{1.},s.yaw/TAU,s.ambient,self.steady.dome.filtered as u32 as f32)),
           sky_diffuse:self.steady.dome.diffuse,
@@ -2320,6 +2320,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let moving=r.world.visuals.as_ref().map(|models|models.proxies()).unwrap_or(&[]);
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
+      r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
       r.transport.update(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
