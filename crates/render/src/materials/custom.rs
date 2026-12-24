@@ -47,17 +47,12 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     flags
 }
 
-/// The surface fades near the opaque scene, so its transparent pass binds the scene depth.
-pub(crate) const READS_SCENE: u32 = 32;
 /// The surface shifts the opaque scene behind it, so its transparent pass binds a copy of the scene.
 pub(crate) const BENDS_SCENE: u32 = 64;
 
 /// What the `surface` hook of a master takes from the opaque scene behind it.
 pub(crate) fn scene_flags(project: &world::Project, master: &world::materials::MaterialAsset) -> u32 {
     let mut flags = 0;
-    if world::materials::surface_reads_scene(project, master) {
-        flags |= READS_SCENE;
-    }
     if world::materials::surface_bends_scene(project, master) {
         flags |= BENDS_SCENE;
     }

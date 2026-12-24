@@ -4,7 +4,7 @@
 //! bytes, all times are the first a zip can hold, and permissions come from
 //! what a file is and not from the disk. An author can sign the program before
 //! this, so the zip is a step of its own. docs/native-player.md describes it.
-use super::{Target, identify, windows};
+use super::{NOT_CLEARED, SHADER_COMPILER, Target, identify, may_distribute, windows};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -160,6 +160,11 @@ pub fn write(folder: &Path, to: Option<&Path>) -> Result<Value> {
     }
     if let Some(signed) = game.signed {
         out["signed"] = json!(signed);
+    }
+    // The export says so too, but this is the file that players get.
+    let compiler = |name: &str| SHADER_COMPILER.iter().any(|c| name.eq_ignore_ascii_case(c));
+    if game.files.keys().zip(&sums).any(|(name, (_, sha))| compiler(name) && !may_distribute(sha)) {
+        out["warnings"] = json!([NOT_CLEARED]);
     }
     if !game.skipped.is_empty() {
         out["skipped"] = json!(game.skipped);

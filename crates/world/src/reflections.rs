@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Maximum simultaneous active GPU reflection probes in the hardware cubemap array
-/// (2048 array layers / 6 faces = 341, matching UE5).
+/// (2048 array layers / 6 faces = 341).
 /// Scenes may place any number of probes; the renderer selects the nearest active set
 /// bounded by `min(MAX_PROBES, device.limits().max_texture_array_layers / 6)`.
 pub const MAX_PROBES: usize = 341;

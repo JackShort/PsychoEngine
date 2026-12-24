@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use timeline::{Shot, Track};
 
 /// Matches `render::lighting::clusters::MAX_LAMPS` (`1024`), the renderer's
-/// active local light capacity.
+/// active local light capacity. A game may place more, of which it then shows
+/// all but eight, the rows left for a film.
 pub(super) const MAX_LOCAL_LIGHTS: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -204,8 +205,9 @@ pub(super) fn sample(d: &Director<'_>, shot: &Shot, frame: f64, c: &mut Camera) 
         .values()
         .filter(|lamp| lamp.source.is_none())
         .count();
+    let shown = if scope.light_count > MAX_LOCAL_LIGHTS { MAX_LOCAL_LIGHTS - 8 } else { scope.light_count };
     ensure!(
-        adds + scope.light_count <= MAX_LOCAL_LIGHTS,
+        adds + shown <= MAX_LOCAL_LIGHTS,
         "game and film exceed {MAX_LOCAL_LIGHTS} local lights at tick {}",
         c.tick
     );

@@ -255,3 +255,17 @@ fn cooked_world_is_separate_from_small_metadata() -> Result<()> {
     assert!(project::cooked_world::<Header>(&dir.0).is_err());
     Ok(())
 }
+
+#[test]
+fn a_large_scenery_index_reads_like_a_small_one() -> Result<()> {
+    let dir = Temp::new()?;
+    let index = art::props::cook(&world::fixtures::example(), &Default::default()).map_err(anyhow::Error::msg)?.index;
+    let mut bytes = serde_json::to_vec(&index)?;
+    // A city names tens of thousands of pieces and their light boxes.
+    bytes.resize(32 * 1024 * 1024 + 1, b' ');
+    fs::write(dir.0.join("scenery.json"), &bytes)?;
+    let read: art::scene::Manifest = project::cooked(&dir.0, "scenery.json")?;
+    assert_eq!(serde_json::to_value(&read)?, serde_json::to_value(&index)?);
+    assert!(project::cooked::<Value>(&dir.0, "../scenery.json").is_err());
+    Ok(())
+}

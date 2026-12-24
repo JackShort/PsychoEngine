@@ -298,7 +298,7 @@ fn default_identity_quat() -> [f32; 4] {
 
 /// Project-level configuration stored under `game.pluginConfigs["cloth"]`.
 ///
-/// Unconstrained by default (overflow-safe ceilings matching UE5 Chaos Cloth)
+/// Unconstrained by default (overflow-safe ceilings)
 /// with sensible defaults and configurable budgets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]

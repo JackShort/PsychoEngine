@@ -256,16 +256,19 @@ fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Play
         if !extras.iter().any(|(name, _)| name == "dxcompiler.dll") {
             warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md".into());
         } else if !extras.iter().all(|(_, data)| may_distribute(&pack::sha(data))) {
-            warnings.push("the copy of dxcompiler.dll in this export is not cleared for giving to others. Before you ship the game, take the file from a DXC release and review its terms. See docs/native-player.md".into());
+            warnings.push(NOT_CLEARED.into());
         }
     }
     Ok(Player { target, bytes, notices, extras, warnings })
 }
-/// Microsoft's shader compiler, which Direct3D 12 needs beside the player.
+/// Microsoft's shader compiler, as it lies beside the player.
+const SHADER_COMPILER: [&str; 2] = ["dxcompiler.dll", "dxil.dll"];
+const NOT_CLEARED: &str = "the copy of dxcompiler.dll in this export is not cleared for giving to others. Before you ship the game, take the file from a DXC release and review its terms. See docs/native-player.md";
+/// The shader compiler, which Direct3D 12 needs.
 /// `scripts/shader_compiler.py` puts it there and its terms in the notices.
 fn shader_compiler(folder: &Path, target: Target) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = vec![];
-    for name in ["dxcompiler.dll", "dxil.dll"] {
+    for name in SHADER_COMPILER {
         let path = folder.join(name);
         if !path.is_file() {
             continue;

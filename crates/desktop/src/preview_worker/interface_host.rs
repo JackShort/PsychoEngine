@@ -123,7 +123,8 @@ impl InterfaceHost {
                 "title":config["name"],"description":config["description"],"selected":[],"teams":config["armies"],"cameras":cameras,
                 "cursor":{"mode":"visible","actual":"visible","supported":false,"locked":false,"pending":false,"attempts":0},
                 "display":{"profile":profile,"resolution":"fixed","scale":1,"relief":null,"output":{"requested":"sdr","mode":"sdr"},"xr":{"supported":false,"active":false}},
-                "settings":settings,"hasSave":false,"persistence":{"mode":"none"},"touch":false
+                "settings":settings,"hasSave":false,"persistence":{"mode":"none"},"touch":false,
+                "quit":{"supported":false,"requested":false}
             }),
         );
         Ok(Self {

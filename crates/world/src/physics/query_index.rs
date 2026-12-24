@@ -5,25 +5,32 @@ use geometry::Bounds;
 
 const LEAF: usize = 6;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Item<T> {
     bounds: Bounds,
     data: T,
 }
+/// What breaks a tie between two items at the same place.
 trait Named {
-    fn id(&self) -> &str;
+    fn id(&self) -> impl Ord + '_;
 }
 impl Named for (&str, &Entry) {
-    fn id(&self) -> &str {
+    fn id(&self) -> impl Ord + '_ {
         self.0
     }
 }
 impl Named for String {
-    fn id(&self) -> &str {
-        self
+    fn id(&self) -> impl Ord + '_ {
+        self.as_str()
+    }
+}
+impl Named for u32 {
+    fn id(&self) -> impl Ord + '_ {
+        *self
     }
 }
 
+#[derive(Debug)]
 enum Node {
     Branch {
         bounds: Bounds,
@@ -59,7 +66,7 @@ impl Node {
         items.select_nth_unstable_by(half, |a, b| {
             value(a.bounds)
                 .total_cmp(&value(b.bounds))
-                .then(a.data.id().cmp(b.data.id()))
+                .then_with(|| a.data.id().cmp(&b.data.id()))
         });
         let (left, right) = items.split_at_mut(half);
         Self::Branch {
@@ -88,6 +95,28 @@ impl Node {
 
 fn root<T: Named>(items: &mut [Item<T>]) -> Option<Node> {
     (!items.is_empty()).then(|| Node::build(items, 0))
+}
+
+/// Numbered bounds with a tree over them.
+#[derive(Debug, Default)]
+pub(in crate::physics) struct Numbered {
+    items: Vec<Item<u32>>,
+    root: Option<Node>,
+}
+impl Numbered {
+    pub(in crate::physics) fn new(items: Vec<(u32, Bounds)>) -> Self {
+        let mut items = items.into_iter().map(|(data, bounds)| Item { bounds, data }).collect::<Vec<_>>();
+        Self { root: root(&mut items), items }
+    }
+    pub(in crate::physics) fn items(&self) -> impl Iterator<Item = (u32, Bounds)> + '_ {
+        self.items.iter().map(|i| (i.data, i.bounds))
+    }
+    /// Report the number of everything that meets a region.
+    pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(u32)) {
+        if let Some(root) = &self.root {
+            root.visit(&self.items, region, &mut |&k| f(k));
+        }
+    }
 }
 
 /// The enabled static bodies with a tree over their bounds. Most of a world is

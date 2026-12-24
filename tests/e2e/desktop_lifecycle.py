@@ -1,0 +1,143 @@
+"""How an exported game closes.
+
+It quits by its own command, asks before the window closes, and writes the saves that were asked for
+before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
+nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
+dx12 takes the card instead.
+
+Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
+from engine_fixture import bell_yard, fixture
+from desktop_player import PLAYER
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import win32
+
+# A menu with an entry to quit, and a question before the window closes.
+UI = """function view(u){
+  const quit=u.game.quit
+  if(quit.requested&&u.game.phase!=="menu"){
+    command("quit",{hold:true})
+    return <screen><dialog id="ask" aria-label="Quit?">
+      <button id="stay" autofocus onPress="stay">Stay</button>
+      <button id="save" onPress="save">Save and quit</button>
+      <button id="leave" onPress="leave">Quit</button>
+    </dialog></screen>
+  }
+  if(u.game.phase==="playing")return <screen><text id="score">{"Tick "+u.game.tick}</text></screen>
+  return <screen id="menu">
+    <button id="begin" autofocus onPress="begin">Start</button>
+    {quit.supported&&<button id="exit" onPress="leave">Quit</button>}
+  </screen>
+}
+function handle(e){
+  if(e.action==="begin")command("start")
+  if(e.action==="stay")command("quit",{cancel:true})
+  if(e.action==="save")command("save")
+  if(e.action==="save"||e.action==="leave")command("quit")
+}
+"""
+PLAY = [{"wait": {"node": "begin"}}, {"press": "begin"}, {"wait": {"phase": "playing", "tick": 20}, "within": 400}]
+# The game has to be gone long before a script comes to this step's end.
+STAY = {"wait": {"ms": 100000}}
+
+
+class Game:
+    def __init__(self, exe, folder):
+        self.exe, self.folder, self.data, self.runs = exe, folder, folder/"data", 0
+
+    def run(self, steps, plan=(), keep=False):
+        """Play a script, and on Windows send messages meanwhile. Returns its folder, the answers and the seconds after the last file.
+        The runs share a folder for the compiled shaders. What the player keeps in it goes first, unless `keep` is set."""
+        self.runs += 1
+        work = self.folder/f"run-{self.runs}"
+        work.mkdir()
+        if not keep:
+            shutil.rmtree(self.data/"storage", ignore_errors=True)
+        (work/"script.json").write_text(json.dumps(steps))
+        command = [self.exe, "--size", "320x180", "--profile", "mobile", "--audio", "null", "--data", self.data, "--script", work/"script.json"]
+        if WINDOWS:
+            plan = [dict(step, until=str(work/step["until"])) for step in plan]
+            got = win32.apart("driven", 600, json.dumps(plan), *command, timeout=630)
+        else:
+            got = dict(answers=[], code=subprocess.run(list(map(str, command)), timeout=300).returncode)
+        why = self.data/"last-error.txt"
+        assert got["code"] == 0, (steps, got, why.read_text() if why.exists() else "")
+        files = [f.stat().st_mtime for f in work.glob("*.json")]
+        return work, got["answers"], time.time()-max(files)
+
+
+def saves(game):
+    """The tick of each slot on the disk."""
+    slots = {}
+    for file in (game.data/"storage").glob("*.save-v1.*"):
+        packet = json.loads(file.read_text())
+        if "record" in packet:
+            slot = file.name.removesuffix(".json").rsplit(".", 1)[1]
+            slots[slot] = max(slots.get(slot, 0), packet["tick"])
+    return slots
+
+
+def platform(name, **data):
+    return {"command": {"kind": "platform", "name": name, "data": data}}
+
+
+def closing(game):
+    out = {}
+    # A menu's own entry, in the ordinary way through the interface.
+    _, _, out["menu"] = game.run([{"wait": {"node": "exit"}}, {"inspect": "at.json"}, {"press": "exit"}, STAY])
+    # A save and the end asked for between the same two frames.
+    work, _, out["command"] = game.run([*PLAY, {"record": "at.json"}, platform("save", slot="last"), platform("quit"), STAY])
+    assert saves(game) == {"last": json.loads((work/"at.json").read_text())["tick"]}, saves(game)
+    # The menu asks no question, so the window closes at once.
+    _, _, out["unasked"] = game.run([{"wait": {"node": "exit"}}, {"inspect": "at.json"}, {"close": True}, STAY])
+    # Stay, then save and quit.
+    work, _, out["asked"] = game.run([
+        *PLAY, {"close": True}, {"wait": {"node": "stay"}}, {"press": "stay"}, {"wait": {"frames": 5}}, {"inspect": "stayed.json"},
+        {"close": True}, {"wait": {"node": "save"}}, {"wait": {"ms": 1500}}, {"record": "at.json"}, {"press": "save"}, STAY])
+    assert not any(n["id"] == "ask" for n in json.loads((work/"stayed.json").read_text())["ui"]["semantics"])
+    # The game goes on until the button is let go.
+    assert 0 <= saves(game)["local"]-json.loads((work/"at.json").read_text())["tick"] < 60, saves(game)
+    # Nobody answers the question. A second request closes the window.
+    _, _, out["twice"] = game.run([*PLAY, {"close": True}, {"wait": {"node": "stay"}}, {"inspect": "at.json"}, {"close": True}, STAY])
+    if WINDOWS:
+        # The same through the window's own messages. The first one is only a question.
+        asked = [*PLAY, {"inspect": "at.json"}, {"wait": {"node": "stay"}}, {"inspect": "asked.json"}, STAY]
+        _, _, out["window"] = game.run(asked, [dict(until="at.json", close=True), dict(until="asked.json", close=True)])
+        # Signing out: a query that is called off, then one that is not. The game does not ask back.
+        query, end = 0x11, 0x16
+        _, answers, out["session"] = game.run([*PLAY, {"inspect": "at.json"}, {"wait": {"ms": 1000}}, {"inspect": "later.json"}, STAY], [
+            dict(until="at.json", ask=[[query, 0, 0], [end, 0, 0]]), dict(until="later.json", ask=[[query, 0, 0], [end, 1, 0]])])
+        assert answers == [1, 0, 1, 0], answers
+    # Also where the driver still compiles shaders behind the menu.
+    assert max(out.values()) < 15, out
+    return {k: round(v, 1) for k, v in out.items()}
+
+
+if __name__ == "__main__":
+    assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
+    backend = os.environ.get("LIFECYCLE_BACKEND")
+    if backend:
+        os.environ["WGPU_BACKEND"] = backend
+    elif WINDOWS:
+        os.environ.update(WGPU_BACKEND="dx12", PSYCHOENGINE_SOFTWARE_GPU="1")
+    with fixture("desktop-lifecycle") as (p, _):
+        p.env["ENGINE_NATIVE_PLAYER"] = str(PLAYER)
+        project = bell_yard(p.temp/"bell-yard")
+        (project/"ui/game.jsx").write_text(UI)
+        proc = subprocess.run([str(p.binary), "export", str(project), "--target", "native", "--output", "dist/native"], capture_output=True, text=True, encoding="utf-8", env=p.env, timeout=600)
+        assert not proc.returncode, (proc.stdout, proc.stderr)
+        game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
+        report = dict(closing=closing(game))
+    if "DESKTOP_PROOF" in os.environ:
+        Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
+    print(json.dumps(report))

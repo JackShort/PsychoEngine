@@ -1,42 +1,29 @@
-//! A world in which nothing moves costs nothing.
+//! A world remembers which of its bodies rest.
 //!
-//! A tick is a function of the state and the ground. When no body is awake and
-//! a tick leaves the state as it was, bit for bit, the next one would do the
-//! same, and so on until something changes. Such ticks are skipped. This decides
-//! nothing about when a body falls asleep or wakes: the solver found that
-//! nothing happens. The exception is a water field. It changes with the clock
-//! and can lift a sleeping body, so it allows no rest to a body that floats.
-use super::{ContactEvent, Entry, Pose, Snapshot, Terrain};
+//! A tick is a function of the state and the ground. A group of bodies that a
+//! tick leaves as it was, bit for bit, stays that way until something changes,
+//! so later ticks leave it out. When that is every group, the tick is skipped.
+//! This decides nothing about when a body falls asleep or wakes: the solver
+//! found that nothing happens.
+use super::solver::{Groups, Watch};
+use super::{ContactEvent, Entry, PhysicsConfig, Pose, Snapshot, Terrain};
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 
-/// The state of a world. Whoever may change it wakes the world, because the
-/// only way to a mutable state forgets that it was at rest.
+/// The state of a world. Whoever may change all of it wakes the world, because
+/// the only way to a mutable state forgets what rested.
 #[derive(Clone, Debug, Default)]
 pub(super) struct State {
     data: Snapshot,
-    rest: Option<Rest>,
-}
-
-/// The last tick changed nothing. This is no part of the state: no digest,
-/// save or comparison contains it, and without it a tick gives the same.
-///
-/// The terrain is the only ground outside the state. What a plugin makes is
-/// static bodies, so changing that changes the state. If a tick ever reads
-/// ground from anywhere else, it has to be compared here as well.
-#[derive(Clone, Debug)]
-struct Rest {
-    terrain: Arc<Terrain>,
-    /// Bodies and pairs of that tick, for the buffers that a thread keeps.
-    need: usize,
-    /// The water level, if some body floats. Another level can wake it, and a
-    /// water field could in any tick.
-    level: Option<f32>,
+    /// What the next tick may leave out. This is no part of the state: no
+    /// digest, save or comparison contains it, and without it a tick gives the
+    /// same.
+    groups: Option<Groups>,
+    watch: Watch,
 }
 
 impl From<Snapshot> for State {
     fn from(data: Snapshot) -> Self {
-        Self { data, rest: None }
+        Self { data, ..Self::default() }
     }
 }
 impl Deref for State {
@@ -47,7 +34,7 @@ impl Deref for State {
 }
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut Snapshot {
-        self.rest = None;
+        self.forget();
         &mut self.data
     }
 }
@@ -63,36 +50,61 @@ impl serde::Serialize for State {
 }
 
 impl State {
-    /// Note that a tick with `need` bodies and pairs changed nothing.
-    pub(super) fn settle(&mut self, terrain: &Terrain, water_y: f32, need: usize) {
-        let floats = self.data.bodies.values().any(|e| e.pose.enabled && e.body.buoyancy > 0.);
-        self.rest = Some(Rest { terrain: Arc::new(terrain.clone()), need, level: floats.then_some(water_y) });
+    pub(super) fn forget(&mut self) {
+        if let Some(groups) = self.groups.take() {
+            self.watch.ended(groups.age);
+        }
+    }
+    /// One body to act on, and the configuration. Only its group wakes, unless
+    /// the body belongs to none.
+    pub(super) fn touch(&mut self, id: &str) -> Option<(&mut Entry, &PhysicsConfig)> {
+        if let Some(groups) = &mut self.groups {
+            if groups.touch(id) {
+                groups.asked = true;
+            } else {
+                self.forget();
+            }
+        }
+        Some((self.data.bodies.get_mut(id)?, &self.data.config))
+    }
+    /// Whether some bodies may be left out of this tick. Other ground or water
+    /// under them ends that.
+    pub(super) fn resume(&mut self, terrain: &Terrain, water_y: f32, field: bool) -> bool {
+        // A flat world has no water.
+        let field = field && self.data.config.plane.is_none();
+        let holds = self.groups.as_ref().is_some_and(|g| g.hold(terrain, water_y, field));
+        if !holds {
+            self.forget();
+        }
+        holds
     }
     /// Take a tick in which nothing happens, if this is one. Returns the
     /// bodies and pairs that a full tick would have visited.
     pub(super) fn skip(&mut self, terrain: &Terrain, water_y: f32, water_tick: Option<u32>) -> Option<usize> {
-        let rest = self.rest.as_ref()?;
-        // A flat world has no water.
-        let water_tick = water_tick.filter(|_| self.data.config.plane.is_none());
-        if rest.level.is_some_and(|level| water_tick.is_some() || level != water_y) {
+        if !self.resume(terrain, water_y, water_tick.is_some()) {
             return None;
         }
-        let same = rest.terrain.elevation.to_bits() == terrain.elevation.to_bits() && *rest.terrain == *terrain;
-        if !same {
-            return None;
-        }
+        let groups = self.groups.as_mut().filter(|g| g.resting())?;
+        groups.age += 1;
         // The one field that a tick writes even so.
-        self.data.water_tick = water_tick;
-        Some(rest.need)
+        self.data.water_tick = water_tick.filter(|_| self.data.config.plane.is_none());
+        Some(groups.need())
+    }
+    pub(super) fn groups(&self) -> Option<&Groups> {
+        self.groups.as_ref()
+    }
+    /// All that a tick works on.
+    pub(super) fn parts(&mut self) -> (&mut Snapshot, &mut Option<Groups>, &mut Watch) {
+        (&mut self.data, &mut self.groups, &mut self.watch)
     }
     #[cfg(test)]
     pub(super) fn resting(&self) -> bool {
-        self.rest.is_some()
+        self.groups.as_ref().is_some_and(Groups::resting)
     }
 }
 
 /// Equal bits, so a zero that changes its sign counts as a change.
-fn same<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
+pub(super) fn same<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
     a.map(f32::to_bits) == b.map(f32::to_bits)
 }
 
@@ -123,15 +135,11 @@ impl Entry {
 }
 
 impl ContactEvent {
+    /// Whether the next event of the same pair says the same.
     pub(super) fn stays(&self, next: &Self) -> bool {
-        (&self.a, &self.b, self.phase, self.sensor) == (&next.a, &next.b, next.phase, next.sensor)
+        (self.phase, self.sensor) == (next.phase, next.sensor)
             && same(self.point, next.point)
             && same(self.normal, next.normal)
             && same([self.penetration, self.impulse], [next.penetration, next.impulse])
     }
-}
-
-/// Whether two lists of joint impulses are equal bit for bit.
-pub(super) fn same_impulses(a: &[[f32; 6]], b: &[[f32; 6]]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(*a, *b))
 }

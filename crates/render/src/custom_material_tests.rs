@@ -2635,7 +2635,7 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
 
 /// `oe_depth_fade` reads the opaque scene behind a transparent surface in the full renderer.
 /// Three cards stand 0.1, 0.5 and 1.4 m in front of a wall and fade over 1 m. A fourth has
-/// only the sky behind it. Without a card that fades, the pass must not be split.
+/// only the sky behind it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_translucent_surface_fades_near_the_opaque_scene() {
@@ -2686,23 +2686,80 @@ fn gpu_translucent_surface_fades_near_the_opaque_scene() {
             let at = |v: f32| (64. + v * scale) as u32;
             crate::render::native::wait(Some(&r.device), r.linear_pixels(at(x), at(-y), 1, 1)).unwrap()[1]
         };
-        let lit = [read(-0.9, 0.5, 0.1), read(0., 0.5, 0.5), read(0.65, 0.5, 1.4), read(0., -1.3, 0.5)];
-        let report: serde_json::Value = serde_json::from_str(&r.report()).unwrap();
-        let split = report["overdraw"]["transparentSeparatePass"].as_bool();
-        (lit, split)
+        [read(-0.9, 0.5, 0.1), read(0., 0.5, 0.5), read(0.65, 0.5, 1.4), read(0., -1.3, 0.5)]
     };
     for refraction in [true, false] {
-        let (lit, split) = draw("oe_depth_fade(1.0)", refraction);
-        println!("fading {lit:?} {split:?}");
+        let lit = draw("oe_depth_fade(1.0)", refraction);
+        println!("fading {lit:?}");
         assert!((lit[0] / lit[2] - 0.1).abs() < 0.03, "{lit:?}");
         assert!((lit[1] / lit[2] - 0.5).abs() < 0.04, "{lit:?}");
         assert!((lit[3] / lit[2] - 1.).abs() < 0.05, "{lit:?}");
-        assert_ne!(split, Some(false));
     }
-    let (lit, split) = draw("1.0", true);
-    println!("solid {lit:?} {split:?}");
+    let lit = draw("1.0", true);
+    println!("solid {lit:?}");
     assert!(lit[..3].iter().all(|v| (v / lit[2] - 1.).abs() < 0.03), "{lit:?}");
-    assert_ne!(split, Some(true));
+}
+
+/// A dense surface looks alike whatever stands behind it: the air, the clouds and the ambient
+/// occlusion of the opaque scene stop at it. A black card hangs 4 m from the eye in thick fog,
+/// before a wall with a deep notch on one side and nothing on the other. A clear card shows the
+/// same scene as no card.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_takes_the_air_before_itself() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let draw = |opacity: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.4); return o;"));
+        let smoke = format!("var o = oe_surface(p); o.base = vec3f(0.0); o.opacity = {opacity}; return o;");
+        mats.insert("smoke".into(), plain(BlendMode::Translucent, &smoke));
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-40., -40., 0., 40.], -20., "wall"),
+                ("step", [-3., -40., -1.6, 40.], -19., "wall"),
+                ("smoke", [-1., -1., 1., 1.], 0., "smoke"),
+            ],
+        );
+        let mut p = serde_json::to_value(&p).unwrap();
+        p["game"]["environment"]["atmosphere"]["volumes"] = json!([{
+            "id": "mist", "kind": "mist", "center": [0, 0, -6], "radii": [60, 60, 14], "density": 0.15,
+            "scale": 8, "erosion": 0, "seed": 1, "albedo": [0.8, 0.8, 0.8], "velocity": [0, 0, 0]
+        }]);
+        let game = crate::Game::new(&p.to_string(), &code).unwrap();
+        let level = crate::Level { base, coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"fog":0.05,"shading":{"refraction":refraction}});
+        for _ in 0..16 {
+            assert!(r.draw(&game, &camera.to_string()).unwrap());
+        }
+        // The mean of a patch, because the mist has some grain of its own.
+        let read = |x0: f32, x1: f32| {
+            let scale = 64. / (4. * 25f32.to_radians().tan());
+            let at = |v: f32| (64. + v * scale) as u32;
+            let (x, y, w, h) = (at(x0), at(-0.7), at(x1) - at(x0), at(0.7) - at(-0.7));
+            let lit = crate::render::native::wait(Some(&r.device), r.resolved_pixels(x, y, w, h)).unwrap();
+            lit.iter().skip(1).step_by(3).sum::<f32>() / (w * h) as f32
+        };
+        // Before the wall, before its step, before the sky, and the wall and sky beside the card.
+        [read(-0.9, -0.6), read(-0.5, -0.3), read(0.3, 0.9), read(-1.5, -1.1), read(1.1, 1.5)]
+    };
+    for refraction in [true, false] {
+        let lit = draw("1.0", refraction);
+        println!("dense {lit:?}");
+        assert!(lit[0] > 0. && lit[0] < lit[3] * 0.75, "the fog before the card is thinner than before the wall: {lit:?}");
+        assert!((lit[1] / lit[0] - 1.).abs() < 0.03 && (lit[2] / lit[0] - 1.).abs() < 0.03, "{lit:?}");
+        let clear = draw("0.0", refraction);
+        println!("clear {clear:?}");
+        assert!((clear[0] / clear[3] - 1.).abs() < 0.1 && (clear[2] / clear[4] - 1.).abs() < 0.1, "{clear:?}");
+    }
 }
 
 /// `oe_bend_scene` shifts the opaque scene seen through a clear surface, by metres at that surface.

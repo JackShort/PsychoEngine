@@ -244,14 +244,11 @@ impl Physics {
         }
         Ok(contacts)
     }
-    pub(super) fn wheels(&self, terrain: &Terrain) -> Result<WheelPlan> {
+    /// The forces of the wheels on `entries`. They can act on any body.
+    pub(super) fn wheels(&self, terrain: &Terrain, entries: &[(&String, &Entry)]) -> Result<WheelPlan> {
         let mut plan = WheelPlan::default();
-        let wheeled: Vec<(&String, &Entry)> = self
-            .0
-            .bodies
-            .iter()
-            .filter(|(_, e)| e.pose.enabled && !e.wheels.is_empty())
-            .collect();
+        let wheeled: Vec<(&String, &Entry)> =
+            entries.iter().copied().filter(|(_, e)| e.pose.enabled && !e.wheels.is_empty()).collect();
         if wheeled.is_empty() {
             return Ok(plan);
         }

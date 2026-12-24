@@ -340,7 +340,7 @@ impl Atlas {
             if l.shadow != Some(Shadow::Map) { 0 } else if l.spot.is_some() { 1 } else if matches!(l.source, Some(Source::Rect { .. })) { 5 } else { 6 }
         };
         let cells = world.map(world::levels::stream::cell_lights).unwrap_or_default();
-        let faces = lights.map(|(_, l)| faces(l)).chain(cells.iter().map(|(l, n)| faces(l) * (*n).min(MAX_LAMPS as u64) as usize)).sum();
+        let faces = lights.map(|(_, l)| faces(l)).chain(cells.iter().map(|(l, n)| faces(l) * (*n).min(MAX_LAMPS as u64) as usize)).sum::<usize>().min(6 * MAX_LAMPS);
         let budget = crate::shadows::Budget::with_edge(tier, max_edge.min(d.limits().max_texture_dimension_2d));
         let plan = Plan::with_budget(ids, budget, faces);
         let (image, target) = atlas_image(d, plan.edge);

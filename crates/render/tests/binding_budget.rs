@@ -272,7 +272,7 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
     let (comp, _) = &all["image/compose:Fragment"];
     assert!(comp.sampled <= 12 && comp.storage <= 5 && comp.storage_textures == 0, "compose: {comp:?}");
     let (comp_lit, _) = &all["image/compose_lit:Fragment"];
-    assert!(comp_lit.sampled <= 14 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
+    assert!(comp_lit.sampled <= 15 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
     let (ssgi, _) = &all["image/ssgi_half:Compute"];
     assert!(ssgi.sampled <= 5 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
     for (name, (c, _)) in &all {

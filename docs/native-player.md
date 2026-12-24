@@ -177,7 +177,7 @@ An exported folder becomes one file for players in up to three steps:
 - **The zip is checked after writing.** The engine reads every file back from it and compares the SHA-256 with what it read from the folder. Only then does the new zip take its name. Until that moment a zip that is already there stays as it was, also when something fails.
 - **Large games.** Files and zips over 4 GB work, with the zip format's fields for them. Python, .NET and the `tar` of Windows unpacked a game with files of 4.5 and 5.3 GB. FAT32 drives hold no file over 4 GB. Names beyond ASCII are stored as UTF-8.
 
-It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it.
+It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it. `warnings` says once more when the folder holds a shader compiler that is [not cleared for giving to others](#direct3d-12-and-its-shader-compiler).
 
 **Signing.** The engine holds no certificate, and nothing it exports carries your name. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
 
@@ -316,7 +316,9 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 
 `--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so a save from another build of the simulation is not offered. Saves are not shared with the browser player, whose storage belongs to the browser.
 
-An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing.
+An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing. A recording replays only in the build that made it, or in one with the same simulation. Any other is refused with `incompatible_recording`, also when it comes from an older engine whose commands had more fields.
+
+**Closing.** Saves and key bindings that were asked for before the end are written before the program goes. That holds for the window's close button, for the game's [`quit` command](portable-ui.md#quitting-and-the-close-button), and for signing out or shutting down on Windows and macOS. A drive that does not answer gets ten seconds. Then the window has long gone, and the program ends without the last save. The one before it stays readable. A graphics driver that still compiles shaders gets four seconds more.
 
 ## Crash reports
 
@@ -359,7 +361,20 @@ Stack of the main thread, innermost call first
 
 A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 
-**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game. On Windows, `CRASH_WINDOW=1` adds a run in a window on a desktop nobody sees, where it reads the message box.
+**A lost graphics device.** A driver that restarts, a card that is unplugged or a command that never ends takes the graphics device away. The game opens a new one and goes on from the same tick. A third loss, each within a minute of the one before, ends it with a report. On Direct3D 12 the report and the player's messages give Windows' reason for each loss:
+
+| Reason | What it means |
+| --- | --- |
+| removed (`0x887a0005`) | The graphics card was taken out or switched off, or its driver was replaced. |
+| hung (`0x887a0006`) | The card did not finish the game's work in time, or got a command it could not run. |
+| reset (`0x887a0007`) | The driver restarted the card. |
+| driver error (`0x887a0020`) | The driver stopped on an error of its own. |
+| invalid call (`0x887a0001`) | The game used Direct3D 12 in a way it does not allow. |
+| out of memory (`0x8007000e`) | There was no memory left. |
+
+Vulkan and Metal say only that the device is lost.
+
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `--crash-test device` needs one: it takes the graphics device away each time the game has one, on Direct3D 12 with `ID3D12Device5::RemoveDevice`. That call ends the devices of this program only and does not restart the driver. `tests/e2e/desktop_crash.py` does the first three on an exported game. On Windows, `CRASH_WINDOW=vulkan,dx12` adds a fault and a lost device on each of these backends, in a window on a desktop nobody sees, where it reads the message box.
 
 **When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
 
@@ -385,8 +400,8 @@ psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
-  --crash-test KIND    Fail on purpose once the game runs: panic, fault or
-                       overflow. See Crash reports.
+  --crash-test KIND    Fail on purpose once the game runs: panic, fault,
+                       overflow or device. See Crash reports.
   --version            Print the engine version.
 ```
 
@@ -459,6 +474,8 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
+`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
+
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
 `tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays. Both preview workers also draw the walk, complete from their first picture on.
@@ -480,7 +497,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 | Step | Effect |
 | --- | --- |
-| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. A step may take two minutes. `"within": 400` beside `wait` gives it that many seconds. |
 | `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers for one step. To hold a side across steps, press `AltRight`, for example, then release it with `{"key":"AltRight","down":false}`. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
@@ -497,6 +514,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
 
 File names are relative to the script's folder.

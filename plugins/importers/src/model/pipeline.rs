@@ -1431,7 +1431,13 @@ fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes
         if lightmaps {
             lightmap::check_import(settings, &source.lightmaps)?;
         }
-        prep::import(source, path, settings)
+        // Without a choice the colors stay as glTF defines them.
+        let colors = settings.get("vertexColors").map(|_| vertex_colors::source(&mut source, settings)).transpose()?;
+        let mut data = prep::import(source, path, settings)?;
+        if let Some(colors) = colors {
+            data.report["vertexColors"] = colors;
+        }
+        Ok(data)
     }
 }
 

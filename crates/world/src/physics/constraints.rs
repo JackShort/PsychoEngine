@@ -578,6 +578,8 @@ pub(super) struct Scratch {
     patches: Vec<Witnessed>,
     /// The bodies and the ground those patches belong to.
     known: Vec<mesh::Identity>,
+    /// The place of each of those bodies in the world.
+    list: Vec<u32>,
     ground: Option<Ground>,
     plane: Option<Plane>,
     near: Near,
@@ -605,14 +607,14 @@ impl Scratch {
             list.capacity() * size_of::<T>()
         }
         let Self {
-            patches, known, ground: _, plane: _, near, candidates, earlier, fresh, unseen, touches, parent, slot,
+            patches, known, list, ground: _, plane: _, near, candidates, earlier, fresh, unseen, touches, parent, slot,
             islands, island_bodies, island_touches, island_links, tasks, large,
         } = self;
         let Near { valid: _, bounds, padded, pairs, ground } = near;
         let rows = |Rows { moving, locals, contacts, joints }: &Rows| {
             of(moving) + of(locals) + of(contacts) + of(joints)
         };
-        of(patches) + of(known) + of(candidates) + of(earlier) + of(fresh) + of(unseen) + of(touches)
+        of(patches) + of(known) + of(list) + of(candidates) + of(earlier) + of(fresh) + of(unseen) + of(touches)
             + of(parent) + of(slot) + of(islands) + of(island_bodies) + of(island_touches) + of(island_links)
             + of(tasks) + of(large) + of(bounds) + of(padded) + of(pairs) + of(ground)
             + large.iter().map(rows).sum::<usize>()
@@ -635,22 +637,43 @@ impl Scratch {
     /// from two definitions and two poses, and the poses are compared later.
     /// So this is a memory of results, not state: with none of it, after a
     /// restore or in another world, the tick computes the same patches.
-    pub(super) fn recall(&mut self, scene: &Scene, bodies: &[Rigid]) -> Vec<Witnessed> {
+    /// `list` holds the place of each body in the world. A tick that visits
+    /// other bodies than the last one finds them by it.
+    pub(super) fn recall(&mut self, scene: &Scene, bodies: &[Rigid], list: &[u32]) -> Vec<Witnessed> {
         self.near.valid = false;
         self.earlier.clear();
-        let end = bodies.len() - 1;
-        let grounded = self.known.len() == end && self.ground.is_some() && self.ground == Ground::of(scene.terrain);
-        let shaped = self.plane == scene.config.plane;
-        let same = |i: usize| self.known.get(i).is_some_and(|k| bodies[i].body.is(k));
         let mut patches = std::mem::take(&mut self.patches);
-        patches.retain(|w| {
-            let (i, j) = w.pair;
-            shaped && j <= end && same(i) && if j == end { grounded } else { same(j) }
+        if self.plane != scene.config.plane {
+            patches.clear();
+            return patches;
+        }
+        let end = bodies.len() - 1;
+        let grounded = self.ground.is_some() && self.ground == Ground::of(scene.terrain);
+        // The present index of every earlier body that is still what it was.
+        let mut next = 0;
+        let mut now = Vec::with_capacity(self.known.len() + 1);
+        for (known, &place) in self.known.iter().zip(&self.list) {
+            while list.get(next).is_some_and(|&p| p < place) {
+                next += 1;
+            }
+            let same = list.get(next) == Some(&place) && bodies[next].body.is(known);
+            now.push(same.then_some(next));
+        }
+        now.push(grounded.then_some(end));
+        patches.retain_mut(|w| {
+            let (Some(i), Some(j)) = (now[w.pair.0], now[w.pair.1]) else { return false };
+            w.pair = (i, j);
+            true
         });
         patches
     }
-    pub(super) fn keep(&mut self, patches: Vec<Witnessed>, scene: &Scene, bodies: &[Rigid]) {
+    pub(super) fn near(&self) -> &Near {
+        &self.near
+    }
+    pub(super) fn keep(&mut self, patches: Vec<Witnessed>, scene: &Scene, bodies: &[Rigid], list: &[u32]) {
         self.patches = patches;
+        self.list.clear();
+        self.list.extend_from_slice(list);
         self.ground = Ground::of(scene.terrain);
         self.plane = scene.config.plane;
         let end = bodies.len() - 1;

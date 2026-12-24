@@ -883,7 +883,7 @@ fn build_forward_pipelines(
     });
     let blend = need.blend.then(|| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "transparent", attachments, env.forward);
+            forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, env.forward);
         telemetry.add_record(rec);
         p
     });

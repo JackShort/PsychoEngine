@@ -37,6 +37,13 @@ struct U {
     sky_diffuse: array<vec4f, 9>,
     gust: vec4f,  // how far the origin has moved, and the wind on plants
     clock: vec4f, // seconds now and in the last frame
+    // The wide probe grid: where its first probe is and the step between them,
+    // its centre and the step upward, its size and first record, and the slot
+    // of the first probe with whether the grid may be read.
+    grid: vec4f,
+    grid_mid: vec4f,
+    grid_size: vec4u,
+    grid_slot: vec4u,
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var far_pair: texture_depth_2d_array;
@@ -44,6 +51,7 @@ struct U {
 @group(0) @binding(3) var sun_filter: sampler_comparison;
 @group(0) @binding(4) var far_sky: texture_2d<f32>;
 @group(0) @binding(5) var far_wrap: sampler;
+@group(0) @binding(6) var<storage, read> far_probes: array<array<vec4u, 4>>; // Probe in light.wgsl
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -54,6 +62,17 @@ struct V {
     @location(4) mat: vec4f,
     @location(5) aux: vec4f,
     @location(6) surf: vec4f,
+    // Bounce light, as in Fill. All zero without.
+    @location(7) red: vec4f,
+    @location(8) green: vec4f,
+    @location(9) blue: vec4f,
+}
+// Light from all around a point, for each colour the mean and what a normal
+// adds to it.
+struct Fill {
+    red: vec4f,
+    green: vec4f,
+    blue: vec4f,
 }
 struct Pixel {
     @location(0) color: vec4f,
@@ -222,6 +241,55 @@ fn tuft_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
 // Instances carry centre + surface mode, quaternion, half extents + 24-bit
 // sRGB colour, and PBR material attributes (roughness, metallic, emission,
 // signed cross-fade/opacity).
+// The light that a live surface past the probe grids gets: that of the probes at
+// the edge of the wide one. Match grid_edge in light.wgsl.
+fn far_fill(p: vec3f) -> Fill {
+    var o: Fill;
+    if u.grid_slot.w == 0u {
+        return o;
+    }
+    let size = u.grid_size.xyz;
+    let step = vec3f(u.grid.w, u.grid_mid.w, u.grid.w);
+    let half = (.5 * (vec3f(size) - 1.) - vec3f(1., .75, 1.)) * step;
+    let at = (clamp(p, u.grid_mid.xyz - half, u.grid_mid.xyz + half) - u.grid.xyz) / step;
+    let b = clamp(at, vec3f(0.), vec3f(size) - 1.001);
+    let low = vec3u(floor(b));
+    let share = fract(b);
+    var sum = 0.;
+    for (var j = 0u; j < 8u; j++) {
+        let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
+        let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
+        let slot = select(c, c - size, c >= size);
+        let probe = far_probes[u.grid_size.w + slot.x + size.x * (slot.z + slot.y * size.z)];
+        if (probe[0].w & 1u) == 0u {
+            continue;
+        }
+        let t = select(1. - share, share, k);
+        let w = t.x * t.y * t.z;
+        let m0 = unpack2x16float(probe[1].x);
+        let m1 = unpack2x16float(probe[1].y);
+        let x0 = unpack2x16float(probe[1].z);
+        let x1 = unpack2x16float(probe[1].w);
+        let y0 = unpack2x16float(probe[2].x);
+        let y1 = unpack2x16float(probe[2].y);
+        o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
+        o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
+        o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
+        sum += w;
+    }
+    if sum <= .001 {
+        return Fill();
+    }
+    return Fill(o.red / sum, o.green / sum, o.blue / sum);
+}
+// Without probes, the open sky.
+fn fill_light(f: Fill, n: vec3f) -> vec3f {
+    if f.red.x + f.green.x + f.blue.x <= 0. {
+        return far_sky_light(n);
+    }
+    let about = vec4f(1., n);
+    return max(vec3f(0.), vec3f(dot(f.red, about), dot(f.green, about), dot(f.blue, about)));
+}
 fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -> V {
     let bits = u32(half.w);
     let c = vec3f(f32((bits >> 16u) & 255u), f32((bits >> 8u) & 255u), f32(bits & 255u)) / 255.;
@@ -256,6 +324,12 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
     v.aux = vec4f(mode, blade_h, 1.0, 0.0);
     // surf.x: 1.0 = visual/model, 2.0 = HLOD cluster, 3.0 = vegetation
     v.surf = vec4f(mode + 1.0, blade_h, 1.0, 0.0);
+    if mode < 1.5 {
+        let fill = far_fill(world);
+        v.red = fill.red;
+        v.green = fill.green;
+        v.blue = fill.blue;
+    }
     return v;
 }
 
@@ -418,12 +492,12 @@ fn far_air(p: vec3f, d: f32) -> f32 {
     let density = exp(-min(h.x, h.y)) * select(1. - span * .5, (1. - exp(-span)) / max(.0001, span), span > .001);
     return exp(-d * (u.aerial.x * density + u.aerial.w));
 }
-// The sky as a surface mirrors it. The part of the lobe is after Karis 2014.
-fn far_mirror(n: vec3f, eye: vec3f, f0: vec3f, rough: f32) -> vec3f {
+// The light around a surface as it mirrors it. The part of the lobe is after Karis 2014.
+fn far_mirror(fill: Fill, n: vec3f, eye: vec3f, f0: vec3f, rough: f32) -> vec3f {
     let r = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
     let nv = max(abs(dot(n, eye)), .02);
     let ab = vec2f(-1.04, 1.04) * (min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y) + r.zw;
-    return (f0 * ab.x + ab.y) * far_sky_light(reflect(-eye, n));
+    return (f0 * ab.x + ab.y) * fill_light(fill, reflect(-eye, n));
 }
 
 // Highlight of light from `L`, for a squared lobe width `a2`.
@@ -587,7 +661,8 @@ fn light(v: V, m: Matter) -> Pixel {
     let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
     let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
 
-    let ambient_term = (albedo * (1.0 - metallic) * far_sky_light(n) + far_mirror(n, Vdir, f0, roughness)) * ao;
+    let fill = Fill(v.red, v.green, v.blue);
+    let ambient_term = (albedo * (1.0 - metallic) * fill_light(fill, n) + far_mirror(fill, n, Vdir, f0, roughness)) * ao;
     let emissive_term = max(albedo, vec3f(0.15)) * emission;
 
     var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;

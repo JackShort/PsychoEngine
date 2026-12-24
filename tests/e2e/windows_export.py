@@ -257,19 +257,21 @@ def example(p):
         said = win32.details(exe)
         assert said["CompanyName"] == "Two Lamps" and said["LegalCopyright"] == "© 2026 Two Lamps", said
         assert said["FileVersion"] == said["ProductVersion"] == "2.7.1-beta.3" and said["fixed"][2:4] == (2 << 16 | 7, 1 << 16), said
-    archive = zipped(shipped, folder, p.temp)
+    archive = zipped(shipped, folder, p.temp, out.get("warnings", []))
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
     return dict(files=files, program=program, archive=archive)
 
 
-def zipped(command, folder, temp):
+def zipped(command, folder, temp, warned):
     """One zip of the export, read by two programs that know nothing of the engine."""
     def made(*a):
         proc = command(folder, *a)
         assert not proc.returncode, proc.stdout + proc.stderr
         return json.loads(proc.stdout)
     out = made()
+    # The compiler of the computer that runs this can be one or the other.
+    assert ("warnings" in out) == any("not cleared" in w for w in warned), (out, warned)
     path = Path(out["path"])
     assert path == folder.parent / "bell-yard-2.7.1-beta.3-windows-x64.zip" and out["signed"] is False, out
     raw = path.read_bytes()

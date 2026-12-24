@@ -104,7 +104,7 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFo
         // shader, and a program that holds it runs slower on every surface, so
         // `Solid` is compiled without it and these take the rest.
         Kind::Living=>("visual","living_surface"),
-        Kind::Blend=>("visual","transparent"),
+        Kind::Blend=>return forward_surface(d,module,"visual","transparent",&opaque::VEILED,features),
         // Alpha-blends RGB over the composed HDR target while preserving the
         // alpha distance channel untouched.
         Kind::ViewmodelBlend=>return viewmodel_blend(d,module,formats,features),
@@ -617,9 +617,15 @@ struct Targets{
     custom:graphics::Scratch,
     clouds:crate::clouds::CloudTargets,
     /// Copy of the opaque scene that glass refracts, and the transparent
-    /// pipeline's second group: with that copy and scene depth, or without.
-    scene:Image,refract:Option<[BindGroup;2]>,viewmodel_refract:Option<BindGroup>,
-    custom_refract:std::collections::BTreeMap<u32,[BindGroup;2]>,
+    /// pipelines' second group: that copy with the scene depth, or without
+    /// for held equipment.
+    scene:Image,refract:Option<BindGroup>,viewmodel_refract:Option<BindGroup>,
+    custom_refract:std::collections::BTreeMap<u32,BindGroup>,
+    /// What transparent surfaces hide of each pixel and at which distance.
+    /// One texel until some are in view.
+    veil:Image,
+    /// The last frame left something in `veil`.
+    veiled:std::cell::Cell<bool>,
     custom_viewmodel_refract:std::collections::BTreeMap<u32,BindGroup>,
     pub(super) custom_generation:u64,
     /// Dedicated Reverse-Z depth target for first-person viewmodels, allocated
@@ -661,7 +667,7 @@ impl Targets{
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
- pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image)->Option<ParticleGroups>{
+ pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image,veil:&Image)->Option<ParticleGroups>{
     let ctx=crate::particles::DustBindCtx{
         uniform:&r.uniform,
         noise:&r.noise,
@@ -677,6 +683,7 @@ impl Targets{
         local_tables:&r.local.tables,
         depth:&depth.view,
         water:&water.view,
+        veil:&veil.view,
         surfaces:crate::particles::SurfaceMaps{
             maps:[&r.materials.maps[0],&r.materials.maps[1]],
             layers:&r.materials.settings,
@@ -772,11 +779,11 @@ impl Targets{
     self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
     let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
-    self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi);
+    self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
     self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace);
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r));}
-    self.dust=Self::dust_group(d,p,r,&self.depth,&self.water);
+    self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
     self.custom_generation=p.custom.generation();
@@ -800,11 +807,11 @@ impl Targets{
         );
     }
  }
- fn compose_indirect_group(d:&Device,p:&Programs,indirect_view:&w::TextureView,ssgi:&Image)->BindGroup{
+ fn compose_indirect_group(d:&Device,p:&Programs,indirect_view:&w::TextureView,ssgi:&Image,veil:&Image)->BindGroup{
     d.create_bind_group(&w::BindGroupDescriptor{
-        label:Some("compose indirect and ssgi"),
+        label:Some("compose indirect, ssgi and veil"),
         layout:&p.compose.get_bind_group_layout(1),
-        entries:&[tex(0,indirect_view),tex(1,&ssgi.view)],
+        entries:&[tex(0,indirect_view),tex(1,&ssgi.view),tex(2,&veil.view)],
     })
  }
  #[allow(clippy::too_many_arguments)]
@@ -814,23 +821,22 @@ impl Targets{
         sample(4,&p.sampler),tex(5,&history[1-i].view),tex(51,&ssgi_trace.view),tex(52,indirect_view)
     ]))
  }
- /// The transparent pipeline's second group: the copy of the opaque scene
- /// with scene depth, or without. The group belongs to that pipeline, so a
- /// rebuilt pipeline needs it made again.
- fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(Option<[BindGroup;2]>,Option<BindGroup>){
+ /// The transparent pipelines' second group: the copy of the opaque scene
+ /// with scene depth, or without for held equipment. The group belongs to
+ /// its pipeline, so a rebuilt pipeline needs it made again.
+ fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(Option<BindGroup>,Option<BindGroup>){
     let (world,held)=(p.kind(Kind::Blend),p.kind(Kind::ViewmodelBlend));
     if world.or(held).is_none(){return(None,None)}
     // Rough glass reads between levels.
     let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
-    // The depth target cannot be bound while a pass writes it, so a frame
-    // whose surfaces do not read it binds a texel of its own instead.
+    // Held equipment has a depth target of its own and does not meet the scene.
     let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
     let make=|label:&str,program:&RenderPipeline,z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some(label),layout:&program.get_bind_group_layout(1),
         entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
-    (world.map(|program|[make("refraction scene",program,depth),make("refraction scene",program,&blank)]),
+    (world.map(|program|make("refraction scene",program,depth)),
         held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
- pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(std::collections::BTreeMap<u32,[BindGroup;2]>,std::collections::BTreeMap<u32,BindGroup>){
+ pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(std::collections::BTreeMap<u32,BindGroup>,std::collections::BTreeMap<u32,BindGroup>){
     if p.custom.is_empty(){return Default::default()}
     let mut world_map=std::collections::BTreeMap::new();
     let mut vm_map=std::collections::BTreeMap::new();
@@ -844,7 +850,7 @@ impl Targets{
     for (master_id,active) in p.custom.active_iter(){
         if let Some(pipe)=active.programs.blend(){
             let layout=pipe.get_bind_group_layout(1);
-            world_map.insert(master_id,[make(&layout,depth),make(&layout,&blank)]);
+            world_map.insert(master_id,make(&layout,depth));
         }
         if let Some(pipe)=active.programs.viewmodel_blend(){
             let layout=pipe.get_bind_group_layout(1);
@@ -865,6 +871,15 @@ impl Targets{
     let scene_levels=(1..levels).map(|k|(level(k),group(d,&p.scene_mip,&[tex(1,&level(k-1)),sample(4,&p.sampler)]))).collect();
     let scene=Image{name:"refraction scene",width:scene_w,height:scene_h,bytes,view:texture.create_view(&Default::default()),texture};
     (scene,scene_levels)
+ }
+ fn veil(d:&Device,width:u32,height:u32)->Image{Image::new(d,"transparent veil",width,height,opaque::VEILED[2])}
+ fn ensure_veil(&mut self,d:&Device,p:&Programs,r:&Persistent){
+    if self.veil.width!=self.color.width||self.veil.height!=self.color.height{
+        self.veil=Self::veil(d,self.color.width,self.color.height);
+        let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
+        self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
+        self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
+    }
  }
  fn ensure_glass(&mut self,d:&Device,p:&Programs){
     if self.scene.width!=self.color.width||self.scene.height!=self.color.height{
@@ -977,13 +992,14 @@ impl Targets{
     let ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,u),tex(3,&depth.view),tex(50,&ssgi_trace.view),tex(51,&ssgi.view)]);
     let clouds=crate::clouds::CloudTargets::new(d,&p.clouds,&r.clouds,&r.dome,u,&p.sampler,&p.tile,w,h,&depth);
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
-    let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi);
-    let dust=Self::dust_group(d,p,r,&depth,&water);
+    let veil=Self::veil(d,1,1);
+    let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi,&veil);
+    let dust=Self::dust_group(d,p,r,&depth,&water,&veil);
     let spatial=group(d,&p.spatial,&[buf(0,u),tex(1,&custom.result(&water).view),sample(4,&p.sampler)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Box::new(Self{signals,skin,glossy:None,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
+    Box::new(Self{veil,veiled:Default::default(),signals,skin,glossy:None,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -1320,7 +1336,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let clock=crate::timing::Timer::new(&device,&queue);
       #[cfg(not(target_arch="wasm32"))]
       let backend=info.backend;
-      let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
+      let fault=Arc::new(Mutex::new(None::<String>));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
          let text=e.to_string();
          #[cfg(target_arch="wasm32")]
@@ -1330,10 +1346,20 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          // The driver could not do what wgpu had accepted.
          #[cfg(not(target_arch="wasm32"))]
          let text=if matches!(e,w::Error::Internal{..}){crate::backend::gave_out(backend,software_fallback,text)}else{text};
-         *errors.lock().unwrap()=Some(text);
+         let mut fault=errors.lock().unwrap();
+         // What fails on a lost device is a consequence.
+         if !fault.as_ref().is_some_and(|f|f.starts_with("device_lost")){*fault=Some(text)}
       }));
       let loss=fault.clone();
+      #[cfg(windows)]
+      let witness=crate::loss::Witness::of(&device);
       device.set_device_lost_callback(move|reason,message|{
+         #[cfg(not(target_arch="wasm32"))]
+         let message=if message.is_empty(){"Device was given back".into()}else{message};
+         #[cfg(windows)]
+         let message=witness.reason().map_or(message.clone(),|why|format!("{message}. {why}"));
+         #[cfg(not(target_arch="wasm32"))]
+         crate::journal::say(&format!("The graphics device is lost: {message}"));
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
       let dim=dims(w,h,1.,granted.max_texture_dimension_2d);
@@ -1852,7 +1878,6 @@ impl Renderer{
            "internalPixels":internal_pixels,
            "opaqueTrianglesPerPixel":if internal_pixels>0{opaque_triangles as f64/internal_pixels as f64}else{0.0},
            "depthPrepass":self.journal.has_depth_prepass(),
-           "transparentSeparatePass":self.journal.has_refraction()||self.journal.has_scene_fade()||self.journal.has_subsurface(),
            "note":"Submitted triangle density and depth-prepass state without GPU readback; use view.diagnose cost buffer for exact per-pixel raster overdraw."
        });
        report["timing"]=match &self.clock{
@@ -2148,7 +2173,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
           v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
+          if v.follow_cells(&self.queue,&r.world.manifest.visuals,!camera.live){
+              let vm_u=self.bind.viewmodel_uniform();
+              self.targets.rebind_models(&self.device,&self.program,&self.steady,vm_u);
+              for sub in &mut self.subs{sub.rebind_models(&self.device,&self.program,&self.steady,vm_u);}
+          }
       }
+      let r=&mut self.steady;
       let shift=r.lamps.sync(&game.run).map_err(err)?;
       if shift!=Vec3::ZERO{r.local.plan.shift(shift);r.transport.start_over();}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
@@ -2200,6 +2231,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let r=&mut self.steady;
       let refractive=quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive());
+      if r.world.visuals.as_ref().is_some_and(|m|!m.transparent_draws_slice().is_empty()){
+          self.targets.ensure_veil(&self.device,&self.program,r);
+          for sub in &mut self.subs{sub.ensure_veil(&self.device,&self.program,r);}
+      }
       if refractive{
           self.targets.ensure_glass(&self.device,&self.program);
           for sub in &mut self.subs{sub.ensure_glass(&self.device,&self.program);}
@@ -2225,7 +2260,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
-      r.local.plan.follow(r.lamps.source_count(),r.lamps.cell_shadows());
+      let (own,others)=r.lamps.named();
+      r.local.plan.follow(own,others);
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
@@ -2234,7 +2270,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let decal_tick_f=posed.tick as f32+decal_alpha-1.;
       let runtime_decals=posed.play.as_ref().map(|g|&g.decals);
       if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|posed.presentation(id,decal_alpha),|id|r.materials.slot(id)){
-          self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+          for (at,words) in r.decals.sections(){
+              self.queue.write_buffer(&r.transport.cluster_words,(at*4)as u64,bytemuck::cast_slice(words));
+          }
       }
       // Each material's relief map follows the decal rows.
       if let Some((offset,links))=r.decals.links(&r.materials.links[..]){
@@ -2680,7 +2718,7 @@ impl Renderer{
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
-          sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile}
+          sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile,probes:&r.transport.buffers[0]}
   }
   fn ensure_drawn_custom_pipelines(&mut self,ids:bool)->bool{
       if self.program.custom.is_empty(){return false}
@@ -2825,16 +2863,14 @@ impl Renderer{
       &self,
       pass:&mut w::RenderPass<'_>,
       i:usize,
-      scene:bool,
-      base_scene:Option<&[BindGroup;2]>,
-      custom_scenes:&std::collections::BTreeMap<u32,[BindGroup;2]>,
+      base_scene:Option<&BindGroup>,
+      custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
   ){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some(((m,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
       m.bind_model_buffers(pass,true);
-      let scene_idx=1-scene as usize;
       let mut active_master:Option<u32>=None;
       for draw in draws{
           let eff=if draw.custom_master!=0
@@ -2851,11 +2887,11 @@ impl Renderer{
                   };
                   pass.set_pipeline(pipe);
                   pass.set_bind_group(0,&bg[i],&[]);
-                  pass.set_bind_group(1,&sc[scene_idx],&[]);
+                  pass.set_bind_group(1,sc,&[]);
               }else{
                   let pipe=p.custom.get(eff).unwrap().programs.blend().unwrap();
                   let bg=&bind.custom.get(&eff).unwrap().blend.as_ref().unwrap()[i];
-                  let sc=&custom_scenes[&eff][scene_idx];
+                  let sc=&custom_scenes[&eff];
                   pass.set_pipeline(pipe);
                   pass.set_bind_group(0,bg,&[]);
                   pass.set_bind_group(1,sc,&[]);
@@ -3236,7 +3272,7 @@ impl Renderer{
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
         journal.add(Pass::VisRaster);
-        vis.encode(e,&p.vis,cut.records.len(),timer);
+        vis.encode(e,&p.vis,cut.nodes_end,timer);
     }
     if has_custom_gbuf && let Some(cg)=&v.custom_gbuf{
         journal.add(Pass::CustomGbuf);
@@ -3287,15 +3323,15 @@ impl Renderer{
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
         }
         if let Some(((m,_),_))=models{
-            // Glass in view ends the pass here: the transparent surfaces
-            // then draw over a copy of the opaque scene and read its depth.
-            let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
-            // A surface that fades near the scene reads the depth alone.
-            let split=refract||m.fading();
+            // Transparent surfaces end the pass here. They draw over the
+            // finished opaque scene, read its depth, and note in the veil what
+            // they hide of it. Glass in view also gets a copy of its colour.
+            let through=!m.transparent_draws_slice().is_empty();
+            let refract=through&&self.quality.has(quality::REFRACTION)&&m.refractive();
             // Light spreads under skin before anything transparent draws
             // over it, and before glass takes its copy of the scene.
             let spread=p.skin.as_ref().zip(v.skin.as_ref()).filter(|_|self.frame.shading[1]&1!=0);
-            if split||spread.is_some(){
+            if through||spread.is_some(){
                 drop(pass);
                 if let Some((filter,inputs))=spread{
                     journal.add(Pass::Subsurface);
@@ -3316,13 +3352,16 @@ impl Renderer{
                         }
                     }
                 }
-                if split&&!refract{journal.add(Pass::SceneFade);}
-                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
+                if through{
+                v.veiled.set(true);
+                if !refract{journal.add(Pass::Transparent);}
+                let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
                     timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
-                    color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
+                    color_attachments:&v.transparent_attachments(),
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+                self.record_transparent_models(&mut pass,i,v.refract.as_ref(),&v.custom_refract);
+                }
             }
-            self.record_transparent_models(&mut pass,i,split,v.refract.as_ref(),&v.custom_refract);
         }
         }
     }
@@ -3331,6 +3370,9 @@ impl Renderer{
     // A film reads them after its `tilesOnly` draws instead.
     if self.film.is_none()&&let (Some(requests),Some(gather))=(v.signals.feedback.as_ref(),p.gather.as_ref()){
         r.materials.tiles.encode(&self.device,&self.queue,e,gather,&requests.view,[requests.width,requests.height],crate::materials::tiles::STRIDE,compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
+    }
+    if !journal.draws_transparent()&&v.veiled.replace(false){
+        e.begin_render_pass(&w::RenderPassDescriptor{label:Some("clear transparent veil"),color_attachments:&[attach(&v.veil.view,false)],..Default::default()});
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);

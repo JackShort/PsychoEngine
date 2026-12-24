@@ -110,10 +110,11 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
     if let Some((_,_,group))=clustered{index.prototype_hierarchy.push(group)}
     index.prototypes.push(Prototype{id:index_id,name:key.clone(),role:role.into(),instances:vec![],scatter:asset.settings["wild"].as_bool().unwrap_or(false)});
  }
- let emitters:BTreeMap<&str,u8>=project.scene.entities.iter().filter_map(|e|e.components.light.as_ref())
-    .enumerate().filter_map(|(i,l)|l.emissive.as_deref().map(|id|(id,(i+1)as u8))).collect();
  // A mesh names its lamp in eight bits, where zero means none.
- if emitters.values().any(|&slot|slot==0){return Err("an emissive light must be among the first 255 lights".into())}
+ let emitters=project.scene.entities.iter().filter_map(|e|e.components.light.as_ref())
+    .enumerate().filter_map(|(i,l)|l.emissive.as_deref().map(|id|Ok((id,u8::try_from(i+1)
+        .map_err(|_|"an emissive light must be among the first 255 lights")?))))
+    .collect::<Result<BTreeMap<&str,u8>,String>>()?;
  for (i,e) in project.scene.entities.iter().enumerate(){
     let id=2000+i as u32;
     let mut m=entity_matrix(project,e);
@@ -226,7 +227,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
        if base.mesh.verts.len()+details.values().map(|d|d.mesh.verts.len()).sum::<usize>()>scenery_vertices{return Err("geometry exceeds vertex budget".into())}
     }
  }
- if index.lights.len()>256||index.proxies.len()>2048{return Err("too many lights or GI instances".into())}
+ if index.proxies.len()>MAX_PROXIES{return Err(format!("a level holds at most {MAX_PROXIES} bounce light boxes, this one has {}",index.proxies.len()))}
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=scenery_vertices.saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
@@ -644,6 +645,30 @@ mod tests{
     }
     let hi=Geometry::decode(&pack.index.pages[1],&pack.pages[1]).unwrap();
     assert_eq!(hi.clusters.len(),40-capacity);
+ }
+ #[test]fn a_level_may_light_a_whole_city(){
+    let lamp=|i:usize,emissive:Option<&str>|world::Entity{
+        id:format!("lamp_{i}"),name:"lamp".into(),parent:None,tags:vec![],
+        components:world::Components{
+            transform:world::Transform::at((i%40) as f32*20.,6.,(i/40) as f32*20.),
+            light:Some(world::Light{color:"#ffb878".into(),lumens:9000.,radius:27.,spot:None,shadow:None,scattering:None,source:None,profile:None,emissive:emissive.map(Into::into)}),
+            ..Default::default()
+        },
+    };
+    const CITY:usize=5000;
+    let mut p=world::fixtures::example();
+    p.scene.entities.retain(|e|e.components.light.is_none());
+    p.scene.entities.extend((0..CITY).map(|i|lamp(i,None)));
+    assert_eq!(cook(&p,&BTreeMap::new()).unwrap().index.lights.len(),CITY);
+    // A mesh can name only the first 255. Lamp 257 must not become lamp 1.
+    let first=p.scene.entities.len()-CITY;
+    for (i,fits) in [(254,true),(255,false),(256,false),(CITY-1,false)]{
+        p.scene.entities[first+i]=lamp(i,Some("glow"));
+        let made=cook(&p,&BTreeMap::new());
+        assert_eq!(made.is_ok(),fits,"lamp {i}");
+        if let Err(error)=made{assert!(error.contains("first 255"),"{error}")}
+        p.scene.entities[first+i]=lamp(i,None);
+    }
  }
  #[test]fn pages(){
     let mut p=world::fixtures::example();

@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
+#[path="visual_rows.rs"]
+mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "visual_pool.rs"]
 mod pool;
@@ -1121,7 +1123,6 @@ struct Stats {
     /// Visible glass pieces in the transparent batch.
     refractive: usize,
     /// Visible transparent pieces that fade near the scene behind them.
-    fading: usize,
     bending: usize,
     /// Glass with a rough layer, which reads blurred levels of the scene.
     frosted: usize,
@@ -1312,7 +1313,7 @@ impl Planner {
                 }
             }
         }
-        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &mut jobs)?;
+        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &jobs)?;
         let mut models = vec![];
         let mut ids = BTreeSet::new();
         let copies=catalog.copies()?;
@@ -2612,7 +2613,6 @@ impl Planner {
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             let scene = if custom_mat[0] != 0 { custom_mat[2] } else { 0 };
-                            self.stats.fading += usize::from(scene & crate::materials::custom::READS_SCENE != 0);
                             self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
@@ -3253,7 +3253,7 @@ impl Visuals {
                 }
             }
         }
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,budgets.cut_indices,native)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -4003,11 +4003,6 @@ impl Visuals {
     /// opaque scene to refract.
     pub fn refractive(&self) -> bool {
         self.planner.stats.refractive > 0 || self.planner.stats.bending > 0
-    }
-    /// Whether the last update put a surface in view that fades near the
-    /// scene, which is when the transparent pass needs the scene depth.
-    pub fn fading(&self) -> bool {
-        self.planner.stats.fading > 0
     }
     /// Whether any of that glass is rough.
     pub fn frosted(&self) -> bool {

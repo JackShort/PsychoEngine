@@ -607,12 +607,11 @@ impl Physics {
         }
         .plan()
     }
-    pub(super) fn moves(&self, terrain: &Terrain) -> Result<BTreeMap<String, Movement>> {
-        let movers: Vec<(&String, &CharacterMove)> = self
-            .0
-            .bodies
+    /// Where the characters among `entries` go in this tick.
+    pub(super) fn moves(&self, terrain: &Terrain, entries: &[(&String, &Entry)]) -> Result<BTreeMap<String, Movement>> {
+        let movers: Vec<(&String, &CharacterMove)> = entries
             .iter()
-            .filter_map(|(id, e)| {
+            .filter_map(|&(id, e)| {
                 let request = e.controller.as_ref()?;
                 e.pose.enabled.then_some((id, request))
             })

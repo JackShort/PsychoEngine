@@ -20,6 +20,9 @@ pub(super) struct Sub{
     stamp:BindGroup,
 }
 impl Sub{
+    pub(super) fn ensure_veil(&mut self,d:&Device,p:&Programs,r:&Persistent){
+        self.targets.ensure_veil(d,p,r);
+    }
     pub(super) fn ensure_glass(&mut self,d:&Device,p:&Programs){
         self.targets.ensure_glass(d,p);
     }
@@ -29,7 +32,6 @@ impl Sub{
     pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
         self.targets.ensure_visbuffer(d,p,r);
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
         self.targets.rebind_models(d,p,r,vm_uniform);
     }

@@ -47,6 +47,10 @@ struct Uniform {
     sky_diffuse: [[f32; 4]; 9],
     gust: [f32; 4],
     clock: [f32; 4],
+    grid: [f32; 4],
+    grid_mid: [f32; 4],
+    grid_size: [u32; 4],
+    grid_slot: [u32; 4],
 }
 
 /// Depth of the sun cascades drawn before the scene, and their filter.
@@ -58,6 +62,8 @@ pub(crate) struct SunMaps<'a> {
     /// The sky that ground and distant models fade into, and its sampler.
     pub sky: &'a w::TextureView,
     pub wrap: &'a w::Sampler,
+    /// The bounce light of this frame, for boxes and distant models.
+    pub probes: &'a w::Buffer,
 }
 
 /// What draws the field: near the camera, and at the horizon.
@@ -321,6 +327,16 @@ fn layout(d: &Device) -> w::BindGroupLayout {
             },
             stands::texture_entry(4, w::TextureViewDimension::D2),
             stands::sampler_entry(5),
+            w::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: w::ShaderStages::VERTEX,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -667,6 +683,13 @@ impl Field {
             sky_diffuse: f.sky_diffuse.map(|v| v.to_array()),
             gust: f.origin.truncate().extend(stands::effective_wind(f.weather.x)).to_array(),
             clock: [f.eye.w, f.view.w, 0., 0.],
+            grid: f.grid2.to_array(),
+            grid_mid: f.grid_reach[2].truncate().extend(f.grid_params.z).to_array(),
+            grid_size: [f.dims2[0], f.dims2[1], f.dims2[2], f.dims0[3] + f.dims1[3]],
+            grid_slot: {
+                let [x, y, z, _] = f.grid_shift[2].map(|v| v & 0xffff);
+                [x, y, z, u32::from(f.dims2[3] > 0 && f.settings[3] != 3)]
+            },
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // The maps change with quality settings, so bind the current ones.
@@ -680,6 +703,7 @@ impl Field {
                 w::BindGroupEntry { binding: 3, resource: w::BindingResource::Sampler(sun.filter) },
                 tex(4, sun.sky),
                 sample(5, sun.wrap),
+                buf(6, sun.probes),
             ],
         });
         // Only the default projection uses the compressed horizon band.

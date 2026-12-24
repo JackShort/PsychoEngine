@@ -11,7 +11,8 @@
 //! read and stays empty, so a crowd near the camera cannot fill the wide cells.
 use serde_json::{Value, json};
 
-/// Rows in the native light buffer. Cluster lists store 16-bit lamp indices.
+/// Rows in the native light buffer: lamps that shine in one picture. A level
+/// may place any number, see `lamps::rows`. Cluster lists store 16-bit indices.
 pub const MAX_LAMPS: usize = 1024;
 /// Lamps and tile slots of the fixed grid that GPU extensions read.
 pub const TILE_LAMPS: usize = 64;

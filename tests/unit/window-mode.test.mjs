@@ -52,6 +52,13 @@ test('three independent graphics choices survive resize and relaunch with stable
   assert.equal(restored.antiAliasing,'fxaa')
 })
 
+test('a browser cannot quit and says so',()=>{
+  const {api,ctx}=graphics({getItem:()=>null,setItem(){}})
+  api.set('quit',{})
+  assert.deepEqual([...ctx.errors],['Quit is not available in a browser'])
+  assert.match(host,/quit:\{supported:false,requested:false\}/)
+})
+
 test('graphics selections require a supported renderer and work without storage',()=>{
   const fail=()=>{throw Error('Browser storage blocked')}
   const {api,ctx}=graphics({setItem:fail,getItem:fail})

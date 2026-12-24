@@ -50,6 +50,14 @@ fn names(zip: &Path) -> Vec<(String, u32)> {
     (0..zip.len()).map(|i| zip.by_index(i).map(|f| (f.name().into(), f.unix_mode().unwrap() & 0o777)).unwrap()).collect()
 }
 #[test]
+fn a_shader_compiler_that_nobody_cleared_is_named_again() {
+    let root = folder();
+    let dir = game(&root.0, Os::Windows, false);
+    write_at(&dir.join("dxcompiler.dll"), &program(X64, 2, true));
+    let out = write(&dir, None).unwrap();
+    assert_eq!(out["warnings"], json!([NOT_CLEARED]));
+}
+#[test]
 fn an_exported_game_becomes_the_same_zip_every_time() {
     let root = folder();
     let dir = game(&root.0, Os::Windows, false);
@@ -73,6 +81,7 @@ fn an_exported_game_becomes_the_same_zip_every_time() {
     let second = write(&again, Some(&root.0.join("other/B.ZIP"))).unwrap();
     assert_eq!(fs::read(root.0.join("other/B.ZIP")).unwrap(), first);
     assert_eq!(second["skipped"], json!(["._quarry.exe", "content/Thumbs.db"]));
+    assert!(out.get("warnings").is_none() && second.get("warnings").is_none());
     // The same on every system and processor. It may change with the zip or zlib-rs crate.
     assert_eq!(out["sha256"], "a8ef9b34b5da0b3a3a4d8b88781024a3648aa353364efd24e175a5832e0b0c2b");
 }

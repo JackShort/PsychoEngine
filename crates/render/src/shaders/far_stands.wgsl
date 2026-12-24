@@ -39,6 +39,10 @@ struct S {
     // `crowd` and `top`, and metres that the wind moves what bends most.
     @location(7) @interpolate(flat) shelter: vec3f,
     @location(8) @interpolate(flat) gust: vec4f, // now and in the last frame
+    // Bounce light at its middle, as in Fill.
+    @location(9) @interpolate(flat) red: vec4f,
+    @location(10) @interpolate(flat) green: vec4f,
+    @location(11) @interpolate(flat) blue: vec4f,
 }
 // Match origin_phase in global.wgsl.
 fn far_phase(k: vec3f, turns: f32) -> f32 {
@@ -111,7 +115,12 @@ fn stand_card(s: Stand, corner: u32) -> S {
     // Smaller than a pixel, or not there: no triangle.
     if fade <= .001 || texels > look.size.z {
         v.pos = vec4f(0., 0., -1., 1.);
+        return v;
     }
+    let fill = far_fill(root + rotate(q, look.centre.xyz * s.scale));
+    v.red = fill.red;
+    v.green = fill.green;
+    v.blue = fill.blue;
     return v;
 }
 @vertex fn stand(s: Stand, @builtin(vertex_index) corner: u32) -> S {
@@ -210,11 +219,12 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), exp(-roof / max(L.y, .2)));
     let sun = u.direct.rgb * shade;
     let open = mix(1., exp(-roof), .7);
-    let bounce = far_sky_light(n * mix(1., .44 / 1.56, leaf)) * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
+    let fill = Fill(v.red, v.green, v.blue);
+    let bounce = fill_light(fill, n * mix(1., .44 / 1.56, leaf)) * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
     let f0 = vec3f(.04);
     let a = max(rough * rough, .006);
     var c = albedo * (sun * lambert * .31831 + bounce);
-    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + far_mirror(n, eye, f0, rough) * open) * mix(1., .244, leaf);
+    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + far_mirror(fill, n, eye, f0, rough) * open) * mix(1., .244, leaf);
     c += far_lamps(v.p, n, n, eye, albedo, f0, a * a);
     return pixel(v, mix(far_horizon(-eye), c, far_air(v.p, d)));
 }
@@ -256,6 +266,9 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     }
     var g: V;
     g.pos = v.pos;
+    g.red = v.red;
+    g.green = v.green;
+    g.blue = v.blue;
     let rest = v.root + rotate(v.turn, (p / color.a + look.centre.xyz) * v.scale.xyz);
     g.p = rest + moved;
     g.n = normalize(rotate(v.turn, normalize(n / v.scale.xyz + vec3f(1e-9))));

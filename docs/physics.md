@@ -401,7 +401,8 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | Machines of 5,000 bodies | 42.4 → 30.2 | 42.6 → 10.5 | 61.9 → 11.8 |
 
   Digests match here too. Between 8 and 16 threads a second run found no clear winner.
-- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. Skipping changes nothing about when bodies fall asleep or wake. One body that moves is enough for full ticks. So is a body with `buoyancy` in a world with a water field, because waves and tides can lift a body that sleeps. A plain water level allows the rest until it changes.
+- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. Skipping changes nothing about when bodies fall asleep or wake. A body with `buoyancy` allows no such rest in a world with a water field, because waves and tides can lift a body that sleeps. A plain water level allows it until it changes.
+- While some bodies move, a tick leaves the others out. Bodies that touch, nearly touch, share a joint or ride on one another form a group. A group that a tick leaves unchanged rests by itself, so later ticks visit only the other groups and the static bodies near them. When a moving body reaches a group that was left out, the tick starts over with that group in it. An action of a script on one body brings in the group of that body. Everything else that changes a world, such as adding or removing a body, setting a frame, enabling a static body or changing the ground, makes the next tick visit everything. The engine looks for groups again once enough idle bodies have been visited to pay for the search. Poses, contacts and queries show the bodies left out as before, and no result depends on which ones they are. A group with a rider, a body that has a `frame`, is left out only when the whole world rests.
 - Awake and sleeping ticks differ so much that a mean or a median over both says little. The medians in the first point above come from ticks in which nearly all boxes slept. The next table keeps them apart, in milliseconds a tick, before → after resting worlds were skipped, on the Windows laptop. Old and new build took turns, four runs each, with the processor's performance limit at 86% and other work on it. Two copies of the same program differed by up to 10% in the awake ticks there, so those differences mean nothing. A scene falls and settles in its first 44 ticks. The mean of the sleeping ticks still contains the two or three full ones that find the world at rest. Every later one takes less than a microsecond, or about 30 µs on the largest height field, which is compared in every tick.
 
   | Scene | Threads | 44 awake ticks | Sleeping ticks |
@@ -414,6 +415,15 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | 8,192 boxes | 16 | 22.7 → 24.2 | 10.9 → 0.24 |
 
   `physics_bench` prints both means as `awake` and `asleep`.
+
+  The next table shows ticks in which a few balls roll while most boxes sleep, before → after sleeping groups were left out. It holds the median of four alternating runs over the last 60 of 400 ticks, on the same laptop with the same limit and other work on it. `roller` is one ball that rolls past stacks of boxes. In `skittles`, 32 balls roll among separate boxes and knock against some. Ticks in which every body is awake take as long as before.
+
+  | Scene | 1 thread | 16 threads |
+  | --- | --- | --- |
+  | One ball alone | 0.009 → 0.010 | 0.009 → 0.011 |
+  | One ball and 1,024 sleeping boxes | 1.38 → 0.011 | 1.78 → 0.007 |
+  | One ball and 4,096 sleeping boxes | 7.90 → 0.006 | 6.82 → 0.007 |
+  | 32 balls among 4,096 boxes | 7.44 → 0.25 | 6.65 → 0.26 |
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 

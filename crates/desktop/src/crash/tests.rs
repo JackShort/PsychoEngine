@@ -57,7 +57,7 @@ fn child() {
         "abort" => unsafe { libc::abort() },
         other => Trial::parse(other).unwrap(),
     };
-    trial.run();
+    trial.run(|| {});
 }
 /// The report of a child that failed, its dump and its exit code.
 fn fail(how: &str) -> (String, Option<Vec<u8>>, Option<i32>, String) {

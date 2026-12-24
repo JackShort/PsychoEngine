@@ -7,6 +7,7 @@ mod awake;
 mod backdrop;
 mod bundle;
 mod clipboard;
+mod closing;
 mod console;
 mod crash;
 mod display;
@@ -23,6 +24,7 @@ mod relief;
 mod route;
 mod runtime;
 mod storage;
+mod system;
 mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
@@ -64,7 +66,7 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
   --crash-test KIND    Fail on purpose once the game runs, to see the report:
-                       panic, fault or overflow.
+                       panic, fault, overflow or device.
   --preview-worker DIR No window. Run a warm headless preview worker in DIR.
   --version            Print the engine version.";
 
@@ -124,7 +126,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
-            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault or overflow")?),
+            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault, overflow or device")?),
             "--preview-worker" => cli.preview_worker = Some(value()?.into()),
             other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
@@ -146,7 +148,7 @@ fn open_shell(bundle: Bundle, window: Arc<Window>, options: Options) -> Res<Box<
 }
 
 fn finish_shell(shell: &mut Platform) {
-    shell.cursor.release();
+    shell.finish();
     if let Err(e) = shell.output.finish() {
         render::journal::say(&e.to_string());
     }
@@ -224,6 +226,8 @@ struct Host {
     pass: Instant,
     failure: Option<String>,
     awake: awake::Awake,
+    /// The game has ended in order. Only the event loop still runs.
+    closed: bool,
 }
 
 fn button(b: MouseButton) -> i64 {
@@ -345,11 +349,31 @@ impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
         self.awake.set(true);
         if let Some(live) = &mut self.live {
-            live.effects.clear();
             live.shell.failed(&reason);
+        }
+        self.finish();
+        self.failure = Some(reason);
+        event_loop.exit();
+    }
+    /// Write what the player still waits for and let go of the devices.
+    fn finish(&mut self) {
+        if let Some(live) = self.live.as_mut().filter(|_| !self.closed) {
+            live.effects.clear();
             finish_shell(&mut live.shell);
         }
-        self.failure = Some(reason);
+        self.closed = true;
+    }
+    /// The player or the game closes the game.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        // A hidden game may be napping. Save and exit at full speed.
+        self.awake.set(true);
+        if let Some(live) = &self.live {
+            // The end of the program can take a moment. The window should not stay.
+            live.window.set_visible(false);
+        }
+        crash::closing();
+        self.finish();
+        closing::leave();
         event_loop.exit();
     }
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Live> {
@@ -364,6 +388,7 @@ impl Host {
         let icon = icon::choose(&bundle);
         attributes = icon.attributes(attributes);
         let window = Arc::new(backdrop::open(event_loop, attributes, self.script.is_some()).map_err(|e| e.to_string())?);
+        system::listen(&window);
         icon.show();
         let options = Options {
             data: self.cli.data.clone(),
@@ -446,7 +471,8 @@ impl Host {
             eprintln!("script {} at tick {tick} in {phase}: {step}", script.next);
             script.next += 1;
             script.since = Instant::now();
-            script.deadline = script.since + std::time::Duration::from_secs(120);
+            let within = script.steps.get(script.next).and_then(|next| next["within"].as_u64()).unwrap_or(120);
+            script.deadline = script.since + std::time::Duration::from_secs(within);
             script.frames = 0;
             script.streamed = 0;
             let file = |v: &Value| v.as_str().map(|name| script.base.join(name));
@@ -529,6 +555,10 @@ impl Host {
             if let Some(command) = step.get("command") {
                 live.shell.command(command);
             }
+            // The window's close button.
+            if step["close"] == true {
+                live.shell.close_requested(true);
+            }
             if let Some(path) = file(&step["swap"]) {
                 let options = runtime::LiveSwapOptions {
                     pose_mode: step["poseMode"].as_str().unwrap_or("preserve").into(),
@@ -608,7 +638,7 @@ impl ApplicationHandler for Host {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(live) = &mut self.live else {
+        let Some(live) = self.live.as_mut().filter(|_| !self.closed) else {
             return;
         };
         let scale = live.window.scale_factor();
@@ -629,15 +659,11 @@ impl ApplicationHandler for Host {
             | WindowEvent::Occluded(_)
                 if scripted => {}
             WindowEvent::CloseRequested => {
-                // A hidden game may be napping. Save and exit at full speed.
-                self.awake.set(true);
-                // A driver can hold the process while it finishes compiling
-                // shaders in the background. The window should not stay.
-                live.window.set_visible(false);
-                crash::closing();
-                live.effects.clear();
-                finish_shell(&mut live.shell);
-                event_loop.exit();
+                live.shell.close_requested(!system::ending());
+                // The end of the session waits for nothing after this event.
+                if live.shell.closes() {
+                    self.close(event_loop);
+                }
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
@@ -748,7 +774,8 @@ impl ApplicationHandler for Host {
                     Err(reason) => return self.fail(event_loop, reason),
                 };
                 if let Some(trial) = self.cli.crash_test.filter(|_| presented && !live.shell.runtime.loading()) {
-                    trial.run();
+                    // A game that has a new device loses that one too.
+                    trial.run(|| live.shell.runtime.lose_device());
                 }
                 let batch = live.shell.input.hub.take_rumble();
                 if let Some(gilrs) = &mut live.pads {
@@ -762,10 +789,7 @@ impl ApplicationHandler for Host {
                 match next {
                     Ok(true) => {}
                     Ok(false) => {
-                        if let Some(live) = &mut self.live {
-                            live.effects.clear();
-                            finish_shell(&mut live.shell);
-                        }
+                        self.finish();
                         event_loop.exit();
                     }
                     Err(reason) => self.fail(event_loop, reason),
@@ -782,7 +806,17 @@ impl ApplicationHandler for Host {
             live.shell.runtime.times.woke(Instant::now());
         }
     }
+    /// The last event. On macOS it is the only one before Command+Q or a sign-out ends the program.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.finish();
+    }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.closed {
+            return;
+        }
+        if self.live.as_ref().is_some_and(|live| live.shell.closes()) {
+            return self.close(event_loop);
+        }
         if let Some(live) = &mut self.live {
             if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
                 live.occlude(true);
@@ -824,6 +858,9 @@ fn run() -> Res<()> {
     }
     if let Some(route) = &cli.route {
         let report = cli.report.as_deref().ok_or("--route needs --report")?;
+        if cli.crash_test == Some(crash::Trial::Device) {
+            return Err("--crash-test device needs a window, and --route opens none".into());
+        }
         return route::play(cli.content.as_deref(), route, report, cli.data.as_deref(), cli.crash_test);
     }
     let script = cli.script.as_deref().map(Script::load).transpose()?;
@@ -839,7 +876,7 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake };
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, closed: false };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.

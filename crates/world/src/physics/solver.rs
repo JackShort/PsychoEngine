@@ -12,6 +12,9 @@ use glam::DMat3 as Mat;
 mod constraints;
 #[path = "fluid.rs"]
 mod fluid;
+#[path = "groups.rs"]
+mod groups;
+pub(super) use groups::{Groups, Watch};
 
 const MARGIN: f64 = 0.00025;
 const MAX_IMPACTS: usize = 4096;
@@ -396,6 +399,18 @@ impl Observation {
 #[derive(Default)]
 struct Observations(Vec<(Pair, Observation)>);
 
+/// What the events of a tick tell about the bodies, by body index.
+struct Notes {
+    /// Bodies with an event that is not the one of the last tick.
+    changed: Vec<bool>,
+    /// A body that can move for every event.
+    owners: Vec<u32>,
+    /// Whether the pairs are those of the last tick.
+    same: bool,
+    /// An event has ended with the bodies it was about.
+    lost: bool,
+}
+
 impl Observations {
     fn record(&mut self, pair: Pair, contact: Contact, sensor: bool) -> Result<()> {
         match self.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
@@ -431,7 +446,7 @@ impl Observations {
     }
     /// The events of the tick, sorted by the two IDs like the previous ones.
     /// Pairs that stay in contact keep the strings they have.
-    fn events(&self, bodies: &[Rigid], previous: Vec<ContactEvent>) -> Vec<ContactEvent> {
+    fn events(&self, bodies: &[Rigid], previous: Vec<ContactEvent>, mut notes: Option<&mut Notes>) -> Vec<ContactEvent> {
         // Bodies are sorted by ID except for the ground, which is the last.
         let end = bodies.len() - 1;
         let ground = 2 * bodies[..end].partition_point(|r| r.id < GROUND_ID);
@@ -442,11 +457,23 @@ impl Observations {
         let mut order = (0..self.0.len() as u32).collect::<Vec<_>>();
         order.sort_unstable_by_key(place);
         let mut events = Vec::with_capacity(order.len());
-        let ended = |old: ContactEvent| ContactEvent {
-            phase: ContactPhase::End,
-            impulse: 0.,
-            penetration: 0.,
-            ..old
+        if let Some(notes) = &mut notes {
+            notes.same = previous.iter().all(|e| e.phase != ContactPhase::End);
+        }
+        let own = |notes: &mut Notes, [i, j]: [usize; 2], same: bool| {
+            if !same {
+                (notes.changed[i], notes.changed[j]) = (true, true);
+            }
+            let owner = [i, j].into_iter().find(|&k| k != end && bodies[k].body.kind != BodyKind::Static);
+            notes.lost |= owner.is_none();
+            notes.owners.push(owner.unwrap_or(end) as u32);
+        };
+        let ended = |old: ContactEvent, notes: &mut Option<&mut Notes>| {
+            if let Some(notes) = notes {
+                let find = |id: &str| bodies[..end].binary_search_by(|r| r.id.cmp(id)).unwrap_or(end);
+                own(notes, [find(&old.a), find(&old.b)], false);
+            }
+            ContactEvent { phase: ContactPhase::End, impulse: 0., penetration: 0., ..old }
         };
         let mut previous =
             previous.into_iter().filter(|e| e.phase != ContactPhase::End).peekable();
@@ -454,25 +481,31 @@ impl Observations {
             let ((i, j), obs) = self.0[k as usize];
             let (a, b) = (bodies[i].id, bodies[j].id);
             while let Some(old) = previous.next_if(|e| (e.a.as_str(), e.b.as_str()) < (a, b)) {
-                events.push(ended(old));
+                events.push(ended(old, &mut notes));
             }
             let c = obs.contact;
-            let (phase, a, b) = match previous.next_if(|e| e.a == a && e.b == b) {
-                Some(old) => (ContactPhase::Stay, old.a, old.b),
-                None => (ContactPhase::Begin, a.into(), b.into()),
-            };
-            events.push(ContactEvent {
-                a,
-                b,
-                phase,
+            let mut event = ContactEvent {
+                a: String::new(),
+                b: String::new(),
+                phase: ContactPhase::Stay,
                 sensor: obs.sensor,
                 point: vector(c.p),
                 normal: vector(c.n),
                 penetration: snap((-c.gap).max(0.), 1048576.),
                 impulse: snap(obs.impulse, 1048576.),
-            });
+            };
+            let old = previous.next_if(|e| e.a == a && e.b == b);
+            if let Some(notes) = &mut notes {
+                notes.same &= old.is_some();
+                own(notes, [i, j], old.as_ref().is_some_and(|old| old.stays(&event)));
+            }
+            match old {
+                Some(old) => (event.a, event.b) = (old.a, old.b),
+                None => (event.phase, event.a, event.b) = (ContactPhase::Begin, a.into(), b.into()),
+            }
+            events.push(event);
         }
-        events.extend(previous.map(ended));
+        events.extend(previous.map(|old| ended(old, &mut notes)));
         events
     }
 }
@@ -652,14 +685,21 @@ struct Scene<'a> {
     dt: f64,
     /// Pairs in contact last tick, their normal and expected impulse.
     warm: Vec<(Pair, V, f64)>,
+    /// Which bodies are left out, if any.
+    part: Option<&'a Groups>,
+    /// Those of them that a body of this tick reached, by their place in the
+    /// world. The tick has to start over with them.
+    reached: std::sync::Mutex<Vec<u32>>,
 }
 
 impl<'a> Scene<'a> {
-    fn new(
+    fn new<'e>(
         config: &'a PhysicsConfig,
         terrain: &'a Terrain,
         bodies: &[Rigid],
-        previous: &[ContactEvent],
+        previous: impl Iterator<Item = &'e ContactEvent>,
+        joints: impl Iterator<Item = &'a Joint>,
+        part: Option<&'a Groups>,
     ) -> Result<Self> {
         let mut links = vec![];
         let mut excluded = vec![];
@@ -686,7 +726,7 @@ impl<'a> Scene<'a> {
         };
         let mut jointed = vec![false; bodies.len()];
         let mut last = 0;
-        for joint in &config.joints {
+        for joint in joints {
             let i = near(last, &joint.a)?;
             let pair = (i, near(i, &joint.b)?);
             last = i;
@@ -741,7 +781,25 @@ impl<'a> Scene<'a> {
             jointed,
             excluded,
             dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
+            part,
+            reached: Default::default(),
         })
+    }
+    /// Fail when bodies of this tick reach some that were left out. `farther`
+    /// is how much later static ones may be reached.
+    fn alone(&self, bounds: impl Iterator<Item = (Bounds, f64)>) -> Result<()> {
+        let Some(part) = self.part else { return Ok(()) };
+        let mut reached = vec![];
+        bounds.for_each(|(b, farther)| part.reach(b, farther, &mut reached));
+        if reached.is_empty() {
+            return Ok(());
+        }
+        *self.reached.lock().unwrap_or_else(|e| e.into_inner()) = reached;
+        Err("A body that was left out is reached".into())
+    }
+    /// Pairs of the bodies left out, which count toward the limit too.
+    fn idle_pairs(&self) -> usize {
+        self.part.map_or(0, |p| p.idle_pairs)
     }
     /// A body hanging from joints is held up when its jointed group contains
     /// a supported body or an immovable one. Only then may it sleep without
@@ -833,7 +891,8 @@ impl<'a> Scene<'a> {
             out.push((i, j));
             paired = true;
         }
-        if paired && out.len().saturating_add(ground.len()) > MAX_CANDIDATES {
+        let count = out.len().saturating_add(ground.len()).saturating_add(self.idle_pairs());
+        if (paired || self.part.is_some()) && count > MAX_CANDIDATES {
             return Err("Physics broad-phase pair budget exceeded".into());
         }
         out.extend(ground.map(|k| (k, end)));
@@ -844,15 +903,20 @@ impl<'a> Scene<'a> {
     fn search(&self, bodies: &[Rigid], near: &mut Near) -> Result<bool> {
         let tick = 1. / f64::from(crate::HZ);
         let mut intervals = Vec::with_capacity(self.mobile.len());
-        for &i in &self.mobile {
+        let pad = |i: usize| {
             let (r, b) = (&bodies[i], near.bounds[i]);
             // Enough for a free tick and small pushes. A body that leaves its
             // padding costs another search, not a contact.
             let size = (b.max - b.min).max_element();
             let pad = 0.01 + (r.v.length() + r.w.length() * size) * tick;
-            near.padded[i] = b.grow(pad.min(0.5 * size + 0.01));
+            pad.min(0.5 * size + 0.01)
+        };
+        for &i in &self.mobile {
+            near.padded[i] = near.bounds[i].grow(pad(i));
             intervals.push((i, near.padded[i]));
         }
+        // Bring static bodies in some ticks early, so few ticks start over.
+        self.alone(intervals.iter().map(|&(i, b)| (b, 8. * pad(i))))?;
         let Near { bounds, pairs, .. } = near;
         for (padded, most) in [(true, MAX_CANDIDATES.saturating_mul(2)), (false, MAX_CANDIDATES)] {
             pairs.clear();
@@ -870,7 +934,7 @@ impl<'a> Scene<'a> {
     }
     /// Pairs whose bounds meet during a drift, where one of them asks for
     /// swept tests, in stable-ID order.
-    fn swept(&self, bodies: &[Rigid], dt: f64) -> Result<Vec<Pair>> {
+    fn swept(&self, bodies: &[Rigid], dt: f64, near: &Near) -> Result<Vec<Pair>> {
         let end = bodies.len() - 1;
         let mut intervals = Vec::with_capacity(self.mobile.len());
         let mut pairs = vec![];
@@ -889,13 +953,14 @@ impl<'a> Scene<'a> {
         if intervals.is_empty() {
             return Ok(pairs);
         }
+        self.alone(intervals.iter().filter(|(i, b)| !near.padded[*i].contains(*b)).map(|(_, b)| (*b, 0.)))?;
         broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
             let pair = (i.min(j), i.max(j));
             if (!bodies[i].body.ccd && !bodies[j].body.ccd) || !self.allowed(bodies, pair) {
                 return Ok(());
             }
             pairs.push(pair);
-            if pairs.len() > MAX_CANDIDATES {
+            if pairs.len().saturating_add(self.idle_pairs()) > MAX_CANDIDATES {
                 return Err("Physics broad-phase pair budget exceeded".into());
             }
             Ok(())
@@ -965,13 +1030,13 @@ impl<'a> Scene<'a> {
         seen: &mut Observations,
         memory: &mut Memory,
     ) -> Result<()> {
-        let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
+        let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd) || self.part.is_some_and(Groups::ccd);
         let mut left = self.dt;
         for _ in 0..=MAX_IMPACTS {
             let mut fraction = 1.;
             if ccd {
                 let mut touches = vec![];
-                let candidates = self.swept(bodies, left)?;
+                let candidates = self.swept(bodies, left, memory.scratch.near())?;
                 let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
                     let a = &bodies[i];
                     let b = &bodies[j];
@@ -1082,7 +1147,7 @@ impl<'a> Scene<'a> {
 /// within a tick, with a search of all pairs.
 #[cfg(test)]
 pub(super) fn check_pairs(config: &PhysicsConfig, terrain: &Terrain, mut bodies: Vec<Rigid>) {
-    let scene = Scene::new(config, terrain, &bodies, &[]).unwrap();
+    let scene = Scene::new(config, terrain, &bodies, [].iter(), [].iter(), None).unwrap();
     let ground = bodies[0].clone();
     bodies.push(ground);
     let (mut near, mut found) = (Near::default(), vec![]);
@@ -1159,23 +1224,38 @@ fn quiet_islands(
     quiet
 }
 
-/// Advance one tick. Returns the number of bodies and pairs if no body was awake
-/// and the tick left the state as it was.
+/// How a tick ended.
+pub(super) enum Done {
+    /// With the groups that later ticks may leave out, if some were found.
+    Tick(Option<Groups>),
+    /// A body reached some that were left out. They are now in, nothing else has
+    /// changed, and the tick has to start over.
+    Again,
+}
+
+/// Advance one tick. It visits only the bodies in `part`, if there is one.
+/// `watch` decides whether to look for groups that later ticks may leave out.
 pub(super) fn step(
     world: &mut Snapshot,
+    part: Option<&mut Groups>,
+    watch: Option<&mut Watch>,
     terrain: &Terrain,
     water_y: f32,
     end_tick: u32,
     moves: &BTreeMap<String, Movement>,
     wheels: &wheel::WheelPlan,
     water: Option<&dyn crate::plugin::services::WaterField>,
-) -> Result<Option<usize>> {
+) -> Result<Done> {
     let config = &world.config;
     if config.plane.is_none() {
         surface::check(terrain)?;
     }
     let gravity = vec(config.effective_gravity());
-    let entries = world.bodies.iter().collect::<Vec<_>>();
+    let shared = part.as_deref();
+    let entries = shared.map_or_else(|| world.bodies.iter().collect::<Vec<_>>(), |p| p.entries(&world.bodies));
+    // The place of every body and joint of this tick in the world.
+    let list = shared.map_or_else(|| (0..entries.len() as u32).collect(), |p| p.bodies.clone());
+    let joints = shared.map_or_else(|| (0..config.joints.len() as u32).collect(), |p| p.joints.clone());
     let mut kept = KEPT.take();
     let mut bodies = recycle(std::mem::take(&mut kept.bodies));
     bodies.reserve(entries.len() + 1);
@@ -1230,7 +1310,9 @@ pub(super) fn step(
             body.wake();
         }
     }
-    let scene = Scene::new(config, terrain, &bodies, &world.events)?;
+    let events = (0..shared.map_or(world.events.len(), |p| p.events.len()))
+        .map(|k| &world.events[shared.map_or(k, |p| p.events[k] as usize)]);
+    let scene = Scene::new(config, terrain, &bodies, events, joints.iter().map(|&j| &config.joints[j as usize]), shared)?;
     let ground = Entry {
         body: SharedBody::new(Body {
             kind: BodyKind::Static,
@@ -1266,13 +1348,14 @@ pub(super) fn step(
     let mut scratch = std::mem::take(&mut kept.scratch);
     let mut memory = Memory {
         motors: vec![0.; scene.links.len()],
-        impulses: (0..scene.links.len())
-            .map(|i| {
-                let [x, y, z, u, v, w] = stored.get(i).copied().unwrap_or_default();
+        impulses: joints
+            .iter()
+            .map(|&j| {
+                let [x, y, z, u, v, w] = stored.get(j as usize).copied().unwrap_or_default();
                 [vec([x, y, z]), vec([u, v, w])]
             })
             .collect(),
-        patches: scratch.recall(&scene, &bodies),
+        patches: scratch.recall(&scene, &bodies, &list),
         scratch,
     };
     let water = if config.plane.is_none() { water } else { None };
@@ -1283,7 +1366,7 @@ pub(super) fn step(
             .any(|r| r.frame.is_some())
             .then(|| bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect());
         if let Some(field) = water {
-            let poses: Vec<(&str, glam::Vec3, glam::Quat)> = bodies[..world.bodies.len()]
+            let poses: Vec<(&str, glam::Vec3, glam::Quat)> = bodies[..entries.len()]
                 .iter()
                 .filter(|r| r.enabled)
                 .map(|r| {
@@ -1295,9 +1378,18 @@ pub(super) fn step(
                 })
                 .collect();
             let deck_pose = |id: &str| -> Option<(glam::Vec3, glam::Quat)> {
-                let idx = poses.binary_search_by_key(&id, |&(bid, _, _)| bid).ok()?;
-                let (_, pos, rot) = poses[idx];
-                Some((pos, rot))
+                let place = |r: &Rigid| {
+                    let rot = glam::Quat::from_array(r.q.to_array().map(|x| x as f32));
+                    (glam::Vec3::from_array(arr(r.origin())), rot)
+                };
+                match poses.binary_search_by_key(&id, |&(bid, _, _)| bid) {
+                    Ok(idx) => Some((poses[idx].1, poses[idx].2)),
+                    // The deck may be a body that this tick left out.
+                    Err(_) => {
+                        let (id, e) = world.bodies.get_key_value(id).filter(|(_, e)| shared.is_some() && e.pose.enabled)?;
+                        Some(place(&Rigid::new(id, e, None, config.plane)))
+                    }
+                }
             };
             let seconds = ((f64::from(end_tick - 1)
                 + f64::from(index) / f64::from(config.substeps))
@@ -1324,17 +1416,37 @@ pub(super) fn step(
         }
         Ok(())
     };
-    for substep in 0..config.substeps {
-        memory.motors.fill(0.);
-        kick(&mut bodies, substep)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
-        scene.travel(&mut bodies, &mut seen, &mut memory)?;
-        kick(&mut bodies, substep + 1)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
-    }
+    let mut run = || {
+        for substep in 0..config.substeps {
+            memory.motors.fill(0.);
+            kick(&mut bodies, substep)?;
+            constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
+            scene.travel(&mut bodies, &mut seen, &mut memory)?;
+            kick(&mut bodies, substep + 1)?;
+            constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
+        }
+        Ok(())
+    };
+    let ran = run();
     let need = bodies.len() + memory.patches.len();
-    memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies);
-    kept.scratch = std::mem::take(&mut memory.scratch);
+    if let Err(e) = ran {
+        let reached = std::mem::take(&mut *scene.reached.lock().unwrap_or_else(|e| e.into_inner()));
+        if reached.is_empty() {
+            return Err(e);
+        }
+        memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies, &list);
+        kept.scratch = std::mem::take(&mut memory.scratch);
+        drop(scene);
+        kept.bodies = recycle(bodies);
+        KEPT.set(kept);
+        if let Some(part) = part {
+            reached.into_iter().for_each(|b| part.include(b));
+        }
+        return Ok(Done::Again);
+    }
+    if shared.is_some_and(|p| seen.0.len() + p.idle_events() > MAX_CONTACTS) {
+        return Err("Too many contact pairs in a tick".into());
+    }
     let held = scene.held(&bodies);
     let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
     let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
@@ -1366,18 +1478,58 @@ pub(super) fn step(
         bodies[..entries.len()].iter().filter(|_| framed).map(frame_motion).collect::<Vec<_>>();
     seen.finite(&bodies)?;
     // Nothing fails from here on, so the tick may use up the old state.
-    let still = !world.callbacks_consumed
-        && bodies.iter().all(|r| !r.enabled || !r.dynamic() || r.sleeping)
-        && entries.iter().zip(&outputs).all(|((_, e), (pose, quiet, lift))| e.stays(pose, *quiet, *lift))
-        && rest::same_impulses(&world.joint_impulses, &joint_impulses);
-    let before = still.then(|| world.events.clone());
-    let events = seen.events(&bodies, std::mem::take(&mut world.events));
-    let still = before.is_some_and(|b| b.len() == events.len() && b.iter().zip(&events).all(|(b, e)| b.stays(e)));
+    let busy = bodies.iter().zip(&outputs).filter(|(r, (pose, ..))| {
+        let moves = if r.dynamic() { !pose.sleeping } else { r.v != V::ZERO || r.w != V::ZERO };
+        r.enabled && moves && r.body.kind != BodyKind::Static
+    });
+    let (busy, count) = (busy.count(), world.bodies.len());
+    let idle = entries.len() - busy;
+    let watch = watch.and_then(|w| (!world.callbacks_consumed && w.due(idle, busy, count)).then_some(w));
+    let mut notes = (watch.is_some() || shared.is_some())
+        .then(|| Notes { changed: vec![false; bodies.len()], owners: Vec::with_capacity(seen.0.len()), same: true, lost: false });
+    let previous = match shared {
+        Some(part) => part.take_events(&mut world.events),
+        None => std::mem::take(&mut world.events),
+    };
+    let events = seen.events(&bodies, previous, notes.as_mut());
+    let mut found = None;
+    if let (Some(watch), Some(Notes { changed, .. })) = (watch, notes.as_mut().filter(|n| !n.lost)) {
+        for (((_, e), (pose, quiet, lift)), changed) in entries.iter().zip(&outputs).zip(&mut *changed) {
+            *changed |= !e.stays(pose, *quiet, *lift);
+        }
+        for ((link, &joint), new) in scene.links.iter().zip(&joints).zip(&joint_impulses) {
+            if !stored.get(joint as usize).is_some_and(|old| rest::same(*old, *new)) {
+                (changed[link.pair.0], changed[link.pair.1]) = (true, true);
+            }
+        }
+        let view = groups::View {
+            world: &world.bodies,
+            list: &list,
+            joints: &joints,
+            bodies: &bodies,
+            outputs: &outputs,
+            changed,
+            near: memory.scratch.near(),
+            seen: &seen,
+            links: &scene.links,
+            patches: &memory.patches,
+            terrain,
+            water: water_y,
+            field: water.is_some(),
+        };
+        found = Groups::find(&view, shared, idle, watch);
+    }
+    let all = shared.map_or(need, |p| need + p.need() - list.len() - 1);
+    memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies, &list);
+    kept.scratch = std::mem::take(&mut memory.scratch);
+    drop(scene);
     kept.bodies = recycle(bodies);
-    kept.settle(need);
+    kept.settle(all);
     KEPT.set(kept);
     let mut frame_motions = frame_motions.into_iter();
-    for (entry, (pose, quiet, lift)) in world.bodies.values_mut().zip(outputs) {
+    let mut outputs = outputs.into_iter();
+    let publish = |entry: &mut Entry| {
+        let (pose, quiet, lift) = outputs.next().expect("an output for every body");
         entry.pose = pose;
         entry.quiet = quiet;
         entry.lift = lift;
@@ -1387,10 +1539,29 @@ pub(super) fn step(
         entry.controller = None;
         entry.wheels.clear();
         entry.frame_motion = frame_motions.next().flatten();
+    };
+    if let Some(part) = part {
+        part.age = part.age.saturating_add(1);
+        part.each_mut(&mut world.bodies, publish);
+        for (joint, impulse) in joints.into_iter().zip(joint_impulses) {
+            world.joint_impulses[joint as usize] = impulse;
+        }
+        if let Some(Notes { owners, same, .. }) = notes {
+            part.put_events(&mut world.events, events, &owners, same);
+        }
+        if let Some(found) = &mut found {
+            found.own(part.owners());
+        }
+    } else {
+        world.bodies.values_mut().for_each(publish);
+        world.events = events;
+        world.joint_impulses = joint_impulses;
+        if let (Some(found), Some(notes)) = (&mut found, notes) {
+            // In a full tick the index of a body is its place.
+            found.own(notes.owners);
+        }
     }
-    world.events = events;
-    world.joint_impulses = joint_impulses;
     world.callbacks_consumed = false;
     world.water_tick = water.map(|_| end_tick);
-    Ok(still.then_some(need))
+    Ok(Done::Tick(found))
 }

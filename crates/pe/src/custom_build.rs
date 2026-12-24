@@ -2196,6 +2196,14 @@ pub fn run(req: CustomBuildRequest) -> Result<Value> {
         false
     };
 
+    // Copy engine checkout rust-toolchain.toml so compiling the generated crate
+    // outside the engine checkout uses the exact pinned Rust toolchain and targets.
+    let engine_toolchain = engine_root.join("rust-toolchain.toml");
+    if engine_toolchain.is_file() {
+        fs::copy(&engine_toolchain, output_dir.join("rust-toolchain.toml"))
+            .context("failed to copy engine rust-toolchain.toml into custom target directory")?;
+    }
+
     let mut files = BTreeMap::new();
     files.insert("Cargo.toml".to_owned(), sha256_hex(cargo_toml.as_bytes()));
     files.insert(entry_rel.to_owned(), sha256_hex(entry_source.as_bytes()));
@@ -2691,5 +2699,37 @@ mod tests {
         assert!(pe_toml.contains("features = [\"author\"]"));
         assert!(!pe_toml.contains("crates/render"));
         assert!(!pe_toml.contains("wgpu"));
+    }
+
+    #[test]
+    fn custom_build_copies_engine_rust_toolchain_toml() {
+        let root = resolve_engine_root(None).unwrap();
+        let engine_tc = root.join("rust-toolchain.toml");
+        if !engine_tc.is_file() {
+            return;
+        }
+        let tmp = TempDir::new("copies-rust-toolchain");
+        let out_dir = tmp.0.join("out");
+        let res = run(CustomBuildRequest {
+            project: None,
+            target: BuildTarget::Pe,
+            output: out_dir.clone(),
+            selection: PluginSelection::Explicit(vec!["navigation".into()]),
+            add_plugins: vec![],
+            compile: false,
+            release: false,
+            force: false,
+            offline: false,
+            engine_root: Some(root.clone()),
+            target_dir: None,
+        })
+        .unwrap();
+        assert_eq!(res["ok"], Value::Bool(true));
+        let copied = out_dir.join("rust-toolchain.toml");
+        assert!(copied.is_file(), "expected rust-toolchain.toml in custom build output");
+        assert_eq!(
+            fs::read_to_string(&copied).unwrap(),
+            fs::read_to_string(&engine_tc).unwrap()
+        );
     }
 }

@@ -62,6 +62,8 @@ pub struct DustBindCtx<'a> {
     pub local_tables: &'a Buffer,
     pub depth: &'a TextureView,
     pub water: &'a TextureView,
+    /// What transparent surfaces hide of each pixel, which the transparent pass writes.
+    pub veil: &'a TextureView,
     pub surfaces: SurfaceMaps<'a>,
 }
 

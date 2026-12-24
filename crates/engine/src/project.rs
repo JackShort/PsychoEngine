@@ -26,9 +26,11 @@ fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
     serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(||format!("parse {}",path.display()))
 }
-pub fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
-    let path=local(root,"world.json")?;
-    ensure!(inspect(&path)?.is_file(),"invalid world file");
+pub fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{cooked(root,"world.json")}
+/// A cooked file that grows with what a level places, such as `scenery.json`.
+pub fn cooked<T:DeserializeOwned>(root:&Path,name:&str)->Result<T>{
+    let path=local(root,name)?;
+    ensure!(inspect(&path)?.is_file(),"invalid cooked file {name}");
     scene_data(&path)
 }
 pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {

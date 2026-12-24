@@ -1041,11 +1041,6 @@ pub fn compile_master_shader(
     })
 }
 
-/// Whether the `surface` hook of a master material reads the opaque scene behind it.
-pub fn surface_reads_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
-    (mat.surface.as_deref()).is_some_and(|src| hook_calls(project, src, None, &["oe_depth_fade"]))
-}
-
 /// Whether the `surface` hook of a translucent master shifts the opaque scene behind it.
 pub fn surface_bends_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
     mat.blend == crate::materials::BlendMode::Translucent

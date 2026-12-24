@@ -3,7 +3,7 @@ use super::*;
 mod index;
 pub use index::QueryIndex;
 pub(crate) use index::{FrameQueries, ScanStats};
-pub(super) use index::{FixedCache, FrameTree};
+pub(super) use index::{FixedCache, FrameTree, Numbered};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]

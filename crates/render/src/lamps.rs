@@ -6,11 +6,16 @@ use art::{
     *,
 };
 use serde_json::{Value, json};
+use crate::lighting::clusters::MAX_LAMPS;
 use world::{Entity, Presentation, Project, State, levels::{cells::Cell, stream::{Content, World}}};
 
 mod cells;
 mod film;
+mod rows;
 pub(crate) use film::Cue;
+
+/// Rows left for the lamps that a film adds.
+const FILM: usize = 8;
 
 pub struct Mount {
     pub root: String,
@@ -58,6 +63,8 @@ struct Source {
 }
 pub(crate) struct Lamps {
     sources: Vec<Source>,
+    /// Which of them the light list shows.
+    rows: rows::Rows,
     /// Lamps of a streamed world's live cells, whose rows follow the sources.
     cells: cells::Cells,
     current: Vec<Radiance>,
@@ -88,8 +95,10 @@ impl Lamps {
                 })
             })
             .collect();
+        let rows = rows::Rows::new(&sources, world.is_some());
         Self {
-            cells: cells::Cells::new(slots, sources.len()),
+            cells: cells::Cells::new(slots, rows.count(sources.len())),
+            rows,
             sources,
             current: vec![],
             overridden: false,
@@ -123,9 +132,14 @@ impl Lamps {
     pub(crate) fn reach(&mut self, metres: f32, start: f32, whole: bool) -> bool {
         self.cells.reach(metres, start, whole)
     }
-    /// ID and shadow of the rows behind the sources.
-    pub fn cell_shadows(&self) -> impl Iterator<Item = (&str, world::illumination::Shadow)> {
-        self.cells.shadows()
+    /// How many rows always belong to the same lamp, then ID and shadow of the others.
+    pub fn named(&self) -> (usize, impl Iterator<Item = (&str, world::illumination::Shadow)>) {
+        let shared = self.rows.shared();
+        let chosen = (0..if shared { self.rows.count(0) } else { 0 }).map(|row| {
+            let source = self.rows.source(row).map(|i| &self.sources[i]);
+            source.map_or(("", world::illumination::Shadow::None), |s| (s.id.as_str(), s.light.shadow.unwrap_or_default()))
+        });
+        (if shared { 0 } else { self.sources.len() }, chosen.chain(self.cells.shadows()))
     }
     pub fn sample(
         &mut self,
@@ -166,15 +180,21 @@ impl Lamps {
             };
             self.current.push(lamp);
         }
+        self.rows.choose(&mut self.current, eyes, whole);
         self.cells.sample(state, alpha, eyes, whole, &mut self.current);
         &self.current
     }
     pub fn cells_report(&self) -> Value {
-        self.cells.report()
+        let mut v = self.cells.report();
+        v["sharedWithoutRoom"] = json!(self.rows.waiting());
+        v
     }
     pub fn report(&self) -> Value {
         let mut list = vec![];
-        let shared = self.sources.iter().map(|s| Some((s.id.as_str(), &s.light, Some(s.mount.root.as_str()))));
+        let shared = (0..self.rows.count(self.sources.len())).map(|row| {
+            let s = &self.sources[self.rows.source(row)?];
+            Some((s.id.as_str(), &s.light, Some(s.mount.root.as_str())))
+        });
         let rows = shared.chain(self.cells.listed()).collect::<Vec<_>>();
         for (i, l) in self.current.iter().enumerate() {
             let source = rows.get(i).copied().filter(|_| !self.overridden);

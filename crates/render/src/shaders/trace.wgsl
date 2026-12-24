@@ -17,9 +17,21 @@ fn mesh_radiance(p:vec3f,n:vec3f,albedo:vec3f,emission:f32)->vec3f{
 // probes and the sky. The lobe is one ray spread by roughness. Live frames
 // turn it with the jitter.
 const MESH_SHARE=vec2f(.04,.1);
+// Glass seen head on reflects about as much as MESH_SHARE starts at, and a ray
+// costs the same however little it counts. Glass keeps the probes where a ray
+// would replace less than the first share of them. The ray fades in up to the
+// second, so no ring shows where a curved piece turns away. A lamp is bright
+// enough to be seen at a twentieth, so the fade ends there.
+const GLASS_LEAST=vec2f(.02,.05);
+// Set by the transparent program for glass.
+var<private> on_glass:bool=false;
 fn traced_environment(p:vec3f,gn:vec3f,reflected:vec3f,r:f32,px:vec2f,share:f32)->vec4f{
     if !mesh_enabled(MESH_REFLECTIONS)||r>=f.mesh_reach.z||share<=MESH_SHARE.x{return vec4f(0.);}
-    let weight=(1.-smoothstep(f.mesh_reach.y,f.mesh_reach.z,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);
+    var weight=(1.-smoothstep(f.mesh_reach.y,f.mesh_reach.z,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);
+    if on_glass{
+        weight*=smoothstep(GLASS_LEAST.x,GLASS_LEAST.y,weight);
+        if weight<=0.{return vec4f(0.);}
+    }
     let axis=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(reflected.y)>.9);
     let u=normalize(cross(axis,reflected));let v=cross(reflected,u);
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));

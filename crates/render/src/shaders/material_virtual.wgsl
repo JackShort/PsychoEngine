@@ -129,11 +129,11 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
     }
     let g=f.decal_grid[level];
-    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
-    let first=f.decal.y+(cell>>8u);
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
+    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     var code=0u;
-    for(var k=0u;k<(cell&255u);k++){
+    for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
         let form=decal_row(row+16u);
         if form.w<=0.{continue;}

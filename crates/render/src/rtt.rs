@@ -296,8 +296,10 @@ pub(super) struct RttSlot {
     pub skin: Option<BindGroup>,
     pub scene: Image,
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
-    pub refract: Option<[BindGroup; 2]>,
-    pub custom_refract: BTreeMap<u32, [BindGroup; 2]>,
+    pub refract: Option<BindGroup>,
+    pub custom_refract: BTreeMap<u32, BindGroup>,
+    pub veil: Image,
+    pub veiled: std::cell::Cell<bool>,
     pub custom_gbuf: Option<crate::custom_gbuf::CustomGbufTargets>,
     pub custom_generation: u64,
     pub color: Image,
@@ -482,8 +484,9 @@ impl RttSlot {
             .or(indirect_fallback.as_ref())
             .expect("rtt indirect gbuf or fallback")
             .view;
-        let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy);
-        let dust = Targets::dust_group(d, p, r, &depth, &water);
+        let veil = Targets::veil(d, 1, 1);
+        let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy, &veil);
+        let dust = Targets::dust_group(d, p, r, &depth, &water, &veil);
         let blit_water = group(
             d,
             &p.rtt_blit,
@@ -528,6 +531,8 @@ impl RttSlot {
             scene_levels,
             refract,
             custom_refract,
+            veil,
+            veiled: Default::default(),
             custom_gbuf: None,
             custom_generation,
             color,
@@ -562,6 +567,17 @@ impl RttSlot {
             populated: false,
             early: None,
             stamp,
+        }
+    }
+
+    pub(super) fn ensure_veil(&mut self, d: &Device, p: &Programs, r: &Persistent) {
+        if self.veil.width != self.color.width || self.veil.height != self.color.height {
+            self.veil = Targets::veil(d, self.color.width, self.color.height);
+            let indirect = self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref());
+            let indirect_view = &indirect.expect("rtt indirect gbuf or fallback").view;
+            self.compose_indirect =
+                Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
+            self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         }
     }
 
@@ -626,8 +642,8 @@ impl RttSlot {
             .or(self.indirect_fallback.as_ref())
             .expect("rtt indirect gbuf or fallback")
             .view;
-        self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy);
-        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
+        self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy, &self.veil);
+        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water, &self.veil);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
@@ -906,6 +922,11 @@ impl Renderer {
                     || s.clouds.active() != self.steady.clouds.is_allocated())
             {
                 s.rebind_steady(&self.device, &self.program, &self.steady, stamp.clone());
+            }
+            if self.steady.world.visuals.as_ref().is_some_and(|m| !m.transparent_draws_slice().is_empty())
+                && let Some(s) = slot.as_mut()
+            {
+                s.ensure_veil(&self.device, &self.program, &self.steady);
             }
             if refractive
                 && let Some(s) = slot.as_mut()
@@ -1198,6 +1219,7 @@ impl Renderer {
         {
             self.record_custom_gbuf(e, cg, &slot.depth.view);
         }
+        let mut veil_drawn = false;
         {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("rtt sky and forward"),
@@ -1231,14 +1253,14 @@ impl Renderer {
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);
             if let Some(m) = geo.visuals.as_ref().filter(|_| p.visuals.is_some() && b.visuals.is_some()) {
-                let refract = self.quality.has(quality::REFRACTION) && m.refractive();
-                let split = refract || m.fading();
+                let through = !m.transparent_draws_slice().is_empty();
+                let refract = through && self.quality.has(quality::REFRACTION) && m.refractive();
                 let spread = p
                     .skin
                     .as_ref()
                     .zip(slot.skin.as_ref())
                     .filter(|_| f.shading[1] & 1 != 0);
-                if split || spread.is_some() {
+                if through || spread.is_some() {
                     drop(pass);
                     if let Some((filter, inputs)) = spread {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -1274,24 +1296,35 @@ impl Renderer {
                             }
                         }
                     }
-                    pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                        label: Some("rtt transparent"),
-                        timestamp_writes: None,
-                        color_attachments: &opaque::transparent_attachments(
-                            &slot.color,
-                            &slot.motion,
-                            &slot.signals,
-                        )[..p.signals.formats().len()],
-                        depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                            view: &slot.depth.view,
-                            depth_ops: None,
-                            stencil_ops: None,
-                        }),
-                        ..Default::default()
-                    });
+                    if through {
+                        slot.veiled.set(true);
+                        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                            label: Some("rtt transparent"),
+                            timestamp_writes: None,
+                            color_attachments: &opaque::transparent_attachments(
+                                &slot.color,
+                                &slot.motion,
+                                &slot.veil,
+                            ),
+                            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                                view: &slot.depth.view,
+                                depth_ops: None,
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        self.record_transparent_models(&mut pass, probe_idx, slot.refract.as_ref(), &slot.custom_refract);
+                        veil_drawn = true;
+                    }
                 }
-                self.record_transparent_models(&mut pass, probe_idx, split, slot.refract.as_ref(), &slot.custom_refract);
             }
+        }
+        if !veil_drawn && slot.veiled.replace(false) {
+            e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("rtt clear transparent veil"),
+                color_attachments: &[attach(&slot.veil.view, false)],
+                ..Default::default()
+            });
         }
         if !depth_cut {
             dispatch(

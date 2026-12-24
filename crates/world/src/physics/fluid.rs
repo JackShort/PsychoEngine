@@ -284,12 +284,11 @@ impl Rigid<'_> {
             water.add(&s, 1., -(self.q * vec(self.body.center_of_mass)), gravity, 0.);
         }
         // Waves come and go under a body that lies on something, but one that only
-        // hangs on joints follows them.
-        if !self.sleeping || self.hangs {
-            self.sleeps_on(water.lift);
-        }
+        // hangs on joints follows them. As long as its lift stays the same, the
+        // joints hold it, also against more than its weight.
+        let held = (!self.sleeping || self.hangs) && self.sleeps_on(water.lift);
         if self.sleeping {
-            if water.lift <= 1.00001
+            if (held || water.lift <= 1.00001)
                 && water.flow.length_squared() < 0.0001
                 && water.moment.length_squared() < 0.0001
             {

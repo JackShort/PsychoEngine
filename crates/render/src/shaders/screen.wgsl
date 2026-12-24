@@ -33,6 +33,9 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(52) var ssgi_gbuf:texture_2d<u32>;
 @group(1) @binding(0) var indirect_gbuf:texture_2d<u32>;
 @group(1) @binding(1) var ssgi_map:texture_2d<f32>;
+// What the transparent pass drew over the opaque scene: its mean distance
+// times the share of the pixel it hides, and that share.
+@group(1) @binding(2) var veil_map:texture_2d<f32>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
@@ -541,7 +544,9 @@ fn sample_ssgi_bilateral(uv:vec2f,d:f32)->vec4f{
 // forward env_spec and adding spec_weight * hit_rgb so diffuse is never
 // darkened and traced reflections are never double-added), horizon AO +
 // sun contact shadow, and energy-preserving near-field SSGI blend.
-fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32)->vec3f{
+// `seen` is the share of the pixel that no transparent surface hides. All
+// three belong to the opaque surface and stop at what is in front of it.
+fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32,seen:f32)->vec3f{
    var c=c_in;
    let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
    var spec_delta=vec3f(0.);
@@ -558,7 +563,7 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
                   let ssr_spec=ind.spec_weight*hit.rgb;
                   let swap=hit.a*smoothstep(.16,.30,data.w)*dist_fade;
                   spec_delta=(ssr_spec-ind.env_spec)*swap;
-                  c=max(vec3f(0.),c+spec_delta);
+                  c=max(vec3f(0.),c+spec_delta*seen);
                }
             }else{
                let nv=sat(dot(-ray,n));
@@ -566,7 +571,7 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
                var fallback=c;
                if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
                let refl_rgb=mix(fallback,hit.rgb,hit.a);
-               let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
+               let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a)*seen;
                c=mix(c,refl_rgb,strength);
             }
          }
@@ -575,18 +580,20 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
    var share=opaque_a;
    if ind.valid{
       let spec_now=max(vec3f(0.),ind.env_spec+spec_delta);
-      share=sat((luma(ind.gi_fwd)+luma(spec_now))/max(1e-6,luma(c)));
+      share=sat((luma(ind.gi_fwd)+luma(spec_now))*seen/max(1e-6,luma(c)));
    }
    var terms=vec2f(1.,1.);
    if d<occ_limit{
       terms=contact_terms(uv,p,d,z,px_pos);
-      c=occlude(c,share,terms);
+      // The light of the surfaces in front keeps clear of the sun's contact
+      // shadow behind them.
+      c=occlude(c,share,vec2f(terms.x,mix(1.,terms.y,seen)));
    }
    if f.settings.x==0u&&ind.valid&&ind.gi_ok&&d<42.{
       let ssgi=sample_ssgi_bilateral(uv,d);
       let cov=sat(ssgi.a);
       if cov>1e-3{
-         let ssgi_fade=(1.-smoothstep(28.,42.,d))*.82;
+         let ssgi_fade=(1.-smoothstep(28.,42.,d))*.82*seen;
          let gi_delta=ssgi_fade*(ind.diffuse_tint*ssgi.rgb-ind.gi_fwd*terms.x*cov);
          c=max(vec3f(0.),c+gi_delta);
       }
@@ -683,25 +690,32 @@ fn compose_legacy_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:v
    }
    return c;
 }
-fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f)->vec4f{
+fn air_before(c:vec3f,uv:vec2f,ray:vec3f,d:f32,px_pos:vec2f)->vec3f{
+   if f.air_counts.w!=0u{return resolve_medium(c,uv,d);}
+   if f.air_counts.x>0u{return integrate_air(c,ray,d,px_pos);}
+   return c;
+}
+// Clouds and air lie in front of the opaque scene at distance `d`. The share
+// `veil.y` of the pixel shows transparent surfaces at `veil.x/veil.y` metres
+// instead, which have less air in front of them and no clouds.
+fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f,veil:vec2f)->vec4f{
    var c=c_in;
+   let hidden=sat(veil.y);
    // The flash behind the clouds belongs to the sky. Lit surfaces and
    // participating media already receive the storm in their own passes.
    // Compose it before extinction so walls and clouds can occlude it.
    if f.storm.y>0. && !solid {
-      c+=vec3f(.41,.69,1.31)*f.storm.y;
+      c+=vec3f(.41,.69,1.31)*f.storm.y*(1.-hidden);
    }
    if f.cloud_ctrl.x!=0u{
       let cl=sample_clouds_bilateral(uv,solid,d);
-      c=c*cl.a+cl.rgb;
+      c=c*mix(cl.a,1.,hidden)+cl.rgb*(1.-hidden);
    }
    let shaft_mu=dot(ray,f.sun.xyz);
    if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
-   if f.air_counts.w!=0u{
-      c=resolve_medium(c,uv,d);
-   }else if f.air_counts.x>0u{
-      c=integrate_air(c,ray,d,px_pos);
-   }
+   let lit=c;
+   c=air_before(lit,uv,ray,d,px_pos);
+   if hidden>.002{c=mix(c,air_before(lit,uv,ray,min(d,veil.x/veil.y),px_pos),hidden);}
    return vec4f(max(vec3f(0.),c),d);
 }
 // Standalone @group(0)-only compose entry point (no indirect G-buffer / SSGI).
@@ -720,11 +734,11 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
    if solid{
       c=compose_legacy_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
    }
-   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy);
+   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy,vec2f(0.));
 }
 // Main renderer compose entry point: binds @group(0) (identical to `compose`)
-// plus @group(1) (`indirect_gbuf` + `ssgi_map`) for clean separated specular
-// SSR replacement and energy-preserving short-range SSGI.
+// plus @group(1): `indirect_gbuf` and `ssgi_map` for clean separated specular
+// SSR replacement and energy-preserving short-range SSGI, and `veil_map`.
 @fragment fn compose_lit(v:Quad)->@location(0) vec4f{
    let uv=v.uv;
    let ipx=vec2i(v.pos.xy);
@@ -738,11 +752,12 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
    // lies behind the glass, which can dip below zero behind stacked panes.
    var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
+   let veil=textureLoad(veil_map,ipx,0).xy;
    let solid=z>0.;
    if solid{
-      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
+      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,1.-sat(veil.y));
    }
-   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy);
+   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy,veil);
 }
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);
