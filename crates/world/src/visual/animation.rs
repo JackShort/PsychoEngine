@@ -1280,7 +1280,26 @@ impl Timelines {
     pub fn new(p: &Project) -> Self {
         let mut result = Self::default();
         result.compile_graphs(p);
-        for e in &p.scene.entities {
+        result.bind(p, &p.scene.entities);
+        result
+    }
+    /// The same animations for another scene of `source`, as if made anew for it. What was read of a
+    /// model stays, also while nothing shows it.
+    pub(crate) fn follow(&mut self, source: &Project, entities: &[crate::Entity]) {
+        if self.invalid.is_some() {
+            *self = Self::default();
+            self.compile_graphs(source);
+        }
+        self.actors.clear();
+        self.bind(source, entities);
+    }
+    /// What depends on the scene, for a comparison.
+    #[cfg(test)]
+    pub(crate) fn bound(&self) -> String {
+        format!("{:?} {:?} {:?}", self.actors, self.graphs, self.invalid)
+    }
+    fn bind(&mut self, p: &Project, entities: &[crate::Entity]) {
+        for e in entities {
             let Some(v) = &e.components.visual else {
                 continue;
             };
@@ -1288,12 +1307,11 @@ impl Timelines {
             let Some(value) = p.assets.get(id).and_then(|a| a.settings.get("motion")) else {
                 continue;
             };
-            if !result.clips.contains_key(id) {
+            if !self.clips.contains_key(id) {
                 match serde_json::from_value::<Motion>(value.clone()) {
                     Ok(mut tracks) if validate_motion(&tracks).is_ok() => {
                         if let Ok(index) = MotionIndex::new(&tracks) {
-                            result
-                                .indexes
+                            self.indexes
                                 .insert(id.clone(), std::sync::Arc::new(index));
                             // The runtime clock only needs duration, markers
                             // and root displacement. Keep the indexed poses
@@ -1302,15 +1320,15 @@ impl Timelines {
                                 clip.locomotion = None;
                             }
                         }
-                        result.clips.insert(id.clone(), tracks);
+                        self.clips.insert(id.clone(), tracks);
                     }
                     _ => {
-                        result.invalid = Some(format!("invalid motion metadata on {id}"));
+                        self.invalid = Some(format!("invalid motion metadata on {id}"));
                         break;
                     }
                 }
             }
-            result.actors.insert(
+            self.actors.insert(
                 e.id.clone(),
                 Binding {
                     asset: id.clone(),
@@ -1322,7 +1340,6 @@ impl Timelines {
                 },
             );
         }
-        result
     }
     pub fn has_actor(&self, id: &str) -> bool {
         self.actors.contains_key(id)

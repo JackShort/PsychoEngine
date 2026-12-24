@@ -45,26 +45,13 @@ fn ground(w: &Arc<World>, origin: Cell, span: u32) -> Result<crate::Terrain> {
     Ok(ground)
 }
 
-/// True when any cell-owned entity requires full `Stage::from_project` / `Navigation::cook`
-/// subsystem reconstruction (legacy colliders, NPCs, ragdolls, extensions, or animated clips).
-fn needs_full_stage(p: &Project, entities: &[crate::Entity], shared_count: usize) -> bool {
-    let play = p.game.play.as_ref();
-    if play.is_some_and(|v| v.npc.is_some() || !v.physics.ragdolls.is_empty()) {
-        return true;
-    }
-    let has_anim = play.is_some_and(|v| !v.animation.is_empty());
-    entities[shared_count..].iter().any(|e| {
-        let c = &e.components;
-        c.collider.is_some()
-            || !c.plugin_data.is_empty()
-            || c.ragdoll.is_some()
-            || c.policy.is_some()
-            || c.spot.is_some()
-            || (has_anim && c.visual.as_ref().is_some_and(|v| v.clip.is_some() || v.kind == "model"))
-    })
+/// Whether something asks for the flat discs and clearance: a world without a walk mesh, or a
+/// script, whose own queries read them next to one.
+fn scripted(p: &Project) -> bool {
+    p.game.play.as_ref().is_none_or(|v| v.navigation.is_none() || v.sdk.is_some())
 }
 
-fn collect_entities(w: &World, live: &Live) -> Result<(Vec<crate::Entity>, usize)> {
+fn collect_entities(w: &World, live: &Live) -> Result<Vec<crate::Entity>> {
     let p = &w.project;
     let size = w.size();
     let cells = live.cells();
@@ -84,7 +71,6 @@ fn collect_entities(w: &World, live: &Live) -> Result<(Vec<crate::Entity>, usize
     if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
         entities[..=index].rotate_right(1)
     }
-    let shared_count = entities.len();
     for &c in &cells {
         let content = w.content(c)?;
         entities.extend(content.placed(live.origin, size, &skip));
@@ -105,24 +91,21 @@ fn collect_entities(w: &World, live: &Live) -> Result<(Vec<crate::Entity>, usize
             entities.push(e)
         }
     }
-    Ok((entities, shared_count))
+    Ok(entities)
 }
 
-fn make_project(
+/// The game and the scene of a region. The assets, materials and scripts that they name are only in
+/// the project of the world, because copying those takes much longer than all the rest.
+fn frame(
     w: &World,
     entities: Vec<crate::Entity>,
     terrain: crate::Terrain,
-    initial: Option<&str>,
 ) -> Result<(Project, Option<crate::navigation::walk::Config>)> {
     let p = &w.project;
     let mut game = p.game.clone();
     let play = game.play.as_mut().ok_or("levels require game.play")?;
     play.levels = None;
     let navigation = play.navigation.take();
-    if let Some(name) = initial {
-        let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
-        play.state = layout::opening_state_for_budgets(play, &d, &p.budgets())?;
-    }
     let shared_ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
     play.physics
         .joints
@@ -141,41 +124,6 @@ fn make_project(
             recipes: Map::new(),
             places: Default::default(),
         },
-        documents: p.documents.clone(),
-        assets: p.assets.clone(),
-        material_functions: p.material_functions.clone(),
-        materials: p.materials.clone(),
-        material_instances: p.material_instances.clone(),
-        kits: p.kits.clone(),
-        scripts: p.scripts.clone(),
-        routes: Map::new(),
-        ui: Value::Null,
-    };
-    Ok((project, navigation))
-}
-
-fn clearance_only(p: &Project, terrain: &crate::Terrain) -> Option<Arc<crate::navigation::Clearance>> {
-    // Only bake 2D Clearance when legacy 2D path/sight queries can read it
-    // (SDK legacy path queries, or projects without 3D walk nav).
-    let play = p.game.play.as_ref();
-    if play.is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
-        return None;
-    }
-    let mut game = p.game.clone();
-    game.play = None;
-    game.terrain = Some(terrain.clone());
-    let dummy = Project {
-        game,
-        scene: crate::Scene {
-            schema: p.scene.schema,
-            scene: p.game.scene.clone(),
-            entities: vec![],
-            instances: Map::new(),
-            prefabs: Map::new(),
-            prefab_trees: Map::new(),
-            recipes: Map::new(),
-            places: Default::default(),
-        },
         documents: Map::new(),
         assets: Map::new(),
         material_functions: Map::new(),
@@ -186,30 +134,49 @@ fn clearance_only(p: &Project, terrain: &crate::Terrain) -> Option<Arc<crate::na
         routes: Map::new(),
         ui: Value::Null,
     };
-    Navigation::cook(&dummy).ground
+    Ok((project, navigation))
+}
+
+/// A region as a project of its own.
+fn make_project(
+    w: &World,
+    entities: Vec<crate::Entity>,
+    terrain: crate::Terrain,
+    initial: Option<&str>,
+) -> Result<(Project, Option<crate::navigation::walk::Config>)> {
+    let p = &w.project;
+    let (mut project, navigation) = frame(w, entities, terrain)?;
+    if let Some(name) = initial {
+        let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
+        let play = project.game.play.as_mut().ok_or("levels require game.play")?;
+        play.state = layout::opening_state_for_budgets(play, &d, &p.budgets())?;
+    }
+    project.documents = p.documents.clone();
+    project.assets = p.assets.clone();
+    project.material_functions = p.material_functions.clone();
+    project.materials = p.materials.clone();
+    project.material_instances = p.material_instances.clone();
+    project.kits = p.kits.clone();
+    project.scripts = p.scripts.clone();
+    Ok((project, navigation))
 }
 
 impl Region {
-    /// Projected project and stage for a stream record. `initial` names the
-    /// level whose opening state a new runtime starts with.
-    /// When `initial` is `None` and a prior region is cached on `w`, updates
-    /// stage, terrain, and joined navigation incrementally while producing
-    /// bit-identical simulation state to `build_fresh`.
-    pub fn build(w: &Arc<World>, live: &Live, initial: Option<&str>) -> Result<(Project, Navigation)> {
-        if initial.is_none()
-            && let Some(built) = Self::build_incremental(w, live)?
-        {
-            return Ok(built);
+    /// What a runtime reads of the region of a stream record. It takes over all that the last
+    /// region of this world has in common with this one, and equals that of `build_fresh`.
+    pub fn navigation(w: &Arc<World>, live: &Live) -> Result<Navigation> {
+        match Self::follow(w, live)? {
+            Some(nav) => Ok(nav),
+            None => Ok(Self::build_fresh(w, live, None)?.1),
         }
-        Self::build_fresh(w, live, initial)
     }
 
-    /// Full from-scratch build of the projected region, used on initial open,
-    /// cold cache misses, and parity tests.
+    /// Projected project and stage for a stream record, all from the catalogue. `initial` names
+    /// the level whose opening state a new runtime starts with.
     pub fn build_fresh(w: &Arc<World>, live: &Live, initial: Option<&str>) -> Result<(Project, Navigation)> {
         let started = now_ms();
         let cells = live.cells();
-        let (entities, shared_count) = collect_entities(w, live)?;
+        let entities = collect_entities(w, live)?;
         let members = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
@@ -219,18 +186,11 @@ impl Region {
             ));
         }
         let terrain = ground(w, live.origin, span)?;
-        let cell_extras = needs_full_stage(&w.project, &entities, shared_count);
         let (project, navigation) = make_project(w, entities, terrain, initial)?;
-        let mut nav = if !cell_extras && w.project.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
-            // Skip unused 2D Clearance::bake in 3D play.navigation streamed worlds.
-            Navigation {
-                stage: Some(Arc::new(crate::Stage::from_project(&project))),
-                ground: None,
-                solids: vec![],
-                sensors: vec![],
-            }
-        } else {
+        let mut nav = if scripted(&w.project) {
             Navigation::cook(&project)
+        } else {
+            Navigation { stage: Some(Arc::new(crate::Stage::from_project(&project))), ..Default::default() }
         };
         let walk = match &navigation {
             Some(config) => content::assemble_with_terrain(w, live, config, Some(project.game.terrain()))?,
@@ -251,17 +211,12 @@ impl Region {
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
         stage.level = Some(region.context(members)?);
-        if !cell_extras {
-            *w.region_cache.lock().unwrap() = Some(CachedRegion {
-                origin: live.origin,
-                span,
-                nav: nav.clone(),
-            });
-        }
+        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone() });
         Ok((project, nav))
     }
 
-    fn build_incremental(w: &Arc<World>, live: &Live) -> Result<Option<(Project, Navigation)>> {
+    /// The last region of this world with what has changed since. `None` without one.
+    fn follow(w: &Arc<World>, live: &Live) -> Result<Option<Navigation>> {
         let prev = {
             let guard = w.region_cache.lock().unwrap();
             let Some(cached) = guard.as_ref() else {
@@ -271,10 +226,7 @@ impl Region {
         };
         let started = now_ms();
         let cells = live.cells();
-        let (entities, shared_count) = collect_entities(w, live)?;
-        if needs_full_stage(&w.project, &entities, shared_count) {
-            return Ok(None);
-        }
+        let entities = collect_entities(w, live)?;
         let members = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
@@ -293,11 +245,6 @@ impl Region {
                 .clone()
         } else {
             ground(w, live.origin, span)?
-        };
-        let ground = if same_patch {
-            nav.ground.clone()
-        } else {
-            clearance_only(&w.project, &terrain)
         };
         let play_nav = w
             .project
@@ -319,14 +266,14 @@ impl Region {
             }
             (None, _) => None,
         };
-        nav.ground = ground;
+        let (frame, _) = frame(w, entities, terrain)?;
         let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;
         let stage = Arc::make_mut(stage);
-        stage.update_stream(&w.project, &entities, terrain.clone(), Ok(walk));
+        stage.follow_stream(&w.project, &frame, Ok(walk));
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
-            "entities": entities.len(),
+            "entities": members,
             "actors": stage.actors.len(),
             "span": span,
             "groundSamples": (span * n + 3).pow(2),
@@ -335,13 +282,16 @@ impl Region {
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
         stage.level = Some(region.context(members)?);
+        if scripted(&w.project) {
+            let plugins = stage.native_plugins.clone();
+            nav.follow_scene(&frame, &plugins, !same_patch);
+        }
         *w.region_cache.lock().unwrap() = Some(CachedRegion {
             origin: live.origin,
             span,
             nav: nav.clone(),
         });
-        let (project, _) = make_project(w, entities, terrain, None)?;
-        Ok(Some((project, nav)))
+        Ok(Some(nav))
     }
 
     fn context(self: &Arc<Self>, members: usize) -> Result<Context> {
@@ -400,7 +350,7 @@ pub(crate) fn open_in(world: &Arc<World>, at: &str) -> Result<(Project, Navigati
     let live = Live::open(world, origin, &[Address::new(origin, focus, size)?]);
     // The named cell's own opening state, as in a world without streaming. An
     // implicit cell has none and opens with the project's.
-    let (project, nav) = Region::build(world, &live, Some(&world.name(origin)))?;
+    let (project, nav) = Region::build_fresh(world, &live, Some(&world.name(origin)))?;
     Ok((project, nav, live))
 }
 

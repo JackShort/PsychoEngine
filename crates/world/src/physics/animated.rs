@@ -30,6 +30,8 @@ impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Model")
             .field("rigNodes", &self.asset.rig.nodes.len())
+            .field("anchor", &self.anchor)
+            .field("fit", &self.fit)
             .field("nodes", &self.nodes)
             .finish()
     }
@@ -40,9 +42,9 @@ pub(crate) type Models = BTreeMap<String, Arc<Model>>;
 /// Models that were read once for all their placements.
 pub(crate) type Bound = BTreeMap<String, Arc<BoundAsset>>;
 
-/// Models for the linked ragdoll actors that have a pose binding. `bound`
-/// keeps what was read for [`Catalog::prepare`].
-pub(crate) fn prepare(p: &Project, bound: &mut Bound) -> Result<Models> {
+/// Models for the linked ragdoll actors that have a pose binding. The assets come from
+/// `source`. `bound` keeps what was read for [`Catalog::prepare`].
+pub(crate) fn prepare(source: &Project, p: &Project, bound: &mut Bound) -> Result<Models> {
     let mut models = Models::new();
     let Some(play) = p.game.play.as_ref() else {
         return Ok(models);
@@ -59,7 +61,7 @@ pub(crate) fn prepare(p: &Project, bound: &mut Bound) -> Result<Models> {
         let Some(id) = visual.asset.as_deref() else {
             continue;
         };
-        let loaded = load_bound_asset(p, id, bound, &mut total);
+        let loaded = load_bound_asset(source, id, bound, &mut total);
         let Some(asset) = loaded.map_err(|e| fail(format!("model {id}: {e}")))? else {
             continue;
         };
@@ -180,7 +182,21 @@ struct ActorModel {
     part_visible: bool,
 }
 
-#[derive(Clone)]
+impl std::fmt::Debug for ActorModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActorModel")
+            .field("rigNodes", &self.asset.rig.nodes.len())
+            .field("anchor", &self.anchor)
+            .field("fit", &self.fit)
+            .field("clip", &self.clip)
+            .field("looping", &self.looping)
+            .field("speed", &self.speed)
+            .field("partVisible", &self.part_visible)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
 enum HitRegionSource {
     /// Bound skeletal rig: each entry in `nodes` matches `Link::regions` in order.
     Rig {
@@ -210,10 +226,10 @@ pub(crate) struct Catalog {
 
 impl std::fmt::Debug for Catalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Without the assets: a streamed world also keeps those that it doesn't show at the moment.
         f.debug_struct("AnimatedCatalog")
-            .field("assets", &self.assets.len())
-            .field("actors", &self.actors.len())
-            .field("hitRegions", &self.hit_regions.len())
+            .field("actors", &self.actors)
+            .field("hitRegions", &self.hit_regions)
             .finish()
     }
 }
@@ -347,28 +363,16 @@ fn load_bound_asset(
 }
 
 impl Catalog {
-    /// Prepare bound animated actors and hit-region bindings for a project stage.
-    pub(crate) fn prepare(p: &Project, bound: Bound) -> Result<Self> {
-        Self::prepare_with_cache(p, &p.scene.entities, p.game.terrain(), bound)
+    /// The models that were read so far.
+    pub(crate) fn assets(&self) -> Bound {
+        self.assets.clone()
     }
 
-    /// Refresh actor and hit-region bindings after a streamed region shift,
-    /// reusing already-decoded model rigs from the previous stage.
-    pub(crate) fn refresh_stream(
-        &self,
-        source: &Project,
-        entities: &[Entity],
-        terrain: &Terrain,
-    ) -> Result<Self> {
-        Self::prepare_with_cache(source, entities, terrain, self.assets.clone())
-    }
-
-    fn prepare_with_cache(
-        project: &Project,
-        entities: &[Entity],
-        terrain: &Terrain,
-        mut assets: Bound,
-    ) -> Result<Self> {
+    /// Prepare bound animated actors and hit-region bindings for the scene of `p`, with the
+    /// assets of `project` that aren't in `assets` yet.
+    pub(crate) fn prepare(project: &Project, p: &Project, mut assets: Bound) -> Result<Self> {
+        let entities = &p.scene.entities;
+        let terrain = p.game.terrain();
         let by_id: BTreeMap<&str, &Entity> =
             entities.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut actors = BTreeMap::new();

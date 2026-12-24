@@ -652,9 +652,9 @@ fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() 
     let added = alt.cells.pop().unwrap().cell;
     let spans = |c| w.tile(c).unwrap().unwrap().spans();
     let all: usize = cur.cells().into_iter().map(spans).sum();
-    let unpacked = |build: &dyn Fn() -> (Project, Navigation)| {
+    let unpacked = |build: &dyn Fn() -> Navigation| {
         let before = UNPACKED.get();
-        let (_, nav) = build();
+        let nav = build();
         (
             UNPACKED.get() - before,
             nav.stage
@@ -671,11 +671,11 @@ fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() 
     };
     Region::build_fresh(&w, &alt, None).unwrap();
     assert_eq!(
-        unpacked(&|| Region::build(&w, &cur, None).unwrap()),
+        unpacked(&|| Region::navigation(&w, &cur).unwrap()),
         (spans(added), json!(true))
     );
     assert_eq!(
-        unpacked(&|| Region::build_fresh(&w, &cur, None).unwrap()),
+        unpacked(&|| Region::build_fresh(&w, &cur, None).unwrap().1),
         (all, json!(false))
     );
     assert!(

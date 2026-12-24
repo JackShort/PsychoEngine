@@ -542,54 +542,43 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
         let mut bound=Default::default();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,bound)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,bound)}
     }
-    /// Incrementally update a streamed region's stage from the prior cached stage,
-    /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
-    /// budgets, ragdolls) while refreshing actor/hierarchy/SDK/emitter/terrain/walk state.
-    pub(crate) fn update_stream(
+    /// The stage of a streamed world after its live cells changed. `frame` has the game and the
+    /// scene of now, `source` the assets that both name. All that doesn't depend on the scene or
+    /// was read of an asset stays, and the rest equals that of `from_project`.
+    pub(crate) fn follow_stream(
         &mut self,
         source: &Project,
-        entities: &[Entity],
-        terrain: Terrain,
+        frame: &Project,
         walk: Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
     ) {
-        let sg = source.uses_scene_graph();
+        let entities = &frame.scene.entities;
+        let terrain = frame.game.terrain();
+        let sg = frame.uses_scene_graph();
         let actor_ids = scene_graph_actor_ids_for(sg, entities);
-        let mut actor_tags = BTreeMap::new();
-        let mut actors = BTreeMap::new();
-        for e in entities {
-            if !actor_ids.contains(&e.id) {
-                continue;
-            }
-            let driver = e.components.driver.clone().unwrap_or_default();
-            actor_tags.insert(e.id.clone(), e.tags.clone());
-            actors.insert(e.id.clone(), driver);
-        }
-        let hierarchy = SceneHierarchy::from_entities(sg, entities, &actor_ids);
-        let emitters = EmitterSpec::from_entities(&terrain, entities, &actor_ids);
-        let plan = source.game.play.as_ref().and_then(|p| p.sdk.as_ref()).map(|cfg| {
+        let actors = || entities.iter().filter(|e| actor_ids.contains(&e.id));
+        self.actors = actors().map(|e| (e.id.clone(), e.components.driver.clone().unwrap_or_default())).collect();
+        self.actor_tags = actors().map(|e| (e.id.clone(), e.tags.clone())).collect();
+        self.hierarchy = SceneHierarchy::from_entities(sg, entities, &actor_ids);
+        self.emitters = EmitterSpec::from_entities(terrain, entities, &actor_ids);
+        self.plan = frame.game.play.as_ref().and_then(|p| p.sdk.as_ref()).map(|cfg| {
             crate::sdk::Plan::from_stream_entities(
                 &self.world_id,
-                &source.game.rules,
+                &frame.game.rules,
                 cfg.clone(),
                 entities,
-                &terrain,
-                &hierarchy,
+                terrain,
+                &self.hierarchy,
             )
         });
-        let animated_models = match &self.animated_models {
-            Ok(prev) => prev.refresh_stream(source, entities, &terrain),
-            Err(_) => crate::physics::animated::Catalog::default().refresh_stream(source, entities, &terrain),
-        };
-        self.actors = actors;
-        self.actor_tags = actor_tags;
-        self.hierarchy = hierarchy;
-        self.emitters = emitters;
-        self.plan = plan;
-        self.terrain = terrain;
+        self.npc = crate::npc::Plan::from_project(frame);
+        self.timelines.follow(source, entities);
+        let mut bound = self.animated_models.as_ref().map(|c| c.assets()).unwrap_or_default();
+        self.ragdoll_models = crate::physics::animated::prepare(source, frame, &mut bound);
+        self.animated_models = crate::physics::animated::Catalog::prepare(source, frame, bound);
+        self.terrain = terrain.clone();
         self.walk = walk;
-        self.animated_models = animated_models;
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]

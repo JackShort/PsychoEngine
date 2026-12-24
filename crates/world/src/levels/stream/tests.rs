@@ -49,6 +49,28 @@ fn live(r: &Run) -> &Live {
 }
 const IDLE: &str = "return {step(f){return {}}}";
 
+/// Every region that a run takes over from the one before equals one built from the catalogue.
+fn follows_like_a_fresh_build(r: &Run) {
+    let w = r.stream_world().unwrap();
+    let followed = w.region_cache.lock().unwrap().take().unwrap();
+    let (_, fresh) = Region::build_fresh(&w, live(r), None).unwrap();
+    let shown = |nav: &crate::Navigation| {
+        let mut stage = crate::Stage::clone(nav.stage.as_deref().unwrap());
+        let bound = std::mem::take(&mut stage.timelines).bound();
+        let level = stage.level.take().unwrap();
+        let clearance = nav.ground.as_ref().map(|g| [[0, 0], [900, -400], [-700, 650]].map(|[x, z]| g.distance(crate::Pos(x, z))));
+        [format!("{stage:#?}"), bound, format!("{:?} {:?} {clearance:?}", nav.solids, nav.sensors),
+            format!("{} {:?}", level.members, level.references)]
+    };
+    for (a, b) in shown(&followed.nav).iter().zip(shown(&fresh)) {
+        for (a, b) in a.lines().zip(b.lines()) {
+            assert_eq!(a, b, "tick {}", r.state.tick);
+        }
+        assert_eq!(a.len(), b.len());
+    }
+    *w.region_cache.lock().unwrap() = Some(followed);
+}
+
 #[test]
 fn live_set_rule_loads_near_cells_and_keeps_them_with_hysteresis() {
     let p = world(IDLE, [0, 0, 0], 20, 32, [0.; 3]);
@@ -479,6 +501,32 @@ fn extent_volume_saturates_instead_of_overflowing_or_wrapping() {
     assert_eq!(inverted.volume(), 0);
 }
 
+/// A model with a pose binding of two bones and the clip `nod`.
+fn nodding_model() -> crate::Asset {
+    use crate::visual::evaluator::{Channel, Clip, Curve, Key, Node, Path, Rig};
+    let node = |name: &str, parent| Node { name: name.into(), parent, rest: Default::default(), matrix: None };
+    let channel = Channel { node: 1, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2 };
+    let rig = Rig {
+        nodes: vec![node("Hips", None), node("Head", Some(0))],
+        clips: vec![Clip { name: "nod".into(), length: 1., channels: vec![channel] }],
+        ..Default::default()
+    };
+    let keys = [Key { time: 0., value: [0., 0.6, 0., 0.] }, Key { time: 1., value: [0., 0.5, 0.1, 0.] }];
+    let mut asset = crate::Asset {
+        format: "model".into(),
+        digest: crate::digest(b"guard"),
+        license: "CC0".into(),
+        author: "test".into(),
+        distribute: true,
+        bytes: 0,
+        source: "test".into(),
+        settings: json!({"motion": {"nod": {"seconds": 1.0}}}),
+    };
+    let binding = crate::visual::bones::asset::encode(&asset, &crate::digest(b"mesh"), &rig, &keys[..], None).unwrap();
+    asset.settings[crate::visual::bones::asset::FIELD] = binding;
+    asset
+}
+
 #[test]
 fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_and_seek() {
     let sdk_config = json!({
@@ -634,20 +682,33 @@ fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_a
             "Driver": {"components": {"counter": {}}, "bindings": {"beacon": {"module": "beaconMod"}}},
             "Visual": {"kind": "box", "size": [1, 1, 1], "color": "#FFAA00"}
         }},
+        {"id": "guard", "name": "Guard", "components": {
+            "Transform": {"translation": [18, 0, -3]},
+            "Driver": {},
+            "Collider": {"radius": 0.4},
+            "Visual": {"kind": "model", "asset": "guard_rig", "size": [1, 1.8, 1], "clip": "nod", "looping": true}
+        }},
+        {"id": "sentry", "name": "Sentry", "components": {
+            "Transform": {"translation": [35, 0, 4]},
+            "Driver": {},
+            "Visual": {"kind": "model", "asset": "guard_rig", "size": [1, 1.8, 1]}
+        }},
         {"id": "beacon--orb", "name": "BeaconOrb", "parent": "beacon", "components": {
             "Transform": {"translation": [0, 1.5, 0]},
             "Driver": {"components": {"counter": {}}, "bindings": {"orb": {"module": "orbMod"}}},
             "Visual": {"kind": "sphere", "size": [0.4, 0.4, 0.4], "color": "#00FFAA"}
         }}
     ]);
-    let p: Project = serde_json::from_value(json!({
+    let mut p: Project = serde_json::from_value(json!({
         "game": {
             "schema": 1, "id": "sdk_stream", "name": "SdkStream", "scene": "sdk_stream",
             "seed": 1, "tickLimit": 2000, "rules": "main",
             "terrain": {"form": "flat", "water": "dry"}, "environment": {},
             "play": {
                 "state": {},
-                "physics": {"gravity": [0, 0, 0]},
+                "physics": {"gravity": [0, 0, 0], "hitRegions": [{"actor": "guard", "layer": 4, "regions": [
+                    {"name": "head", "bone": "Head", "shape": {"type": "sphere", "radius": 0.14}}
+                ]}]},
                 "sdk": sdk_config,
                 "levels": {
                     "version": 1, "initial": "start",
@@ -671,6 +732,7 @@ fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_a
             "orbMod": orb_mod
         }
     })).unwrap();
+    p.assets.insert("guard_rig".into(), nodding_model());
     p.validate().unwrap();
 
     let mut r = run(&p);
@@ -730,7 +792,19 @@ fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_a
     let end = r.state.digest();
     let rec = r.recording();
     r.seek(90).unwrap();
-    r.advance(285).unwrap();
+    // On the way again, each region is taken over from the last one, also when the guard with its
+    // model, clip, hit region and collider comes or goes and when the origin moves.
+    let (mut key, mut guards) = (live(&r).key(), Set::new());
+    for _ in 0..285 {
+        r.step().unwrap();
+        if live(&r).key() != key {
+            key = live(&r).key();
+            assert_eq!(r.stream_region().unwrap().stats["incremental"], true);
+            follows_like_a_fresh_build(&r);
+            guards.insert(["guard", "sentry"].map(|id| r.state.play.as_ref().unwrap().poses.contains_key(id)));
+        }
+    }
+    assert!(guards.len() >= 3, "{guards:?}");
     assert_eq!(r.state.digest(), end, "SDK streamed world must match bit-identically after seek");
 
     let mut fresh = run(&p);

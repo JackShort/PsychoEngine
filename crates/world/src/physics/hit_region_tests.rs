@@ -886,7 +886,7 @@ fn replace_body_false_returns_both_body_and_hit_regions_and_update_stream_refres
 
     // Stage::update_stream preserves/refreshes animated models cleanly across streamed region swaps.
     let mut streamed = stage.clone();
-    streamed.update_stream(&project, &project.scene.entities, project.game.terrain().clone(), Ok(None));
+    streamed.follow_stream(&project, &project, Ok(None));
     let head = play
         .query_physics(&streamed, 0, &ray_hr([0., 1.78, 3.], [0., 0., -1.], true))
         .unwrap();

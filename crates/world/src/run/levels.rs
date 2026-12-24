@@ -26,7 +26,7 @@ pub(super) fn matching_navigation(
         if region.key == live.key() {
             return Ok(None);
         }
-        let mut nav = levels::stream::Region::build(&region.world, live, None)?.1;
+        let mut nav = levels::stream::Region::navigation(&region.world, live)?;
         let shift = region.world.cell(&active.id).map(|opened| {
             levels::stream::offset(opened, live.origin, region.world.size()).map(|v| v as f32)
         });

@@ -56,11 +56,20 @@ impl Navigation {
         Self::cook_with_plugins(p,std::sync::Arc::new(crate::plugin::global_sim_registry()))
     }
     pub fn cook_with_plugins(p:&Project,plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
-        let water=(!p.game.plugin_configs.is_empty()).then(||plugins.build_static_water_field(p,None)).flatten();
-        let ground=Clearance::bake(&p.game,water.as_deref()).map(std::sync::Arc::new);
+        let ground=Self::clearance(p,&plugins);
         let stage=p.game.play.as_ref().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
         let mut nav=Self{ground,stage,..Default::default()};
         nav.add_discs(p.scene.entities.iter().map(|e|(e,p.position(e))));nav
+    }
+    fn clearance(p:&Project,plugins:&crate::plugin::PluginRegistry)->Option<std::sync::Arc<Clearance>>{
+        let water=(!p.game.plugin_configs.is_empty()).then(||plugins.build_static_water_field(p,None)).flatten();
+        Clearance::bake(&p.game,water.as_deref()).map(std::sync::Arc::new)
+    }
+    /// The discs of another scene, and its clearance if the ground is another one too.
+    pub(crate) fn follow_scene(&mut self,p:&Project,plugins:&crate::plugin::PluginRegistry,moved:bool){
+        if moved{self.ground=Self::clearance(p,plugins)}
+        self.solids.clear();self.sensors.clear();
+        self.add_discs(p.scene.entities.iter().map(|e|(e,p.position(e))));
     }
     /// Add the disc of each entity with a `Collider` at the position given with it.
     pub(crate) fn add_discs<'a>(&mut self,entities:impl Iterator<Item=(&'a crate::Entity,[f32;3])>){
