@@ -1,202 +1,210 @@
 //! Check a whole sequence of topology changes without solving every tick from scratch.
-//! Edges have at most one transition. Recursive bisection only adds links
-//! that stay live throughout a child interval. Scales dynamically to arbitrary part and bond counts.
+//!
+//! Each bond changes at most once on the way to a goal. The changes run in bond order, `rate` of
+//! them a tick, and after each tick every loose group needs a body. Groups only grow here: pure cuts
+//! run backwards, and a mixture is halved until one tick is left, with the bonds that stay whole
+//! throughout a half joined before it is visited. Joins are undone on the way back.
 
-use crate::graph::{BitSet, Flags, Graph};
-use crate::{CONFLICT, LIMIT, MALFORMED, MISSING, POOL};
-use std::collections::BTreeSet;
+use crate::graph::{Graph, NONE, Print};
+use crate::sets::{Flags, PartSet};
+use crate::{LIMIT, MALFORMED, MISSING, POOL};
 
-pub fn preflight(g: &Graph, start: &Flags, goal: &Flags, pins: &BitSet) -> Result<(), u32> {
-    if !pins.is_subset_of(&g.bits) || (!pins.is_empty() && g.free) {
-        return Err(CONFLICT);
-    }
-    if g.rate == 0 {
+pub fn preflight(g: &Graph, start: &Flags, goal: &Flags, pins: &PartSet) -> Result<(), u32> {
+    g.check_pins(pins)?;
+    if g.rate == 0 || g.edge.iter().any(Option::is_none) {
         return Err(MALFORMED);
     }
-    let pool_set: BTreeSet<&BitSet> = g.masks[..g.len].iter().collect();
-    let mut changes: Vec<usize> = Vec::new();
-    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(g.b);
-    let mut base = Partition::new(g, pins, &pool_set);
-    for i in 0..g.b {
-        let Some((a, b)) = g.edge[i].pair() else {
-            return Err(MALFORMED);
-        };
-        if b >= g.n {
-            return Err(MALFORMED);
-        }
-        pairs.push((a, b));
-        if start.has(i) != goal.has(i) {
-            changes.push(i);
-        } else if !goal.has(i) {
-            base.merge(a, b, &pool_set);
+    let mut groups = Groups::new(g, pins);
+    let mut changes = Vec::new();
+    for k in 0..g.b {
+        if start.has(k) != goal.has(k) {
+            changes.push(k);
+        } else if !goal.has(k) {
+            groups.join(k);
         }
     }
-    // Pure cuts are the common case. Start with the final partition and
-    // add links in reverse execution order. At most n-1 unions succeed.
-    if changes.iter().all(|&i| goal.has(i)) {
+    if changes.iter().all(|k| goal.has(*k)) {
         for batch in changes.chunks(g.rate as usize).rev() {
-            base.check(g)?;
-            for &i in batch {
-                let (a, b) = pairs[i];
-                base.merge(a, b, &pool_set);
-            }
+            groups.check()?;
+            batch.iter().for_each(|k| groups.join(*k));
         }
         return Ok(());
     }
-    visit(g, goal, &pairs, &pool_set, &changes, base)
+    groups.visit(goal, &changes)
 }
 
-#[derive(Clone)]
-struct Partition {
-    parent: Vec<usize>,
-    members: Vec<BitSet>,
-    has_pin: Vec<bool>,
-    missing_holder: Vec<bool>,
-    dynamic_count: u32,
-    missing_pool_count: u32,
-    missing_holder_supported_count: u32,
+/// The same for an assembly that divides groups without a body (`split`). A division breaks more
+/// bonds, which changes what the next tick starts from, so only the walk itself tells.
+pub fn divided(g: &Graph, mut now: Flags, mut goal: Flags, pins: &PartSet) -> Result<(), u32> {
+    loop {
+        now = g.next(&now, &goal);
+        for k in g.solve(&now, pins)?.cuts {
+            now.mark(k as usize, true);
+            goal.mark(k as usize, true);
+        }
+        if !g.pending(&now, &goal) {
+            return Ok(());
+        }
+    }
 }
 
-impl Partition {
-    fn new(g: &Graph, pins: &BitSet, pool_set: &BTreeSet<&BitSet>) -> Self {
-        let mut parent = Vec::with_capacity(g.n);
-        let mut members = Vec::with_capacity(g.n);
-        let mut has_pin = Vec::with_capacity(g.n);
-        let mut missing_holder = Vec::with_capacity(g.n);
-        let mut dynamic_count = 0u32;
-        let mut missing_pool_count = 0u32;
-        let mut missing_holder_supported_count = 0u32;
+/// One group of parts, kept at the part that leads it.
+#[derive(Clone, Copy)]
+struct Group {
+    leader: u32,
+    print: Print,
+    held: bool,
+    /// Parts without a holder.
+    bare: bool,
+}
 
-        for i in 0..g.n {
-            parent.push(i);
-            let m = BitSet::from_bit(i);
-            let pinned = pins.has(i);
-            let no_hold = g.hold[i].is_none();
-            if pinned {
-                if no_hold {
-                    missing_holder_supported_count += 1;
-                }
-            } else {
-                dynamic_count += 1;
-                if !pool_set.contains(&m) {
-                    missing_pool_count += 1;
-                }
+struct Groups<'a> {
+    g: &'a Graph,
+    of: Vec<Group>,
+    joins: Vec<Join>,
+    loose: u32,
+    /// Loose groups without a body, and anchored groups with a part that has no holder.
+    unmade: u32,
+    unheld: u32,
+}
+
+/// What a join changed, to take it back.
+struct Join {
+    lead: u32,
+    under: u32,
+    before: Group,
+}
+
+impl<'a> Groups<'a> {
+    fn new(g: &'a Graph, pins: &PartSet) -> Self {
+        let one = |i: usize| {
+            let mut print = Print::default();
+            print.add_part(i);
+            Group {
+                leader: NONE,
+                print,
+                held: pins.has(i),
+                bare: g.hold[i].is_none(),
             }
-            members.push(m);
-            has_pin.push(pinned);
-            missing_holder.push(no_hold);
-        }
-
-        Self {
-            parent,
-            members,
-            has_pin,
-            missing_holder,
-            dynamic_count,
-            missing_pool_count,
-            missing_holder_supported_count,
-        }
+        };
+        let mut groups = Self {
+            g,
+            of: (0..g.n).map(one).collect(),
+            joins: Vec::with_capacity(g.n),
+            loose: 0,
+            unmade: 0,
+            unheld: 0,
+        };
+        (0..g.n as u32).for_each(|i| groups.tally(i, 1));
+        groups
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
+    fn lead(&self, part: u32) -> u32 {
+        let mut at = part;
+        while self.of[at as usize].leader != NONE {
+            at = self.of[at as usize].leader;
         }
-        x
+        at
     }
 
-    fn remove_stats(&mut self, root: usize, pool_set: &BTreeSet<&BitSet>) {
-        if self.has_pin[root] {
-            if self.missing_holder[root] {
-                self.missing_holder_supported_count -= 1;
-            }
-        } else {
-            self.dynamic_count -= 1;
-            if !pool_set.contains(&self.members[root]) {
-                self.missing_pool_count -= 1;
-            }
-        }
+    /// Count a group in (`1`) or out (`-1`).
+    fn tally(&mut self, lead: u32, by: i32) {
+        let group = self.of[lead as usize];
+        let add = |count: &mut u32, yes: bool| {
+            *count = count.wrapping_add_signed(if yes { by } else { 0 })
+        };
+        let made = group.held || {
+            let row = self
+                .g
+                .exact(group.print, |i| i < self.g.n && self.lead(i as u32) == lead);
+            row.is_some()
+        };
+        add(&mut self.loose, !group.held);
+        add(&mut self.unmade, !made);
+        add(&mut self.unheld, group.held && group.bare);
     }
 
-    fn add_stats(&mut self, root: usize, pool_set: &BTreeSet<&BitSet>) {
-        if self.has_pin[root] {
-            if self.missing_holder[root] {
-                self.missing_holder_supported_count += 1;
-            }
-        } else {
-            self.dynamic_count += 1;
-            if !pool_set.contains(&self.members[root]) {
-                self.missing_pool_count += 1;
-            }
-        }
-    }
-
-    fn merge(&mut self, a: usize, b: usize, pool_set: &BTreeSet<&BitSet>) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
+    fn join(&mut self, bond: usize) {
+        let Some([a, b]) = self.g.edge[bond] else {
+            return;
+        };
+        let (a, b) = (self.lead(a), self.lead(b));
+        if a == b {
             return;
         }
-        self.remove_stats(ra, pool_set);
-        self.remove_stats(rb, pool_set);
-        let (root, child) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        self.parent[child] = root;
-        let child_members = std::mem::take(&mut self.members[child]);
-        self.members[root].union_with(&child_members);
-        self.has_pin[root] |= self.has_pin[child];
-        self.missing_holder[root] |= self.missing_holder[child];
-        self.add_stats(root, pool_set);
+        let size = |i: u32| self.of[i as usize].print.count;
+        let (lead, under) = if size(a) >= size(b) { (a, b) } else { (b, a) };
+        self.tally(lead, -1);
+        self.tally(under, -1);
+        let (before, less) = (self.of[lead as usize], self.of[under as usize]);
+        self.joins.push(Join {
+            lead,
+            under,
+            before,
+        });
+        self.of[under as usize].leader = lead;
+        self.of[lead as usize] = Group {
+            leader: NONE,
+            print: before.print.joined(less.print),
+            held: before.held || less.held,
+            bare: before.bare || less.bare,
+        };
+        self.tally(lead, 1);
     }
 
-    fn check(&self, g: &Graph) -> Result<(), u32> {
-        if self.missing_holder_supported_count > 0 {
+    fn undo(&mut self, to: usize) {
+        while self.joins.len() > to {
+            let Join {
+                lead,
+                under,
+                before,
+            } = self.joins.pop().expect("a join to undo");
+            self.tally(lead, -1);
+            self.of[lead as usize] = before;
+            self.of[under as usize].leader = NONE;
+            self.tally(lead, 1);
+            self.tally(under, 1);
+        }
+    }
+
+    fn check(&self) -> Result<(), u32> {
+        if self.unheld > 0 {
             Err(MISSING)
-        } else if self.dynamic_count > g.limit {
+        } else if self.loose > self.g.limit {
             Err(LIMIT)
-        } else if self.missing_pool_count > 0 {
+        } else if self.unmade > 0 {
             Err(POOL)
         } else {
             Ok(())
         }
     }
-}
 
-/// A mixture of cuts and connections has no single monotone traversal.
-/// Each visit starts with all links shared across the entire interval.
-fn visit(
-    g: &Graph,
-    goal: &Flags,
-    pairs: &[(usize, usize)],
-    pool_set: &BTreeSet<&BitSet>,
-    changes: &[usize],
-    mut base: Partition,
-) -> Result<(), u32> {
-    let rate = g.rate as usize;
-    if changes.len() <= rate {
-        for &i in changes {
-            if !goal.has(i) {
-                let (a, b) = pairs[i];
-                base.merge(a, b, pool_set);
-            }
+    fn visit(&mut self, goal: &Flags, changes: &[usize]) -> Result<(), u32> {
+        let rate = self.g.rate as usize;
+        let start = self.joins.len();
+        if changes.len() <= rate {
+            changes
+                .iter()
+                .filter(|k| !goal.has(**k))
+                .for_each(|k| self.join(*k));
+            let fits = self.check();
+            self.undo(start);
+            return fits;
         }
-        return base.check(g);
+        let (early, late) = changes.split_at(changes.len().div_ceil(rate) / 2 * rate);
+        // Bonds that break later are whole for all of the first half.
+        late.iter()
+            .filter(|k| goal.has(**k))
+            .for_each(|k| self.join(*k));
+        let first = self.visit(goal, early);
+        self.undo(start);
+        first?;
+        early
+            .iter()
+            .filter(|k| !goal.has(**k))
+            .for_each(|k| self.join(*k));
+        let second = self.visit(goal, late);
+        self.undo(start);
+        second
     }
-    let split = (changes.len().div_ceil(rate) / 2) * rate;
-    let (early, late) = changes.split_at(split);
-    let mut left = base.clone();
-    for &i in late {
-        if goal.has(i) {
-            let (a, b) = pairs[i];
-            left.merge(a, b, pool_set);
-        }
-    }
-    visit(g, goal, pairs, pool_set, early, left)?;
-    for &i in early {
-        if !goal.has(i) {
-            let (a, b) = pairs[i];
-            base.merge(a, b, pool_set);
-        }
-    }
-    visit(g, goal, pairs, pool_set, late, base)
 }

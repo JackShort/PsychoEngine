@@ -7,18 +7,18 @@
 //! All spatial quantities are SI metres (world Y up), impulses N·s, densities kg/m³,
 //! and fixed simulation ticks run at 60 Hz.
 
+use crate::sets::{Edge, Flags, PartSet, Size};
 use crate::{
-    BitSet, DEFAULT_DEBRIS_CHIPS, DEFAULT_DEBRIS_PACKETS, DEFAULT_HISTORY_CAPACITY, DEFAULT_PARTS,
-    Flags, PAYLOAD_WORDS, history_capacity,
+    B, DEBRIS_PALETTE, H, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL, N, P, PAYLOAD_WORDS, S,
 };
 use pe_macros::PluginComponent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use world::budgets::{SAFE_MAX_COUNT, SAFE_MAX_U32};
 use world::{Issue, Project, Result, valid_id};
 
-/// Short component names recognized under `PluginData["destruction.<Name>"]`.
+/// Short component names recognized under `PluginData["destruction.<Name>"]`
+/// and legacy `Extensions["destruction"]["<Name>"]`.
 pub const COMPONENT_NAMES: [&str; 9] = [
     "Collection",
     "Links",
@@ -31,14 +31,17 @@ pub const COMPONENT_NAMES: [&str; 9] = [
     "Debris",
 ];
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
 fn default_true() -> bool {
     true
 }
 fn default_max_debris_packets() -> u32 {
-    DEFAULT_DEBRIS_PACKETS as u32
+    MAX_DEBRIS_PACKETS as u32
 }
 fn default_max_debris_fragments() -> u32 {
-    DEFAULT_DEBRIS_CHIPS as u32
+    2048
 }
 fn default_wind() -> f32 {
     0.1
@@ -47,7 +50,7 @@ fn default_one_u32() -> u32 {
     1
 }
 fn default_active() -> u32 {
-    DEFAULT_PARTS as u32
+    N as u32
 }
 fn default_rate() -> u32 {
     8
@@ -95,51 +98,37 @@ impl MaterialOverride {
         if let Some(v) = self.density
             && (!v.is_finite() || !(0.001..=1.0e5).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.density out of [0.001, 100000]"
-            ));
+            return Err(format!("destruction.materials.{name}.density out of [0.001, 100000]"));
         }
         if let Some(v) = self.friction
             && (!v.is_finite() || !(0.0..=4.0).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.friction out of [0, 4]"
-            ));
+            return Err(format!("destruction.materials.{name}.friction out of [0, 4]"));
         }
         if let Some(v) = self.restitution
             && (!v.is_finite() || !(0.0..=1.0).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.restitution out of [0, 1]"
-            ));
+            return Err(format!("destruction.materials.{name}.restitution out of [0, 1]"));
         }
         if let Some(v) = self.brittleness
             && (!v.is_finite() || !(0.0..=1.0).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.brittleness out of [0, 1]"
-            ));
+            return Err(format!("destruction.materials.{name}.brittleness out of [0, 1]"));
         }
         if let Some(v) = self.resistance
             && (!v.is_finite() || !(1.0e-5..=1.0e4).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.resistance out of [1e-5, 10000]"
-            ));
+            return Err(format!("destruction.materials.{name}.resistance out of [1e-5, 10000]"));
         }
         if let Some(v) = self.retention
             && (!v.is_finite() || !(0.0..=1.0).contains(&v))
         {
-            return Err(format!(
-                "destruction.materials.{name}.retention out of [0, 1]"
-            ));
+            return Err(format!("destruction.materials.{name}.retention out of [0, 1]"));
         }
         if let Some(ref s) = self.interior
             && !valid_id(s)
         {
-            return Err(format!(
-                "destruction.materials.{name}.interior must be a valid id"
-            ));
+            return Err(format!("destruction.materials.{name}.interior must be a valid id"));
         }
         Ok(())
     }
@@ -191,10 +180,10 @@ pub struct DestructionConfig {
     /// Master enable switch (`true` by default).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Global maximum GPU debris impact packets emitted per tick (default `64`, dynamically growable).
+    /// Global maximum GPU debris impact packets emitted per tick (`1..=64`, default `64`).
     #[serde(default = "default_max_debris_packets")]
     pub max_debris_packets: u32,
-    /// Global cosmetic debris fragment budget (default `2048`, dynamically growable).
+    /// Global cosmetic debris fragment budget (`0..=65536`, default `2048`).
     #[serde(default = "default_max_debris_fragments")]
     pub max_debris_fragments: u32,
     /// Default cosmetic debris landing floor height in metres.
@@ -263,7 +252,7 @@ impl DestructionConfig {
     }
 
     /// Returns `true` when `destruction` is enabled in `game.plugin_configs` OR any entity
-    /// carries a `destruction.*` component.
+    /// carries a `destruction.*` component (via `PluginData` or legacy `Extensions`).
     pub fn is_project_active(project: &Project) -> bool {
         if let Some(raw) = project.game.plugin_configs.get("destruction") {
             match raw {
@@ -280,15 +269,13 @@ impl DestructionConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !(1..=SAFE_MAX_U32).contains(&self.max_debris_packets) {
+        if !(1..=MAX_DEBRIS_PACKETS as u32).contains(&self.max_debris_packets) {
             return Err(format!(
-                "destruction.maxDebrisPackets must be within [1, {SAFE_MAX_U32}]"
+                "destruction.maxDebrisPackets must be within [1, {MAX_DEBRIS_PACKETS}]"
             ));
         }
-        if self.max_debris_fragments > SAFE_MAX_U32 {
-            return Err(format!(
-                "destruction.maxDebrisFragments must be within [0, {SAFE_MAX_U32}]"
-            ));
+        if self.max_debris_fragments > 65_536 {
+            return Err("destruction.maxDebrisFragments must be within [0, 65536]".into());
         }
         if !self.default_floor.is_finite() || !(-1.0e5..=1.0e5).contains(&self.default_floor) {
             return Err("destruction.defaultFloor must be finite within [-100000, 100000]".into());
@@ -301,9 +288,7 @@ impl DestructionConfig {
         }
         for (name, mat) in &self.materials {
             if !valid_id(name) {
-                return Err(format!(
-                    "destruction.materials key {name:?} is not a valid id"
-                ));
+                return Err(format!("destruction.materials key {name:?} is not a valid id"));
             }
             mat.validate(name)?;
         }
@@ -349,18 +334,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.collection".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Collection"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Collection"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.collection".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Collection"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Collection"),
                         message: format!("invalid destruction.Collection: {e}"),
                     }),
                 }
@@ -371,18 +352,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.links".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Links"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Links"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.links".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Links"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Links"),
                         message: format!("invalid destruction.Links: {e}"),
                     }),
                 }
@@ -393,18 +370,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.dispatch".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Dispatch"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Dispatch"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.dispatch".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Dispatch"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Dispatch"),
                         message: format!("invalid destruction.Dispatch: {e}"),
                     }),
                 }
@@ -415,18 +388,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.scheduled".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Scheduled"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Scheduled"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.scheduled".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Scheduled"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Scheduled"),
                         message: format!("invalid destruction.Scheduled: {e}"),
                     }),
                 }
@@ -435,9 +404,7 @@ impl DestructionConfig {
                 if let Err(e) = world::parse_json_value::<HistoryComponent>(val) {
                     issues.push(Issue {
                         rule: "destruction.history".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.History"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.History"),
                         message: format!("invalid destruction.History: {e}"),
                     });
                 }
@@ -446,9 +413,7 @@ impl DestructionConfig {
                 if let Err(e) = world::parse_json_value::<ContactTailComponent>(val) {
                     issues.push(Issue {
                         rule: "destruction.contact_tail".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.ContactTail"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.ContactTail"),
                         message: format!("invalid destruction.ContactTail: {e}"),
                     });
                 }
@@ -459,18 +424,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.node".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Node"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Node"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.node".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Node"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Node"),
                         message: format!("invalid destruction.Node: {e}"),
                     }),
                 }
@@ -481,18 +442,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.fragment_policy".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.FragmentPolicy"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.FragmentPolicy"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.fragment_policy".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.FragmentPolicy"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.FragmentPolicy"),
                         message: format!("invalid destruction.FragmentPolicy: {e}"),
                     }),
                 }
@@ -503,18 +460,14 @@ impl DestructionConfig {
                         if let Err(msg) = c.validate() {
                             issues.push(Issue {
                                 rule: "destruction.debris".into(),
-                                path: format!(
-                                    "scene.entities.{eid}.components.PluginData.destruction.Debris"
-                                ),
+                                path: format!("scene.entities.{eid}.components.PluginData.destruction.Debris"),
                                 message: msg,
                             });
                         }
                     }
                     Err(e) => issues.push(Issue {
                         rule: "destruction.debris".into(),
-                        path: format!(
-                            "scene.entities.{eid}.components.PluginData.destruction.Debris"
-                        ),
+                        path: format!("scene.entities.{eid}.components.PluginData.destruction.Debris"),
                         message: format!("invalid destruction.Debris: {e}"),
                     }),
                 }
@@ -537,22 +490,25 @@ pub fn read_entity_component_raw<'a>(
 // Entity Components (9 PluginComponent Structs)
 // ============================================================================
 
-/// Structural assembly descriptor binding an arbitrary number of physical parts, holders, support, and contact scaling.
+/// Structural assembly descriptor binding parts, holders, support, and contact scaling.
+///
+/// Assemblies of up to 32 parts and 96 bonds write every set of parts as one integer mask. Wider
+/// ones write arrays of words. `sets` has the forms and the array lengths of each size.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Collection",
-    summary = "Destructible structural assembly with dynamically sized physical parts, holders, support frame, and impact scaling."
+    summary = "Destructible structural assembly of up to 4096 physical parts, with holders, support frame, and impact scaling."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CollectionComponent {
     /// Authored assembly revision identifier (nonzero when bound).
     pub revision: u32,
-    /// Number of physical parts in this assembly (`>= 1`).
+    /// Number of physical parts in this assembly (`1..=4096`).
     #[serde(default = "default_one_u32")]
-    #[pe(min = 1)]
+    #[pe(min = 1, max = 4096)]
     pub count: u32,
-    /// Number of structural bonds in `Links` (`>= 0`).
-    #[pe(min = 0)]
+    /// Number of structural bonds in `Links` (`0..=16384`).
+    #[pe(min = 0, max = 16384)]
     pub bonds: u32,
     /// True when the assembly is unanchored/free-floating from creation.
     pub free: bool,
@@ -579,16 +535,21 @@ pub struct CollectionComponent {
     pub holder_rotation: Vec<[f32; 4]>,
     /// Optional external supporting body entity ID.
     pub support: Option<String>,
-    /// Initial anchor pin bitset for restoration.
-    pub original: BitSet,
-    /// Maximum concurrent dynamic fragment bodies (`>= 1`).
+    /// Initial anchored parts for restoration. An integer mask, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub original: PartSet,
+    /// Maximum concurrent dynamic fragment bodies (`1..=8192`).
     #[serde(default = "default_active")]
-    #[pe(min = 1)]
+    #[pe(min = 1, max = 8192)]
     pub active: u32,
-    /// Maximum bond state changes committed per tick (`>= 1`).
+    /// Maximum bond state changes committed per tick (`1..=16384`). Bonds that `split` breaks do not count.
     #[serde(default = "default_rate")]
-    #[pe(min = 1)]
+    #[pe(min = 1, max = 16384)]
     pub rate: u32,
+    /// Divide a loose group that no pool body was made for between smaller pool bodies, and break
+    /// the bonds between them. Without it such a break is refused with code 6.
+    #[serde(skip_serializing_if = "is_false")]
+    pub split: bool,
     /// Scale converting observed normal contact impulse (N·s) into bond load (`0..=10000`).
     #[pe(min = 0.0, max = 10000.0)]
     pub impulse_scale: f32,
@@ -624,9 +585,10 @@ impl Default for CollectionComponent {
             holder_pivot: Vec::new(),
             holder_rotation: Vec::new(),
             support: None,
-            original: BitSet::new(),
+            original: PartSet::default(),
             active: default_active(),
             rate: default_rate(),
+            split: false,
             impulse_scale: 0.0,
             impact_radius: 0.0,
             impact_floor: 0.0,
@@ -637,40 +599,35 @@ impl Default for CollectionComponent {
 }
 
 impl CollectionComponent {
+    /// Give every array the length for this assembly. See `sets::Size`.
     pub fn normalize(&mut self) {
-        let n = self.count as usize;
-        self.part.resize(n, 0);
-        self.local.resize(n, [0.0; 3]);
-        self.material.resize(n, 0);
-        self.hold.resize(n, None);
-        self.radius.resize(n, [0.0; 3]);
-        self.holder_pivot.resize(n, [0.0; 3]);
-        self.holder_rotation.resize(n, default_quat());
+        let size = Size::of(self);
+        let rows = size.part_rows();
+        self.part.resize(rows, 0);
+        self.local.resize(rows, [0.0; 3]);
+        self.material.resize(rows, 0);
+        self.hold.resize(rows, None);
+        self.radius.resize(rows, [0.0; 3]);
+        self.holder_pivot.resize(rows, [0.0; 3]);
+        self.holder_rotation.resize(rows, default_quat());
+        self.original.fit(size.parts);
         if self.rotation == [0.0; 4] {
             self.rotation = default_quat();
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !(1..=SAFE_MAX_U32).contains(&self.count) {
-            return Err(format!(
-                "destruction.Collection.count must be within [1, {SAFE_MAX_U32}]"
-            ));
+        if !(1..=MAX_PARTS as u32).contains(&self.count) {
+            return Err(format!("destruction.Collection.count must be within [1, {MAX_PARTS}]"));
         }
-        if self.bonds > SAFE_MAX_U32 {
-            return Err(format!(
-                "destruction.Collection.bonds must be within [0, {SAFE_MAX_U32}]"
-            ));
+        if self.bonds as usize > MAX_BONDS {
+            return Err(format!("destruction.Collection.bonds must be within [0, {MAX_BONDS}]"));
         }
-        if !(1..=SAFE_MAX_U32).contains(&self.active) {
-            return Err(format!(
-                "destruction.Collection.active must be within [1, {SAFE_MAX_U32}]"
-            ));
+        if !(1..=MAX_POOL as u32).contains(&self.active) {
+            return Err(format!("destruction.Collection.active must be within [1, {MAX_POOL}]"));
         }
-        if !(1..=SAFE_MAX_U32).contains(&self.rate) {
-            return Err(format!(
-                "destruction.Collection.rate must be within [1, {SAFE_MAX_U32}]"
-            ));
+        if !(1..=MAX_BONDS as u32).contains(&self.rate) {
+            return Err(format!("destruction.Collection.rate must be within [1, {MAX_BONDS}]"));
         }
         if !self.impulse_scale.is_finite() || !(0.0..=1.0e4).contains(&self.impulse_scale) {
             return Err("destruction.Collection.impulseScale must be within [0, 10000]".into());
@@ -685,30 +642,35 @@ impl CollectionComponent {
         {
             return Err("destruction.Collection.rest/rotation must be finite".into());
         }
-        if self.part.len() > SAFE_MAX_COUNT
-            || self.local.len() > SAFE_MAX_COUNT
-            || self.material.len() > SAFE_MAX_COUNT
-            || self.hold.len() > SAFE_MAX_COUNT
-            || self.radius.len() > SAFE_MAX_COUNT
-            || self.holder_pivot.len() > SAFE_MAX_COUNT
-            || self.holder_rotation.len() > SAFE_MAX_COUNT
-        {
-            return Err("destruction.Collection part arrays exceed SAFE_MAX_COUNT".into());
+        let rows = Size::of(self).part_rows();
+        let longest = [
+            self.part.len(),
+            self.local.len(),
+            self.material.len(),
+            self.hold.len(),
+            self.radius.len(),
+            self.holder_pivot.len(),
+            self.holder_rotation.len(),
+        ];
+        if longest.into_iter().any(|len| len > rows) {
+            return Err(format!("destruction.Collection part arrays exceed {rows} entries"));
         }
         Ok(())
     }
 }
 
-/// Structural bond graph, material parameters, accumulated damage, and failed/goal bitsets.
+/// Structural bond graph, material parameters, accumulated damage, and failed/goal bond sets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Links",
-    summary = "Structural bond graph connecting assembly parts with strength thresholds, brittleness, retention, and dynamic failure bitsets."
+    summary = "Structural bond graph connecting assembly parts with strength thresholds, brittleness, retention, and failure bitmasks."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct LinksComponent {
     pub id: Vec<u32>,
-    pub edge: Vec<BitSet>,
+    /// Both parts of each bond: an integer mask, or `[part, part]` indices in an assembly of more than 32.
+    #[pe(schema = "crate::sets::edges_schema")]
+    pub edge: Vec<Edge>,
     pub centre: Vec<[f32; 3]>,
     pub material: Vec<u32>,
     #[pe(min = 0.0, max = 1000000.0)]
@@ -725,83 +687,56 @@ pub struct LinksComponent {
     pub weight: Vec<f32>,
     pub cause: Vec<u32>,
     pub at: Vec<u32>,
+    /// Broken bonds, one bit each. Three words up to 96 bonds.
+    #[pe(schema = "crate::sets::flags_schema")]
     pub failed: Flags,
+    /// Bonds that are to be broken.
+    #[pe(schema = "crate::sets::flags_schema")]
     pub goal: Flags,
 }
 
 impl LinksComponent {
-    pub fn normalize_len(&mut self, bonds: usize) {
-        self.id.resize(bonds, 0);
-        self.edge.resize(bonds, BitSet::new());
-        self.centre.resize(bonds, [0.0; 3]);
-        self.material.resize(bonds, 0);
-        self.threshold.resize(bonds, 0.0);
-        self.original.resize(bonds, 0.0);
-        self.retention.resize(bonds, 0.0);
-        self.brittle.resize(bonds, 0.0);
-        self.retained.resize(bonds, 0.0);
-        self.input.resize(bonds, 0.0);
-        self.weight.resize(bonds, 0.0);
-        self.cause.resize(bonds, 0);
-        self.at.resize(bonds, 0);
+    fn rows(&self) -> usize {
+        let arrays = [self.id.len(), self.edge.len(), self.centre.len(), self.material.len(), self.threshold.len(), self.original.len(), self.retention.len(), self.brittle.len(), self.retained.len(), self.input.len(), self.weight.len(), self.cause.len(), self.at.len()];
+        arrays.into_iter().fold(0, usize::max)
     }
 
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        let len = self
-            .id
-            .len()
-            .max(self.edge.len())
-            .max(self.centre.len())
-            .max(self.material.len())
-            .max(self.threshold.len())
-            .max(self.original.len())
-            .max(self.retention.len())
-            .max(self.brittle.len())
-            .max(self.retained.len())
-            .max(self.input.len())
-            .max(self.weight.len())
-            .max(self.cause.len())
-            .max(self.at.len());
-        self.normalize_len(len);
+        self.fit(Size { parts: 0, bonds: self.rows() });
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        let rows = size.bond_rows();
+        self.id.resize(rows, 0);
+        self.edge.resize(rows, Edge::default());
+        self.centre.resize(rows, [0.0; 3]);
+        self.material.resize(rows, 0);
+        self.threshold.resize(rows, 0.0);
+        self.original.resize(rows, 0.0);
+        self.retention.resize(rows, 0.0);
+        self.brittle.resize(rows, 0.0);
+        self.retained.resize(rows, 0.0);
+        self.input.resize(rows, 0.0);
+        self.weight.resize(rows, 0.0);
+        self.cause.resize(rows, 0);
+        self.at.resize(rows, 0);
+        self.failed.fit(rows);
+        self.goal.fit(rows);
+        if size.parts > 0 {
+            self.edge.iter_mut().for_each(|edge| edge.fit(size.parts));
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.id.len() > SAFE_MAX_COUNT
-            || self.edge.len() > SAFE_MAX_COUNT
-            || self.centre.len() > SAFE_MAX_COUNT
-            || self.material.len() > SAFE_MAX_COUNT
-            || self.threshold.len() > SAFE_MAX_COUNT
-            || self.original.len() > SAFE_MAX_COUNT
-            || self.retention.len() > SAFE_MAX_COUNT
-            || self.brittle.len() > SAFE_MAX_COUNT
-            || self.retained.len() > SAFE_MAX_COUNT
-            || self.input.len() > SAFE_MAX_COUNT
-            || self.weight.len() > SAFE_MAX_COUNT
-            || self.cause.len() > SAFE_MAX_COUNT
-            || self.at.len() > SAFE_MAX_COUNT
-        {
-            return Err("destruction.Links arrays exceed SAFE_MAX_COUNT".into());
+        if self.rows() > MAX_BONDS {
+            return Err(format!("destruction.Links arrays exceed {MAX_BONDS} entries"));
         }
-        if !self
-            .threshold
-            .iter()
-            .all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
-            || !self
-                .original
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
-            || !self
-                .retention
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            || !self
-                .brittle
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            || !self
-                .retained
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=1.0e8).contains(v))
+        if !self.threshold.iter().all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
+            || !self.original.iter().all(|v| v.is_finite() && (0.0..=1.0e6).contains(v))
+            || !self.retention.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            || !self.brittle.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            || !self.retained.iter().all(|v| v.is_finite() && (0.0..=1.0e8).contains(v))
         {
             return Err("destruction.Links scalar field out of valid range".into());
         }
@@ -813,38 +748,50 @@ impl LinksComponent {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Dispatch",
-    summary = "Dynamic fragment body pool, two-phase handoff ledger, contact telemetry, and idempotent request cache."
+    summary = "Preallocated fragment body pool, two-phase handoff ledger, contact telemetry, and idempotent request cache."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct DispatchComponent {
-    pub members: Vec<BitSet>,
+    /// Parts of each pool body. An integer mask each, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_sets_schema")]
+    pub members: Vec<PartSet>,
     pub bodies: Vec<Option<String>>,
     pub centre: Vec<[f32; 3]>,
     pub orientation: Vec<[f32; 4]>,
-    #[pe(min = 0)]
+    #[pe(min = 0, max = 8192)]
     pub pool_size: u32,
     pub now: Vec<Option<String>>,
     pub next: Vec<Option<String>>,
-    pub supported: BitSet,
-    pub next_supported: BitSet,
-    pub pins: BitSet,
-    pub goal_pins: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub supported: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub next_supported: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub pins: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub goal_pins: PartSet,
     pub effective: u32,
     pub commit: u32,
     pub abort: u32,
+    #[pe(schema = "crate::sets::flags_schema")]
     pub plan: Flags,
-    pub plan_pins: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub plan_pins: PartSet,
     pub pin_cause: Vec<u32>,
     pub plan_pin_cause: Vec<u32>,
     pub pending: u32,
-    pub restoring: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub restoring: PartSet,
     pub state_tick: u32,
     pub topology: u32,
-    pub moved: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub moved: PartSet,
     pub status: u32,
     pub load: u32,
-    pub landed: BitSet,
-    pub sleep: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub landed: PartSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub sleep: PartSet,
     pub contact_count: u32,
     pub truncated: u32,
     pub extra_contacts: u32,
@@ -857,47 +804,61 @@ pub struct DispatchComponent {
     pub last_code: u32,
     pub last_affected: u32,
     pub last_tick: u32,
-    pub impulse_part: BitSet,
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub impulse_part: PartSet,
     pub impulse_point: [f32; 3],
     pub impulse: [f32; 3],
 }
 
 impl DispatchComponent {
-    pub fn normalize_len(&mut self, parts: usize) {
+    /// Pad every array to at least the length for a small assembly.
+    pub fn normalize(&mut self) {
+        let parts = self.now.len().max(self.next.len()).max(self.pin_cause.len()).max(self.plan_pin_cause.len());
+        self.fit(Size { parts, bonds: 0 });
+    }
+
+    pub fn fit(&mut self, size: Size) {
         let pool_cap = (self.pool_size as usize)
             .max(self.members.len())
-            .max(self.bodies.len());
-        self.members.resize(pool_cap, BitSet::new());
+            .max(self.bodies.len())
+            .max(P);
+        self.members.resize(pool_cap, PartSet::default());
         self.bodies.resize(pool_cap, None);
         self.centre.resize(pool_cap, [0.0; 3]);
         self.orientation.resize(pool_cap, default_quat());
-        self.now.resize(parts, None);
-        self.next.resize(parts, None);
-        self.pin_cause.resize(parts, 0);
-        self.plan_pin_cause.resize(parts, 0);
-        if self.last_payload.len() < PAYLOAD_WORDS {
-            self.last_payload.resize(PAYLOAD_WORDS, 0);
+        let rows = size.part_rows();
+        self.now.resize(rows, None);
+        self.next.resize(rows, None);
+        self.pin_cause.resize(rows, 0);
+        self.plan_pin_cause.resize(rows, 0);
+        let own = [
+            &mut self.supported,
+            &mut self.next_supported,
+            &mut self.pins,
+            &mut self.goal_pins,
+            &mut self.plan_pins,
+            &mut self.restoring,
+            &mut self.moved,
+            &mut self.landed,
+            &mut self.sleep,
+            &mut self.impulse_part,
+        ];
+        for set in own.into_iter().chain(&mut self.members) {
+            set.fit(size.parts);
         }
-    }
-
-    pub fn normalize(&mut self) {
-        let parts = self
-            .now
-            .len()
-            .max(self.next.len())
-            .max(self.pin_cause.len())
-            .max(self.plan_pin_cause.len());
-        self.normalize_len(parts);
+        self.plan.fit(size.bond_rows());
+        self.last_payload.resize(self.last_payload.len().max(PAYLOAD_WORDS), 0);
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.now.len() > SAFE_MAX_COUNT
-            || self.next.len() > SAFE_MAX_COUNT
-            || self.members.len() > SAFE_MAX_COUNT
-            || self.bodies.len() > SAFE_MAX_COUNT
-            || self.last_payload.len() > SAFE_MAX_COUNT
-        {
-            return Err("destruction.Dispatch arrays exceed SAFE_MAX_COUNT".into());
+        if self.now.len() > MAX_PARTS || self.next.len() > MAX_PARTS {
+            return Err(format!("destruction.Dispatch owner maps exceed {MAX_PARTS} entries"));
+        }
+        if (self.pool_size as usize).max(self.members.len()).max(self.bodies.len()) > MAX_POOL {
+            return Err(format!("destruction.Dispatch pool exceeds {MAX_POOL} bodies"));
+        }
+        if self.last_payload.len() > PAYLOAD_WORDS + MAX_PARTS / 32 {
+            return Err(format!("destruction.Dispatch.lastPayload exceeds {} words", PAYLOAD_WORDS + MAX_PARTS / 32));
         }
         if !self.impulse.iter().all(|v| v.is_finite())
             || !self.impulse_point.iter().all(|v| v.is_finite())
@@ -908,72 +869,69 @@ impl DispatchComponent {
     }
 }
 
-/// Dynamic timed/delayed damage fields with stable request IDs.
+/// Up to four concurrent timed/delayed damage fields with stable request IDs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Scheduled",
-    summary = "Dynamically sized scheduled delayed and multi-tick damage fields with persistent per-bond selection weights."
+    summary = "Scheduled delayed and multi-tick damage fields with persistent per-bond selection weights."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ScheduledComponent {
-    pub active: BitSet,
+    pub active: u32,
     pub request: Vec<u32>,
     pub end: Vec<u32>,
     pub start: Vec<u32>,
     pub amount: Vec<f32>,
     pub mode: Vec<u32>,
-    pub affected: Vec<Flags>,
-    pub weights: Vec<Vec<f32>>,
+    pub affected: Vec<u32>,
+    pub weights: Vec<f32>,
     pub cause: Vec<u32>,
     pub reason: Vec<u32>,
     pub last: Vec<u32>,
     pub code: Vec<u32>,
 }
 
+/// Give each of the four fields `rows` rows in one array.
+fn restride<T: Copy + Default>(all: &mut Vec<T>, rows: usize) {
+    let old = all.len().div_ceil(S);
+    if all.len() != rows * S {
+        let field = |i: usize| (0..rows).map(move |k| (k < old).then_some(i * old + k));
+        *all = (0..S)
+            .flat_map(field)
+            .map(|at| at.and_then(|at| all.get(at)).copied().unwrap_or_default())
+            .collect();
+    }
+}
+
 impl ScheduledComponent {
-    pub fn slot_count(&self) -> usize {
-        self.request
-            .len()
-            .max(self.end.len())
-            .max(self.start.len())
-            .max(self.amount.len())
-            .max(self.mode.len())
-            .max(self.affected.len())
-            .max(self.weights.len())
-            .max(self.cause.len())
-            .max(self.reason.len())
-            .max(self.last.len())
-            .max(self.code.len())
-    }
-
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        let len = self.slot_count();
-        self.resize_slots(len);
+        self.fit(Size { parts: 0, bonds: (self.weights.len() / S).max(self.affected.len() / S * 32) });
     }
 
-    pub fn resize_slots(&mut self, len: usize) {
-        self.request.resize(len, 0);
-        self.end.resize(len, 0);
-        self.start.resize(len, 0);
-        self.amount.resize(len, 0.0);
-        self.mode.resize(len, 0);
-        self.affected.resize(len, Flags::new());
-        self.weights.resize(len, Vec::new());
-        self.cause.resize(len, 0);
-        self.reason.resize(len, 0);
-        self.last.resize(len, 0);
-        self.code.resize(len, 0);
+    pub fn fit(&mut self, size: Size) {
+        self.request.resize(S, 0);
+        self.end.resize(S, 0);
+        self.start.resize(S, 0);
+        self.amount.resize(S, 0.0);
+        self.mode.resize(S, 0);
+        restride(&mut self.affected, size.flag_words());
+        restride(&mut self.weights, size.bond_rows());
+        self.cause.resize(S, 0);
+        self.reason.resize(S, 0);
+        self.last.resize(S, 0);
+        self.code.resize(S, 0);
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.slot_count() > SAFE_MAX_COUNT {
-            return Err("destruction.Scheduled slot count exceeds SAFE_MAX_COUNT".into());
+        if self.request.len() > S
+            || self.affected.len() > MAX_BONDS.div_ceil(32) * S
+            || self.weights.len() > MAX_BONDS * S
+        {
+            return Err("destruction.Scheduled exceeds 4 timed field slots".into());
         }
         if !self.amount.iter().all(|v| v.is_finite())
-            || !self
-                .weights
-                .iter()
-                .all(|row| row.iter().all(|v| v.is_finite()))
+            || !self.weights.iter().all(|v| v.is_finite())
         {
             return Err("destruction.Scheduled numeric weights/amounts must be finite".into());
         }
@@ -981,11 +939,11 @@ impl ScheduledComponent {
     }
 }
 
-/// Dynamically sized ring journal of authoritative structural, contact, sleep/wake, and cosmetic cue events.
+/// Bounded ring journal of authoritative structural, contact, sleep/wake, and cosmetic cue events.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.History",
-    summary = "Deterministic dynamically sized ring journal of structural breaks, detaches, restores, landings, contacts, and debris cues."
+    summary = "Deterministic ring journal, 336 rows or more by the size of the assembly, of structural breaks, detaches, restores, landings, contacts, and debris cues."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct HistoryComponent {
@@ -1006,44 +964,38 @@ pub struct HistoryComponent {
 }
 
 impl HistoryComponent {
-    #[inline]
-    pub fn ring_cap(&self) -> usize {
-        if self.tick.is_empty() {
-            DEFAULT_HISTORY_CAPACITY
-        } else {
-            self.tick.len()
-        }
+    /// Rows of the ring. Fixed by the size of the assembly.
+    pub fn rows(&self) -> usize {
+        self.tick.len().max(H)
     }
 
-    pub fn normalize_for(&mut self, parts: usize, bonds: usize) {
-        let desired = history_capacity(parts, bonds);
-        let cap = if self.regular > 0 && !self.tick.is_empty() {
-            // Preserve existing modular ring size once events have been recorded.
-            self.tick.len()
-        } else {
-            desired.max(self.tick.len())
-        };
-        self.tick.resize(cap, 0);
-        self.kind.resize(cap, 0);
-        self.part.resize(cap, 0);
-        self.bond.resize(cap, 0);
-        self.point.resize(cap, [0.0; 3]);
-        self.cause.resize(cap, 0);
-        self.material.resize(cap, 0);
-        self.input.resize(cap, 0.0);
-        self.applied.resize(cap, 0.0);
-    }
-
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        self.normalize_for(0, 0);
+        self.resize(self.rows());
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.ring_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.tick.resize(rows, 0);
+        self.kind.resize(rows, 0);
+        self.part.resize(rows, 0);
+        self.bond.resize(rows, 0);
+        self.point.resize(rows, [0.0; 3]);
+        self.cause.resize(rows, 0);
+        self.material.resize(rows, 0);
+        self.input.resize(rows, 0.0);
+        self.applied.resize(rows, 0.0);
     }
 }
 
-/// Common-tick contact overflow appendix preserving contacts beyond the ring budget (unbounded dynamic storage).
+/// Common-tick contact overflow appendix preserving contacts beyond the ring budget.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.ContactTail",
-    summary = "Contiguous dynamically sized single-tick contact overflow appendix for high-pressure collision frames."
+    summary = "Contiguous single-tick contact overflow appendix for high-pressure collision frames."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ContactTailComponent {
@@ -1058,23 +1010,23 @@ pub struct ContactTailComponent {
 }
 
 impl ContactTailComponent {
+    /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        let len = self
-            .part
-            .len()
-            .max(self.material.len())
-            .max(self.cause.len())
-            .max(self.x.len())
-            .max(self.y.len())
-            .max(self.z.len())
-            .max(self.input.len());
-        self.part.resize(len, 0);
-        self.material.resize(len, 0);
-        self.cause.resize(len, 0);
-        self.x.resize(len, 0.0);
-        self.y.resize(len, 0.0);
-        self.z.resize(len, 0.0);
-        self.input.resize(len, 0.0);
+        self.resize(self.part.len().max(Size::SMALL.tail_rows()));
+    }
+
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.tail_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.part.resize(rows, 0);
+        self.material.resize(rows, 0);
+        self.cause.resize(rows, 0);
+        self.x.resize(rows, 0.0);
+        self.y.resize(rows, 0.0);
+        self.z.resize(rows, 0.0);
+        self.input.resize(rows, 0.0);
     }
 }
 
@@ -1082,14 +1034,15 @@ impl ContactTailComponent {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Node",
-    summary = "Associates a kinematic holder or dynamic fragment pool body with its owning Collection and part bitset."
+    summary = "Associates a kinematic holder or dynamic fragment pool body with its owning Collection and set of parts."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct NodeComponent {
     /// Entity ID of the owning destructible Collection.
     pub owner: Option<String>,
-    /// Bitset of physical parts represented by this body.
-    pub members: BitSet,
+    /// Parts that this body stands for. An integer mask, or words of 32 parts in a wider assembly.
+    #[pe(schema = "crate::sets::part_set_schema")]
+    pub members: PartSet,
 }
 
 impl NodeComponent {
@@ -1111,7 +1064,7 @@ impl NodeComponent {
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FragmentPolicyComponent {
-    #[pe(min = 0)]
+    #[pe(min = 0, max = 20480)]
     pub length: u32,
     pub keys: Vec<u32>,
     #[pe(min = 0, max = 5)]
@@ -1122,10 +1075,7 @@ pub struct FragmentPolicyComponent {
 
 impl FragmentPolicyComponent {
     pub fn normalize(&mut self) {
-        let cap = (self.length as usize)
-            .max(self.keys.len())
-            .max(self.styles.len())
-            .max(self.counts.len());
+        let cap = (N + B).max(self.length as usize);
         self.keys.resize(cap, 0);
         self.styles.resize(cap, 0);
         self.counts.resize(cap, 0);
@@ -1133,8 +1083,8 @@ impl FragmentPolicyComponent {
 
     pub fn validate(&self) -> Result<()> {
         let len = self.length as usize;
-        if len > SAFE_MAX_COUNT {
-            return Err("destruction.FragmentPolicy.length exceeds SAFE_MAX_COUNT".into());
+        if len > MAX_PARTS + MAX_BONDS {
+            return Err(format!("destruction.FragmentPolicy.length exceeds {}", MAX_PARTS + MAX_BONDS));
         }
         if len > 0 {
             if self.keys.len() < len || self.styles.len() < len || self.counts.len() < len {
@@ -1178,7 +1128,7 @@ pub struct DebrisComponent {
     pub cleanup: [f32; 4],
     pub floor: f32,
     #[serde(default = "default_capacity")]
-    #[pe(min = 0)]
+    #[pe(min = 0, max = 65536)]
     pub capacity: u32,
     #[serde(default = "default_cues")]
     #[pe(min = 0, max = 32)]
@@ -1256,45 +1206,38 @@ impl Default for DebrisComponent {
 }
 
 impl DebrisComponent {
-    pub fn normalize_for(&mut self, history_cap: usize) {
-        let pal_len = self
-            .materials
-            .len()
-            .max(self.styles.len())
-            .max(self.finish.len())
-            .max(self.counts.len());
-        self.materials.resize(pal_len, 0);
-        self.styles.resize(pal_len, [0.0; 4]);
-        self.finish.resize(pal_len, [0.0; 4]);
-        self.counts.resize(pal_len, 0);
-        let ring_len = history_cap.max(self.generation.len());
-        self.drift.resize(ring_len, [0.0; 3]);
-        self.generation.resize(ring_len, 0);
-        self.admitted.resize(ring_len, 0);
-        self.reason.resize(ring_len, 0);
-        self.last_change.resize(ring_len, 0);
-        if self.last_payload.len() < PAYLOAD_WORDS {
-            self.last_payload.resize(PAYLOAD_WORDS, 0);
-        }
+    /// Pad every array to at least the length for a small assembly.
+    pub fn normalize(&mut self) {
+        self.resize(self.generation.len().max(H));
     }
 
-    pub fn normalize(&mut self) {
-        let cap = self.generation.len().max(DEFAULT_HISTORY_CAPACITY);
-        self.normalize_for(cap);
+    pub fn fit(&mut self, size: Size) {
+        self.resize(size.ring_rows());
+    }
+
+    fn resize(&mut self, rows: usize) {
+        self.materials.resize(DEBRIS_PALETTE, 0);
+        self.styles.resize(DEBRIS_PALETTE, [0.0; 4]);
+        self.finish.resize(DEBRIS_PALETTE, [0.0; 4]);
+        self.counts.resize(DEBRIS_PALETTE, 0);
+        self.drift.resize(rows, [0.0; 3]);
+        self.generation.resize(rows, 0);
+        self.admitted.resize(rows, 0);
+        self.reason.resize(rows, 0);
+        self.last_change.resize(rows, 0);
+        self.last_payload.resize(PAYLOAD_WORDS, 0);
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.materials.len() > SAFE_MAX_COUNT
-            || self.styles.len() > SAFE_MAX_COUNT
-            || self.finish.len() > SAFE_MAX_COUNT
-            || self.counts.len() > SAFE_MAX_COUNT
+        if self.materials.len() > DEBRIS_PALETTE
+            || self.styles.len() > DEBRIS_PALETTE
+            || self.finish.len() > DEBRIS_PALETTE
+            || self.counts.len() > DEBRIS_PALETTE
         {
-            return Err("destruction.Debris palette arrays exceed SAFE_MAX_COUNT".into());
+            return Err("destruction.Debris palette arrays exceed 16 entries".into());
         }
-        if self.capacity > SAFE_MAX_U32 {
-            return Err(format!(
-                "destruction.Debris.capacity must be within [0, {SAFE_MAX_U32}]"
-            ));
+        if self.capacity > 65_536 {
+            return Err("destruction.Debris.capacity must be within [0, 65536]".into());
         }
         if self.cues > 32 {
             return Err("destruction.Debris.cues must be within [0, 32]".into());

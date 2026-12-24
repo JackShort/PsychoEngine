@@ -2,9 +2,11 @@
 //! Storing the whole normalized argument tuple avoids lossy digest collisions
 //! and canonicalizes `-0.0` to `+0.0`.
 
-use crate::{BitSet, PAYLOAD_WORDS};
+use crate::sets::PartSet;
+use crate::{PAYLOAD_WORDS, RANGE};
 use serde_json::Value;
 
+/// Fixed words, then the upper words of a group of more than 32 parts.
 pub type Signature = Vec<u32>;
 
 pub const METHOD_APPLY: u32 = 1;
@@ -51,10 +53,13 @@ pub fn arg_u32(args: &Value, key: &str) -> u32 {
         .unwrap_or(0)
 }
 
-pub fn arg_bitset(args: &Value, key: &str) -> BitSet {
-    args.get(key)
-        .and_then(BitSet::from_json)
-        .unwrap_or_default()
+/// A set of parts: an integer mask or an array of words, whatever the size of the assembly.
+/// Nothing at all is the empty set, as is a value of another kind. A bad word is an error.
+pub fn arg_set(args: &Value, key: &str) -> Result<PartSet, u32> {
+    match args.get(key) {
+        Some(words @ Value::Array(_)) => PartSet::from_json(words).ok_or(RANGE),
+        _ => Ok(arg_u32(args, key).into()),
+    }
 }
 
 pub fn arg_bool(args: &Value, key: &str) -> bool {
@@ -88,15 +93,16 @@ pub fn arg_vec3(args: &Value, key: &str) -> [f32; 3] {
 
 pub fn signature(method: &str, args: &Value) -> Signature {
     let mut words = vec![0u32; PAYLOAD_WORDS];
-    let push_group = |g: &BitSet, words: &mut Vec<u32>| {
-        words[0] = g.low_u32();
-        if g.words().len() > 1 {
-            words.extend_from_slice(&g.words()[1..]);
-        }
-    };
+    let group = arg_set(args, "group").unwrap_or_default();
+    if matches!(
+        method,
+        "apply" | "detach" | "anchor" | "restore" | "impulse"
+    ) {
+        words[0] = group.words()[0];
+        words.extend_from_slice(group.upper_words());
+    }
     match method {
         "apply" => {
-            let group = arg_bitset(args, "group");
             words[1] = arg_u32(args, "bond");
             words[2..5].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
             words[5..8].copy_from_slice(&vec3_bits(arg_vec3(args, "extent")));
@@ -109,31 +115,20 @@ pub fn signature(method: &str, args: &Value) -> Signature {
             words[14] = arg_u32(args, "cause");
             words[15] = arg_u32(args, "delay");
             words[16] = arg_u32(args, "duration");
-            push_group(&group, &mut words);
         }
         "detach" => {
-            let group = arg_bitset(args, "group");
             words[1] = arg_u32(args, "bond");
             words[2] = arg_u32(args, "cause");
-            push_group(&group, &mut words);
         }
         "anchor" => {
-            let group = arg_bitset(args, "group");
             words[1] = u32::from(arg_bool(args, "release"));
-            push_group(&group, &mut words);
         }
         "connect" => {
             words[0] = arg_u32(args, "bond");
         }
-        "restore" => {
-            let group = arg_bitset(args, "group");
-            push_group(&group, &mut words);
-        }
         "impulse" => {
-            let group = arg_bitset(args, "group");
             words[1..4].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
             words[4..7].copy_from_slice(&vec3_bits(arg_vec3(args, "vector")));
-            push_group(&group, &mut words);
         }
         "cue" => {
             words[0..3].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));

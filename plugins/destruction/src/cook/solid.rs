@@ -1,6 +1,7 @@
 //! Closed convex shells with per-corner shading attributes, in metres.
 use super::*;
 use geometry::{add, cross, dot, scale, sub};
+use world::budgets::SAFE_MAX_COUNT;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Corner {

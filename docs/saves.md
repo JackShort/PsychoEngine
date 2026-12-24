@@ -88,7 +88,7 @@ The run ledger lists them as `game.saves.written` and so on. A behavior that dec
 
 ## Cost
 
-Measured with `sdk.invoke` on a 2.3 KiB section: `write` about 2,000 steps, `load` 900, `exportSlot` 600 and `importSlot` 2,400. A world step has 250,000.
+Measured with `sdk.invoke` on a 2.3 KiB section: `write` about 2,000 steps, `load` 900, `exportSlot` 600 and `importSlot` 2,400. A world step has at least 250,000.
 
 ## Tests
 

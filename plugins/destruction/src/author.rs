@@ -15,12 +15,12 @@ use crate::schema::{
     DispatchComponent, FragmentPolicyComponent, HistoryComponent, LinksComponent, NodeComponent,
     ScheduledComponent, read_entity_component_raw,
 };
+use crate::sets::Size;
 use crate::sim::DestructionState;
 use crate::{
-    DEFAULT_BONDS, DEFAULT_DEBRIS_CHIPS, DEFAULT_DEBRIS_PACKETS, DEFAULT_HISTORY_CAPACITY,
-    DEFAULT_PARTS, DEFAULT_POOL_CAPACITY, DestructionPlugin,
+    B, DestructionPlugin, H, MAX_BONDS, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL,
+    N, P, S, T,
 };
-use world::budgets::SAFE_MAX_COUNT;
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
 use engine::plugin::{
@@ -166,7 +166,9 @@ pub fn cook_handle(method: &str, args: &Value) -> std::result::Result<Value, Str
             m
         }
     };
-    for key in ["source", "binding", "probe", "recipe", "proxies", "geometry", "surfaces"] {
+    for key in [
+        "source", "binding", "probe", "recipe", "proxies", "geometry", "surfaces",
+    ] {
         if let Some(val) = prod_map.get(key)
             && !out.contains_key(key)
         {
@@ -431,6 +433,10 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
             }
         }
     }
+    let largest = Size {
+        parts: MAX_PARTS,
+        bonds: MAX_BONDS,
+    };
     Ok(json!({
         "revision": revision,
         "configured": config.is_some(),
@@ -438,22 +444,16 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
         "config": config,
         "entities": by_component,
         "limits": {
-            "partsPerAssembly": SAFE_MAX_COUNT,
-            "bondsPerAssembly": SAFE_MAX_COUNT,
-            "poolSlots": SAFE_MAX_COUNT,
-            "historySlots": SAFE_MAX_COUNT,
-            "contactTailSlots": SAFE_MAX_COUNT,
-            "scheduledFields": SAFE_MAX_COUNT,
-            "maxDebrisPackets": SAFE_MAX_COUNT,
-            "maxDebrisChips": SAFE_MAX_COUNT,
-        },
-        "defaults": {
-            "partsPerAssembly": DEFAULT_PARTS,
-            "bondsPerAssembly": DEFAULT_BONDS,
-            "poolSlots": DEFAULT_POOL_CAPACITY,
-            "historySlots": DEFAULT_HISTORY_CAPACITY,
-            "maxDebrisPackets": DEFAULT_DEBRIS_PACKETS,
-            "maxDebrisChips": DEFAULT_DEBRIS_CHIPS,
+            "partsPerAssembly": MAX_PARTS,
+            "bondsPerAssembly": MAX_BONDS,
+            "poolSlots": MAX_POOL,
+            "historySlots": largest.ring_rows(),
+            "contactTailSlots": largest.tail_rows(),
+            // Rows of every assembly that is no larger than this.
+            "small": {"parts": N, "bonds": B, "poolSlots": P, "historySlots": H, "contactTailSlots": T},
+            "scheduledFields": S,
+            "maxDebrisPackets": MAX_DEBRIS_PACKETS,
+            "maxDebrisChips": MAX_DEBRIS_CHIPS,
         }
     }))
 }

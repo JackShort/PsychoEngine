@@ -3,7 +3,7 @@
 use super::*;
 use geometry::{add, sub};
 use hull::Hull;
-use recipe::{Part, bit};
+use recipe::Part;
 
 pub struct Candidate {
     pub solids: Vec<Hull>,
@@ -72,7 +72,8 @@ pub fn leaves(parts: &[Part]) -> Result<Vec<Hull>> {
         let hull = if p.solid.is_some() {
             // The cutter already establishes disjoint interiors. Reconstruct
             // the closed support mesh just once for each individual fragment.
-            hull::exact(parts, &bit(i)).map_err(|msg| format!("Part {}: {msg}", p.name))?
+            hull::exact(parts, &PartSet::one(parts.len(), i))
+                .map_err(|msg| format!("Part {}: {msg}", p.name))?
         } else {
             for other in &parts[..i] {
                 let overlap = (0..3).all(|k| {
@@ -94,7 +95,7 @@ pub fn leaves(parts: &[Part]) -> Result<Vec<Hull>> {
     Ok(solids)
 }
 
-pub fn combine(parts: &[Part], leaves: &[Hull], mask: &BitSet) -> Result<Candidate> {
+pub fn combine(parts: &[Part], leaves: &[Hull], mask: &PartSet) -> Result<Candidate> {
     let count = mask.count() as usize;
     require(
         (1..=16).contains(&count),
@@ -108,8 +109,7 @@ pub fn combine(parts: &[Part], leaves: &[Hull], mask: &BitSet) -> Result<Candida
     let mut centre = ZERO;
     let mut mass = 0.;
     for i in mask.iter() {
-        let part = &parts[i];
-        let h = &leaves[i];
+        let (part, h) = (&parts[i], &leaves[i]);
         vertices += h.vertices.len();
         triangles += h.triangles.len();
         require(

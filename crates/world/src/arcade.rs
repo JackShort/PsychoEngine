@@ -1290,14 +1290,6 @@ impl Arcade{
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
         let recv_limit=stage.budgets.simulation.receiving_actors;
-        let contact_limit=if stage.budgets.simulation.is_unconstrained(){
-            crate::budgets::SAFE_MAX_COUNT
-        }else{
-            1024usize.saturating_mul(stage.budgets.simulation.vm_scale() as usize)
-        };
-        if contacts.len()>contact_limit{
-            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit {contact_limit} (filter layers)",contacts.len()))
-        }
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
         }
@@ -2186,6 +2178,8 @@ impl State{
 #[cfg(test)]
 mod freeze_tests;
 #[cfg(test)]
+mod contact_tests;
+#[cfg(test)]
 mod tests{
  use super::*;
  fn start(src:&str)->Run{
@@ -2954,8 +2948,8 @@ mod tests{
     rc_ok.advance(2).unwrap();
     assert_eq!(rc_ok.state.play.as_ref().unwrap().state["count"],1081);
     let mut rc_web=contact_project(web_cfg());
-    let err=rc_web.advance(2).unwrap_err();
-    assert!(err.contains("physics.contacts")&&err.contains("1081")&&err.contains("limit 1024"),"{err}");
+    rc_web.advance(2).unwrap();
+    assert_eq!(rc_web.state.play.as_ref().unwrap().state["count"],1081);
 
     // 4. >256 joint changes in a tick (270 named rope joints).
     let joint_project=|budgets:Option<crate::Budgets>|{

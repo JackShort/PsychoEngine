@@ -1,11 +1,12 @@
-//! Dynamically sized scheduled delayed & multi-tick damage fields (`ScheduledComponent`).
-//! Keeps fixed selections and stable request-ID execution order with no fixed 4-slot ceiling.
+//! Scheduled delayed & multi-tick damage fields (`ScheduledComponent`).
+//! Keeps fixed selections and stable request-ID execution order across slot reuse.
 
 use crate::damage::{self, Selection};
-use crate::graph::{BitSet, Graph};
+use crate::graph::{Graph, low};
 use crate::schema::ScheduledComponent;
+use crate::sets::{Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
-use crate::{NO_MATCH, RANGE, Reply};
+use crate::{BUSY, NO_MATCH, RANGE, Reply, S};
 use serde_json::{Value, json};
 
 pub const DONE: u32 = 1;
@@ -14,45 +15,41 @@ pub const RESTORED: u32 = 3;
 pub const EXHAUSTED: u32 = 4;
 pub const FAILED: u32 = 5;
 
-/// Number of completed/inactive field slots retained before reusing the oldest inactive slot.
-/// Active slots grow without bound beyond this threshold.
-const INACTIVE_RETAIN_FLOOR: usize = 64;
-
 fn slot_active(q: &ScheduledComponent, i: usize) -> bool {
-    q.active.has(i)
+    (q.active & low(S as u32) & (1u32 << i)) != 0
 }
 
 fn find_slot(q: &ScheduledComponent, request: u32) -> Option<usize> {
     if request == 0 {
         return None;
     }
-    q.request.iter().position(|&x| x == request)
+    q.request.iter().take(S).position(|&x| x == request)
+}
+
+/// Words of bond flags and rows of weights for one field.
+fn strides(q: &ScheduledComponent) -> [usize; 2] {
+    [q.affected.len() / S, q.weights.len() / S]
 }
 
 fn read_selection(q: &ScheduledComponent, i: usize) -> Selection {
+    let [words, rows] = strides(q);
     Selection {
-        bits: q.affected.get(i).cloned().unwrap_or_default(),
-        weights: q.weights.get(i).cloned().unwrap_or_default(),
+        bits: Flags::from_words(&q.affected[i * words..(i + 1) * words]),
+        weights: q.weights[i * rows..(i + 1) * rows].to_vec(),
     }
 }
 
 fn write_selection(q: &mut ScheduledComponent, i: usize, selection: &Selection) {
-    if i >= q.slot_count() {
-        q.resize_slots(i + 1);
-    } else {
-        q.normalize();
-    }
-    q.affected[i] = selection.bits.clone();
-    q.weights[i] = selection.weights.clone();
+    let [words, rows] = strides(q);
+    q.affected[i * words..(i + 1) * words].copy_from_slice(selection.bits.words());
+    q.weights[i * rows..(i + 1) * rows].copy_from_slice(&selection.weights);
 }
 
 fn finish_slot(q: &mut ScheduledComponent, i: usize, reason: u32, code: u32, tick: u32) {
-    q.active.remove(i);
-    if i < q.reason.len() {
-        q.reason[i] = reason;
-        q.code[i] = code;
-        q.last[i] = tick;
-    }
+    q.active &= !(1u32 << i);
+    q.reason[i] = reason;
+    q.code[i] = code;
+    q.last[i] = tick;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,29 +64,19 @@ pub fn enqueue(
     delay: u32,
     duration: u32,
 ) -> Reply {
+    rt.scheduled.active &= low(S as u32);
+    let Some(i) = (0..S)
+        .filter(|&i| !slot_active(&rt.scheduled, i))
+        .min_by_key(|&i| rt.scheduled.request[i])
+    else {
+        return Reply::fail(BUSY);
+    };
     let Some(start) = tick.checked_add(delay) else {
         return Reply::fail(RANGE);
     };
     let Some(end) = start.checked_add(duration.saturating_sub(1)) else {
         return Reply::fail(RANGE);
     };
-    rt.scheduled.normalize();
-    let count = rt.scheduled.slot_count();
-    let i = if count >= INACTIVE_RETAIN_FLOOR {
-        if let Some(reuse) = (0..count)
-            .filter(|&idx| !slot_active(&rt.scheduled, idx))
-            .min_by_key(|&idx| rt.scheduled.request[idx])
-        {
-            reuse
-        } else {
-            rt.scheduled.resize_slots(count + 1);
-            count
-        }
-    } else {
-        rt.scheduled.resize_slots(count + 1);
-        count
-    };
-
     let q = &mut rt.scheduled;
     q.request[i] = request_id;
     q.start[i] = start;
@@ -101,12 +88,12 @@ pub fn enqueue(
     q.reason[i] = 0;
     q.last[i] = 0;
     write_selection(q, i, pick);
-    q.active.insert(i);
+    q.active |= 1u32 << i;
     Reply::ok(pick.bits.count(), start)
 }
 
 pub fn cancel(rt: &mut CollectionRuntime, field_id: u32, tick: u32) -> Reply {
-    rt.scheduled.normalize();
+    rt.scheduled.active &= low(S as u32);
     let Some(i) = find_slot(&rt.scheduled, field_id) else {
         return Reply::fail(NO_MATCH);
     };
@@ -119,8 +106,8 @@ pub fn cancel(rt: &mut CollectionRuntime, field_id: u32, tick: u32) -> Reply {
 }
 
 pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
-    let found = rt.and_then(|r| find_slot(&r.scheduled, which).map(|i| (r, &r.scheduled, i)));
-    if let Some((_r, q, i)) = found {
+    let found = rt.and_then(|r| find_slot(&r.scheduled, which).map(|i| (&r.scheduled, i)));
+    if let Some((q, i)) = found {
         let pick = read_selection(q, i);
         json!({
             "available": true,
@@ -134,10 +121,13 @@ pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
             "cause": q.cause.get(i).copied().unwrap_or(0),
             "reason": q.reason.get(i).copied().unwrap_or(0),
             "amount": q.amount.get(i).copied().unwrap_or(0.0),
-            "affected": pick.bits.to_words_padded(3),
+            "affected": pick.bits,
             "weights": pick.weights,
         })
     } else {
+        let rows = rt
+            .map_or(Size::SMALL, |rt| Size::of(&rt.collection))
+            .bond_rows();
         json!({
             "available": false,
             "active": false,
@@ -150,35 +140,24 @@ pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
             "cause": 0,
             "reason": 0,
             "amount": 0.0,
-            "affected": [0, 0, 0],
-            "weights": Vec::<f32>::new(),
+            "affected": Flags::sized(rows),
+            "weights": vec![0.0f32; rows],
         })
     }
 }
 
 pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
-    if rt.scheduled.active.is_empty() {
+    rt.scheduled.active &= low(S as u32);
+    if rt.scheduled.active == 0 {
         return;
     }
-    rt.scheduled.normalize();
-    let count = rt.scheduled.slot_count();
-    let mut active_slots: Vec<usize> = rt
-        .scheduled
-        .active
-        .iter()
-        .filter(|&i| i < count)
-        .collect();
-    // Drop any stale out-of-range active bits.
-    if active_slots.len() as u32 != rt.scheduled.active.count() {
-        let mut clean = BitSet::new();
-        for &i in &active_slots {
-            clean.insert(i);
-        }
-        rt.scheduled.active = clean;
-    }
-    active_slots.sort_by_key(|&i| (rt.scheduled.request[i], i));
-
-    for i in active_slots {
+    let mut left = rt.scheduled.active;
+    while left != 0 {
+        let i = (0..S)
+            .filter(|&j| (left & (1u32 << j)) != 0)
+            .min_by_key(|&j| rt.scheduled.request[j])
+            .unwrap();
+        left &= !(1u32 << i);
         if tick < rt.scheduled.start[i] {
             continue;
         }
@@ -209,30 +188,24 @@ pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
 }
 
 /// Retire only repaired joins from active scheduled fields.
-pub fn restore(rt: &mut CollectionRuntime, g: &Graph, group: &BitSet, tick: u32) {
-    if rt.scheduled.active.is_empty() {
+pub fn restore(rt: &mut CollectionRuntime, g: &Graph, group: &PartSet, tick: u32) {
+    rt.scheduled.active &= low(S as u32);
+    if rt.scheduled.active == 0 {
         return;
     }
-    rt.scheduled.normalize();
-    let count = rt.scheduled.slot_count();
-    let active_slots: Vec<usize> = rt
-        .scheduled
-        .active
-        .iter()
-        .filter(|&i| i < count)
-        .collect();
-    for i in active_slots {
+    for i in 0..S {
+        if !slot_active(&rt.scheduled, i) {
+            continue;
+        }
         let mut pick = read_selection(&rt.scheduled, i);
         for k in 0..g.b {
-            if g.edge[k].intersects(group) {
+            if g.touches(k, group) {
                 pick.bits.mark(k, false);
-                if k < pick.weights.len() {
-                    pick.weights[k] = 0.0;
-                }
+                pick.weights[k] = 0.0;
             }
         }
         write_selection(&mut rt.scheduled, i, &pick);
-        if pick.bits.is_empty() {
+        if pick.bits.count() == 0 {
             finish_slot(&mut rt.scheduled, i, RESTORED, 0, tick);
         }
     }

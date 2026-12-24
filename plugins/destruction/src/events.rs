@@ -4,6 +4,7 @@
 use crate::entity_key;
 use crate::pages::Cursor;
 use crate::schema::{ContactTailComponent, HistoryComponent};
+use crate::sets::Size;
 use serde_json::{Value, json};
 
 pub const BREAK: u32 = 1;
@@ -37,18 +38,15 @@ pub struct Event {
 }
 
 pub fn count_this_tick(history: &HistoryComponent, tick: u32) -> usize {
-    let cap = history.ring_cap();
-    if history.tick.len() < cap {
-        return 0;
-    }
-    let n = (history.regular as usize).min(cap);
+    let rows = history.rows();
+    let n = (history.regular as usize).min(rows);
     (0..n)
-        .take_while(|offset| history.tick[(history.regular as usize - 1 - offset) % cap] == tick)
+        .take_while(|offset| history.tick[(history.regular as usize - 1 - offset) % rows] == tick)
         .count()
 }
 
-fn gap(history: &HistoryComponent, cap: usize) -> u32 {
-    if history.sequence.saturating_sub(history.extra_to) < cap as u32 {
+fn gap(history: &HistoryComponent) -> u32 {
+    if history.sequence.saturating_sub(history.extra_to) < history.rows() as u32 {
         history.extra_to.saturating_sub(history.extra_from)
     } else {
         0
@@ -57,8 +55,8 @@ fn gap(history: &HistoryComponent, cap: usize) -> u32 {
 
 pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
     history.normalize();
-    let cap = history.ring_cap();
-    let k = history.regular as usize % cap;
+    let rows = history.rows();
+    let k = history.regular as usize % rows;
     history.regular = history.regular.wrapping_add(1);
     history.sequence = history
         .sequence
@@ -66,7 +64,7 @@ pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
         .expect("event sequence exhausted");
     history.lost = history
         .lost
-        .max(history.sequence.saturating_sub(cap as u32 + gap(history, cap)));
+        .max(history.sequence.saturating_sub(rows as u32 + gap(history)));
     history.tick[k] = tick;
     history.kind[k] = event.kind;
     history.part[k] = event.part;
@@ -79,67 +77,51 @@ pub fn push_regular(history: &mut HistoryComponent, tick: u32, event: Event) {
 }
 
 /// Collector for post-physics observations (`SLEEP`, `WAKE`, `LAND`, `CONTACT`, `ENTER`).
-/// Reserves lifecycle slots first; extra `CONTACT` events spill cleanly into unbounded `ContactTailComponent`.
+/// Reserves lifecycle slots first; extra `CONTACT` events spill cleanly into `ContactTailComponent`.
 pub struct Observations {
     tick: u32,
-    reserve: usize,
+    size: Size,
     remaining: usize,
     initialized: bool,
     overflow: Option<TailBuffer>,
 }
 
 struct TailBuffer {
-    tick: u32,
-    part: Vec<u32>,
-    cause: Vec<u32>,
-    material: Vec<u32>,
-    input: Vec<f32>,
-    x: Vec<f32>,
-    y: Vec<f32>,
-    z: Vec<f32>,
+    count: u32,
+    rows: ContactTailComponent,
 }
 
 impl TailBuffer {
-    fn new(tick: u32) -> Self {
-        Self {
+    fn new(tick: u32, size: Size) -> Self {
+        let mut rows = ContactTailComponent {
             tick,
-            part: Vec::new(),
-            cause: Vec::new(),
-            material: Vec::new(),
-            input: Vec::new(),
-            x: Vec::new(),
-            y: Vec::new(),
-            z: Vec::new(),
-        }
+            ..Default::default()
+        };
+        rows.fit(size);
+        Self { count: 0, rows }
     }
 
     fn push(&mut self, e: Event) {
-        self.part.push(e.part);
-        self.cause.push(e.cause);
-        self.material.push(e.material);
-        self.input.push(e.input);
-        self.x.push(e.point[0]);
-        self.y.push(e.point[1]);
-        self.z.push(e.point[2]);
-    }
-
-    fn write_to(&self, dst: &mut ContactTailComponent) {
-        dst.tick = self.tick;
-        dst.part.clone_from(&self.part);
-        dst.cause.clone_from(&self.cause);
-        dst.material.clone_from(&self.material);
-        dst.input.clone_from(&self.input);
-        dst.x.clone_from(&self.x);
-        dst.y.clone_from(&self.y);
-        dst.z.clone_from(&self.z);
+        let i = self.count as usize;
+        if i >= self.rows.part.len() {
+            return;
+        }
+        self.count += 1;
+        self.rows.part[i] = e.part;
+        self.rows.cause[i] = e.cause;
+        self.rows.material[i] = e.material;
+        self.rows.input[i] = e.input;
+        self.rows.x[i] = e.point[0];
+        self.rows.y[i] = e.point[1];
+        self.rows.z[i] = e.point[2];
     }
 }
 
 impl Observations {
-    pub fn new(tick: u32, parts: usize) -> Self {
+    pub fn new(tick: u32, size: Size) -> Self {
         Self {
             tick,
-            reserve: 2 * parts,
+            size,
             remaining: 0,
             initialized: false,
             overflow: None,
@@ -149,14 +131,14 @@ impl Observations {
     pub fn push(&mut self, history: &mut HistoryComponent, event: Event) {
         if !self.initialized {
             history.normalize();
-            let cap = history.ring_cap();
-            self.remaining = cap.saturating_sub(self.reserve + count_this_tick(history, self.tick));
+            let taken = self.size.reserve() + count_this_tick(history, self.tick);
+            self.remaining = history.rows().saturating_sub(taken);
             self.initialized = true;
         }
         if event.kind == CONTACT {
             if self.remaining == 0 {
                 self.overflow
-                    .get_or_insert_with(|| TailBuffer::new(self.tick))
+                    .get_or_insert_with(|| TailBuffer::new(self.tick, self.size))
                     .push(event);
                 return;
             }
@@ -170,22 +152,21 @@ impl Observations {
         history: &mut HistoryComponent,
         tail_comp: &mut ContactTailComponent,
     ) -> u32 {
-        let Some(ref tail) = self.overflow else {
+        let Some(tail) = self.overflow.take() else {
             return 0;
         };
-        let count = tail.part.len() as u32;
-        if count == 0 {
+        if tail.count == 0 {
             return 0;
         }
         history.lost = history.lost.max(history.extra_to);
         history.extra_from = history.sequence;
         history.sequence = history
             .sequence
-            .checked_add(count)
+            .checked_add(tail.count)
             .expect("event sequence exhausted");
         history.extra_to = history.sequence;
-        tail.write_to(tail_comp);
-        count
+        *tail_comp = tail.rows;
+        tail.count
     }
 }
 

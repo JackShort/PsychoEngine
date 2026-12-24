@@ -1,403 +1,20 @@
-//! Dynamic deterministic bitsets, connected components, preallocated collider selection,
-//! world-space pose transforms (`glam`), and support-path BFS queries.
+//! Which parts hang together, which body carries each group of them, where those bodies are,
+//! and the shortest way from a part to an anchor.
 
 use crate::partition;
+use crate::sets::{Edge, Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
-use crate::{CONFLICT, LIMIT, MALFORMED, MISSING, POOL};
+use crate::{CONFLICT, LIMIT, MALFORMED, MAX_BONDS, MAX_PARTS, MISSING, POOL};
 use glam::{Quat, Vec3};
-use serde::de::{self, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use world::Physics;
-use world::budgets::SAFE_MAX_COUNT;
 
-/// Canonical dynamic bitset backed by `Vec<u32>` with no trailing zero words.
-///
-/// Serializes compactly as a single JSON `u32` integer whenever all set bits are `< 32`
-/// (preserving 100% backwards compatibility with existing `<= 32`-part assemblies and scripts),
-/// and as an array of little-endian 32-bit words (`[w0, w1, ...]`) when any bit `>= 32` is set.
-/// Deserializes from either an integer (`u32`/`u64`) or an array of `u32` words.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BitSet {
-    words: Vec<u32>,
-}
+pub use crate::sets::low;
 
-impl BitSet {
-    #[inline]
-    pub const fn new() -> Self {
-        Self { words: Vec::new() }
-    }
-
-    #[inline]
-    pub fn from_u32(v: u32) -> Self {
-        if v == 0 {
-            Self::new()
-        } else {
-            Self { words: vec![v] }
-        }
-    }
-
-    #[inline]
-    pub fn from_u64(v: u64) -> Self {
-        let lo = v as u32;
-        let hi = (v >> 32) as u32;
-        if hi != 0 {
-            Self {
-                words: vec![lo, hi],
-            }
-        } else {
-            Self::from_u32(lo)
-        }
-    }
-
-    #[inline]
-    pub fn from_words(mut words: Vec<u32>) -> Self {
-        while words.last() == Some(&0) {
-            words.pop();
-        }
-        Self { words }
-    }
-
-    #[inline]
-    pub fn from_bit(i: usize) -> Self {
-        let mut s = Self::new();
-        s.insert(i);
-        s
-    }
-
-    #[inline]
-    pub fn from_pair(a: usize, b: usize) -> Self {
-        let mut s = Self::new();
-        s.insert(a);
-        s.insert(b);
-        s
-    }
-
-    /// Build a bitset with bits `0..n` set.
-    pub fn low(n: usize) -> Self {
-        if n == 0 {
-            return Self::new();
-        }
-        let full = n / 32;
-        let rem = n % 32;
-        let mut words = vec![u32::MAX; full];
-        if rem > 0 {
-            words.push((1u32 << rem) - 1);
-        }
-        Self { words }
-    }
-
-    #[inline]
-    fn trim(&mut self) {
-        while self.words.last() == Some(&0) {
-            self.words.pop();
-        }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
-    }
-
-    #[inline]
-    pub fn low_u32(&self) -> u32 {
-        self.words.first().copied().unwrap_or(0)
-    }
-
-    #[inline]
-    pub fn words(&self) -> &[u32] {
-        &self.words
-    }
-
-    pub fn words_padded(&self, min_words: usize) -> Vec<u32> {
-        let len = self.words.len().max(min_words);
-        let mut out = vec![0u32; len];
-        out[..self.words.len()].copy_from_slice(&self.words);
-        out
-    }
-
-    #[inline]
-    pub fn has(&self, i: usize) -> bool {
-        let w = i / 32;
-        w < self.words.len() && (self.words[w] & (1u32 << (i % 32))) != 0
-    }
-
-    #[inline]
-    pub fn insert(&mut self, i: usize) {
-        let w = i / 32;
-        if w >= self.words.len() {
-            self.words.resize(w + 1, 0);
-        }
-        self.words[w] |= 1u32 << (i % 32);
-    }
-
-    #[inline]
-    pub fn remove(&mut self, i: usize) {
-        let w = i / 32;
-        if w < self.words.len() {
-            self.words[w] &= !(1u32 << (i % 32));
-            self.trim();
-        }
-    }
-
-    #[inline]
-    pub fn mark(&mut self, i: usize, yes: bool) {
-        if yes {
-            self.insert(i);
-        } else {
-            self.remove(i);
-        }
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.words.clear();
-    }
-
-    #[inline]
-    pub fn count(&self) -> u32 {
-        self.words.iter().map(|w| w.count_ones()).sum()
-    }
-
-    /// Lowest set bit index, if any.
-    #[inline]
-    pub fn first(&self) -> Option<usize> {
-        for (wi, &w) in self.words.iter().enumerate() {
-            if w != 0 {
-                return Some(wi * 32 + w.trailing_zeros() as usize);
-            }
-        }
-        None
-    }
-
-    /// If exactly two bits are set, returns `(a, b)` with `a < b`.
-    pub fn pair(&self) -> Option<(usize, usize)> {
-        let mut it = self.iter();
-        let a = it.next()?;
-        let b = it.next()?;
-        if it.next().is_some() {
-            return None;
-        }
-        Some((a, b))
-    }
-
-    #[inline]
-    pub fn iter(&self) -> BitSetIter<'_> {
-        let current = self.words.first().copied().unwrap_or(0);
-        BitSetIter {
-            words: &self.words,
-            word_idx: 0,
-            current,
-        }
-    }
-
-    #[inline]
-    pub fn is_subset_of(&self, other: &Self) -> bool {
-        if self.words.len() > other.words.len() {
-            return false;
-        }
-        for (i, &w) in self.words.iter().enumerate() {
-            if w & !other.words[i] != 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[inline]
-    pub fn intersects(&self, other: &Self) -> bool {
-        let len = self.words.len().min(other.words.len());
-        for i in 0..len {
-            if self.words[i] & other.words[i] != 0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn union_with(&mut self, other: &Self) {
-        if other.words.len() > self.words.len() {
-            self.words.resize(other.words.len(), 0);
-        }
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            *dst |= src;
-        }
-    }
-
-    pub fn intersect_with(&mut self, other: &Self) {
-        let len = self.words.len().min(other.words.len());
-        self.words.truncate(len);
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            *dst &= src;
-        }
-        self.trim();
-    }
-
-    pub fn difference_with(&mut self, other: &Self) {
-        let len = self.words.len().min(other.words.len());
-        for i in 0..len {
-            self.words[i] &= !other.words[i];
-        }
-        self.trim();
-    }
-
-    pub fn union(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        out.union_with(other);
-        out
-    }
-
-    pub fn intersection(&self, other: &Self) -> Self {
-        let len = self.words.len().min(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            words.push(self.words[i] & other.words[i]);
-        }
-        Self::from_words(words)
-    }
-
-    pub fn difference(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        out.difference_with(other);
-        out
-    }
-
-    pub fn symmetric_difference(&self, other: &Self) -> Self {
-        let len = self.words.len().max(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            let a = self.words.get(i).copied().unwrap_or(0);
-            let b = other.words.get(i).copied().unwrap_or(0);
-            words.push(a ^ b);
-        }
-        Self::from_words(words)
-    }
-
-    pub fn to_json_compact(&self) -> Value {
-        if self.words.len() <= 1 {
-            json!(self.low_u32())
-        } else {
-            json!(self.words)
-        }
-    }
-
-    pub fn from_json(value: &Value) -> Option<Self> {
-        match value {
-            Value::Number(n) => n.as_u64().map(Self::from_u64),
-            Value::Array(arr) => {
-                let mut words = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let v = item.as_u64().and_then(|u| u32::try_from(u).ok())?;
-                    words.push(v);
-                }
-                Some(Self::from_words(words))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl From<u32> for BitSet {
-    #[inline]
-    fn from(v: u32) -> Self {
-        Self::from_u32(v)
-    }
-}
-
-impl From<u64> for BitSet {
-    #[inline]
-    fn from(v: u64) -> Self {
-        Self::from_u64(v)
-    }
-}
-
-impl From<Vec<u32>> for BitSet {
-    #[inline]
-    fn from(v: Vec<u32>) -> Self {
-        Self::from_words(v)
-    }
-}
-
-impl Serialize for BitSet {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.words.len() <= 1 {
-            serializer.serialize_u32(self.low_u32())
-        } else {
-            self.words.serialize(serializer)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for BitSet {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BitSetVisitor;
-        impl<'de> Visitor<'de> for BitSetVisitor {
-            type Value = BitSet;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a non-negative integer bitmask or an array of u32 words")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(BitSet::from_u64(v))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(E::custom("bitmask cannot be negative"));
-                }
-                Ok(BitSet::from_u64(v as u64))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut words = Vec::new();
-                while let Some(w) = seq.next_element::<u32>()? {
-                    words.push(w);
-                }
-                Ok(BitSet::from_words(words))
-            }
-        }
-        deserializer.deserialize_any(BitSetVisitor)
-    }
-}
-
-pub struct BitSetIter<'a> {
-    words: &'a [u32],
-    word_idx: usize,
-    current: u32,
-}
-
-impl<'a> Iterator for BitSetIter<'a> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        while self.current == 0 {
-            self.word_idx += 1;
-            if self.word_idx >= self.words.len() {
-                return None;
-            }
-            self.current = self.words[self.word_idx];
-        }
-        let bit = self.current.trailing_zeros() as usize;
-        self.current &= self.current - 1;
-        Some(self.word_idx * 32 + bit)
-    }
-}
-
-#[inline]
-pub fn low(n: u32) -> u32 {
-    if n >= 32 { u32::MAX } else { (1u32 << n) - 1 }
-}
-
-#[inline]
-pub fn take(x: &mut u32) -> usize {
-    let i = x.trailing_zeros() as usize;
-    *x &= x.wrapping_sub(1);
-    i
-}
+/// No body, part or row.
+pub const NONE: u32 = u32::MAX;
 
 #[inline]
 pub fn quat_from_arr(q: [f32; 4]) -> Quat {
@@ -409,201 +26,418 @@ pub fn quat_from_arr(q: [f32; 4]) -> Quat {
     }
 }
 
-/// Dynamic bond bitset replacing the legacy fixed `[u32; 3]` (`96`-bond) flag mask.
-///
-/// Serializes as a JSON array of `u32` words (padded to at least 3 words for backwards
-/// compatibility with existing `<= 96`-bond JSON queries and fixtures, growing automatically
-/// for `> 96` bonds).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Flags(pub BitSet);
+/// Body IDs are looked up for every contact of a tick, so they need a quick hash. Nothing iterates
+/// over a map that uses it.
+#[derive(Default)]
+pub struct IdHasher(u64);
 
-impl Flags {
-    #[inline]
-    pub const fn new() -> Self {
-        Self(BitSet::new())
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
     }
-
-    #[inline]
-    pub fn from_words(words: Vec<u32>) -> Self {
-        Self(BitSet::from_words(words))
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(value.into());
     }
-
-    #[inline]
-    pub fn has(&self, i: usize) -> bool {
-        self.0.has(i)
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value.into());
     }
-
-    #[inline]
-    pub fn mark(&mut self, i: usize, yes: bool) {
-        self.0.mark(i, yes);
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-
-    #[inline]
-    pub fn count(&self) -> u32 {
-        self.0.count()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    #[inline]
-    pub fn changed(&self, other: &Self) -> Self {
-        Self(self.0.symmetric_difference(&other.0))
-    }
-
-    #[inline]
-    pub fn to_words_padded(&self, min_words: usize) -> Vec<u32> {
-        self.0.words_padded(min_words)
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
     }
 }
 
-impl From<[u32; 3]> for Flags {
-    fn from(w: [u32; 3]) -> Self {
-        Self(BitSet::from_words(w.to_vec()))
-    }
+pub type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+/// A number for one part. The sum over a set tells sets apart before their members are compared.
+#[inline]
+fn weight(part: usize) -> u64 {
+    let mut x = (part as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ x >> 31
 }
 
-impl Serialize for Flags {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.words_padded(3).serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Flags {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BitSet::deserialize(deserializer).map(Flags)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
-    pub owners: Vec<Option<String>>,
-    pub supported: BitSet,
+/// Size of a set and the sum of its weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Print {
     pub count: u32,
+    sum: u64,
 }
 
+impl Print {
+    pub fn add_part(&mut self, part: usize) {
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(weight(part));
+    }
+
+    pub fn joined(self, other: Self) -> Self {
+        Self {
+            count: self.count + other.count,
+            sum: self.sum.wrapping_add(other.sum),
+        }
+    }
+}
+
+/// Body of each part. Slot `i` below the number of parts is the holder of part `i`. The rows of the
+/// pool follow.
+#[derive(Clone, Debug)]
+pub struct Owners {
+    pub slot: Vec<u32>,
+    first: Vec<u32>,
+    next: Vec<u32>,
+}
+
+impl PartialEq for Owners {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+    }
+}
+
+impl Owners {
+    fn new(slot: Vec<u32>, slots: usize) -> Self {
+        let mut first = vec![NONE; slots];
+        let mut next = vec![NONE; slot.len()];
+        for (i, body) in slot
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, body)| **body != NONE)
+        {
+            next[i] = std::mem::replace(&mut first[*body as usize], i as u32);
+        }
+        Self { slot, first, next }
+    }
+
+    /// The lowest part of a body, if it carries any.
+    #[inline]
+    pub fn first(&self, slot: u32) -> Option<usize> {
+        self.first
+            .get(slot as usize)
+            .copied()
+            .filter(|i| *i != NONE)
+            .map(|i| i as usize)
+    }
+
+    /// Parts of a body, lowest first.
+    pub fn parts(&self, slot: u32) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.first(slot), |i| {
+            Some(self.next[*i])
+                .filter(|i| *i != NONE)
+                .map(|i| i as usize)
+        })
+    }
+}
+
+/// What a set of broken bonds and anchors makes of the assembly.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub owners: Owners,
+    pub supported: PartSet,
+    /// Loose bodies.
+    pub count: u32,
+    /// Bonds that must break as well, because a loose group is divided between bodies (`split`).
+    pub cuts: Vec<u32>,
+    /// Lowest part of the divided group that each part was in, or `NONE`. Empty without `cuts`.
+    pub group: Vec<u32>,
+}
+
+/// What a graph is made from.
+#[derive(Clone, Debug, Default)]
+pub struct Spec {
+    pub revision: u32,
+    pub part_ids: Vec<u32>,
+    pub bonds: Vec<u32>,
+    pub edge: Vec<Edge>,
+    pub hold: Vec<Option<String>>,
+    pub free: bool,
+    pub split: bool,
+    pub rate: u32,
+    pub limit: u32,
+    pub masks: Vec<PartSet>,
+    pub pool: Vec<Option<String>>,
+}
+
+/// The fixed part of an assembly with its lookups. Damage and ownership live in the components.
 #[derive(Clone, Debug)]
 pub struct Graph {
     pub revision: u32,
     pub n: usize,
-    pub bits: BitSet,
     pub b: usize,
+    /// Every part.
+    pub bits: PartSet,
     pub part_ids: Vec<u32>,
     pub bonds: Vec<u32>,
-    pub edge: Vec<BitSet>,
-    pub thresholds: Vec<f32>,
+    /// Part indices of both ends of each bond, lowest first. Nothing if they are not two parts.
+    pub edge: Vec<Option<[u32; 2]>>,
     pub hold: Vec<Option<String>>,
     pub free: bool,
+    /// Divide a loose group that no body was made for.
+    pub split: bool,
     pub rate: u32,
     pub limit: u32,
-    pub masks: Vec<BitSet>,
+    pub masks: Vec<PartSet>,
     pub pool: Vec<Option<String>>,
-    pub len: usize,
+    /// Bonds of part `i` with their other ends: `links[start[i]..start[i + 1]]`, in bond order.
+    start: Vec<u32>,
+    links: Vec<[u32; 2]>,
+    prints: Vec<Print>,
+    rows: IdMap<Print, u32>,
+    slots: IdMap<String, u32>,
+    /// Pool rows from the largest set to the smallest, then in the order of the pool.
+    by_size: Vec<u32>,
+    /// True if no set of broken bonds can be refused, whatever the anchors are.
+    always: bool,
 }
 
 impl Graph {
-    pub fn from_runtime(rt: &CollectionRuntime) -> Self {
-        let c = &rt.collection;
-        let l = &rt.links;
-        let d = &rt.dispatch;
-        let n = c.count as usize;
-        let b = c.bonds as usize;
-        let len = (d.pool_size as usize)
-            .min(d.members.len())
-            .min(d.bodies.len());
-        let mut part_ids = vec![0u32; n];
-        for i in 0..n.min(c.part.len()) {
-            part_ids[i] = c.part[i];
-        }
-        let mut bonds = vec![0u32; b];
-        let mut edge = vec![BitSet::new(); b];
-        let mut thresholds = vec![0.0f32; b];
-        for i in 0..b {
-            if i < l.id.len() {
-                bonds[i] = l.id[i];
-            }
-            if i < l.edge.len() {
-                edge[i] = l.edge[i].clone();
-            }
-            if i < l.threshold.len() {
-                thresholds[i] = l.threshold[i];
-            }
-        }
-        let hold = (0..n)
-            .map(|i| c.hold.get(i).cloned().flatten())
-            .collect();
-        Self {
-            revision: c.revision,
-            n,
-            bits: BitSet::low(n),
-            b,
+    pub fn new(spec: Spec) -> Self {
+        let Spec {
+            revision,
             part_ids,
             bonds,
             edge,
-            thresholds,
             hold,
+            free,
+            split,
+            rate,
+            limit,
+            masks,
+            pool,
+        } = spec;
+        let (n, b) = (part_ids.len(), bonds.len());
+        let edge: Vec<Option<[u32; 2]>> = (0..b)
+            .map(|k| edge.get(k)?.ends().filter(|[_, high]| (*high as usize) < n))
+            .collect();
+        let mut start = vec![0u32; n + 1];
+        for part in edge.iter().flatten().flatten() {
+            start[*part as usize + 1] += 1;
+        }
+        for i in 0..n {
+            start[i + 1] += start[i];
+        }
+        let mut fill = start.clone();
+        let mut links = vec![[0; 2]; start[n] as usize];
+        for (k, ends) in edge.iter().enumerate() {
+            let Some([i, j]) = *ends else { continue };
+            for (from, to) in [(i, j), (j, i)] {
+                let at = &mut fill[from as usize];
+                links[*at as usize] = [k as u32, to];
+                *at += 1;
+            }
+        }
+        let prints: Vec<Print> = masks
+            .iter()
+            .map(|mask| {
+                let mut print = Print::default();
+                mask.iter().for_each(|i| print.add_part(i));
+                print
+            })
+            .collect();
+        let mut rows = IdMap::default();
+        let mut slots = IdMap::default();
+        for (row, print) in prints.iter().enumerate() {
+            rows.entry(*print).or_insert(row as u32);
+        }
+        let bodies = hold.iter().take(n).chain(&pool).enumerate();
+        for (slot, id) in bodies.filter_map(|(slot, id)| Some((slot, id.as_ref()?))) {
+            slots.entry(id.clone()).or_insert(slot as u32);
+        }
+        let mut by_size: Vec<u32> = (0..masks.len() as u32).collect();
+        by_size.sort_by_key(|row| std::cmp::Reverse(prints[*row as usize].count));
+        let mut alone = PartSet::sized(n);
+        for (mask, print) in masks.iter().zip(&prints) {
+            if print.count == 1 {
+                alone.add(mask);
+            }
+        }
+        let bits = PartSet::first_n(n);
+        let always = split
+            && alone == bits
+            && limit as usize >= n
+            && edge.iter().all(Option::is_some)
+            && (free || (hold.len() >= n && hold.iter().take(n).all(Option::is_some)));
+        Self {
+            revision,
+            n,
+            b,
+            bits,
+            part_ids,
+            bonds,
+            edge,
+            hold,
+            free,
+            split,
+            rate,
+            limit,
+            masks,
+            pool,
+            start,
+            links,
+            prints,
+            rows,
+            slots,
+            by_size,
+            always,
+        }
+    }
+
+    pub fn from_runtime(rt: &CollectionRuntime) -> Self {
+        let (c, l, d) = (&rt.collection, &rt.links, &rt.dispatch);
+        let size = Size::of(c);
+        let len = (d.pool_size as usize)
+            .min(d.members.len())
+            .min(d.bodies.len());
+        fn row<T: Clone + Default>(from: &[T], count: usize) -> Vec<T> {
+            let mut out = from[..count.min(from.len())].to_vec();
+            out.resize(count, T::default());
+            out
+        }
+        Self::new(Spec {
+            revision: c.revision,
+            part_ids: row(&c.part, size.parts),
+            bonds: row(&l.id, size.bonds),
+            edge: row(&l.edge, size.bonds),
+            hold: row(&c.hold, size.parts),
             free: c.free,
+            split: c.split,
             rate: c.rate,
             limit: c.active,
             masks: d.members[..len].to_vec(),
             pool: d.bodies[..len].to_vec(),
-            len,
-        }
+        })
+    }
+
+    /// True if the graph was made from these settings. The names and sets of a running assembly
+    /// never change.
+    pub fn fits(&self, rt: &CollectionRuntime) -> bool {
+        let (c, size) = (&rt.collection, Size::of(&rt.collection));
+        let settings = (
+            self.revision,
+            self.n,
+            self.b,
+            self.free,
+            self.split,
+            self.rate,
+            self.limit,
+        );
+        settings
+            == (
+                c.revision, size.parts, size.bonds, c.free, c.split, c.rate, c.active,
+            )
+            && self.masks.len() == (rt.dispatch.pool_size as usize).min(rt.dispatch.members.len())
     }
 
     pub fn index(&self, k: u32) -> Option<usize> {
         if k == 0 {
             return None;
         }
-        self.bonds[..self.b].iter().position(|x| *x == k)
+        // Keys ascend in every assembly that `validate` accepts.
+        self.bonds
+            .binary_search(&k)
+            .ok()
+            .or_else(|| self.bonds.iter().position(|x| *x == k))
     }
 
-    pub fn valid(&self, mask: &BitSet) -> bool {
-        !mask.is_empty() && mask.is_subset_of(&self.bits)
+    /// Bonds of one part with the part at their other end.
+    #[inline]
+    pub fn links(&self, part: usize) -> &[[u32; 2]] {
+        &self.links[self.start[part] as usize..self.start[part + 1] as usize]
     }
 
-    pub fn validate(&self) -> Result<(), u32> {
-        if self.revision == 0 || self.n == 0 || self.n > SAFE_MAX_COUNT || self.b > SAFE_MAX_COUNT {
+    /// True if an end of the bond is in the set.
+    pub fn touches(&self, bond: usize, set: &PartSet) -> bool {
+        self.edge[bond].is_some_and(|ends| ends.iter().any(|part| set.has(*part as usize)))
+    }
+
+    /// The holder or pool body with this ID.
+    #[inline]
+    pub fn slot(&self, id: &str) -> Option<u32> {
+        self.slots.get(id).copied()
+    }
+
+    pub fn body(&self, slot: u32) -> Option<&String> {
+        let slot = slot as usize;
+        if slot < self.n {
+            self.hold.get(slot)?.as_ref()
+        } else {
+            self.pool.get(slot - self.n)?.as_ref()
+        }
+    }
+
+    /// The pool row that a slot stands for.
+    pub fn row(&self, slot: u32) -> Option<usize> {
+        (slot as usize)
+            .checked_sub(self.n)
+            .filter(|row| *row < self.pool.len())
+    }
+
+    pub fn owners(&self, names: &[Option<String>]) -> Owners {
+        let slot = (0..self.n)
+            .map(|i| match names.get(i) {
+                Some(Some(id)) if self.hold[i].as_ref() == Some(id) => i as u32,
+                Some(Some(id)) => self.slot(id).unwrap_or(NONE),
+                _ => NONE,
+            })
+            .collect();
+        Owners::new(slot, self.n + self.pool.len())
+    }
+
+    /// Write the ID of the body of each part.
+    pub fn name(&self, owners: &Owners, names: &mut [Option<String>]) {
+        for (i, name) in names.iter_mut().enumerate() {
+            let id = owners.slot.get(i).and_then(|slot| self.body(*slot));
+            if name.as_ref() != id {
+                *name = id.cloned();
+            }
+        }
+    }
+
+    pub fn valid(&self, set: &PartSet) -> bool {
+        !set.is_empty() && set.within(&self.bits)
+    }
+
+    pub fn validate(&self, thresholds: &[f32]) -> Result<(), u32> {
+        if self.revision == 0 || self.n == 0 || self.n > MAX_PARTS || self.b > MAX_BONDS {
             return Err(MALFORMED);
         }
-        let mut seen_parts = BTreeSet::new();
-        let mut seen_holds = BTreeSet::new();
-        let pool_names: BTreeSet<&str> = self.pool[..self.len]
-            .iter()
-            .filter_map(|o| o.as_deref())
-            .collect();
+        let pool: HashSet<&String> = self.pool.iter().flatten().collect();
+        let mut parts = HashSet::new();
+        let mut holders = HashSet::new();
         for i in 0..self.n {
-            if self.part_ids[i] == 0 || !seen_parts.insert(self.part_ids[i]) {
+            if self.part_ids[i] == 0 || !parts.insert(self.part_ids[i]) {
                 return Err(MALFORMED);
             }
-            if let Some(ref h) = self.hold[i] {
-                if !seen_holds.insert(h.as_str()) || pool_names.contains(h.as_str()) {
-                    return Err(CONFLICT);
-                }
+            if let Some(holder) = &self.hold[i]
+                && (!holders.insert(holder) || pool.contains(holder))
+            {
+                return Err(CONFLICT);
             }
         }
-        let mut seen_pool_names = BTreeSet::new();
-        let mut seen_masks = BTreeSet::new();
-        for i in 0..self.len {
-            let Some(ref body_id) = self.pool[i] else {
-                return Err(MALFORMED);
-            };
-            if !self.valid(&self.masks[i])
-                || body_id.is_empty()
-                || !seen_pool_names.insert(body_id.as_str())
-                || !seen_masks.insert(&self.masks[i])
+        let mut names = HashSet::new();
+        for (row, id) in self.pool.iter().enumerate() {
+            // Two rows with one set: the second does not find itself.
+            let own = self.exact(self.prints[row], |i| self.masks[row].has(i)) == Some(row as u32);
+            if !self.valid(&self.masks[row])
+                || !own
+                || !id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && names.insert(id))
             {
                 return Err(MALFORMED);
             }
         }
-        for i in 0..self.b {
-            if !self.valid(&self.edge[i])
-                || self.edge[i].count() != 2
-                || self.bonds[i] == 0
-                || (i > 0 && self.bonds[i] <= self.bonds[i - 1])
-                || self.thresholds[i] <= 0.0
+        for k in 0..self.b {
+            if self.edge[k].is_none()
+                || self.bonds[k] == 0
+                || (k > 0 && self.bonds[k] <= self.bonds[k - 1])
+                || thresholds.get(k).is_none_or(|x| *x <= 0.0)
             {
                 return Err(MALFORMED);
             }
@@ -611,87 +445,157 @@ impl Graph {
         Ok(())
     }
 
-    pub fn solve(&self, failed: &Flags, pins: &BitSet) -> Result<Layout, u32> {
-        if !pins.is_subset_of(&self.bits) || (!pins.is_empty() && self.free) {
-            return Err(CONFLICT);
-        }
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); self.n];
-        for k in 0..self.b {
-            if failed.has(k) {
-                continue;
-            }
-            let Some((i, j)) = self.edge[k].pair() else {
-                return Err(MALFORMED);
-            };
-            if j >= self.n {
-                return Err(MALFORMED);
-            }
-            adj[i].push(j);
-            adj[j].push(i);
-        }
-        let pool_map: BTreeMap<&BitSet, usize> = self.masks[..self.len]
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| (m, idx))
-            .collect();
-        let mut layout = Layout {
-            owners: vec![None; self.n],
-            supported: BitSet::new(),
-            count: 0,
-        };
-        let mut visited = vec![false; self.n];
-        let mut queue = Vec::new();
-        let mut members = Vec::new();
-        for root in 0..self.n {
-            if visited[root] {
-                continue;
-            }
-            visited[root] = true;
-            queue.clear();
-            members.clear();
-            queue.push(root);
-            let mut cursor = 0usize;
-            let mut component = BitSet::new();
-            let mut is_supported = false;
-            while cursor < queue.len() {
-                let u = queue[cursor];
-                cursor += 1;
-                members.push(u);
-                component.insert(u);
-                if pins.has(u) {
-                    is_supported = true;
+    /// The first pool row made for exactly this set.
+    pub fn exact(&self, print: Print, has: impl Fn(usize) -> bool) -> Option<u32> {
+        let row = *self.rows.get(&print)?;
+        self.masks[row as usize].iter().all(has).then_some(row)
+    }
+
+    /// True if the parts of a pool row hang together without help from outside it.
+    fn connected(
+        &self,
+        row: usize,
+        failed: &Flags,
+        seen: &mut [u32],
+        queue: &mut Vec<usize>,
+    ) -> bool {
+        let mask = &self.masks[row];
+        let mark = row as u32;
+        queue.clear();
+        queue.extend(mask.first());
+        queue.iter().for_each(|i| seen[*i] = mark);
+        let mut cursor = 0;
+        while let Some(i) = queue.get(cursor).copied() {
+            cursor += 1;
+            for [bond, other] in self.links(i) {
+                let other = *other as usize;
+                if seen[other] != mark && !failed.has(*bond as usize) && mask.has(other) {
+                    seen[other] = mark;
+                    queue.push(other);
                 }
-                for &v in &adj[u] {
-                    if !visited[v] {
-                        visited[v] = true;
-                        queue.push(v);
+            }
+        }
+        queue.len() == self.prints[row].count as usize
+    }
+
+    pub fn check_pins(&self, pins: &PartSet) -> Result<(), u32> {
+        if !pins.within(&self.bits) || (self.free && !pins.is_empty()) {
+            Err(CONFLICT)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Find the groups that `failed` leaves and a body for each.
+    ///
+    /// With `split`, a loose group that no body was made for is divided. The largest body whose parts
+    /// all lie in what is left of the group, and hang together, takes its parts first. Equal ones go
+    /// in the order of the pool. The bonds between the bodies come back in `cuts`. Once those have
+    /// failed too, each body is a group of its own and the same answer needs no division.
+    pub fn solve(&self, failed: &Flags, pins: &PartSet) -> Result<Layout, u32> {
+        self.check_pins(pins)?;
+        if (0..self.b).any(|k| self.edge[k].is_none() && !failed.has(k)) {
+            return Err(MALFORMED);
+        }
+        let mut slot = vec![NONE; self.n];
+        // Lowest part of the group that each part hangs in.
+        let mut root_of = vec![NONE; self.n];
+        let mut supported = PartSet::sized(self.n);
+        let mut count = 0u32;
+        let mut group = Vec::new();
+        let mut left = 0usize;
+        let mut queue = Vec::with_capacity(self.n);
+        for root in 0..self.n {
+            if root_of[root] != NONE {
+                continue;
+            }
+            root_of[root] = root as u32;
+            queue.clear();
+            queue.push(root);
+            let mut print = Print::default();
+            let mut held = false;
+            let mut cursor = 0;
+            while let Some(i) = queue.get(cursor).copied() {
+                cursor += 1;
+                held |= pins.has(i);
+                print.add_part(i);
+                for [bond, other] in self.links(i) {
+                    let other = *other as usize;
+                    if root_of[other] == NONE && !failed.has(*bond as usize) {
+                        root_of[other] = root as u32;
+                        queue.push(other);
                     }
                 }
             }
-            if is_supported {
-                layout.supported.union_with(&component);
-                for &i in &members {
-                    let Some(ref holder) = self.hold[i] else {
+            if held {
+                for &i in &queue {
+                    if self.hold[i].is_none() {
                         return Err(MISSING);
-                    };
-                    layout.owners[i] = Some(holder.clone());
+                    }
+                    slot[i] = i as u32;
+                    supported.mark(i, true);
                 }
+                continue;
+            }
+            if let Some(row) = self.exact(print, |i| root_of.get(i) == Some(&(root as u32))) {
+                count += 1;
+                for &i in &queue {
+                    slot[i] = (self.n + row as usize) as u32;
+                }
+            } else if self.split {
+                group.resize(self.n, NONE);
+                queue.iter().for_each(|i| group[*i] = root as u32);
+                left += queue.len();
             } else {
-                layout.count += 1;
-                if layout.count > self.limit {
-                    return Err(LIMIT);
-                }
-                let &which = pool_map.get(&component).ok_or(POOL)?;
-                let body_id = self.pool[which].clone().ok_or(POOL)?;
-                for &i in &members {
-                    layout.owners[i] = Some(body_id.clone());
-                }
+                return Err(if count + 1 > self.limit { LIMIT } else { POOL });
+            }
+            if count > self.limit {
+                return Err(LIMIT);
             }
         }
-        Ok(layout)
+        let mut cuts = Vec::new();
+        if left > 0 {
+            let mut touched = vec![NONE; self.n];
+            for &row in &self.by_size {
+                let row = row as usize;
+                let open = |i: usize| i < self.n && group[i] != NONE && slot[i] == NONE;
+                if left == 0 {
+                    break;
+                }
+                if self.masks[row].iter().all(open)
+                    && self.connected(row, failed, &mut touched, &mut queue)
+                {
+                    count += 1;
+                    left -= queue.len();
+                    queue.iter().for_each(|i| slot[*i] = (self.n + row) as u32);
+                }
+            }
+            if count > self.limit {
+                return Err(LIMIT);
+            }
+            if left > 0 {
+                return Err(POOL);
+            }
+            let between = |k: &usize| {
+                self.edge[*k].is_some_and(|[i, j]| {
+                    group[i as usize] != NONE
+                        && slot[i as usize] != slot[j as usize]
+                        && !failed.has(*k)
+                })
+            };
+            cuts = (0..self.b).filter(between).map(|k| k as u32).collect();
+        }
+        Ok(Layout {
+            owners: Owners::new(slot, self.n + self.pool.len()),
+            supported,
+            count,
+            cuts,
+            group,
+        })
     }
 
-    pub fn initial(&self, rt: &CollectionRuntime) -> (Flags, BitSet) {
+    /// Broken bonds and anchors that the next change starts from.
+    pub fn initial(&self, rt: &CollectionRuntime) -> (Flags, PartSet) {
         if rt.dispatch.effective != 0 {
             (rt.dispatch.plan.clone(), rt.dispatch.plan_pins.clone())
         } else {
@@ -699,34 +603,46 @@ impl Graph {
         }
     }
 
+    pub fn pending(&self, current: &Flags, goal: &Flags) -> bool {
+        current.changed(goal).first().is_some_and(|k| k < self.b)
+    }
+
+    /// The first `rate` changes on the way from `current` to `goal`, in the order of the bonds.
     pub fn next(&self, current: &Flags, goal: &Flags) -> Flags {
         let mut step = current.clone();
-        let mut budget = self.rate;
-        for i in 0..self.b {
-            if current.has(i) != goal.has(i) {
-                step.mark(i, goal.has(i));
-                budget = budget.saturating_sub(1);
-                if budget == 0 {
-                    break;
-                }
-            }
+        let changes = current.changed(goal);
+        for i in changes
+            .iter()
+            .take_while(|i| *i < self.b)
+            .take(self.rate.max(1) as usize)
+        {
+            step.mark(i, goal.has(i));
         }
         step
     }
 
+    /// Refuse a goal if any tick on the way to it would have no body for a loose group.
     pub fn preflight(
         &self,
         rt: &CollectionRuntime,
         goal: &Flags,
-        pins: &BitSet,
+        pins: &PartSet,
         restore: bool,
     ) -> Result<(), u32> {
         let (now, _) = self.initial(rt);
-        if restore || now.changed(goal).count() <= self.rate {
+        if restore {
             self.solve(goal, pins)?;
-            return Ok(());
+        } else if self.split {
+            self.check_pins(pins)?;
+            if !self.always {
+                partition::divided(self, now, goal.clone(), pins)?;
+            }
+        } else if now.difference_count(goal) <= self.rate {
+            self.solve(goal, pins)?;
+        } else {
+            partition::preflight(self, &now, goal, pins)?;
         }
-        partition::preflight(self, &now, goal, pins)
+        Ok(())
     }
 }
 
@@ -744,72 +660,58 @@ pub fn transform(rt: &CollectionRuntime, physics: &Physics) -> (Vec3, Quat) {
     (p, q)
 }
 
+/// Frame of the assembly as each part carries it now.
 pub struct Poses {
     pub origin: Vec<Vec3>,
     pub rotation: Vec<Quat>,
 }
 
 impl Poses {
-    pub fn read(rt: &CollectionRuntime, owners: &[Option<String>], physics: &Physics) -> Self {
+    pub fn read(rt: &CollectionRuntime, g: &Graph, owners: &Owners, physics: &Physics) -> Self {
         let (t, q) = transform(rt, physics);
-        let n = rt.collection.count as usize;
         let mut out = Self {
-            origin: vec![t; n],
-            rotation: vec![q; n],
+            origin: vec![t; g.n],
+            rotation: vec![q; g.n],
         };
-        let explicit = rt.collection.holder_frames;
-        let pool_len = (rt.dispatch.pool_size as usize)
-            .min(rt.dispatch.bodies.len())
-            .min(rt.dispatch.centre.len())
-            .min(rt.dispatch.orientation.len());
-        let pool_lookup: BTreeMap<&str, usize> = rt.dispatch.bodies[..pool_len]
-            .iter()
-            .enumerate()
-            .filter_map(|(j, o)| o.as_deref().map(|s| (s, j)))
-            .collect();
-        let mut seen_actor: BTreeMap<&str, usize> = BTreeMap::new();
-        for i in 0..n {
-            let Some(actor) = owners.get(i).and_then(|o| o.as_deref()) else {
-                continue;
-            };
-            if let Some(&prev) = seen_actor.get(actor) {
-                out.origin[i] = out.origin[prev];
-                out.rotation[i] = out.rotation[prev];
+        for i in 0..g.n {
+            let slot = owners.slot[i];
+            if owners.first(slot) != Some(i) {
                 continue;
             }
-            seen_actor.insert(actor, i);
-            if let Some(pose) = physics.pose(actor) {
-                let bq = quat_from_arr(pose.rotation);
-                let bp = Vec3::from(pose.translation);
-                out.rotation[i] = bq;
-                let c = if rt.collection.hold.get(i).and_then(|o| o.as_deref()) == Some(actor) {
-                    if explicit {
-                        let hq = quat_from_arr(
-                            rt.collection
-                                .holder_rotation
-                                .get(i)
-                                .copied()
-                                .unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                        );
-                        out.rotation[i] = bq * hq.conjugate();
-                        Vec3::from(
-                            rt.collection
-                                .holder_pivot
-                                .get(i)
-                                .copied()
-                                .unwrap_or([0.0; 3]),
-                        )
-                    } else {
-                        Vec3::from(rt.collection.local.get(i).copied().unwrap_or([0.0; 3]))
-                    }
-                } else if let Some(&j) = pool_lookup.get(actor) {
-                    let oq = quat_from_arr(rt.dispatch.orientation[j]);
-                    out.rotation[i] = bq * oq.conjugate();
-                    Vec3::from(rt.dispatch.centre[j])
-                } else {
-                    continue;
-                };
-                out.origin[i] = bp - out.rotation[i] * c;
+            let Some(pose) = g.body(slot).and_then(|id| physics.pose(id)) else {
+                continue;
+            };
+            let bq = quat_from_arr(pose.rotation);
+            let (rotation, centre) = if let Some(row) = g.row(slot) {
+                let turn = rt
+                    .dispatch
+                    .orientation
+                    .get(row)
+                    .copied()
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let centre = rt.dispatch.centre.get(row).copied().unwrap_or([0.0; 3]);
+                (bq * quat_from_arr(turn).conjugate(), centre)
+            } else if rt.collection.holder_frames {
+                let turn = rt
+                    .collection
+                    .holder_rotation
+                    .get(i)
+                    .copied()
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let centre = rt
+                    .collection
+                    .holder_pivot
+                    .get(i)
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                (bq * quat_from_arr(turn).conjugate(), centre)
+            } else {
+                (bq, rt.collection.local.get(i).copied().unwrap_or([0.0; 3]))
+            };
+            let origin = Vec3::from(pose.translation) - rotation * Vec3::from(centre);
+            for part in owners.parts(slot) {
+                out.origin[part] = origin;
+                out.rotation[part] = rotation;
             }
         }
         out
@@ -823,84 +725,72 @@ impl Poses {
 
 /// Breadth-first search over the committed topology returning shortest support path to an anchor.
 pub fn support(rt: Option<&CollectionRuntime>, seek: u32) -> Value {
+    let rt = rt.filter(|rt| rt.has_collection());
+    let rows = rt
+        .map_or(Size::SMALL, |rt| Size::of(&rt.collection))
+        .part_rows();
     let mut path = Vec::new();
     let mut bonds = Vec::new();
-    let mut visited = BitSet::new();
-    let mut count = 0usize;
+    let mut visited = PartSet::sized(rows);
+    let mut group = PartSet::sized(rows);
+    let mut pins = PartSet::sized(rows);
     let mut anchor = 0u32;
-    let mut group = BitSet::new();
-    let mut pins = BitSet::new();
     let mut topology = 0u32;
 
-    if let Some(rt) = rt
-        && rt.has_collection()
-    {
-        let g = Graph::from_runtime(rt);
-        pins = rt.dispatch.pins.clone();
+    if let Some(rt) = rt {
+        let g = rt.graph();
         topology = rt.dispatch.topology;
-        let failed = &rt.links.failed;
         if seek != 0
-            && let Some(root) = g.part_ids[..g.n].iter().position(|x| *x == seek)
+            && let Some(root) = g.part_ids.iter().position(|x| *x == seek)
         {
-            // Build adjacency list with bond keys in canonical bond order.
-            let mut adj: Vec<Vec<(usize, u32)>> = vec![Vec::new(); g.n];
-            for k in 0..g.b {
-                if failed.has(k) {
-                    continue;
-                }
-                if let Some((a, b)) = g.edge[k].pair()
-                    && b < g.n
-                {
-                    adj[a].push((b, g.bonds[k]));
-                    adj[b].push((a, g.bonds[k]));
-                }
-            }
-            let mut queue = VecDeque::with_capacity(g.n);
-            let mut previous = vec![0usize; g.n];
-            let mut incoming = vec![0u32; g.n];
-            group.insert(root);
-            visited.insert(root);
-            queue.push_back(root);
-            while let Some(i) = queue.pop_front() {
-                if pins.has(i) && anchor == 0 {
+            let mut queue = vec![root];
+            let mut from = vec![[0u32; 2]; g.n];
+            group.mark(root, true);
+            visited.mark(root, true);
+            let mut cursor = 0usize;
+            while let Some(i) = queue.get(cursor).copied() {
+                cursor += 1;
+                if rt.dispatch.pins.has(i) && anchor == 0 {
                     anchor = g.part_ids[i];
                     let mut j = i;
-                    loop {
+                    path.push(g.part_ids[j]);
+                    while j != root {
+                        let [bond, before] = from[j];
+                        bonds.push(bond);
+                        j = before as usize;
                         path.push(g.part_ids[j]);
-                        count += 1;
-                        if j == root {
-                            break;
-                        }
-                        bonds.push(incoming[j]);
-                        j = previous[j];
                     }
                     path.reverse();
                     bonds.reverse();
                 }
-                for &(j, bond_key) in &adj[i] {
-                    if visited.has(j) {
+                for [k, j] in g.links(i) {
+                    if rt.links.failed.has(*k as usize) || visited.has(*j as usize) {
                         continue;
                     }
-                    previous[j] = i;
-                    incoming[j] = bond_key;
-                    visited.insert(j);
-                    queue.push_back(j);
+                    from[*j as usize] = [g.bonds[*k as usize], i as u32];
+                    visited.mark(*j as usize, true);
+                    queue.push(*j as usize);
                 }
             }
         }
+        pins = rt.dispatch.pins.clone();
+        pins.keep(&visited);
     }
 
+    let count = path.len() as u32;
+    path.resize(rows, 0);
+    bonds.resize(rows, 0);
     json!({
         "available": !group.is_empty(),
         "supported": anchor != 0,
         "part": seek,
-        "group": group.to_json_compact(),
+        "group": group,
         "anchor": anchor,
-        "count": count as u32,
+        "count": count,
         "parts": path,
         "bonds": bonds,
-        "reachable": visited.to_json_compact(),
-        "pins": pins.intersection(&visited).to_json_compact(),
+        "reachable": visited,
+        "pins": pins,
         "topology": topology,
     })
 }

@@ -20,6 +20,39 @@ return {step}
 
 `collection` is the `controller` of the binding. Declare `open`, `memory` and `last` in the game. [lintel.game.psy](examples/lintel.game.psy) shows the whole path.
 
+## More than 32 parts
+
+A set of parts is one integer mask in an assembly of up to 32 parts. In a wider one it is an array of 32-bit words, lowest parts first, with `ceil(parts / 32)` words. This holds wherever a mask appears: in components, in arguments and in answers. The form follows from the number of parts and never changes while the game runs. An argument can have either form. An integer stands for the first 32 parts.
+
+| Data | Up to 32 parts and 96 joins | Wider |
+| --- | --- | --- |
+| Set of parts | Integer | Array of `ceil(parts / 32)` words |
+| `Links.edge` | Mask of two parts | `[first, second]` part indices, lowest first |
+| Flags of joins (`failed`, `goal`, `plan`) | 3 words | `ceil(joins / 32)` words, at least 3 |
+| Rows for parts, such as `now` and `next` | 32 | One per part, at least 32 |
+| Rows for joins | 96 | One per join, at least 96 |
+| `History` | 336 | `max(96, joins) + 5 × max(32, parts) + 64`, at least 336 |
+| `ContactTail` | 464 | 16 for each part, at least 512 |
+
+[handoff.psy](examples/lib/handoff.psy) has two helpers for both forms. `partsWithin(group, set)` is true if the group has a part and all its parts are in the set. `partsNone(set)` is true for an empty set. An array is always true in an `if`, so do not test a set directly.
+
+One assembly can have 4,096 parts, 16,384 joins and 8,192 prepared or active bodies. These limits only keep a damaged file from asking for huge buffers.
+
+Mind the limits around the plugin:
+
+- The controller of 320 parts is about 120 KB of JSON and the state of a game holds 64 KiB. Put it into a [library](../../docs/libraries.md) or write it into the script. Keep only the memory of `destructionControl` in the state.
+- A project has its own budget for bodies. A held assembly needs a kinematic body and a dynamic one for each part, and one for each cluster.
+- One API request holds 2 MiB. Create the bodies of a very large assembly with several `scene.patch` calls.
+- `destruction.compile` gives the held bodies of a wide assembly one collision `group`, so that they do not report contacts with each other. Do the same if you make the bodies yourself.
+
+## Loose groups without a body
+
+A group of parts that comes loose needs a body with exactly these parts. If none was prepared, the change is refused with code 6 and nothing breaks. With `split: true` on `Collection` the group is divided instead. The largest prepared body that fits into the group is taken first, or the first one of the pool if several are as large, and then the largest that fits into the rest. A group is only refused if one of its parts is in no body at all.
+
+The joins between the resulting bodies break for good. Their break events name the same cause as the break that loosened the group, with `input` 0. They break in the same handoff and do not count towards `rate`, which limits only the changes that were asked for. A tick can therefore have more break events than `rate`, and the event ring has room for all of them. Joins inside one of the bodies stay whole.
+
+A part body is always enough, so prepare one for each part and add the groups that look best in one piece. `destruction.compile` does this above 32 parts. Below that it searches for connected groups up to `poolLimit` as before.
+
 ## Requests and ownership
 
 A queued request has a label for the next receipt, a strictly increasing nonzero `request`, a `target` and an asset `revision`. `send` resolves named groups and bonds and supplies the envelope. A retained physical receipt and a separate cosmetic receipt make the latest accepted request in each stream safe to redeliver. `repeat` retries the controller's most recent accepted payload. Reusing a serial with different contents is refused. A successful proposal can span several handoffs. Check `effective`, `pending`, `topology` and the committed history before acting on the result.
@@ -67,7 +100,7 @@ Contact strain is opt-in. Set positive `impulse_scale` and `impact_radius` on th
 
 Each row has a stable ID, tick, part, material, point, cause, input, applied load and optional bond. Kinds 1–9 are break, detach, restore, first landing, contact start, sleep, wake, repair and anchor. 10 identifies a contact impulse cause. 11 and 12 mark cosmetic water entry and a burst. Game rules should ignore `cosmetic` rows.
 
-One collection retains 336 ordinary records. Up to 464 contact starts can append to a congested tick. The next appendix replaces the previous one. A suffix of 336 new ordinary rows also ages it out. The event cursor covers both storage areas. At most 25 page reads drain one full tick. Read records after each fixed step to avoid longer-term loss. The contact reader considers the first 64 contact rows per owner and a sentinel. It ranks starts ahead of continuing contacts, then stronger impulses and earlier ties. At most 16 per owner are retained. `dropped` counts omissions from the scanned range, `overflowBodies` counts owners with additional unscanned rows and `extraContacts` counts starts in the appendix. Contact order within the retained subset is deterministic.
+One collection retains 336 ordinary records. Up to 464 contact starts can append to a congested tick. The next appendix replaces the previous one. A suffix of 336 new ordinary rows also ages it out. The event cursor covers both storage areas. At most 25 page reads drain one full tick. [Larger assemblies](#more-than-32-parts) have more of both, so read pages until `count` is 0. Read records after each fixed step to avoid longer-term loss. The contact reader considers the first 64 contact rows per owner and a sentinel. It ranks starts ahead of continuing contacts, then stronger impulses and earlier ties. At most 16 per owner are retained. `dropped` counts omissions from the scanned range, `overflowBodies` counts owners with additional unscanned rows and `extraContacts` counts starts in the appendix. Contact order within the retained subset is deterministic.
 
 `destruction.query` takes a `run` and optionally the `target` entity. It returns `tick`, `active`, `collections`, `nodes` and `debrisPackets` without advancing the run.
 
@@ -76,7 +109,7 @@ One collection retains 336 ordinary records. Up to 464 contact starts can append
 | 1 absent, 2 stale | Check the binding and use the original pinned revision. |
 | 3 serial | Reuse the exact most recent accepted payload or allocate a new serial. |
 | 4 range, 5 empty | Check numeric bounds and preview the selection. |
-| 6 pool, 7 capacity | Prepare all transient clusters and verify the active owner budget. |
+| 6 pool, 7 capacity | Prepare all transient clusters or set `split`, and verify the active owner budget. |
 | 8 occupied | Clear the restoration site and submit a fresh request. |
 | 9 conflict, 10 busy | Inspect support, pending owners and scheduled fields before another edit. |
 | 11 missing, 12 ownership, 13 malformed | Check active bodies, slot identity and component data. |
@@ -86,9 +119,9 @@ One collection retains 336 ordinary records. Up to 464 contact starts can append
 The renderer computes up to 2,048 chip lanes from 64 source packets with a maximum of 32 chips each. CPU state stores the source ledger and admission counts. Per-chip poses and visibility are presentation data. A GPU chip never owns collision or navigation. The prediction uses the authored floor, so it does not account for a moving obstacle.
 ## Keep per-tick reads small
 
-By default, `destructionControl` reads the committed `handoff` query once. It includes the collection revision, the owner maps, pending release tick, status, support mask, event sequence and the two last accepted serials. This preserves the fields needed to perform a body switch without copying geometry, every proxy, and the command history every tick. `d.supported` and `d.sequence` expose the pre-step support mask and event cursor. Compute membership with `((d.supported & group) >>> 0) === group` for a nonempty valid group. Detailed contact counts stay available through `inspect`.
+By default, `destructionControl` reads the committed `handoff` query once. It includes the collection revision, the owner maps, pending release tick, status, support mask, event sequence and the two last accepted serials. This preserves the fields needed to perform a body switch without copying geometry, every proxy, and the command history every tick. `d.supported` and `d.sequence` expose the pre-step support mask and event cursor. Test membership with `partsWithin(group, d.supported)`. Detailed contact counts stay available through `inspect`.
 
-For a static mount or a free assembly, set `collection.ownerReads = "changes"` if the script needs owner maps only on transfer ticks. The first call still reads `handoff`. Subsequent calls read `signal`, which returns the same metadata without `now` and `next`. If the effective tick is due, the controller also reads `handoff` and validates the full transfer, including clearance on restore. Allow one additional query on those ticks. A moving support always takes the full path. Leave this option unset if the caller inspects owner IDs every tick.
+For a static mount or a free assembly, set `collection.ownerReads = "changes"` if the script needs owner maps only on transfer ticks. The first call still reads `handoff`. Subsequent calls read `signal`, which returns the same metadata without `now` and `next`. If the effective tick is due, the controller also reads `handoff` and validates the full transfer, including clearance on restore. Allow one additional query on those ticks. A moving support always takes the full path. Leave this option unset if the caller inspects owner IDs every tick. An assembly of more than 32 parts reads its owners this way unless `ownerReads` is `"always"`.
 
 A quiet collection opens the contact journal only on an actual sleep transition, landing or new contact. An unchanged journal whose emitters are all retired or expired still validates the emitter and clears the presentation channel. Its source table stays dormant until a new event arrives. A reduced or zero allocation continues to age normally.
 

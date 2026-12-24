@@ -80,13 +80,9 @@ fn intervening_pieces_reduce_or_block_auto_join_area() {
     assert_eq!(clear.joins[0].value["area"], 6.);
     let full = recipe::read(&gap_case(Some((0., 2.)))).unwrap();
     assert_eq!(full.joins.len(), 2);
-    assert!(full.joins.iter().all(|j| j.edge != BitSet::from_u32(3)));
+    assert!(full.joins.iter().all(|j| j.edge != [0, 1]));
     let clipped = recipe::read(&gap_case(Some((-0.5, 1.)))).unwrap();
-    let cut = clipped
-        .joins
-        .iter()
-        .find(|j| j.edge == BitSet::from_u32(3))
-        .unwrap();
+    let cut = clipped.joins.iter().find(|j| j.edge == [0, 1]).unwrap();
     assert_eq!(cut.value["area"], 3.);
     assert_eq!(cut.centre, [0., 0.5, 0.]);
     let mut turned = gap_case(Some((0.5, 1.)));
@@ -95,11 +91,7 @@ fn intervening_pieces_reduce_or_block_auto_join_area() {
         p["size"].as_array_mut().unwrap().rotate_left(1);
     }
     let flipped = recipe::read(&turned).unwrap();
-    let cut = flipped
-        .joins
-        .iter()
-        .find(|j| j.edge == BitSet::from_u32(3))
-        .unwrap();
+    let cut = flipped.joins.iter().find(|j| j.edge == [0, 1]).unwrap();
     assert_eq!(cut.centre, [-0.5, 0., 0.]);
     // Separations are dry by default. A corner touching another member
     // cannot generate a nonzero load-bearing joint.
@@ -119,7 +111,7 @@ fn explicit_cross_gap_join_is_authored_not_inferred() {
     let a = recipe::read(&overrides).unwrap();
     assert_eq!(a.joins.len(), 3);
     let strap = a.joins.iter().find(|j| j.label == "strap").unwrap();
-    assert_eq!(strap.edge, BitSet::from_u32(3));
+    assert_eq!(strap.edge, [0, 1]);
     assert_eq!(strap.retention, 0.45);
     assert_eq!(strap.strength, 0.65);
     reject(
@@ -223,7 +215,9 @@ fn bad_inputs_return_diagnostics() {
         ("support", json!("lintel.pin0")),
         ("velocity", json!([0, 0])),
         ("poolLimit", json!(0)),
+        ("poolLimit", json!(65)),
         ("active", json!(1.5)),
+        ("cosmeticPieces", json!(2049)),
         ("material", json!("unknown")),
         ("joins", json!([{}])),
         ("unknown", json!(false)),
@@ -261,61 +255,10 @@ fn bad_inputs_return_diagnostics() {
         json!({"region":"foot","axis":3,"weights":[1,1]}),
         json!({"region":"middle","weights":[-1,1]}),
         json!({"region":"foot","axis":2,"gap":0.25,"weights":[1,2,3]}),
+        json!({"region":"tip","weights":vec![1;4096]}),
     ] {
         reject("fracture", args);
     }
-}
-
-#[test]
-fn large_assembly_beyond_legacy_32_parts_and_96_bonds_compiles() {
-    // 1) Fracture lintel's tip into 40 slabs (42 total parts > 32)
-    let (frac_report, frac_files) = cooked(
-        "fracture",
-        json!({"region":"tip","weights":vec![1;40]}),
-    );
-    assert_eq!(frac_report["parts"], 42);
-    let frac_doc = file(&frac_files, "source");
-    let (frac_compiled, _) = cooked("compile", json!({"source":frac_doc}));
-    assert_eq!(frac_compiled["parts"], 42);
-
-    // 2) Build an 8x8 masonry grid (64 parts, 112 interior joints > 96, poolLimit 96, cosmeticPieces 4096)
-    let mut pieces = Vec::new();
-    let mut anchors = Vec::new();
-    for y in 0..8 {
-        for x in 0..8 {
-            let pid = format!("b_{y}_{x}");
-            if y == 0 {
-                anchors.push(json!(pid));
-            }
-            pieces.push(json!({
-                "id": pid,
-                "centre": [x as f64, y as f64 + 0.5, 0.0],
-                "size": [1.0, 1.0, 0.5],
-            }));
-        }
-    }
-    let source = json!({
-        "version": 1,
-        "id": "wall64",
-        "material": "brick",
-        "pieces": pieces,
-        "anchors": anchors,
-        "poolLimit": 96,
-        "active": 64,
-        "rate": 128,
-        "cosmeticPieces": 4096,
-    });
-    let (report, files) = cooked("compile", json!({"source":source}));
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["parts"], 64);
-    assert_eq!(report["joins"], 112);
-    assert_eq!(report["slots"], 96);
-    let binding = file(&files, "binding");
-    let rec = &binding["records"]["wall64"];
-    assert_eq!(rec["Collection"]["count"], 64);
-    assert_eq!(rec["Collection"]["bonds"], 112);
-    assert_eq!(rec["Dispatch"]["poolSize"], 96);
-    assert_eq!(rec["Debris"]["capacity"], 4096);
 }
 
 #[test]

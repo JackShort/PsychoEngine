@@ -18,6 +18,7 @@ use syn::{DeriveInput, parse_macro_input};
 /// Supported attributes:
 /// - Struct: `#[pe(name = "...", summary = "...")]`, `#[serde(rename_all = "...")]`, `///` docs.
 /// - Field: `#[pe(min = ..., max = ..., name = "...", summary = "...", description = "...", skip)]`,
+///   `#[pe(schema = "path::to::function")]` for a type with a schema of its own,
 ///   `#[serde(rename = "...", skip)]`, `///` docs.
 #[proc_macro_derive(PluginComponent, attributes(pe, serde))]
 pub fn derive_plugin_component(input: TokenStream) -> TokenStream {

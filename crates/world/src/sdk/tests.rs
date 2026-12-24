@@ -36,6 +36,16 @@ fn run(p:&Project)->Run{
     let code=cook_rules(&sdk::link(p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
     Run::new(p,&code,21,0).unwrap()
 }
+/// The handoff of a large collapsing building takes more than the 250,000 steps that suit the web.
+#[test]fn world_step_grows_with_the_budgets(){
+    let count="return {step(f){let n=0;for(let i=0;i<400000;i++)n+=i&1;return {state:{n}}}}";
+    let mut p=build(count,"return {onTick(c){}}",false);
+    let mut r=run(&p);
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["n"],200_000);
+    p.game.budgets=Some(serde_json::from_value(json!({"target":"web"})).unwrap());
+    assert!(run(&p).step().unwrap_err().contains("StepExceeded"));
+}
 #[test]fn lifecycle_and_runtime_birth(){
     let p=build(r#"
     return {step(f){

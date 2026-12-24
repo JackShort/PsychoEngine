@@ -13,6 +13,7 @@ pub mod partition;
 pub mod rank;
 pub mod requests;
 pub mod schema;
+pub mod sets;
 pub mod sim;
 pub mod timeline;
 
@@ -26,38 +27,47 @@ pub mod cook;
 pub mod author;
 
 #[cfg(test)]
+mod narrow_tests;
+#[cfg(test)]
+mod rig;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing_tests;
+#[cfg(test)]
+mod wide_tests;
 
-pub use graph::{BitSet, Flags};
-
-/// Default active dynamic fragment body budget per assembly (soft default, not a hard ceiling).
-pub const DEFAULT_PARTS: usize = 32;
-/// Default structural bond rate/sizing reference (soft default, not a hard ceiling).
-pub const DEFAULT_BONDS: usize = 96;
-/// Default dynamic collider pool capacity per assembly (soft default, not a hard ceiling).
-pub const DEFAULT_POOL_CAPACITY: usize = 64;
-/// Minimum regular event ring capacity per assembly.
-pub const DEFAULT_HISTORY_CAPACITY: usize = 336;
-/// Default material palette slot count per debris emitter (soft default, not a hard ceiling).
-pub const DEFAULT_DEBRIS_PALETTE: usize = 16;
-/// Number of base u32 words in a normalized idempotent request signature.
+/// Parts that fit one integer mask. Assemblies of up to `N` parts and `B` bonds keep the array
+/// lengths, JSON and snapshot bytes they always had. See `sets` for wider ones.
+pub const N: usize = 32;
+/// Bonds that fit the three flag words of a small assembly.
+pub const B: usize = 96;
+/// Pool rows a small assembly is padded to.
+pub const P: usize = 64;
+/// Event ring rows of a small assembly. `sets::Size::ring_rows` gives them for any size.
+pub const H: usize = 336;
+/// Rows for contacts beyond the ring in a small assembly. See `sets::Size::tail_rows`.
+pub const T: usize = B + 4 * N + 64 + rank::KEEP * N - H;
+/// Ceilings of one assembly. They only stop a damaged or hostile file from asking for huge
+/// buffers: at all of them an assembly holds about 10 MB. The solver has no limit of its own.
+pub const MAX_PARTS: usize = 4096;
+pub const MAX_BONDS: usize = 16_384;
+/// Prepared bodies, and loose bodies at one time. Every part alone, and as many groups.
+pub const MAX_POOL: usize = 2 * MAX_PARTS;
+/// Number of concurrent scheduled damage field slots per assembly.
+pub const S: usize = 4;
+/// Number of material palette slots per debris emitter.
+pub const DEBRIS_PALETTE: usize = 16;
+/// Fixed words of a normalized request signature. The upper words of a wide group follow them.
 pub const PAYLOAD_WORDS: usize = 20;
-/// Number of GPU compute lanes (chips) per debris impact packet (`@workgroup_size(32, 1, 1)`).
+/// Cosmetic chip lanes simulated per debris packet workgroup.
 pub const CHIPS_PER_PACKET: usize = 32;
-/// Default GPU debris impact packets emitted per frame (soft default, dynamically growable).
+/// Initial GPU debris packet buffer capacity (grows dynamically on demand).
 pub const DEFAULT_DEBRIS_PACKETS: usize = 64;
-/// Default cosmetic chip lanes simulated in GPU compute (`64 * 32 = 2048`, dynamically growable).
-pub const DEFAULT_DEBRIS_CHIPS: usize = DEFAULT_DEBRIS_PACKETS * CHIPS_PER_PACKET;
-
-/// Compute the required regular event ring capacity for an assembly with `parts` physical parts
-/// and `bonds` structural bonds so a worst-case tick never evicts its own structural events.
-#[inline]
-pub fn history_capacity(parts: usize, bonds: usize) -> usize {
-    bonds
-        .saturating_add(parts.saturating_mul(4))
-        .saturating_add(64)
-        .max(DEFAULT_HISTORY_CAPACITY)
-}
+/// Maximum GPU debris impact packets emitted per frame (`64 * 128 = 8192 B`).
+pub const MAX_DEBRIS_PACKETS: usize = 64;
+/// Maximum cosmetic chip lanes simulated in GPU compute (`64 * 32 = 2048`).
+pub const MAX_DEBRIS_CHIPS: usize = MAX_DEBRIS_PACKETS * CHIPS_PER_PACKET;
 
 // Authoritative status / rejection codes (exact Psychoscript ABI parity).
 pub const ABSENT: u32 = 1;

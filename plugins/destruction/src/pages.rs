@@ -1,4 +1,4 @@
-//! Cursor over dynamically sized `HistoryComponent` ring + `ContactTailComponent` contiguous overflow appendix.
+//! Cursor over `HistoryComponent` ring + `ContactTailComponent` contiguous overflow appendix.
 
 use crate::events::{CONTACT, Event, event_id};
 use crate::schema::{ContactTailComponent, HistoryComponent};
@@ -13,12 +13,13 @@ pub struct Cursor<'a> {
     target_id: &'a str,
     history: &'a HistoryComponent,
     tail: &'a ContactTailComponent,
-    pub cap: usize,
     pub seq: u32,
     pub lost: u32,
     pub regular: u32,
     pub begin: u32,
     pub end: u32,
+    /// Rows of the ring.
+    pub rows: u32,
 }
 
 impl<'a> Cursor<'a> {
@@ -31,28 +32,32 @@ impl<'a> Cursor<'a> {
             target_id,
             history,
             tail,
-            cap: history.ring_cap(),
             seq: history.sequence,
             lost: history.lost,
             regular: history.regular,
             begin: history.extra_from,
             end: history.extra_to,
+            rows: history.rows() as u32,
         }
     }
 
     /// Visit only regular ring records in descending logical order.
     pub fn latest_regular(&self, offset: u32) -> Option<(u32, usize)> {
-        let cap_u32 = self.cap as u32;
-        if offset >= self.regular.min(cap_u32) {
+        if offset >= self.regular.min(self.rows) {
             return None;
         }
         let raw = self.seq.checked_sub(offset)?;
-        let seq = if raw <= self.end && self.seq.saturating_sub(self.end) < cap_u32 {
+        let seq = if raw <= self.end && self.seq.saturating_sub(self.end) < self.rows {
             raw.saturating_sub(self.end.saturating_sub(self.begin))
         } else {
             raw
         };
-        (seq > self.lost).then(|| (seq, (self.regular - offset - 1) as usize % self.cap))
+        (seq > self.lost).then(|| {
+            (
+                seq,
+                (self.regular - offset - 1) as usize % self.rows as usize,
+            )
+        })
     }
 
     fn slot(&self, sequence: u32) -> Option<(Store, usize)> {
@@ -63,17 +68,16 @@ impl<'a> Cursor<'a> {
             let at = (sequence - self.begin - 1) as usize;
             return (at < self.tail.part.len()).then_some((Store::Extra, at));
         }
-        let cap_u32 = self.cap as u32;
-        let skip = if sequence <= self.begin && self.seq.saturating_sub(self.end) < cap_u32 {
+        let skip = if sequence <= self.begin && self.seq.saturating_sub(self.end) < self.rows {
             self.end.saturating_sub(self.begin)
         } else {
             0
         };
         let distance = self.seq.checked_sub(sequence)?.checked_sub(skip)?;
-        if distance >= self.regular.min(cap_u32) {
+        if distance >= self.regular.min(self.rows) {
             return None;
         }
-        let at = (self.regular - distance - 1) as usize % self.cap;
+        let at = (self.regular - distance - 1) as usize % self.rows as usize;
         Some((Store::Ring, at))
     }
 

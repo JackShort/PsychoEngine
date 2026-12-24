@@ -268,6 +268,7 @@ impl<'a> Turn<'a>{
         Ok(frame)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
+        // The world script grows with the project's budgets, as it does without the SDK.
         let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
         let budget=self.plan.config.behaviors.get(module).map_or(world_budget,|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;

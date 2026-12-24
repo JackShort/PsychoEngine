@@ -101,7 +101,7 @@ fn diagonalize(mut a: Matrix) -> (Q, V) {
     }
     (quaternion(axes), [a[0][0], a[1][1], a[2][2]])
 }
-pub fn proxy(parts: &[Part], mask: &BitSet, dynamic: bool) -> Result<Proxy> {
+pub fn proxy(parts: &[Part], mask: &PartSet, dynamic: bool) -> Result<Proxy> {
     let mut centre = ZERO;
     let mut mass = 0.;
     let mut volume = 0.;
@@ -111,8 +111,9 @@ pub fn proxy(parts: &[Part], mask: &BitSet, dynamic: bool) -> Result<Proxy> {
         volume += p.volume;
         centre = add(centre, scale(p.centre, p.mass));
     }
+    // A real body takes up to 1,000,000 kg. The whole of a large building can weigh more.
     require(
-        mass > 0. && mass <= 1e6,
+        mass > 0. && (mass <= 1e6 || !dynamic),
         "Aggregate mass outside supported range",
     )?;
     centre = scale(centre, 1. / mass);
@@ -350,19 +351,21 @@ fn push_unique(dst: &mut Vec<(V, f64)>, n: V, b: f64) {
 // A non-convex joined set cannot be represented by a single tight box.
 // Retain the outer planes and separate it from every non-member by a
 // supporting plane. This bounds the retained volume inside the true union.
-fn constraints(parts: &[Part], mask: &BitSet, anchor: V) -> Option<Vec<(V, f64)>> {
+fn constraints(parts: &[Part], mask: &PartSet, anchor: V) -> Option<Vec<(V, f64)>> {
     let mut result = vec![];
     let vertices = || {
         mask.iter()
             .flat_map(|i| parts[i].solid.as_ref().unwrap().vertices.iter())
     };
-    if mask.count() == 1 {
-        let i = mask.first()?;
-        let shape = parts[i].solid.as_ref()?;
-        for &(n, b, _) in &shape.planes {
-            push_unique(&mut result, n, b)
+    let alone = mask.count() == 1;
+    for (i, p) in parts.iter().enumerate() {
+        let shape = p.solid.as_ref()?;
+        if alone && mask.has(i) {
+            for &(n, b, _) in &shape.planes {
+                push_unique(&mut result, n, b)
+            }
+            return Some(result);
         }
-        return Some(result);
     }
     for (i, p) in parts.iter().enumerate() {
         let mut separator = None;
@@ -393,7 +396,7 @@ fn constraints(parts: &[Part], mask: &BitSet, anchor: V) -> Option<Vec<(V, f64)>
     Some(result)
 }
 
-pub fn fit(parts: &[Part], mask: &BitSet, p: &mut Proxy) -> Result<Q> {
+pub fn fit(parts: &[Part], mask: &PartSet, p: &mut Proxy) -> Result<Q> {
     let principal = p.q;
     let mut anchor = p.centre;
     let cs = if let Some(rows) = constraints(parts, mask, anchor) {
