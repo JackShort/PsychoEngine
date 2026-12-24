@@ -177,11 +177,11 @@ pub(super) struct Rest {
 impl Rest {
     /// Keep the boxes of a part whose pieces stay as they are for as long as
     /// its actor does. `now` has them as they are in this wind.
-    pub fn new(model: &Model, volume: &[Volume], place: Mat4, pose: &Pose, now: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)], wind: f32) -> Option<Self> {
+    pub fn new(model: &Model, volume: &[Volume], place: Mat4, now: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)], wind: f32) -> Option<Self> {
         let suits = model.rig.is_empty() && model.strand_pixels <= 0.
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
-            still: piece.material.wind.map(|w| (volume.in_world(place, pose, None, None), w)),
+            still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
             bounds, reach, solid, ready: false, leaves: None, made: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());

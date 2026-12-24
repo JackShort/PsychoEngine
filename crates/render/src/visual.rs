@@ -488,22 +488,15 @@ impl Volume {
             }
         }
     }
-    fn in_world(
-        &self,
-        model: Mat4,
-        pose: &Pose,
-        skin: Option<usize>,
-        offset: Option<Bounds>,
-    ) -> Bounds {
-        let Some(skin) = skin else {
+    /// `joints` are those of the piece's skin, in the world.
+    fn in_world(&self, model: Mat4, joints: Option<&[Option<Mat4>]>, offset: Option<Bounds>) -> Bounds {
+        let Some(joints) = joints else {
             return self.rest.displaced(offset).transform(model);
         };
         let mut bounds = Bounds::default();
         for &(bone, b) in &self.bones {
-            let joint = pose.joints[pose.starts[skin] + bone];
-            // A joint of no size hides what it moves.
-            if joint != Mat4::ZERO {
-                bounds.union(b.displaced(offset).transform(model * joint));
+            if let Some(joint) = joints[bone] {
+                bounds.union(b.displaced(offset).transform(joint));
             }
         }
         if bounds.lo.x > bounds.hi.x {
@@ -1969,6 +1962,7 @@ impl Planner {
         let sun_frustums = self.sun_frustums;
         let lamps = self.lamp_reach.as_ref();
         let mut current = vec![];
+        let mut placed = vec![];
         let mut fresh = vec![];
         let has_any_pres_sim = !self.pres_sim.is_empty();
         // Between the pictures of a film only the simulation runs. It needs
@@ -2128,7 +2122,14 @@ impl Planner {
                         self.stats.missing_clips += a.layers.len() + state.clip.is_some() as usize;
                     }
                 }
-                let joint_base=gpu.samples.upload(part,clock,reset,&mut self.joints,&mut self.stats);
+                let clocks = [clock, if reset { clock } else { part.clock }];
+                part.clock = clock;
+                self.stats.logical_joints += part.pose.joints.len();
+                // The joints go to the graphics card with the first piece that something sees.
+                let mut joint_base = None;
+                // Where each joint moves things in the world. One of no size hides them.
+                placed.clear();
+                placed.extend(part.pose.joints.iter().map(|&joint| (joint != Mat4::ZERO).then(|| world * joint)));
                 let mut bounds = Bounds::default();
                 let mut seen = Bounds::default();
                 current.clear();
@@ -2144,7 +2145,7 @@ impl Planner {
                         .shapes
                         .as_ref()
                         .map(|s| s.offset(part.pose.weights(piece.node)));
-                    let mut aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
+                    let mut aabb = gpu.volume[i].in_world(matrix, piece.skin.map(|skin| &placed[part.pose.starts[skin]..]), offset);
                     // What a surface may do next widens the box for culling.
                     // In bounce light that room would count as filled.
                     let mut solid = aabb;
@@ -2198,7 +2199,7 @@ impl Planner {
                     seen.union(reach);
                 }
                 if kept.is_none() && rests && !simulated {
-                    kept = rest::Rest::new(model, &gpu.volume, world, &part.pose, &current, self.wind).map(Box::new);
+                    kept = rest::Rest::new(model, &gpu.volume, world, &current, self.wind).map(Box::new);
                 }
                 if advancing {
                     for (i, &(matrix, ..)) in current.iter().enumerate() {
@@ -2827,10 +2828,9 @@ impl Planner {
                         let split = if !divides || full && row.is_none() {
                             vec![]
                         } else if let Some(skin) = piece.skin {
-                            let start = part.pose.starts[skin];
+                            let joints = &placed[part.pose.starts[skin]..];
                             volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
-                                let joint = Some(part.pose.joints[start + bone]).filter(|j| *j != Mat4::ZERO)?;
-                                leaf(bounds.displaced(offset).transform(matrix * joint), fill, None, None)
+                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None)
                             }).collect()
                         } else {
                             piece.boxes.iter().filter_map(|&[lo, hi]| {
@@ -2867,9 +2867,10 @@ impl Planner {
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
-                    let joints = piece
-                        .skin
-                        .map_or(0, |k| (joint_base + part.pose.starts[k] + 1) as u32);
+                    let joint_base = piece.skin.map(|k| part.pose.starts[k] + *joint_base.get_or_insert_with(|| {
+                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset, &mut self.joints, &mut self.stats)
+                    }));
+                    let joints = joint_base.map_or(0, |first| first as u32 + 1);
                     let repeat = mat_repeat.unwrap_or_else(|| {
                         part.finish.repeat * if part.imported { response.repeat } else { 1. }
                     });
@@ -3079,10 +3080,10 @@ impl Planner {
                         }
                         if let Some(pieces) = broken {
                             hash.write_u64(pieces.version);
-                        } else if let Some(skin) = piece.skin {
+                        } else if let (Some(skin), Some(first)) = (piece.skin, joint_base) {
                             let a = part.pose.starts[skin];
                             let n = model.rig.skins[skin].joints.len();
-                            hash.write_u64(self.stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
+                            hash.write_u64(self.stamps.skin(first, &part.pose.joints[a..a + n]));
                         }
                         if has_morph {
                             hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));

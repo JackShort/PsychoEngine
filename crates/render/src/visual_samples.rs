@@ -39,43 +39,22 @@ impl Samples {
         self.clips.reset();
         self.palettes.clear();
     }
+    /// Put the joints of a part among those of this frame. `clocks` are the times of its clip
+    /// now and in the last frame. Returns where its joints begin.
     pub(super) fn upload(
         &mut self,
-        part: &mut Part,
-        key: Option<ClipTime>,
-        reset: bool,
-        dst: &mut Vec<Joint>,
-        stats: &mut Stats,
-    ) -> usize {
-        self.upload_slice(
-            &mut part.clock,
-            &part.pose.joints,
-            &part.previous_joints,
-            key,
-            reset,
-            dst,
-            stats,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn upload_slice(
-        &mut self,
-        clock: &mut Option<ClipTime>,
+        clocks: [Option<ClipTime>; 2],
         current_joints: &[Mat4],
         previous_joints: &[Mat4],
-        key: Option<ClipTime>,
         reset: bool,
         dst: &mut Vec<Joint>,
         stats: &mut Stats,
     ) -> usize {
-        let last = if reset { key } else { *clock };
-        *clock = key;
         let first = dst.len();
         if current_joints.is_empty() {
             return first;
         }
-        stats.logical_joints += current_joints.len();
-        if let (Some(current), Some(previous)) = (key, last) {
+        if let [Some(current), Some(previous)] = clocks {
             let pair = PaletteKey { current, previous };
             if let Some(&offset) = self.palettes.get(&pair) {
                 stats.shared_palettes += 1;
@@ -139,6 +118,23 @@ impl Hasher for Fold {
         self.0
     }
 }
+/// One number for all matrices of a skin. A crowd has tens of thousands in a frame. So each
+/// column has a lane of its own, and none waits for another.
+fn matrices(joints: &[Mat4]) -> u64 {
+    let mut lanes = [1u64, 2, 3, 4].map(|k| k.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    for joint in joints {
+        let columns: [[u64; 2]; 4] = bytemuck::cast(*joint);
+        for (lane, column) in lanes.iter_mut().zip(columns) {
+            for word in column {
+                *lane = (*lane ^ word).wrapping_mul(0xff51_afd7_ed55_8ccd);
+                *lane ^= *lane >> 32;
+            }
+        }
+    }
+    let mut all = Fold::default();
+    lanes.into_iter().for_each(|lane| all.write_u64(lane));
+    all.finish()
+}
 impl Stamps {
     pub(super) fn clear(&mut self) {
         self.0.clear()
@@ -149,9 +145,7 @@ impl Stamps {
         }
         let stamp = &mut self.0[offset];
         if *stamp == 0 {
-            let mut hash = Fold::default();
-            hash.write(bytemuck::cast_slice(joints));
-            *stamp = hash.finish();
+            *stamp = matrices(joints);
         }
         *stamp
     }
@@ -207,12 +201,10 @@ mod tests {
         let mut first_offsets = Vec::new();
         for &prev_t in &times {
             for &cur_t in &times {
-                let mut clock = Some(prev_t);
-                let off = samples.upload_slice(
-                    &mut clock,
+                let off = samples.upload(
+                    [Some(cur_t), Some(prev_t)],
                     &cur,
                     &prev,
-                    Some(cur_t),
                     false,
                     &mut dst,
                     &mut stats,
@@ -226,12 +218,10 @@ mod tests {
         let mut idx = 0usize;
         for &prev_t in &times {
             for &cur_t in &times {
-                let mut clock = Some(prev_t);
-                let off = samples.upload_slice(
-                    &mut clock,
+                let off = samples.upload(
+                    [Some(cur_t), Some(prev_t)],
                     &cur,
                     &prev,
-                    Some(cur_t),
                     false,
                     &mut dst,
                     &mut stats,
