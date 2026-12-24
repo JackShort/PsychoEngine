@@ -15,7 +15,7 @@ const module=[
   "  wasm={memory:{buffer:new ArrayBuffer(0)}}",
   "  manifest={renderer:planar?'planar':'spatial'}; source={game:{play:true}}",
   "  width=640;height=360;scale=1;base=new Uint8Array(4);mustRefresh=true;rebuildLevel=false",
-  "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',",
+  "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',takeProgress(){},",
   "     hud:()=>JSON.stringify({tick:42,play:{camera:lens}})}",
   "  renderer={draw(game,opts){calls.push(JSON.parse(opts));return true},matrix:()=>new Float32Array(16),",
   "      cpu:()=>[],frame_number:()=>calls.length}",
