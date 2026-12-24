@@ -12,6 +12,7 @@ use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
+use crate::screen_reader::ScreenReader;
 use crate::storage::{Recovery, Saves, Store};
 use crate::video::Video;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
@@ -338,7 +339,8 @@ pub struct Platform {
     next_id: u64,
     settings: Map<String, Value>,
     feedback: Value,
-    semantics: Value,
+    semantics: Arc<Value>,
+    reader: ScreenReader,
     presented: VecDeque<Value>,
     intervals: VecDeque<f64>,
     events: Vec<Value>,
@@ -397,6 +399,7 @@ fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resol
 
 impl Platform {
     pub fn open(bundle: Bundle, window: Arc<Window>, options: Options, mut progress: impl FnMut(f64, &str)) -> Res<Self> {
+        let reader = ScreenReader::open(&window);
         let build = bundle.build().to_string();
         let id = bundle.manifest["project"].as_str().unwrap_or("game").to_string();
         let data = crate::storage::data_dir(&id, options.data.as_deref());
@@ -519,7 +522,8 @@ impl Platform {
             next_id: 1,
             settings: settings.as_object().cloned().unwrap_or_default(),
             feedback: json!({}),
-            semantics: json!([]),
+            semantics: Arc::new(json!([])),
+            reader,
             presented: VecDeque::new(),
             intervals: VecDeque::new(),
             events: vec![],
@@ -708,6 +712,9 @@ impl Platform {
         viewport.insert("size".into(), json!(self.view.logical));
         viewport.insert("pixelRatio".into(), json!(self.view.ratio.max(0.25)));
         viewport.insert("safeArea".into(), json!([0, 0, 0, 0]));
+        if self.reader.listening() {
+            viewport.insert("screenReader".into(), json!(true));
+        }
         Value::Object(viewport)
     }
     /// The export folder for recordings. The page downloads them instead.
@@ -1260,6 +1267,14 @@ impl Platform {
         }
         self.route(key);
     }
+    /// Give screen readers what the last frame showed, and take what they want from this one.
+    fn read_aloud(&mut self) {
+        self.reader.show(&self.semantics, self.feedback["focus"].as_str().unwrap_or_default(), self.view.ratio, self.focused);
+        for event in self.reader.asked() {
+            self.screen.used(std::time::Instant::now(), false);
+            self.route(event);
+        }
+    }
     /// Input method composition: `composition` while it changes and
     /// `compositionend` with the committed text.
     pub fn compose(&mut self, kind: &str, text: &str) {
@@ -1291,7 +1306,7 @@ impl Platform {
             let [left, top, width, height] = ["x", "y", "width", "height"].map(|k| b[k].as_f64().unwrap_or(f64::NAN));
             x >= left && y >= top && x < left + width && y < top + height
         };
-        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && inside(&n["bounds"]))
+        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && !truthy(&n["outside"]) && inside(&n["bounds"]))
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
@@ -1523,7 +1538,7 @@ impl Platform {
                 "focus":prior,"nextFocus":packet["focus"],"consumed":consumed(i),"owner":if consumed(i){"interface"}else{"unclaimed"}}));
         }
         if packet["semantics"].is_array() {
-            self.semantics = packet["semantics"].clone();
+            self.semantics = Arc::new(packet["semantics"].clone());
         }
         let target = self.semantics.as_array().into_iter().flatten().find(|n| n["id"] == packet["focus"] && !packet["focus"].is_null());
         let editor = match target {
@@ -1650,6 +1665,7 @@ impl Platform {
                 self.run(op);
             }
         }
+        self.read_aloud();
         if self.ready && self.hidden {
             let before = self.runtime.game.tick();
             let compact = self.runtime.compact;
@@ -1895,7 +1911,7 @@ impl Platform {
             "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics.iter().cloned().chain(self.runtime.cell_report()).collect::<Vec<_>>(),
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back(),"frameTime":self.runtime.times.report()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
-            "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
+            "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":*self.semantics},
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
         if !self.runtime.planar {
             self.video.describe(&mut report["display"], self.view.size);

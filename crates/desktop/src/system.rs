@@ -81,7 +81,7 @@ pub fn front(window: &winit::window::Window) {
     }
 }
 #[cfg(windows)]
-fn handle(window: &winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+pub fn handle(window: &winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
@@ -123,8 +123,8 @@ unsafe extern "system" fn received(
     use windows_sys::Win32::{
         Graphics::Gdi::SC_SCREENSAVE,
         UI::WindowsAndMessaging::{
-            CallWindowProcW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-            WM_SYSCOMMAND, WNDPROC,
+            CallWindowProcW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_GETOBJECT, WM_POWERBROADCAST,
+            WM_QUERYENDSESSION, WM_SYSCOMMAND, WNDPROC,
         },
     };
     // SAFETY: Windows gave this pointer for the window, or it is null, which reads as None.
@@ -145,6 +145,11 @@ unsafe extern "system" fn received(
         }
         WM_POWERBROADCAST if wide == PBT_APMSUSPEND as usize || wide == PBT_APMRESUMEAUTOMATIC as usize => {
             SLEPT.store(true, Ordering::SeqCst);
+            pass(message, wide, long)
+        }
+        WM_GETOBJECT => crate::screen_reader::windows::answer(window as isize, wide, long).unwrap_or_else(|| pass(message, wide, long)),
+        WM_DESTROY => {
+            crate::screen_reader::windows::close(window as isize);
             pass(message, wide, long)
         }
         WM_SYSCOMMAND if wide & 0xfff0 == SC_SCREENSAVE as usize && WATCHED.load(Ordering::SeqCst) => 0,

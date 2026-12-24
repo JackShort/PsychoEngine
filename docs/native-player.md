@@ -551,8 +551,21 @@ The page shell's responsibilities, and what replaces each one:
 | Level streaming and background decoding | `levels.rs` with a loader thread. |
 | Catalogue pages and cell packages of a [streamed world](streaming.md) | `CellFeed` in `levels.rs`: up to four files read on other threads, installed between frames. |
 | Visibility and focus | Window focus and occlusion events. |
+| Accessibility mirror of the interface | `screen_reader.rs`, with an adapter for [Windows](#screen-readers) and none yet for macOS and Linux. |
 
-Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the accessibility mirror of the interface, the service-less page font loading and the touch button overlay.
+Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the service-less page font loading and the touch button overlay.
+
+## Screen readers
+
+On Windows, Narrator, NVDA, JAWS, the magnifier and voice control read the interface of the game through UI Automation. An author has nothing to add beyond [names and roles](portable-ui.md#input-and-accessibility).
+
+- **What they get.** Every element with its name, description, role, place, state and position in a list, in reading order and with what holds it. Sliders and meters have a value, sliders can be set. Fields have their text, caret and selection, and can be read by character, word, line and paragraph. Elements that are scrolled out of sight are part of the list too.
+- **What they can do.** Press, switch, choose, open and close, set a value, select text, move the focus and scroll. All of it becomes an interface event with the source `accessibility` and goes the way of a key or a click. Pressing something that is out of sight scrolls there first.
+- **What they hear.** Changes of the focus, a name, a state, a value or a text, what comes and goes, and messages in elements with `role="status"`, `role="alert"` or `aria-live`.
+- **What it costs.** The game leaves a pointer to a list that it has anyway, which takes less than a tenth of a microsecond a frame. The first question of a reader starts a thread, and that ends after 30 seconds without one. Answers are worked out on the threads that ask. Neither side waits for the other.
+- **While the game stands still,** for example to load a level, readers go on with the elements they know. A search that starts at the window itself waits, because Windows asks the window's own thread first. Reports of changes follow when the game goes on.
+
+`crates/desktop/src/screen_reader.rs` describes the interface as a tree and finds what changed, without a word about Windows. `screen_reader/windows.rs` translates it. macOS and Linux need a file like that each. The tests run a second program that reads and plays a real interface in a hidden window. Windows reports the focus only for the window in front, so a test sees that the player reports it and not that it arrives. No person has listened to a game with a real screen reader yet.
 
 ## Limits and what was checked
 
