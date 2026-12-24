@@ -9,6 +9,8 @@ struct Cook<'a> {
     project: &'a Project,
     clusters: crate::refinement::Models,
     models: BTreeMap<String, Imported>,
+    /// Mesh and rig of each model as its file has them.
+    ids: BTreeMap<String, (String, String)>,
     prototypes: &'a BTreeMap<String, Mesh>,
     catalog: &'a mut Catalog,
     base: &'a mut Stream,
@@ -43,7 +45,8 @@ impl Cook<'_> {
                 data.model.validate_detail_for(&data.detail, native)?;
                 // Identity excludes atlas slots and proxy boxes. Compute it
                 // before optional hierarchy construction changes the mesh.
-                let (mesh_id, rig_id) = data.mesh_ids();
+                let known = v.asset.as_ref().and_then(|name| self.ids.remove(name));
+                let (mesh_id, rig_id) = known.unwrap_or_else(|| data.mesh_ids());
                 data.model.mesh_id = mesh_id;
                 if let Some(asset) = v.asset.as_ref().and_then(|name| self.project.assets.get(name)) {
                     let fault = |e| format!("model {}: {e}", v.asset.as_deref().unwrap_or_default());
@@ -182,6 +185,8 @@ pub fn compile(
     catalog: &mut Catalog,
     base: &mut Stream,
 ) -> Result<BTreeMap<u32, Stream>, String> {
+    // A pin names the model file, so its identity comes before the vertices move.
+    let ids = models.iter().map(|(name, m)| (name.clone(), m.mesh_ids())).collect();
     for m in models.values_mut() {
         pack::snap([&mut m.stream.vertices[..], &mut m.detail.vertices[..]]);
     }
@@ -189,6 +194,7 @@ pub fn compile(
         project,
         clusters: crate::refinement::Models::new(project, &models),
         models,
+        ids,
         prototypes,
         catalog,
         base,

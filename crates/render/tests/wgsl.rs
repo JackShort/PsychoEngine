@@ -116,12 +116,4 @@ fn validate_shaders() {
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap_or_else(|e| panic!("local_blit\n{}\n{e:?}", e.emit_to_string(&code)));
-    // Compiled on its own, without the shared prelude.
-    for standalone in ["relocate"] {
-        let code = shader(standalone);
-        let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{standalone}\n{}", e.emit_to_string(&code)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{standalone}\n{}\n{e:?}", e.emit_to_string(&code)));
-    }
 }

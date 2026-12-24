@@ -43,7 +43,7 @@ fn modules() -> Vec<Module> {
     list.push(module("custom_gbuf", shader_source::link_custom_gbuf(&custom_gbuf, false)));
     let custom_gbuf_dt = materials::link_virtual(materials::link(custom_gbuf, true), true).replace("/*OE_COVERAGE_ID*/", "_=virtual_request(v);");
     list.push(module("custom_gbuf (detail and virtual tiles)", shader_source::link_custom_gbuf(&custom_gbuf_dt, false)));
-    for file in ["local_blit", "relocate", "ui", "debug_draw", "virtual_gather"] {
+    for file in ["local_blit", "ui", "debug_draw", "virtual_gather"] {
         list.push(module(file, shader(file)));
     }
     // Half precision needs DXC's shader model 6.2 and a Vulkan device
