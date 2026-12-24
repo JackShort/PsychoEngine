@@ -280,6 +280,7 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         entry.wheels.push(w);
     }
     entry.quiet = 0;
+    entry.lift = None;
     Ok(())
 }
 

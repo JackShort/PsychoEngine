@@ -15,6 +15,8 @@ mod fluid;
 
 const MARGIN: f64 = 0.00025;
 const MAX_IMPACTS: usize = 32;
+/// Change of lift, in multiples of its weight, that wakes a sleeping body.
+const LIFT_CHANGE: f32 = 0.01;
 const MAX_CANDIDATES: usize = 65536;
 type Pair = (usize, usize);
 
@@ -48,6 +50,11 @@ pub(super) struct Rigid<'a> {
     enabled: bool,
     quiet: u16,
     sleeping: bool,
+    /// How much water lifts the body, as a multiple of its weight. For one that
+    /// sleeps, how much it did when it fell asleep.
+    lift: Option<f32>,
+    /// Asleep on its joints alone, with nothing under it.
+    hangs: bool,
     support: Option<(usize, f64)>,
     frame: Option<usize>,
     up: V,
@@ -103,6 +110,8 @@ impl<'a> Rigid<'a> {
             enabled: pose.enabled,
             quiet: entry.quiet,
             sleeping: pose.sleeping,
+            lift: entry.lift,
+            hangs: pose.sleeping && !pose.grounded,
             support: None,
             frame: None,
             up: V::Y,
@@ -155,6 +164,22 @@ impl<'a> Rigid<'a> {
             self.quiet = 0;
         }
     }
+    /// Note how much water lifts the body. Whether it sleeps and goes on doing so:
+    /// it wakes when the lift differs from the one it fell asleep with, and
+    /// sooner when it now outweighs the body or no longer does.
+    fn sleeps_on(&mut self, lift: f64) -> bool {
+        let lift = zero(lift as f32);
+        if self.sleeping {
+            let old = *self.lift.get_or_insert(lift);
+            let change = (lift - old).abs();
+            if change <= LIFT_CHANGE && (change <= 0.1 * LIFT_CHANGE || (lift > 1.) == (old > 1.)) {
+                return true;
+            }
+            self.wake();
+        }
+        self.lift = Some(lift);
+        false
+    }
     fn mark_support(&mut self, index: usize, y: f64) {
         if y >= 0.55 && self.support.is_none_or(|(_, old)| y > old) {
             self.support = Some((index, y));
@@ -177,15 +202,19 @@ impl<'a> Rigid<'a> {
         Ok(())
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
-        if !self.enabled || !self.dynamic() || self.sleeping {
+        let floats = self.body.buoyancy > 0.;
+        if !self.enabled || !self.dynamic() || (self.sleeping && !floats) {
             return Ok(());
         }
-        let fraction = if self.body.buoyancy > 0. {
+        let fraction = if floats {
             surface::immersion(self.collider(), terrain, water)
         } else {
             0.
         };
         let lift = fraction * f64::from(self.body.buoyancy);
+        if floats && self.sleeps_on(lift) {
+            return Ok(());
+        }
         let acceleration =
             gravity * f64::from(self.body.gravity_scale) * (1. - lift) + self.force * self.mass_inv;
         self.v = (self.v + acceleration * dt)
@@ -290,9 +319,9 @@ impl<'a> Rigid<'a> {
         quiet: u16,
         movement: Option<&Movement>,
         wheels: Option<&Vec<WheelContact>>,
-    ) -> Result<(Pose, u16)> {
+    ) -> Result<(Pose, u16, Option<f32>)> {
         if !self.enabled || self.body.kind == BodyKind::Static {
-            return Ok((entry.pose.clone(), entry.quiet));
+            return Ok((entry.pose.clone(), entry.quiet, None));
         }
         let supported = self.support.is_some();
         let sleeping = quiet >= SLEEP_TICKS;
@@ -344,7 +373,7 @@ impl<'a> Rigid<'a> {
         }
         check_transform(pose.translation, pose.rotation)?;
         check_motion(self.body, pose.velocity, pose.angular_velocity)?;
-        Ok((pose, quiet))
+        Ok((pose, quiet, self.lift.filter(|_| sleeping)))
     }
 }
 
@@ -1229,6 +1258,7 @@ pub(super) fn step(
         controller: None,
         wheels: vec![],
         frame_motion: None,
+        lift: None,
     };
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
@@ -1338,7 +1368,7 @@ pub(super) fn step(
     // Nothing fails from here on, so the tick may use up the old state.
     let still = !world.callbacks_consumed
         && bodies.iter().all(|r| !r.enabled || !r.dynamic() || r.sleeping)
-        && entries.iter().zip(&outputs).all(|((_, e), (pose, quiet))| e.stays(pose, *quiet))
+        && entries.iter().zip(&outputs).all(|((_, e), (pose, quiet, lift))| e.stays(pose, *quiet, *lift))
         && rest::same_impulses(&world.joint_impulses, &joint_impulses);
     let before = still.then(|| world.events.clone());
     let events = seen.events(&bodies, std::mem::take(&mut world.events));
@@ -1347,9 +1377,10 @@ pub(super) fn step(
     kept.settle(need);
     KEPT.set(kept);
     let mut frame_motions = frame_motions.into_iter();
-    for (entry, (pose, quiet)) in world.bodies.values_mut().zip(outputs) {
+    for (entry, (pose, quiet, lift)) in world.bodies.values_mut().zip(outputs) {
         entry.pose = pose;
         entry.quiet = quiet;
+        entry.lift = lift;
         entry.force = [0.; 3];
         entry.torque = [0.; 3];
         entry.target = None;

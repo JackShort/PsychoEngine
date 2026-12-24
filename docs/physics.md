@@ -96,7 +96,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `lockRotation` | false | Suppress spin and torque response. Explicit orientation edits still work. |
 | `ccd` | false | Sweep fast motion, including relative motion against other bodies. Enabling it on either body covers the pair. |
 | `canSleep` | true | A connected group of quiet dynamic bodies can sleep together after 36 ticks. |
-| `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100 |
+| `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100. A sleeping body wakes when the water around it lifts it noticeably more or less than when it fell asleep |
 | `surface` | None | Optional physical surface identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.` characters, e.g. `"wood"`, `"stone"`, `"metal"`). Applies to all shapes on the body unless overridden per part or per triangle. |
 | `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
 | `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
@@ -401,7 +401,7 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | Machines of 5,000 bodies | 42.4 → 30.2 | 42.6 → 10.5 | 61.9 → 11.8 |
 
   Digests match here too. Between 8 and 16 threads a second run found no clear winner.
-- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. This changes nothing about when bodies fall asleep or wake. One body that moves is enough for full ticks. So is a body with `buoyancy` in a world with a water field, because rising water can lift a body that sleeps.
+- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. Skipping changes nothing about when bodies fall asleep or wake. One body that moves is enough for full ticks. So is a body with `buoyancy` in a world with a water field, because waves and tides can lift a body that sleeps. A plain water level allows the rest until it changes.
 - Awake and sleeping ticks differ so much that a mean or a median over both says little. The medians in the first point above come from ticks in which nearly all boxes slept. The next table keeps them apart, in milliseconds a tick, before → after resting worlds were skipped, on the Windows laptop. Old and new build took turns, four runs each, with the processor's performance limit at 86% and other work on it. Two copies of the same program differed by up to 10% in the awake ticks there, so those differences mean nothing. A scene falls and settles in its first 44 ticks. The mean of the sleeping ticks still contains the two or three full ones that find the world at rest. Every later one takes less than a microsecond, or about 30 µs on the largest height field, which is compared in every tick.
 
   | Scene | Threads | 44 awake ticks | Sleeping ticks |

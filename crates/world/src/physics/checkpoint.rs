@@ -199,6 +199,7 @@ impl TryFrom<Snapshot> for Physics {
                     hit(h);
                 }
             }
+            e.lift = e.lift.map(zero);
             for w in &mut p.wheels {
                 w.center = w.center.map(zero);
                 w.force = w.force.map(zero);
@@ -268,6 +269,7 @@ impl Physics {
                 || (b.lock_rotation && e.torque != [0.; 3])
                 || e.quiet > SLEEP_TICKS
                 || p.sleeping != (e.quiet == SLEEP_TICKS)
+                || e.lift.is_some_and(|l| !p.sleeping || b.buoyancy == 0. || !l.is_finite() || l < 0.)
                 || (p.sleeping
                     && (!p.enabled
                         || !b.can_sleep

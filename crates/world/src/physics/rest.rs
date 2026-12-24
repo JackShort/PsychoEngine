@@ -29,8 +29,9 @@ struct Rest {
     terrain: Arc<Terrain>,
     /// Bodies and pairs of that tick, for the buffers that a thread keeps.
     need: usize,
-    /// Some body floats, so a water field could wake it in any tick.
-    floats: bool,
+    /// The water level, if some body floats. Another level can wake it, and a
+    /// water field could in any tick.
+    level: Option<f32>,
 }
 
 impl From<Snapshot> for State {
@@ -63,17 +64,17 @@ impl serde::Serialize for State {
 
 impl State {
     /// Note that a tick with `need` bodies and pairs changed nothing.
-    pub(super) fn settle(&mut self, terrain: &Terrain, need: usize) {
+    pub(super) fn settle(&mut self, terrain: &Terrain, water_y: f32, need: usize) {
         let floats = self.data.bodies.values().any(|e| e.pose.enabled && e.body.buoyancy > 0.);
-        self.rest = Some(Rest { terrain: Arc::new(terrain.clone()), need, floats });
+        self.rest = Some(Rest { terrain: Arc::new(terrain.clone()), need, level: floats.then_some(water_y) });
     }
     /// Take a tick in which nothing happens, if this is one. Returns the
     /// bodies and pairs that a full tick would have visited.
-    pub(super) fn skip(&mut self, terrain: &Terrain, water_tick: Option<u32>) -> Option<usize> {
+    pub(super) fn skip(&mut self, terrain: &Terrain, water_y: f32, water_tick: Option<u32>) -> Option<usize> {
         let rest = self.rest.as_ref()?;
         // A flat world has no water.
         let water_tick = water_tick.filter(|_| self.data.config.plane.is_none());
-        if rest.floats && water_tick.is_some() {
+        if rest.level.is_some_and(|level| water_tick.is_some() || level != water_y) {
             return None;
         }
         let same = rest.terrain.elevation.to_bits() == terrain.elevation.to_bits() && *rest.terrain == *terrain;
@@ -98,9 +99,10 @@ fn same<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
 impl Entry {
     /// Whether a tick that gives a body this pose leaves the entry as it is,
     /// with no request waiting in it.
-    pub(super) fn stays(&self, pose: &Pose, quiet: u16) -> bool {
+    pub(super) fn stays(&self, pose: &Pose, quiet: u16, lift: Option<f32>) -> bool {
         let old = &self.pose;
         self.quiet == quiet
+            && self.lift.map(f32::to_bits) == lift.map(f32::to_bits)
             && same(self.force, [0.; 3])
             && same(self.torque, [0.; 3])
             && self.target.is_none()

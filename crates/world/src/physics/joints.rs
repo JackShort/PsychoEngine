@@ -141,6 +141,7 @@ impl Physics {
         for id in [a.clone(), b.clone()] {
             if let Some(entry) = self.0.bodies.get_mut(&id) {
                 entry.quiet = 0;
+                entry.lift = None;
                 entry.pose.sleeping = false;
             }
         }

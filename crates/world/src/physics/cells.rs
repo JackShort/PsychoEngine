@@ -149,6 +149,7 @@ impl Physics {
             {
                 after.pose.sleeping = before.sleeping;
                 after.quiet = source.quiet;
+                after.lift = source.lift;
             }
         }
         for contact in old.events() {
