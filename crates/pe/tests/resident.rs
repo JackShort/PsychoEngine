@@ -94,29 +94,32 @@ impl Place {
         found.first().copied()
     }
     fn end(&self) {
-        let id = self.resident();
-        unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id);
-            assert!(!process.is_null());
-            TerminateProcess(process, 1);
-            WaitForSingleObject(process, 10_000);
-            CloseHandle(process);
+        assert!(stop(self.resident()));
+    }
+}
+fn stop(id: u32) -> bool {
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id);
+        if process.is_null() {
+            return false;
         }
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, 10_000);
+        CloseHandle(process) != 0
     }
 }
 impl Drop for Place {
     fn drop(&mut self) {
-        // It may still be on its way.
-        for _ in 0..100 {
-            if self.pipes().is_empty() || self.found().is_some() {
-                break;
+        // One that starts late can take the pipe after another has ended. Windows keeps the folder
+        // for as long as one runs from it, also before it listens.
+        let start = Instant::now();
+        while self.root.exists() && start.elapsed() < Duration::from_secs(20) {
+            if let Some(id) = self.found() {
+                stop(id);
             }
-            thread::sleep(Duration::from_millis(50));
+            let _ = fs::remove_dir_all(&self.root);
+            thread::sleep(Duration::from_millis(20));
         }
-        if self.found().is_some() {
-            self.end();
-        }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -164,6 +167,58 @@ fn a_process_stays_and_holds_nothing_of_its_caller() {
     let start = Instant::now();
     while place.pipes().len() > 1 {
         assert!(start.elapsed() < Duration::from_secs(10), "the copy of the engine before stayed");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn commands_at_the_same_moment_do_not_disturb_each_other() {
+    let place = Place::new("together");
+    let together = |commands: Vec<Command>| -> Vec<Value> {
+        let started: Vec<_> = commands.into_iter().map(|mut c| c.stdout(Stdio::piped()).spawn().unwrap()).collect();
+        started.into_iter().map(|c| serde_json::from_slice(&c.wait_with_output().unwrap().stdout).unwrap()).collect()
+    };
+    // Each finds no process and starts one. A second one ends by itself.
+    let runs = together((0..4).map(|i| place.command("run.start", json!({"seat":0,"requestKey":format!("run {i}")}))).collect());
+    let first = place.resident();
+    let step = |run: &Value, key: String| place.command("run.step", json!({"run":run["run"],"expectedTick":0,"ticks":30,"requestKey":key}));
+    let steps = together(runs.iter().map(|run| step(run, format!("step {}", run["run"]))).collect());
+    assert!(steps.iter().all(|s| s["tick"] == 30 && s["digest"] == steps[0]["digest"]), "{steps:?}");
+
+    // Of two that move the same run on from the same tick, one does.
+    let run = place.call("run.start", json!({"seat":0,"requestKey":"one run"}));
+    let both = together(vec![step(&run, "a".into()), step(&run, "b".into())]);
+    let (moved, refused): (Vec<_>, Vec<_>) = both.iter().partition(|s| s["receipt"].is_object());
+    assert!(moved.len() == 1 && moved[0]["tick"] == 30 && moved[0]["digest"] == steps[0]["digest"], "{both:?}");
+    // It finds the run moved on before it begins, or once it is done.
+    assert!(refused[0]["code"] == "tick_conflict" || refused[0]["code"] == "run_conflict", "{both:?}");
+    assert_eq!(place.step(&run["run"], 30, 5)["tick"], 35);
+    assert_eq!(place.resident(), first);
+}
+
+#[test]
+fn copies_that_nobody_uses_go_and_a_damaged_one_is_made_anew() {
+    let place = Place::new("copies");
+    let run = place.call("run.start", json!({"seat":0,"requestKey":"run"}))["run"].clone();
+    place.resident();
+    place.end();
+    let all = place.root.join("local/PsychoEngine/resident");
+    let ours = fs::read_dir(&all).unwrap().next().unwrap().unwrap().path();
+    // What is left when the computer goes down: parts of a copy, here and elsewhere.
+    let other = all.join("pe-0123456789abcdef");
+    fs::create_dir_all(&other).unwrap();
+    for part in [ours.join("1.part"), other.join("2.part")] {
+        fs::write(part, "half").unwrap();
+    }
+    // The program itself lost its contents. The first command finds that, and the next has a new one.
+    fs::write(ours.join("engine-resident.exe"), [0; 64]).unwrap();
+    assert_eq!(place.step(&run, 0, 5)["tick"], 5);
+    assert_eq!(place.step(&run, 5, 5)["tick"], 10);
+    place.resident();
+    let start = Instant::now();
+    let left = || (fs::read_dir(&all).unwrap().count(), fs::read_dir(&ours).unwrap().count());
+    while left() != (1, 1) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", left());
         thread::sleep(Duration::from_millis(20));
     }
 }
