@@ -4,7 +4,7 @@ use super::surroundings::{Around, Gather, MAX_SOLIDS, Reach};
 use super::tests::{gpu, read_buf};
 use super::*;
 use art::visual::Stream;
-use world::physics::{Body, BodyKind, Shape};
+use world::physics::{Body, BodyAction, BodyKind, Shape};
 use world::{State, Terrain};
 
 const FRAME: f32 = 1. / 60.;
@@ -322,4 +322,115 @@ fn what_the_world_costs() {
     }
     let lists: usize = variants[1].0.cloth.iter().map(|c| c.sim.around.ids().len()).sum();
     println!("{CAPES} capes, {lists} solids in their lists: alone {:.3} ms processor, {:.3} ms card; with the world {:.3} and {:.3}", cost[0][0], cost[0][1], cost[1][0], cost[1][1]);
+}
+
+/// Prints what one cape's look at its surroundings costs in ms a frame, by the bodies in the level.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_large_level_costs() {
+    let reach = Hanging::new(8, ClothParams::default()).reach;
+    let flat = Terrain::default();
+    for n in [1_000usize, 10_000] {
+        for (name, moving, ticks) in [("not one tick yet", 1, 0), ("scenery", 0, 90), ("one in ten can move, all rest", 10, 90), ("all can move, all rest", 1, 90), ("all fall", 1, 3)] {
+            let mut state = state();
+            let physics = &mut state.play.as_mut().unwrap().physics;
+            for i in 0..n {
+                let mut crate_ = body(block(0.4, 0.4, 0.4));
+                crate_.kind = if moving > 0 && i % moving == 0 { BodyKind::Dynamic } else { BodyKind::Static };
+                let at = [(i % 100) as f32 * 2., 0.4 + if name == "all fall" { 5. } else { 0. }, (i / 100) as f32 * 2.];
+                physics.insert(&format!("crate-{i:05}"), &crate_, at, [0., 0., 0., 1.]).unwrap();
+            }
+            let begin = std::time::Instant::now();
+            (0..ticks).for_each(|_| physics.step(&flat, -100.).unwrap());
+            let tick = begin.elapsed().as_secs_f64() * 1e3 / f64::from(ticks.max(1));
+            let y = physics.pose("crate-00010").unwrap().translation[1] + 1.1;
+            let world = Surroundings { state: &state, alpha: 1., terrain: None, owners: &|_| [None; 2], bones: &|_, _, _, _| None };
+            for capes in [1, 30] {
+                let mut times: Vec<f64> = (0..60)
+                    .map(|_| {
+                        let begin = std::time::Instant::now();
+                        let gather = Gather::new(&world);
+                        for _ in 0..capes {
+                            let around = gather.around(0, Mat4::from_translation(vec3(20., y, 0.)), reach, &Default::default());
+                            assert!(!around.ids().is_empty(), "{name}");
+                        }
+                        drop(gather);
+                        begin.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                println!("{n} bodies, {name}, capes {capes}: {:.3} ms, best {:.3} (a tick took {tick:.2} on average)", times[30], times[0]);
+            }
+        }
+    }
+}
+
+/// A wall in front of a cape breaks at tick 10 into 160 pieces that fall on it, and they are gone
+/// a second later. Calls `each` with the state before every step of the cloth.
+fn wall_falls(mut each: impl FnMut(u32, &State)) {
+    let floor = Terrain::default();
+    let mut state = state();
+    put(&mut state, "wall", &Body { kind: BodyKind::Static, ..body(block(0.8, 0.5, 0.1)) }, vec3(0., 2., -0.35), Quat::IDENTITY);
+    let piece = |i: usize| {
+        let (corners, triangles) = box_mesh(vec3(0.045, 0.045, 0.1));
+        let lean = 0.1 * (i % 5) as f32;
+        let vertices = corners.iter().map(|c| [c[0] + lean * c[1], c[1], c[2]]).collect();
+        Body { kind: BodyKind::Dynamic, shape: Shape::Convex { vertices, triangles }, ..Default::default() }
+    };
+    let ids: Vec<String> = (0..160).map(|i| format!("wall-{i:03}")).collect();
+    for tick in 0..90 {
+        let physics = &mut state.play.as_mut().unwrap().physics;
+        if tick == 10 {
+            physics.apply("wall", BodyAction::Enabled(false)).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                let at = [(i % 16) as f32 * 0.1 - 0.75, (i / 16) as f32 * 0.1 + 1.55, -0.35];
+                physics.insert(id, &piece(i), at, [0., 0., 0., 1.]).unwrap();
+                physics.apply(id, BodyAction::Velocity([0., 0., 1.5])).unwrap();
+            }
+        }
+        if tick == 70 {
+            ids.iter().for_each(|id| physics.apply(id, BodyAction::Enabled(false)).unwrap());
+        }
+        physics.step(&floor, -100.).unwrap();
+        state.tick = tick + 1;
+        each(tick, &state);
+    }
+}
+
+#[test]
+fn a_wall_that_breaks_falls_on_a_cape() {
+    let [mut cape, mut alone] = [0; 2].map(|_| Hanging::new(16, ClothParams::default()));
+    let root = rod(2.);
+    let (mut most, mut pushed) = (0, 0f32);
+    let mut near: Vec<String> = vec![];
+    wall_falls(|tick, state| {
+        cape.frame(&around(state, None), root, tick == 0);
+        near = cape.sim.around.ids().iter().map(|id| id.to_string()).collect();
+        most = most.max(near.len());
+        alone.frame(&surroundings::nothing(), root, tick == 0);
+        pushed = cape.sim.positions.iter().zip(&alone.sim.positions).map(|(p, q)| p.distance(*q)).fold(pushed, f32::max);
+        assert!(cape.sim.positions.iter().all(|p| p.is_finite() && p.distance(vec3(0., 2., 0.)) < 1.6), "tick {tick}");
+    });
+    assert_eq!(most, MAX_SOLIDS);
+    assert!(near.is_empty(), "{near:?}");
+    assert!(pushed > 0.1, "{pushed}");
+}
+
+/// Prints the time for the look around one cape while a wall falls on it, frame by frame.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_falling_wall_costs() {
+    let reach = Hanging::new(16, ClothParams::default()).reach;
+    let mut best = [f64::MAX; 90];
+    for _ in 0..8 {
+        let mut last = Around::default();
+        wall_falls(|tick, state| {
+            let world = around(state, None);
+            let begin = std::time::Instant::now();
+            last = Gather::new(&world).around(0, rod(2.), reach, &last);
+            best[tick as usize] = best[tick as usize].min(begin.elapsed().as_secs_f64() * 1e3);
+        });
+    }
+    let most = |r: std::ops::Range<usize>| best[r].iter().copied().fold(0., f64::max);
+    println!("whole wall {:.4} ms, it breaks {:.4}, falls {:.4} at most, gone {:.4}", most(1..10), best[10], most(11..70), most(71..90));
 }

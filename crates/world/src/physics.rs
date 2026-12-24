@@ -49,7 +49,7 @@ pub(crate) fn parallel_splits() -> (usize, usize) {
 }
 mod wheel;
 pub use controller::{CharacterMove, Movement};
-pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};
+pub use query::{Hit, Nearby, PhysicsQuery, QueryFilter, QueryIndex};
 pub(crate) use query::{FrameQueries,ScanStats};
 pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 

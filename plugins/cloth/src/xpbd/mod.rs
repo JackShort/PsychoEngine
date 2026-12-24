@@ -3453,14 +3453,32 @@ impl PresentationSim {
         parts: &[PartDiscovery],
         stream: &art::visual::Stream,
     ) {
+        if worn.is_empty() {
+            return;
+        }
+        // Skinned models by the root and by who moves them, each looked up once.
+        let wearers: Vec<_> = worn.iter().map(|(_, own)| limbs::wearer(project, own.id)).collect();
+        let wanted: BTreeSet<&str> = wearers.iter().copied().flatten().collect();
+        let mut by_root: BTreeMap<usize, Vec<usize>> = worn.iter().map(|(_, own)| (own.root_index, vec![])).collect();
+        let mut by_wearer: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, part) in parts.iter().enumerate() {
+            if part.viewmodel || catalog.models.get(part.model_slot).is_none_or(|m| m.rig.skins.is_empty()) {
+                continue;
+            }
+            if let Some(root) = by_root.get_mut(&part.root_index) {
+                root.push(i);
+            }
+            let above = limbs::wearer(project, part.id).filter(|w| *w != part.id);
+            for id in above.into_iter().chain([part.id]).filter_map(|id| wanted.get(id)) {
+                by_wearer.entry(id).or_default().push(i);
+            }
+        }
         let mut fitted: BTreeMap<usize, Vec<limbs::Shape>> = BTreeMap::new();
-        for &(cloth, own) in worn {
+        for (&(cloth, own), wearer) in worn.iter().zip(wearers) {
             let entry = &mut self.cloth[cloth];
-            let wearer = limbs::wearer(project, own.id);
-            let skinned = |p: &PartDiscovery| catalog.models.get(p.model_slot).is_some_and(|m| !m.rig.skins.is_empty());
-            let same = |p: &PartDiscovery| wearer.is_some_and(|w| p.id == w || limbs::wearer(project, p.id) == Some(w));
-            let near = |p: &&PartDiscovery| !p.viewmodel && skinned(p) && (p.root_index == own.root_index || same(p));
-            for part in parts.iter().filter(near) {
+            let same = wearer.and_then(|w| by_wearer.get(w)).into_iter().flatten();
+            let near: BTreeSet<usize> = by_root[&own.root_index].iter().chain(same).copied().collect();
+            for part in near.into_iter().map(|i| &parts[i]) {
                 let model = &catalog.models[part.model_slot];
                 let shapes = fitted.entry(part.model_slot).or_insert_with(|| {
                     let still = |&(i, piece): &(usize, &art::visual::Piece)| {

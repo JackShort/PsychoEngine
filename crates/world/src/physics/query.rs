@@ -1,7 +1,7 @@
 use super::*;
 #[path = "query_index.rs"]
 mod index;
-pub use index::QueryIndex;
+pub use index::{Nearby, QueryIndex};
 pub(crate) use index::{FrameQueries, ScanStats};
 pub(super) use index::{FixedCache, FrameTree, Numbered};
 

@@ -142,4 +142,53 @@ mod tests {
         assert!((radius(0.08).unwrap() - 0.07).abs() < 1e-6);
         assert_eq!(radius(0.02), None);
     }
+
+    /// Only the coarsest levels of a large model are in memory when a level opens.
+    #[test]
+    fn a_model_whose_roots_stream_has_the_same_limbs() {
+        let mut model = art::visual::Imported::default();
+        let ends = [(vec3(0., 0.9, 0.), vec3(0., 0.5, 0.)), (vec3(0., 0.45, 0.), vec3(0.1, 0.05, 0.05))];
+        const TURNS: u32 = 192;
+        for (joint, (a, b)) in (0..).zip(ends) {
+            let (side, up) = (b - a).normalize().any_orthonormal_pair();
+            let first = model.stream.vertices.len() as u32;
+            for i in 0..=TURNS * TURNS {
+                let turn = (i % TURNS) as f32 / TURNS as f32 * std::f32::consts::TAU;
+                let bump = 0.07 + 0.002 * (turn * 9.).sin() * (i as f32 * 0.002).sin();
+                let out = side * turn.cos() + up * turn.sin();
+                let mut v = ModelVertex::new(a.lerp(b, (i / TURNS) as f32 / TURNS as f32) + out * bump, out, Vec2::ZERO);
+                v.joints[0] = joint;
+                model.stream.vertices.push(v);
+            }
+            for i in 0..TURNS * (TURNS - 1) {
+                let (p, q) = (first + i, first + i / TURNS * TURNS + (i + 1) % TURNS);
+                model.stream.indices.extend([p, p + TURNS, q, q, p + TURNS, q + TURNS]);
+            }
+        }
+        model.model.source = "legs".into();
+        model.model.pieces.push(Piece { skin: Some(0), ..Piece::measure(&model.stream, 0).unwrap() });
+        model.model.rig.nodes = vec![Default::default(), Default::default()];
+        model.model.rig.skins.push(art::visual::Skin { joints: vec![0, 1], inverse: vec![Mat4::IDENTITY.to_cols_array(); 2] });
+        let whole = fit(&model.stream.vertices, &model.stream.indices, model.model.pieces.iter());
+
+        let mut project = world::fixtures::example();
+        let settings = serde_json::json!({"digest": "", "format": "model", "source": "fixture", "license": "original", "settings": {"clustered": true}});
+        project.assets = [("legs".to_owned(), serde_json::from_value(settings).unwrap())].into();
+        project.scene.entities = serde_json::from_value(serde_json::json!([{"id": "a", "name": "A", "components": {"Visual": {"kind": "model", "asset": "legs"}}}])).unwrap();
+        let (mut catalog, mut base) = Default::default();
+        let source = model.stream.indices.len();
+        art::visual::compile(&project, &BTreeMap::new(), [("legs".to_owned(), model)].into(), &mut catalog, &mut base).unwrap();
+        assert!(catalog.hierarchy[0].streams_roots() && base.indices.len() * 10 < source, "{} of {source}", base.indices.len());
+        let coarse = fit(&base.vertices, &base.indices, catalog.models[0].pieces.iter());
+
+        assert_eq!((whole.len(), coarse.len()), (2, 2));
+        for (w, c) in whole.iter().zip(&coarse) {
+            let ((a, b, r), (mut p, mut q, s)) = (w.capsule.endpoints_radius(), c.capsule.endpoints_radius());
+            if a.distance(p) > a.distance(q) {
+                (p, q) = (q, p);
+            }
+            assert_eq!(w.joint, c.joint);
+            assert!(a.distance(p) < 0.02 && b.distance(q) < 0.02 && (r - s).abs() < 0.005, "{w:?} {c:?}");
+        }
+    }
 }

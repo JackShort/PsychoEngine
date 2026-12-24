@@ -11,7 +11,7 @@ use glam::{IVec2, ivec2};
 use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use world::physics::{Body, Pose, QueryFilter, QueryIndex, Shape};
+use world::physics::{Nearby, QueryFilter, Shape};
 
 /// Bodies and parts of bodies that one cloth can meet at a time.
 pub(super) const MAX_SOLIDS: usize = 16;
@@ -53,13 +53,33 @@ struct Solid {
     /// What it was made from. A body with another shape needs a new one.
     shape: Shape,
     form: Form,
-    mid: Vec3,
-    reach: f32,
 }
 
-fn planes(corners: &[Vec3], mut sides: Vec<Vec4>, shape: &Shape) -> Solid {
-    let mid = corners.iter().sum::<Vec3>() / corners.len().max(1) as f32;
-    let reach = corners.iter().map(|c| c.distance(mid)).fold(0., f32::max);
+/// How wide the polygon around a round one is: half of its sides cross it outside, half inside.
+fn wide(radius: f32) -> f32 {
+    radius * (1. + 1. / (std::f32::consts::PI / ROUND as f32).cos()) * 0.5
+}
+
+/// A ball around a shape in the body's frame, which costs far less than its sides. None for a
+/// mesh, which counts as ground.
+fn ball(shape: &Shape) -> Option<(Vec3, f32)> {
+    Some(match shape {
+        Shape::Sphere { radius } => (Vec3::ZERO, *radius),
+        Shape::Capsule { radius, half_height } => (Vec3::ZERO, half_height + radius),
+        Shape::Box { half_extents } => (Vec3::ZERO, Vec3::from(*half_extents).length()),
+        Shape::Cylinder { radius, half_height, center, .. } | Shape::Cone { radius, half_height, center, .. } => {
+            (Vec3::from(*center), half_height.hypot(wide(*radius)))
+        }
+        Shape::Convex { vertices, .. } => {
+            let corners = || vertices.iter().map(|v| Vec3::from(*v));
+            let mid = corners().sum::<Vec3>() / vertices.len().max(1) as f32;
+            (mid, corners().map(|c| c.distance(mid)).fold(0., f32::max))
+        }
+        Shape::Compound { .. } | Shape::Mesh { .. } => return None,
+    })
+}
+
+fn planes(mut sides: Vec<Vec4>) -> Form {
     // Triangles of one face share their plane.
     let mut kept: Vec<Vec4> = vec![];
     for s in sides.drain(..) {
@@ -67,15 +87,14 @@ fn planes(corners: &[Vec3], mut sides: Vec<Vec4>, shape: &Shape) -> Solid {
             kept.push(s);
         }
     }
-    Solid { shape: shape.clone(), form: Form::Planes(kept), mid, reach }
+    Form::Planes(kept)
 }
 
 /// A cylinder or a cone, `top` times as wide at its end as at its base.
-fn turned(shape: &Shape, radius: f32, half: f32, center: [f32; 3], axis: [f32; 3], top: f32) -> Solid {
+fn turned(radius: f32, half: f32, center: [f32; 3], axis: [f32; 3], top: f32) -> Form {
     let (center, axis) = (Vec3::from(center), Vec3::from(axis).normalize_or(Vec3::Y));
     let x = axis.any_orthonormal_vector();
     let y = axis.cross(x);
-    let mut corners = vec![];
     let mut sides = vec![(-axis).extend(half - center.dot(axis))];
     if top > 0. {
         sides.push(axis.extend(half + center.dot(axis)));
@@ -85,51 +104,36 @@ fn turned(shape: &Shape, radius: f32, half: f32, center: [f32; 3], axis: [f32; 3
             let (s, c) = (k / ROUND as f32 * std::f32::consts::TAU).sin_cos();
             x * c + y * s
         };
-        // The flat sides cross the round one, half of them outside it and half inside.
-        let wide = radius * (1. + 1. / (std::f32::consts::PI / ROUND as f32).cos()) * 0.5;
         let out = at(k as f32);
         let slope = radius * (1. - top) / (2. * half);
         let normal = (out + axis * slope).normalize();
-        sides.push(normal.extend(normal.dot(center - axis * half + out * wide * (std::f32::consts::PI / ROUND as f32).cos())));
-        let rim = at(k as f32 + 0.5);
-        corners.extend([center - axis * half + rim * wide, center + axis * half + rim * wide * top]);
+        sides.push(normal.extend(normal.dot(center - axis * half + out * wide(radius) * (std::f32::consts::PI / ROUND as f32).cos())));
     }
-    planes(&corners, sides, shape)
+    planes(sides)
 }
 
 impl Solid {
-    /// None for a mesh, which counts as ground.
     fn new(shape: &Shape) -> Option<Self> {
-        Some(match shape {
-            Shape::Sphere { radius } => {
-                Self { shape: shape.clone(), form: Form::Capsule { half: 0., radius: *radius }, mid: Vec3::ZERO, reach: *radius }
-            }
-            Shape::Capsule { radius, half_height } => Self {
-                shape: shape.clone(),
-                form: Form::Capsule { half: *half_height, radius: *radius },
-                mid: Vec3::ZERO,
-                reach: half_height + radius,
-            },
+        let form = match shape {
+            Shape::Sphere { radius } => Form::Capsule { half: 0., radius: *radius },
+            Shape::Capsule { radius, half_height } => Form::Capsule { half: *half_height, radius: *radius },
             Shape::Box { half_extents } => {
                 let h = Vec3::from(*half_extents);
-                let corners: Vec<Vec3> = (0..8).map(|k| h * vec3([-1., 1.][k & 1], [-1., 1.][k >> 1 & 1], [-1., 1.][k >> 2])).collect();
-                let sides = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().flat_map(|a| [a.extend(h.dot(a)), (-a).extend(h.dot(a))]).collect();
-                planes(&corners, sides, shape)
+                planes([Vec3::X, Vec3::Y, Vec3::Z].into_iter().flat_map(|a| [a.extend(h.dot(a)), (-a).extend(h.dot(a))]).collect())
             }
-            Shape::Cylinder { radius, half_height, center, axis } => turned(shape, *radius, *half_height, *center, *axis, 1.),
-            Shape::Cone { radius, half_height, center, axis } => turned(shape, *radius, *half_height, *center, *axis, 0.),
+            Shape::Cylinder { radius, half_height, center, axis } => turned(*radius, *half_height, *center, *axis, 1.),
+            Shape::Cone { radius, half_height, center, axis } => turned(*radius, *half_height, *center, *axis, 0.),
             Shape::Convex { vertices, triangles } => {
-                let corners: Vec<Vec3> = vertices.iter().map(|v| Vec3::from(*v)).collect();
                 let side = |t: &[u16; 3]| {
-                    let [a, b, c] = t.map(|i| corners[i as usize]);
+                    let [a, b, c] = t.map(|i| Vec3::from(vertices[i as usize]));
                     let n = (b - a).cross(c - a).try_normalize()?;
                     Some(n.extend(n.dot(a)))
                 };
-                let sides = triangles.iter().filter_map(side).collect();
-                planes(&corners, sides, shape)
+                planes(triangles.iter().filter_map(side).collect())
             }
             Shape::Compound { .. } | Shape::Mesh { .. } => return None,
-        })
+        };
+        Some(Self { shape: shape.clone(), form })
     }
 
     fn rows(&self) -> usize {
@@ -381,18 +385,18 @@ impl Reach {
 /// The physics world of one frame, for all its cloths.
 pub(super) struct Gather<'w, 'a> {
     world: &'w Surroundings<'a>,
-    index: OnceCell<Option<QueryIndex<'a>>>,
+    index: OnceCell<Option<Nearby<'a>>>,
 }
 impl<'w, 'a> Gather<'w, 'a> {
     pub fn new(world: &'w Surroundings<'a>) -> Self {
         Self { world, index: OnceCell::new() }
     }
 
-    fn index(&self) -> Option<&QueryIndex<'a>> {
+    fn index(&self) -> Option<&Nearby<'a>> {
         let build = || {
             let physics = &self.world.state.play.as_ref()?.physics;
             // The bodies of a flat game have no depth for a cloth to meet.
-            (!physics.is_empty() && physics.config().plane.is_none()).then(|| physics.query_index())
+            (!physics.is_empty() && physics.config().plane.is_none()).then(|| physics.nearby())
         };
         self.index.get_or_init(build).as_ref()
     }
@@ -406,7 +410,7 @@ impl<'w, 'a> Gather<'w, 'a> {
             return Around::default();
         }
         let owners = (self.world.owners)(root_index);
-        let mut found: Vec<(f32, Near)> = vec![];
+        let mut found: Vec<(f32, &str, usize, &Shape, Place)> = vec![];
         let mut meshes = DefaultHasher::new();
         let mut floors: Vec<String> = vec![];
         if let Some(index) = self.index() {
@@ -418,7 +422,18 @@ impl<'w, 'a> Gather<'w, 'a> {
                     floors.push(id.into());
                     return;
                 }
-                self.parts(id, body, pose, pins, radius, last, &mut found);
+                let now = Place { at: pose.translation.into(), turn: Quat::from_array(pose.rotation) };
+                let parts = match &body.shape {
+                    Shape::Compound { parts } => parts.as_slice(),
+                    one => std::slice::from_ref(one),
+                };
+                for (part, shape) in parts.iter().enumerate() {
+                    let Some((mid, reach)) = ball(shape) else { continue };
+                    let gap = now.out(mid).distance(pins) - reach;
+                    if gap < radius {
+                        found.push((gap, id, part, shape, now));
+                    }
+                }
             });
             floors.sort_unstable();
             for id in &floors {
@@ -429,14 +444,20 @@ impl<'w, 'a> Gather<'w, 'a> {
                 }
             }
         }
-        found.sort_by(|(a, x), (b, y)| a.total_cmp(b).then_with(|| x.id.cmp(&y.id)).then(x.part.cmp(&y.part)));
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
         let mut room = WORLD_ROWS - GROUND_ROWS;
         let mut solids: Vec<Near> = vec![];
-        for (_, near) in found {
-            let rows = 1 + near.solid.rows();
-            if solids.len() < MAX_SOLIDS && rows <= room {
+        // A broken wall has many pieces near. Only those that count get their sides.
+        for (_, id, part, shape, now) in found {
+            if solids.len() == MAX_SOLIDS {
+                break;
+            }
+            let kept = last.solids.iter().find(|n| n.part == part && *n.id == *id && n.solid.shape == *shape);
+            let Some(solid) = kept.map(|n| n.solid.clone()).or_else(|| Solid::new(shape).map(Arc::new)) else { continue };
+            let rows = 1 + solid.rows();
+            if rows <= room && solid.depth(now.into(pins)) < AROUND {
                 room -= rows;
-                solids.push(near);
+                solids.push(Near { id: id.into(), part, solid, now, before: now });
             }
         }
         for s in &mut solids {
@@ -444,23 +465,6 @@ impl<'w, 'a> Gather<'w, 'a> {
             s.before = s.now;
         }
         Around { solids, ground: self.ground(pins, radius, &floors, meshes.finish(), last) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn parts(&self, id: &str, body: &Body, pose: &Pose, pins: Vec3, radius: f32, last: &Around, found: &mut Vec<(f32, Near)>) {
-        let now = Place { at: pose.translation.into(), turn: Quat::from_array(pose.rotation) };
-        let parts = match &body.shape {
-            Shape::Compound { parts } => parts.as_slice(),
-            one => std::slice::from_ref(one),
-        };
-        for (part, shape) in parts.iter().enumerate() {
-            let kept = last.solids.iter().find(|n| n.part == part && *n.id == *id && n.solid.shape == *shape);
-            let Some(solid) = kept.map(|n| n.solid.clone()).or_else(|| Solid::new(shape).map(Arc::new)) else { continue };
-            let gap = now.out(solid.mid).distance(pins) - solid.reach;
-            if gap < radius && solid.depth(now.into(pins)) < AROUND {
-                found.push((gap, Near { id: id.into(), part, solid, now, before: now }));
-            }
-        }
     }
 
     /// Where the picture shows a body that physics has at `now`.
@@ -499,28 +503,30 @@ impl<'w, 'a> Gather<'w, 'a> {
         if let Some(old) = old.filter(|g| g.cell == cell) {
             return Some(old.clone());
         }
-        let filter = QueryFilter { terrain: false, ..Default::default() };
         let from = cell.as_vec2() * spacing;
-        let heights = std::array::from_fn(|i| {
-            // A cloth that moves on takes most of its ground along.
-            let at = ivec2((i % SIDE) as i32, (i / SIDE) as i32);
-            if let Some(old) = old {
-                let there = at + cell - old.cell;
-                if there.min_element() >= 0 && there.max_element() < SIDE as i32 {
-                    return old.heights[there.y as usize * SIDE + there.x as usize];
-                }
-            }
-            let (x, z) = (from.x + (i % SIDE) as f32 * spacing, from.y + (i / SIDE) as f32 * spacing);
-            let mut height = terrain.filter(|t| !t.hole(x, z)).and_then(|t| t.ground(x, z)).unwrap_or(NONE);
-            if let Some(index) = self.index().filter(|_| !floors.is_empty()) {
-                index.vertical_faces(x, z, &filter, |id, at, normal| {
-                    if normal[1] > 0.2 && at[1] <= top && floors.binary_search_by(|f| f.as_str().cmp(id)).is_ok() {
-                        height = height.max(at[1]);
-                    }
-                });
-            }
-            height
+        let line = |i: usize| from + vec2((i % SIDE) as f32, (i / SIDE) as f32) * spacing;
+        // A cloth that moves on takes most of its ground along.
+        let kept = |i: usize| {
+            let old = old?;
+            let there = ivec2((i % SIDE) as i32, (i / SIDE) as i32) + cell - old.cell;
+            (there.min_element() >= 0 && there.max_element() < SIDE as i32).then(|| old.heights[there.y as usize * SIDE + there.x as usize])
+        };
+        let mut new = vec![];
+        let mut heights = std::array::from_fn(|i| {
+            kept(i).unwrap_or_else(|| {
+                new.push(i);
+                let at = line(i);
+                terrain.filter(|t| !t.hole(at.x, at.y)).and_then(|t| t.ground(at.x, at.y)).unwrap_or(NONE)
+            })
         });
+        for id in floors {
+            let Some(index) = self.index() else { break };
+            index.faces_below(id, new.iter().map(|&i| line(i).to_array()), |k, at, normal| {
+                if normal[1] > 0.2 && at[1] <= top {
+                    heights[new[k]] = heights[new[k]].max(at[1]);
+                }
+            });
+        }
         Some(Arc::new(Ground { key, cell, from, spacing, heights }))
     }
 }

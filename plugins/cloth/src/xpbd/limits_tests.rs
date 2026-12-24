@@ -277,3 +277,48 @@ fn a_leg_kicks_the_cape_of_its_actor() {
     let (limbs, free) = kick(json!({"limbs": false}), false);
     assert!(limbs == 0 && free.iter().all(|&m| m < 0.05), "{limbs} {free:?}");
 }
+
+/// Prints what live cloth adds to opening a level of 3,000 characters, 30 of them with a cape.
+#[test]
+#[ignore = "a measurement"]
+fn what_finding_the_limbs_costs() {
+    const ALL: usize = 3000;
+    const CAPES: usize = 30;
+    let mut stream = Stream::default();
+    let models = vec![Model { source: "cape".into(), pieces: vec![panel(&mut stream, 16)], ..Default::default() }, leg(&mut stream)];
+    let catalog = Catalog { models, ..Default::default() };
+    let mut project = world::fixtures::example();
+    let mut entities = vec![];
+    let ids: Vec<_> = (0..ALL).map(|i| (format!("hero-{i:04}"), format!("body-{i:04}"), format!("cape-{i:04}"))).collect();
+    for (i, (hero, body, cape)) in ids.iter().enumerate() {
+        entities.push(json!({"id": hero, "name": "Hero", "components": {"Driver": {}}}));
+        entities.push(json!({"id": body, "name": "Body", "parent": hero, "components": {"Visual": {"kind": "model", "asset": "leg"}}}));
+        if i < CAPES {
+            entities.push(json!({"id": cape, "name": "Cape", "parent": hero, "components": {"Visual": {"kind": "model", "asset": "cape"}}}));
+        }
+    }
+    project.scene = serde_json::from_value(json!({"schema": 1, "scene": project.game.scene, "entities": entities})).unwrap();
+    let mut parts = vec![];
+    for (i, (_, body, cape)) in ids.iter().enumerate() {
+        for (id, slot) in [(body, 1), (cape, 0)].into_iter().take(if i < CAPES { 2 } else { 1 }) {
+            parts.push(PartDiscovery { id, root_index: parts.len(), part_index: 0, model_slot: slot, viewmodel: false, part_shading: None, local: Mat4::IDENTITY });
+        }
+    }
+    let mut open = |settings: Value| {
+        project.assets.insert("cape".into(), asset(json!({ "liveCloth": settings })));
+        let mut best = f64::MAX;
+        let mut limbs = json!(0);
+        for _ in 0..10 {
+            let begin = std::time::Instant::now();
+            let sim = PresentationSim::discover(&project, &catalog, &[], &parts, &stream);
+            best = best.min(begin.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(sim.cloth_count(), CAPES);
+            limbs = sim.report()["limbs"].clone();
+        }
+        (best, limbs)
+    };
+    let (without, none) = open(json!({"limbs": false}));
+    let (with, limbs) = open(json!(true));
+    assert_eq!((none, limbs), (json!(0), json!(CAPES)));
+    println!("{ALL} characters, {CAPES} capes: {without:.2} ms without limbs, {with:.2} with");
+}
