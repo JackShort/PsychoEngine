@@ -51,7 +51,8 @@ pub(crate) fn twin(from:&Path,path:&Path,data:&[u8])->Result<bool>{
     let tmp=beside(path)?;
     let copied=fs::copy(from,&tmp).is_ok_and(|n|n==data.len() as u64)
         &&fs::read(&tmp).is_ok_and(|b|b==data)
-        &&fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok()
+        // Windows writes a file out only for somebody who may change it.
+        &&fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&tmp).and_then(|f|f.sync_all()).is_ok()
         &&fs::rename(&tmp,path).is_ok();
     if !copied{let _=fs::remove_file(&tmp);}
     Ok(copied)

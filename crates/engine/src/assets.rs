@@ -522,8 +522,20 @@ mod profile_tests {
         assert_eq!(fs::read(&kept).unwrap(), data);
         assert!(checkout(&root, &p).unwrap_err().to_string().contains("immutable source differs"));
 
-        // A file that holds something else is no source of a copy.
+        // The copy itself succeeds. Of a write-protected file it may not, and leaves nothing then.
         let other = root.join("other");
+        assert!(project::twin(&kept, &other, &data).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), data);
+        fs::remove_file(&other).unwrap();
+        let free = fs::metadata(&kept).unwrap().permissions();
+        let mut protected = free.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&kept, protected).unwrap();
+        assert_eq!(project::twin(&kept, &other, &data).unwrap(), other.exists());
+        let _ = fs::remove_file(&other);
+        fs::set_permissions(&kept, free).unwrap();
+
+        // A file that holds something else is no source of a copy.
         assert!(!project::twin(&source, &other, &data).unwrap());
         assert!(!other.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "no part is left behind");
