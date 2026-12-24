@@ -59,6 +59,33 @@ pub enum Scale {
     Auto,
     Fixed(f64),
 }
+/// A reading over this many times the budget lowers the scale after one window.
+const FAR: f64 = 1.5;
+/// Lowering has to save at least this part of what fewer pixels could save.
+const WORTH: f64 = 0.25;
+/// Loads this many times apart count as alike.
+const ALIKE: f64 = 1.25;
+/// Windows within the budget after which a load that no scale helps is forgotten.
+const FORGET_WINDOWS: u32 = 24;
+
+/// Where the scale stood before it was lowered, to tell what that saved.
+struct Trial {
+    scale: f64,
+    /// The middle GPU time there.
+    ms: f64,
+    /// The middle GPU time of a first window that shows too little saved.
+    poor: Option<f64>,
+}
+impl Trial {
+    /// Pixels at `scale` for each one before.
+    fn share(&self, scale: f64) -> f64 {
+        (scale / self.scale).powi(2)
+    }
+    /// The saved part of what it would be if all the time went into pixels.
+    fn saved(&self, scale: f64, ms: f64) -> f64 {
+        (1. - ms / self.ms) / (1. - self.share(scale))
+    }
+}
 pub struct Resolution {
     compact: bool,
     ms: f64,
@@ -81,6 +108,10 @@ pub struct Resolution {
     pressure_ceiling: Option<f64>,
     stable_windows: u32,
     last_change_frame: Option<u32>,
+    trial: Option<Trial>,
+    /// The least and the greatest load that a lower scale did not help.
+    unhelped: Option<(f64, f64)>,
+    calm: u32,
     gpu: Vec<f64>,
     intervals: Vec<f64>,
     last: Value,
@@ -115,6 +146,9 @@ impl Resolution {
             pressure_ceiling: None,
             stable_windows: 0,
             last_change_frame: None,
+            trial: None,
+            unhelped: None,
+            calm: 0,
             gpu: vec![],
             intervals: vec![],
             last: Value::Null,
@@ -141,7 +175,15 @@ impl Resolution {
             1.0
         }
     }
+    /// Start over after a pause, another size or another scene.
     pub fn reset(&mut self, frame: u32) {
+        self.trial = None;
+        self.unhelped = None;
+        self.calm = 0;
+        self.restart(frame);
+    }
+    /// Wait for frames that were drawn after this one.
+    fn restart(&mut self, frame: u32) {
         self.boundary = frame;
         self.seen = frame;
         self.fast = 0;
@@ -264,7 +306,9 @@ impl Resolution {
             return None;
         }
         self.gpu.sort_by(f64::total_cmp);
-        let p90 = timed.then(|| self.gpu[(0.90 * self.gpu.len() as f64).ceil() as usize - 1]);
+        let rank = |part: f64| timed.then(|| self.gpu[(part * self.gpu.len() as f64).ceil() as usize - 1]);
+        // The middle one ignores single long frames and what other programs did to a few.
+        let (p90, p50) = (rank(0.90), rank(0.50));
         let drops = (!self.intervals.is_empty()).then(|| {
             self.intervals
                 .iter()
@@ -295,6 +339,7 @@ impl Resolution {
         self.last = json!({
             "frame": frame,
             "p90": p90,
+            "p50": p50,
             "samples": self.gpu.len(),
             "drops": drops,
             "memory": memory,
@@ -304,6 +349,24 @@ impl Resolution {
         });
         self.gpu.clear();
         self.intervals.clear();
+        let over = match p90 {
+            Some(p) => p > self.gpu_budget,
+            None => drops.is_some_and(|d| d > 0.16),
+        };
+        if !over {
+            self.trial = None;
+            self.calm += 1;
+            if self.calm >= FORGET_WINDOWS {
+                self.unhelped = None;
+            }
+        } else {
+            self.calm = 0;
+        }
+        if let Some(ms) = p50.filter(|_| over && !self.relief.active()) {
+            if let Some(verdict) = self.judge(frame, ms, &held) {
+                return verdict;
+            }
+        }
         // At the floor, shading gives way, and it all comes back before the
         // scale rises again.
         if at_floor || self.relief.active() {
@@ -312,7 +375,8 @@ impl Resolution {
                 change["from"] = json!(self.scale);
                 change["to"] = json!(self.scale);
                 self.note(change.clone());
-                self.reset(frame);
+                self.trial = None;
+                self.restart(frame);
                 return Some(change);
             }
             if self.relief.active() {
@@ -323,10 +387,12 @@ impl Resolution {
         } else {
             self.relief.reset_window();
         }
-        let over = match p90 {
-            Some(p) => p > self.gpu_budget,
-            None => drops.is_some_and(|d| d > 0.16),
-        };
+        // A load like one that a lower scale did not help leaves the scale alone.
+        let helpless = p50
+            .zip(self.unhelped)
+            .is_some_and(|(ms, (least, most))| ms > least / ALIKE && ms < most * ALIKE);
+        let over = over && !helpless;
+        let far = over && p50.is_some_and(|ms| ms > self.gpu_budget * FAR);
         if memory || over {
             self.slow += 1;
             self.fast = 0;
@@ -345,7 +411,7 @@ impl Resolution {
                 }
             }
         }
-        let pressure = memory || self.slow >= 2;
+        let pressure = memory || far || self.slow >= 2;
         let promote_need = self.promote_windows();
         if !pressure && self.fast < promote_need {
             return None;
@@ -353,13 +419,22 @@ impl Resolution {
         if !memory && self.last_change_frame.is_some_and(|prev| frame.saturating_sub(prev) < 24) {
             return None;
         }
-        let factor = p90.map_or(0.90, |p| (self.gpu_budget * 0.88 / p).sqrt());
+        // The scale at which the time would fit if all of it went into pixels.
+        let fitting = |ms: f64| (self.gpu_budget * 0.88 / ms).sqrt();
         let raw_next = if pressure {
-            self.floor
-                .max(round2(self.scale * if memory { 0.86 } else { factor }.clamp(0.82, 0.935)))
+            let factor = if memory {
+                0.86
+            } else if far {
+                p50.map_or(0.90, fitting)
+            } else {
+                p90.map_or(0.90, fitting).clamp(0.82, 0.935)
+            };
+            self.floor.max(round2(self.scale * factor))
         } else {
             goal
         };
+        // Just above the floor, go there at once and not in a step of its own.
+        let raw_next = if far && !memory && raw_next < self.floor + 0.02 { self.floor } else { raw_next };
         let next = quantize_scale(raw_next, self.resolve_w, self.resolve_h, self.floor);
         if (next - self.scale).abs() < 1e-6 {
             return None;
@@ -379,11 +454,13 @@ impl Resolution {
             if self.last_direction == 1 {
                 self.oscillations = (self.oscillations + 1).min(3);
             }
-            self.pressure_ceiling = Some(
-                self.pressure_ceiling
-                    .map_or(self.scale, |prev| prev.min(self.scale)),
-            );
+            // One long step passes the scales at which short ones would have met the load.
+            let met = if far { self.scale.min(next / 0.82) } else { self.scale };
+            self.pressure_ceiling = Some(self.pressure_ceiling.map_or(met, |prev| prev.min(met)));
             self.stable_windows = 0;
+            if let Some(ms) = p50.filter(|_| self.trial.is_none()) {
+                self.trial = Some(Trial { scale: self.scale, ms, poor: None });
+            }
         } else if dir == 1 {
             if self.pressure_ceiling.is_some_and(|c| next > c + 0.02) {
                 self.pressure_ceiling = None;
@@ -399,6 +476,8 @@ impl Resolution {
             "memory"
         } else if !pressure {
             "headroom"
+        } else if far {
+            "gpu far over"
         } else if timed {
             "gpu"
         } else {
@@ -410,8 +489,47 @@ impl Resolution {
         change["reason"] = json!(reason);
         self.scale = next;
         self.note(change.clone());
-        self.reset(frame);
+        self.restart(frame);
         Some(change)
+    }
+    /// What the last steps down saved, once they took a quarter of the pixels.
+    /// If that is too little, the pixels are not what costs the time, so the
+    /// scale goes back and stays for loads like this one. It takes two windows
+    /// to say so. `None` lets this window decide as usual.
+    fn judge(&mut self, frame: u32, ms: f64, held: &Memory) -> Option<Option<Value>> {
+        let trial = self.trial.as_mut().filter(|t| t.share(self.scale) <= 0.75)?;
+        if trial.saved(self.scale, ms) >= WORTH {
+            self.trial = None;
+            return None;
+        }
+        let Some(first) = trial.poor else {
+            trial.poor = Some(ms);
+            return Some(None);
+        };
+        let ms = ms.min(first);
+        let (from, back, before) = (self.scale, trial.scale, trial.ms);
+        let saved = trial.saved(from, ms);
+        self.trial = None;
+        if saved >= WORTH {
+            return None;
+        }
+        let (least, most) = self.unhelped.unwrap_or((before, before));
+        self.unhelped = Some((least.min(before), most.max(before)));
+        self.slow = 0;
+        let growth = held.scalable * ((back / from).powi(2) - 1.);
+        if !self.memory_stuck && held.bytes + growth > self.memory_budget {
+            return Some(None);
+        }
+        let mut change = self.last.clone();
+        change["from"] = json!(from);
+        change["to"] = json!(back);
+        change["reason"] = json!("little gain");
+        change["saved"] = json!(round2(saved));
+        self.scale = back;
+        self.last_change_frame = Some(frame);
+        self.note(change.clone());
+        self.restart(frame);
+        Some(Some(change))
     }
     fn note(&mut self, change: Value) {
         self.history.push(change);
@@ -430,6 +548,7 @@ impl Resolution {
             "history": self.history,
             "targetMs": self.ms,
             "memory": self.memory,
+            "unhelpedMs": self.unhelped.map(|(least, most)| [least, most]),
             "relief": self.relief.report(),
         })
     }
@@ -656,6 +775,13 @@ mod tests {
             r.update(*frame, m, &gpu, true, true, 60.0);
         }
     }
+    /// A load that follows the pixels, for `hold`.
+    fn hold_pixels(r: &mut Resolution, frame: &mut u32, windows: u32, ms: f64, load: impl Fn(&Resolution, u32) -> Memory) {
+        for _ in 0..windows {
+            let now = (ms * r.scale.powi(2)) as f32;
+            hold(r, frame, 1, now, &load);
+        }
+    }
 
     #[test]
     fn a_sleeping_loop_wakes_exactly_when_a_frame_is_due() {
@@ -780,10 +906,11 @@ mod tests {
         assert!((quantize_scale(1.05, 1920, 1080, 0.50) - 1.00).abs() < 1e-6);
 
         let mut frame = 0u32;
-        // Twice the budget walks the scale down to the floor. Shading stays whole until then.
+        // Far more pixels than the budget allows take the scale down to the floor. Shading stays whole until then.
         while r.scale > r.floor {
             assert_eq!((r.shading(), r.relief()), (None, Value::Null));
-            feed_window(&mut r, frame, 24.0);
+            let cost = 60. * r.scale.powi(2);
+            feed_window(&mut r, frame, cost as f32);
             frame += 32;
             assert!(frame < 32 * 20, "expected the scale to reach its floor, got {}", r.scale);
         }
@@ -839,6 +966,60 @@ mod tests {
         assert_eq!((r.scale, r.shading(), r.report()["relief"]["active"].clone()), (0.5, None, json!(false)));
     }
 
+    /// The same loads, windows and steps as in `tests/unit/resolution.mjs`. A cost is a fixed part
+    /// and one for each pixel.
+    #[test]
+    fn a_scale_goes_down_at_once_when_far_over_and_only_where_it_helps() {
+        type Load = fn(u32) -> (f64, f64);
+        type Step = (u32, &'static str, f64, f64);
+        let cases: [(&str, u32, Load, &[Step], f64); 6] = [
+            // Far over: one step to the scale that the time calls for, then calm.
+            ("pixels", 12, |_| (0., 40.), &[(32, "gpu far over", 0.88, 0.5)], 0.),
+            // One frame in ten takes 300 ms, as with loading or a window that is dragged.
+            ("spikes", 12, |_| (0., 12.), &[], 300.),
+            // Work that is the same at every scale, such as a simulation.
+            ("no scale helps", 40, |_| (40., 0.), &[(32, "gpu far over", 0.88, 0.5), (96, "little gain", 0.5, 0.88)], 0.),
+            ("a little too much of it", 40, |_| (14., 0.), &[(64, "gpu", 0.88, 0.76), (128, "little gain", 0.76, 0.88)], 0.),
+            // The load ends, and the scale comes back as slowly as ever.
+            (
+                "calm again",
+                20,
+                |w| (0., if w < 4 { 45. } else { 12. }),
+                &[(32, "gpu far over", 0.88, 0.5), (320, "headroom", 0.5, 0.55), (512, "headroom", 0.55, 0.6)],
+                0.,
+            ),
+            // It comes and goes with work that no scale helps. The first time is enough.
+            (
+                "bursts",
+                60,
+                |w| if w % 10 < 5 { (40., 0.) } else { (0., 12.) },
+                &[(32, "gpu far over", 0.88, 0.5), (96, "little gain", 0.5, 0.88)],
+                0.,
+            ),
+        ];
+        for (name, windows, load, expected, spike) in cases {
+            let mut r = Resolution::new(false, None);
+            r.set_resolve_size(2560, 1440);
+            for w in 0..windows {
+                let (fixed, pixels) = load(w);
+                let cost = |i: u32| if spike > 0. && i % 10 == 0 { spike } else { fixed + pixels * r.scale.powi(2) };
+                let gpu: Vec<f32> = (1..=32).flat_map(|i| gpu_row(w * 32 + i, cost(i) as f32)).collect();
+                r.update(w * 32 + 32, plain(100.), &gpu, true, true, 60.);
+            }
+            let steps: Vec<_> = r.history.iter().map(|c| json!([c["frame"], c["reason"], c["from"], c["to"]])).collect();
+            assert_eq!(json!(steps), json!(expected), "{name}");
+        }
+        // Another scene or size starts without the old verdict.
+        let mut r = Resolution::new(false, None);
+        for w in 0..4 {
+            feed_window(&mut r, w * 32, 40.);
+        }
+        assert_eq!((r.scale, &r.report()["unhelpedMs"]), (0.88, &json!([40., 40.])));
+        r.reset(128);
+        assert_eq!(r.report()["unhelpedMs"], Value::Null);
+        assert_eq!(feed_window(&mut r, 128, 40.).unwrap()["reason"], "gpu far over");
+    }
+
     #[test]
     fn asymmetric_hysteresis_suppresses_borderline_oscillation_and_resize_churn() {
         let mut r = Resolution::new(false, None);
@@ -868,7 +1049,7 @@ mod tests {
         assert_eq!(r.scale, 1.);
         assert_eq!(r.report()["memory"]["over"], true);
         assert_eq!(r.report()["memory"]["scaleCanFit"], false);
-        hold(&mut r, &mut frame, 16, 30., game);
+        hold_pixels(&mut r, &mut frame, 16, 100., game);
         assert_eq!(r.scale, r.floor);
         // The shading that the load cost comes back before the scale rises.
         hold(&mut r, &mut frame, 120, 3., game);

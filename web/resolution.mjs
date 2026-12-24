@@ -132,6 +132,14 @@ export class QualityController {
       demoteRatio:this.demoteRatio,last:this.last,history:this.history.slice()}
   }
 }
+// A reading over this many times the budget lowers the scale after one window.
+const FAR=1.5
+// Lowering has to save at least this part of what fewer pixels could save.
+const WORTH=.25
+// Loads this many times apart count as alike.
+const ALIKE=1.25
+// Windows within the budget after which a load that no scale helps is forgotten.
+const FORGET_WINDOWS=24
 export class Resolution {
   constructor(profile='standard',mode='auto',options={}){
     // Mobile paces like Compact and starts lower. The renderer also caps its
@@ -173,7 +181,17 @@ export class Resolution {
   reboundMargin(){
     return this.oscillations>0?Math.max(.72,1-this.oscillations*.10):1
   }
+  // Start over after a pause, another size or another scene.
   reset(frame=0){
+    // Where the scale stood before it was lowered, to tell what that saved.
+    this.trial=null
+    // The least and the greatest load that a lower scale did not help.
+    this.unhelped=null
+    this.calm=0
+    this.restart(frame)
+  }
+  // Wait for frames that were drawn after this one.
+  restart(frame){
     this.boundary=frame
     this.seen=frame
     this.windows=this.fast=this.slow=0
@@ -251,7 +269,9 @@ export class Resolution {
     // wipes GPU samples before the relief ladder can evaluate them.
     if(!(memory&&!atFloor)&&!timed&&!fallback)return
     const xs=this.gpu.sort((a,b)=>a-b)
-    const p90=timed?xs[Math.ceil(.90*xs.length)-1]:null
+    const rank=part=>timed?xs[Math.ceil(part*xs.length)-1]:null
+    // The middle one ignores single long frames and what other programs did to a few.
+    const p90=rank(.90),p50=rank(.50)
     const drops=this.intervals.length?this.intervals.filter(t=>t>1.42*this.ms).length/this.intervals.length:null
     // A faster cadence shortens the window available to shade each frame.
     // Test the *next* pixel count before spending that margin. Pressure
@@ -265,29 +285,42 @@ export class Resolution {
     // especially when a game is GPU-fast but memory-bound.
     const growth=scalableTargetBytes*((goal/this.scale)**2-1)
     const fits=!growth||this.memoryStuck||bytes-reclaim+growth<=this.memoryBudget
-    this.last={frame,p90,samples:xs.length,drops,memory,promotionBudget,fits}
+    this.last={frame,p90,p50,samples:xs.length,drops,memory,promotionBudget,fits}
     this.gpu=[]
     this.intervals=[]
     this.windows++
+    let over=timed?p90>this.gpuBudget:drops>.16
+    if(!over){
+      this.trial=null
+      if(++this.calm>=FORGET_WINDOWS)this.unhelped=null
+    }else this.calm=0
+    if(timed&&over&&!this.relief.active){
+      const verdict=this.judge(frame,p50,bytes-reclaim,scalableTargetBytes)
+      if(verdict)return verdict.change
+    }
     if(this.relief.active){
       const reliefChange=this.relief.evaluate({frame,p90,samples:xs.length,drops,memory,timed,atFloor:true,gpuBudget:this.gpuBudget,interval})
       this.fast=this.slow=0
       if(!reliefChange)return
       const change={...this.last,...reliefChange,from:this.scale,to:this.scale}
-      this.reset(frame)
+      this.restart(frame)
       return change
     }
     if(atFloor){
       const reliefChange=this.relief.evaluate({frame,p90,samples:xs.length,drops,memory,timed,atFloor:true,gpuBudget:this.gpuBudget,interval})
       if(reliefChange){
         const change={...this.last,...reliefChange,from:this.scale,to:this.scale}
-        this.reset(frame)
+        this.trial=null
+        this.restart(frame)
         return change
       }
     }else{
       this.relief.resetWindow()
     }
-    if(memory||(timed?p90>this.gpuBudget:drops>.16)){
+    // A load like one that a lower scale did not help leaves the scale alone.
+    if(timed&&this.unhelped&&p50>this.unhelped[0]/ALIKE&&p50<this.unhelped[1]*ALIKE)over=false
+    const far=timed&&over&&p50>this.gpuBudget*FAR
+    if(memory||over){
       this.slow++;this.fast=0;this.stableWindows=0
     }else if(fits&&timed&&p90<promotionBudget&&(drops===null||drops<.04)){
       this.fast++;this.slow=0
@@ -303,21 +336,27 @@ export class Resolution {
         }
       }
     }
-    const pressure=memory||this.slow>=2
+    const pressure=memory||far||this.slow>=2
     const promoteNeed=this.promoteWindows
     if(!pressure&&this.fast<promoteNeed)return
     if(!memory&&frame-this.lastChangeFrame<24)return
-    const factor=timed?Math.sqrt(this.gpuBudget*.88/p90):.90
-    const rawNext=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):goal
-    const next=quantizeScale(rawNext,rw,rh,this.floor,1)
+    // The scale at which the time would fit if all of it went into pixels.
+    const fitting=ms=>timed?Math.sqrt(this.gpuBudget*.88/ms):.90
+    const factor=memory?.86:far?fitting(p50):clamp(fitting(p90),.82,.935)
+    const rawNext=pressure?Math.max(this.floor,Math.round(this.scale*factor*100)/100):goal
+    // Just above the floor, go there at once and not in a step of its own.
+    const next=quantizeScale(far&&!memory&&rawNext<this.floor+.02?this.floor:rawNext,rw,rh,this.floor,1)
     if(next===this.scale)return
     if(!memory&&Math.abs(next-this.scale)<.02-1e-6&&next>this.floor+1e-6&&next<1-1e-6)return
     if(!memory&&sameEvenGrid(this.scale,next,rw,rh))return
     const dir=next<this.scale?-1:1
     if(dir===-1&&!memory){
       if(this.lastDirection===1)this.oscillations=Math.min(3,this.oscillations+1)
-      this.pressureCeiling=this.pressureCeiling===null?this.scale:Math.min(this.pressureCeiling,this.scale)
+      // One long step passes the scales at which short ones would have met the load.
+      const met=far?Math.min(this.scale,next/.82):this.scale
+      this.pressureCeiling=this.pressureCeiling===null?met:Math.min(this.pressureCeiling,met)
       this.stableWindows=0
+      if(timed&&!this.trial)this.trial={scale:this.scale,ms:p50,poor:null}
     }else if(dir===1){
       if(this.pressureCeiling!==null&&next>this.pressureCeiling+.02){
         this.pressureCeiling=null
@@ -328,17 +367,50 @@ export class Resolution {
     if(!memory)this.lastDirection=dir
     this.lastChangeFrame=frame
     const change={kind:'scale',...this.last,from:this.scale,to:next,
-      reason:memory?'memory':!pressure?'headroom':timed?'gpu':'missed frames'}
+      reason:memory?'memory':!pressure?'headroom':far?'gpu far over':timed?'gpu':'missed frames'}
     this.scale=next
     this.history.push(change)
     if(this.history.length>32)this.history.shift()
-    this.reset(frame)
+    this.restart(frame)
     return change
+  }
+  // What the last steps down saved, once they took a quarter of the pixels.
+  // If that is too little, the pixels are not what costs the time, so the
+  // scale goes back and stays for loads like this one. It takes two windows
+  // to say so. Without a verdict this window decides as usual.
+  judge(frame,ms,bytes,scalable){
+    const trial=this.trial,share=trial?(this.scale/trial.scale)**2:1
+    if(share>.75)return
+    // The saved part of what it would be if all the time went into pixels.
+    const saved=ms=>(1-ms/trial.ms)/(1-share)
+    if(saved(ms)>=WORTH){
+      this.trial=null
+      return
+    }
+    if(trial.poor===null){
+      trial.poor=ms
+      return {}
+    }
+    ms=Math.min(ms,trial.poor)
+    this.trial=null
+    if(saved(ms)>=WORTH)return
+    const [least,most]=this.unhelped||[trial.ms,trial.ms]
+    this.unhelped=[Math.min(least,trial.ms),Math.max(most,trial.ms)]
+    this.slow=0
+    const growth=scalable*((trial.scale/this.scale)**2-1)
+    if(!this.memoryStuck&&bytes+growth>this.memoryBudget)return {}
+    const change={kind:'scale',...this.last,from:this.scale,to:trial.scale,reason:'little gain',saved:Math.round(saved(ms)*100)/100}
+    this.scale=trial.scale
+    this.lastChangeFrame=frame
+    this.history.push(change)
+    if(this.history.length>32)this.history.shift()
+    this.restart(frame)
+    return {change}
   }
   report(){
     return {mode:this.mode,scale:this.scale,floor:this.floor,oscillations:this.oscillations,
       promoteWindows:this.promoteWindows,last:this.last,history:this.history.slice(),
-      targetMs:this.ms,memory:this.memory,relief:this.relief.report()}
+      targetMs:this.ms,memory:this.memory,unhelpedMs:this.unhelped,relief:this.relief.report()}
   }
 }
 // A display opportunity is a browser animation callback. The fixed tick clock

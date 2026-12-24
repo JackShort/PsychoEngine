@@ -215,6 +215,11 @@ fn frame_end(last: Option<(u64, u64)>, others: impl Iterator<Item = (u64, u64)>)
 fn frame_start(others: impl Iterator<Item = (u64, u64)>, end: u64) -> u64 {
     others.filter(|&(a, b)| b > a && (end == 0 || b <= end)).map(|(a, _)| a).min().unwrap_or(u64::MAX)
 }
+/// What a frame took, in device ticks. The next frame can begin while this one is still being
+/// drawn, and that time belongs to the earlier one.
+fn frame_span(start: u64, end: u64, previous_end: u64) -> u64 {
+    end.saturating_sub(start.max(previous_end))
+}
 // Ten core passes, UI, four authored passes, particles, volumetric lighting.
 // Preserve the original public trace row layout. Align the next block.
 const TIMELINE_QUERIES: u32 = 34;
@@ -237,7 +242,9 @@ const LIGHTING_QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 // prepass (17), local shadows (18..20), or lighting pairs.
 const LEGACY_SCREEN_PASS_PAIRS: usize = 4;
 const EXTRA_SCREEN_PASS_PAIRS: usize = world::graphics::MAX_SCREEN_PASSES - LEGACY_SCREEN_PASS_PAIRS;
-const QUERIES: u32 = LIGHTING_QUERIES + 2 * EXTRA_SCREEN_PASS_PAIRS as u32;
+/// A pass of its own ahead of all others, see `Timer::begin`.
+const START_PAIR: u32 = LIGHTING_QUERIES / 2 + EXTRA_SCREEN_PASS_PAIRS as u32;
+const QUERIES: u32 = 2 * START_PAIR + 2;
 /// Every pair after the core passes and the interface.
 const OTHER_PAIRS: std::ops::Range<usize> = PAIRS as usize + 1..QUERIES as usize / 2;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
@@ -249,6 +256,7 @@ impl Default for ExtraScreenPasses {
 }
 pub struct Timer {
     set: QuerySet,
+    marker: w::ComputePipeline,
     range: Buffer,
     count: u32,
     frames: Vec<(u32, u32)>,
@@ -262,6 +270,7 @@ pub struct Timer {
     summary: Shared<Option<FrameTimingSummary>>,
     detail: Option<Shared<Vec<f64>>>,
     prev_begin: Shared<Vec<u64>>,
+    prev_end: Shared<u64>,
 }
 impl Timer {
     pub fn new(d: &Device, q: &w::Queue) -> Option<Self> {
@@ -273,6 +282,18 @@ impl Timer {
             ty: w::QueryType::Timestamp,
             count: QUERIES,
         });
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("frame start"),
+            source: w::ShaderSource::Wgsl("@compute @workgroup_size(1) fn start(){}".into()),
+        });
+        let marker = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("frame start"),
+            layout: None,
+            module: &module,
+            entry_point: Some("start"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let range = empty(
             d,
             "timestamp blocks",
@@ -281,6 +302,7 @@ impl Timer {
         );
         Some(Self {
             set,
+            marker,
             range,
             count: 0,
             frames: vec![],
@@ -294,7 +316,19 @@ impl Timer {
             lighting: Shared::default(),
             core_latest: Shared::default(),
             prev_begin: Shared::default(),
+            prev_end: Shared::default(),
         })
+    }
+    /// Note when a frame begins, ahead of its first pass. Passes without timestamps, such as the
+    /// compute work of plugins, then count in the frame's time wherever they stand. The pass
+    /// dispatches one empty group, because a backend may write no times for a pass without work.
+    pub fn begin(&self, e: &mut w::CommandEncoder) {
+        let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("frame start"),
+            timestamp_writes: Some(self.compute(START_PAIR)),
+        });
+        pass.set_pipeline(&self.marker);
+        pass.dispatch_workgroups(1, 1, 1);
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
         w::ComputePassTimestampWrites {
@@ -354,6 +388,7 @@ impl Timer {
         let summary = self.summary.clone();
         let detail = self.detail.clone();
         let prev_begin = self.prev_begin.clone();
+        let prev_end = self.prev_end.clone();
         let self_period = f64::from(self.period);
         let scale = self.period / 1_000_000.;
         let frames = std::mem::take(&mut self.frames);
@@ -487,7 +522,7 @@ impl Timer {
                     if list.len() >= 12 * 512 {
                         list.drain(..12 * 32);
                     }
-                    let total_ms = (end - start) as f32 * scale;
+                    let total_ms = frame_span(start, end, std::mem::replace(&mut *prev_end.borrow_mut(), end)) as f32 * scale;
                     list.push(n as f32);
                     list.push(total_ms);
                     let mut intervals = [None; PAIRS as usize];
@@ -648,6 +683,13 @@ mod tests {
         assert_eq!(frame_start([(12, 15), (10, 20), (3, 3)].into_iter(), 40), 10);
         assert_eq!(frame_start([(30, 50)].into_iter(), 40), u64::MAX);
         assert_eq!(frame_start([].into_iter(), 0), u64::MAX);
+        // The mark ahead of all passes, so that a plugin's work before the first timed one counts.
+        assert!(OTHER_PAIRS.contains(&(START_PAIR as usize)));
+        assert_eq!(frame_start([(5, 6), (20, 30)].into_iter(), 40), 5);
+        // A frame that begins while the one before is still drawn takes the time after that one.
+        assert_eq!(frame_span(5, 40, 0), 35);
+        assert_eq!(frame_span(5, 40, 12), 28);
+        assert_eq!(frame_span(5, 40, 41), 0);
         // The passes that shadows, authored effects and lighting record in.
         assert_eq!(OTHER_PAIRS.start, PAIRS as usize + 1);
         assert!(OTHER_PAIRS.contains(&18) && OTHER_PAIRS.contains(&(LOCAL_QUERIES as usize / 2 + LIGHTING_PAIRS - 1)));

@@ -2437,6 +2437,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
+      if let Some(clock)=self.clock.as_ref().filter(|_|camera.debug==0){clock.begin(&mut commands);}
       let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
       if !due_rtt.is_empty(){
          self.presentation.submit(&self.queue,commands.finish());

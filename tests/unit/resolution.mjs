@@ -187,18 +187,11 @@ test('quality relief activates only at scale floor under severe sustained GPU pr
   assert.equal(r.shading,null)
   assert.equal(r.report().relief.active,false)
   assert.equal(r.report().relief.tier,0)
-  // Drop scale down to floor (0.88 -> 0.72 -> 0.66) with severe 65 ms GPU pressure.
+  // 100 ms that follow the pixels go to the floor in one step.
   let frame=0
   const step=(cost,opts)=>{const out=window(r,frame,cost,opts);frame+=32;return out}
-  assert.equal(step(65),undefined)
-  const s1=step(65)
-  assert.equal(s1.kind,'scale')
-  assert.equal(s1.to,.72)
-  assert.equal(r.shading,null)
-  assert.equal(step(65),undefined)
-  const s2=step(65)
-  assert.equal(s2.kind,'scale')
-  assert.equal(s2.to,.66)
+  const s1=step(100)
+  assert.deepEqual([s1.kind,s1.reason,s1.to],['scale','gpu far over',.66])
   assert.equal(r.shading,null)
   // Mild over-budget (16 ms > 12 ms, but <= 1.8 * 12 = 21.6 ms) NEVER triggers relief.
   for(let i=0;i<6;i++)assert.equal(step(16),undefined)
@@ -267,8 +260,7 @@ test('fixed scale, light load, missing timestamps and compact ladder obey invari
   assert.equal(compact.relief.maxTier,QUALITY_TIERS.low.length-1)
   let frame=0
   const cstep=cost=>{const out=window(compact,frame,cost);frame+=32;return out}
-  cstep(60);cstep(60) // .73 -> .60
-  cstep(60);cstep(60) // .60 -> .58 floor
+  cstep(90) // .73 -> .58 floor
   assert.equal(compact.scale,.58)
   cstep(60)
   const r1=cstep(60) // > 1.8 * 24 = 43.2 ms
@@ -309,11 +301,11 @@ const held=(r,fixed,targets)=>({bytes:(fixed+targets*r.scale**2)*1048576,scalabl
 test('memory that no scale can fit leaves the scale to the GPU',()=>{
   const r=new Resolution()
   let frame=0
-  const run=(windows,cost)=>{for(let i=0;i<windows;i++){window(r,frame,cost,held(r,510,115));frame+=32}}
+  const run=(windows,cost)=>{for(let i=0;i<windows;i++){window(r,frame,cost*r.scale**2,held(r,510,115));frame+=32}}
   run(24,3)
   assert.equal(r.scale,1)
   assert.deepEqual([r.report().memory.over,r.report().memory.scaleCanFit],[true,false])
-  run(16,30)
+  run(16,60)
   assert.equal(r.scale,.66)
   assert.ok(r.relief.tier>0)
   run(90,3)
@@ -363,8 +355,8 @@ test('quantizeScale snaps cleanly to even pixel steps and avoids micro-step resi
   const r=new Resolution('standard','auto',{floor:0.50,resolveWidth:1920,resolveHeight:1080})
   let frame=0
   const step=cost=>{const out=window(r,frame,cost);frame+=32;return out}
-  // Sustained heavy load (18 ms: over 12 ms budget, below 21.6 ms relief threshold) steps smoothly to TSR 0.50 floor.
-  for(let i=0;i<10;i++)step(18)
+  // Sustained heavy load (15 ms there: over 12 ms budget, below 21.6 ms relief threshold) goes to the TSR 0.50 floor.
+  for(let i=0;i<10;i++)step(60*r.scale**2)
   assert.equal(r.scale,0.50)
   assert.equal(r.report().floor,0.50)
   // Headroom deadband (10 ms: between promotionBudget 7.8 ms and gpuBudget 12 ms) holds steady with zero churn.
@@ -377,6 +369,39 @@ test('quantizeScale snaps cleanly to even pixel steps and avoids micro-step resi
   assert.equal(up.kind,'scale')
   assert.equal(up.reason,'headroom')
   assert.ok(up.to>=0.54&&up.to<=0.56,`unexpected TSR recovery step: ${up.to}`)
+})
+// The same loads, windows and steps as in `pacing.rs`. A cost is a fixed part and one for each pixel.
+test('a scale goes down at once when far over, not for one long frame, and only where it helps',()=>{
+  const cases=[
+    // Far over: one step to the scale that the time calls for, then calm.
+    ['pixels',12,()=>[0,40],[[32,'gpu far over',.88,.5]]],
+    // One frame in ten takes 300 ms, as with loading or a window that is dragged.
+    ['spikes',12,()=>[0,12],[],300],
+    // Work that is the same at every scale, such as a simulation.
+    ['no scale helps',40,()=>[40,0],[[32,'gpu far over',.88,.5],[96,'little gain',.5,.88]]],
+    ['a little too much of it',40,()=>[14,0],[[64,'gpu',.88,.76],[128,'little gain',.76,.88]]],
+    // The load ends, and the scale comes back as slowly as ever.
+    ['calm again',20,w=>w<4?[0,45]:[0,12],[[32,'gpu far over',.88,.5],[320,'headroom',.5,.55],[512,'headroom',.55,.6]]],
+    // It comes and goes with work that no scale helps. The first time is enough.
+    ['bursts',60,w=>w%10<5?[40,0]:[0,12],[[32,'gpu far over',.88,.5],[96,'little gain',.5,.88]]],
+  ]
+  for(const [name,windows,load,expected,spike=0] of cases){
+    const r=new Resolution('standard','auto',{floor:.5,resolveWidth:2560,resolveHeight:1440})
+    for(let w=0;w<windows;w++){
+      const [fixed,pixels]=load(w),gpu=[]
+      for(let i=1;i<=32;i++)gpu.push(w*32+i,spike&&i%10===0?spike:fixed+pixels*r.scale**2,...Array(10).fill(0))
+      r.update({frame:w*32+32,bytes:100e6,gpu,renderer:'spatial',device:{timestampsAvailable:true}},60)
+    }
+    assert.deepEqual(r.history.map(c=>[c.frame,c.reason,c.from,c.to]),expected,name)
+  }
+  // Another scene or size starts without the old verdict.
+  const r=new Resolution()
+  let frame=0
+  for(let i=0;i<4;i++){window(r,frame,40);frame+=32}
+  assert.deepEqual([r.scale,r.report().unhelpedMs],[.88,[40,40]])
+  r.reset(frame)
+  assert.equal(r.report().unhelpedMs,null)
+  assert.equal(window(r,frame,40).reason,'gpu far over')
 })
 test('asymmetric hysteresis dampens sawtooth scale chatter under oscillating borderline load',()=>{
   const r=new Resolution('standard','auto',{floor:0.50,resolveWidth:1920,resolveHeight:1080})
