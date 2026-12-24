@@ -1456,11 +1456,9 @@ fn large_static_glb_welds_losslessly_chunks_spatially_and_stays_deterministic() 
     assert_eq!(clustered.imported.stream.vertices.len(), 4_290);
 }
 
-#[test]
-fn dense_non_clustered_static_import_emits_cluster_advisory_warning() {
-    // 182 x 182 quads = 66,248 triangles >= ADVICE_MODEL_TRIANGLES (65,536).
+/// A flat square of `n` by `n` quads.
+fn dense(n: usize) -> Vec<u8> {
     let mut f = Document::default();
-    let n = 182usize;
     let mut positions = Vec::with_capacity((n + 1) * (n + 1));
     let mut normals = Vec::with_capacity((n + 1) * (n + 1));
     let mut uvs = Vec::with_capacity((n + 1) * (n + 1));
@@ -1494,7 +1492,23 @@ fn dense_non_clustered_static_import_emits_cluster_advisory_warning() {
         "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
         "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
     });
-    let raw = glb((doc, f.data));
+    glb((doc, f.data))
+}
+
+#[test]
+fn a_detailed_level_keeps_every_triangle_of_a_large_model() {
+    // Two triangles a quad: more than the 500,000 that every model was once cut down to.
+    let raw = dense(512);
+    let whole = convert("dense.glb", &raw, &json!({"triangles": 600_000, "coarseTriangles": 2_000, "clustered": true})).unwrap();
+    assert_eq!(whole.report["triangles"], json!(524_288));
+    let refused = convert("dense.glb", &raw, &json!({"triangles": 100_000_001})).err().unwrap().to_string();
+    assert!(refused.contains("100000000"), "{refused}");
+}
+
+#[test]
+fn dense_non_clustered_static_import_emits_cluster_advisory_warning() {
+    // 182 x 182 quads = 66,248 triangles >= ADVICE_MODEL_TRIANGLES (65,536).
+    let raw = dense(182);
     let omitted = convert("dense.glb", &raw, &json!({"triangles": 80_000, "coarseTriangles": 80_000})).unwrap();
     let warnings = omitted.report["warnings"].to_string();
     assert!(warnings.contains("65536") && warnings.contains("settings.clustered"), "{warnings}");
