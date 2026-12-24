@@ -1629,6 +1629,8 @@ use engine::{{
     error::{{self, Args}},
     jobs,
     mcp::Bridge,
+    pack,
+    project,
     registry,
     service::{{GRANTS, Service}},
     transport::{{self, Client}},
@@ -1637,7 +1639,7 @@ use serde_json::{{Value, json}};
 use std::{{
     env,
     io::{{self, Write}},
-    path::PathBuf,
+    path::{{Path, PathBuf}},
 }};
 
 /// Register all statically compiled plugins (`SimPlugin` and `AuthorPlugin`)
@@ -1667,6 +1669,11 @@ fn execute(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result<Optio
             "engine": engine::VERSION,
             "commands": registry::all_commands().iter().map(registry::Command::describe).collect::<Vec<_>>(),
         }})));
+    }}
+    if raw.first().is_some_and(|x| x == "__worker") {{
+        ensure!(raw.len() == 6, "invalid build worker");
+        jobs::worker(Path::new(&raw[1]), &raw[2], &raw[3], &raw[4], &raw[5])?;
+        return Ok(None);
     }}
     let mut client = Client {{
         service: Service::local(),
@@ -1728,6 +1735,33 @@ fn execute(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result<Optio
         }}
         "mcp" => {{
             Bridge::new(client, parsed.domains, parsed.output, data.opt("session")).run()?;
+            Ok(None)
+        }}
+        "serve" | "verify" => {{
+            let dir = project::canonical(
+                data.opt("path")
+                    .unwrap_or_else(|| if Path::new("dist/web").is_dir() {{ "dist/web" }} else {{ "target/play" }}),
+            )?;
+            ensure!(
+                client.service.scope.as_ref().is_none_or(|r| dir.starts_with(r)),
+                "game outside service root"
+            );
+            if op == "verify" {{
+                if data.flag("hosted") {{
+                    let options = pack::ExportOptions::from_args(&data)?;
+                    let mut result = pack::verify_hosted(&dir, options)?;
+                    if let Some(profile) = data.get("deliveryProfile") {{
+                        result["deliveryProfile"] = profile.clone();
+                    }}
+                    return Ok(Some(result));
+                }}
+                ensure!(
+                    data.get("deliveryProfile").is_none() && data.get("maxFileBytes").is_none(),
+                    "use verify --hosted when checking file size constraints"
+                );
+                return Ok(Some(engine::collection::verify(&dir)?));
+            }}
+            pack::serve(&dir, data.int("port", 4178)?.try_into()?)?;
             Ok(None)
         }}
         _ => Ok(Some(client.call(op, data)?)),
@@ -2422,6 +2456,15 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("direct local CLI"));
+    }
+
+    #[test]
+    fn custom_pe_target_wires_build_worker_serve_and_verify() {
+        let src = render_entry_source(BuildTarget::Pe, &[], &[]);
+        assert!(src.contains("x == \"__worker\""), "custom pe must handle __worker for build.create jobs");
+        assert!(src.contains("jobs::worker("), "custom pe must dispatch jobs::worker");
+        assert!(src.contains("\"serve\" | \"verify\""), "custom pe must handle serve and verify");
+        assert!(src.contains("pack::serve("), "custom pe must serve static web exports");
     }
 
     #[test]
