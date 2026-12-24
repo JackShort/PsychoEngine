@@ -772,7 +772,7 @@ fn check_part_common(part: &Value, path: &str, recipe: &Value) -> R<()> {
         let p = format!("{path}/visual");
         object(vis, &p)?;
         if let Some(at) = vis.get("at") {
-            vector::<3>(at, &format!("{p}/at"), -500.0, 500.0)?;
+            vector::<3>(at, &format!("{p}/at"), -5000.0, 5000.0)?;
         }
         if let Some(q) = vis.get("rotation") {
             unit::<4>(q, &format!("{p}/rotation"))?;
@@ -1515,8 +1515,8 @@ fn compile_wheel(p: &Value, path: &str, pose: Pose, frac: f64) -> R<Value> {
     if axis[1] >= -0.1 {
         return Err(format!("{path}/axis must face downward in body space"));
     }
-    if pose.at.iter().any(|x| x.abs() > 40.0) {
-        return Err(format!("{path}/at exceeds 40 m in body space"));
+    if pose.at.iter().any(|x| x.abs() > 500.0) {
+        return Err(format!("{path}/at exceeds 500 m in body space"));
     }
     let curve = vector::<4>(&p["curve"], &format!("{path}/curve"), 0.0, 10.0)?;
     if curve[1] <= curve[0] || curve[2] > 1.0 {
@@ -1551,8 +1551,8 @@ fn compile_module(parts: &Obj, p: &Value, path: &str, pose: Pose) -> R<Value> {
         "hover" => 6,
         _ => if wet { 4 } else { 3 },
     };
-    if pose.at.iter().any(|x| x.abs() > 500.0) {
-        return Err(format!("{path}/at exceeds 500 m in body space"));
+    if pose.at.iter().any(|x| x.abs() > 5000.0) {
+        return Err(format!("{path}/at exceeds 5000 m in body space"));
     }
     within(p, path, "radius", if wet { 0.001 } else { 0.0 }, 1e5)?;
     let mut row = json!({

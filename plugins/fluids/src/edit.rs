@@ -11,12 +11,12 @@ use crate::math::{
 };
 use crate::radiation::Thermal;
 use crate::schema::{
-    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, DetailConfig, GPU_CELLS,
-    GPU_FLOW_ROWS_PER_SLOT, GPU_PARCELS, MAX_CELLS, MAX_COLLIDERS, MAX_DETAIL_BRICKS,
-    MAX_DETAIL_PARTICLES, MAX_FIELDS, MAX_NOZZLES, MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS,
-    MAX_SENSORS, MAX_SOURCES, MAX_TRANSFERS, MIN_DETAIL_BRICKS, MIN_DETAIL_PARTICLES, MODE_VISUAL,
-    MaterialProps, RadiatorConfig, SOLVER_FLIP2D, SOLVER_FLIP3D, SOLVER_GAS3D, SOLVER_SHALLOW,
-    solver_channels,
+    DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, DetailConfig, GPU_FLOW_ROWS_PER_SLOT,
+    LEGACY_GPU_CELLS, LEGACY_GPU_PARCELS, MAX_CELLS, MAX_COLLIDERS, MAX_DETAIL_BRICKS,
+    MAX_DETAIL_PARTICLES, MAX_DETAIL_SLOTS, MAX_FIELDS, MAX_NOZZLES, MAX_PARCELS, MAX_REGIONS,
+    MAX_RESOLUTION_AXIS, MAX_SENSORS, MAX_SOURCES, MAX_TRANSFERS, MIN_DETAIL_BRICKS,
+    MIN_DETAIL_PARTICLES, MODE_VISUAL, MaterialProps, RadiatorConfig, SOLVER_FLIP2D, SOLVER_FLIP3D,
+    SOLVER_GAS3D, SOLVER_SHALLOW, solver_channels,
 };
 use crate::sim::FluidsState;
 use crate::solve::{
@@ -570,20 +570,16 @@ impl FluidsState {
             return Err(unsupported("cacheFrame", 1));
         }
         let enabled = arg_bool(args, "enabled", true)?;
-        let share = arg_u32(args, "share", 1, 1, 2)?;
+        let share = arg_u32(args, "share", 1, 1, MAX_DETAIL_SLOTS as u32)?;
         if enabled {
-            let other_shares: Vec<u32> = self
+            let other_count = self
                 .regions
                 .iter()
                 .enumerate()
                 .filter(|(i, r)| *i != idx && r.detail.on())
-                .map(|(_, r)| r.detail.share)
-                .collect();
-            if other_shares.len() >= 2 {
-                return Err(capacity("detail", 2));
-            }
-            if !other_shares.is_empty() && (share != 2 || other_shares.contains(&1)) {
-                return Err(capacity("share", 2));
+                .count();
+            if other_count >= MAX_DETAIL_SLOTS {
+                return Err(capacity("detail", MAX_DETAIL_SLOTS));
             }
         }
         let bricks = if args.get("bricks").is_some_and(|v| !v.is_null()) {
@@ -738,11 +734,12 @@ impl FluidsState {
             return Err(invalid("cacheFrame", 1));
         }
         rows[0][2] = 1.0;
+        rows[15][1] = (16 + 2 * LEGACY_GPU_CELLS) as f32;
 
         let mut active = 0u32;
         let mut solids = 0u32;
         let mut occupied = 0u32;
-        let cell_count = a.cells.min(GPU_CELLS);
+        let cell_count = a.cells.min(LEGACY_GPU_CELLS);
         for i in 0..cell_count {
             active += u32::from(rows[16 + 2 * i][3] > 1e-6);
             solids += u32::from(rows[17 + 2 * i][3] != 0.0);
@@ -757,7 +754,7 @@ impl FluidsState {
                 solid,
             };
         }
-        let parcel_count = a.count.min(GPU_PARCELS);
+        let parcel_count = a.count.min(LEGACY_GPU_PARCELS);
         for i in 0..parcel_count {
             occupied += u32::from(rows[656 + 2 * i][3] > 0.0);
             let [x, y, z, m] = rows[656 + 2 * i];
@@ -776,7 +773,9 @@ impl FluidsState {
         region.domain.q = rows[4];
         region.domain.cache_tick = h[3] as u32;
         region.domain.time = tick;
-        region.cached_display = Some(Box::new(GpuDisplaySlot { rows }));
+        region.cached_display = Some(Box::new(GpuDisplaySlot {
+            rows: rows.to_vec(),
+        }));
         Ok(())
     }
 

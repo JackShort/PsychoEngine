@@ -11,14 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_MATERIALS: usize = 64;
-pub const MAX_MODIFIERS: usize = 8192;
-pub const MAX_REGIONS: usize = 4096;
+pub const MAX_MODIFIERS: usize = 65_536;
+pub const MAX_REGIONS: usize = 32_768;
 pub const MAX_WORLD_SPAN: f32 = 65_536.0;
 pub const MAX_VERTICAL_SPAN: f32 = 16_384.0;
 pub const MIN_PARTITION_SIZE: f32 = 16.0;
 pub const MAX_PARTITION_SIZE: f32 = 2048.0;
 pub const MAX_HEIGHTMAP_DIM: u32 = 8193;
-pub const MAX_POLY_POINTS: usize = 4096;
+pub const MAX_POLY_POINTS: usize = 16_384;
 
 /// Root specification for a Partitioned 3D Mesh Terrain asset/document.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

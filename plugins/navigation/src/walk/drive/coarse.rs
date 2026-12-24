@@ -10,7 +10,7 @@ use std::collections::BinaryHeap;
 use tiles::Tiled;
 
 type C3 = [i32; 3];
-const MAX_COARSE: usize = 16384;
+const MAX_COARSE: usize = 262_144;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

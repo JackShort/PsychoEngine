@@ -19,7 +19,7 @@ use crate::FluidsPlugin;
 use crate::detail::{self, DetailPackets};
 use crate::schema::{
     DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, FluidsConfig, GPU_FLOW_ROWS_PER_SLOT,
-    GPU_SLOTS, project_uses_fluids,
+    GPU_PARCELS, GPU_SLOTS, MAX_DETAIL_SLOTS, MIN_DETAIL_BRICKS, project_uses_fluids,
 };
 use crate::sim::FluidsState;
 use bytemuck::{Pod, Zeroable};
@@ -67,16 +67,56 @@ fn max_coarse_slots(device: &wgpu::Device) -> u32 {
         .max(GPU_SLOTS as u32)
 }
 
-/// 48-byte plugin uniform matching `FluidsUniform` in `shaders/uniform.wgsl`.
+fn clamp_detail_pool(device: &wgpu::Device, bricks_raw: u32, particles_raw: u32) -> (u32, u32) {
+    let lim = device.limits();
+    let max_buf = u64::from(lim.max_storage_buffer_binding_size);
+    let max_tex = lim.max_texture_dimension_2d.max(1024);
+    // Largest per-brick storage buffer is `cells`: 512 * 7 * 4 = 14,336 B per brick.
+    let max_bricks_buf = (max_buf / (512 * 7 * 4)) as u32;
+    let mut bricks = detail::normalize_bricks(bricks_raw.min(max_bricks_buf.max(MIN_DETAIL_BRICKS)));
+    while bricks > MIN_DETAIL_BRICKS && detail::atlas_height_for_bricks(bricks) > max_tex {
+        bricks = bricks.saturating_sub(64).max(MIN_DETAIL_BRICKS);
+    }
+    let max_particles_buf = (max_buf / 32) as u32;
+    let particles = detail::normalize_particles(particles_raw.min(max_particles_buf));
+    (bricks, particles)
+}
+
+fn sunmap_grid(slots: u32, max_dim: u32) -> (u32, u32) {
+    let s = slots.max(GPU_SLOTS as u32);
+    let max_cols = (max_dim / 256).max(2);
+    let cols = s.min(max_cols).max(2);
+    let rows = s.div_ceil(cols).max(1);
+    (cols, rows)
+}
+
+fn max_detail_slots(device: &wgpu::Device, bricks: u32) -> u32 {
+    let lim = device.limits();
+    let max_dim = lim.max_texture_dimension_2d.max(1024);
+    let by_coarse = max_coarse_slots(device);
+    let by_sun = (max_dim / 256).saturating_mul(max_dim / 256);
+    let by_atlas = (max_dim / 16).max(GPU_SLOTS as u32);
+    let by_glow = (max_dim / 16).max(GPU_SLOTS as u32);
+    (MAX_DETAIL_SLOTS as u32)
+        .min(by_coarse)
+        .min(by_sun)
+        .min(bricks.max(GPU_SLOTS as u32))
+        .min(by_atlas)
+        .min(by_glow)
+        .max(GPU_SLOTS as u32)
+}
+
+/// 64-byte plugin uniform matching `FluidsUniform` in `shaders/uniform.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct FluidsUniform {
     pub ids: [u32; 4],
     pub sun: [f32; 4],
     pub params: [u32; 4],
+    pub extra: [u32; 4],
 }
 
-const _: () = assert!(size_of::<FluidsUniform>() == 48);
+const _: () = assert!(size_of::<FluidsUniform>() == 64);
 
 /// Embedded native WGSL sources and linked shader builders for all 30 shaders.
 pub mod shaders {
@@ -202,7 +242,7 @@ pub mod shaders {
         join(&[UNIFORM, D_GRID, D_SETUP])
     }
     pub fn d_gas_advect() -> String {
-        join(&[UNIFORM, NOISE, D_COARSE, D_GRID, D_TAP, D_GAS_ADVECT])
+        join(&[UNIFORM, NOISE, D_GRID, D_COARSE, D_TAP, D_GAS_ADVECT])
     }
     pub fn d_gas_force() -> String {
         join(&[
@@ -659,6 +699,8 @@ fn create_linked_render(
 
 struct CoarseGpu {
     slots: u32,
+    flow_stride: u32,
+    dispatch_parcels: u32,
     uniform: wgpu::Buffer,
     flow: wgpu::Buffer,
     kernels: wgpu::Buffer,
@@ -707,6 +749,7 @@ impl CoarseGpu {
         let cs = wgpu::ShaderStages::COMPUTE;
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let slots = GPU_SLOTS as u32;
+        let flow_stride = GPU_FLOW_ROWS_PER_SLOT as u32;
         let max_dim = d.limits().max_texture_dimension_2d.max(1024);
 
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
@@ -718,7 +761,7 @@ impl CoarseGpu {
         let flow = create_storage_buf(
             d,
             "pe-fluids.flow",
-            u64::from(slots) * (GPU_FLOW_ROWS_PER_SLOT * 16) as u64,
+            u64::from(slots) * u64::from(flow_stride) * 16,
             wgpu::BufferUsages::COPY_DST,
         );
         let kernels = create_storage_buf(
@@ -991,6 +1034,8 @@ impl CoarseGpu {
 
         Self {
             slots,
+            flow_stride,
+            dispatch_parcels: 96,
             uniform,
             flow,
             kernels,
@@ -1032,54 +1077,67 @@ impl CoarseGpu {
         }
     }
 
-    fn ensure_slots(
+    fn ensure_layout(
         &mut self,
         d: &wgpu::Device,
         scene_copy_view: &wgpu::TextureView,
-        wanted: u32,
+        wanted_slots: u32,
+        wanted_stride: u32,
     ) -> bool {
-        let target = wanted.clamp(GPU_SLOTS as u32, max_coarse_slots(d));
-        if target <= self.slots {
+        let target_slots = wanted_slots.clamp(GPU_SLOTS as u32, max_coarse_slots(d));
+        let max_stride_hw = ((u64::from(d.limits().max_storage_buffer_binding_size) / 16)
+            / u64::from(target_slots.max(1))) as u32;
+        let target_stride = wanted_stride
+            .max(GPU_FLOW_ROWS_PER_SLOT as u32)
+            .min(max_stride_hw.max(GPU_FLOW_ROWS_PER_SLOT as u32));
+        let grow_slots = target_slots > self.slots;
+        let grow_stride = target_stride > self.flow_stride;
+        if !grow_slots && !grow_stride {
             return false;
         }
         let max_dim = d.limits().max_texture_dimension_2d.max(1024);
-        self.slots = target;
+        self.slots = self.slots.max(target_slots);
+        self.flow_stride = self.flow_stride.max(target_stride);
         self.flow = create_storage_buf(
             d,
             "pe-fluids.flow",
-            u64::from(target) * (GPU_FLOW_ROWS_PER_SLOT * 16) as u64,
+            u64::from(self.slots) * u64::from(self.flow_stride) * 16,
             wgpu::BufferUsages::COPY_DST,
         );
-        self.kernels = create_storage_buf(
-            d,
-            "pe-fluids.kernels",
-            u64::from(target) * POOL_CELLS * 4,
-            wgpu::BufferUsages::empty(),
-        );
-        self.diagnostics = create_storage_buf(
-            d,
-            "pe-fluids.diagnostics",
-            u64::from(target) * 16 * 16,
-            wgpu::BufferUsages::COPY_SRC,
-        );
-        let f_ext = coarse_fields_extent(target, max_dim);
-        let w_ext = coarse_window_extent(target, max_dim);
-        let (fields, fields_view) = create_rw_tex(d, "pe-fluids.fields", f_ext[0], f_ext[1]);
-        let (lit, lit_view) = create_rw_tex(d, "pe-fluids.lit", f_ext[0], f_ext[1]);
-        let (radiance, radiance_view) = create_rw_tex(d, "pe-fluids.radiance", w_ext[0], w_ext[1]);
-        let (ranges, ranges_view) = create_rw_tex(d, "pe-fluids.ranges", w_ext[0], w_ext[1]);
-        let (scattering, scattering_view) =
-            create_rw_tex(d, "pe-fluids.scattering", w_ext[0], w_ext[1]);
-        self._fields = fields;
-        self.fields_view = fields_view;
-        self._lit = lit;
-        self.lit_view = lit_view;
-        self._radiance = radiance;
-        self.radiance_view = radiance_view;
-        self._ranges = ranges;
-        self.ranges_view = ranges_view;
-        self._scattering = scattering;
-        self.scattering_view = scattering_view;
+        if grow_slots {
+            let target = self.slots;
+            self.kernels = create_storage_buf(
+                d,
+                "pe-fluids.kernels",
+                u64::from(target) * POOL_CELLS * 4,
+                wgpu::BufferUsages::empty(),
+            );
+            self.diagnostics = create_storage_buf(
+                d,
+                "pe-fluids.diagnostics",
+                u64::from(target) * 16 * 16,
+                wgpu::BufferUsages::COPY_SRC,
+            );
+            let f_ext = coarse_fields_extent(target, max_dim);
+            let w_ext = coarse_window_extent(target, max_dim);
+            let (fields, fields_view) = create_rw_tex(d, "pe-fluids.fields", f_ext[0], f_ext[1]);
+            let (lit, lit_view) = create_rw_tex(d, "pe-fluids.lit", f_ext[0], f_ext[1]);
+            let (radiance, radiance_view) =
+                create_rw_tex(d, "pe-fluids.radiance", w_ext[0], w_ext[1]);
+            let (ranges, ranges_view) = create_rw_tex(d, "pe-fluids.ranges", w_ext[0], w_ext[1]);
+            let (scattering, scattering_view) =
+                create_rw_tex(d, "pe-fluids.scattering", w_ext[0], w_ext[1]);
+            self._fields = fields;
+            self.fields_view = fields_view;
+            self._lit = lit;
+            self.lit_view = lit_view;
+            self._radiance = radiance;
+            self.radiance_view = radiance_view;
+            self._ranges = ranges;
+            self.ranges_view = ranges_view;
+            self._scattering = scattering;
+            self.scattering_view = scattering_view;
+        }
 
         self.clear_mass_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pe-fluids.clearMass.bg"),
@@ -1222,6 +1280,11 @@ impl CoarseGpu {
 // ============================================================================
 
 struct DetailGpu {
+    slots: u32,
+    sun_cols: u32,
+    sun_rows: u32,
+    atlas_h: u32,
+    glow_h: u32,
     bricks: u32,
     particles: u32,
     spec: wgpu::Buffer,
@@ -1312,6 +1375,7 @@ impl DetailGpu {
         gpu: &GpuCtx<'_>,
         coarse: &CoarseGpu,
         scene_copy_view: &wgpu::TextureView,
+        slots_raw: u32,
         bricks_raw: u32,
         particles_raw: u32,
     ) -> Self {
@@ -1319,27 +1383,39 @@ impl DetailGpu {
         let cs = wgpu::ShaderStages::COMPUTE;
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let frag = wgpu::ShaderStages::FRAGMENT;
+        let max_dim = d.limits().max_texture_dimension_2d.max(1024);
 
-        let brick_count = detail::normalize_bricks(bricks_raw);
-        let particle_count = detail::normalize_particles(particles_raw);
-        let atlas_h = detail::atlas_height_for_bricks(brick_count);
-        let glow_h = detail::glow_height_for_bricks(brick_count);
+        let (brick_count, particle_count) = clamp_detail_pool(d, bricks_raw, particles_raw);
+        let slots = slots_raw.clamp(GPU_SLOTS as u32, max_detail_slots(d, brick_count));
+        let atlas_h = detail::atlas_height_for_bricks_and_slots(brick_count, slots).min(max_dim);
+        let glow_h = detail::glow_height_for_bricks_and_slots(brick_count, slots).min(max_dim);
+        let (sun_cols, sun_rows) = sunmap_grid(slots, max_dim);
         let pool_cells = u64::from(brick_count) * 512;
 
         let spec = create_storage_buf(
             d,
             "pe-fluids.detail.spec",
-            (GPU_SLOTS * detail::ROWS * 16) as u64,
+            u64::from(slots) * (detail::ROWS * 16) as u64,
             wgpu::BufferUsages::COPY_DST,
         );
         let ground = create_storage_buf(
             d,
             "pe-fluids.detail.ground",
-            (GPU_SLOTS * detail::GRID * detail::GRID * 4) as u64,
+            u64::from(slots) * (detail::GRID * detail::GRID * 4) as u64,
             wgpu::BufferUsages::COPY_DST,
         );
-        let ctl = create_storage_buf(d, "pe-fluids.detail.ctl", 2 * 96 * 16, wgpu::BufferUsages::empty());
-        let tally = create_storage_buf(d, "pe-fluids.detail.tally", 64 * 4, wgpu::BufferUsages::empty());
+        let ctl = create_storage_buf(
+            d,
+            "pe-fluids.detail.ctl",
+            u64::from(slots) * 96 * 16,
+            wgpu::BufferUsages::empty(),
+        );
+        let tally = create_storage_buf(
+            d,
+            "pe-fluids.detail.tally",
+            u64::from(slots) * 32 * 4,
+            wgpu::BufferUsages::empty(),
+        );
         let cells = create_storage_buf(
             d,
             "pe-fluids.detail.cells",
@@ -1392,7 +1468,8 @@ impl DetailGpu {
         let (sheet, sheet_view) = create_rw_tex(d, "pe-fluids.detail.sheet", 1024, atlas_h);
         let (draft, draft_view) = create_rw_tex(d, "pe-fluids.detail.draft", 1024, atlas_h);
         let (glow, glow_view) = create_rw_tex(d, "pe-fluids.detail.glow", 256, glow_h);
-        let (sunmap, sunmap_view) = create_rw_tex(d, "pe-fluids.detail.sunmap", 512, 256);
+        let (sunmap, sunmap_view) =
+            create_rw_tex(d, "pe-fluids.detail.sunmap", sun_cols * 256, sun_rows * 256);
 
         // 1. setup
         let setup_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2062,6 +2139,11 @@ impl DetailGpu {
         });
 
         Self {
+            slots,
+            sun_cols,
+            sun_rows,
+            atlas_h,
+            glow_h,
             bricks: brick_count,
             particles: particle_count,
             spec,
@@ -2378,10 +2460,17 @@ impl FluidsRenderInstance {
             .as_ref()
             .filter(|c| c.has_detail())
             .map(|c| {
+                let wanted_detail_slots = c
+                    .regions
+                    .iter()
+                    .filter(|r| r.detail.as_ref().is_some_and(|d| d.enabled))
+                    .count()
+                    .clamp(GPU_SLOTS, MAX_DETAIL_SLOTS) as u32;
                 DetailGpu::new(
                     gpu,
                     &coarse,
                     &scene_copy_view,
+                    wanted_detail_slots,
                     c.resolved_detail_bricks(),
                     c.resolved_detail_particles(),
                 )
@@ -2408,7 +2497,7 @@ impl FluidsRenderInstance {
         self.detail.is_some()
     }
 
-    fn upload_uniforms(&self, queue: &wgpu::Queue, ids: [u32; 4], sun: [f32; 4]) {
+    fn upload_uniforms(&self, queue: &wgpu::Queue, ids: [u32; 4], sun: [f32; 4], extra: [u32; 4]) {
         let slots: [[u32; 4]; UNIFORM_SLOTS] = [
             [0, 0, 0, 0],
             [1, 0, 0, 0],
@@ -2421,6 +2510,7 @@ impl FluidsRenderInstance {
                 ids,
                 sun,
                 params: *params,
+                extra,
             };
             let bytes = bytemuck::bytes_of(&u);
             let off = i * UNIFORM_STRIDE as usize;
@@ -2429,20 +2519,48 @@ impl FluidsRenderInstance {
         queue.write_buffer(&self.coarse.uniform, 0, &staging);
     }
 
-    fn upload_detail_packets(&mut self, queue: &wgpu::Queue, packets: &DetailPackets) {
+    fn upload_detail_packets(
+        &mut self,
+        queue: &wgpu::Queue,
+        packets: &DetailPackets,
+        order: &[usize],
+        prioritized: bool,
+    ) {
         let Some(det) = &self.detail else {
             return;
         };
-        let mut spec_bytes = Vec::with_capacity(GPU_SLOTS * detail::ROWS * 16);
-        for slot in &packets.spec {
-            spec_bytes.extend_from_slice(bytemuck::cast_slice(slot));
+        let slot_cap = det.slots as usize;
+        let mut spec_bytes = vec![0u8; slot_cap * detail::ROWS * 16];
+        let bricks_pair = [det.bricks, (det.bricks / 4).max(32)];
+        let eff_share = slot_cap.max(1) as u32;
+        for (dst_slot, &src_slot) in order.iter().take(slot_cap).enumerate() {
+            if src_slot >= packets.spec.len() {
+                continue;
+            }
+            let mut row_block = packets.spec[src_slot];
+            if prioritized && row_block[0][1] > 0.5 {
+                row_block[1][3] = eff_share as f32;
+                for q in 0..2 {
+                    let bricks_slot = (bricks_pair[q] / eff_share).max(1);
+                    row_block[4 + q][3] = (dst_slot as u32).saturating_mul(bricks_slot) as f32;
+                }
+            }
+            let off = dst_slot * detail::ROWS * 16;
+            spec_bytes[off..off + detail::ROWS * 16]
+                .copy_from_slice(bytemuck::cast_slice(&row_block));
         }
         queue.write_buffer(&det.spec, 0, &spec_bytes);
 
-        if packets.ground_generation != self.last_ground_gen {
-            let mut ground_bytes = Vec::with_capacity(GPU_SLOTS * detail::GRID * detail::GRID * 4);
-            for slot in &packets.ground {
-                ground_bytes.extend_from_slice(bytemuck::cast_slice(slot));
+        if packets.ground_generation != self.last_ground_gen || prioritized {
+            let mut ground_bytes = vec![0u8; slot_cap * detail::GRID * detail::GRID * 4];
+            let g_bytes = detail::GRID * detail::GRID * 4;
+            for (dst_slot, &src_slot) in order.iter().take(slot_cap).enumerate() {
+                if src_slot >= packets.ground.len() {
+                    continue;
+                }
+                let off = dst_slot * g_bytes;
+                ground_bytes[off..off + g_bytes]
+                    .copy_from_slice(bytemuck::cast_slice(&packets.ground[src_slot]));
             }
             queue.write_buffer(&det.ground, 0, &ground_bytes);
             self.last_ground_gen = packets.ground_generation;
@@ -2472,26 +2590,52 @@ impl RenderPluginInstance for FluidsRenderInstance {
         self.has_coarse_visible = state.has_coarse_visible;
         self.has_detail_active = state.has_detail_active;
 
-        // Grow coarse presentation slots dynamically to fit all visible regions.
+        // Grow coarse presentation slots and per-slot flow stride dynamically.
         let wanted_slots = (state.gpu_flow.len() as u32).max(GPU_SLOTS as u32);
-        let coarse_grown = self
-            .coarse
-            .ensure_slots(gpu.device, &self.scene_copy_view, wanted_slots);
+        let wanted_stride = state.gpu_flow_stride();
+        let coarse_grown = self.coarse.ensure_layout(
+            gpu.device,
+            &self.scene_copy_view,
+            wanted_slots,
+            wanted_stride,
+        );
 
         // Lazily allocate (or resize) DetailGpu ONLY when detailed fluids become active.
         let mut detail_reallocated = false;
         if self.has_detail_active {
-            let want_bricks = state.detail_bricks();
-            let want_particles = state.detail_particles();
-            let needs_alloc = self
-                .detail
+            let (want_bricks, want_particles) = clamp_detail_pool(
+                gpu.device,
+                state.detail_bricks(),
+                state.detail_particles(),
+            );
+            let raw_detail_slots = state
+                .gpu_detail
                 .as_ref()
-                .is_none_or(|d| d.bricks != want_bricks || d.particles != want_particles);
+                .map_or(GPU_SLOTS, |p| p.spec.len()) as u32;
+            let want_detail_slots = raw_detail_slots.clamp(
+                GPU_SLOTS as u32,
+                max_detail_slots(gpu.device, want_bricks),
+            );
+            let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1024);
+            let want_atlas_h =
+                detail::atlas_height_for_bricks_and_slots(want_bricks, want_detail_slots)
+                    .min(max_dim);
+            let want_glow_h =
+                detail::glow_height_for_bricks_and_slots(want_bricks, want_detail_slots)
+                    .min(max_dim);
+            let needs_alloc = self.detail.as_ref().is_none_or(|d| {
+                d.slots != want_detail_slots
+                    || d.bricks != want_bricks
+                    || d.particles != want_particles
+                    || d.atlas_h != want_atlas_h
+                    || d.glow_h != want_glow_h
+            });
             if needs_alloc {
                 self.detail = Some(DetailGpu::new(
                     gpu,
                     &self.coarse,
                     &self.scene_copy_view,
+                    want_detail_slots,
                     want_bricks,
                     want_particles,
                 ));
@@ -2508,21 +2652,69 @@ impl RenderPluginInstance for FluidsRenderInstance {
             det.rebuild_coarse_bgs(gpu.device, &self.coarse, &self.scene_copy_view);
         }
 
+        // Camera-distance prioritization when active detailed regions exceed GPU detail slots.
+        let active_detail_gpu_slots = self.detail.as_ref().map_or(0, |d| d.slots as usize);
+        let raw_detail_count = state.gpu_detail.as_ref().map_or(0, |p| {
+            p.region_ids.iter().filter(|&&id| id != 0).count()
+        });
+        let prioritized_detail =
+            self.has_detail_active && active_detail_gpu_slots > 0 && raw_detail_count > active_detail_gpu_slots;
+        let mut slot_order: Vec<usize> = (0..state.gpu_flow.len()).collect();
+        if prioritized_detail
+            && let Some(packets) = &state.gpu_detail
+        {
+            let eye = frame.eye;
+            let mut det_indices: Vec<usize> = (0..raw_detail_count).collect();
+            det_indices.sort_by(|&a, &b| {
+                let ca = packets.spec[a][1];
+                let cb = packets.spec[b][1];
+                let da = (ca[0] - eye.x) * (ca[0] - eye.x)
+                    + (ca[1] - eye.y) * (ca[1] - eye.y)
+                    + (ca[2] - eye.z) * (ca[2] - eye.z);
+                let db = (cb[0] - eye.x) * (cb[0] - eye.x)
+                    + (cb[1] - eye.y) * (cb[1] - eye.y)
+                    + (cb[2] - eye.z) * (cb[2] - eye.z);
+                da.total_cmp(&db)
+                    .then_with(|| packets.region_ids[a].cmp(&packets.region_ids[b]))
+            });
+            for (dst, &src) in det_indices.iter().enumerate() {
+                slot_order[dst] = src;
+            }
+            // Evicted detailed regions fall back cleanly to coarse presentation.
+            self.has_coarse_visible = true;
+        }
+
         // Upload dynamic coarse flow slots whenever any visible fluid exists.
         if self.has_coarse_visible || self.has_detail_active {
             let slot_cap = self.coarse.slots as usize;
-            let slot_bytes = GPU_FLOW_ROWS_PER_SLOT * 16;
+            let stride = self.coarse.flow_stride as usize;
+            let slot_bytes = stride * 16;
             let mut flow_bytes = vec![0u8; slot_cap * slot_bytes];
-            for (slot_idx, slot) in state.gpu_flow.iter().take(slot_cap).enumerate() {
-                let off = slot_idx * slot_bytes;
-                flow_bytes[off..off + slot_bytes]
-                    .copy_from_slice(bytemuck::cast_slice(&slot.rows));
+            let mut max_parcels = 1u32;
+            for (dst_idx, &src_idx) in slot_order.iter().take(slot_cap).enumerate() {
+                let slot = &state.gpu_flow[src_idx];
+                let copy_rows = slot.rows.len().min(stride);
+                let off = dst_idx * slot_bytes;
+                flow_bytes[off..off + copy_rows * 16]
+                    .copy_from_slice(bytemuck::cast_slice(&slot.rows[..copy_rows]));
+                // Clear detail handoff bit on deprioritized detailed regions so coarse draws them.
+                if dst_idx >= active_detail_gpu_slots && copy_rows > 15 && slot.rows[15][0] > 0.5 {
+                    let mut row15 = slot.rows[15];
+                    row15[0] = 0.0;
+                    flow_bytes[off + 15 * 16..off + 16 * 16]
+                        .copy_from_slice(bytemuck::bytes_of(&row15));
+                }
+                if copy_rows > 3 {
+                    max_parcels = max_parcels.max(slot.rows[3][3] as u32);
+                }
             }
+            let max_wg = gpu.device.limits().max_compute_workgroups_per_dimension.max(96);
+            self.coarse.dispatch_parcels = max_parcels.clamp(1, (GPU_PARCELS as u32).min(max_wg));
             gpu.queue.write_buffer(&self.coarse.flow, 0, &flow_bytes);
         }
 
         if let Some(packets) = &state.gpu_detail {
-            self.upload_detail_packets(gpu.queue, packets);
+            self.upload_detail_packets(gpu.queue, packets, &slot_order, prioritized_detail);
         }
 
         let tick = state.tick;
@@ -2540,7 +2732,13 @@ impl RenderPluginInstance for FluidsRenderInstance {
         let ids = [tick, gap.max(1), self.coarse.slots, flags];
         let sun_dir = frame.sun_dir.normalize_or_zero();
         let sun = [sun_dir.x, sun_dir.y, sun_dir.z, frame.sun_strength];
-        self.upload_uniforms(gpu.queue, ids, sun);
+        let extra = [
+            self.coarse.flow_stride,
+            self.detail.as_ref().map_or(GPU_SLOTS as u32, |d| d.slots),
+            self.detail.as_ref().map_or(2, |d| d.sun_cols),
+            0,
+        ];
+        self.upload_uniforms(gpu.queue, ids, sun, extra);
     }
 
     fn encode(
@@ -2573,7 +2771,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                     pass.set_pipeline(&self.coarse.splat_pipe);
                     pass.set_bind_group(0, &self.coarse.clear_mass_bg, &[off0]);
-                    pass.dispatch_workgroups(96, slots, 2);
+                    pass.dispatch_workgroups(self.coarse.dispatch_parcels.max(1), slots, 2);
 
                     pass.set_pipeline(&self.coarse.reconstruct_pipe);
                     pass.set_bind_group(0, &self.coarse.reconstruct_bg, &[off0]);
@@ -2607,7 +2805,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                     pass.set_pipeline(&det.setup_pipe);
                     pass.set_bind_group(0, &det.setup_bg, &[off0]);
-                    pass.dispatch_workgroups(2, 1, 1);
+                    pass.dispatch_workgroups(det.slots, 1, 1);
 
                     pass.set_pipeline(&det.gas_advect_pipe);
                     pass.set_bind_group(0, &det.gas_advect_bg, &[off0]);
@@ -2653,7 +2851,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                         pass.set_pipeline(&det.lift_pipe);
                         pass.set_bind_group(0, &det.lift_bg, &[off0]);
-                        pass.dispatch_workgroups(2, 1, 1);
+                        pass.dispatch_workgroups(det.slots, 1, 1);
 
                         pass.set_pipeline(&det.relax_pipe);
                         pass.set_bind_group(0, &det.relax_bg, &[off_r3]);
@@ -2691,7 +2889,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
                     pass.set_pipeline(&det.shade_pipe);
                     pass.set_bind_group(0, &det.shade_bg, &[off0]);
-                    pass.dispatch_workgroups(64, 32, 1);
+                    pass.dispatch_workgroups(det.sun_cols * 32, det.sun_rows * 32, 1);
 
                     self.passes_encoded += 39;
                 }
@@ -2844,7 +3042,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         cpass.set_pipeline(&det.march_pipe);
                         cpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         cpass.set_bind_group(1, &det.march_bg, &[off0]);
-                        cpass.dispatch_workgroups(gx, gy, 2);
+                        cpass.dispatch_workgroups(gx, gy, det.slots);
                     }
                     // Dim scene where detailed fire/smoke/water shades direct sun
                     {
@@ -2876,7 +3074,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
                         rpass.set_pipeline(&det.dim_pipe);
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &det.dim_bg, &[off0]);
-                        rpass.draw(0..3, 0..2);
+                        rpass.draw(0..3, 0..det.slots);
                     }
                     // Snapshot sun-dimmed scene before full-res detail composite
                     encoder.copy_texture_to_texture(
@@ -2983,8 +3181,10 @@ impl RenderPluginInstance for FluidsRenderInstance {
         json!({
             "coarseVisible": self.has_coarse_visible,
             "coarseSlots": self.coarse.slots,
+            "coarseFlowStride": self.coarse.flow_stride,
             "detailActive": self.has_detail_active,
             "detailAllocated": self.detail.is_some(),
+            "detailSlots": self.detail.as_ref().map_or(0, |d| d.slots),
             "detailBricks": self.detail.as_ref().map_or(DEFAULT_DETAIL_BRICKS, |d| d.bricks),
             "detailParticles": self.detail.as_ref().map_or(DEFAULT_DETAIL_PARTICLES, |d| d.particles),
             "passesEncoded": self.passes_encoded,

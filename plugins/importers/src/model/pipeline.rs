@@ -414,9 +414,9 @@ impl Source {
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
         ensure!(
             (1..=MAX_TRIANGLES).contains(&requested)
-                && (1..=500_000).contains(&coarse)
-                && (1..=8192).contains(&threshold),
-            "triangles must be in 1..{MAX_TRIANGLES}, coarseTriangles in 1..500000 and threshold in 1..8192"
+                && (1..=MAX_TRIANGLES).contains(&coarse)
+                && (1..=1_048_576).contains(&threshold),
+            "triangles must be in 1..{MAX_TRIANGLES}, coarseTriangles in 1..{MAX_TRIANGLES} and threshold in 1..1048576"
         );
         // Keep each source island's triangle share during reduction. Only after
         // both LODs exist may a static scene be batched by material. This preserves

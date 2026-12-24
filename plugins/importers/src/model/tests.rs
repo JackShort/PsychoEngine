@@ -2114,3 +2114,15 @@ fn gltf_import_preserves_piece_material_names_through_bundle_roundtrip() {
         .collect();
     assert_eq!(decoded_names, vec![Some("hands"), Some("cloth"), None]);
 }
+
+#[test]
+fn pipeline_accepts_lifted_coarse_triangles_and_threshold_settings() {
+    let raw = glb(animated_panel(false));
+    let pkg = convert(
+        "panel.glb",
+        &raw,
+        &json!({"triangles": 1_000_000, "coarseTriangles": 600_000, "threshold": 16_384}),
+    )
+    .expect("coarseTriangles > 500_000 and threshold > 8192 should be accepted");
+    assert_eq!(pkg.report["inputTriangles"], 2);
+}

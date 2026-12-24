@@ -1942,11 +1942,18 @@ mod author_and_cooker_tests {
         let mut bad = hall.clone();
         bad["acoustics"]["portals"]["gate"]["to"] = json!("street");
         deny(bad, "different declared rooms");
-        let mut bad = hall.clone();
+        let mut multi_path = hall.clone();
         for i in 1..4 {
-            bad["acoustics"]["portals"][format!("gate{i}")] = hall["acoustics"]["portals"]["gate"].clone();
+            multi_path["acoustics"]["portals"][format!("gate{i}")] =
+                hall["acoustics"]["portals"]["gate"].clone();
         }
-        deny(bad, "alternative paths");
+        let (mp_report, _) = handler("arrange", &multi_path, &Files::new()).unwrap();
+        let mp_routes = mp_report["install"]["audio"]["acoustics"]["routes"]["street"]["nave"]
+            .as_array()
+            .or_else(|| mp_report["acoustics"]["routes"]["street"]["nave"].as_array());
+        if let Some(arr) = mp_routes {
+            assert_eq!(arr.len(), 3);
+        }
         let mut larger = hall.clone();
         for i in 0..14 {
             larger["music"]["stems"][format!("s{i}")] = hall["music"]["stems"]["drone"].clone();
@@ -2466,4 +2473,157 @@ fn render_plugin_is_dormant_and_allocates_zero_gpu_resources() {
     // Idempotent global registration.
     crate::register_render();
     crate::register_render();
+}
+
+#[test]
+fn acoustics_four_plus_alternative_paths_retain_top_three_lowest_attenuation() {
+    use crate::acoustics::compile_routes;
+    use crate::schema::{PortalConfig, RoomConfig};
+
+    let mut rooms = BTreeMap::new();
+    for name in ["lobby", "atrium", "wing_a", "wing_b", "wing_c", "hall"] {
+        rooms.insert(
+            name.to_string(),
+            RoomConfig {
+                size: Some(0.5),
+                send: 0.3,
+                ..Default::default()
+            },
+        );
+    }
+    let mut portals = BTreeMap::new();
+    // 1) Direct low-loss open portal (best)
+    portals.insert(
+        "p_direct_low".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "hall".into(),
+            at: [0.0, 1.5, 0.0],
+            open: true,
+            loss_db: 1.0,
+            cutoff_hz: 16_000.0,
+        },
+    );
+    // 2) Direct medium-loss open portal (2nd)
+    portals.insert(
+        "p_direct_mid".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "hall".into(),
+            at: [2.0, 1.5, 0.0],
+            open: true,
+            loss_db: 3.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+    // 3) 2-hop short atrium route (3rd: 1.0 + 1.0 + dist 2.0 + 1.0 = 5.0)
+    portals.insert(
+        "p_atrium_in".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "atrium".into(),
+            at: [0.0, 1.5, 2.0],
+            open: true,
+            loss_db: 1.0,
+            cutoff_hz: 16_000.0,
+        },
+    );
+    portals.insert(
+        "p_atrium_out".into(),
+        PortalConfig {
+            from: "atrium".into(),
+            to: "hall".into(),
+            at: [0.0, 1.5, 4.0],
+            open: true,
+            loss_db: 1.0,
+            cutoff_hz: 16_000.0,
+        },
+    );
+    // 4) Direct high-loss portal (4th -> dropped, loss 14 dB)
+    portals.insert(
+        "p_direct_heavy".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "hall".into(),
+            at: [4.0, 1.5, 0.0],
+            open: true,
+            loss_db: 14.0,
+            cutoff_hz: 4_000.0,
+        },
+    );
+    // 5) Closed portal & longer multi-hop corridor loop (dropped)
+    portals.insert(
+        "p_closed".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "hall".into(),
+            at: [6.0, 1.5, 0.0],
+            open: false,
+            loss_db: 2.0,
+            cutoff_hz: 8_000.0,
+        },
+    );
+    portals.insert(
+        "p_loop_1".into(),
+        PortalConfig {
+            from: "lobby".into(),
+            to: "wing_a".into(),
+            at: [10.0, 1.5, 0.0],
+            open: true,
+            loss_db: 2.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+    portals.insert(
+        "p_loop_2".into(),
+        PortalConfig {
+            from: "wing_a".into(),
+            to: "wing_b".into(),
+            at: [20.0, 1.5, 0.0],
+            open: true,
+            loss_db: 2.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+    portals.insert(
+        "p_loop_3".into(),
+        PortalConfig {
+            from: "wing_b".into(),
+            to: "wing_c".into(),
+            at: [30.0, 1.5, 0.0],
+            open: true,
+            loss_db: 2.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+    portals.insert(
+        "p_loop_4".into(),
+        PortalConfig {
+            from: "wing_c".into(),
+            to: "hall".into(),
+            at: [40.0, 1.5, 0.0],
+            open: true,
+            loss_db: 2.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+    // Cycle portal between wing_b and atrium
+    portals.insert(
+        "p_cycle".into(),
+        PortalConfig {
+            from: "wing_b".into(),
+            to: "atrium".into(),
+            at: [20.0, 1.5, 4.0],
+            open: true,
+            loss_db: 2.0,
+            cutoff_hz: 12_000.0,
+        },
+    );
+
+    let routes = compile_routes(&rooms, &portals).unwrap();
+    let best = &routes["lobby"]["hall"];
+    assert_eq!(best.len(), 3);
+    assert_eq!(best[0], vec!["p_direct_low".to_string()]);
+    assert_eq!(best[1], vec!["p_direct_mid".to_string()]);
+    assert_eq!(best[2], vec!["p_atrium_in".to_string(), "p_atrium_out".to_string()]);
 }

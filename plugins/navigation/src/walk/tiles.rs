@@ -29,30 +29,30 @@ const DIRS: [(i32, i32); 8] = [
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) enum PackedTarget {
-    Local(u16),
+    Local(u32),
     /// Tile-local column (may lie outside `[0, side)`) and tile-local floor Y.
-    Remote([i16; 2], f32),
+    Remote([i32; 2], f32),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ExtraEdge {
-    pub from: u16,
-    pub to: u16,
+    pub from: u32,
+    pub to: u32,
     pub cost: u32,
-    pub sides: Option<[u16; 2]>,
+    pub sides: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct OrthoSeam {
-    pub from: u16,
-    pub col: [i16; 2],
+    pub from: u32,
+    pub col: [i32; 2],
     pub y: f32,
     pub cost: u32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct DiagSeam {
-    pub from: u16,
+    pub from: u32,
     pub to: PackedTarget,
     pub cost: u32,
     pub sides: [PackedTarget; 2],
@@ -83,11 +83,11 @@ fn serialize_supports<S: serde::Serializer>(
 pub(crate) struct PackedLayer {
     #[serde(serialize_with = "serialize_supports", deserialize_with = "deserialize_supports")]
     pub supports: Vec<Arc<str>>,
-    pub columns: Vec<u16>,
-    pub support_idx: Vec<u16>,
+    pub columns: Vec<u32>,
+    pub support_idx: Vec<u32>,
     pub mask: Vec<u8>,
     pub ys: Vec<f32>,
-    pub xy_overrides: Vec<(u16, [f32; 2])>,
+    pub xy_overrides: Vec<(u32, [f32; 2])>,
     pub normals: Vec<[f32; 3]>,
     pub extra: Vec<ExtraEdge>,
     pub seams_ortho: Vec<OrthoSeam>,
@@ -109,11 +109,11 @@ impl PackedLayer {
             .map(|s| std::mem::size_of::<Arc<str>>() + s.len())
             .sum();
         supports_bytes
-            + self.columns.len() * std::mem::size_of::<u16>()
-            + self.support_idx.len() * std::mem::size_of::<u16>()
+            + self.columns.len() * std::mem::size_of::<u32>()
+            + self.support_idx.len() * std::mem::size_of::<u32>()
             + self.mask.len() * std::mem::size_of::<u8>()
             + self.ys.len() * std::mem::size_of::<f32>()
-            + self.xy_overrides.len() * std::mem::size_of::<(u16, [f32; 2])>()
+            + self.xy_overrides.len() * std::mem::size_of::<(u32, [f32; 2])>()
             + self.normals.len() * std::mem::size_of::<[f32; 3]>()
             + self.extra.len() * std::mem::size_of::<ExtraEdge>()
             + self.seams_ortho.len() * std::mem::size_of::<OrthoSeam>()
@@ -131,13 +131,13 @@ impl PackedLayer {
     }
     #[inline]
     fn local_at(&self, i: usize, side: u32, margin: u32, grid_min: f32, spacing: f32) -> Point {
-        let col = self.columns[i] as u32;
+        let col = self.columns[i];
         let x = col % side;
         let z = col / side;
         let mut px = grid_min + ((x + margin) as f32 + 0.5) * spacing;
         let mut pz = grid_min + ((z + margin) as f32 + 0.5) * spacing;
         if !self.xy_overrides.is_empty()
-            && let Ok(idx) = self.xy_overrides.binary_search_by_key(&(i as u16), |v| v.0)
+            && let Ok(idx) = self.xy_overrides.binary_search_by_key(&(i as u32), |v| v.0)
         {
             [px, pz] = self.xy_overrides[idx].1;
         }
@@ -221,29 +221,35 @@ pub fn bake_in(
     let grid_min = grid.bounds[0];
     let spacing = grid.spacing[0];
     let mut layers = BTreeMap::new();
-    let col_count = (k * k) as usize;
+    let col_count = (k as usize)
+        .checked_mul(k as usize)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(|| "streamed navigation tile column count overflows u32".to_string())?;
     for (name, layer) in &mesh.layers {
         let mut index = vec![u32::MAX; layer.spans.len()];
         let mut kept: u32 = 0;
         for (i, s) in layer.spans.iter().enumerate() {
             if inside(tile_col(s.column), s.at[1]) {
+                if kept as usize >= world::budgets::SAFE_MAX_COUNT {
+                    return Err(format!(
+                        "streamed navigation tile exceeds {} spans",
+                        world::budgets::SAFE_MAX_COUNT
+                    ));
+                }
                 index[i] = kept;
                 kept += 1;
             }
         }
-        if kept as usize > usize::from(u16::MAX) {
-            return Err("streamed navigation tile exceeds 65535 spans".into());
-        }
         let n = kept as usize;
         let mut supports: Vec<Arc<str>> = Vec::new();
-        let mut support_map: BTreeMap<Arc<str>, u16> = BTreeMap::new();
+        let mut support_map: BTreeMap<Arc<str>, u32> = BTreeMap::new();
         let mut columns = Vec::with_capacity(n);
         let mut support_idx = Vec::with_capacity(n);
         let mut mask = vec![0u8; n];
         let mut ys = Vec::with_capacity(n);
         let mut xy_overrides = Vec::new();
         let mut normals = Vec::with_capacity(n);
-        let mut col_first = vec![u16::MAX; col_count];
+        let mut col_first = vec![u32::MAX; col_count];
         let mut col_multi = vec![false; col_count];
         let mut kept_src = Vec::with_capacity(n);
 
@@ -251,10 +257,10 @@ pub fn bake_in(
             if index[src_i] == u32::MAX {
                 continue;
             }
-            let local_i = index[src_i] as u16;
+            let local_i = index[src_i];
             let [x, z] = tile_col(s.column);
-            let col = (z as u32 * k + x as u32) as u16;
-            if col_first[col as usize] == u16::MAX {
+            let col = z as u32 * k + x as u32;
+            if col_first[col as usize] == u32::MAX {
                 col_first[col as usize] = local_i;
             } else {
                 col_multi[col as usize] = true;
@@ -262,7 +268,7 @@ pub fn bake_in(
             let sid = match support_map.get(&s.support) {
                 Some(&id) => id,
                 None => {
-                    let id = supports.len() as u16;
+                    let id = supports.len() as u32;
                     supports.push(s.support.clone());
                     support_map.insert(s.support.clone(), id);
                     id
@@ -283,9 +289,9 @@ pub fn bake_in(
         let target = |n: Cell| match index[n as usize] {
             u32::MAX => {
                 let c = tile_col(layer.spans[n as usize].column);
-                PackedTarget::Remote([c[0] as i16, c[1] as i16], layer.spans[n as usize].at[1])
+                PackedTarget::Remote([c[0], c[1]], layer.spans[n as usize].at[1])
             }
-            v => PackedTarget::Local(v as u16),
+            v => PackedTarget::Local(v),
         };
         let mut extra = Vec::new();
         let mut seams_ortho = Vec::new();
@@ -293,8 +299,8 @@ pub fn bake_in(
         let mut seams_once = Vec::new();
         for (u, &src_i) in kept_src.iter().enumerate() {
             let s = &layer.spans[src_i];
-            let u16_idx = u as u16;
-            let ucol = columns[u] as u32;
+            let u_idx = u as u32;
+            let ucol = columns[u];
             let ux = (ucol % k) as i32;
             let uz = (ucol / k) as i32;
             for e in s.edges.iter().filter(|e| e.link.is_none()) {
@@ -302,7 +308,7 @@ pub fn bake_in(
                 let sides = e.sides.map(|v| v.map(target));
                 match (to, sides) {
                     (PackedTarget::Local(v), None) => {
-                        let vcol = columns[v as usize] as u32;
+                        let vcol = columns[v as usize];
                         let dx = (vcol % k) as i32 - ux;
                         let dz = (vcol / k) as i32 - uz;
                         let dir = DIRS[..4].iter().position(|&d| d == (dx, dz));
@@ -315,7 +321,7 @@ pub fn bake_in(
                             mask[u] |= 1u8 << bit;
                         } else {
                             extra.push(ExtraEdge {
-                                from: u16_idx,
+                                from: u_idx,
                                 to: v,
                                 cost: e.cost,
                                 sides: None,
@@ -323,7 +329,7 @@ pub fn bake_in(
                         }
                     }
                     (PackedTarget::Local(v), Some([PackedTarget::Local(sa), PackedTarget::Local(sb)])) => {
-                        let vcol = columns[v as usize] as u32;
+                        let vcol = columns[v as usize];
                         let dx = (vcol % k) as i32 - ux;
                         let dz = (vcol / k) as i32 - uz;
                         let dir = DIRS[4..].iter().position(|&d| d == (dx, dz));
@@ -359,7 +365,7 @@ pub fn bake_in(
                         };
                         if !packed {
                             extra.push(ExtraEdge {
-                                from: u16_idx,
+                                from: u_idx,
                                 to: v,
                                 cost: e.cost,
                                 sides: Some([sa, sb]),
@@ -370,7 +376,7 @@ pub fn bake_in(
                         let both = layer.joined(e.to, src_i as Cell);
                         let seams = if both { &mut seams_ortho } else { &mut seams_once };
                         seams.push(OrthoSeam {
-                            from: u16_idx,
+                            from: u_idx,
                             col,
                             y,
                             cost: e.cost,
@@ -378,7 +384,7 @@ pub fn bake_in(
                     }
                     (to, Some(sides)) => {
                         seams_diag.push(DiagSeam {
-                            from: u16_idx,
+                            from: u_idx,
                             to,
                             cost: e.cost,
                             sides,
@@ -404,7 +410,7 @@ pub fn bake_in(
             },
         );
     }
-    let digest = world::fingerprint(&("tile-2", k, m, grid_min.to_bits(), spacing.to_bits(), &layers));
+    let digest = world::fingerprint(&("tile-3", k, m, grid_min.to_bits(), spacing.to_bits(), &layers));
     Ok(Tile {
         side: k,
         margin: m,
@@ -494,17 +500,19 @@ fn unpack_tile_local(
     let width = grid.width as i64;
     let height = grid.height as i64;
     let off = cell_offset(c, origin, size);
-    let col_count = (k * k) as usize;
-    let mut col_first = vec![u16::MAX; col_count];
+    let col_count = (k as usize)
+        .checked_mul(k as usize)
+        .ok_or_else(|| "tile column count overflow".to_string())?;
+    let mut col_first = vec![u32::MAX; col_count];
     let n = packed.len();
     #[cfg(test)]
     UNPACKED.set(UNPACKED.get() + n);
     let mut local_ats = Vec::with_capacity(n);
 
     for i in 0..n {
-        let lcol = packed.columns[i] as u32;
-        if col_first[lcol as usize] == u16::MAX {
-            col_first[lcol as usize] = i as u16;
+        let lcol = packed.columns[i];
+        if col_first[lcol as usize] == u32::MAX {
+            col_first[lcol as usize] = i as u32;
         }
         let lx = (lcol % k) as i64;
         let lz = (lcol / k) as i64;
@@ -535,7 +543,7 @@ fn unpack_tile_local(
         if bits == 0 {
             continue;
         }
-        let lcol = packed.columns[i] as u32;
+        let lcol = packed.columns[i];
         let ux = (lcol % k) as i32;
         let uz = (lcol / k) as i32;
         let a_at = local_ats[i];
@@ -560,12 +568,12 @@ fn unpack_tile_local(
                         col_first[(uz as u32 * k + nx) as usize],
                     )
                 };
-                Some([base + u32::from(sa), base + u32::from(sb)])
+                Some([base + sa, base + sb])
             } else {
                 None
             };
             edges.push(Edge {
-                to: base + u32::from(v_local),
+                to: base + v_local,
                 cost,
                 link: None,
                 sides,
@@ -575,12 +583,12 @@ fn unpack_tile_local(
     }
 
     for e in &packed.extra {
-        let from = base + u32::from(e.from);
+        let from = base + e.from;
         layer.spans[from as usize].edges.push(Edge {
-            to: base + u32::from(e.to),
+            to: base + e.to,
             cost: e.cost,
             link: None,
-            sides: e.sides.map(|[a, b]| [base + u32::from(a), base + u32::from(b)]),
+            sides: e.sides.map(|[a, b]| [base + a, base + b]),
         });
         touched.push(from);
     }
@@ -748,7 +756,7 @@ fn finish_layer_seams(
 ) -> Result<()> {
     let width = layer.grid.width as i64;
     let height = layer.grid.height as i64;
-    let place = |c: [i32; 3], col: [i16; 2]| -> Option<usize> {
+    let place = |c: [i32; 3], col: [i32; 2]| -> Option<usize> {
         let x = (i64::from(c[0]) - i64::from(x0)) * i64::from(k) + i64::from(col[0]);
         let z = (i64::from(c[2]) - i64::from(z0)) * i64::from(k) + i64::from(col[1]);
         (x >= 0 && z >= 0 && x < width && z < height).then(|| (z * width + x) as usize)
@@ -761,7 +769,7 @@ fn finish_layer_seams(
         let off_y = ((i64::from(c[1]) - i64::from(origin[1])) * i64::from(size)) as f32;
         let resolve = |v: PackedTarget, layer: &Layer| -> Option<(u32, [i32; 3])> {
             match v {
-                PackedTarget::Local(i) => Some((base + u32::from(i), *c)),
+                PackedTarget::Local(i) => Some((base + i, *c)),
                 PackedTarget::Remote(col, local_y) => {
                     let column = place(*c, col)?;
                     let world_y = local_y + off_y;
@@ -783,7 +791,7 @@ fn finish_layer_seams(
             let Some((to, cell)) = resolve(PackedTarget::Remote(s.col, s.y), layer) else {
                 continue;
             };
-            let from = base + u32::from(s.from);
+            let from = base + s.from;
             if cell != *c {
                 if both {
                     joined.insert((*c.min(&cell), *c.max(&cell)));
@@ -810,7 +818,7 @@ fn finish_layer_seams(
             let (Some(sa), Some(sb)) = (resolve(s.sides[0], layer), resolve(s.sides[1], layer)) else {
                 continue;
             };
-            let from = base + u32::from(s.from);
+            let from = base + s.from;
             if cell != *c {
                 joined.insert((*c.min(&cell), *c.max(&cell)));
             }

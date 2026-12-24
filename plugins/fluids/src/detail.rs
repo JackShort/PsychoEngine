@@ -6,7 +6,7 @@
 use crate::math::{Q, Row, V, cbrt_f32, dot, inv_quat, pack, rot, sat, sqrt_f32};
 use crate::schema::{
     DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, DetailConfig, GPU_DETAIL_CHANNEL_BYTES,
-    GPU_DETAIL_ROWS_PER_SLOT, GPU_GROUND_GRID, GPU_SLOTS, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES,
+    GPU_DETAIL_ROWS_PER_SLOT, GPU_GROUND_GRID, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES,
     MIN_DETAIL_BRICKS, MIN_DETAIL_PARTICLES, SOLVER_SHALLOW,
 };
 use crate::solve::{Domain, FluidRegion, Geom, WorldAccess};
@@ -38,15 +38,31 @@ pub fn normalize_particles(raw: u32) -> u32 {
 }
 
 /// Compute the detailed 2D texture atlas height for a given brick pool capacity.
-/// Returns the exact default `640` for `<= 512` bricks and scales proportionally above `512`.
+/// Returns the exact default `640` for `<= 512` bricks, scales at `640/512` up to `2048`
+/// bricks (`1280` for `1024`), and packs tightly at `bricks` rows above `2048` so up to
+/// `16_384` bricks fit inside 16384-tall 2D textures.
 pub fn atlas_height_for_bricks(bricks: u32) -> u32 {
     if bricks <= DEFAULT_DETAIL_BRICKS {
         ATLAS[1]
-    } else {
+    } else if bricks <= 2_048 {
         (bricks.saturating_mul(ATLAS[1]).div_ceil(DEFAULT_DETAIL_BRICKS))
             .div_ceil(64)
             .saturating_mul(64)
+    } else {
+        bricks.div_ceil(64).saturating_mul(64).min(16_384)
     }
+}
+
+/// Compute the detailed 2D texture atlas height for a given brick pool capacity and active slot count.
+/// Guarantees at least 16 rows per active slot so `gridOf(r)` tiles never overlap even at 64 slots.
+pub fn atlas_height_for_bricks_and_slots(bricks: u32, slots: u32) -> u32 {
+    let base = atlas_height_for_bricks(bricks);
+    let min_for_slots = slots
+        .max(2)
+        .saturating_mul(16)
+        .div_ceil(64)
+        .saturating_mul(64);
+    base.max(min_for_slots).min(16_384)
 }
 
 /// Compute the brick-glow texture height (`2 * half`) for a given brick pool capacity.
@@ -54,6 +70,16 @@ pub fn atlas_height_for_bricks(bricks: u32) -> u32 {
 pub fn glow_height_for_bricks(bricks: u32) -> u32 {
     let half = bricks.div_ceil(32).max(16);
     (half.saturating_mul(2)).div_ceil(32).saturating_mul(32)
+}
+
+/// Compute the brick-glow texture height for a given brick pool capacity and active slot count.
+pub fn glow_height_for_bricks_and_slots(bricks: u32, slots: u32) -> u32 {
+    let s = slots.max(2);
+    if s <= 2 {
+        return glow_height_for_bricks(bricks);
+    }
+    let per_slot = bricks.div_ceil(s).div_ceil(32).max(16);
+    s.saturating_mul(per_slot).div_ceil(32).saturating_mul(32)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -182,14 +208,15 @@ impl Detail {
         };
         let bricks_pair = [bricks, (bricks / 4).max(32)];
         let particles_pair = [particles, (particles / 4).max(256)];
+        let share = cfg.share.max(1);
         let mut dims = [[0u32; 3]; 2];
         for q in 0..2 {
             dims[q] = fit(
                 domain.size,
-                bricks_pair[q] / cfg.share,
-                particles_pair[q] / cfg.share,
+                (bricks_pair[q] / share).max(1),
+                (particles_pair[q] / share).max(64),
                 volume,
-                atlas_height / cfg.share,
+                (atlas_height / share).max(16),
             );
         }
         let same = prev.is_some_and(|o| {
@@ -269,10 +296,16 @@ fn local_q(a: &Domain, q: Q) -> Q {
 }
 
 /// Pack one detailed region into its 80-row GPU `spec` packet.
+#[allow(clippy::too_many_arguments)]
 pub fn describe_region(
     r: &mut [Row; ROWS],
     region: &FluidRegion,
     slot: usize,
+    active_detail_count: usize,
+    pool_bricks: u32,
+    pool_particles: u32,
+    atlas_height: u32,
+    glow_height: u32,
     t: u32,
     world: Option<&WorldAccess<'_>>,
 ) {
@@ -281,7 +314,19 @@ pub fn describe_region(
     let d = &region.detail;
     let liquid = a.solver >= SOLVER_SHALLOW;
     let turn = |x: V| rot(inv_quat(a.q), x);
-    let first = slot as u32 * d.share.saturating_sub(1);
+    let eff_share = if active_detail_count <= 1 {
+        d.share.max(1)
+    } else {
+        active_detail_count as u32
+    };
+    let bricks_pair = [
+        pool_bricks,
+        (pool_bricks / 4).max(32).max(eff_share).min(pool_bricks),
+    ];
+    let particles_pair = [pool_particles, (pool_particles / 4).max(256)];
+    let atlas_h = atlas_height.max(ATLAS[1]);
+    let glow_h = glow_height.max(32);
+
     r.fill([0.0; 4]);
     r[0] = [
         a.id as f32,
@@ -289,13 +334,30 @@ pub fn describe_region(
         d.generation as f32,
         t as f32,
     ];
-    r[1] = pack(a.center, d.share as f32);
+    r[1] = pack(a.center, eff_share as f32);
     r[2] = a.q;
     r[3] = pack(a.size, a.solver as f32);
     let mut unit = [0.0f64; 2];
     for q in 0..2 {
-        let n = d.dims[q];
-        r[4 + q] = pack(n.map(|k| 8.0 * k as f32), (first * d.bricks_for(q) / 2) as f32);
+        let bricks_slot = (bricks_pair[q] / eff_share).max(1);
+        let particles_slot = (particles_pair[q] / eff_share).max(64);
+        let n = if eff_share == d.share
+            && pool_bricks == d.bricks
+            && pool_particles == d.particles
+            && atlas_h == d.atlas_height
+        {
+            d.dims[q]
+        } else {
+            fit(
+                a.size,
+                bricks_slot,
+                particles_slot,
+                d.capacity,
+                (atlas_h / eff_share).max(16),
+            )
+        };
+        let base = (slot as u32).saturating_mul(bricks_slot);
+        r[4 + q] = pack(n.map(|k| 8.0 * k as f32), base as f32);
         unit[q] = a.size.iter().map(|x| *x as f64).product::<f64>()
             / (4096 * n[0] * n[1] * n[2]).max(1) as f64;
     }
@@ -400,10 +462,10 @@ pub fn describe_region(
 
     // Row 79 carries the configured detail pool dimensions for the WGSL shaders.
     r[79] = [
-        d.bricks_for(0) as f32,
-        d.particles_for(0) as f32,
-        d.atlas_height.max(ATLAS[1]) as f32,
-        d.glow_height.max(32) as f32,
+        pool_bricks as f32,
+        pool_particles as f32,
+        atlas_h as f32,
+        glow_h as f32,
     ];
 }
 
@@ -440,20 +502,11 @@ pub fn sample_ground(a: &Domain, terrain: Option<&world::Terrain>) -> [f32; GRID
     heights
 }
 
-/// Container holding both detailed GPU packets when at least one region enables `detail`.
-#[derive(Clone, Debug)]
+/// Dynamic container holding detailed GPU packets for all active detailed regions (1..=64).
+#[derive(Clone, Debug, Default)]
 pub struct DetailPackets {
-    pub spec: [[Row; ROWS]; GPU_SLOTS],
-    pub ground: [[f32; GRID * GRID]; GPU_SLOTS],
+    pub spec: Vec<[Row; ROWS]>,
+    pub ground: Vec<[f32; GRID * GRID]>,
+    pub region_ids: Vec<u32>,
     pub ground_generation: u32,
-}
-
-impl Default for DetailPackets {
-    fn default() -> Self {
-        Self {
-            spec: [[[0.0; 4]; ROWS]; GPU_SLOTS],
-            ground: [[0.0; GRID * GRID]; GPU_SLOTS],
-            ground_generation: 0,
-        }
-    }
 }

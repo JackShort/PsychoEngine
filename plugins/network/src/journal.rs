@@ -7,8 +7,8 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{OptionalExtension, params};
 use std::io::{Read as _, Write as _};
 
-const JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CHECKPOINT_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+const JOURNAL_MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHECKPOINT_UNCOMPRESSED: usize = 256 * 1024 * 1024;
 /// How often a change from outside is made again after the room's clock wrote
 /// first. The clock writes about 20 times a second, a change takes a few ms.
 const RACES: usize = 8;
@@ -291,7 +291,7 @@ impl Network {
     fn maybe_compact(&mut self, sql_archive: Option<&rusqlite::Connection>) -> Result<Vec<u8>> {
         let bytes = serde_json::to_vec(&self.document)?;
         if !self.room.config.checkpoint_journal {
-            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 128 MiB");
             return Ok(bytes);
         }
         let byte_limit = self.room.config.effective_checkpoint_bytes();
@@ -310,7 +310,7 @@ impl Network {
                 .values()
                 .all(|p| p.upstream.pending() == 0 && p.downstream.pending() == 0);
         if !quiescent {
-            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 128 MiB");
             return Ok(bytes);
         }
         // Optionally archive compacted operations for full recording export before pruning tail.
@@ -341,7 +341,7 @@ impl Network {
         let compacted = serde_json::to_vec(&self.document)?;
         ensure!(
             compacted.len() <= JOURNAL_MAX_BYTES,
-            "room journal exceeds 8 MiB"
+            "room journal exceeds 128 MiB"
         );
         Ok(compacted)
     }
@@ -514,7 +514,7 @@ impl Network {
     pub fn adopt(db: &Db, s: &Session, replica: Replica) -> Result<Self> {
         ensure!(!replica.room.closed, "the host closed this room");
         let bytes = serde_json::to_vec(&replica.document)?;
-        ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+        ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 128 MiB");
         let version = replica.document.total_ops() as u32 + 1;
         let tx = store::transaction(&db.sql)?;
         store::check_active(&tx, s)?;
@@ -953,12 +953,12 @@ mod tests {
 
         let on_disk = serde_json::to_vec(&host.document).unwrap();
         assert!(
-            on_disk.len() < JOURNAL_MAX_BYTES,
-            "compacted journal blob ({} B) must stay below 8 MiB",
+            on_disk.len() < 8 * 1024 * 1024 && on_disk.len() < JOURNAL_MAX_BYTES,
+            "compacted journal blob ({} B) must stay well below 8 MiB",
             on_disk.len()
         );
         assert!(
-            host.compacted_bytes > JOURNAL_MAX_BYTES as u64,
+            host.compacted_bytes > 8 * 1024 * 1024,
             "expected > 8 MiB of cumulative compacted traffic, got {} B",
             host.compacted_bytes
         );

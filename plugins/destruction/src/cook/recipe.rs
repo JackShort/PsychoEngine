@@ -535,7 +535,7 @@ pub fn with_solids(doc: &Value, solids: &BTreeMap<String, solid::Properties>) ->
         impulse: field(doc, "impulseScale", 0., 1e4, 0.)?,
         radius: field(doc, "impactRadius", 0., 1e4, 0.)?,
         floor: field(doc, "impactFloor", 0., 1e7, 0.)?,
-        capacity: uint(doc, "cosmeticPieces", 0, 2048, 800)?,
+        capacity: uint(doc, "cosmeticPieces", 0, 65_536, 800)?,
         effects: doc.get("effects").cloned(),
     })
 }

@@ -94,8 +94,8 @@ impl Geometry {
         let fine = data.model.detail.is_some();
         let stream = if fine { &data.detail } else { &data.stream };
         ensure!(
-            stream.indices.len() / 3 <= 500_000,
-            "LOD planning supports at most 500000 detail triangles"
+            stream.indices.len() / 3 <= MAX_TRIANGLES,
+            "LOD planning supports at most {MAX_TRIANGLES} detail triangles"
         );
         let mut source = Source {
             basis: Some(correction(&data.model)),

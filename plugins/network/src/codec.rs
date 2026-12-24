@@ -23,8 +23,8 @@ pub(super) const FLAG_PROJECTED: u8 = 1 << 6;
 /// Omitted when unset so older decoders see bit-identical frames.
 pub(super) const FLAG_ACK_SEQ: u8 = 1 << 7;
 
-const MAX_DECODE_ITEMS: usize = 8192;
-const MAX_DECODE_STRING: usize = 256 * 1024;
+const MAX_DECODE_ITEMS: usize = world::budgets::SAFE_MAX_COUNT;
+const MAX_DECODE_STRING: usize = 16 * 1024 * 1024;
 
 #[inline]
 pub(super) fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
@@ -81,7 +81,10 @@ fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn read_bytes<'a>(input: &'a [u8], pos: &mut usize, max: usize) -> Result<&'a [u8]> {
     let len = read_uvarint(input, pos)? as usize;
-    ensure!(len <= max && *pos + len <= input.len(), "truncated binary slice");
+    ensure!(
+        len <= max && input.len().saturating_sub(*pos) >= len,
+        "truncated binary slice"
+    );
     let slice = &input[*pos..*pos + len];
     *pos += len;
     Ok(slice)
@@ -511,7 +514,7 @@ pub(super) fn decode_delta(input: &[u8]) -> Result<BinaryDeltaFrame> {
 
     let name_count = read_uvarint(input, &mut pos)? as usize;
     ensure!(name_count <= MAX_DECODE_ITEMS, "too many name table entries");
-    let mut names = Vec::with_capacity(name_count);
+    let mut names = Vec::with_capacity(name_count.min(input.len().saturating_sub(pos)));
     for _ in 0..name_count {
         let net_id = read_uvarint(input, &mut pos)? as u32;
         let name = read_str(input, &mut pos, 256)?;
@@ -520,14 +523,14 @@ pub(super) fn decode_delta(input: &[u8]) -> Result<BinaryDeltaFrame> {
 
     let entity_count = read_uvarint(input, &mut pos)? as usize;
     ensure!(entity_count <= MAX_DECODE_ITEMS, "too many entities in binary delta");
-    let mut entities = Vec::with_capacity(entity_count);
+    let mut entities = Vec::with_capacity(entity_count.min(input.len().saturating_sub(pos)));
     for _ in 0..entity_count {
         entities.push(decode_entity(input, &mut pos)?);
     }
 
     let removed_count = read_uvarint(input, &mut pos)? as usize;
     ensure!(removed_count <= MAX_DECODE_ITEMS, "too many removals in binary delta");
-    let mut removed = Vec::with_capacity(removed_count);
+    let mut removed = Vec::with_capacity(removed_count.min(input.len().saturating_sub(pos)));
     for _ in 0..removed_count {
         removed.push(read_uvarint(input, &mut pos)? as u32);
     }
@@ -918,5 +921,57 @@ mod tests {
         assert_eq!(decoded_pred.ack_tick, Some(11));
         assert_eq!(decoded_pred.ack, 4);
         assert_eq!(decoded_pred.entities, pred_frame.entities);
+    }
+
+    #[test]
+    fn binary_delta_decodes_more_than_8192_entity_baseline_and_large_state() {
+        let count = 10_000usize;
+        let mut names = Vec::with_capacity(count);
+        let mut entities = Vec::with_capacity(count);
+        for i in 1..=count as u32 {
+            names.push((i, format!("ent_{i}")));
+            entities.push(BinaryEntityDelta {
+                net_id: i,
+                field_mask: BIT_POS | BIT_VIS,
+                pos: [i as i32 * 10, 0, -(i as i32) * 5],
+                rot: 0,
+                scale: [1000, 1000, 1000],
+                visible: true,
+                clip: String::new(),
+                seconds_ms: 0,
+                tint: [255, 255, 255],
+                emission: 256,
+                opacity: 255,
+                parent_net_id: 0,
+                components_json: None,
+            });
+        }
+        let big_state = format!("{{\"blob\":\"{}\"}}", "s".repeat(512 * 1024)).into_bytes();
+        let frame = BinaryDeltaFrame {
+            flags: FLAG_BASELINE | FLAG_PROJECTED,
+            from_tick: 0,
+            to_tick: 1,
+            server_tick: 1,
+            ack: 0,
+            next_seq: 1,
+            seat: 0,
+            generation: 1,
+            digest: world::digest(b"large-baseline"),
+            names,
+            entities,
+            removed: vec![],
+            state_json: Some(big_state.clone()),
+            events: vec![],
+            clock_json: None,
+            commits: vec![],
+            ack_seq: None,
+            ack_tick: None,
+        };
+        let encoded = encode_delta(&frame).unwrap();
+        let decoded = decode_delta(&encoded).unwrap();
+        assert_eq!(decoded.names.len(), count);
+        assert_eq!(decoded.entities.len(), count);
+        assert_eq!(decoded.state_json.as_deref(), Some(big_state.as_slice()));
+        assert_eq!(decoded.entities[count - 1].net_id, count as u32);
     }
 }

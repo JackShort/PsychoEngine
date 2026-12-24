@@ -562,7 +562,7 @@ impl Sequence {
         );
         if let Some([w, h]) = self.aspect {
             ensure!(
-                (1..=10000).contains(&w) && (1..=10000).contains(&h),
+                (1..=65536).contains(&w) && (1..=65536).contains(&h),
                 "invalid aspect ratio"
             );
         }

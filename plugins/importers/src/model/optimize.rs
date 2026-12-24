@@ -24,8 +24,8 @@ const CHUNK_MIN_SPLIT_TRIANGLES: usize = 1_536;
 const CHUNK_WIDE_EXTENT: f32 = 48.0;
 const CHUNK_WIDE_MIN_TRIANGLES: usize = 1_024;
 /// Hard caps on generated spatial chunks per material batch and per model.
-pub(super) const MAX_CHUNKS_PER_BATCH: usize = 32;
-pub(super) const MAX_MODEL_CHUNKS: usize = 64;
+pub(super) const MAX_CHUNKS_PER_BATCH: usize = 512;
+pub(super) const MAX_MODEL_CHUNKS: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct VertexKey {
@@ -649,5 +649,9 @@ mod tests {
         assert_eq!(caps.iter().sum::<usize>(), 256);
         assert!(caps.iter().all(|&c| c >= 2 && c <= 64));
         assert_eq!(&caps[..3], &[64, 64, 64]);
+        // Verify lifted model-wide and per-batch chunk caps distribute cleanly across large worlds.
+        let wide = distribute_chunk_caps(&vec![100_000; 16], MAX_MODEL_CHUNKS, MAX_CHUNKS_PER_BATCH);
+        assert_eq!(wide, vec![256; 16]);
+        assert_eq!(wide.iter().sum::<usize>(), MAX_MODEL_CHUNKS);
     }
 }

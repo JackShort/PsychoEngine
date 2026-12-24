@@ -1162,9 +1162,10 @@ fn streams_junction_barrier_redirect_and_audience() {
         "pedestrians",
         json!({"stream": 1, "offset": 0}),
     );
-    assert_eq!(peds["ids"][0], 257);
+    let first_stream_id = crate::schema::DEFAULT_MAX_MEMBERS as u32 + 1;
+    assert_eq!(peds["ids"][0], first_stream_id);
 
-    // Redirect pedestrian 257 further downstream.
+    // Redirect first pedestrian further downstream.
     assert_eq!(
         run_cmd(
             &mut state,
@@ -1173,7 +1174,7 @@ fn streams_junction_barrier_redirect_and_audience() {
             &mut physics,
             &mut poses,
             "redirect",
-            json!({"stream": 1, "id": 257, "distance": 24.0})
+            json!({"stream": 1, "id": first_stream_id, "distance": 24.0})
         )["accepted"],
         true
     );

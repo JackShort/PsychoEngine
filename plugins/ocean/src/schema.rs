@@ -270,13 +270,13 @@ fn default_drop_speed() -> f32 {
     4.0
 }
 pub(crate) fn valid_xy(v: [f32; 2]) -> bool {
-    v.into_iter().all(|c| c.is_finite() && c.abs() <= 10_000.0)
+    v.into_iter().all(|c| c.is_finite() && c.abs() <= 100_000.0)
 }
 pub(crate) fn valid_altitude(v: f32) -> bool {
-    v.is_finite() && v.abs() <= 10_000.0
+    v.is_finite() && v.abs() <= 100_000.0
 }
 fn valid_size(v: f32) -> bool {
-    v.is_finite() && (0.01..=10_000.0).contains(&v)
+    v.is_finite() && (0.01..=100_000.0).contains(&v)
 }
 
 impl OceanConfig {
@@ -470,7 +470,7 @@ impl OceanConfig {
                 || !(0.1..=16.0).contains(&r.radius)
             {
                 return Err(format!(
-                    "ocean.ripples[{i}]: expected point within ±10000 m, amplitude [-3, 3], radius [0.1, 16]"
+                    "ocean.ripples[{i}]: expected point within ±100000 m, amplitude [-3, 3], radius [0.1, 16]"
                 ));
             }
         }

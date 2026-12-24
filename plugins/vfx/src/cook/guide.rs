@@ -161,7 +161,7 @@ pub fn describe(a:&Value)->Check<Value>{
         "graphics"=>json!({
             "renderers":["sprite","mesh","ribbon","decal","light","distortion"],
             "decal":{"example":{"type":"decal","materialFilter":{"version":1,"mode":"allow","ids":[2,7]}},
-                "materialFilter":{"version":1,"mode":["allow","deny"],"ids":"1 to 32 unique positive u32 values, sorted on compile. Omit materialFilter to keep all receivers."},
+                "materialFilter":{"version":1,"mode":["allow","deny"],"ids":"1 to 128 unique positive u32 values, sorted on compile. Omit materialFilter to keep all receivers."},
                 "input":"Match the materialIds samples at the covered opaque pixel. Zero is sky and cannot receive a mark. IDs are surface kind plus one, not object tags or asset slots.",
                 "pick":"Request materialIds with view.diagnose. Give buffers.context.materialIds as artifact and [[x,y]] as points to view.buffer. Read rows[0].values.kindPlusOne at the opaque pixel.",
                 "scope":"Only that emitter's projected decal layer. Alpha, slope, plane and lifetime gates remain in force.",
@@ -170,7 +170,7 @@ pub fn describe(a:&Value)->Check<Value>{
             "light":{"transport":["screen","native"],"default":"screen",
                 "example":{"type":"light","transport":"native","lumens":1200,"radius":4,"priority":20,"scattering":0.2},
                 "native":"Required lumens 0..200000, radius 0.1..100 metres. Optional u32 priority and scattering 0..4 default to zero. Particle alpha scales flux, linear RGB clamps to 0..1.",
-                "admission":"256 lamps per project, priority descending then particle ID ascending. No screen light on suppression. Query lightStats for submitted and suppressed counts. World and film lights take precedence at the host."},
+                "admission":"1024 lamps per project, priority descending then particle ID ascending. No screen light on suppression. Query lightStats for submitted and suppressed counts. World and film lights take precedence at the host."},
             "appearance":["generic","water","flame","leaf","mist","flipbook"],
             "align":["camera","velocity","axis"],"blend":["alpha","add"],
             "softFadeDistance":"Optional positive fade distance in metres on soft sprites and ribbons (defaults to 0.46 * particle size when soft:true is set without softFadeDistance).",

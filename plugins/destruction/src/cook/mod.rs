@@ -3,7 +3,7 @@
 //! exact convex/compound colliders, per-piece indexed surfaces, and one-tick probes.
 
 use crate::sets::{Edge, PartSet};
-use crate::{B, MAX_BONDS, MAX_PARTS, MAX_POOL, N, P};
+use crate::{B, DEBRIS_PALETTE, MAX_BONDS, MAX_DEBRIS_PALETTE, MAX_PARTS, MAX_POOL, N, P};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +52,7 @@ type Q = [f64; 4];
 const ZERO: V = [0.0; 3];
 const UNIT: Q = [0.0, 0.0, 0.0, 1.0];
 /// Room for a source at the ceilings of one assembly, with every join written out.
-const MAX_SOURCE: usize = 4 * 1024 * 1024;
+const MAX_SOURCE: usize = 64 * 1024 * 1024;
 
 fn require(check: bool, why: &str) -> Result<()> {
     if check { Ok(()) } else { Err(why.to_owned()) }
@@ -248,7 +248,7 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
                   "split":"Divide a loose group without a body of its own between smaller bodies. Without it such a break is refused."},
                 "assemblyCollision":{"default":"bounds","policies":["bounds","compound"],
                   "compound":"Preserve openings using one convex child per member in a shared mass frame."},
-                "compoundLimits":{"solids":16,"vertices":256,"triangles":496,"extentMetres":1000},
+                "compoundLimits":{"solids":256,"vertices":16384,"triangles":32768,"extentMetres":10000},
                 "recipe":"Use inspectSolid or compileSolid on a convex mesh. The geometry CLI supports arbitrary solid shells and relief.",
                 "exampleSolid":surface::preset(),
                 "effects":presentation::guide(),
@@ -267,7 +267,7 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
                     "auto":"Keep a box for non-convex owners and report the reason. Requires host convex shape support."},
                   "sourceAsset":"Pass the mesh of the model in metres, fitted to the size it has in the scene.",
                   "products":{"source":"Editable solid recipe","geometry":"Mass, interfaces and prepared owner shapes","binding":"Public runtime controller","surfaces":"Per-piece indexed geometry with inner and outer material slots","probe":"Isolated one-tick body check"},
-                  "limits":{"triangles":512,"surfaceTriangles":4096,"surfaceTrianglesPerPiece":128,"surfaceAssets":96,"surfaceAssetsPerPiece":3,"verticesPerConvexBody":64,"selectionPieces":32}
+                  "limits":{"triangles":512,"surfaceTriangles":65536,"surfaceTrianglesPerPiece":2048,"surfaceAssets":96,"surfaceAssetsPerPiece":3,"verticesPerConvexBody":256,"selectionPieces":256}
                 },
                 "compile":"Put the returned records on the entities under PluginData. Pass the controller to destructionControl in the game script."});
             Ok((

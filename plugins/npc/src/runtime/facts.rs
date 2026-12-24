@@ -108,8 +108,8 @@ impl Fact {
             FactKind::Boolean => json!(v.as_bool().ok_or("expected a boolean")?),
             FactKind::String => json!(
                 v.as_str()
-                    .filter(|t| t.len() <= 512)
-                    .ok_or("expected a string of at most 512 bytes")?
+                    .filter(|t| t.len() <= 65_536)
+                    .ok_or("expected a string of at most 65536 bytes")?
             ),
             FactKind::Position => {
                 let point: [f32; 3] = serde_json::from_value(v.clone())
@@ -243,7 +243,7 @@ impl NpcStorage {
             let targets = op.to.list();
             count += targets.len();
             if targets.is_empty() || count > MAX_ACTIONS {
-                return Err("npc.share expects 1–2048 total recipients".into());
+                return Err(format!("npc.share expects 1–{MAX_ACTIONS} total recipients"));
             }
             for target in targets {
                 let recipient = self

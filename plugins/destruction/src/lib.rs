@@ -54,19 +54,23 @@ pub const MAX_PARTS: usize = 4096;
 pub const MAX_BONDS: usize = 16_384;
 /// Prepared bodies, and loose bodies at one time. Every part alone, and as many groups.
 pub const MAX_POOL: usize = 2 * MAX_PARTS;
-/// Number of concurrent scheduled damage field slots per assembly.
+/// Default/minimum concurrent scheduled damage field slots per assembly (preserved for narrow/v1 wire layout).
 pub const S: usize = 4;
-/// Number of material palette slots per debris emitter.
+/// Maximum concurrent scheduled damage field slots per assembly (grows dynamically on demand).
+pub const MAX_SCHEDULED_FIELDS: usize = 64;
+/// Default/minimum material palette slots per debris emitter (preserved for narrow/v1 padding).
 pub const DEBRIS_PALETTE: usize = 16;
+/// Maximum material palette slots per debris emitter.
+pub const MAX_DEBRIS_PALETTE: usize = 256;
 /// Fixed words of a normalized request signature. The upper words of a wide group follow them.
 pub const PAYLOAD_WORDS: usize = 20;
 /// Cosmetic chip lanes simulated per debris packet workgroup.
 pub const CHIPS_PER_PACKET: usize = 32;
-/// Initial GPU debris packet buffer capacity (grows dynamically on demand).
+/// Initial/default GPU debris packet capacity (preserved as narrow/v1 default; GPU buffers grow dynamically).
 pub const DEFAULT_DEBRIS_PACKETS: usize = 64;
-/// Maximum GPU debris impact packets emitted per frame (`64 * 128 = 8192 B`).
-pub const MAX_DEBRIS_PACKETS: usize = 64;
-/// Maximum cosmetic chip lanes simulated in GPU compute (`64 * 32 = 2048`).
+/// Maximum GPU debris impact packets emitted per frame (`4096 * 128 = 512 KiB`, bounded further by GPU limits).
+pub const MAX_DEBRIS_PACKETS: usize = 4096;
+/// Maximum cosmetic chip lanes simulated in GPU compute (`4096 * 32 = 131,072`).
 pub const MAX_DEBRIS_CHIPS: usize = MAX_DEBRIS_PACKETS * CHIPS_PER_PACKET;
 
 // Authoritative status / rejection codes (exact Psychoscript ABI parity).

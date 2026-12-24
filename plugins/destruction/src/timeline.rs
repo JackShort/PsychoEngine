@@ -2,11 +2,11 @@
 //! Keeps fixed selections and stable request-ID execution order across slot reuse.
 
 use crate::damage::{self, Selection};
-use crate::graph::{Graph, low};
+use crate::graph::Graph;
 use crate::schema::ScheduledComponent;
 use crate::sets::{Flags, PartSet, Size};
 use crate::sim::CollectionRuntime;
-use crate::{BUSY, NO_MATCH, RANGE, Reply, S};
+use crate::{BUSY, MAX_SCHEDULED_FIELDS, NO_MATCH, RANGE, Reply, S};
 use serde_json::{Value, json};
 
 pub const DONE: u32 = 1;
@@ -16,19 +16,20 @@ pub const EXHAUSTED: u32 = 4;
 pub const FAILED: u32 = 5;
 
 fn slot_active(q: &ScheduledComponent, i: usize) -> bool {
-    (q.active & low(S as u32) & (1u32 << i)) != 0
+    i < q.slots() && (q.active_mask() & (1u64 << i)) != 0
 }
 
 fn find_slot(q: &ScheduledComponent, request: u32) -> Option<usize> {
     if request == 0 {
         return None;
     }
-    q.request.iter().take(S).position(|&x| x == request)
+    q.request.iter().take(q.slots()).position(|&x| x == request)
 }
 
 /// Words of bond flags and rows of weights for one field.
 fn strides(q: &ScheduledComponent) -> [usize; 2] {
-    [q.affected.len() / S, q.weights.len() / S]
+    let slots = q.slots();
+    [q.affected.len() / slots, q.weights.len() / slots]
 }
 
 fn read_selection(q: &ScheduledComponent, i: usize) -> Selection {
@@ -46,7 +47,8 @@ fn write_selection(q: &mut ScheduledComponent, i: usize, selection: &Selection) 
 }
 
 fn finish_slot(q: &mut ScheduledComponent, i: usize, reason: u32, code: u32, tick: u32) {
-    q.active &= !(1u32 << i);
+    let mask = q.active_mask() & !(1u64 << i);
+    q.set_active_mask(mask);
     q.reason[i] = reason;
     q.code[i] = code;
     q.last[i] = tick;
@@ -64,18 +66,44 @@ pub fn enqueue(
     delay: u32,
     duration: u32,
 ) -> Reply {
-    rt.scheduled.active &= low(S as u32);
-    let Some(i) = (0..S)
-        .filter(|&i| !slot_active(&rt.scheduled, i))
-        .min_by_key(|&i| rt.scheduled.request[i])
-    else {
-        return Reply::fail(BUSY);
-    };
+    if rt.scheduled.request.len() < S
+        || rt.scheduled.affected.is_empty()
+        || rt.scheduled.weights.is_empty()
+    {
+        let size = rt.size();
+        rt.scheduled.fit(size);
+    }
+    rt.scheduled.mask_to_slots();
     let Some(start) = tick.checked_add(delay) else {
         return Reply::fail(RANGE);
     };
     let Some(end) = start.checked_add(duration.saturating_sub(1)) else {
         return Reply::fail(RANGE);
+    };
+    let slots = rt.scheduled.slots();
+    let i = if let Some(free) = (0..slots)
+        .filter(|&i| !slot_active(&rt.scheduled, i))
+        .min_by_key(|&i| rt.scheduled.request[i])
+    {
+        free
+    } else if slots < MAX_SCHEDULED_FIELDS {
+        let [words, rows] = strides(&rt.scheduled);
+        let new_slots = slots + 1;
+        let q = &mut rt.scheduled;
+        q.request.resize(new_slots, 0);
+        q.end.resize(new_slots, 0);
+        q.start.resize(new_slots, 0);
+        q.amount.resize(new_slots, 0.0);
+        q.mode.resize(new_slots, 0);
+        q.affected.resize(new_slots * words, 0);
+        q.weights.resize(new_slots * rows, 0.0);
+        q.cause.resize(new_slots, 0);
+        q.reason.resize(new_slots, 0);
+        q.last.resize(new_slots, 0);
+        q.code.resize(new_slots, 0);
+        slots
+    } else {
+        return Reply::fail(BUSY);
     };
     let q = &mut rt.scheduled;
     q.request[i] = request_id;
@@ -88,12 +116,13 @@ pub fn enqueue(
     q.reason[i] = 0;
     q.last[i] = 0;
     write_selection(q, i, pick);
-    q.active |= 1u32 << i;
+    let mask = q.active_mask() | (1u64 << i);
+    q.set_active_mask(mask);
     Reply::ok(pick.bits.count(), start)
 }
 
 pub fn cancel(rt: &mut CollectionRuntime, field_id: u32, tick: u32) -> Reply {
-    rt.scheduled.active &= low(S as u32);
+    rt.scheduled.mask_to_slots();
     let Some(i) = find_slot(&rt.scheduled, field_id) else {
         return Reply::fail(NO_MATCH);
     };
@@ -147,17 +176,18 @@ pub fn query(rt: Option<&CollectionRuntime>, which: u32) -> Value {
 }
 
 pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
-    rt.scheduled.active &= low(S as u32);
-    if rt.scheduled.active == 0 {
+    rt.scheduled.mask_to_slots();
+    let mut left = rt.scheduled.active_mask();
+    if left == 0 {
         return;
     }
-    let mut left = rt.scheduled.active;
+    let slots = rt.scheduled.slots();
     while left != 0 {
-        let i = (0..S)
-            .filter(|&j| (left & (1u32 << j)) != 0)
+        let i = (0..slots)
+            .filter(|&j| (left & (1u64 << j)) != 0)
             .min_by_key(|&j| rt.scheduled.request[j])
             .unwrap();
-        left &= !(1u32 << i);
+        left &= !(1u64 << i);
         if tick < rt.scheduled.start[i] {
             continue;
         }
@@ -189,11 +219,12 @@ pub fn schedule(rt: &mut CollectionRuntime, g: &Graph, tick: u32) {
 
 /// Retire only repaired joins from active scheduled fields.
 pub fn restore(rt: &mut CollectionRuntime, g: &Graph, group: &PartSet, tick: u32) {
-    rt.scheduled.active &= low(S as u32);
-    if rt.scheduled.active == 0 {
+    rt.scheduled.mask_to_slots();
+    if rt.scheduled.active_mask() == 0 {
         return;
     }
-    for i in 0..S {
+    let slots = rt.scheduled.slots();
+    for i in 0..slots {
         if !slot_active(&rt.scheduled, i) {
             continue;
         }

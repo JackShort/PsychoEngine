@@ -289,14 +289,11 @@ impl FitSettings {
     /// Fit a point cloud (primitive or hull) or an indexed mesh (all modes).
     /// UVs and normals are intentionally independent of collision topology.
     pub fn fit(&self, mesh: &Mesh) -> Result<CollisionFit> {
-        if !(1..=32).contains(&self.max_shapes)
+        if !(1..=256).contains(&self.max_shapes)
             || !(0.0..=1.0).contains(&self.tolerance)
             || !(0.002..=100.).contains(&self.thickness)
         {
-            return Err("Expected maxShapes 1–32, tolerance 0–1 and thickness 0.002–100 m".into());
-        }
-        if self.kind==FitKind::Compound && self.max_shapes>16 {
-            return Err("Compound cooking expects maxShapes 1–16".into());
+            return Err("Expected maxShapes 1–256, tolerance 0–1 and thickness 0.002–100 m".into());
         }
         if self.rotation.is_some_and(|q| {
             self.kind != FitKind::Box

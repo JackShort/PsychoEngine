@@ -14,7 +14,7 @@ impl RequestExt for Request {
             _ => return Err("choose one navigation start: actor or from".into()),
         };
         if !finite(a) || !finite(self.to) {
-            return Err("navigation uses finite [x,y,z] feet within ±10000 metres".into());
+            return Err("navigation uses finite [x,y,z] feet within ±100000 metres".into());
         }
         Ok(a)
     }
@@ -496,7 +496,7 @@ impl Mesh {
         frame: &Frame<'_>,
     ) -> Result<Value> {
         if r.budget.is_some_and(|n| !(1..=MAX_EXPANSIONS).contains(&n)) {
-            return Err("navigation budget 1–65536 expansions".into());
+            return Err(format!("navigation budget 1–{MAX_EXPANSIONS} expansions"));
         }
         let budget = available
             .min(r.budget.unwrap_or(MAX_EXPANSIONS))
@@ -604,7 +604,7 @@ impl<'a> NavProbe<'a> {
             (None, None) => return Err("reachable/pathCost requires an actor or origin".into()),
         };
         if !finite(start) {
-            return Err("navigation start outside ±10000 m".into());
+            return Err("navigation start outside ±100000 m".into());
         }
         let view = View::new(mesh, terrain, physics, profile, nav_actor)?;
         Ok(Self {

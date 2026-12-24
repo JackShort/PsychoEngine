@@ -14,8 +14,8 @@ impl Mesh {
         q: &Preview,
         mut line: impl FnMut(Mark, Point, Point),
     ) -> Result<Value> {
-        if q.ceiling.is_some_and(|y| !(-10000.0..=10000.).contains(&y)) {
-            return Err("navigation ceiling must be in ±10000 metres".into());
+        if q.ceiling.is_some_and(|y| !(-100_000.0..=100_000.).contains(&y)) {
+            return Err("navigation ceiling must be in ±100000 metres".into());
         }
         if q.to.is_none() && (q.from.is_some() || q.budget.is_some()) {
             return Err("navigation overlay needs to:[x,y,z] with from or budget".into());

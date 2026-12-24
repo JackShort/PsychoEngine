@@ -11,71 +11,189 @@ use crate::schema::{
 use crate::score::{CommandBus, TICK_SAMPLES};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use world::physics::{PhysicsQuery, QueryFilter};
 use world::plugin::services::{AtmosphereField, WaterField};
 use world::{Physics, Result, Stage, Terrain, Water};
 
 pub type Routes = BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>;
 
-/// Enumerate all simple paths between rooms of up to 4 hops and at most 3
-/// alternative routes per room pair (matching `arrange.rs::paths`).
+pub const MAX_ROUTE_HOPS: usize = 8;
+pub const MAX_ROUTES_PER_PAIR: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PortalEdge<'a> {
+    pub id: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub at: [f32; 3],
+    pub open: bool,
+    pub loss_db: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RouteCandidate<'a> {
+    cost_micros: u64,
+    hops: usize,
+    path: Vec<&'a str>,
+    room: &'a str,
+    last_at: Option<[f32; 3]>,
+    visited: Vec<&'a str>,
+}
+
+impl Eq for RouteCandidate<'_> {}
+
+impl PartialEq for RouteCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost_micros == other.cost_micros
+            && self.hops == other.hops
+            && self.path == other.path
+            && self.room == other.room
+    }
+}
+
+impl Ord for RouteCandidate<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cost_micros
+            .cmp(&other.cost_micros)
+            .then_with(|| self.hops.cmp(&other.hops))
+            .then_with(|| self.path.cmp(&other.path))
+            .then_with(|| self.room.cmp(other.room))
+    }
+}
+
+impl PartialOrd for RouteCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn quantize_route_cost(cost: f64) -> u64 {
+    if !cost.is_finite() {
+        return 1_000_000_000_000;
+    }
+    (cost.clamp(0.5, 1_000_000.0) * 1_000_000.0).round() as u64
+}
+
+/// Rank cycle-safe candidate portal paths (up to `MAX_ROUTE_HOPS` = 8 hops) by
+/// acoustic attenuation and geometric length, retaining the top `MAX_ROUTES_PER_PAIR`
+/// (3) lowest-attenuation paths per room pair without erroring on loop/atrium topologies.
+pub fn compile_routes_from_edges<'a>(
+    room_ids: impl IntoIterator<Item = &'a str>,
+    edges: &[PortalEdge<'a>],
+) -> Routes {
+    let mut adj: BTreeMap<&'a str, Vec<(&'a str, &'a str, [f32; 3], f64)>> = BTreeMap::new();
+    for edge in edges {
+        let loss = if edge.loss_db.is_finite() {
+            f64::from(edge.loss_db.max(0.0))
+        } else {
+            0.0
+        };
+        let closed_penalty = if edge.open { 0.0 } else { 24.0 };
+        let base_cost = loss + closed_penalty + 0.5;
+        adj.entry(edge.from)
+            .or_default()
+            .push((edge.id, edge.to, edge.at, base_cost));
+        adj.entry(edge.to)
+            .or_default()
+            .push((edge.id, edge.from, edge.at, base_cost));
+    }
+    for list in adj.values_mut() {
+        list.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    }
+
+    let mut routes = Routes::new();
+    for src in room_ids {
+        let mut heap: BinaryHeap<Reverse<RouteCandidate<'a>>> = BinaryHeap::new();
+        heap.push(Reverse(RouteCandidate {
+            cost_micros: 0,
+            hops: 0,
+            path: Vec::new(),
+            room: src,
+            last_at: None,
+            visited: vec![src],
+        }));
+
+        while let Some(Reverse(cur)) = heap.pop() {
+            if cur.room != src {
+                let list = routes
+                    .entry(src.to_owned())
+                    .or_default()
+                    .entry(cur.room.to_owned())
+                    .or_default();
+                if list.len() >= MAX_ROUTES_PER_PAIR {
+                    continue;
+                }
+                list.push(cur.path.iter().map(|s| (*s).to_owned()).collect());
+            }
+
+            if cur.hops >= MAX_ROUTE_HOPS {
+                continue;
+            }
+
+            if let Some(neighbors) = adj.get(cur.room) {
+                for &(portal_id, next_room, next_at, base_cost) in neighbors {
+                    if cur.visited.contains(&next_room) {
+                        continue;
+                    }
+                    if next_room != src
+                        && routes
+                            .get(src)
+                            .and_then(|m| m.get(next_room))
+                            .is_some_and(|v| v.len() >= MAX_ROUTES_PER_PAIR)
+                    {
+                        continue;
+                    }
+                    let leg_dist = cur.last_at.map_or(0.0, |prev| {
+                        let d = Vec3::from(next_at).distance(Vec3::from(prev));
+                        if d.is_finite() { f64::from(d) } else { 0.0 }
+                    });
+                    let step_micros = quantize_route_cost(base_cost + leg_dist);
+                    let mut next_path = Vec::with_capacity(cur.hops + 1);
+                    next_path.extend_from_slice(&cur.path);
+                    next_path.push(portal_id);
+                    let mut next_visited = Vec::with_capacity(cur.visited.len() + 1);
+                    next_visited.extend_from_slice(&cur.visited);
+                    next_visited.push(next_room);
+                    heap.push(Reverse(RouteCandidate {
+                        cost_micros: cur.cost_micros.saturating_add(step_micros),
+                        hops: cur.hops + 1,
+                        path: next_path,
+                        room: next_room,
+                        last_at: Some(next_at),
+                        visited: next_visited,
+                    }));
+                }
+            }
+        }
+    }
+
+    routes
+}
+
+/// Enumerate cycle-safe simple portal paths between rooms (up to 8 hops),
+/// ranking by acoustic attenuation and path length and retaining the top 3
+/// lowest-attenuation routes per room pair.
 pub fn compile_routes(
     rooms: &BTreeMap<String, RoomConfig>,
     portals: &BTreeMap<String, PortalConfig>,
 ) -> Result<Routes> {
-    let mut adj: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-    for (key, link) in portals {
-        adj.entry(link.from.as_str())
-            .or_default()
-            .push((key.as_str(), link.to.as_str()));
-        adj.entry(link.to.as_str())
-            .or_default()
-            .push((key.as_str(), link.from.as_str()));
-    }
-
-    fn dfs(
-        adj: &BTreeMap<&str, Vec<(&str, &str)>>,
-        src: &str,
-        room: &str,
-        visited: &mut BTreeSet<String>,
-        path: &mut Vec<String>,
-        out: &mut Routes,
-    ) -> Result<()> {
-        if room != src {
-            let list = out
-                .entry(src.to_owned())
-                .or_default()
-                .entry(room.to_owned())
-                .or_default();
-            if list.len() >= 3 {
-                return Err("more than three alternative paths between rooms".into());
-            }
-            list.push(path.clone());
-        }
-        if path.len() >= 4 {
-            return Ok(());
-        }
-        if let Some(edges) = adj.get(room) {
-            for &(key, other) in edges {
-                if !visited.insert(other.to_owned()) {
-                    continue;
-                }
-                path.push(key.to_owned());
-                dfs(adj, src, other, visited, path, out)?;
-                path.pop();
-                visited.remove(other);
-            }
-        }
-        Ok(())
-    }
-
-    let mut routes = Routes::new();
-    for key in rooms.keys() {
-        let mut seen = BTreeSet::from([key.clone()]);
-        dfs(&adj, key, key, &mut seen, &mut Vec::new(), &mut routes)?;
-    }
-    Ok(routes)
+    let edges: Vec<PortalEdge<'_>> = portals
+        .iter()
+        .map(|(key, link)| PortalEdge {
+            id: key.as_str(),
+            from: link.from.as_str(),
+            to: link.to.as_str(),
+            at: link.at,
+            open: link.open,
+            loss_db: link.loss_db,
+        })
+        .collect();
+    Ok(compile_routes_from_edges(
+        rooms.keys().map(String::as_str),
+        &edges,
+    ))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

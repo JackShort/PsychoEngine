@@ -600,11 +600,11 @@ fn fields_contract() -> Value {
         },
         "ripple": {
             "amplitude": { "min": -3, "max": 3, "type": "f32" },
-            "point":     { "min": -10000, "max": 10000, "type": "vec2" },
+            "point":     { "min": -100000, "max": 100000, "type": "vec2" },
             "radius":    { "min": 0.1, "max": 16, "type": "f32" }
         },
         "sample": {
-            "point": { "min": -10000, "max": 10000, "type": "vec3" }
+            "point": { "min": -100000, "max": 100000, "type": "vec3" }
         }
     })
 }
@@ -645,7 +645,7 @@ fn methods_metadata() -> Value {
 fn cook_notes() -> Value {
     json!({
         "version": 1,
-        "source": "Supply preset or inline args.source (up to 512 KiB).",
+        "source": "Supply preset or inline args.source (up to 64 MiB).",
         "edit": "Atomic JSON Pointer operations add, replace, remove and test. Supply ops[1..32]. Optional expected uses report.documentSha256 over canonical source.",
         "write": "Apply compiled pluginConfig via water.configure or plan.patchOps via scene.patch."
     })
@@ -1219,8 +1219,8 @@ pub fn analyse_document(v: &Value, args: &Value) -> CookResult<Value> {
                 &entry["center"],
                 &format!("{path}.center"),
                 3,
-                -10000.0,
-                10000.0,
+                -100_000.0,
+                100_000.0,
             )?;
             if xyz[0].abs().max(xyz[2].abs()) > 57.5 {
                 alerts.push(format!(
@@ -1438,11 +1438,14 @@ pub fn cook_handle(method: &str, args: &Value) -> CookResult<Value> {
     } else if let Some(src) = args.get("source") {
         object(src, "source")?;
         if serde_json::to_vec(src).map_err(|e| e.to_string())?.len() > COOK_LIMIT {
-            return Err("source exceeds 512 KiB".into());
+            return Err(format!("source exceeds {} MiB", COOK_LIMIT / (1024 * 1024)));
         }
         src.clone()
     } else {
-        return Err("Supply one preset or inline source document at most 512 KiB".into());
+        return Err(format!(
+            "Supply one preset or inline source document at most {} MiB",
+            COOK_LIMIT / (1024 * 1024)
+        ));
     };
 
     normalize_document(&mut doc);
@@ -1469,13 +1472,13 @@ pub fn cook_handle(method: &str, args: &Value) -> CookResult<Value> {
 
     if matches!(method, "create" | "edit") {
         if serde_json::to_vec(&doc).map_err(|e| e.to_string())?.len() > COOK_LIMIT {
-            return Err("source exceeds 512 KiB".into());
+            return Err(format!("source exceeds {} MiB", COOK_LIMIT / (1024 * 1024)));
         }
         report["source"] = doc;
     }
     if matches!(method, "create" | "edit" | "compile") {
         if serde_json::to_vec(&plan).map_err(|e| e.to_string())?.len() > COOK_LIMIT {
-            return Err("plan exceeds 512 KiB".into());
+            return Err(format!("plan exceeds {} MiB", COOK_LIMIT / (1024 * 1024)));
         }
         report["plan"] = plan;
         report["pluginConfig"] = plugin_config;

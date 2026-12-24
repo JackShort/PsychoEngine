@@ -948,7 +948,7 @@ pub fn query_match(
     })
 }
 
-/// Handle batch `clocks` Psychoscript query (up to 32 actors per call).
+/// Handle batch `clocks` Psychoscript query for an unbounded number of actors.
 pub fn query_clocks(
     args: &Value,
     movers: &BTreeMap<String, MoverComponent>,
@@ -958,11 +958,13 @@ pub fn query_clocks(
         .get("actors")
         .and_then(|v| world::parse_json_value(v).ok())
         .unwrap_or_default();
-    let mut clocks = [[0.0f32; 4]; 32];
-    let mut info = [[0.0f32; 4]; 32];
+    let mut clocks = vec![[0.0f32; 4]; actors.len()];
+    let mut info = vec![[0.0f32; 4]; actors.len()];
+    let mut bound = vec![false; actors.len()];
+    let mut bound_count = 0usize;
     let mut flags = 0u32;
     let mut stamp = u32::MAX;
-    for (i, id_opt) in actors.iter().take(32).enumerate() {
+    for (i, id_opt) in actors.iter().enumerate() {
         let Some(id) = id_opt.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -970,7 +972,11 @@ pub fn query_clocks(
             stamp = stamp.min(m.source_tick);
             clocks[i] = m.state[0];
             info[i] = [m.state[1][0], m.state[3][1], m.state[2][3], m.state[3][3]];
-            flags |= 1 << i;
+            bound[i] = true;
+            bound_count += 1;
+            if i < 32 {
+                flags |= 1u32 << i;
+            }
         } else if let Some(f) = followers.get(id) {
             stamp = stamp.min(f.source_tick);
             clocks[i] = f.clock;
@@ -981,13 +987,19 @@ pub fn query_clocks(
                 .map(|m| m.state)
                 .unwrap_or_default();
             info[i] = [f.support as f32, 0.0, source[2][3], source[3][3]];
-            flags |= 1 << i;
+            bound[i] = true;
+            bound_count += 1;
+            if i < 32 {
+                flags |= 1u32 << i;
+            }
         }
     }
     json!({
-        "tick": if flags == 0 { 0 } else { stamp },
+        "tick": if bound_count == 0 { 0 } else { stamp },
         "clock": clocks,
         "meta": info,
+        "bound": bound,
+        "boundCount": bound_count,
         "bindings": flags,
     })
 }

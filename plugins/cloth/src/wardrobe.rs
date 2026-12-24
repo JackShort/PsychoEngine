@@ -6,8 +6,10 @@ use crate::indexed::Tracked;
 use crate::records::EntityClothRecords;
 use crate::rig::BoneHistory;
 use crate::schema::{
-    ClothConfig, EntityPose, fnv1a_32, pack_vec4, quat_mul, rotate_xyzw, vec_limit,
+    ClothConfig, DEFAULT_MAX_GARMENTS, EntityPose, fnv1a_32, pack_vec4, quat_mul, rotate_xyzw,
+    vec_limit,
 };
+use world::budgets::SAFE_MAX_COUNT;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 use world::plugin::services::{AtmosphereField, PoseProvider};
@@ -145,16 +147,24 @@ pub fn update(
         }
         let (_, w) = wardrobes[0];
         let count = w.count as usize;
-        if count + config.garments.len() > max_garments {
+        let requested_total = count.saturating_add(config.garments.len());
+        if requested_total > SAFE_MAX_COUNT {
             return Err(format!(
-                "cloth Wardrobe count ({count}) exceeds maxGarments ({max_garments})"
+                "cloth Wardrobe count ({requested_total}) exceeds overflow guard ({SAFE_MAX_COUNT})"
             ));
         }
+        let effective_max = if max_garments >= DEFAULT_MAX_GARMENTS {
+            requested_total
+        } else {
+            max_garments
+        };
         if w.far <= w.near {
             return Err("cloth Wardrobe requires far > near".into());
         }
-        out.resize(count + config.garments.len(), [[0.0; 4]; 9]);
-        for i in 0..count {
+        let emit_w = count.min(effective_max);
+        let emit_cfg = config.garments.len().min(effective_max.saturating_sub(emit_w));
+        out.resize(emit_w + emit_cfg, [[0.0; 4]; 9]);
+        for i in 0..emit_w {
             let actor = w
                 .actors
                 .get(i)
@@ -199,19 +209,21 @@ pub fn update(
                 damage,
             );
         }
-        append_config_garments(
-            history,
-            &mut out,
-            count,
-            config,
-            tick,
-            seconds,
-            stage,
-            atmo,
-            pose_provider,
-            pose_of,
-            bone_history,
-        )?;
+        if emit_cfg > 0 {
+            append_config_garments(
+                history,
+                &mut out[..emit_w + emit_cfg],
+                emit_w,
+                config,
+                tick,
+                seconds,
+                stage,
+                atmo,
+                pose_provider,
+                pose_of,
+                bone_history,
+            )?;
+        }
         history.retain(|&slot, _| slot < out.len());
         return Ok(out);
     }
@@ -219,13 +231,18 @@ pub fn update(
     // Mix of GarmentSets + individual Garments + ClothConfig.garments
     let group_total: usize = groups.iter().map(|(_, g)| g.count as usize).sum();
     let entity_total = group_total + garments.len();
-    let total = entity_total + config.garments.len();
-    if total > max_garments {
+    let total = entity_total.saturating_add(config.garments.len());
+    if total > SAFE_MAX_COUNT {
         return Err(format!(
-            "cloth garments total ({total}) exceeds maxGarments ({max_garments})"
+            "cloth garments total ({total}) exceeds overflow guard ({SAFE_MAX_COUNT})"
         ));
     }
-    if total == 0 {
+    let effective_max = if max_garments >= DEFAULT_MAX_GARMENTS {
+        total
+    } else {
+        max_garments
+    };
+    if total == 0 || effective_max == 0 {
         history.clear();
         return Ok(out);
     }
@@ -359,6 +376,9 @@ pub fn update(
         bone_history,
     )?;
 
+    if out.len() > effective_max {
+        out.truncate(effective_max);
+    }
     history.retain(|&slot, _| slot < out.len());
     Ok(out)
 }
@@ -379,6 +399,9 @@ fn append_config_garments(
 ) -> Result<()> {
     for (idx, preset) in config.garments.iter().enumerate() {
         let slot = start_slot + idx;
+        if slot >= out.len() {
+            break;
+        }
         let g = &preset.garment;
         let actor_key = preset.actor.as_deref().unwrap_or(preset.id.as_str());
         let pose = preset

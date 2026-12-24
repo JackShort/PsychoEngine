@@ -580,46 +580,9 @@ fn entity_id(s: &str) -> bool {
         )
 }
 
-/// Simple paths are an author-time bound. This prevents a dynamic portal
-/// layout from unexpectedly exceeding the gameplay scene-query allowance.
+/// Route compilation ranks candidate simple paths (up to 8 hops) by acoustic
+/// attenuation and distance and retains the top 3 routes per room pair.
 type Routes = Map<Map<Vec<Vec<String>>>>;
-
-fn paths(
-    adj: &BTreeMap<&str, Vec<(&str, &str)>>,
-    src: &str,
-    room: &str,
-    visited: &mut BTreeSet<String>,
-    path: &mut Vec<String>,
-    out: &mut Routes,
-) -> Result<()> {
-    if room != src {
-        let list = out
-            .entry(src.to_owned())
-            .or_default()
-            .entry(room.to_owned())
-            .or_default();
-        require(
-            list.len() < 3,
-            "more than three alternative paths between rooms",
-        )?;
-        list.push(path.clone());
-    }
-    if path.len() >= 4 {
-        return Ok(());
-    }
-    if let Some(edges) = adj.get(room) {
-        for &(key, other) in edges {
-            if !visited.insert(other.to_owned()) {
-                continue;
-            }
-            path.push(key.to_owned());
-            paths(adj, src, other, visited, path, out)?;
-            path.pop();
-            visited.remove(other);
-        }
-    }
-    Ok(())
-}
 
 impl Acoustics {
     fn compile(&self, ns: &str, b: &mut Builder, files: &Files<'_>) -> Result<(Value, usize)> {
@@ -641,7 +604,6 @@ impl Acoustics {
         let mut rooms = Map::new();
         let mut portals = Map::new();
         let mut barriers = Map::new();
-        let mut routes = Routes::new();
         let mut ir_set = BTreeSet::new();
         let mut has_algo = false;
         for room in self.rooms.values() {
@@ -697,19 +659,22 @@ impl Acoustics {
                 json!({"at": p.at, "open": p.open, "gain": t["gain"], "cutoff": t["cutoff"]}),
             );
         }
-        let mut adj: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-        for (key, link) in &self.portals {
-            adj.entry(link.from.as_str())
-                .or_default()
-                .push((key.as_str(), link.to.as_str()));
-            adj.entry(link.to.as_str())
-                .or_default()
-                .push((key.as_str(), link.from.as_str()));
-        }
-        for key in self.rooms.keys() {
-            let mut seen = BTreeSet::from([key.clone()]);
-            paths(&adj, key, key, &mut seen, &mut vec![], &mut routes)?;
-        }
+        let edges: Vec<crate::acoustics::PortalEdge<'_>> = self
+            .portals
+            .iter()
+            .map(|(key, link)| crate::acoustics::PortalEdge {
+                id: key.as_str(),
+                from: link.from.as_str(),
+                to: link.to.as_str(),
+                at: [link.at[0] as f32, link.at[1] as f32, link.at[2] as f32],
+                open: link.open,
+                loss_db: link.loss_db,
+            })
+            .collect();
+        let routes: Routes = crate::acoustics::compile_routes_from_edges(
+            self.rooms.keys().map(String::as_str),
+            &edges,
+        );
         for (key, m) in &self.barriers {
             require(
                 key == "@terrain" || entity_id(key),

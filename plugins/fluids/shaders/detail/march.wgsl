@@ -23,13 +23,14 @@ struct March { color: vec3f, through: f32, sun: f32, front: f32, mean: f32, squa
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     let r = id.z;
+    if (r >= detailSlots()) { return; }
     let g = gridOf(r);
     let size = raySize();
     if (g.kind == 0u || any(id.xy >= size)) { return; }
     let b = 80u * r;
     let window = windowOf(r);
     let uv = mix(window.xy, window.zw, (vec2f(id.xy) + 0.5) / vec2f(size));
-    let pixel = id.xy + vec2u(0u, 288u * r);
+    let pixel = id.xy + detailTileOrigin(r, textureDimensions(radiance));
     let stop = sceneStop(uv);
     let ray = fluid_ray(uv);
     let q = spec[b + 2u];

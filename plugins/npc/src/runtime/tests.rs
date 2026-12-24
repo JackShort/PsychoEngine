@@ -1972,3 +1972,176 @@ fn knowledge_keeps_its_place_when_the_frame_origin_moves() {
         places
     });
 }
+
+#[test]
+fn trace_depth_above_sixteen_roundtrips_through_snapshot() {
+    let mut cfg = base();
+    cfg["traceDepth"] = json!(32);
+    let p = project(MONITOR, cfg);
+    let mut r = run(&p);
+    r.advance(24).unwrap();
+    let storage = state(&r);
+    assert_eq!(storage.agents["watcher"].traces().len(), 24);
+
+    // Direct NpcStorage snapshot roundtrip (previously failed at History::deserialize len > 16).
+    let raw = serde_json::to_vec(storage).unwrap();
+    let restored: NpcStorage = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(restored, *storage);
+    assert_eq!(restored.agents["watcher"].traces().len(), 24);
+
+    // Full Run state roundtrip preserves all 24 traces.
+    let state_json = serde_json::to_vec(&r.state).unwrap();
+    let restored_state: world::State = serde_json::from_slice(&state_json).unwrap();
+    assert_eq!(
+        npc_of(restored_state.play.as_ref().unwrap()).agents["watcher"]
+            .traces()
+            .len(),
+        24
+    );
+}
+
+#[test]
+fn spots_eqs_evaluates_more_than_64_candidates_and_returns_more_than_32() {
+    init_hosts();
+    let p = project("return { step() { return {} } }", base());
+    let query = json!({
+        "type": "spots",
+        "actor": "watcher",
+        "from": {
+            "kind": "navRing",
+            "minRadius": 10.0,
+            "maxRadius": 500.0,
+            "rings": 10,
+            "spokes": 16,
+            "snapToNav": false
+        },
+        "criteria": [
+            {"kind": "distance", "to": "player", "max": 50_000.0, "weight": 1.0}
+        ],
+        "maxCandidates": 160,
+        "limit": 64,
+        "navBudget": 16_384
+    });
+    let report = spots::evaluate_project(&p, &query).unwrap();
+    assert_eq!(report["evaluated"], 160);
+    assert_eq!(report["passed"], 160);
+    assert_eq!(report["returned"], 64);
+    assert_eq!(report["candidates"].as_array().unwrap().len(), 64);
+}
+
+#[test]
+fn lifted_npc_policy_claims_facts_and_sense_ranges_validate() {
+    init_hosts();
+    // Policy with >64 modes, >256 transitions, >8 conditions, >8 score terms, >1024-byte data, >256-byte reason.
+    let mut modes = Map::new();
+    let big_data = json!({"notes": "x".repeat(4096)});
+    let score_terms: Vec<ScoreTerm> = (0..12)
+        .map(|i| {
+            read(json!({
+                "name": format!("term_{i}"),
+                "sensor": "visibleCount",
+                "range": [0, 10]
+            }))
+        })
+        .collect();
+    for i in 0..80 {
+        modes.insert(
+            format!("mode_{i}"),
+            Mode {
+                score: if i == 0 { score_terms.clone() } else { vec![] },
+                data: if i == 0 { Some(big_data.clone()) } else { None },
+                ..Default::default()
+            },
+        );
+    }
+    let long_reason = "r".repeat(1024);
+    let many_conds: Vec<PolicyCondition> = (0..12)
+        .map(|i| {
+            read(json!({
+                "name": format!("cond_{i}"),
+                "sensor": "hasVisible",
+                "value": true
+            }))
+        })
+        .collect();
+    let mut transitions = Vec::new();
+    for i in 0..300 {
+        let from = format!("mode_{}", i % 79);
+        let to = format!("mode_{}", (i % 79) + 1);
+        transitions.push(Transition {
+            from,
+            to,
+            when: if i == 0 {
+                many_conds.clone()
+            } else {
+                vec![read(json!({"sensor": "hasVisible"}))]
+            },
+            on_timeout: false,
+            interrupt: false,
+            priority: 0,
+            reason: if i == 0 { Some(long_reason.clone()) } else { None },
+        });
+    }
+    let pol = Policy {
+        entry: "mode_0".into(),
+        modes,
+        transitions,
+    };
+    pol.validate().unwrap();
+
+    // Spot with >16 tags, >32 capacity, >32 snap_radius, and >32-deep parent hierarchy.
+    let mut spot = Spot::default();
+    spot.tags = (0..24).map(|i| format!("tag_{i}")).collect();
+    spot.capacity = 256;
+    spot.snap_radius = Some(128.0);
+    spot.validate("deep_spot").unwrap();
+
+    let mut p = project("return { step() { return {} } }", base());
+    let mut prev = "watcher".to_string();
+    for depth in 0..40 {
+        let id = format!("chain_{depth}");
+        p.scene.entities.push(read(json!({
+            "id": id,
+            "name": format!("Chain {depth}"),
+            "parent": prev,
+            "components": {"Transform": {"translation": [0, 0, 0]}}
+        })));
+        prev = format!("chain_{depth}");
+    }
+    p.scene.entities.push(read(json!({
+        "id": "deep_leaf_spot",
+        "name": "Deep Spot",
+        "parent": prev,
+        "components": {
+            "Transform": {"translation": [1, 0, 0]},
+            "Spot": {"capacity": 64, "snapRadius": 128}
+        }
+    })));
+    let cfg: Config = read(json!({
+        "ambient": 5000.0,
+        "profiles": {"far": {"range": 50_000.0, "hearing": 50_000.0, "proximity": 50_000.0, "minExposure": 100.0}},
+        "agents": {"watcher": {"profile": "far"}},
+        "lights": {"beacon": {"origin": [0, 10, 0], "radius": 50_000.0, "intensity": 50_000.0}},
+        "facts": {"note": {"type": "string"}}
+    }));
+    validate_config(&cfg).unwrap();
+    let compiled = claims::compile_spots(&p, &cfg);
+    let deep = &compiled["deep_leaf_spot"];
+    assert_eq!(deep.chain.len(), 42);
+    assert!(deep.root_actor);
+
+    // String fact > 512 bytes (up to 65,536 bytes).
+    let p_fact = project("return { step() { return {} } }", base());
+    let (s, mut g) = game(&p_fact);
+    let long_fact = "a".repeat(4096);
+    tick(
+        &mut g,
+        &s,
+        1,
+        json!({"write": [{"agent": "watcher", "key": "goal", "value": long_fact}]}),
+    );
+    assert_eq!(
+        npc_of(&g).agents["watcher"].view.facts["goal"].value.as_str().unwrap().len(),
+        4096
+    );
+}

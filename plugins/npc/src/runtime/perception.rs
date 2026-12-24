@@ -337,7 +337,7 @@ pub(super) fn point_exposure<'a>(
         }
         light += contribution;
     }
-    Ok((zero(light.clamp(0., 64.) as f32), exhausted))
+    Ok((zero(light.clamp(0., 100_000.) as f32), exhausted))
 }
 
 fn falloff(distance: f64, radius: f32) -> f64 {
@@ -416,7 +416,7 @@ fn exposure_with(
     let sensitivity = config.targets.get(id).map_or(1., |v| v.exposure);
     let alpha = s.game.poses[id].opacity;
     Ok((
-        zero((light * f64::from(sensitivity) * f64::from(alpha)).clamp(0., 64.) as f32),
+        zero((light * f64::from(sensitivity) * f64::from(alpha)).clamp(0., 100_000.) as f32),
         light_rays,
     ))
 }
@@ -1010,7 +1010,7 @@ impl NpcStorage {
         for (i, event) in sounds.into_iter().enumerate() {
             if !name(&event.category)
                 || !(0.0..=1_000_000.).contains(&event.intensity)
-                || event.range.is_some_and(|v| !(0.001..=10_000.).contains(&v))
+                || event.range.is_some_and(|v| !(0.001..=100_000.).contains(&v))
                 || event.origin.is_some_and(|v| !coordinate(v))
             {
                 return Err(format!(

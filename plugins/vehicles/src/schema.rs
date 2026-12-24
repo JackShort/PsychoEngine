@@ -28,8 +28,8 @@ pub const MAX_GEARS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const MAX_EVENTS: usize = 1024;
 pub const MAX_FLEET_BATCH: usize = world::budgets::SAFE_MAX_COUNT;
 
-pub const DEFAULT_MAX_VEHICLES: usize = 64;
-pub const DEFAULT_MAX_PROBES: usize = 512;
+pub const DEFAULT_MAX_VEHICLES: usize = 512;
+pub const DEFAULT_MAX_PROBES: usize = 4096;
 pub const DEFAULT_MAX_FUEL: u64 = 10_000_000;
 pub const MAX_FUEL_BUDGET: u64 = world::budgets::SAFE_MAX_BYTES;
 
@@ -701,7 +701,7 @@ pub struct VehicleComponent {
     #[pe(min = 1, max = 4294967295)]
     pub mask: u32,
     /// Per-wheel local mount `[x, y, z, radius]` in metres.
-    #[pe(min = -40.0, max = 40.0)]
+    #[pe(min = -500.0, max = 500.0)]
     pub mounts: Vec<Q>,
     /// Per-wheel suspension `[restLength, travel, springNPerM, bumpDampingNsPerM]`.
     #[pe(min = 0.0, max = 500000.0)]
@@ -893,7 +893,7 @@ impl VehicleComponent {
         }
         for i in 0..count {
             let m = self.mounts[i];
-            if !m.iter().all(|v| v.is_finite() && (-40.0..=40.0).contains(v))
+            if !m.iter().all(|v| v.is_finite() && (-500.0..=500.0).contains(v))
                 || !(0.03..=4.0).contains(&m[3])
             {
                 return Err(format!("vehicles.Vehicle.mounts[{i}] invalid position or radius"));
@@ -1398,7 +1398,7 @@ pub struct PartsComponent {
     #[pe(min = 0, max = 6)]
     pub kind: Vec<u32>,
     /// Local mount position per part in body frame (m).
-    #[pe(min = -500.0, max = 500.0)]
+    #[pe(min = -5000.0, max = 5000.0)]
     pub mounts: Vec<V>,
     /// Local primary axis (thrust / chord / hover up) per part.
     #[pe(min = -1.0, max = 1.0)]
@@ -1575,8 +1575,8 @@ impl PartsComponent {
                 return Err(format!("vehicles.Parts.kind[{i}] must be in 1..=6"));
             }
             let mount = self.mounts.get(i).copied().unwrap_or([0.0; 3]);
-            if !mount.iter().all(|v| v.is_finite() && (-500.0..=500.0).contains(v)) {
-                return Err(format!("vehicles.Parts.mounts[{i}] out of [-500, 500]"));
+            if !mount.iter().all(|v| v.is_finite() && (-5000.0..=5000.0).contains(v)) {
+                return Err(format!("vehicles.Parts.mounts[{i}] out of [-5000, 5000]"));
             }
             let ax = self.axes.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
             if !ax.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v))

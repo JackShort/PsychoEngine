@@ -58,7 +58,8 @@ pub struct ClothState {
 }
 
 impl ClothState {
-    pub fn from_project(project: &Project, config: ClothConfig, seed: u32) -> Result<Self> {
+    pub fn from_project(project: &Project, mut config: ClothConfig, seed: u32) -> Result<Self> {
+        config.auto_grow_for_project(project);
         config.validate()?;
 
         let mut entity_poses = BTreeMap::new();
@@ -202,6 +203,7 @@ impl ClothState {
                 sheet.triangles,
                 sheet.rv,
                 sheet.rf,
+                d.display > 0,
             );
             let mut pkt = zero_deformation_packet(layout);
             let mut normal = vec![Vec3::ZERO; n];
@@ -220,6 +222,17 @@ impl ClothState {
             }
             let slot = self.indexed.sheet_bases.len();
             sheet.pack_packet(&c, &d, slot, layout, &mut pkt, &normal, sheet.origin);
+            if d.display > 0 {
+                let _ = crate::levels::presentation(
+                    sheet,
+                    None,
+                    &d,
+                    rec.quality_range.as_ref(),
+                    0,
+                    &mut pkt,
+                    &normal,
+                );
+            }
             let base = self.indexed.gpu_words.len() as u32;
             self.indexed.sheet_bases.push(base);
             self.indexed.gpu_words.extend_from_slice(&pkt);

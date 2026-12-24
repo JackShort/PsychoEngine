@@ -14,12 +14,12 @@ use world::{Issue, Project, Result, valid_id};
 
 pub const PLUGIN_ID: &str = "character-animation";
 
-pub const MAX_RIG_JOINTS: usize = 1024;
+pub const MAX_RIG_JOINTS: usize = 4096;
 pub const MAX_RIG_CHAINS: usize = 128;
 pub const MAX_RIG_DIGITS: usize = 128;
 pub const MAX_RIG_SPRINGS: usize = 256;
 pub const MAX_RIG_COLLIDERS: usize = 256;
-pub const MAX_LIBRARY_PAGES: usize = 8192;
+pub const MAX_LIBRARY_PAGES: usize = 65_536;
 pub const MAX_LIBRARY_POINTS: usize = 64;
 pub const MAX_MOTION_PAGE_VECS: usize = 8192;
 pub const MAX_SPEECH_PAGE_VECS: usize = 8192;
@@ -28,10 +28,10 @@ pub const MAX_UTTERANCE_PAGES: usize = 8192;
 pub const MAX_ATTENTION_SLOTS: usize = 512;
 pub const MAX_ATTENTION_CHANGES: usize = 128;
 pub const MAX_ATTENTION_KEEP: usize = 128;
-pub const MAX_ENSEMBLE_PARTICIPANTS: usize = 64;
+pub const MAX_ENSEMBLE_PARTICIPANTS: usize = 512;
 pub const MAX_ENSEMBLE_MARKERS: usize = 512;
 pub const MAX_PUPPET_BODIES: usize = 256;
-pub const MAX_BANK_SAMPLES: usize = 4096;
+pub const MAX_BANK_SAMPLES: usize = 65_536;
 
 pub const ALL_COMPONENT_NAMES: [&str; 25] = [
     "MotionBank",
@@ -160,7 +160,6 @@ impl AnimationConfig {
             }
         }
 
-        let mut attention_plans = 0usize;
         for entity in &project.scene.entities {
             macro_rules! check_comp {
                 ($short:literal, $ty:ty, $rule:literal) => {
@@ -200,9 +199,6 @@ impl AnimationConfig {
             check_comp!("Mover", MoverComponent, "animation.mover");
             check_comp!("MotionDetails", MotionDetailsComponent, "animation.motion_details");
             check_comp!("Warp", WarpComponent, "animation.warp");
-            if read_entity_component_raw(entity, "AttentionPlan").is_some() {
-                attention_plans += 1;
-            }
             check_comp!("AttentionPlan", AttentionPlanComponent, "animation.attention_plan");
             check_comp!("Attention", AttentionComponent, "animation.attention");
             check_comp!("AttentionStyle", AttentionStyleComponent, "animation.attention_style");
@@ -218,15 +214,6 @@ impl AnimationConfig {
             check_comp!("PoseInput", PoseInputComponent, "animation.pose_input");
             check_comp!("Attachments", AttachmentsComponent, "animation.attachments");
             check_comp!("Adaptation", AdaptationComponent, "animation.adaptation");
-        }
-        if attention_plans > 1 {
-            issues.push(Issue {
-                rule: "animation.attention_plan".into(),
-                path: "scene.entities".into(),
-                message: format!(
-                    "character-animation supports at most 1 AttentionPlan entity (found {attention_plans})"
-                ),
-            });
         }
         issues
     }

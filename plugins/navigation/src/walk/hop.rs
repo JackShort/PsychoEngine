@@ -12,7 +12,7 @@ const LIFT: f32 = 0.05;
 const LAUNCH: f32 = 2.;
 /// A course that falls this far behind its schedule is abandoned, metres.
 pub(super) const LAG: f32 = 0.75;
-pub(super) const MAX_HOPS: usize = 4096;
+pub(super) const MAX_HOPS: usize = 65_536;
 
 pub(super) trait TraversalExt {
     fn generates(&self) -> bool;
@@ -345,7 +345,9 @@ impl Layer {
                         // A slot released by a rebake is used before a new one.
                         let slot = match self.spare.pop_first() {
                             Some(slot) => slot as usize,
-                            None if self.hops.len() >= MAX_HOPS => {
+                            None if self.hops.len() >= MAX_HOPS
+                                || base.saturating_add(self.hops.len()) > usize::from(u16::MAX) =>
+                            {
                                 self.stats.truncated = true;
                                 return Ok(false);
                             }

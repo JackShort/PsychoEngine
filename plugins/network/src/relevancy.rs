@@ -144,8 +144,6 @@ pub(super) struct ViewerContext<'a> {
     pub status: &'a str,
 }
 
-/// Maximum worker threads spawned by [`project_seats_parallel`].
-pub(super) const PARALLEL_PROJECTION_MAX_THREADS: usize = 8;
 /// Minimum seat batch size before [`project_seats_parallel`] spawns worker threads.
 pub(super) const PARALLEL_PROJECTION_MIN_SEATS: usize = 8;
 
@@ -401,7 +399,7 @@ pub(super) fn project_seats_parallel(
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
-        .clamp(1, PARALLEL_PROJECTION_MAX_THREADS)
+        .max(1)
         .min(n);
 
     if workers <= 1 {

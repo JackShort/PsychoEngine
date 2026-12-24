@@ -103,7 +103,7 @@ fn liquid(b: u32, i: vec3u, u: vec3f, p: vec3f, time: f32) -> vec4f {
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(@builtin(global_invocation_id) i: vec3u) {
-    let b = (i.z / 64u) * 848u;
+    let b = flowBase(i.z / 64u);
     if (!enabled(b)) { return; }
     let u = (vec3f(i % 64u) + 0.5) / 64.0;
     let size = flow[b + 2u].xyz;

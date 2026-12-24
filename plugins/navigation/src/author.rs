@@ -252,7 +252,7 @@ pub fn live(game: &Arcade, stage: &Stage, tick: u32, query: &Value) -> Result<Va
 
 pub fn schema(op: &str, input: &mut Value) {
     let fields = &mut input["properties"];
-    let xyz = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-10000,"maximum":10000},
+    let xyz = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-100000,"maximum":100000},
         "description":"World-space foot position in metres [x,y,z]"});
     let profile = json!({"type":"string","description":"Agent profile declared in play.navigation.profiles, usually walk"});
     if fields.get("profile").is_some() {
@@ -305,7 +305,7 @@ pub fn schema(op: &str, input: &mut Value) {
                 fields["toLevel"]["description"] = json!(
                     "Level that to belongs to. The result is the part of the route inside the queried level, with handoff naming the level that takes over"
                 );
-                fields["exit"] = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-10000,"maximum":10000},
+                fields["exit"] = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-100000,"maximum":100000},
                     "description":"Foot position in the queried level where the route leaves it. Required where levels share no cell grid"});
             }
             input["oneOf"] = json!([{"required":["actor"]},{"required":["from"]}]);

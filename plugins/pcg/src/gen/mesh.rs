@@ -3,8 +3,8 @@
 use super::*;
 use world::{Shape, Transform};
 
-pub const MAX_VERTICES: usize = 240_000;
-pub const MAX_INDICES: usize = 720_000;
+pub const MAX_VERTICES: usize = 4_194_304;
+pub const MAX_INDICES: usize = 12_582_912;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +70,10 @@ impl Mesh {
             || !n.is_multiple_of(3)
             || self.indices.iter().any(|&i| i as usize >= vertices)
         {
-            return Err("Expected 3–240000 vertices and 1–240000 indexed triangles".into());
+            return Err(format!(
+                "Expected 3–{MAX_VERTICES} vertices and 1–{} indexed triangles",
+                MAX_INDICES / 3
+            ));
         }
         let bounds = Bounds::measure(&self.positions)?;
         if (!self.uv.is_empty() && self.uv.len() != vertices)

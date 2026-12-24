@@ -15,8 +15,8 @@ use world::{Issue, Project, Result};
 
 pub const CAP: usize = world::budgets::SAFE_MAX_COUNT;
 pub const U24: u32 = 16_777_215;
-pub const MAX_GRID_AXIS: u32 = 256;
-pub const MAX_GRID_CELLS: u32 = 1_048_576;
+pub const MAX_GRID_AXIS: u32 = 512;
+pub const MAX_GRID_CELLS: u32 = 16_777_216;
 /// Minimum/initial GPU `storm` storage buffer row count (`256 × vec4f` = 4 KiB).
 /// Grows dynamically whenever a scene has > 8 regions, clouds, surfaces, or strikes.
 pub const STORM_ROWS: usize = 256;

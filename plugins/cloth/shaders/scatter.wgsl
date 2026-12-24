@@ -22,6 +22,7 @@ fn cloth_unit(x: vec3f) -> vec3f {
 
 fn cloth_offsets_a(base: u32) -> vec4u { return bitcast<vec4u>(fabric[base + 8u]); }
 fn cloth_offsets_b(base: u32) -> vec4u { return bitcast<vec4u>(fabric[base + 9u]); }
+fn cloth_offsets_c(base: u32) -> vec4u { return bitcast<vec4u>(fabric[base + 10u]); }
 fn sheet_slot(base: u32) -> u32 { return cloth_offsets_b(base).w; }
 
 fn sim_corner(base: u32, j: u32) -> u32 {
@@ -47,12 +48,12 @@ fn display_count(base: u32, physical: u32) -> u32 {
     return select(physical, n, (word & 255u) == 2u && n > physical);
 }
 
-fn display_face(base: u32, code: u32, limits: vec4u) -> vec3u {
+fn display_face(base: u32, vertex: u32, code: u32, limits: vec4u) -> vec3u {
     let invalid = vec3u(0xffffffffu);
     if (display_count(base, limits.x) > limits.x) {
-        if (code < 256u || code >= 884992u) { return invalid; }
-        let id = code - 256u;
-        return vec3u(id % 96u, (id / 96u) % 96u, id / 9216u);
+        let disp = cloth_offsets_c(base);
+        if (disp.x == 0u || vertex >= disp.y) { return invalid; }
+        return bitcast<vec4u>(fabric[base + disp.x + vertex]).xyz;
     }
     if (code >= limits.y) { return invalid; }
     let offset = 3u * code;
@@ -144,7 +145,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     let limits = bitcast<vec4u>(fabric[base + 5u]);
     if (vertex >= limits.z || bitcast<u32>(fabric[base + 4u].x) != h0.z) { return; }
     let binding = render_binding(base, vertex);
-    let tri = display_face(base, u32(binding.x), limits);
+    let tri = display_face(base, vertex, u32(binding.x), limits);
     let a = tri.x;
     let b = tri.y;
     let c = tri.z;

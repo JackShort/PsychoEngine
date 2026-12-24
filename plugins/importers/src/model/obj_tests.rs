@@ -242,7 +242,7 @@ fn malformed_obj_is_rejected_with_the_line_and_never_panics() {
     assert!(convert("points.obj", b"v 0 0 0\np 1\n", &Value::Null).is_err());
     // Coordinates outside the shared geometry range fail after parsing.
     assert!(convert("far.obj", b"v 0 0 0\nv 1e30 0 0\nv 0 1 0\nf 1 2 3\n", &Value::Null).is_err());
-    let wide = format!("{base}f 1 2 3{}\n", " 1".repeat(5000));
+    let wide = format!("{base}f 1 2 3{}\n", " 1".repeat(65_540));
     assert!(format!("{:#}", convert("wide.obj", wide.as_bytes(), &Value::Null).err().unwrap()).contains("corners"));
     let long = format!("{base}# {}\nf 1 2 3\n", "x".repeat((1 << 20) + 1));
     assert!(format!("{:#}", convert("long.obj", long.as_bytes(), &Value::Null).err().unwrap()).contains("longer than"));
@@ -267,9 +267,9 @@ fn malformed_obj_is_rejected_with_the_line_and_never_panics() {
     )
     .unwrap();
     assert_eq!(package.report["materials"], json!(["a"]));
-    let many = format!("mtllib {}\n{base}f 1 2 3\n", (0..17).map(|i| format!("l{i}.mtl")).collect::<Vec<_>>().join(" "));
+    let many = format!("mtllib {}\n{base}f 1 2 3\n", (0..257).map(|i| format!("l{i}.mtl")).collect::<Vec<_>>().join(" "));
     let error = format!("{:#}", convert("many.obj", many.as_bytes(), &Value::Null).err().unwrap());
-    assert!(error.contains("more than 16 material libraries"), "{error}");
+    assert!(error.contains("more than 256 material libraries"), "{error}");
     // Unlinked maps, spectral colours and unknown statements degrade to warnings.
     let lenient = convert(
         "m.zip",
@@ -324,4 +324,23 @@ fn public_asset_import_converts_a_local_obj() {
     assert_eq!(r["report"]["file"], "crate.obj");
     assert_eq!(r["report"]["size"], json!([6., 2., 0.]));
     assert_eq!(r["asset"]["settings"]["sourceDigest"], world::digest(CRATE.as_bytes()));
+}
+
+#[test]
+fn obj_accepts_more_than_16_material_libraries_and_large_material_tables() {
+    let mut obj = String::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..24 {
+        let name = format!("lib_{i}.mtl");
+        obj.push_str(&format!("mtllib {name}\n"));
+        files.push((name, format!("newmtl mat_{i}\nKd 0.5 0.6 0.7\n").into_bytes()));
+    }
+    obj.push_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl mat_23\nf 1 2 3\n");
+    let mut members: Vec<(&str, &[u8])> = vec![("scene.obj", obj.as_bytes())];
+    for (name, bytes) in &files {
+        members.push((name.as_str(), bytes.as_slice()));
+    }
+    let zip = archive(&members);
+    let pkg = convert("scene.zip", &zip, &json!({})).unwrap();
+    assert_eq!(pkg.report["inputTriangles"], 1);
 }

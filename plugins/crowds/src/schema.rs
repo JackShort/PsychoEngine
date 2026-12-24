@@ -9,10 +9,11 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use world::{Issue, Project, Result};
 
-// Default capacities matching legacy runtime contracts while allowing unconstrained native budgets.
-pub const DEFAULT_MAX_MEMBERS: usize = 256;
+// Default capacities suitable for realistic scenes while allowing unconstrained native budgets
+// and honoring explicit smaller budgets set in config/tests.
+pub const DEFAULT_MAX_MEMBERS: usize = 4096;
 pub const MAX_CONFIGURABLE_MEMBERS: usize = world::budgets::SAFE_MAX_COUNT;
-pub const DEFAULT_MAX_GROUPS: usize = 16;
+pub const DEFAULT_MAX_GROUPS: usize = 256;
 pub const MAX_CONFIGURABLE_GROUPS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_POINTS: usize = 32;
 pub const MAX_CONFIGURABLE_POINTS: usize = world::budgets::SAFE_MAX_COUNT;
@@ -22,13 +23,13 @@ pub const DEFAULT_MAX_NODES: usize = 256;
 pub const MAX_CONFIGURABLE_NODES: usize = world::budgets::SAFE_MAX_COUNT;
 pub const DEFAULT_MAX_EDGES: usize = 2048;
 pub const MAX_CONFIGURABLE_EDGES: usize = world::budgets::SAFE_MAX_COUNT;
-pub const DEFAULT_MAX_LOGICAL: usize = 5000;
+pub const DEFAULT_MAX_LOGICAL: usize = 65_536;
 pub const MAX_CONFIGURABLE_LOGICAL: usize = world::budgets::SAFE_MAX_COUNT;
-pub const DEFAULT_MAX_AMBIENT: usize = 10_000;
+pub const DEFAULT_MAX_AMBIENT: usize = 131_072;
 pub const MAX_CONFIGURABLE_AMBIENT: usize = world::budgets::SAFE_MAX_COUNT;
-pub const DEFAULT_MAX_STREAMS: usize = 8;
+pub const DEFAULT_MAX_STREAMS: usize = 128;
 pub const MAX_CONFIGURABLE_STREAMS: usize = world::budgets::SAFE_MAX_COUNT;
-pub const DEFAULT_MAX_OBSTACLES: usize = 32;
+pub const DEFAULT_MAX_OBSTACLES: usize = 1024;
 pub const MAX_CONFIGURABLE_OBSTACLES: usize = world::budgets::SAFE_MAX_COUNT;
 pub const EVENT_RING_SIZE: usize = 1024;
 

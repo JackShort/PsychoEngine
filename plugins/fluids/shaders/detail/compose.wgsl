@@ -5,7 +5,8 @@ fn gasDetail(r: u32, uv: vec2f, stop: f32, window: vec4f, px: vec2f) -> Detailed
     if (any(uv < window.xy) || any(uv > window.zw)) { return Detailed(vec4f(0.0), 60000.0, 60000.0); }
     let size = vec2f(raySize());
     let tex = clamp((uv - window.xy) / (window.zw - window.xy) * size - 0.5, vec2f(0.0), size - 1.0);
-    let base = vec2i(floor(tex)) + vec2i(0, i32(288u * r));
+    let tile = vec2i(detailTileOrigin(r, textureDimensions(ranges)));
+    let base = vec2i(floor(tex)) + tile;
     let fr = fract(tex);
     var color = vec4f(0.0);
     var sun = vec4f(0.0);
@@ -13,7 +14,7 @@ fn gasDetail(r: u32, uv: vec2f, stop: f32, window: vec4f, px: vec2f) -> Detailed
     var front = 60000.0;
     for (var i = 0u; i < 4u; i++) {
         let o = vec2i(i32(i & 1u), i32(i >> 1u));
-        let xy = min(base + o, vec2i(i32(size.x) - 1, i32(288u * r) + i32(size.y) - 1));
+        let xy = min(base + o, tile + vec2i(i32(size.x) - 1, i32(size.y) - 1));
         let k = select(1.0 - fr, fr, o > vec2i(0));
         let m = textureLoad(ranges, xy, 0);
         let miss = (m.y - stop) / max(0.05, 0.05 * stop);

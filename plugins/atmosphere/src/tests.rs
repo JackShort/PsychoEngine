@@ -963,17 +963,23 @@ mod author_tests {
 
         // Field & curve constraint rejections
         let mtn = preset_deck("mountain").unwrap();
-        // Lifted grid resolution cap: [8, 8, 8] (512 cells) is now accepted.
+        // Lifted grid resolution cap: [8, 8, 8] (512 cells) and [512, 1, 1] are accepted.
         let large_grid = cook_handle(
             "edit",
             &json!({"source": mtn, "patch": {"configure": {"resolution": [8, 8, 8]}}}),
         )
         .unwrap();
         assert_eq!(large_grid["report"]["gridCells"], 512);
+        let wide_grid = cook_handle(
+            "edit",
+            &json!({"source": mtn, "patch": {"configure": {"resolution": [512, 1, 1]}}}),
+        )
+        .unwrap();
+        assert_eq!(wide_grid["report"]["gridCells"], 512);
 
         for patch in [
             json!({"configure": {"windAxis": [0, 0, 0], "lanes": 255}}),
-            json!({"configure": {"resolution": [257, 1, 1]}}),
+            json!({"configure": {"resolution": [513, 1, 1]}}),
             json!({"configure": {"span": [9, 0.1, 20], "fade": 2}}),
             json!({"open": {"id": 3}}),
             json!({"region": {"fade": 700}}),

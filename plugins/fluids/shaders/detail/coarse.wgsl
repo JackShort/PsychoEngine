@@ -1,7 +1,7 @@
 // The committed solver's state at a normalized point of its region.
 struct Coarse { v: vec3f, d: f32, heat: f32, bed: f32, solid: f32 }
 fn coarseAt(r: u32, u: vec3f) -> Coarse {
-    let b = 848u * r;
+    let b = detailFlowBase(r);
     let count = vec3u(flow[b + 3u].xyz);
     let p = clamp(u * vec3f(count) - 0.5, vec3f(0.0), vec3f(count) - 1.0);
     let g = vec3u(p);

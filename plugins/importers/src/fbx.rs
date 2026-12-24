@@ -3,17 +3,17 @@
  use serde_json::{json,Value};
  use glam::{Mat4,Vec3,vec3};
  use ufbx as f;
- fn limits()->f::AllocatorOpts{f::AllocatorOpts{memory_limit:384*1024*1024,allocation_limit:3_000_000,..Default::default()}}
+ fn limits()->f::AllocatorOpts{f::AllocatorOpts{memory_limit:2usize.saturating_mul(1024*1024*1024),allocation_limit:16_000_000,..Default::default()}}
  pub fn load(bytes:&[u8])->Result<f::SceneRoot>{
     let opts=f::LoadOpts{
         target_axes:f::axes_right_handed_y_up(),target_unit_meters:1.,ignore_embedded:true,load_external_files:false,
         ignore_missing_external_files:true,generate_missing_normals:true,normalize_normals:true,clean_skin_weights:true,
-        node_depth_limit:96,temp_allocator:limits(),result_allocator:limits(),file_format:f::FileFormat::Fbx,
+        node_depth_limit:512,temp_allocator:limits(),result_allocator:limits(),file_format:f::FileFormat::Fbx,
         ..Default::default()
     };
     let scene=f::load_memory(bytes,opts).map_err(|e|anyhow::anyhow!("FBX load failed {e:?}"))?;
-    ensure!(scene.nodes.len()<=8192&&scene.meshes.len()<=2048&&scene.skin_clusters.len()<=2048,"FBX scene hierarchy too large");
-    ensure!(scene.meshes.iter().map(|m|m.num_triangles).sum::<usize>()<=3_000_000,"FBX triangle limit exceeded");
+    ensure!(scene.nodes.len()<=65_536&&scene.meshes.len()<=65_536&&scene.skin_clusters.len()<=65_536,"FBX scene hierarchy too large");
+    ensure!(scene.meshes.iter().map(|m|m.num_triangles).sum::<usize>()<=100_000_000,"FBX triangle limit exceeded");
     Ok(scene)
  }
  fn vec(p:f::Vec3)->Vec3{vec3(p.x as f32,p.y as f32,p.z as f32)}
@@ -53,6 +53,9 @@ use anyhow::Context;
 fn mesh(source:&f::Mesh,xf:Mat4,slot:u8,omit:&[[u32;2]])->Result<Mesh>{
     ensure!(source.max_face_triangles<=65536,"FBX face triangulation exceeds safety bound");
     ensure!(source.vertex_uv.exists&&source.vertex_normal.exists&&xf.determinant().abs()>1e-14,"expected nondegenerate geometry with normals and UV0");
+    // Legacy prototype vertices pack the fixed surface slot into Vertex::finish[2] (u8)
+    // in the shader ABI range 32..64 (`32 + slot`); modern FBX imports via `model/fbx_scene.rs`
+    // support all `art::material::MAX_LAYERS` slots.
     ensure!(slot<32,"invalid material slot");
     let normal=xf.inverse().transpose();
     let mut m=Mesh::default();

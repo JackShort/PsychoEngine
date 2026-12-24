@@ -26,7 +26,7 @@ impl<'a> ArchiveModel<'a>{
         crate::model::pipeline::check_gltf(bytes)?;
         let raw=Gltf::from_slice(bytes)?;
         let doc=raw.document;
-        ensure!(doc.nodes().len()<8192&&doc.meshes().len()<4096&&doc.accessors().len()<65536,"model metadata exceeds the cooker limits");
+        ensure!(doc.nodes().len()<=65_536&&doc.meshes().len()<=65_536&&doc.accessors().len()<=262_144,"model metadata exceeds the cooker limits");
         let mut buffers=vec![];
         for b in doc.buffers(){
             let bytes=match b.source(){
@@ -49,7 +49,7 @@ impl<'a> ArchiveModel<'a>{
         }
         for a in doc.accessors(){
             let v=a.view().context("missing glTF view")?;let stride=v.stride().unwrap_or(a.size());
-            ensure!(a.sparse().is_none()&&(a.size()..=252).contains(&stride)&&(1..=4_500_000).contains(&a.count())&&a.offset().checked_add((a.count()-1)*stride+a.size()).is_some_and(|t|t<=v.length()),"invalid accessor");
+            ensure!(a.sparse().is_none()&&(a.size()..=252).contains(&stride)&&(1..=50_331_648).contains(&a.count())&&(a.count()-1).checked_mul(stride).and_then(|n|n.checked_add(a.size())).and_then(|n|a.offset().checked_add(n)).is_some_and(|t|t<=v.length()),"invalid accessor");
         }
         Ok(Self{doc,buffers})
     }
@@ -81,7 +81,7 @@ impl<'a> ArchiveModel<'a>{
                 for point in &mut uv{*point=offset+rotate*(*point*scale)}
             }
             let (origin,tiles)=texture_domain(uv.iter().copied())?;
-            let n=positions.len();ensure!(n==normals.len()&&n==uv.len()&&out.verts.len()+n<=600_000,"inconsistent or oversized model attributes");
+            let n=positions.len();ensure!(n==normals.len()&&n==uv.len()&&out.verts.len()+n<=16_777_216,"inconsistent or oversized model attributes");
             let first=out.verts.len()as u32;
             for ((pos,norm),tex) in positions.zip(normals).zip(uv){
                 let pos=Vec3::from_array(pos);let norm=Vec3::from_array(norm);let tex=(tex-origin)/tiles as f32;
@@ -89,7 +89,7 @@ impl<'a> ArchiveModel<'a>{
                 out.bone(tiles).vert(pos,norm,mat(0xffffff,32+slot),tex);
             }
             let idx=r.read_indices().context("indexed model required")?.into_u32();
-            ensure!(idx.len()%3==0&&out.indices.len()+idx.len()<3_000_000,"invalid index count");
+            ensure!(idx.len()%3==0&&out.indices.len()+idx.len()<=50_331_648,"invalid index count");
             for i in idx{ensure!((i as usize)<n,"index outside the primitive");out.indices.push(i+first)}
         }
         ensure!(!out.indices.is_empty(),"no matching mesh part");
@@ -100,7 +100,7 @@ fn transform(spec:&Value)->Result<Mat4>{
     let triple=|key:&str,default:[f32;3]|->Result<Vec3>{
         let v=if let Some(v)=spec.get(key){serde_json::from_value(v.clone())?}else{default};
         let v=Vec3::from_array(v);
-        ensure!(v.is_finite()&&v.abs().max_element()<=512.,"prototype transform out of range");
+        ensure!(v.is_finite()&&v.abs().max_element()<=100_000.,"prototype transform out of range");
         Ok(v)
     };
     let m=art::trs(triple("position",[0.;3])?,triple("rotation",[0.;3])?,triple("scale",[1.;3])?);
@@ -169,7 +169,7 @@ fn make(files:&BTreeMap<String,Vec<u8>>,settings:&Value)->Result<[Mesh;2]>{
     let fbx=if file.to_lowercase().ends_with(".fbx"){Some(fbx::load(data)?)}else{None};
     let gltf=if fbx.is_none(){Some(ArchiveModel::open(files,file)?)}else{None};
     let parts=settings["parts"].as_array().context("expected parts")?;
-    ensure!((1..=64).contains(&parts.len()),"expected one to 64 model parts");
+    ensure!((1..=4096).contains(&parts.len()),"expected one to 4096 model parts");
     let mut meshes=[Mesh::default(),Mesh::default()];
     for part in parts{
         let slot=part.int("slot",255)?;ensure!(slot<32,"material slot 0 to 31 required");
@@ -186,7 +186,7 @@ fn make(files:&BTreeMap<String,Vec<u8>>,settings:&Value)->Result<[Mesh;2]>{
                 ensure!((0.1..=16.).contains(&stretch),"invalid foliage expansion");
                 foliage(&src,count,stretch)?
             }else{simplify(&src,count)?};
-            ensure!(m.verts.len()+out.verts.len()<260_000&&out.indices.len()+m.indices.len()<900_000,"prototype geometry budget exceeded");
+            ensure!(m.verts.len()+out.verts.len()<=16_777_216&&out.indices.len()+m.indices.len()<=50_331_648,"prototype geometry budget exceeded");
             out.join(&m)
         }
     }
@@ -217,7 +217,7 @@ pub fn decode(bytes:&[u8],settings:&Value)->Result<[Mesh;2]>{
         let last=*idx.iter().max().context("empty model")?;
         m.verts.extend_from_slice(&g.mesh.verts[first as usize..=last as usize]);
         m.indices.extend(idx.iter().map(|v|v-first));
-        ensure!(m.verts.iter().all(|v|(32..64).contains(&v.finish[2])&&v.pos.iter().all(|x|x.is_finite()&&x.abs()<512.)),"invalid model geometry");
+        ensure!(m.verts.iter().all(|v|(32..64).contains(&v.finish[2])&&v.pos.iter().all(|x|x.is_finite())),"invalid model geometry");
     }
     Ok(mesh)
 }
@@ -229,5 +229,10 @@ pub fn decode(bytes:&[u8],settings:&Value)->Result<[Mesh;2]>{
         let files=BTreeMap::from([("a.gltf".to_string(),doc.to_vec())]);
         let found=format!("{:#}",make(&files,&json!({"file":"a.gltf"})).err().unwrap());
         assert!(found.contains("names POSITION accessor 2, which is missing"),"{found}");
+    }
+    #[test]fn prototype_transform_accepts_large_world_offsets(){
+        let m=transform(&json!({"position":[25_000.,0.,-50_000.],"scale":[100.,100.,100.]})).unwrap();
+        assert_eq!(m.w_axis.truncate().to_array(),[25_000.,0.,-50_000.]);
+        assert!(transform(&json!({"position":[100_001.,0.,0.]})).is_err());
     }
 }

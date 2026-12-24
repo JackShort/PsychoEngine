@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use art::{Mesh,IMPORTED,mat};
 use gltf::{Gltf,Node,Primitive,accessor::{DataType,Dimensions}};
 
-const VERTEX_LIMIT:usize=240_000;
-const INDEX_LIMIT:usize=720_000;
+const VERTEX_LIMIT:usize=16_777_216;
+const INDEX_LIMIT:usize=50_331_648;
 pub fn color(c:Vec3)->u32{
     let c=c.clamp(Vec3::ZERO,Vec3::ONE).map(f32::sqrt)*255.;
     ((c.x.round()as u32)<<16)|((c.y.round()as u32)<<8)|(c.z.round()as u32)
@@ -27,7 +27,7 @@ struct Context3d{
 }
 fn unpack(model:Gltf)->Result<(gltf::Document,Context3d)>{
     let mut buffers=vec![];let mut bin=model.blob;let doc=model.document;
-    ensure!(doc.nodes().len()<=4096&&doc.meshes().len()<=4096&&doc.images().len()<=64&&doc.accessors().len()<=32768,"model exceeds import limits");
+    ensure!(doc.nodes().len()<=65_536&&doc.meshes().len()<=65_536&&doc.images().len()<=4096&&doc.accessors().len()<=262_144,"model exceeds import limits");
     ensure!(doc.animations().next().is_none()&&doc.skins().next().is_none(),"a static prop cannot carry animation or a skeleton. Bake its pose first");
     for b in doc.buffers(){
         let raw=match b.source(){
@@ -46,9 +46,9 @@ fn unpack(model:Gltf)->Result<(gltf::Document,Context3d)>{
         let view=acc.view().context("missing data view")?;
         let stride=view.stride().unwrap_or(acc.size());
         ensure!((acc.size()..=252).contains(&stride)&&(1..=INDEX_LIMIT).contains(&acc.count()),"invalid vertex stride or count");
-        ensure!(acc.offset().checked_add((acc.count()-1)*stride+acc.size()).is_some_and(|end|end<=view.length()),"accessor exceeds its view");
+        ensure!((acc.count()-1).checked_mul(stride).and_then(|n|n.checked_add(acc.size())).and_then(|n|acc.offset().checked_add(n)).is_some_and(|end|end<=view.length()),"accessor exceeds its view");
     }
-    let mut maps=vec![];let mut pixels=0;
+    let mut maps=vec![];let mut pixels:u64=0;
     for img in doc.images(){
         let decoded=match img.source(){
             gltf::image::Source::View{view,mime_type}=>{
@@ -57,14 +57,14 @@ fn unpack(model:Gltf)->Result<(gltf::Document,Context3d)>{
             }
             gltf::image::Source::Uri{uri,..}=>Image::decode(&data(uri)?)?,
         };
-        pixels+=decoded.pixels.len();ensure!(pixels<=16_777_216,"sum of texture pixels exceeds import budget");
+        pixels=pixels.saturating_add(decoded.pixels.len()as u64);ensure!(pixels<=1_073_741_824,"sum of texture pixels exceeds import budget");
         maps.push(decoded);
     }
     Ok((doc,Context3d{buffers,maps,mesh:Mesh::default(),seen:BTreeSet::new()}))
 }
 impl Context3d{
     fn node(&mut self,n:Node,parent:Mat4,depth:usize)->Result<()>{
-        ensure!(depth<32&&self.seen.insert(n.index()),"duplicate, cyclic or too-deep glTF node");
+        ensure!(depth<256&&self.seen.insert(n.index()),"duplicate, cyclic or too-deep glTF node");
         let world=parent*Mat4::from_cols_array_2d(&n.transform().matrix());
         ensure!(world.is_finite()&&world.determinant().is_finite()&&world.determinant().abs()>1e-12,"noninvertible node transform");
         if let Some(mesh)=n.mesh(){
@@ -142,8 +142,53 @@ pub fn parse(bytes:&[u8],settings:&Value)->Result<Mesh>{
     };
     for n in scene.nodes(){ctx.node(n,root,0)?}
     let mesh=ctx.mesh;
-    ensure!(!mesh.indices.is_empty()&&mesh.verts.iter().flat_map(|v|v.pos).all(|v|v.abs()<1000.),"empty or out of range mesh");
+    ensure!(!mesh.indices.is_empty()&&mesh.verts.iter().flat_map(|v|v.pos).all(|v|v.is_finite()&&v.abs()<=100_000.),"empty or out of range mesh");
     Ok(mesh)
 }
 pub(crate) mod clusters;
 pub mod pipeline;
+
+#[cfg(test)]
+mod legacy_cap_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_gltf_accepts_deep_node_hierarchies_above_32() {
+        // 48-deep node chain ending in a single triangle (previously refused at depth >= 32).
+        let positions: [[f32; 3]; 3] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let raw = bytemuck::cast_slice(&positions);
+        let uri = format!("data:application/octet-stream;base64,{}", STANDARD.encode(raw));
+        let depth = 48usize;
+        let nodes: Vec<Value> = (0..depth)
+            .map(|i| {
+                if i + 1 < depth {
+                    json!({"children": [i + 1]})
+                } else {
+                    json!({"mesh": 0})
+                }
+            })
+            .collect();
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": nodes,
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [1, 1, 0]
+            }],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": raw.len()}],
+            "buffers": [{"uri": uri, "byteLength": raw.len()}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let mesh = parse(&bytes, &json!({})).expect("48-deep hierarchy should parse");
+        assert_eq!(mesh.verts.len(), 3);
+        assert_eq!(mesh.indices.len(), 3);
+    }
+}

@@ -81,11 +81,12 @@ pub fn validate(rec: &EntityClothRecords, d: &mut Data) -> Result<()> {
     Ok(())
 }
 
-fn project(old: &Sheet, ids: u32, [b, c, h]: [f32; 3]) -> Result<(Vec3, Vec3, Option<usize>)> {
-    if ids >> 24 != 0 {
-        return Err("cloth QualityRange projection packed indices overflow".into());
-    }
-    let [i, k, l] = [ids & 255, (ids >> 8) & 255, (ids >> 16) & 255].map(|x| x as usize);
+fn project_triple(
+    old: &Sheet,
+    triple: [u32; 3],
+    [b, c, h]: [f32; 3],
+) -> Result<(Vec3, Vec3, Option<usize>)> {
+    let [i, k, l] = triple.map(|x| x as usize);
     let a = 1.0 - b - c;
     if i.max(k).max(l) >= old.n as usize
         || a.abs() > 2.0
@@ -145,13 +146,22 @@ pub fn restore(
     {
         return Err("cloth QualityRange incompatible tier transfer".into());
     }
-    let indices = if reducing { &qr.outward } else { &qr.inward };
+    let map_len = if reducing {
+        qr.outward_len()
+    } else {
+        qr.inward_len()
+    };
     let weights = if reducing { &qr.to_lower } else { &qr.to_upper };
-    if indices.len() < p.n as usize || weights.len() < p.n as usize {
+    if map_len < p.n as usize || weights.len() < p.n as usize {
         return Err("cloth QualityRange transfer map shorter than target vertex count".into());
     }
     for j in 0..p.n as usize {
-        let (x, v, source) = project(old, indices[j], weights[j])?;
+        let triple = if reducing {
+            qr.outward_triple(j)?
+        } else {
+            qr.inward_triple(j)?
+        };
+        let (x, v, source) = project_triple(old, triple, weights[j])?;
         p.x[j] = x;
         p.v[j] = v;
         if let Some(i) = source {
@@ -180,8 +190,15 @@ pub fn restore(
         if seam.id != prev.id || seam.segment != prev.segment || seam.duration != prev.duration {
             return Err("cloth QualityRange stitch mismatch across tiers".into());
         }
-        let exact = |dest: u32, src: u32| indices[dest as usize] == src * 0x010101;
-        if !exact(seam.a, prev.a) || !exact(seam.b, prev.b) {
+        let exact = |dest: u32, src: u32| -> Result<bool> {
+            let triple = if reducing {
+                qr.outward_triple(dest as usize)?
+            } else {
+                qr.inward_triple(dest as usize)?
+            };
+            Ok(triple == [src, src, src])
+        };
+        if !exact(seam.a, prev.a)? || !exact(seam.b, prev.b)? {
             return Err("cloth QualityRange stitch vertex mapping mismatch".into());
         }
         p.weld[i] = crate::indexed::Stitch {
@@ -288,9 +305,13 @@ fn measure(
     row: &mut [[u32; 4]; 3],
 ) -> Result<()> {
     let reducing = d.level == 2;
-    let indices = if reducing { &qr.inward } else { &qr.outward };
+    let map_len = if reducing {
+        qr.inward_len()
+    } else {
+        qr.outward_len()
+    };
     let weights = if reducing { &qr.to_upper } else { &qr.to_lower };
-    if indices.len() < old.n as usize || weights.len() < old.n as usize {
+    if map_len < old.n as usize || weights.len() < old.n as usize {
         return Err("cloth QualityRange inverse map too short".into());
     }
     let mut sum = [0.0f32; 2];
@@ -298,7 +319,12 @@ fn measure(
     let mut worst = [0u32; 2];
     let mut kept = 0u32;
     for i in 0..old.n as usize {
-        let (x, v, direct) = project(p, indices[i], weights[i])?;
+        let triple = if reducing {
+            qr.inward_triple(i)?
+        } else {
+            qr.outward_triple(i)?
+        };
+        let (x, v, direct) = project_triple(p, triple, weights[i])?;
         let error = [(x - old.x[i]).length_squared(), (v - old.v[i]).length_squared()];
         if direct.is_some() {
             if error != [0.0, 0.0] {
@@ -325,18 +351,47 @@ fn measure(
     Ok(())
 }
 
-#[inline(always)]
-pub fn valid_triangle(d: &Data, tri: f32) -> bool {
-    if d.display == 0 {
-        return tri >= 0.0 && tri < d.surface.triangles as f32;
+/// Resolve the 3 display-mesh vertex indices `[a, b, c]` for a render vertex when
+/// `d.display > 0` (reconstructed QualityRange LOD tier 2).
+///
+/// Prefers explicit 32-bit `d.render.display_faces` indexed by `tri as u32` (arbitrary
+/// display vertex counts up to `SAFE_MAX_COUNT` with zero precision loss), while
+/// preserving backwards-compatible decoding of legacy base-96 `256 + a + 96*b + 9216*c`
+/// codes for existing `<= 96`-vertex scenes when `display_faces` is empty.
+#[inline]
+pub fn resolve_display_triangle(d: &Data, tri: f32) -> Option<[u32; 3]> {
+    if d.display == 0 || !tri.is_finite() || tri < 0.0 {
+        return None;
     }
     let raw = tri as u32;
+    if (raw as f32) != tri {
+        return None;
+    }
+    if !d.render.display_faces.is_empty() {
+        let [a, b, c] = *d.render.display_faces.get(raw as usize)?;
+        if a.max(b).max(c) < d.display && a != b && b != c && c != a {
+            return Some([a, b, c]);
+        }
+        return None;
+    }
     if !(256..256 + 96 * 96 * 96).contains(&raw) {
-        return false;
+        return None;
     }
     let word = raw - 256;
     let (a, b, c) = (word % 96, (word / 96) % 96, word / (96 * 96));
-    a.max(b).max(c) < d.display && a != b && b != c && c != a
+    if a.max(b).max(c) < d.display && a != b && b != c && c != a {
+        Some([a, b, c])
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn valid_triangle(d: &Data, tri: f32) -> bool {
+    if d.display == 0 {
+        return tri.is_finite() && tri >= 0.0 && tri < d.surface.triangles as f32;
+    }
+    resolve_display_triangle(d, tri).is_some()
 }
 
 fn old_point(out: &DeformationPacket, off_before: usize, i: usize) -> Vec3 {
@@ -364,8 +419,8 @@ pub fn presentation(
         return Err("cloth QualityRange invalid reconstruct display count".into());
     }
     let qr = qr.ok_or("cloth QualityRange missing for presentation reconstruct")?;
-    if qr.inward.len() < d.display as usize
-        || qr.outward.len() < p.n as usize
+    if qr.inward_len() < d.display as usize
+        || qr.outward_len() < p.n as usize
         || qr.to_upper.len() < d.display as usize
     {
         return Err("cloth QualityRange reconstruct tables too short".into());
@@ -389,10 +444,10 @@ pub fn presentation(
     let reset = f32::from_bits(out[7][3]) < 0.0;
     let mut next = p.n as usize;
     for k in 0..d.display as usize {
-        let packed = qr.inward[k];
-        let (now, _, source) = project(p, packed, qr.to_upper[k])?;
+        let triple = qr.inward_triple(k)?;
+        let (now, _, source) = project_triple(p, triple, qr.to_upper[k])?;
         if let Some(low) = source {
-            if qr.outward[low] != (k as u32) * 0x010101 {
+            if qr.outward_triple(low)? != [k as u32; 3] {
                 return Err("cloth QualityRange outward mapping mismatch".into());
             }
             continue;
@@ -400,8 +455,7 @@ pub fn presentation(
         if next >= d.display as usize {
             return Err("cloth QualityRange reconstructed vertex overflow".into());
         }
-        let [i, j, l] =
-            [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255].map(|v| v as usize);
+        let [i, j, l] = triple.map(|v| v as usize);
         let [b, c, h] = qr.to_upper[k];
         let a = 1.0 - b - c;
         let prior = if reset {

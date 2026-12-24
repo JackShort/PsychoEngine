@@ -10,8 +10,8 @@ use crate::trail::DipoleSet;
 use crate::waves::Sample;
 use world::{BodyKind, Shape};
 
-pub const VERTICES: usize = 64;
-pub const TRIANGLES: usize = 124;
+pub const VERTICES: usize = 256;
+pub const TRIANGLES: usize = 508;
 const SECTIONS: usize = 4;
 const BINS: usize = SECTIONS * 2;
 

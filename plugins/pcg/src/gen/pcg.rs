@@ -17,14 +17,14 @@ use world::{
     valid_id,
 };
 
-pub const MAX_PCG_NODES: usize = 64;
-pub const MAX_PCG_POINTS: usize = 4096;
-pub const MAX_PCG_SPAWNS: usize = 1024;
+pub const MAX_PCG_NODES: usize = 4096;
+pub const MAX_PCG_POINTS: usize = 1_048_576;
+pub const MAX_PCG_SPAWNS: usize = 262_144;
 
 fn default_seed() -> u32 {
     42
 }
-fn default_attempts() -> u8 {
+fn default_attempts() -> u16 {
     8
 }
 fn default_true() -> bool {
@@ -81,7 +81,7 @@ pub enum PcgNode {
         #[serde(default)]
         spacing: Option<f32>,
         #[serde(default = "default_attempts")]
-        attempts: u8,
+        attempts: u16,
         #[serde(default = "default_true")]
         conform_terrain: bool,
         #[serde(default)]
@@ -479,7 +479,7 @@ impl PcgGraph {
                             }
                             let nx = (((x1 - x0) / step).floor() as usize + 1).min(MAX_PCG_POINTS);
                             let nz = (((z1 - z0) / step).floor() as usize + 1).min(MAX_PCG_POINTS);
-                            if nx.saturating_mul(nz) > MAX_PCG_POINTS * 4 {
+                            if nx.saturating_mul(nz) > MAX_PCG_POINTS.saturating_mul(4) {
                                 return Err(format!("PCG sample {id}: grid exceeds point budget"));
                             }
                             let cap = count.unwrap_or(MAX_PCG_POINTS).min(MAX_PCG_POINTS);
@@ -555,8 +555,8 @@ impl PcgGraph {
                         } else {
                             // Random seeded scatter (with optional Poisson spacing & region masks)
                             let n = count.unwrap_or(32);
-                            if !(1..=MAX_PCG_POINTS).contains(&n) || !(1..=32).contains(attempts) {
-                                return Err(format!("PCG sample {id}: count must be 1–{MAX_PCG_POINTS} and attempts 1–32"));
+                            if !(1..=MAX_PCG_POINTS).contains(&n) || !(1..=256).contains(attempts) {
+                                return Err(format!("PCG sample {id}: count must be 1–{MAX_PCG_POINTS} and attempts 1–256"));
                             }
                             let sp = f64::from(spacing.unwrap_or(0.));
                             if sp < 0. || sp > 1024. {
@@ -1387,5 +1387,64 @@ mod mesh_terrain_pcg_tests {
         .unwrap();
         assert_eq!(edit_res["info"]["instances"], 25 + 20 + 8);
         p.validate().expect("project validates after 3D PCG edit");
+    }
+
+    #[test]
+    fn pcg_graph_lifted_node_point_spawn_and_attempt_caps_preserve_default_512() {
+        let mut p = mesh_project();
+        p.scene.prefabs.insert(
+            "prop".into(),
+            world::Components {
+                visual: Some(serde_json::from_value(json!({"kind": "box"})).unwrap()),
+                ..Default::default()
+            },
+        );
+        // 68 nodes (> old 64 cap), attempts = 128 (> old 32 cap), count = 5000 (> old 4096 cap),
+        // and explicit maxInstances = 1500 (> old 1024 cap), plus a second sink omitting
+        // maxInstances to verify the default 512 cap stays intact.
+        let mut nodes = vec![json!({
+            "type": "sample",
+            "id": "src",
+            "mode": "random",
+            "bounds": [-8, -8, 8, 8],
+            "count": 5000,
+            "attempts": 128,
+            "conformTerrain": false
+        })];
+        let mut prev = "src".to_string();
+        for i in 0..65 {
+            let id = format!("pass_{i}");
+            nodes.push(json!({
+                "type": "transform",
+                "id": id,
+                "input": prev,
+                "snapTerrain": false
+            }));
+            prev = format!("pass_{i}");
+        }
+        nodes.push(json!({
+            "type": "spawnPrefab",
+            "id": "explicit_large",
+            "input": prev,
+            "prefab": "prop",
+            "maxInstances": 1500
+        }));
+        nodes.push(json!({
+            "type": "spawnPrefab",
+            "id": "default_cap",
+            "input": prev,
+            "prefab": "prop"
+        }));
+        assert!(nodes.len() > 64);
+        let graph: PcgGraph = serde_json::from_value(json!({
+            "seed": 11,
+            "nodes": nodes
+        }))
+        .unwrap();
+        let res = graph.evaluate(&p, None).unwrap();
+        assert_eq!(res.stats["src"].output, 5000);
+        assert_eq!(res.stats["explicit_large"].output, 1500);
+        assert_eq!(res.stats["default_cap"].output, 512);
+        assert_eq!(res.spawns.len(), 2012);
     }
 }

@@ -35,7 +35,7 @@ struct Statistics {
 }
 struct SimEmitter {
     slot_info: vec4u,     // x = first primary slot, y = capacity, z = seed, w = sprite kind (+ SCENE_LIT)
-    ribbon_info: vec4u,   // x = ribbon segments (0=billboard, 1=spark, 2..16=ribbon), y = first sprite offset, z = first trail slot, w = flags
+    ribbon_info: vec4u,   // x = ribbon segments (0=billboard, 1=spark, 2..256=ribbon), y = first sprite offset, z = first trail slot, w = flags
     origin_life: vec4f,   // xyz = world origin, w = lifetime
     air: vec4f,           // x = drag, y = wind multiplier, zw = reserved
     accel_rain: vec4f,    // xyz = acceleration, w = rain attenuation
@@ -846,41 +846,46 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     if ribbon_segs>=2u{
         // Connected multi-segment world-space ribbon trail over the last `ribbon_segs` ticks.
         // The history keeps one point per tick, on ticks that all particles share.
+        // Stream directly through `state_out` with zero fixed-size private array so any
+        // `ribbon_segs` up to the storage buffer budget works without register pressure.
         let t_base=em.ribbon_info.z+local_slot*(ribbon_segs+1u);
         let passed=sim_params.offsets.w;
         let since=sim_params.dt_time.w;
         // A particle that caught up with its age has no path to show yet.
         let from_p=select(start,pos,just_spawned&&span>frame_dt+.001);
-        var path:array<vec3f,17>;
-        for(var k=0u;k<=ribbon_segs;k=k+1u){
-            if k<passed||just_spawned{
-                path[k]=mix(pos,from_p,sat((since+f32(k))*TRAIL_STEP/max(span,1e-6)));
-            }else{
-                path[k]=state_in[t_base+k-passed].pos_age.xyz+carry;
-            }
-            state_out[t_base+k]=ParticleState(vec4f(path[k],eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
-        }
-        // The far end lies between the last two points, so that the length never jumps.
-        path[ribbon_segs-1u]=mix(path[ribbon_segs-1u],path[ribbon_segs],1.-since);
         var any_vis=false;
         var p_a=pos;
-        for(var k=0u;k<ribbon_segs;k=k+1u){
-            let p_b=path[k];
+        var prev_tail=pos;
+        for(var k=0u;k<=ribbon_segs;k=k+1u){
+            var pt:vec3f;
+            if k<passed||just_spawned{
+                pt=mix(pos,from_p,sat((since+f32(k))*TRAIL_STEP/max(span,1e-6)));
+            }else{
+                pt=state_in[t_base+k-passed].pos_age.xyz+carry;
+            }
+            state_out[t_base+k]=ParticleState(vec4f(pt,eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
+            if k+1u==ribbon_segs{
+                prev_tail=pt;
+                continue;
+            }
+            // The far end lies between the last two points, so that the length never jumps.
+            let seg_k=select(k,ribbon_segs-1u,k==ribbon_segs);
+            let p_b=select(pt,mix(prev_tail,pt,1.-since),k==ribbon_segs);
             let half_d=(p_b-p_a)*.5;
             let mid=(p_a+p_b)*.5;
             p_a=p_b;
-            let taper=1.-max(0.,f32(k)+since-1.)/f32(ribbon_segs);
+            let taper=1.-max(0.,f32(seg_k)+since-1.)/f32(ribbon_segs);
             let seg_w=eff_width*max(.15,taper);
             let seg_a=opacity*taper;
             if length(half_d)>1e-4&&sprite_visible(mid,max(seg_w,length(half_d)),1.,seg_a){
-                sprites[sprite_base+k]=Simulated(
+                sprites[sprite_base+seg_k]=Simulated(
                     vec4f(mid,seg_w),
                     vec4f(st.color_alpha.rgb,seg_a),
                     vec4f(6.+lit,half_d.x,half_d.y,half_d.z),
                 );
                 any_vis=true;
             }else{
-                sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
+                sprites[sprite_base+seg_k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
             }
         }
         if any_vis{atomicAdd(&stats.inView,1u);}

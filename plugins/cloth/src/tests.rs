@@ -2121,5 +2121,184 @@ mod author_tests {
             .unwrap()
             .unwrap();
         assert!(!ClothPlugin.is_active(&proj));
+
+        // Lifted cook_load wind cap (48 -> 340 m/s): 120 m/s succeeds, 350 m/s fails.
+        let (high_wind, _) = run(
+            "load",
+            json!({"source": {"schema": 1, "preset": "sheet"}, "wind": [0, 0, 120]}),
+        );
+        assert!(high_wind["load"]["forceN"][2].as_f64().unwrap() > 1000.0);
+        assert!(
+            cook_tool(
+                "load",
+                &json!({"source": {"schema": 1, "preset": "sheet"}, "wind": [0, 0, 350]})
+            )
+            .is_err()
+        );
     }
+}
+
+#[test]
+fn cloth_display_triangle_u32_packing_exceeds_legacy_96_vertex_base96_limit() {
+    use crate::indexed::{Sheet, SheetLayout, zero_deformation_packet};
+    use crate::levels;
+    use crate::records::{Data, Render, Surface};
+    use crate::schema::{PanelFabric, QualityRangeComponent};
+
+    // Reconstructed display mesh with 300 vertices (> 96 legacy base-96 AND > 255 u8 limit)
+    // driven by a 64-vertex lower simulation sheet.
+    let sim_n: u32 = 64;
+    let display_n: u32 = 300;
+    let rv: u32 = 300;
+    let rf: u32 = 100;
+
+    let mut d = Data::default();
+    d.level = 2;
+    d.display = display_n;
+    d.surface = Box::new(Surface {
+        vertices: sim_n,
+        triangles: 2,
+        faces: vec![0, 1, 2, 1, 2, 3],
+        ..Default::default()
+    });
+    let mut display_faces = Vec::with_capacity(rv as usize);
+    let mut map = Vec::with_capacity(rv as usize);
+    let mut uv = Vec::with_capacity(rv as usize);
+    for v in 0..rv {
+        let a = v % display_n;
+        let b = (v + 1) % display_n;
+        let c = (v + 2) % display_n;
+        display_faces.push([a, b, c]);
+        map.push([v as f32, 0.25, 0.25, 0.0]);
+        uv.push([0.0, 0.0]);
+    }
+    let mut face_indices = Vec::with_capacity((rf * 3) as usize);
+    for f in 0..rf {
+        face_indices.extend_from_slice(&[f % rv, (f + 1) % rv, (f + 2) % rv]);
+    }
+    d.render = Box::new(Render {
+        vertices: rv,
+        triangles: rf,
+        uv,
+        map,
+        face_indices,
+        display_faces,
+    });
+
+    // Verify triangle resolution for indices well beyond 96 (e.g., 298, 299, 0).
+    assert!(levels::valid_triangle(&d, 298.0));
+    assert_eq!(levels::resolve_display_triangle(&d, 298.0), Some([298, 299, 0]));
+    assert!(levels::valid_triangle(&d, 299.0));
+    assert_eq!(levels::resolve_display_triangle(&d, 299.0), Some([299, 0, 1]));
+
+    // Verify full QualityRange presentation reconstruction + GPU packet packing for 300 display vertices.
+    let mut qr = QualityRangeComponent::default();
+    qr.reconstruct = display_n;
+    for low in 0..sim_n {
+        qr.outward_triples.push([low, low, low]);
+        qr.to_lower.push([0.0, 0.0, 0.0]);
+    }
+    for hi in 0..display_n {
+        if hi < sim_n {
+            qr.inward_triples.push([hi, hi, hi]);
+            qr.to_upper.push([0.0, 0.0, 0.0]);
+        } else {
+            let base = hi % (sim_n - 2);
+            qr.inward_triples.push([base, base + 1, base + 2]);
+            qr.to_upper.push([0.3, 0.3, 0.0]);
+        }
+    }
+
+    let mut sheet = Sheet::new("cape300".into());
+    sheet.n = sim_n;
+    sheet.triangles = 2;
+    sheet.rv = rv;
+    sheet.rf = rf;
+    sheet.topology = 11;
+    sheet.binding = 22;
+    sheet.tick = 1;
+    sheet.x = (0..sim_n)
+        .map(|i| {
+            Vec3::new(
+                (i % 8) as f32 * 0.2,
+                (i / 8) as f32 * 0.2,
+                ((i % 3) as f32) * 0.01,
+            )
+        })
+        .collect();
+    sheet.v = vec![Vec3::ZERO; sim_n as usize];
+    sheet.pinned = vec![0; sim_n as usize];
+    sheet.depth = vec![0.0; sim_n as usize];
+    sheet.strain = vec![0.0; sim_n as usize];
+    let normals = vec![Vec3::Z; sim_n as usize];
+
+    let layout = SheetLayout::for_counts(display_n, sheet.triangles, rv, rf, true);
+    assert!(layout.off_display_faces > 0);
+    assert_eq!(layout.display_face_count, rv as usize);
+
+    let mut pkt = zero_deformation_packet(layout);
+    sheet.pack_packet(
+        &PanelFabric::from(&FabricComponent::default()),
+        &d,
+        0,
+        layout,
+        &mut pkt,
+        &normals,
+        Vec3::ZERO,
+    );
+    levels::presentation(&sheet, None, &d, Some(&qr), 0, &mut pkt, &normals).unwrap();
+
+    // Check GPU header word 10 and explicit u32 display face indices for vertex 298 (>96!).
+    assert_eq!(pkt[4][3], 2 | (display_n << 8));
+    assert_eq!(pkt[10][0], layout.off_display_faces as u32);
+    assert_eq!(pkt[10][1], rv);
+    assert_eq!(pkt[layout.off_display_faces + 298], [298, 299, 0, 0]);
+    assert_eq!(pkt[layout.off_display_faces + 299], [299, 0, 1, 0]);
+
+    // Legacy base-96 packing for <= 96-vertex meshes still decodes cleanly when display_faces is empty.
+    let mut legacy = Data::default();
+    legacy.display = 64;
+    let code = (256 + 10 + 96 * 20 + 9216 * 63) as f32;
+    assert_eq!(levels::resolve_display_triangle(&legacy, code), Some([10, 20, 63]));
+}
+
+#[test]
+fn cloth_lifted_defaults_auto_grow_and_respect_explicit_small_budget() {
+    assert_eq!(crate::schema::DEFAULT_MAX_PANELS, 512);
+    assert_eq!(crate::schema::DEFAULT_MAX_SHEETS, 256);
+    assert_eq!(crate::schema::DEFAULT_MAX_GARMENTS, 4096);
+    assert_eq!(crate::schema::DEFAULT_VERTEX_BUDGET, 131_072);
+    assert_eq!(crate::schema::DEFAULT_SCENE_CAST_BUDGET, 16_384);
+
+    // Explicit small budget (maxPanels = 2) is preserved and rejects 3 panels.
+    let mut small_proj = blank_project();
+    small_proj.game.plugin_configs.insert(
+        "cloth".into(),
+        json!({"maxPanels": 2}),
+    );
+    for i in 0..3 {
+        let mut e = make_entity(&format!("p{i}"), [i as f32, 2.0, 0.0], None);
+        attach_plugin_data(&mut e, "Fabric", json!({}));
+        small_proj.scene.entities.push(e);
+    }
+    assert!(
+        ClothState::from_project(
+            &small_proj,
+            ClothConfig::from_project(&small_proj).unwrap().unwrap(),
+            1
+        )
+        .is_err()
+    );
+
+    // Unconstrained default auto-grows cleanly past DEFAULT_MAX_PANELS without hard-crashing.
+    let mut big_proj = blank_project();
+    for i in 0..520 {
+        let mut e = make_entity(&format!("panel_{i}"), [(i % 32) as f32, 2.0, (i / 32) as f32], None);
+        attach_plugin_data(&mut e, "Fabric", json!({}));
+        big_proj.scene.entities.push(e);
+    }
+    assert!(ClothPlugin.validate_project(&big_proj).is_empty());
+    let st = ClothState::from_project(&big_proj, ClothConfig::default(), 1).unwrap();
+    assert_eq!(st.panels.len(), 520);
+    assert!(st.config.max_panels >= 520);
 }

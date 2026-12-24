@@ -342,6 +342,11 @@ pub fn shifted(
     let layer = rt.collection.layer;
     let q_arr = q.to_array();
 
+    const CLEARANCE_OVERLAP_LIMIT: usize = 4096;
+    let limit = CLEARANCE_OVERLAP_LIMIT
+        .min(physics.max_bodies().saturating_add(1))
+        .max(1);
+
     for i in group.iter() {
         let half = rt.collection.radius.get(i).copied().unwrap_or([0.0; 3]);
         if half.iter().any(|v| *v < 0.001) {
@@ -360,14 +365,11 @@ pub fn shifted(
                 ignore: None,
                 sensors: false,
                 terrain: false,
-                limit: 64,
+                limit,
                 hit_regions: false,
             },
         };
         let hits = physics.query(terrain, &query).map_err(|_| RANGE)?;
-        if hits.len() >= 64 {
-            return Err(BLOCKED);
-        }
         for hit in &hits {
             if hit.penetration <= 0.0001 {
                 continue;
@@ -378,6 +380,9 @@ pub fn shifted(
             if !own {
                 return Err(BLOCKED);
             }
+        }
+        if hits.len() >= limit && physics.len() > limit {
+            return Err(BLOCKED);
         }
     }
     Ok(())

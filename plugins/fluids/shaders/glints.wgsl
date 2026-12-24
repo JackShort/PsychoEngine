@@ -15,7 +15,7 @@ struct LightVertex {
 
 @vertex fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) index: u32) -> LightVertex {
     let layer = index >> 1u;
-    let b = 848u * layer;
+    let b = flowBase(layer);
     let hidden = !enabled(b) || ((index & 1u) != 0u && flow[b].y < 3.0);
     let verts = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
     let q = vec4f(verts[i], 0.0, 1.0);
@@ -24,7 +24,7 @@ struct LightVertex {
 
 @fragment fn fs_main(v: LightVertex) -> FluidOut {
     let layer = v.index >> 1u;
-    let b = 848u * layer;
+    let b = flowBase(layer);
     let uv = v.clip.xy * fluid_screen_inv();
     let stop = min(60000.0, textureLoad(scene, vec2i(v.clip.xy), 0).w);
     let cell = gatherFlow(layer, uv, stop);

@@ -3,7 +3,8 @@
 // The same layers as in main.wgsl.
 @group(0) @binding(10) var surface_colors:texture_2d_array<f32>;
 @group(0) @binding(11) var surface_responses:texture_2d_array<f32>;
-struct SurfaceLayers{layer:array<vec4f,248>}
+// Match art::material::MAX_LAYERS (2016 * 16 B = 32,256 B uniform).
+struct SurfaceLayers{layer:array<vec4f,2016>}
 @group(0) @binding(12) var<uniform> surface_layers:SurfaceLayers;
 /*OE_SHEET_DETAIL*/
 // Light on white gas that the film shows fully lit by its sun, and by its sky.

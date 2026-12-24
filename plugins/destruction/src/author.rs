@@ -18,8 +18,8 @@ use crate::schema::{
 use crate::sets::Size;
 use crate::sim::DestructionState;
 use crate::{
-    B, DestructionPlugin, H, MAX_BONDS, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL,
-    N, P, S, T,
+    B, DEBRIS_PALETTE, DestructionPlugin, H, MAX_BONDS, MAX_DEBRIS_CHIPS, MAX_DEBRIS_PACKETS,
+    MAX_DEBRIS_PALETTE, MAX_PARTS, MAX_POOL, MAX_SCHEDULED_FIELDS, N, P, S, T,
 };
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::Args;
@@ -450,8 +450,9 @@ pub fn inspect_authored(project: &Project, revision: &str) -> Result<Value> {
             "historySlots": largest.ring_rows(),
             "contactTailSlots": largest.tail_rows(),
             // Rows of every assembly that is no larger than this.
-            "small": {"parts": N, "bonds": B, "poolSlots": P, "historySlots": H, "contactTailSlots": T},
-            "scheduledFields": S,
+            "small": {"parts": N, "bonds": B, "poolSlots": P, "historySlots": H, "contactTailSlots": T, "scheduledFields": S, "debrisPalette": DEBRIS_PALETTE},
+            "scheduledFields": MAX_SCHEDULED_FIELDS,
+            "maxDebrisPalette": MAX_DEBRIS_PALETTE,
             "maxDebrisPackets": MAX_DEBRIS_PACKETS,
             "maxDebrisChips": MAX_DEBRIS_CHIPS,
         }

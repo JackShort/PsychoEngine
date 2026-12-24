@@ -611,7 +611,7 @@ fn a_damaged_checkpoint_counts_as_missing() {
     // A plan uses all files of its take at once, and what is too old to fit goes.
     let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
     let old = folder.join("00000120-old");
-    fs::File::create(&old).unwrap().set_len(256 << 20).unwrap();
+    fs::File::create(&old).unwrap().set_len(checkpoint::LIMIT).unwrap();
     for file in files.iter().chain([&old]) {
         fs::File::options().write(true).open(file).unwrap().set_modified(past).unwrap();
     }
@@ -673,7 +673,7 @@ fn a_named_take_proves_its_last_checkpoint() {
 }
 
 #[test]
-fn film_and_game_lights_allow_up_to_1024_local_lights() {
+fn film_and_game_lights_allow_over_1024_local_lights() {
     let p = project::template("blank").unwrap();
     let existing = p
         .scene
@@ -713,56 +713,29 @@ fn film_and_game_lights_allow_up_to_1024_local_lights() {
         seq
     };
 
-    // 1024 combined local lights match renderer clusters::MAX_LAMPS.
-    let at_limit = lights::MAX_LOCAL_LIGHTS - existing;
-    let seq_ok = build_seq(at_limit);
-    let take_ok = clock::Take::record(
-        &p,
-        &code,
-        &seq_ok,
-        &p,
-        &json!({"recording": run.recording()}),
-        None,
-        None,
-    )
-    .unwrap();
-    let director_ok = clock::Director {
-        p: &p,
-        seq: &seq_ok,
-        take: &take_ok,
-        width: 1280,
-        height: 720,
-    };
-    let cam = director_ok.camera(&seq_ok.shots[0], 0.0).unwrap();
-    assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), at_limit);
-
-    // 1025 combined local lights are rejected with the updated 1024 message.
-    let seq_over = build_seq(at_limit + 1);
-    let take_over = clock::Take::record(
-        &p,
-        &code,
-        &seq_over,
-        &p,
-        &json!({"recording": run.recording()}),
-        None,
-        None,
-    )
-    .unwrap();
-    let director_over = clock::Director {
-        p: &p,
-        seq: &seq_over,
-        take: &take_over,
-        width: 1280,
-        height: 720,
-    };
-    let err = format!(
-        "{:#}",
-        director_over
-            .camera(&seq_over.shots[0], 0.0)
-            .err()
-            .expect("expected >1024 local lights error")
-    );
-    assert!(err.contains("exceed 1024 local lights"), "{err}");
+    // Both 1,024 and > 1,024 combined local lights are accepted; the renderer prioritizes dynamically.
+    for adds in [1024usize.saturating_sub(existing), 1024 - existing + 1, 1200] {
+        let seq = build_seq(adds);
+        let take = clock::Take::record(
+            &p,
+            &code,
+            &seq,
+            &p,
+            &json!({"recording": run.recording()}),
+            None,
+            None,
+        )
+        .unwrap();
+        let director = clock::Director {
+            p: &p,
+            seq: &seq,
+            take: &take,
+            width: 1280,
+            height: 720,
+        };
+        let cam = director.camera(&seq.shots[0], 0.0).unwrap();
+        assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), adds);
+    }
 }
 
 #[test]
@@ -777,7 +750,7 @@ fn a_film_may_light_a_level_with_more_lamps_than_one_picture_shows() {
     }
     let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
     let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
-    for (adds, fits) in [(1, true), (8, true), (9, false)] {
+    for adds in [1usize, 8, 9, 32] {
         let fixtures: serde_json::Map<_, _> = (0..adds)
             .map(|i| (format!("lamp_{i}"), json!({"tracks": {"position": [i, 2.0, 0.0], "lumens": 120.0}})))
             .collect();
@@ -788,6 +761,17 @@ fn a_film_may_light_a_level_with_more_lamps_than_one_picture_shows() {
         seq.validate(&p).unwrap();
         let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
         let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
-        assert_eq!(director.camera(&seq.shots[0], 0.0).is_ok(), fits, "{adds} film lights");
+        let cam = director.camera(&seq.shots[0], 0.0).expect("film lights should succeed alongside 3,000 scene lamps");
+        assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), adds);
     }
+}
+
+#[test]
+fn clearance_and_checkpoint_lifted_budgets_hold() {
+    assert!(clearance::MAX_MOVING_SAMPLES > 40_000_000);
+    assert_eq!(
+        clearance::MAX_MOVING_SAMPLES * std::mem::size_of::<clearance::Extent>(),
+        (1usize << 30) - ((1usize << 30) % std::mem::size_of::<clearance::Extent>())
+    );
+    assert_eq!(checkpoint::SHARE, 1536u64 << 20);
 }

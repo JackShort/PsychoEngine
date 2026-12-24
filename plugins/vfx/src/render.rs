@@ -22,7 +22,7 @@ pub const BIN_COUNT: usize = 64;
 const DEFAULT_INSTANCES: u32 = 16;
 const COUNTER_WORDS: usize = 128; // covers stats[0..96] with headroom
 const LOOKS_WORDS: usize = 200 * EMITTERS + 4 * 208;
-const SURFACES_VEC4S: usize = (EMITTERS / 4) + EMITTERS * 8;
+const SURFACES_VEC4S: usize = (EMITTERS / 4) + EMITTERS * (crate::cook::DECAL_FILTER_LIMIT / 4);
 const DEFAULT_MESH_VERTICES: u32 = 24; // 8-triangle octahedron default
 
 /// Embedded native WGSL shader sources and linked shader table for `naga` validation.

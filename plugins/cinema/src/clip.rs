@@ -26,14 +26,18 @@ impl Default for Planes {
 impl Planes {
     fn checked(near: f64, far: f64) -> Result<Self> {
         ensure!(
-            near >= 0.01 && far <= 10000. && far >= near * 1.0001,
-            "nearMeters and farMeters require 0.01 <= near < far <= 10000 and a separation of at least 0.01% of near"
+            near.is_finite()
+                && far.is_finite()
+                && near >= 0.01
+                && far <= 1e7
+                && far >= near * 1.0001,
+            "nearMeters and farMeters require 0.01 <= near < far <= 10000000 and a separation of at least 0.01% of near"
         );
-        // Even a 24-bit hardware depth buffer has a representable interval
-        // smaller than 0.6% of the far distance at this ratio.
+        // Reverse-Z floating-point depth preserves precision across planetary
+        // horizons up to 1e9:1 (matching world::schema::validate_clip_planes).
         ensure!(
-            far <= 100000. * near,
-            "farMeters / nearMeters exceeds 100000. Increase the near plane or shorten the shot's depth range"
+            far <= 1e9 * near,
+            "farMeters / nearMeters exceeds 1000000000. Increase the near plane or shorten the shot's depth range"
         );
         Ok(Self {
             near,
@@ -123,12 +127,12 @@ pub(super) fn schema(shot: &mut Value, direct: Option<&mut Value>) {
     let mut direct = direct;
     for k in TRACKS {
         let description = if k == "nearMeters" {
-            "Near clip distance along the view axis, in metres. Default 0.07. Minimum 0.01, positive separation and far/near <= 100000."
+            "Near clip distance along the view axis, in metres. Default 0.07. Minimum 0.01, positive separation and far/near <= 1000000000."
         } else {
-            "Far clip distance along the view axis, in metres. Default 490. Maximum 10000, at least 1.0001 times near."
+            "Far clip distance along the view axis, in metres. Default 490. Maximum 10000000, at least 1.0001 times near."
         };
         let scalar =
-            json!({"type":"number","minimum":0.01,"maximum":10000,"description":description});
+            json!({"type":"number","minimum":0.01,"maximum":10_000_000,"description":description});
         if let Some(props) = direct.as_mut() {
             props[k] = scalar.clone();
             shot["properties"][k] = scalar.clone();
@@ -143,17 +147,24 @@ mod tests {
     use super::*;
     #[test]
     fn finite_well_separated_planes_support_macro_and_distance() {
-        for (n, f) in [(0.01, 0.05), (0.01, 1000.), (1., 10000.), (0.07, 490.)] {
+        for (n, f) in [
+            (0.01, 0.05),
+            (0.01, 1000.),
+            (0.01, 1000.1),
+            (0.01, 1e7),
+            (1., 10000.),
+            (1., 1e7),
+            (0.07, 490.),
+        ] {
             let p = Planes::checked(n, f).unwrap();
             assert!(p.near as f32 > 0. && (p.near as f32) < p.far as f32);
             assert_eq!(p.minimum_focus(), n.min(0.07));
         }
         for (n, f) in [
             (0.009, 10.),
-            (0.01, 1000.1),
             (3., 3.00001),
             (3., 2.),
-            (1., 10001.),
+            (1., 10_000_001.),
             (f64::NAN, 1.),
             (1., f64::INFINITY),
         ] {

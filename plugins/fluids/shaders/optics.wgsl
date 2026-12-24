@@ -33,7 +33,7 @@ fn glossy(ray: vec3f, n: vec3f, rough: f32, direct: Illumination) -> vec3f {
 }
 
 fn liquidRadiance(layer: u32, uv: vec2f, ray: vec3f, hit: f32, path: f32, px: vec2f) -> vec3f {
-    let b = 848u * layer;
+    let b = flowBase(layer);
     let size = flow[b + 2u].xyz;
     let point = f.eye.xyz + ray * hit;
     let p = localPoint(b, point);

@@ -54,7 +54,7 @@ fn born(r: u32, j: u32, seed: u32) -> array<vec4f, 2> {
 fn planted(g: Grid, n: u32, count: f32) -> array<vec4f, 2> {
     let r = g.r;
     let c = 96u * r;
-    let fb = 848u * r;
+    let fb = detailFlowBase(r);
     let shape = vec3u(flow[fb + 3u].xyz);
     let size = flow[fb + 2u].xyz;
     let u = random3(n * 3u + 17u);
@@ -67,8 +67,10 @@ fn planted(g: Grid, n: u32, count: f32) -> array<vec4f, 2> {
     if (q >= total && flip) {
         p = vec3f(random3(n + 5u).x, u.y * flow[fb + 8u].x / size.y, u.z) * size;
     } else {
+        let count_cells = max(1u, shape.x * shape.y * shape.z);
+        let buckets = min(320u, count_cells);
         var lo = 0u;
-        var hi = min(319u, shape.x * shape.y * shape.z - 1u);
+        var hi = buckets - 1u;
         for (var i = 0u; i < 9u; i++) {
             if (lo < hi) {
                 let mid = (lo + hi) / 2u;
@@ -76,8 +78,11 @@ fn planted(g: Grid, n: u32, count: f32) -> array<vec4f, 2> {
                 else { lo = mid + 1u; }
             }
         }
-        let cell = vec3u(lo % shape.x, (lo / shape.x) % shape.y, lo / (shape.x * shape.y));
-        let state = flow[fb + 16u + 2u * lo];
+        let i0 = (lo * count_cells) / buckets;
+        let i1 = max(i0 + 1u, ((lo + 1u) * count_cells) / buckets);
+        let picked = min(count_cells - 1u, i0 + u32(random3(n + 11u).x * f32(i1 - i0)));
+        let cell = vec3u(picked % shape.x, (picked / shape.x) % shape.y, picked / (shape.x * shape.y));
+        let state = flow[fb + 16u + 2u * picked];
         let unit = size / vec3f(shape);
         p = (vec3f(cell) + random3(n + 5u)) * unit;
         if (flip) { p.y = (f32(cell.y) + u.y * clamp(state.w, 0.05, 1.0)) * unit.y; }

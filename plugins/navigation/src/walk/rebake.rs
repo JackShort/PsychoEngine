@@ -242,14 +242,13 @@ impl Layer {
         let mut floors = vec![];
         c.column(&self.profile, &self.grid, column, &mut Stats::default(), &mut floors)?;
         let walk = self.profile.medium.is_walk();
-        if walk && floors.len() > 8 {
-            return Err("more than eight walkable floors in a navigation column".into());
-        }
         let mut fresh = vec![];
         for (at, normal, support) in floors {
             let id = match self.free.pop_first() {
                 Some(id) => id,
-                None if *room == 0 => return Err("navigation exceeds 65536 walkable floor spans".into()),
+                None if *room == 0 => {
+                    return Err(format!("navigation exceeds {MAX_CELLS} walkable floor spans"));
+                }
                 None => {
                     *room -= 1;
                     self.spans.push(blank());
@@ -604,6 +603,7 @@ impl Agents {
             let water_field: &dyn world::plugin::services::WaterField =
                 water.unwrap_or(&fallback);
             let has_custom_water = water.is_some();
+            let vertical = bake::vertical_bounds(physics, fixed);
             let context = |layer: &Layer| Context {
                 terrain: t,
                 index: &index,
@@ -612,6 +612,7 @@ impl Agents {
                 has_custom_water,
                 empty: fixed.is_empty(),
                 ground: layer.profile.mask & physics.config().terrain_layer != 0,
+                vertical,
             };
             let mut room = MAX_CELLS.saturating_sub(layers.values().map(|l| l.spans.len()).sum());
             let mut left = budget;

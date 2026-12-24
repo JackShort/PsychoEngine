@@ -13,7 +13,7 @@ struct Drop {
     var out: Drop;
     out.clip = vec4f(3.0, 3.0, 0.0, 1.0);
     let layer = instance / 576u;
-    let b = 848u * layer;
+    let b = flowBase(layer);
     let slot = instance % 576u;
     if (!enabled(b) || flow[b].y < 4.0 || (compact() && (slot & 1u) == 1u)) { return out; }
     let key = f32(slot) + flow[b + 2u].w;
@@ -35,9 +35,10 @@ struct Drop {
         let t = arc * lifetime;
         p = hit.xyz + vigor * (dir * (0.024 + t * (0.32 + 0.9 * r)) + vec3f(0.0, 4.905 * t * (lifetime - t), 0.0));
     } else {
-        let j = (slot - 192u) % 96u;
-        if (j >= u32(flow[b + 3u].w)) { return out; }
-        let src = b + 656u + 2u * j;
+        let p_count = u32(flow[b + 3u].w);
+        if (p_count == 0u) { return out; }
+        let j = ((slot - 192u) * p_count / 384u) % p_count;
+        let src = b + parcelOffset(b) + 2u * j;
         let bead = flow[src];
         if (bead.w <= 0.0) { return out; }
         let velocity = flow[src + 1u].xyz;

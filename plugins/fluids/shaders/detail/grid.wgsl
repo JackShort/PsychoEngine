@@ -1,15 +1,21 @@
-// Shared addressing for the detailed grids. A pool of 8x8x8 bricks holds one
-// or two regions. Compact uses a quarter of the bricks. Buffers are stored
+// Shared addressing for the detailed grids. A pool of 8x8x8 bricks holds dynamic
+// detailed regions (1..=64). Compact uses a quarter of the bricks. Buffers are stored
 // brick by brick, textures as Z slices tiled across a 512-wide atlas.
 struct Grid { r: u32, kind: u32, n: vec3u, base: u32, d: vec3f, columns: u32, row: u32, open: u32 }
 struct Site { ok: bool, g: Grid, c: vec3u }
 fn spare() -> u32 { return select(0u, 1u, (fu.ids.w & 6u) == 4u); }
+fn detailFlowBase(r: u32) -> u32 { return r * max(848u, fu.extra.x); }
+fn detailSlots() -> u32 { return max(1u, fu.extra.y); }
+fn detailTileOrigin(r: u32, dims: vec2u) -> vec2u {
+    let rows_per_col = max(1u, dims.y / 288u);
+    return vec2u((r / rows_per_col) * 512u, (r % rows_per_col) * 288u);
+}
 fn gridOf(r: u32) -> Grid {
     let b = 80u * r;
     let head = spec[b];
     let shape = spec[b + 4u + spare()];
     let n = max(vec3u(shape.xyz), vec3u(8u));
-    let half = u32(max(1.0, spec[b + 1u].w)) - 1u;
+    let share = max(1u, u32(spec[b + 1u].w));
     let atlas_h = select(640u, u32(spec[b + 79u].z), spec[b + 79u].z > 0.0);
     return Grid(
         r,
@@ -18,19 +24,26 @@ fn gridOf(r: u32) -> Grid {
         u32(shape.w),
         spec[b + 3u].xyz / vec3f(n),
         512u / n.x,
-        r * half * (atlas_h / 2u),
+        r * (atlas_h / share),
         u32(spec[b + 16u].x),
     );
 }
 fn bricksIn(g: Grid) -> u32 { let k = g.n / 8u; return k.x * k.y * k.z; }
 fn siteOf(brick: u32, inside: vec3u) -> Site {
     var out: Site;
-    let a = gridOf(0u);
-    let b = gridOf(1u);
-    var g = a;
-    if (a.kind == 0u || brick < a.base || brick >= a.base + bricksIn(a)) { g = b; }
+    let n_slots = detailSlots();
+    var found = false;
+    var g = gridOf(0u);
+    for (var r = 0u; r < n_slots; r++) {
+        let cand = gridOf(r);
+        if (cand.kind != 0u && brick >= cand.base && brick < cand.base + bricksIn(cand)) {
+            g = cand;
+            found = true;
+            break;
+        }
+    }
     out.g = g;
-    if (g.kind == 0u || brick < g.base || brick >= g.base + bricksIn(g)) { return out; }
+    if (!found) { return out; }
     let j = brick - g.base;
     let k = g.n / 8u;
     out.c = 8u * vec3u(j % k.x, (j / k.x) % k.y, j / (k.x * k.y)) + inside;

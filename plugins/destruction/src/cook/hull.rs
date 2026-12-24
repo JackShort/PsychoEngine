@@ -78,8 +78,11 @@ fn contour(points: &[V], n: V, b: f64, eps: f64) -> Result<Vec<usize>> {
 // sliver. Clip supporting ears of the *rounded* outer envelope. Every convex
 // polygon triangulation has an ear. Prefer broad ears on coplanar ties and
 // retain the initial cyclic order for equal scores across architectures.
+const MAX_HULL_VERTICES: usize = 256;
+const MAX_HULL_FACES: usize = 508;
+
 fn triangulate(rim: &[usize], local: &[V], n: V, eps: f64) -> Result<Vec<[usize; 3]>> {
-    require(rim.len() <= 64, "Convex vertex budget exceeded")?;
+    require(rim.len() <= MAX_HULL_VERTICES, "Convex vertex budget exceeded")?;
     let mut left = rim.to_vec();
     let mut out = Vec::with_capacity(left.len() - 2);
     while left.len() > 3 {
@@ -199,7 +202,7 @@ pub fn exact(parts: &[Part], mask: &PartSet) -> Result<Hull> {
         known.push((n, b));
     }
     require(known.len() >= 4, "Concave or thin assembly")?;
-    require(known.len() <= 124, "More than 124 support faces")?;
+    require(known.len() <= MAX_HULL_FACES, "More than 508 support faces")?;
     let mut mass = 0.;
     let mut pivot = ZERO;
     for p in mask.iter().map(|i| &parts[i]) {
@@ -242,7 +245,7 @@ pub fn exact(parts: &[Part], mask: &PartSet) -> Result<Hull> {
         rings.push((rim.into_iter().map(|k| indices[&k]).collect(), n));
     }
     require(
-        (4..=64).contains(&points.len()),
+        (4..=MAX_HULL_VERTICES).contains(&points.len()),
         "Convex vertex budget exceeded",
     )?;
     require(
@@ -428,7 +431,7 @@ mod tests {
                 assert!(edges.insert((ids[k], ids[(k + 1) % 3])));
             }
         }
-        assert!(volume > 0. && kept.len() == points.len() && points.len() <= 64);
+        assert!(volume > 0. && kept.len() == points.len() && points.len() <= MAX_HULL_VERTICES);
         for (a, b) in edges.iter() {
             assert!(edges.contains(&(*b, *a)))
         }

@@ -29,7 +29,7 @@ fn dist(a: Point, b: Point) -> f32 {
     (horizontal(a) - horizontal(b)).length()
 }
 fn finite(p: Point) -> bool {
-    p.iter().all(|x| x.abs() <= 10000.)
+    p.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)
 }
 fn enabled() -> bool {
     true

@@ -855,6 +855,101 @@ fn walk_nav_host_seam_preserves_snap_probe_rebake_mesh_and_bit_exact_serializati
     assert_eq!(serde_json::to_vec(&restored).unwrap(), serde_json::to_vec(&wa).unwrap());
 }
 
+#[test]
+fn skyscraper_bakes_ten_stacked_floors_and_high_altitude_surfaces() {
+    let t: Terrain = parse(json!({"form":"void","water":"dry"}));
+    let mut p = Physics::default();
+    for floor in 0..10 {
+        let top_y = floor as f32 * 3.0;
+        wall(
+            &mut p,
+            &format!("floor_{floor}"),
+            BodyKind::Static,
+            [0., top_y - 0.25, 0.],
+            [3., 0.25, 3.],
+        );
+    }
+    // Also place walkable decks above the old 13 km vertical ray ceiling.
+    wall(&mut p, "sky_low", BodyKind::Static, [0., 20_000. - 0.25, 0.], [3., 0.25, 3.]);
+    wall(&mut p, "sky_high", BodyKind::Static, [0., 20_004. - 0.25, 0.], [3., 0.25, 3.]);
+
+    let cfg: Config = parse(json!({"bounds":[-3,-3,3,3],"cell":1.0}));
+    let mesh = Mesh::bake(&cfg, &t, -100., &p).unwrap();
+    let layer = &mesh.layers["walk"];
+    let centre_col = layer.grid.column([0.5, 0., 0.5]).unwrap();
+    assert_eq!(
+        layer.columns[centre_col].len(),
+        12,
+        "all 10 skyscraper floors plus 2 sky decks must bake into the same column"
+    );
+    assert!(layer.pick([0.5, 27.0, 0.5]).is_some());
+    assert!(layer.pick([0.5, 20_004.0, 0.5]).is_some());
+
+    // Routing works on floor 10 and above 13 km altitude (within ±100 km world coordinates).
+    let upper = mesh
+        .route(
+            &t,
+            &p,
+            &parse(json!({"from":[-1.5, 27.0, 0.5], "to":[1.5, 27.0, 0.5]})),
+            MAX_EXPANSIONS,
+        )
+        .unwrap();
+    assert_eq!(upper["reachable"], true, "{upper}");
+    let sky = mesh
+        .route(
+            &t,
+            &p,
+            &parse(json!({"from":[-1.5, 20_004.0, 0.5], "to":[1.5, 20_004.0, 0.5]})),
+            MAX_EXPANSIONS,
+        )
+        .unwrap();
+    assert_eq!(sky["reachable"], true, "{sky}");
+}
+
+#[test]
+fn wide_nav_tile_exceeds_u16_span_and_column_limits() {
+    let t = flat();
+    let p = Physics::default();
+    let cfg: Config = parse(json!({"bounds":[-64,-64,64,64],"cell":0.5}));
+    // 128 m tile at 0.5 m cell -> k = 256 -> 65,536 spans (> u16::MAX = 65,535).
+    let tile = tiles::bake(&cfg, 128, &t, -10., &p).unwrap();
+    assert_eq!(tile.side, 256);
+    assert_eq!(tile.spans(), 65_536);
+    assert!(tile.valid_cache(&cfg, 128));
+
+    let raw = serde_json::to_vec(&tile).unwrap();
+    let decoded: tiles::Tile = serde_json::from_slice(&raw).unwrap();
+    assert!(decoded.valid_cache(&cfg, 128));
+    assert_eq!(decoded.digest, tile.digest);
+
+    let assembled = tiles::assemble(
+        &cfg,
+        128,
+        [0, 0, 0],
+        -10.,
+        &[([0, 0, 0], Arc::new(tile))],
+        Arc::new(|c| c == [0, 0, 0]),
+    )
+    .unwrap();
+    assert_eq!(assembled.layers["walk"].spans.len(), 65_536);
+
+    // Verify u32 column & span indices work cleanly even when k >= 256 (column > u16::MAX).
+    let wide = tiles::PackedLayer {
+        supports: vec![Arc::from(GROUND_ID)],
+        columns: vec![70_000, 70_001],
+        support_idx: vec![0, 0],
+        mask: vec![1, 2],
+        ys: vec![0., 0.],
+        xy_overrides: vec![],
+        normals: vec![[0., 1., 0.]; 2],
+        extra: vec![],
+        seams_ortho: vec![],
+        seams_diag: vec![],
+        seams_once: vec![],
+    };
+    assert!(wide.valid_cache(300));
+}
+
 mod crossing;
 mod links;
 mod repair;

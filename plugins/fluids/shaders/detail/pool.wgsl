@@ -1,22 +1,30 @@
 // Two rows a particle: local position and life, then velocity and foam.
-// Life 0 is a free slot. Two regions sharing the pool take half each.
+// Life 0 is a free slot. Active detailed regions partition the particle pool evenly.
 struct Slot {r:u32,index:u32,room:u32,ok:bool}
 fn poolTotal() -> u32 {
-    let configured=u32(max(spec[79].y,spec[159].y));
-    let full=select(131072u,configured,configured>0u);
-    return select(full,max(256u,full/4u),spare()==1u);
+    let n = detailSlots();
+    var configured = 0u;
+    for (var r = 0u; r < n; r++) {
+        configured = max(configured, u32(spec[80u * r + 79u].y));
+    }
+    let full = select(131072u, configured, configured > 0u);
+    return select(full, max(256u, full / 4u), spare() == 1u);
 }
 fn poolRoom() -> u32 {
-    let share=max(1u,u32(max(spec[1].w,spec[81].w)));
-    return poolTotal()/share;
+    let n = detailSlots();
+    var share = 1u;
+    for (var r = 0u; r < n; r++) {
+        share = max(share, u32(spec[80u * r + 1u].w));
+    }
+    return max(1u, poolTotal() / share);
 }
-fn slotOf(i:u32) -> Slot {
-    let room=poolRoom();
-    let both=max(spec[1].w,spec[81].w)>1.5;
-    var out=Slot(select(0u,1u,spec[80].y>.5),i,room,i<room);
-    if (both){out=Slot(min(1u,i/room),i%room,room,i<2u*room);}
-    out.ok=out.ok && spec[80u*out.r].y>1.5;
-    return out;
+fn slotOf(i: u32) -> Slot {
+    let n = detailSlots();
+    let room = poolRoom();
+    let r = i / room;
+    let idx = i % room;
+    let ok = r < n && spec[80u * r].y > 1.5;
+    return Slot(min(r, n - 1u), idx, room, ok);
 }
 fn mixBits(v:u32) -> u32 {
     let s=v*747796405u+2891336453u;

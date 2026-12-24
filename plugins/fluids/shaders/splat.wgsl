@@ -6,9 +6,9 @@
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
-    let b = group.y * 848u;
+    let b = flowBase(group.y);
     if (!enabled(b) || flow[b].y < 4.0 || group.x >= u32(flow[b + 3u].w)) { return; }
-    let bead = flow[b + 656u + group.x * 2u];
+    let bead = flow[b + parcelOffset(b) + group.x * 2u];
     if (bead.w <= 0.0) { return; }
     let dx = flow[b + 2u].xyz / 64.0;
     let center = bead.xyz / dx;

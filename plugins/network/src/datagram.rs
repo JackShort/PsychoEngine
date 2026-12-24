@@ -39,21 +39,22 @@ const MAX_FRAMES_PER_SECOND: u32 = 240;
 
 const MAGIC: u8 = 0xD1;
 const HEADER: usize = 7;
-/// A frame is split into at most this many datagrams.
-pub(super) const MAX_FRAGMENTS: usize = 8;
+/// A frame is split into at most this many datagrams (synced with `web/network.mjs`).
+pub(super) const MAX_FRAGMENTS: usize = 64;
 /// Payload bytes per datagram. QUIC guarantees a little over 1,200 bytes on
 /// any path, and a WebTransport datagram spends a few of them on its header.
 pub(super) const FRAGMENT_BYTES: usize = 1100;
 /// The largest frame this path carries. Larger ones use the reliable channel.
-pub(super) const MAX_FRAME: usize = MAX_FRAGMENTS * FRAGMENT_BYTES;
+pub(super) const MAX_FRAME: usize = 65_536;
 /// Frames a receiver holds while their other datagrams are in flight.
-const MAX_PARTIAL: usize = 16;
+const MAX_PARTIAL: usize = 64;
 
 /// Split one frame into datagrams: a magic byte, a frame number, this
 /// datagram's index, the count, then a slice of the frame.
 pub(super) fn split(id: u32, frame: &[u8], chunk: usize) -> Option<Vec<Vec<u8>>> {
     let chunk = chunk.min(FRAGMENT_BYTES);
-    if chunk == 0 || frame.is_empty() || frame.len() > chunk * MAX_FRAGMENTS {
+    let max_bytes = (chunk.saturating_mul(MAX_FRAGMENTS)).min(MAX_FRAME);
+    if chunk == 0 || frame.is_empty() || frame.len() > max_bytes {
         return None;
     }
     let count = frame.len().div_ceil(chunk);
@@ -429,9 +430,23 @@ mod tests {
         assert!(split(1, &[], FRAGMENT_BYTES).is_none());
         assert!(split(1, b"x", 0).is_none());
         // A path with a small datagram limit carries smaller frames.
-        assert_eq!(split(1, &frame(800), 100).unwrap().len(), MAX_FRAGMENTS);
-        assert!(split(1, &frame(801), 100).is_none());
+        assert_eq!(
+            split(1, &frame(MAX_FRAGMENTS * 100), 100).unwrap().len(),
+            MAX_FRAGMENTS
+        );
+        assert!(split(1, &frame(MAX_FRAGMENTS * 100 + 1), 100).is_none());
         let mut inbox = Reassembly::default();
+        // Verify full MAX_FRAME (64 KiB) roundtrips cleanly across fragments.
+        let full = frame(MAX_FRAME);
+        let full_parts = split(4, &full, FRAGMENT_BYTES).unwrap();
+        assert!(full_parts.len() <= MAX_FRAGMENTS);
+        let mut delivered = None;
+        for part in &full_parts {
+            if let Some(done) = inbox.accept(part) {
+                delivered = Some(done);
+            }
+        }
+        assert_eq!(delivered, Some(full));
         // Malformed datagrams: wrong magic, no body, too long, bad counts.
         let good = split(5, &frame(10), FRAGMENT_BYTES).unwrap().remove(0);
         let mut wrong = good.clone();
@@ -439,7 +454,7 @@ mod tests {
         assert_eq!(inbox.accept(&wrong), None);
         assert_eq!(inbox.accept(&good[..HEADER]), None);
         assert_eq!(inbox.accept(&vec![MAGIC; HEADER + FRAGMENT_BYTES + 1]), None);
-        for (index, count) in [(0u8, 0u8), (0, 9), (2, 2)] {
+        for (index, count) in [(0u8, 0u8), (0, (MAX_FRAGMENTS + 1) as u8), (2, 2)] {
             let mut bad = good.clone();
             (bad[5], bad[6]) = (index, count);
             assert_eq!(inbox.accept(&bad), None);

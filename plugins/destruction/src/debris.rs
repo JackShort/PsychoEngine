@@ -11,7 +11,8 @@ use crate::requests::{self, arg_bool, arg_f32, arg_u32, arg_vec3};
 use crate::schema::FragmentPolicyComponent;
 use crate::sim::CollectionRuntime;
 use crate::{
-    ABSENT, ID, MALFORMED, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, NO_MATCH, RANGE, Reply, STALE,
+    ABSENT, DEFAULT_DEBRIS_PACKETS, ID, MALFORMED, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS,
+    NO_MATCH, RANGE, Reply, STALE,
 };
 use glam::Vec3;
 use serde_json::{Value, json};
@@ -393,7 +394,7 @@ fn collect_mut(
     Ok(written)
 }
 
-/// Publish up to `max_packets` (<= 64) GPU debris packets across all debris-enabled collections.
+/// Publish up to `max_packets` (`<= MAX_DEBRIS_PACKETS`) GPU debris packets across all debris-enabled collections.
 pub fn publish(
     collections: &mut BTreeMap<String, CollectionRuntime>,
     tick: u32,
@@ -411,7 +412,7 @@ pub fn publish(
         return Ok(Vec::new());
     }
     let count = active_ids.len();
-    let mut packets = Vec::with_capacity(cap);
+    let mut packets = Vec::with_capacity(cap.min(DEFAULT_DEBRIS_PACKETS));
     for (k, id) in active_ids.iter().enumerate() {
         let remaining = cap.saturating_sub(packets.len());
         if remaining == 0 {
@@ -447,7 +448,7 @@ pub fn rebuild_packets(
         return Vec::new();
     }
     let count = active.len();
-    let mut packets = Vec::with_capacity(cap);
+    let mut packets = Vec::with_capacity(cap.min(DEFAULT_DEBRIS_PACKETS));
     for (k, rt) in active.iter().enumerate() {
         let remaining = cap.saturating_sub(packets.len());
         if remaining == 0 {

@@ -9,7 +9,8 @@
 
 use crate::sets::{Edge, Flags, PartSet, Size};
 use crate::{
-    B, DEBRIS_PALETTE, H, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS, MAX_POOL, N, P, PAYLOAD_WORDS, S,
+    B, DEBRIS_PALETTE, DEFAULT_DEBRIS_PACKETS, H, MAX_BONDS, MAX_DEBRIS_PACKETS,
+    MAX_DEBRIS_PALETTE, MAX_PARTS, MAX_POOL, MAX_SCHEDULED_FIELDS, N, P, PAYLOAD_WORDS, S,
 };
 use pe_macros::PluginComponent;
 use serde::{Deserialize, Serialize};
@@ -34,11 +35,14 @@ pub const COMPONENT_NAMES: [&str; 9] = [
 fn is_false(value: &bool) -> bool {
     !value
 }
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 fn default_true() -> bool {
     true
 }
 fn default_max_debris_packets() -> u32 {
-    MAX_DEBRIS_PACKETS as u32
+    DEFAULT_DEBRIS_PACKETS as u32
 }
 fn default_max_debris_fragments() -> u32 {
     2048
@@ -180,7 +184,7 @@ pub struct DestructionConfig {
     /// Master enable switch (`true` by default).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Global maximum GPU debris impact packets emitted per tick (`1..=64`, default `64`).
+    /// Global maximum GPU debris impact packets emitted per tick (`1..=4096`, default `64`).
     #[serde(default = "default_max_debris_packets")]
     pub max_debris_packets: u32,
     /// Global cosmetic debris fragment budget (`0..=65536`, default `2048`).
@@ -869,7 +873,7 @@ impl DispatchComponent {
     }
 }
 
-/// Up to four concurrent timed/delayed damage fields with stable request IDs.
+/// Concurrent timed/delayed damage fields with stable request IDs (`4` by default, growing dynamically up to `64`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "destruction.Scheduled",
@@ -878,6 +882,9 @@ impl DispatchComponent {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ScheduledComponent {
     pub active: u32,
+    /// Active bitmask for scheduled field slots `32..64` (omitted when zero to preserve narrow/v1 JSON).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub active_hi: u32,
     pub request: Vec<u32>,
     pub end: Vec<u32>,
     pub start: Vec<u32>,
@@ -891,12 +898,12 @@ pub struct ScheduledComponent {
     pub code: Vec<u32>,
 }
 
-/// Give each of the four fields `rows` rows in one array.
-fn restride<T: Copy + Default>(all: &mut Vec<T>, rows: usize) {
-    let old = all.len().div_ceil(S);
-    if all.len() != rows * S {
+/// Give each of the `slots` fields `rows` rows in one array.
+fn restride<T: Copy + Default>(all: &mut Vec<T>, slots: usize, rows: usize) {
+    let old = all.len().div_ceil(slots);
+    if all.len() != rows * slots {
         let field = |i: usize| (0..rows).map(move |k| (k < old).then_some(i * old + k));
-        *all = (0..S)
+        *all = (0..slots)
             .flat_map(field)
             .map(|at| at.and_then(|at| all.get(at)).copied().unwrap_or_default())
             .collect();
@@ -904,31 +911,85 @@ fn restride<T: Copy + Default>(all: &mut Vec<T>, rows: usize) {
 }
 
 impl ScheduledComponent {
+    /// Number of allocated scheduled field slots (`S..=MAX_SCHEDULED_FIELDS`).
+    #[inline]
+    pub fn slots(&self) -> usize {
+        self.request
+            .len()
+            .max(self.end.len())
+            .max(self.start.len())
+            .max(self.amount.len())
+            .max(self.mode.len())
+            .max(self.cause.len())
+            .max(self.reason.len())
+            .max(self.last.len())
+            .max(self.code.len())
+            .clamp(S, MAX_SCHEDULED_FIELDS)
+    }
+
+    #[inline]
+    pub fn active_mask(&self) -> u64 {
+        u64::from(self.active) | (u64::from(self.active_hi) << 32)
+    }
+
+    #[inline]
+    pub fn set_active_mask(&mut self, mask: u64) {
+        self.active = mask as u32;
+        self.active_hi = (mask >> 32) as u32;
+    }
+
+    #[inline]
+    pub fn mask_to_slots(&mut self) {
+        let slots = self.slots() as u32;
+        let allowed = if slots >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << slots) - 1
+        };
+        let masked = self.active_mask() & allowed;
+        self.set_active_mask(masked);
+    }
+
     /// Pad every array to at least the length for a small assembly.
     pub fn normalize(&mut self) {
-        self.fit(Size { parts: 0, bonds: (self.weights.len() / S).max(self.affected.len() / S * 32) });
+        let slots = self.slots();
+        self.fit(Size {
+            parts: 0,
+            bonds: (self.weights.len() / slots).max(self.affected.len() / slots * 32),
+        });
     }
 
     pub fn fit(&mut self, size: Size) {
-        self.request.resize(S, 0);
-        self.end.resize(S, 0);
-        self.start.resize(S, 0);
-        self.amount.resize(S, 0.0);
-        self.mode.resize(S, 0);
-        restride(&mut self.affected, size.flag_words());
-        restride(&mut self.weights, size.bond_rows());
-        self.cause.resize(S, 0);
-        self.reason.resize(S, 0);
-        self.last.resize(S, 0);
-        self.code.resize(S, 0);
+        let slots = self.slots();
+        self.request.resize(slots, 0);
+        self.end.resize(slots, 0);
+        self.start.resize(slots, 0);
+        self.amount.resize(slots, 0.0);
+        self.mode.resize(slots, 0);
+        restride(&mut self.affected, slots, size.flag_words());
+        restride(&mut self.weights, slots, size.bond_rows());
+        self.cause.resize(slots, 0);
+        self.reason.resize(slots, 0);
+        self.last.resize(slots, 0);
+        self.code.resize(slots, 0);
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.request.len() > S
-            || self.affected.len() > MAX_BONDS.div_ceil(32) * S
-            || self.weights.len() > MAX_BONDS * S
+        if self.request.len() > MAX_SCHEDULED_FIELDS
+            || self.end.len() > MAX_SCHEDULED_FIELDS
+            || self.start.len() > MAX_SCHEDULED_FIELDS
+            || self.amount.len() > MAX_SCHEDULED_FIELDS
+            || self.mode.len() > MAX_SCHEDULED_FIELDS
+            || self.cause.len() > MAX_SCHEDULED_FIELDS
+            || self.reason.len() > MAX_SCHEDULED_FIELDS
+            || self.last.len() > MAX_SCHEDULED_FIELDS
+            || self.code.len() > MAX_SCHEDULED_FIELDS
+            || self.affected.len() > MAX_BONDS.div_ceil(32) * MAX_SCHEDULED_FIELDS
+            || self.weights.len() > MAX_BONDS * MAX_SCHEDULED_FIELDS
         {
-            return Err("destruction.Scheduled exceeds 4 timed field slots".into());
+            return Err(format!(
+                "destruction.Scheduled exceeds {MAX_SCHEDULED_FIELDS} timed field slots"
+            ));
         }
         if !self.amount.iter().all(|v| v.is_finite())
             || !self.weights.iter().all(|v| v.is_finite())
@@ -1216,10 +1277,17 @@ impl DebrisComponent {
     }
 
     fn resize(&mut self, rows: usize) {
-        self.materials.resize(DEBRIS_PALETTE, 0);
-        self.styles.resize(DEBRIS_PALETTE, [0.0; 4]);
-        self.finish.resize(DEBRIS_PALETTE, [0.0; 4]);
-        self.counts.resize(DEBRIS_PALETTE, 0);
+        let palette = self
+            .materials
+            .len()
+            .max(self.styles.len())
+            .max(self.finish.len())
+            .max(self.counts.len())
+            .clamp(DEBRIS_PALETTE, MAX_DEBRIS_PALETTE);
+        self.materials.resize(palette, 0);
+        self.styles.resize(palette, [0.0; 4]);
+        self.finish.resize(palette, [0.0; 4]);
+        self.counts.resize(palette, 0);
         self.drift.resize(rows, [0.0; 3]);
         self.generation.resize(rows, 0);
         self.admitted.resize(rows, 0);
@@ -1229,12 +1297,14 @@ impl DebrisComponent {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.materials.len() > DEBRIS_PALETTE
-            || self.styles.len() > DEBRIS_PALETTE
-            || self.finish.len() > DEBRIS_PALETTE
-            || self.counts.len() > DEBRIS_PALETTE
+        if self.materials.len() > MAX_DEBRIS_PALETTE
+            || self.styles.len() > MAX_DEBRIS_PALETTE
+            || self.finish.len() > MAX_DEBRIS_PALETTE
+            || self.counts.len() > MAX_DEBRIS_PALETTE
         {
-            return Err("destruction.Debris palette arrays exceed 16 entries".into());
+            return Err(format!(
+                "destruction.Debris palette arrays exceed {MAX_DEBRIS_PALETTE} entries"
+            ));
         }
         if self.capacity > 65_536 {
             return Err("destruction.Debris.capacity must be within [0, 65536]".into());

@@ -34,9 +34,9 @@ pub fn parse_spot_component(entity_id: &str, raw: &world::npc::Spot) -> Result<c
 pub fn validate_config(config: &Config) -> Result<()> {
     let needs_profile =
         !config.agents.is_empty() || (config.policies.is_empty() && config.spots.is_empty());
-    if (needs_profile && config.profiles.is_empty()) || !(0.0..=64.).contains(&config.ambient) {
+    if (needs_profile && config.profiles.is_empty()) || !(0.0..=100_000.).contains(&config.ambient) {
         return Err(
-            "NPC config requires at least one profile when agents are present and ambient exposure 0–64"
+            "NPC config requires at least one profile when agents are present and ambient exposure 0–100000"
                 .into(),
         );
     }
@@ -65,11 +65,11 @@ pub fn validate_config(config: &Config) -> Result<()> {
     for (k, p) in &config.profiles {
         if ![p.range, p.hearing, p.proximity]
             .iter()
-            .all(|x| (0.0..=10_000.).contains(x))
+            .all(|x| (0.0..=100_000.).contains(x))
             || !(0.0..=360.).contains(&p.fov)
             || !unit(p.forward)
             || !offset(p.eye)
-            || !(0.0..=64.).contains(&p.min_exposure)
+            || !(0.0..=100_000.).contains(&p.min_exposure)
             || !(0.0..=1.).contains(&p.obstruction)
             || !(0.0..=1_000_000.).contains(&p.threshold)
             || p.sense_every == 0
@@ -101,7 +101,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
         }
     }
     for (k, t) in &config.targets {
-        if !offset(t.offset) || !(0.0..=64.).contains(&t.exposure) {
+        if !offset(t.offset) || !(0.0..=100_000.).contains(&t.exposure) {
             return Err(format!("npc.targets.{k}: invalid offset or exposure"));
         }
     }
@@ -110,18 +110,18 @@ pub fn validate_config(config: &Config) -> Result<()> {
             || l.source.as_ref().is_some_and(|v| !name(v))
             || l.origin.is_some_and(|v| !coordinate(v))
             || !offset(l.offset)
-            || !(0.001..=10_000.).contains(&l.radius)
-            || !(0.0..=64.).contains(&l.intensity)
+            || !(0.001..=100_000.).contains(&l.radius)
+            || !(0.0..=100_000.).contains(&l.intensity)
         {
             return Err(format!(
-                "npc.lights.{k}: supply one source or origin, positive radius and intensity 0–64"
+                "npc.lights.{k}: supply one source or origin, positive radius and intensity 0–100000"
             ));
         }
     }
     if config.sun.as_ref().is_some_and(|l| {
         !unit(l.direction)
-            || !(0.0..=64.).contains(&l.intensity)
-            || !(0.001..=10_000.).contains(&l.distance)
+            || !(0.0..=100_000.).contains(&l.intensity)
+            || !(0.001..=100_000.).contains(&l.distance)
     }) {
         return Err("npc.sun: invalid light direction, intensity or distance".into());
     }

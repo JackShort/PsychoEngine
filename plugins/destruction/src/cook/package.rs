@@ -45,10 +45,15 @@ fn debris(a: &Assembly, revision: u32) -> Result<Value> {
         finish.push(json!(f));
         counts.push(json!(count));
     }
-    styles.resize(16, json!([0, 0, 0, 0]));
-    finish.resize(16, json!([0, 0, 0, 0]));
-    counts.resize(16, json!(0));
-    let materials = padded(kinds.iter().map(|k| json!(tag(&json!(k)))), 16, json!(0));
+    require(
+        kinds.len() <= MAX_DEBRIS_PALETTE,
+        &format!("Debris palette exceeds {MAX_DEBRIS_PALETTE} materials"),
+    )?;
+    let palette_len = kinds.len().max(DEBRIS_PALETTE);
+    styles.resize(palette_len, json!([0, 0, 0, 0]));
+    finish.resize(palette_len, json!([0, 0, 0, 0]));
+    counts.resize(palette_len, json!(0));
+    let materials = padded(kinds.iter().map(|k| json!(tag(&json!(k)))), palette_len, json!(0));
     let mut values = json!({"revision":revision,"materials":materials,"styles":styles,"finish":finish,
             "counts":counts,"capacity":a.capacity});
     presentation::apply(effects, &mut values)?;

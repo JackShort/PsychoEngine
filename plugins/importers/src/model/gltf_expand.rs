@@ -16,10 +16,14 @@ const QUANTIZED: &str = "KHR_mesh_quantization";
 const BASISU: &str = "KHR_texture_basisu";
 const NAMES: [&str; 4] = [MESHOPT, DRACO, QUANTIZED, BASISU];
 /// Matches the total buffer allowance of the plain reader.
-const LIMIT: usize = 1024 * 1024 * 1024;
+const LIMIT: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
 const MAX_VIEWS: usize = 262_144;
 const MAX_ACCESSORS: usize = 262_144;
 const MAX_PRIMITIVES: usize = 262_144;
+const MAX_BUFFERS: usize = 16_384;
+const MAX_MESHES: usize = 65_536;
+const MAX_TEXTURES_EXPAND: usize = 65_536;
+const MAX_ACCESSOR_COUNT: usize = 300_000_000;
 
 fn uint(v: &Value, key: &str, default: Option<usize>) -> Result<usize> {
     match v.get(key) {
@@ -86,7 +90,7 @@ impl Expanded {
         }
         ensure!(
             bytes.len() <= LIMIT.saturating_sub(self.data.len()),
-            "expanded glTF geometry exceeds 384 MiB"
+            "expanded glTF geometry exceeds 4 GiB"
         );
         ensure!(self.views.len() < MAX_VIEWS, "too many glTF buffer views");
         let offset = self.data.len();
@@ -305,7 +309,7 @@ fn dequantize(target: &mut Value, out: &mut Expanded) -> Result<()> {
     );
     let width = components(target.opt("type").unwrap_or(""))?;
     let count = uint(target, "count", None)?;
-    ensure!((1..=9_000_000).contains(&count), "invalid accessor count");
+    ensure!((1..=MAX_ACCESSOR_COUNT).contains(&count), "invalid accessor count");
     let normalized = target["normalized"].as_bool().unwrap_or(false);
     let (bytes, stride) = out.view(uint(target, "bufferView", None)?)?;
     let element = width * size;
@@ -328,7 +332,12 @@ fn dequantize(target: &mut Value, out: &mut Expanded) -> Result<()> {
         (true, 2, false) => 65535.,
         _ => bail!("normalized 32-bit accessors are not supported"),
     };
-    let mut floats = Vec::with_capacity(count * width * 4);
+    let float_bytes = count
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= out.room())
+        .context("expanded glTF geometry exceeds 4 GiB")?;
+    let mut floats = Vec::with_capacity(float_bytes);
     let mut low = vec![f32::MAX; width];
     let mut high = vec![f32::MIN; width];
     for i in 0..count {
@@ -466,7 +475,7 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
             _ => bail!("glTF {key} is not an array within the import budget"),
         }
     };
-    let buffers = take(&mut doc, "buffers", 1024)?;
+    let buffers = take(&mut doc, "buffers", MAX_BUFFERS)?;
     let views = take(&mut doc, "bufferViews", MAX_VIEWS)?;
     let mut accessors = take(&mut doc, "accessors", MAX_ACCESSORS)?;
     let mut out = Expanded {
@@ -495,7 +504,7 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
                 while out.data.len() % 4 != 0 {
                     out.data.push(0);
                 }
-                ensure!(length <= out.room(), "glTF buffers exceed 384 MiB");
+                ensure!(length <= out.room(), "glTF buffers exceed 4 GiB");
                 out.data.extend_from_slice(&bytes[..length]);
                 Some((out.data.len() - length, length))
             }
@@ -549,7 +558,7 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
         out.views[i]["byteOffset"] = json!(out.data.len());
         out.data.extend_from_slice(&decoded);
     }
-    let mut meshes = take(&mut doc, "meshes", 4096)?;
+    let mut meshes = take(&mut doc, "meshes", MAX_MESHES)?;
     let mut total = 0usize;
     let mut decoded = BTreeSet::new();
     let mut geometry = BTreeSet::new();
@@ -610,7 +619,7 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
     // A texture that offers a KTX2 image uses it. The texture decoder reads
     // the container, so only the image reference has to move.
     if let Some(textures) = doc.get_mut("textures").and_then(Value::as_array_mut) {
-        ensure!(textures.len() <= 4096, "too many glTF textures");
+        ensure!(textures.len() <= MAX_TEXTURES_EXPAND, "too many glTF textures");
         for (i, texture) in textures.iter_mut().enumerate() {
             let Some(ext) = texture
                 .get_mut("extensions")

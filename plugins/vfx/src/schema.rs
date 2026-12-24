@@ -25,7 +25,7 @@ pub struct VfxBudgets {
     /// Maximum active GPU particle slots across all emitters (`1..=SAFE_MAX_U32`, default `2048`).
     /// Automatically raised to at least `plan.total_slots()` if an authored effect allocates more slots.
     pub max_slots: u32,
-    /// Maximum dynamic point lights submitted into core clustered lighting (`0..=256`).
+    /// Maximum dynamic point lights submitted into core clustered lighting (`0..=1024`).
     pub max_lights: u32,
     /// Maximum scene physics ray/sphere sweeps per fixed 60 Hz tick (`0..=SAFE_MAX_U32`).
     pub max_casts: u32,
@@ -287,7 +287,7 @@ pub struct VfxDecalComponent {
     /// Optional receiver material filter mode: `"allow"` or `"deny"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter_mode: Option<String>,
-    /// Positive receiver `materialIds` values (`1..=32` entries when `filter_mode` is set).
+    /// Positive receiver `materialIds` values (`1..=128` entries when `filter_mode` is set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_ids: Vec<u32>,
 }
@@ -567,24 +567,6 @@ impl VfxConfig {
     }
 }
 
-/// Sanitize an entity ID into a valid VFX identifier (ASCII letter start, max 63 chars).
-fn sanitize_id(prefix: &str, raw: &str, idx: usize) -> String {
-    let mut s = String::from(prefix);
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-            s.push(ch);
-        } else {
-            s.push('_');
-        }
-        if s.len() >= 54 {
-            break;
-        }
-    }
-    s.push('_');
-    s.push_str(&idx.to_string());
-    s
-}
-
 /// Build an authored schema-1 VFX emitter JSON object from a `VfxSourceComponent`.
 fn emitter_json_from_source(id: &str, src: &VfxSourceComponent) -> Value {
     let mut updates = Vec::new();
@@ -723,10 +705,18 @@ pub fn compile_project_vfx(project: &Project) -> Result<ProjectVfxBundle, String
     };
     config.validate()?;
 
+    struct SynthesizedArchetype {
+        alias: String,
+        emitter: Value,
+        per_instance_capacity: u32,
+        count: u32,
+    }
+
     let mut auto_instances = config.instances.clone();
     let mut standalone_preset: Option<String> = None;
-    let mut synthesized_emitters: Vec<Value> = Vec::new();
-    let mut synthetic_owners: Vec<(String, [f32; 3], u32, bool)> = Vec::new();
+    let mut archetypes: Vec<SynthesizedArchetype> = Vec::new();
+    let mut archetype_by_key: BTreeMap<String, usize> = BTreeMap::new();
+    let mut synthetic_owners: Vec<(usize, String, [f32; 3], u32, bool)> = Vec::new();
 
     for (idx, entity) in project.scene.entities.iter().enumerate() {
         if let Some(res) = read_entity_component::<VfxEmitterComponent>(
@@ -757,22 +747,64 @@ pub fn compile_project_vfx(project: &Project) -> Result<ProjectVfxBundle, String
         {
             let comp = res?;
             comp.validate()?;
-            if synthesized_emitters.len() < EMITTERS {
-                let eid = sanitize_id("src_", &entity.id, idx);
-                synthesized_emitters.push(emitter_json_from_source(&eid, &comp));
-                synthetic_owners.push((entity.id.clone(), [0.0; 3], idx as u32 + 1, config.reduced_flash));
-            }
+            let template = emitter_json_from_source("main", &comp);
+            let key = serde_json::to_string(&template).unwrap_or_default();
+            let arch_idx = if let Some(&existing) = archetype_by_key.get(&key) {
+                archetypes[existing].count = archetypes[existing].count.saturating_add(1);
+                existing
+            } else {
+                let arch_idx = archetypes.len();
+                let alias = format!("src{arch_idx}");
+                let mut emitter = template;
+                emitter["id"] = json!(alias);
+                archetypes.push(SynthesizedArchetype {
+                    alias,
+                    emitter,
+                    per_instance_capacity: comp.capacity,
+                    count: 1,
+                });
+                archetype_by_key.insert(key, arch_idx);
+                arch_idx
+            };
+            synthetic_owners.push((
+                arch_idx,
+                entity.id.clone(),
+                [0.0; 3],
+                (idx as u32).saturating_mul(2).saturating_add(1),
+                config.reduced_flash,
+            ));
         }
         if let Some(res) =
             read_entity_component::<VfxDecalComponent>(entity, VfxDecalComponent::COMPONENT_NAME)
         {
             let comp = res?;
             comp.validate()?;
-            if synthesized_emitters.len() < EMITTERS {
-                let eid = sanitize_id("decal_", &entity.id, idx);
-                synthesized_emitters.push(emitter_json_from_decal(&eid, &comp));
-                synthetic_owners.push((entity.id.clone(), [0.0; 3], idx as u32 + 1, config.reduced_flash));
-            }
+            let template = emitter_json_from_decal("main", &comp);
+            let key = serde_json::to_string(&template).unwrap_or_default();
+            let arch_idx = if let Some(&existing) = archetype_by_key.get(&key) {
+                archetypes[existing].count = archetypes[existing].count.saturating_add(1);
+                existing
+            } else {
+                let arch_idx = archetypes.len();
+                let alias = format!("decal{arch_idx}");
+                let mut emitter = template;
+                emitter["id"] = json!(alias);
+                archetypes.push(SynthesizedArchetype {
+                    alias,
+                    emitter,
+                    per_instance_capacity: 4,
+                    count: 1,
+                });
+                archetype_by_key.insert(key, arch_idx);
+                arch_idx
+            };
+            synthetic_owners.push((
+                arch_idx,
+                entity.id.clone(),
+                [0.0; 3],
+                (idx as u32).saturating_mul(2).saturating_add(2),
+                config.reduced_flash,
+            ));
         }
     }
 
@@ -780,28 +812,76 @@ pub fn compile_project_vfx(project: &Project) -> Result<ProjectVfxBundle, String
         effect.clone()
     } else if let Some(preset) = &config.preset {
         cook::preset_doc(preset)?
-    } else if !synthesized_emitters.is_empty() {
-        for (owner, pos, seed, reduced) in synthetic_owners {
-            auto_instances.push(VfxInstanceSpec {
-                effect: None,
-                position: pos,
-                owner: Some(owner),
-                seed,
-                priority: 0,
-                reduced_flash: reduced,
-                params: BTreeMap::new(),
-            });
+    } else if !archetypes.is_empty() {
+        if archetypes.len() > EMITTERS {
+            return Err(format!(
+                "scene declares {} distinct vfx.Source/vfx.Decal archetypes, exceeding the {EMITTERS} emitter slots per compiled VFX plan (share identical component configs across entities or author a composed effect)",
+                archetypes.len()
+            ));
         }
-        json!({
-            "schema": 1,
-            "id": "scene_vfx",
-            "seed": 1,
-            "quality": match config.budgets.quality {
-                VfxQualityPolicy::Adaptive => "adaptive",
-                VfxQualityPolicy::Fixed => "fixed",
-            },
-            "emitters": synthesized_emitters
-        })
+        for arch in &mut archetypes {
+            let total_cap = arch
+                .per_instance_capacity
+                .saturating_mul(arch.count)
+                .clamp(1, crate::plan::MAX_SLOTS);
+            arch.emitter["capacity"] = json!(total_cap);
+        }
+        let quality = match config.budgets.quality {
+            VfxQualityPolicy::Adaptive => "adaptive",
+            VfxQualityPolicy::Fixed => "fixed",
+        };
+        if archetypes.len() == 1 {
+            for (_, owner, pos, seed, reduced) in synthetic_owners {
+                auto_instances.push(VfxInstanceSpec {
+                    effect: None,
+                    position: pos,
+                    owner: Some(owner),
+                    seed,
+                    priority: 0,
+                    reduced_flash: reduced,
+                    params: BTreeMap::new(),
+                });
+            }
+            json!({
+                "schema": 1,
+                "id": "scene_vfx",
+                "seed": 1,
+                "quality": quality,
+                "emitters": [archetypes.into_iter().next().unwrap().emitter]
+            })
+        } else {
+            for (arch_idx, owner, pos, seed, reduced) in synthetic_owners {
+                auto_instances.push(VfxInstanceSpec {
+                    effect: Some(archetypes[arch_idx].alias.clone()),
+                    position: pos,
+                    owner: Some(owner),
+                    seed,
+                    priority: 0,
+                    reduced_flash: reduced,
+                    params: BTreeMap::new(),
+                });
+            }
+            let members: Vec<Value> = archetypes
+                .into_iter()
+                .map(|arch| {
+                    json!({
+                        "id": arch.alias,
+                        "source": {
+                            "schema": 1,
+                            "id": arch.alias,
+                            "seed": 1,
+                            "quality": quality,
+                            "emitters": [arch.emitter]
+                        }
+                    })
+                })
+                .collect();
+            json!({
+                "schema": 1,
+                "id": "scene_vfx",
+                "members": members
+            })
+        }
     } else if let Some(preset) = &standalone_preset {
         cook::preset_doc(preset)?
     } else {

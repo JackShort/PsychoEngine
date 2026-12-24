@@ -935,14 +935,19 @@ fn soft_fade_distance_compiles_validates_and_sets_soft_bit() {
 
 #[test]
 fn lifted_instances_lamps_and_budgets_work_beyond_legacy_16_cap() {
-    // 1. Validate lifted VfxBudgets ceilings (max_slots, max_lights = 256, max_casts)
+    // 1. Validate lifted VfxBudgets ceilings (max_slots, max_lights = 1024, max_casts)
     let budgets = VfxBudgets {
         max_slots: 100_000,
-        max_lights: 256,
+        max_lights: 1024,
         max_casts: 4096,
         ..VfxBudgets::default()
     };
     assert!(budgets.validate().is_ok());
+    let too_many_lights = VfxBudgets {
+        max_lights: (crate::plan::LAMP_CAPACITY as u32) + 1,
+        ..VfxBudgets::default()
+    };
+    assert!(too_many_lights.validate().is_err());
 
     // 2. Launch 256 simultaneous instances (testing > 16 and the wraparound slot index 255)
     let inst_doc = json!({
@@ -967,8 +972,6 @@ fn lifted_instances_lamps_and_budgets_work_beyond_legacy_16_cap() {
         assert!(state.inspect(r.handle).is_some(), "inspect failed for slot {i}");
         handles.push(r.handle);
     }
-    // 257th instance hits FULL cleanly
-    assert_eq!(state.play(&compiled.plan, 999, 0, [0.0; 3], 0).status, engine::FULL);
 
     state.step(&compiled.plan, 1, &mut engine::Empty);
     assert_eq!(state.stats(0).live, 256);
@@ -995,21 +998,74 @@ fn lifted_instances_lamps_and_budgets_work_beyond_legacy_16_cap() {
     let mut disp = vec![[[0.0f32; 4]; 17]; engine::INSTANCES];
     assert_eq!(state.display(&compiled.plan, &mut disp), 256);
 
+    // 257th equal-priority instance triggers Significance Manager eviction of oldest (handles[0])
+    let r257 = state.play(&compiled.plan, 999, 0, [0.0; 3], 0);
+    assert_eq!(r257.status, engine::ACCEPTED);
+    assert!(state.inspect(handles[0]).is_none(), "oldest instance must be evicted");
+    assert!(state.inspect(r257.handle).is_some(), "new instance must be active");
+    assert_eq!(state.stats(0).live, 255, "evicted instance's particle must be retired cleanly");
+
     // Stopping instance 255 works cleanly
     assert_eq!(state.stop(&compiled.plan, handles[255], engine::CLEAR, 0).status, engine::ACCEPTED);
     assert!(state.inspect(handles[255]).is_none());
 
-    // 3. Native point lights beyond legacy LAMP_CAPACITY = 16 (32 simultaneous native lights)
+    // Priority protection: lower-priority spawn does NOT evict higher-priority PLAYING instances,
+    // while equal/higher priority or DRAINING instances ARE evicted cleanly.
+    let mut prio_state = engine::State::boxed_empty();
+    let mut prio_handles = Vec::with_capacity(engine::INSTANCES);
+    for i in 0..engine::INSTANCES {
+        let r = prio_state.start_priority_slice(
+            &compiled.plan,
+            0,
+            (i + 1) as u32,
+            i as u32,
+            [i as f32, 0.0, 0.0],
+            0,
+            100,
+            &[],
+        );
+        assert_eq!(r.status, engine::ACCEPTED);
+        prio_handles.push(r.handle);
+    }
+    assert_eq!(
+        prio_state.play(&compiled.plan, 900, 0, [0.0; 3], 0).status,
+        engine::FULL,
+        "priority-0 spawn must not evict priority-100 playing instances"
+    );
+    let r_high = prio_state.start_priority_slice(
+        &compiled.plan,
+        0,
+        901,
+        0,
+        [0.0; 3],
+        0,
+        150,
+        &[],
+    );
+    assert_eq!(r_high.status, engine::ACCEPTED);
+    assert!(prio_state.inspect(prio_handles[0]).is_none());
+
+    // Mark prio_handles[10] as DRAINING -> even a priority-0 spawn evicts the draining slot first
+    assert_eq!(
+        prio_state.stop(&compiled.plan, prio_handles[10], engine::DRAIN, 0).status,
+        engine::ACCEPTED
+    );
+    let r_low = prio_state.play(&compiled.plan, 902, 0, [0.0; 3], 0);
+    assert_eq!(r_low.status, engine::ACCEPTED);
+    assert!(prio_state.inspect(prio_handles[10]).is_none());
+    assert!(prio_state.inspect(prio_handles[1]).is_some());
+
+    // 3. Native point lights beyond legacy LAMP_CAPACITY = 256 (300 simultaneous native lights)
     let mut lamp_doc = native_light_effect_doc();
-    lamp_doc["emitters"][0]["capacity"] = json!(64);
-    lamp_doc["emitters"][0]["spawn"]["bursts"] = json!([{"time": 0.0, "count": 32}]);
+    lamp_doc["emitters"][0]["capacity"] = json!(512);
+    lamp_doc["emitters"][0]["spawn"]["bursts"] = json!([{"time": 0.0, "count": 300}]);
     let proj = project_with_vfx(VfxConfig {
         enabled: true,
         effect: Some(lamp_doc),
         instances: vec![VfxInstanceSpec::default()],
         budgets: VfxBudgets {
             max_slots: 2048,
-            max_lights: 64,
+            max_lights: 1024,
             max_casts: 256,
             ..VfxBudgets::default()
         },
@@ -1041,7 +1097,148 @@ fn lifted_instances_lamps_and_budgets_work_beyond_legacy_16_cap() {
     VfxPlugin.post_physics(boxed.as_mut(), &mut tctx).unwrap();
     let mut lights: Vec<PluginLight> = Vec::new();
     VfxPlugin.light_feed(boxed.as_ref()).unwrap().collect_lights(&mut lights);
-    assert_eq!(lights.len(), 32, "must emit > 16 native lights after lifting LAMP_CAPACITY to 256");
+    assert_eq!(
+        lights.len(),
+        300,
+        "must emit > 256 native lights after lifting LAMP_CAPACITY to 1024"
+    );
+}
+
+#[test]
+fn round2_auto_instance_params_entity_dedup_and_decal_filter_128() {
+    // 1. Auto-instance applies ALL >4 parameters (no silent `.take(4)` truncation!)
+    let mut params_obj = serde_json::Map::new();
+    let mut inst_params = BTreeMap::new();
+    for i in 0..6 {
+        let name = format!("p{i}");
+        params_obj.insert(
+            name.clone(),
+            json!({ "type": "number", "min": 0.0, "max": 100.0, "default": 0.0, "smooth": 0.5 }),
+        );
+        inst_params.insert(name, json!((i + 1) as f64));
+    }
+    let param_doc = json!({
+        "schema": 1,
+        "id": "six_params",
+        "seed": 1,
+        "params": params_obj,
+        "emitters": [{
+            "id": "spark",
+            "capacity": 16,
+            "spawn": { "rate": 0 },
+            "init": { "life": 1.0, "width": 0.1 },
+            "render": [{ "type": "sprite" }]
+        }]
+    });
+    let proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(param_doc),
+        instances: vec![VfxInstanceSpec {
+            params: inst_params,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(VfxPlugin.validate_project(&proj).is_empty());
+    let boxed = VfxPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &proj.game.plugin_configs["vfx"],
+            seed: 1,
+        })
+        .unwrap();
+    let st = boxed.as_any().downcast_ref::<VfxState>().unwrap();
+    let inst = st.runtime.active_instances().next().expect("auto-instance active");
+    for i in 0..6 {
+        let name = format!("p{i}");
+        let slot = st.param_slots[&name] as usize;
+        let expected = (i + 1) as f32;
+        assert_eq!(inst.params[slot][0], expected, "param {name} truncated or missing");
+        assert_eq!(inst.targets[slot][0], expected, "target {name} truncated or missing");
+    }
+
+    // 2. >16 vfx.Source / vfx.Decal entities deduplicate into shared library members (zero drops)
+    //    and 64/128-ID decal filters validate cleanly.
+    let mut scene_proj = empty_project();
+    let shared_source = serde_json::to_value(VfxSourceComponent {
+        rate: 8.0,
+        capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..24 {
+        let mut e = blank_entity(&format!("torch_{i}"));
+        e.components
+            .plugin_data
+            .insert(VfxSourceComponent::COMPONENT_NAME.into(), shared_source.clone());
+        scene_proj.scene.entities.push(e);
+    }
+    let filter_ids_64: Vec<u32> = (1..=64u32).collect();
+    let shared_decal = serde_json::to_value(VfxDecalComponent {
+        filter_mode: Some("allow".into()),
+        material_ids: filter_ids_64,
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..10 {
+        let mut e = blank_entity(&format!("scorch_{i}"));
+        e.components
+            .plugin_data
+            .insert(VfxDecalComponent::COMPONENT_NAME.into(), shared_decal.clone());
+        scene_proj.scene.entities.push(e);
+    }
+    assert!(VfxPlugin.validate_project(&scene_proj).is_empty());
+    let bundle = schema::compile_project_vfx(&scene_proj).unwrap();
+    assert_eq!(bundle.auto_instances.len(), 34, "all 34 entities must spawn instances");
+    assert_eq!(bundle.compiled.plan.emitter_count, 2, "deduplicated into 2 member emitters");
+    assert_eq!(bundle.compiled.plan.emitters[0].capacity, 24 * 16);
+    assert_eq!(bundle.compiled.plan.emitters[1].capacity, 10 * 4);
+    assert_eq!(bundle.compiled.surfaces.len(), 8256);
+
+    let boxed_scene = VfxPlugin
+        .init(&InitCtx {
+            project: &scene_proj,
+            config: &Value::Null,
+            seed: 1,
+        })
+        .unwrap();
+    let st_scene = boxed_scene.as_any().downcast_ref::<VfxState>().unwrap();
+    assert_eq!(st_scene.runtime.active_instances().count(), 34);
+
+    // 3. >16 DISTINCT vfx.Source archetypes return an explicit error rather than silently dropping
+    let mut distinct_proj = empty_project();
+    for i in 0..17 {
+        let mut e = blank_entity(&format!("unique_src_{i}"));
+        e.components.plugin_data.insert(
+            VfxSourceComponent::COMPONENT_NAME.into(),
+            serde_json::to_value(VfxSourceComponent {
+                rate: (i + 1) as f32,
+                capacity: 16,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        distinct_proj.scene.entities.push(e);
+    }
+    assert!(
+        schema::compile_project_vfx(&distinct_proj).is_err(),
+        ">16 distinct vfx.Source archetypes must report an error instead of silently dropping"
+    );
+    assert!(!VfxPlugin.validate_project(&distinct_proj).is_empty());
+
+    // 4. Decal filter accepts up to 128 IDs and rejects 129
+    let decal_128 = VfxDecalComponent {
+        filter_mode: Some("deny".into()),
+        material_ids: (1..=128).collect(),
+        ..Default::default()
+    };
+    assert!(decal_128.validate().is_ok());
+    let decal_129 = VfxDecalComponent {
+        filter_mode: Some("deny".into()),
+        material_ids: (1..=129).collect(),
+        ..Default::default()
+    };
+    assert!(decal_129.validate().is_err());
 }
 
 // ============================================================================

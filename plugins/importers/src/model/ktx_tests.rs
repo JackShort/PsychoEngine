@@ -169,7 +169,7 @@ fn malformed_ktx2_images_fail_the_import_with_a_reason() {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     let (mut doc, data) = quad(&[(UASTC, "image/ktx2")], basis, true);
-    doc["textures"] = json!((0..5000).map(|_| json!({"source":0})).collect::<Vec<_>>());
+    doc["textures"] = json!((0..65_537).map(|_| json!({"source":0})).collect::<Vec<_>>());
     doc["extensionsUsed"] = json!(["KHR_texture_basisu"]);
     assert!(message("sign.glb", &glb((doc, data))).contains("too many glTF textures"));
 }

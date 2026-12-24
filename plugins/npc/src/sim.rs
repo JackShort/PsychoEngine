@@ -23,8 +23,8 @@ pub const MAX_PROBE_EVERY: u32 = 3600;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PNPC";
 const SNAPSHOT_VERSION: u32 = 1;
-const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
-const MAX_ID_BYTES: usize = 256;
+const MAX_SNAPSHOT_ENTRIES: usize = world::budgets::SAFE_MAX_COUNT;
+const MAX_ID_BYTES: usize = 1024;
 
 /// Canonicalize `-0.0` and non-finite floats so binary snapshots are bit-identical across platforms.
 #[inline]
@@ -367,7 +367,7 @@ impl PluginState for NpcPluginState {
                 "npc snapshot agent count {agent_count} exceeds limit"
             ));
         }
-        let mut agent_ids = Vec::with_capacity(agent_count);
+        let mut agent_ids = Vec::with_capacity(agent_count.min(c.bytes.len().saturating_sub(c.offset)));
         for _ in 0..agent_count {
             agent_ids.push(c.read_string()?);
         }
@@ -1108,5 +1108,43 @@ mod tests {
         assert_eq!(npc_state.last_blocked_count, 1);
         assert!(npc_state.hint("guard").unwrap().walkable);
         assert!(!npc_state.hint("raider").unwrap().walkable);
+    }
+
+    #[test]
+    fn snapshot_roundtrips_more_than_16384_agents_and_long_ids() {
+        let mut state = NpcPluginState {
+            enabled: true,
+            seed: 7,
+            tick: 10,
+            probe_every: 1,
+            nav_available: true,
+            ticks_processed: 10,
+            total_probes: 16_500,
+            walkable_probes: 16_500,
+            blocked_probes: 0,
+            last_walkable_count: 16_500,
+            last_blocked_count: 0,
+            agent_ids: Vec::with_capacity(16_501),
+            agent_hints: BTreeMap::new(),
+        };
+        for i in 0..16_500 {
+            state.agent_ids.push(format!("npc_{i:05}"));
+        }
+        let long_id = format!("actor_{}", "z".repeat(400));
+        state.agent_ids.push(long_id.clone());
+        state.agent_hints.insert(
+            long_id,
+            NavProbeHint {
+                last_probe_tick: 10,
+                walkable: true,
+                probe_position: [1.0, 0.0, 2.0],
+                last_walkable_position: Some([1.0, 0.0, 2.0]),
+                consecutive_blocked: 0,
+            },
+        );
+        let bytes = state.snapshot();
+        let mut restored = NpcPluginState::default();
+        restored.restore(&bytes).unwrap();
+        assert_eq!(restored, state);
     }
 }

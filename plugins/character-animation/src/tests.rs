@@ -1957,3 +1957,173 @@ mod author_tests {
         );
     }
 }
+
+#[test]
+fn clocks_query_handles_more_than_32_motion_matched_characters() {
+    let mut proj = base_project(true);
+    let (lib, ci, pages) = test_paged_library();
+    proj.scene.entities.push(entity_with_plugin_data(
+        "locoLib",
+        [0.0; 3],
+        vec![
+            ("Library", serde_json::to_value(&lib).unwrap()),
+            ("ContactIndex", serde_json::to_value(&ci).unwrap()),
+        ],
+    ));
+    for (pid, pcomp) in pages {
+        proj.scene.entities.push(entity_with_plugin_data(
+            &pid,
+            [0.0; 3],
+            vec![("MotionPage", serde_json::to_value(&pcomp).unwrap())],
+        ));
+    }
+    let mover = MoverComponent {
+        library: Some("locoLib".into()),
+        input: [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            [2.0, 4.0, 0.18, 0.0],
+            [0.0; 4],
+        ],
+        ..MoverComponent::default()
+    };
+    let mut actor_ids = Vec::new();
+    for i in 0..48usize {
+        let id = format!("char_{i:02}");
+        if i % 2 == 0 {
+            proj.scene.entities.push(entity_with_plugin_data(
+                &id,
+                [i as f32, 0.0, 0.0],
+                vec![("Mover", serde_json::to_value(&mover).unwrap())],
+            ));
+        } else {
+            let leader = format!("char_{:02}", i - 1);
+            proj.scene.entities.push(entity_with_plugin_data(
+                &id,
+                [i as f32, 0.0, 0.0],
+                vec![(
+                    "Follower",
+                    serde_json::to_value(FollowerComponent {
+                        leader: Some(leader),
+                        phase: 0.25,
+                        ..FollowerComponent::default()
+                    })
+                    .unwrap(),
+                )],
+            ));
+        }
+        actor_ids.push(id);
+    }
+
+    let mut h = SimHarness::new(&proj);
+    h.step_one();
+    let res = h.query("clocks", json!({"actors": actor_ids}));
+    assert_eq!(res["boundCount"], 48);
+    assert_eq!(res["clock"].as_array().unwrap().len(), 48);
+    assert_eq!(res["meta"].as_array().unwrap().len(), 48);
+    assert_eq!(res["bound"].as_array().unwrap().len(), 48);
+    assert_eq!(res["bound"][47], true);
+    assert_eq!(res["clock"][0][0], 1.0);
+    assert_eq!(res["clock"][46][0], 1.0);
+    assert_eq!(res["clock"][47][0], 1.0);
+}
+
+#[test]
+fn multiple_attention_plans_keyed_by_entity_id_coexist() {
+    let mut proj = base_project(true);
+    let rig = test_rig_component();
+    proj.scene.entities.push(entity_with_plugin_data(
+        "gazeRig",
+        [0.0; 3],
+        vec![("Rig", serde_json::to_value(&rig).unwrap())],
+    ));
+
+    let style = AttentionStyleComponent {
+        placement: [1, 0, 1, 2],
+        point: [0.0, 1.4, 5.0],
+        limits: [0.8, 0.4],
+        response: [12.0, 3.0],
+        noise: 0.01,
+        weight: 1.0,
+        ..AttentionStyleComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "styleShared",
+        [0.0; 3],
+        vec![("AttentionStyle", serde_json::to_value(&style).unwrap())],
+    ));
+
+    let plan_west = AttentionPlanComponent {
+        point: [0.0, 1.4, 0.0],
+        slots: 2,
+        changes: 2,
+        interval: 6,
+        fade: 4,
+        margin: 0.5,
+        radius: 10.0,
+        heading_history: true,
+        ..AttentionPlanComponent::default()
+    };
+    let plan_east = AttentionPlanComponent {
+        point: [100.0, 1.4, 0.0],
+        slots: 2,
+        changes: 2,
+        interval: 6,
+        fade: 4,
+        margin: 0.5,
+        radius: 10.0,
+        heading_history: true,
+        ..AttentionPlanComponent::default()
+    };
+    let member = AttentionMemberComponent {
+        style: Some("styleShared".into()),
+        cadence: 1,
+        capture: true,
+    };
+
+    for (name, x, maybe_plan) in [
+        ("w0", 0.5, Some(&plan_west)),
+        ("w1", 2.0, None),
+        ("e0", 100.5, Some(&plan_east)),
+        ("e1", 102.0, None),
+    ] {
+        let mut comps = vec![
+            (
+                "Posture",
+                serde_json::to_value(PostureComponent {
+                    rig: Some("gazeRig".into()),
+                    plant_mask: 0,
+                    ..PostureComponent::default()
+                })
+                .unwrap(),
+            ),
+            ("AttentionMember", serde_json::to_value(&member).unwrap()),
+        ];
+        if let Some(p) = maybe_plan {
+            comps.push(("AttentionPlan", serde_json::to_value(p).unwrap()));
+        }
+        proj.scene
+            .entities
+            .push(entity_with_plugin_data(name, [x, 0.0, 0.0], comps));
+    }
+
+    let issues = AnimationPlugin.validate_project(&proj);
+    assert!(issues.is_empty(), "multiple AttentionPlans should validate cleanly: {issues:?}");
+
+    let mut h = SimHarness::new(&proj);
+    for _ in 0..8 {
+        h.step_one();
+    }
+
+    assert_eq!(h.anim().attention_plans.len(), 2);
+    let pw = &h.anim().attention_plans["w0"];
+    let pe = &h.anim().attention_plans["e0"];
+    assert_eq!(pw.epoch, 2);
+    assert_eq!(pe.epoch, 2);
+    assert!(pw.active.iter().any(|x| x.as_deref() == Some("w0")));
+    assert!(pw.active.iter().any(|x| x.as_deref() == Some("w1")));
+    assert!(pe.active.iter().any(|x| x.as_deref() == Some("e0")));
+    assert!(pe.active.iter().any(|x| x.as_deref() == Some("e1")));
+}

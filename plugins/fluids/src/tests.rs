@@ -213,11 +213,16 @@ fn native_large_grid_removes_wasm_caps_and_packs_gpu_cleanly() {
     assert!(vol["contained"].as_f64().unwrap() > 0.0);
     assert!(vol["particles"].as_u64().unwrap() > 0);
 
-    // Verify GPU presentation packet safely downsampled to <=320 cells and <=96 parcels
+    // Verify GPU presentation packet packs 12x12x12 = 1728 cells & 256 parcels 1:1 without crushing to 320/96
     let header_shape = state.gpu_flow[0].rows[3];
     let gpu_cells = header_shape[0] * header_shape[1] * header_shape[2];
-    assert!(gpu_cells <= 320.0 && gpu_cells > 0.0);
-    assert!(header_shape[3] <= 96.0);
+    assert_eq!(header_shape[0], 12.0);
+    assert_eq!(header_shape[1], 12.0);
+    assert_eq!(header_shape[2], 12.0);
+    assert_eq!(gpu_cells, 1728.0);
+    assert_eq!(header_shape[3], 256.0);
+    assert_eq!(state.gpu_flow[0].rows[15][1], (16 + 2 * 1728) as f32);
+    assert!(state.gpu_flow_stride() >= (16 + 2 * 1728 + 2 * 256) as u32);
 }
 
 /// Water, smoke, and all that belongs to them stay where they are when the origin of a streamed
@@ -865,6 +870,37 @@ mod author_tests {
         assert!(!proj.game.plugin_configs.contains_key("fluids"));
         assert!(!FluidsPlugin.is_active(&proj));
     }
+
+    #[test]
+    fn cooker_accepts_more_than_two_detailed_regions_and_lifted_detail_bricks() {
+        let regions: Vec<Value> = (1..=4u32)
+            .map(|i| {
+                json!({
+                    "id": format!("fire_{i}"),
+                    "solver": "gas3d",
+                    "material": "fire",
+                    "mode": "combined",
+                    "size": [3.0, 4.0, 3.0],
+                    "resolution": [4, 6, 4],
+                    "center": [i as f64 * 5.0, 2.0, 0.0],
+                    "initialConcentration": 0.5,
+                    "initialHeat": 0.7,
+                    "detail": {"enabled": true, "share": 4}
+                })
+            })
+            .collect();
+        let source = json!({
+            "schema": 1,
+            "name": "four_fires",
+            "detailBricks": 4096,
+            "regions": regions
+        });
+        let compiled = cook_handle("compile", &json!({"source": source}))
+            .expect("4 detailed regions + 4096 detailBricks must compile cleanly");
+        assert_eq!(compiled["ok"], true);
+        let detail_list = compiled["allocation"]["detail"].as_array().unwrap();
+        assert_eq!(detail_list.len(), 4);
+    }
 }
 
 // ============================================================================
@@ -1045,6 +1081,33 @@ mod render_tests {
         assert_eq!(rep2["coarseSlots"], 4);
         assert_eq!(rep2["detailBricks"], 1024);
         assert_eq!(rep2["detailParticles"], 262_144);
+
+        // 5. > 2 simultaneous detailed 3D GPU regions (4 active detail slots) prepare cleanly.
+        let mut four_det_cfg = FluidsConfig {
+            detail_bricks: Some(1024),
+            detail_particles: Some(262_144),
+            ..FluidsConfig::default()
+        };
+        for i in 1..=4u32 {
+            four_det_cfg.regions.push(crate::schema::RegionConfig {
+                id: crate::schema::IdSpec::Num(i),
+                solver: crate::schema::SolverSpec::Code(SOLVER_GAS3D),
+                size: [3.0, 4.0, 3.0],
+                resolution: [4, 6, 4],
+                center: [i as f32 * 5.0, 2.0, 0.0],
+                initial_concentration: 0.5,
+                initial_heat: 0.7,
+                detail: Some(crate::schema::DetailConfig::default()),
+                ..Default::default()
+            });
+        }
+        let mut four_det_state =
+            FluidsState::from_project(&empty_project(), four_det_cfg, 23).unwrap();
+        step_state(&mut four_det_state, &empty_project(), 1);
+        coarse_inst.prepare(&gpu, Some(&four_det_state), &frame);
+        let rep3 = coarse_inst.report();
+        assert_eq!(rep3["detailActive"], true);
+        assert_eq!(rep3["detailSlots"], 4);
 
         let err2 = wait(scope2.pop());
         assert!(err2.is_none(), "DetailGpu wgpu validation error: {err2:?}");
@@ -1239,6 +1302,149 @@ fn configurable_detail_bricks_and_particles_preserve_defaults_and_scale() {
     assert_eq!(restored.detail_bricks(), 1024);
     assert_eq!(restored.detail_particles(), 262_144);
     assert_eq!(restored.snapshot(), snap);
+}
+
+#[test]
+fn more_than_two_detailed_3d_regions_pack_and_snapshot_cleanly() {
+    let proj = empty_project();
+
+    // 4 simultaneous detailed 3D GPU regions + lifted detailBricks (> old 2048 ceiling)
+    let mut cfg = FluidsConfig {
+        detail_bricks: Some(4096),
+        detail_particles: Some(262_144),
+        ..FluidsConfig::default()
+    };
+    for i in 1..=4u32 {
+        cfg.regions.push(crate::schema::RegionConfig {
+            id: crate::schema::IdSpec::Num(i),
+            solver: crate::schema::SolverSpec::Code(if i % 2 == 0 {
+                SOLVER_SHALLOW
+            } else {
+                SOLVER_GAS3D
+            }),
+            size: [4.0, 4.0, 4.0],
+            resolution: if i % 2 == 0 { [6, 1, 6] } else { [4, 6, 4] },
+            center: [i as f32 * 6.0, 2.0, 0.0],
+            initial_volume: if i % 2 == 0 { 4.0 } else { 0.0 },
+            initial_concentration: if i % 2 == 0 { 0.0 } else { 0.6 },
+            initial_heat: if i % 2 == 0 { 0.0 } else { 0.8 },
+            detail: Some(crate::schema::DetailConfig::default()),
+            ..Default::default()
+        });
+    }
+    cfg.validate().expect("4 detailed regions + 4096 bricks must validate");
+
+    let mut state = FluidsState::from_project(&proj, cfg, 77).unwrap();
+    step_state(&mut state, &proj, 2);
+    assert!(state.has_detail_active);
+    assert_eq!(state.detail_bricks(), 4096);
+
+    let packets = state.gpu_detail.as_ref().expect("gpu_detail must be populated");
+    assert_eq!(packets.spec.len(), 4);
+    assert_eq!(packets.ground.len(), 4);
+    assert_eq!(packets.region_ids, vec![1, 2, 3, 4]);
+    for s in 0..4usize {
+        assert_eq!(packets.spec[s][0][0], (s + 1) as f32);
+        assert_eq!(packets.spec[s][1][3], 4.0);
+        assert_eq!(packets.spec[s][4][3], (s as u32 * 1024) as f32);
+        assert_eq!(packets.spec[s][79][0], 4096.0);
+    }
+
+    // Bit-exact snapshot/restore round-trip with 4 detailed regions
+    let snap = state.snapshot();
+    let mut restored = FluidsState::from_project(&proj, FluidsConfig::default(), 0).unwrap();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.gpu_detail.as_ref().unwrap().spec.len(), 4);
+    assert_eq!(restored.snapshot(), snap);
+
+    // Dynamic Psychoscript command path also accepts > 2 detailed regions
+    let mut dyn_state = FluidsState::from_project(&proj, FluidsConfig::default(), 78).unwrap();
+    for i in 1..=4u32 {
+        assert_eq!(
+            run_cmd(
+                &mut dyn_state,
+                &proj,
+                "create",
+                json!({
+                    "region": i,
+                    "solver": SOLVER_GAS3D,
+                    "size": [3.0, 3.0, 3.0],
+                    "resolution": [4, 4, 4],
+                    "center": [i as f32 * 5.0, 1.5, 0.0],
+                    "initialConcentration": 0.5,
+                    "initialHeat": 0.5
+                }),
+            )["accepted"],
+            true
+        );
+        let det_ack = run_cmd(
+            &mut dyn_state,
+            &proj,
+            "detail",
+            json!({"region": i, "enabled": true}),
+        );
+        assert_eq!(det_ack["accepted"], true, "detail command rejected for region {i}: {det_ack}");
+    }
+    assert_eq!(dyn_state.gpu_detail.as_ref().unwrap().spec.len(), 4);
+
+    // Lifted MAX_DETAIL_BRICKS = 16_384 validates cleanly
+    let max_cfg = FluidsConfig {
+        detail_bricks: Some(crate::schema::MAX_DETAIL_BRICKS),
+        ..FluidsConfig::default()
+    };
+    assert_eq!(crate::schema::MAX_DETAIL_BRICKS, 16_384);
+    max_cfg.validate().unwrap();
+}
+
+#[test]
+fn coarse_gpu_presentation_packs_above_320_cells_and_96_parcels() {
+    let proj = empty_project();
+    let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 91).unwrap();
+
+    // 16x16x16 = 4096 cells (> old 320 cap) and 1024 parcels (> old 96 cap) pack 1:1
+    let ack = run_cmd(
+        &mut state,
+        &proj,
+        "create",
+        json!({
+            "region": 1,
+            "solver": SOLVER_FLIP3D,
+            "mode": 3,
+            "size": [8.0, 8.0, 8.0],
+            "resolution": [16, 16, 16],
+            "particles": 1024,
+            "maxSubsteps": 2,
+            "center": [0.0, 4.0, 0.0]
+        }),
+    );
+    assert_eq!(ack["accepted"], true, "4096-cell FLIP3D rejected: {ack}");
+    assert_eq!(state.gpu_flow[0].rows[3], [16.0, 16.0, 16.0, 1024.0]);
+    let expected_parcel_off = 16 + 2 * 4096;
+    let expected_rows = expected_parcel_off + 2 * 1024;
+    assert_eq!(state.gpu_flow[0].rows[15][1], expected_parcel_off as f32);
+    assert_eq!(state.gpu_flow[0].rows.len(), expected_rows);
+    assert_eq!(state.gpu_flow_stride(), expected_rows as u32);
+
+    // 32x32x32 = 32,768 cells (> GPU_CELLS = 16,384) downsamples cleanly to 16,384 cells
+    let ack2 = run_cmd(
+        &mut state,
+        &proj,
+        "create",
+        json!({
+            "region": 2,
+            "solver": SOLVER_GAS3D,
+            "mode": 3,
+            "size": [16.0, 16.0, 16.0],
+            "resolution": [32, 32, 32],
+            "maxSubsteps": 2,
+            "center": [20.0, 8.0, 0.0]
+        }),
+    );
+    assert_eq!(ack2["accepted"], true, "32768-cell GAS3D rejected: {ack2}");
+    let shape2 = state.gpu_flow[1].rows[3];
+    let gpu_cells2 = shape2[0] * shape2[1] * shape2[2];
+    assert!(gpu_cells2 <= crate::schema::GPU_CELLS as f32);
+    assert!(gpu_cells2 > 320.0, "must preserve high resolution above old 320 cap: {gpu_cells2}");
 }
 
 /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so

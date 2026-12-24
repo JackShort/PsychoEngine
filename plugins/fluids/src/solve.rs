@@ -9,8 +9,8 @@ use crate::math::{
 use crate::project::Stencil as GasStencil;
 use crate::radiation::{Emission, Thermal};
 use crate::schema::{
-    GPU_CELLS, GPU_FLOW_ROWS_PER_SLOT, GPU_PARCELS, MaterialProps, SOLVER_FLIP2D, SOLVER_GAS2D,
-    SOLVER_SHALLOW,
+    GPU_CELLS, GPU_FLOW_ROWS_PER_SLOT, GPU_PARCELS, LEGACY_GPU_CELLS, LEGACY_GPU_PARCELS,
+    MaterialProps, SOLVER_FLIP2D, SOLVER_GAS2D, SOLVER_SHALLOW,
 };
 use std::collections::BTreeMap;
 use world::arcade::Presentation;
@@ -39,17 +39,20 @@ pub struct Parcel {
     pub age: f32,
 }
 
-/// 848-row (`13,568 B`) GPU coarse presentation packet for one fluid slot.
+/// Dynamic GPU coarse presentation packet for one fluid slot (minimum 848 rows,
+/// scaling dynamically up to `GPU_CELLS` = 16,384 cells and `GPU_PARCELS` = 16,384 parcels).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuDisplaySlot {
-    pub rows: [Row; GPU_FLOW_ROWS_PER_SLOT],
+    pub rows: Vec<Row>,
 }
 
 impl GpuDisplaySlot {
     /// Move the domain and, if there is one, the field. The rest is relative to the domain.
     pub fn shift(&mut self, delta: V) {
-        shift_place(&mut self.rows[1], delta);
-        if self.rows[12][3] != 0.0 {
+        if self.rows.len() > 1 {
+            shift_place(&mut self.rows[1], delta);
+        }
+        if self.rows.len() > 12 && self.rows[12][3] != 0.0 {
             shift_place(&mut self.rows[10], delta);
         }
     }
@@ -58,7 +61,7 @@ impl GpuDisplaySlot {
 impl Default for GpuDisplaySlot {
     fn default() -> Self {
         Self {
-            rows: [[0.0; 4]; GPU_FLOW_ROWS_PER_SLOT],
+            rows: vec![[0.0; 4]; GPU_FLOW_ROWS_PER_SLOT],
         }
     }
 }
@@ -875,26 +878,35 @@ impl FluidRegion {
         self.domain.time = t;
     }
 
-    /// Pack this region into the 848-row coarse GPU `flow` slot layout.
+    /// Pack this region into a dynamically sized coarse GPU `flow` slot packet.
     ///
-    /// Regions with `<= 320` cells and `<= 96` parcels pack 1:1 with the shader layout;
-    /// larger native grids downsample cleanly to fit `<= 320` GPU cell slots and `<= 96`
-    /// GPU parcel slots without losing visual coverage.
+    /// Regions with `<= GPU_CELLS` (16,384) cells and `<= GPU_PARCELS` (16,384) parcels
+    /// pack 1:1 without loss; larger native grids downsample cleanly to fit `<= GPU_CELLS`
+    /// and `<= GPU_PARCELS`. Row 15.y carries the per-slot parcel start offset (`656` for
+    /// legacy small slots, `16 + 2 * gpu_cells` for expanded slots).
     pub fn pack_gpu_slot(&self, t: u32) -> GpuDisplaySlot {
         if let Some(cached) = &self.cached_display {
             return (**cached).clone();
         }
-        let mut out = GpuDisplaySlot::default();
         let a = &self.domain;
         if a.id == 0 {
-            return out;
+            return GpuDisplaySlot::default();
         }
         let m = &self.mat;
 
-        // Compute GPU-packed grid dimensions (exact when <= 320 cells).
+        // Compute GPU-packed grid dimensions (exact 1:1 up to GPU_CELLS = 16,384).
         let gpu_shape = fit_gpu_shape(a.shape);
         let gpu_cells = gpu_shape[0] * gpu_shape[1] * gpu_shape[2];
         let gpu_parcels = a.count.min(GPU_PARCELS);
+        let parcel_off = if gpu_cells <= LEGACY_GPU_CELLS && gpu_parcels <= LEGACY_GPU_PARCELS {
+            16 + 2 * LEGACY_GPU_CELLS
+        } else {
+            16 + 2 * gpu_cells
+        };
+        let total_rows = (parcel_off + 2 * gpu_parcels).max(GPU_FLOW_ROWS_PER_SLOT);
+        let mut out = GpuDisplaySlot {
+            rows: vec![[0.0; 4]; total_rows],
+        };
 
         let h = &mut out.rows;
         h[0] = [a.id as f32, a.solver as f32, a.mode as f32, t as f32];
@@ -925,7 +937,12 @@ impl FluidRegion {
         }
         h[13] = pack(a.frame, self.stats.solids as f32);
         h[14] = self.impact;
-        h[15] = [u32::from(self.detail.on()) as f32, 0.0, 0.0, 0.0];
+        h[15] = [
+            u32::from(self.detail.on()) as f32,
+            parcel_off as f32,
+            gpu_cells as f32,
+            gpu_parcels as f32,
+        ];
 
         if gpu_shape == a.shape {
             for (i, c) in self.cells.iter().take(gpu_cells.min(GPU_CELLS)).enumerate() {
@@ -933,7 +950,7 @@ impl FluidRegion {
                 h[17 + 2 * i] = [c.h, c.p, c.bed, c.solid];
             }
         } else {
-            // Box-filter downsample from larger native grid into <= 320 GPU cell slots.
+            // Box-filter downsample from larger native grid into <= GPU_CELLS slots.
             for gz in 0..gpu_shape[2] {
                 let z0 = gz * a.shape[2] / gpu_shape[2];
                 let z1 = ((gz + 1) * a.shape[2] / gpu_shape[2]).max(z0 + 1);
@@ -971,8 +988,8 @@ impl FluidRegion {
 
         if a.count <= GPU_PARCELS {
             for (i, p) in self.parcels.iter().take(gpu_parcels).enumerate() {
-                h[656 + 2 * i] = pack(p.x, p.m);
-                h[657 + 2 * i] = pack(p.v, p.age);
+                h[parcel_off + 2 * i] = pack(p.x, p.m);
+                h[parcel_off + 2 * i + 1] = pack(p.v, p.age);
             }
         } else {
             let active: Vec<&Parcel> = self.parcels[..a.count]
@@ -996,8 +1013,8 @@ impl FluidRegion {
                     1.0
                 };
                 for (i, p) in chosen.into_iter().enumerate() {
-                    h[656 + 2 * i] = pack(p.x, p.m * mass_scale);
-                    h[657 + 2 * i] = pack(p.v, p.age);
+                    h[parcel_off + 2 * i] = pack(p.x, p.m * mass_scale);
+                    h[parcel_off + 2 * i + 1] = pack(p.v, p.age);
                 }
             }
         }

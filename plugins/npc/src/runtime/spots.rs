@@ -8,12 +8,12 @@ use world::{
     physics::QueryIndex,
 };
 
-pub const MAX_CANDIDATES: usize = 64;
-pub const MAX_RETURNED: usize = 32;
-pub const MAX_CRITERIA: usize = 16;
-pub const MAX_NAV_BUDGET: usize = 4096;
-pub const MAX_RAYS: usize = 256;
-pub const MAX_THREATS: usize = 8;
+pub const MAX_CANDIDATES: usize = 4096;
+pub const MAX_RETURNED: usize = 1024;
+pub const MAX_CRITERIA: usize = 128;
+pub const MAX_NAV_BUDGET: usize = 262_144;
+pub const MAX_RAYS: usize = 16_384;
+pub const MAX_THREATS: usize = 256;
 
 fn yes() -> bool {
     true
@@ -592,16 +592,16 @@ impl SpotsQuery {
                 start_angle_deg,
                 ..
             } => {
-                if !(0.0..=100.).contains(min_radius)
-                    || !(0.05..=100.).contains(max_radius)
+                if !(0.0..=10_000.).contains(min_radius)
+                    || !(0.05..=10_000.).contains(max_radius)
                     || *max_radius < *min_radius
-                    || !(1..=8).contains(rings)
-                    || !(3..=32).contains(spokes)
-                    || snap_radius.is_some_and(|r| !(0.05..=32.).contains(&r))
+                    || !(1..=64).contains(rings)
+                    || !(3..=256).contains(spokes)
+                    || snap_radius.is_some_and(|r| !(0.05..=256.).contains(&r))
                     || !start_angle_deg.is_finite()
                     || start_angle_deg.abs() > 3600.
                 {
-                    return Err("spots.from.navRing: invalid radius, rings (1–8) or spokes (3–32)".into());
+                    return Err("spots.from.navRing: invalid radius (0–10000), rings (1–64) or spokes (3–256)".into());
                 }
             }
             Generator::NavGrid {
@@ -610,11 +610,11 @@ impl SpotsQuery {
                 snap_radius,
                 ..
             } => {
-                if !(0.1..=50.).contains(half_extent)
-                    || !(0.25..=20.).contains(spacing)
-                    || snap_radius.is_some_and(|r| !(0.05..=32.).contains(&r))
+                if !(0.1..=10_000.).contains(half_extent)
+                    || !(0.25..=1000.).contains(spacing)
+                    || snap_radius.is_some_and(|r| !(0.05..=256.).contains(&r))
                 {
-                    return Err("spots.from.navGrid: invalid halfExtent (0.1–50) or spacing (0.25–20)".into());
+                    return Err("spots.from.navGrid: invalid halfExtent (0.1–10000) or spacing (0.25–1000)".into());
                 }
             }
             Generator::Spots {
@@ -626,7 +626,7 @@ impl SpotsQuery {
                 if tags.len() > claims::MAX_SPOT_TAGS
                     || tags.iter().any(|t| !name(t))
                     || owner.as_ref().is_some_and(|o| !name(o))
-                    || max_distance.is_some_and(|d| !(0.0..=10_000.).contains(&d))
+                    || max_distance.is_some_and(|d| !(0.0..=1_000_000.).contains(&d))
                 {
                     return Err("spots.from.spots: invalid tags, owner or maxDistance".into());
                 }
@@ -639,7 +639,7 @@ impl SpotsQuery {
             } => {
                 if tag.as_ref().is_some_and(|t| !name(t))
                     || team.as_ref().is_some_and(|t| !name(t))
-                    || max_distance.is_some_and(|d| !(0.0..=10_000.).contains(&d))
+                    || max_distance.is_some_and(|d| !(0.0..=1_000_000.).contains(&d))
                 {
                     return Err("spots.from.actors: invalid tag, team or maxDistance".into());
                 }
@@ -651,8 +651,8 @@ impl SpotsQuery {
                     max_cost, weight, ..
                 } => {
                     check_weight(*weight).map_err(|e| format!("criteria[{i}]: {e}"))?;
-                    if max_cost.is_some_and(|m| !(0.0..=10_000.).contains(&m)) {
-                        return Err(format!("criteria[{i}]: maxCost outside 0–10000"));
+                    if max_cost.is_some_and(|m| !(0.0..=1_000_000.).contains(&m)) {
+                        return Err(format!("criteria[{i}]: maxCost outside 0–1000000"));
                     }
                 }
                 Criterion::PathCost {
@@ -663,7 +663,7 @@ impl SpotsQuery {
                     ..
                 } => {
                     check_weight(*weight).map_err(|e| format!("criteria[{i}]: {e}"))?;
-                    check_range(*min, *max, *prefer, 0., 10_000.)
+                    check_range(*min, *max, *prefer, 0., 1_000_000.)
                         .map_err(|e| format!("criteria[{i}]: {e}"))?;
                 }
                 Criterion::CoverFrom {
@@ -709,7 +709,7 @@ impl SpotsQuery {
                     ..
                 } => {
                     check_weight(*weight).map_err(|e| format!("criteria[{i}]: {e}"))?;
-                    check_range(*min, *max, *prefer, 0., 64.)
+                    check_range(*min, *max, *prefer, 0., 100_000.)
                         .map_err(|e| format!("criteria[{i}]: {e}"))?;
                     if offset.is_some_and(|v| !(-10.0..=20.).contains(&v)) {
                         return Err(format!("criteria[{i}]: offset outside -10..20"));
@@ -723,7 +723,7 @@ impl SpotsQuery {
                     ..
                 } => {
                     check_weight(*weight).map_err(|e| format!("criteria[{i}]: {e}"))?;
-                    check_range(*min, *max, *prefer, 0., 10_000.)
+                    check_range(*min, *max, *prefer, 0., 1_000_000.)
                         .map_err(|e| format!("criteria[{i}]: {e}"))?;
                 }
                 Criterion::Facing {
@@ -754,7 +754,7 @@ impl SpotsQuery {
                     ..
                 } => {
                     check_weight(*weight).map_err(|e| format!("criteria[{i}]: {e}"))?;
-                    check_range(*min, *max, *prefer, 0., 10_000.)
+                    check_range(*min, *max, *prefer, 0., 1_000_000.)
                         .map_err(|e| format!("criteria[{i}]: {e}"))?;
                     if team.as_ref().is_some_and(|t| !name(t))
                         || tag.as_ref().is_some_and(|t| !name(t))
@@ -963,12 +963,15 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
             };
             let snap_r = snap_radius.unwrap_or(1.5);
             let steps = (*half_extent / *spacing).floor() as i32;
+            let max_probes = query.max_candidates.saturating_mul(16).max(65_536);
+            let mut probes = 0usize;
             let mut seen = Set::<[i64; 3]>::new();
             'grid: for gz in -steps..=steps {
                 for gx in -steps..=steps {
-                    if raw_candidates.len() >= query.max_candidates {
+                    if raw_candidates.len() >= query.max_candidates || probes >= max_probes {
                         break 'grid;
                     }
+                    probes += 1;
                     let mut pt = [
                         (center_vec.x + f64::from(gx) * f64::from(*spacing)) as f32,
                         center_vec.y as f32,

@@ -15,23 +15,23 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) const EXTENSIONS: [&str; 3] = [".usd", ".usda", ".usdc"];
-const MAX_LAYERS: usize = 64;
+const MAX_LAYERS: usize = 1024;
 /// Layers in one composed layer stack, its sublayers counted per path.
-const MAX_STACK: usize = 256;
-const MAX_LAYER_BYTES: usize = 256 << 20;
-const MAX_TEXT: usize = 64 << 20;
+const MAX_STACK: usize = 4096;
+const MAX_LAYER_BYTES: usize = 2usize.saturating_mul(1024 * 1024 * 1024);
+const MAX_TEXT: usize = 512 << 20;
 /// Tokens, strings, fields, paths and specs of one crate.
 const MAX_TABLE: u64 = 1 << 20;
 /// Decoded bytes of one array, or of every sample of one animated attribute.
-const MAX_ARRAY: u64 = 256 << 20;
+const MAX_ARRAY: u64 = 2u64 << 30;
 const MAX_VISITS: usize = 8 << 20;
 const MAX_NESTING: usize = 32;
-const MAX_PRIMS: usize = 65_536;
-const MAX_DEPTH: usize = 64;
+const MAX_PRIMS: usize = 1_048_576;
+const MAX_DEPTH: usize = 256;
 const MAX_POINTS: usize = 200_000_000;
 const MAX_CORNERS: usize = 4096;
-const MAX_MATERIALS: usize = 1024;
-const MAX_SUBSETS: usize = 1024;
+const MAX_MATERIALS: usize = 16_384;
+const MAX_SUBSETS: usize = 16_384;
 const MAX_LINKS: usize = 8;
 const MAX_OPS: usize = 64;
 const MAX_INFLUENCES: usize = 64;
@@ -113,7 +113,7 @@ impl Budget<'_> {
                 .checked_mul(size)
                 .filter(|&total| total <= MAX_ARRAY)
                 .with_context(|| {
-                    format!("a USD array of {count} elements exceeds the 256 MiB import budget")
+                    format!("a USD array of {count} elements exceeds the 2 GiB import budget")
                 });
         }
         let mut total = 0u64;
@@ -121,7 +121,7 @@ impl Budget<'_> {
             total = total.saturating_add(bytes);
             ensure!(
                 total <= MAX_ARRAY,
-                "one USD attribute holds more than 256 MiB of samples"
+                "one USD attribute holds more than 2 GiB of samples"
             );
             Ok(())
         };
@@ -342,23 +342,23 @@ impl ar::Resolver for Archive {
 
 fn open(files: &Files, file: &str) -> Result<usd::Stage> {
     let mut layers = BTreeMap::new();
-    let mut total = 0;
+    let mut total: usize = 0;
     for (name, bytes) in files {
         let lower = name.to_lowercase();
         if !EXTENSIONS.iter().any(|e| lower.ends_with(e)) || name.contains("__MACOSX") {
             continue;
         }
-        total += bytes.len();
+        total = total.saturating_add(bytes.len());
         ensure!(
             layers.len() < MAX_LAYERS && total <= MAX_LAYER_BYTES,
-            "the archive holds more than {MAX_LAYERS} USD layers or 256 MiB of them"
+            "the archive holds more than {MAX_LAYERS} USD layers or 2 GiB of them"
         );
         if bytes.starts_with(openusd::usdc::MAGIC) {
             crate_budget(bytes).with_context(|| format!("USD layer {}", short(name)))?;
         } else {
             ensure!(
                 bytes.len() <= MAX_TEXT,
-                "USD text layer {} exceeds 64 MiB. Save it as a binary .usdc layer",
+                "USD text layer {} exceeds 512 MiB. Save it as a binary .usdc layer",
                 short(name)
             );
         }

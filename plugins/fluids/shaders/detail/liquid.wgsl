@@ -63,9 +63,10 @@ fn liquidDetail(r: u32, uv: vec2f, stop: f32, window: vec4f, px: vec2f) -> Detai
     var back = 0.0;
     var foam = 0.0;
     var total = 0.0;
+    let tile = vec2i(detailTileOrigin(r, textureDimensions(ranges)));
     for (var i = 0u; i < 16u; i++) {
         let o = vec2i(i32(i & 3u), i32(i >> 2u)) - 1;
-        let xy = clamp(base + o, vec2i(0), vec2i(size) - 1) + vec2i(0, i32(288u * r));
+        let xy = clamp(base + o, vec2i(0), vec2i(size) - 1) + tile;
         let m = textureLoad(ranges, xy, 0);
         if (m.x < 59000.0) {
             front = min(front, m.x);

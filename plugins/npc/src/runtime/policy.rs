@@ -4,12 +4,12 @@
 //! strict validation, bounded budgets and automatic `npc::Trace` emission.
 use super::*;
 
-pub const MAX_POLICIES: usize = 64;
-pub const MAX_MODES: usize = 64;
-pub const MAX_TRANSITIONS: usize = 256;
-pub const MAX_CONDITIONS: usize = 8;
-pub const MAX_SCORE_TERMS: usize = 8;
-pub const MAX_MODE_DATA_BYTES: usize = 1024;
+pub const MAX_POLICIES: usize = 1024;
+pub const MAX_MODES: usize = 1024;
+pub const MAX_TRANSITIONS: usize = 4096;
+pub const MAX_CONDITIONS: usize = 64;
+pub const MAX_SCORE_TERMS: usize = 64;
+pub const MAX_MODE_DATA_BYTES: usize = 65_536;
 const ANY: &str = "*";
 
 fn yes() -> bool {
@@ -943,10 +943,10 @@ impl Policy {
                 return Err(format!("transitions[{i}]: priority outside ±1,000,000"));
             }
             if let Some(reason) = &t.reason
-                && (reason.trim().is_empty() || reason.len() > 256)
+                && (reason.trim().is_empty() || reason.len() > 2048)
             {
                 return Err(format!(
-                    "transitions[{i}]: reason must be 1–256 non-blank bytes"
+                    "transitions[{i}]: reason must be 1–2048 non-blank bytes"
                 ));
             }
             for (j, c) in t.when.iter().enumerate() {

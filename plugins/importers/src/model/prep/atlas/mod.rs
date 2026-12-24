@@ -75,8 +75,8 @@ fn prepare_levels(source: &mut Source, settings: &Value) -> Result<(usize, Vec<b
     let requested = settings.int("triangles", 32_000)? as usize;
     let coarse = settings.int("coarseTriangles", (requested / 12).clamp(64, 2400) as u32)? as usize;
     ensure!(
-        (1..=MAX_TRIANGLES).contains(&requested) && (1..=500_000).contains(&coarse),
-        "triangles must be in 1..{MAX_TRIANGLES} and coarseTriangles in 1..500000"
+        (1..=MAX_TRIANGLES).contains(&requested) && (1..=MAX_TRIANGLES).contains(&coarse),
+        "triangles must be in 1..{MAX_TRIANGLES} and coarseTriangles in 1..{MAX_TRIANGLES}"
     );
     let mut removed = 0;
     let mut pose = Pose::default();

@@ -240,8 +240,8 @@ impl Config {
             .unwrap_or(mode == ReplicationMode::Lockstep && seats.len() <= DIAGNOSTICS_AUTO_OFF_SEATS);
         let checkpoint_bytes = a.int("checkpointBytes", 0)? as usize;
         ensure!(
-            checkpoint_bytes == 0 || (4096..=6 * 1024 * 1024).contains(&checkpoint_bytes),
-            "checkpointBytes must be 0 or 4096–6291456"
+            checkpoint_bytes == 0 || (4096..=128 * 1024 * 1024).contains(&checkpoint_bytes),
+            "checkpointBytes must be 0 or 4096–134217728"
         );
         let checkpoint_ops = a.int("checkpointOps", 0)? as usize;
         ensure!(

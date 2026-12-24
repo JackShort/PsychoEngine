@@ -873,4 +873,26 @@ mod fitting {
         source.indices[0] = 999;
         assert!(FitSettings::default().fit(&source).is_err());
     }
+    #[test]
+    fn lifted_fit_and_mesh_caps_accept_256_shapes_and_4m_vertices() {
+        assert_eq!(MAX_VERTICES, 4_194_304);
+        assert_eq!(MAX_INDICES, 12_582_912);
+        let input = prism();
+        for kind in [FitKind::Decompose, FitKind::Compound] {
+            let ok = FitSettings {
+                kind,
+                max_shapes: 256,
+                ..Default::default()
+            }
+            .fit(&input);
+            assert!(ok.is_ok(), "{kind:?} with max_shapes=256 failed: {ok:?}");
+            let over = FitSettings {
+                kind,
+                max_shapes: 257,
+                ..Default::default()
+            }
+            .fit(&input);
+            assert!(over.is_err(), "{kind:?} with max_shapes=257 should fail");
+        }
+    }
 }

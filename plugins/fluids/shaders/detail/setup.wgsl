@@ -13,6 +13,7 @@ fn ahead(now: f32, last: f32) -> f32 {
 @compute @workgroup_size(1, 1, 1)
 fn cs_main(@builtin(workgroup_id) id: vec3u) {
     let r = id.x;
+    if (r >= detailSlots()) { return; }
     let b = 80u * r;
     let c = 96u * r;
     let g = gridOf(r);
@@ -39,7 +40,7 @@ fn cs_main(@builtin(workgroup_id) id: vec3u) {
     let dt = select(f32(min(gap, 3u)) / 60.0, 0.0, reset);
     let cell = spec[b + 12u][q];
     let volume = spec[b + 12u].w;
-    let configured_p = max(spec[79].y, spec[159].y);
+    let configured_p = spec[b + 79u].y;
     let full_p = select(131072.0, configured_p, configured_p > 0.0);
     let room = select(full_p, max(256.0, floor(full_p * 0.25)), q == 1u) / max(1.0, spec[b + 1u].w);
     let ids = vec4f(spec[b + 21u].w, spec[b + 26u].w, spec[b + 31u].w, spec[b + 36u].w);
@@ -63,24 +64,30 @@ fn cs_main(@builtin(workgroup_id) id: vec3u) {
     let births = ctl[c + 3u].x;
     var seeds = 0.0;
     if (reset && g.kind == 2u) {
-        let fb = 848u * r;
+        let fb = detailFlowBase(r);
         let shape = flow[fb + 3u].xyz;
         let count = u32(shape.x * shape.y * shape.z);
         let size = flow[fb + 2u].xyz;
         let unit = size / shape;
         let area = select(unit.x * unit.y * unit.z, unit.x * unit.z, flow[fb].y == 3.0);
+        let buckets = min(320u, max(1u, count));
         var sum = 0.0;
         for (var k = 0u; k < 80u; k++) {
-            let i = 4u * k;
-            if (i < count && flow[fb + 17u + 2u * i].w == 0.0) { sum += area * flow[fb + 16u + 2u * i].w; }
-            let s0 = sum;
-            if (i + 1u < count && flow[fb + 19u + 2u * i].w == 0.0) { sum += area * flow[fb + 18u + 2u * i].w; }
-            let s1 = sum;
-            if (i + 2u < count && flow[fb + 21u + 2u * i].w == 0.0) { sum += area * flow[fb + 20u + 2u * i].w; }
-            let s2 = sum;
-            if (i + 3u < count && flow[fb + 23u + 2u * i].w == 0.0) { sum += area * flow[fb + 22u + 2u * i].w; }
-            let s3 = sum;
-            ctl[c + 16u + k] = vec4f(s0, s1, s2, s3);
+            var vals = vec4f(0.0);
+            for (var lane = 0u; lane < 4u; lane++) {
+                let bkt = 4u * k + lane;
+                if (bkt < buckets) {
+                    let i0 = (bkt * count) / buckets;
+                    let i1 = max(i0 + 1u, ((bkt + 1u) * count) / buckets);
+                    for (var i = i0; i < i1; i++) {
+                        if (i < count && flow[fb + 17u + 2u * i].w == 0.0) {
+                            sum += area * flow[fb + 16u + 2u * i].w;
+                        }
+                    }
+                }
+                vals[lane] = sum;
+            }
+            ctl[c + 16u + k] = vals;
         }
         ctl[c + 7u] = vec4f(sum, select(0.0, flow[fb + 8u].x * size.x * size.z, flow[fb].y > 3.0), 0.0, 0.0);
         seeds = min(room, floor((sum + ctl[c + 7u].y) / max(1e-12, cell)));

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const LOBBY_SUBSCRIPTION: &str = "__lobby__";
 pub(super) const DEFAULT_MAX_SPECTATORS: usize = 8;
-pub(super) const MAX_SPECTATORS_CAP: usize = 32;
+pub(super) const MAX_SPECTATORS_CAP: usize = 1024;
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const BAD_CODE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_BAD_CODES_PER_WINDOW: usize = 60;

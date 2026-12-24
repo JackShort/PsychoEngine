@@ -13,7 +13,8 @@ use crate::math::fnv1a_24;
 use crate::schema::{
     DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES, FluidColliderComponent, FluidDomainComponent,
     FluidEmitterComponent, FluidFieldComponent, FluidWatcherComponent, FluidsConfig, MAX_CELLS,
-    MAX_COLLIDERS, MAX_CUSTOM_MATERIALS, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES, MAX_FIELDS,
+    MAX_COLLIDERS, MAX_CUSTOM_MATERIALS, MAX_DETAIL_BRICKS, MAX_DETAIL_PARTICLES,
+    MAX_DETAIL_SLOTS, MAX_FIELDS,
     MAX_PARCELS, MAX_REGIONS, MAX_RESOLUTION_AXIS, MAX_SENSORS, MAX_SOURCES, MIN_DETAIL_BRICKS,
     MIN_DETAIL_PARTICLES, read_entity_component_raw, validate_project_issues,
 };
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use world::Project;
 
-const COOK_LIMIT: usize = 64 * 1024 * 1024;
+const COOK_LIMIT: usize = 512 * 1024 * 1024;
 pub const PRESETS: [&str; 9] = [
     "fire", "flood", "fountain", "volcano", "vortex", "campfire", "blaze", "burst", "mud",
 ];
@@ -610,7 +611,7 @@ pub fn patch_document(mut source: Value, args: &Value) -> CookResult<Value> {
 fn doc_notes() -> Value {
     json!({
         "version": 1,
-        "source": "Pass args.source or args.preset. Up to 512 KiB.",
+        "source": "Pass args.source or args.preset. Up to 512 MiB.",
         "edit": "Atomic JSON Pointer operations add, replace, remove and test. Supply ops[1..32]. Optional expected uses report.documentSha256 over canonical source.",
         "write": "Use fluids.configure with the returned pluginConfig (or preset name) to install into game.pluginConfigs.fluids."
     })
@@ -635,29 +636,27 @@ fn detail_plan(
     } else {
         0.0
     };
-    let share = share as u32;
+    let share = (share as u32).clamp(1, MAX_DETAIL_SLOTS as u32);
     let bricks = detail::normalize_bricks(pool_bricks);
     let particles_full = detail::normalize_particles(pool_particles);
-    let atlas_h = detail::atlas_height_for_bricks(bricks);
+    let atlas_h = detail::atlas_height_for_bricks_and_slots(bricks, share);
     let bricks_pair = [bricks, (bricks / 4).max(32)];
     let particles_pair = [particles_full, (particles_full / 4).max(256)];
     let rows = [0, 1].map(|q| {
+        let bricks_slot = (bricks_pair[q] / share).max(1);
+        let particles_slot = (particles_pair[q] / share).max(64);
         let n = detail::fit(
             size,
-            bricks_pair[q] / share,
-            particles_pair[q] / share,
+            bricks_slot,
+            particles_slot,
             volume,
-            atlas_h / share,
+            (atlas_h / share).max(16),
         )
         .map(|k| 8 * k);
         let spacing: [f64; 3] = std::array::from_fn(|k| size[k] as f64 / n[k] as f64);
-        let particles = if liquid {
-            particles_pair[q] / share
-        } else {
-            0
-        };
+        let particles = if liquid { particles_slot } else { 0 };
         json!({
-            "bricks": bricks_pair[q] / share,
+            "bricks": bricks_slot,
             "cells": n,
             "cellSize": spacing,
             "particles": particles,
@@ -690,15 +689,12 @@ fn detail_check(
 
 fn detail_share(config: &Value, others: &mut Vec<u64>, path: &str) -> CookResult<u64> {
     let n = match config.get("share") {
-        Some(v) => number(v, &format!("{path}.share"), 1.0, 2.0)? as u64,
+        Some(v) => number(v, &format!("{path}.share"), 1.0, MAX_DETAIL_SLOTS as f64)? as u64,
         None => 1,
     };
-    if others.len() >= 2 {
-        return Err(format!("{path} allows at most two detailed regions"));
-    }
-    if !others.is_empty() && (n != 2 || others.contains(&1)) {
+    if others.len() >= MAX_DETAIL_SLOTS {
         return Err(format!(
-            "{path}.share must be 2 on both regions when two regions use detail"
+            "{path} allows at most {MAX_DETAIL_SLOTS} detailed regions"
         ));
     }
     others.push(n);

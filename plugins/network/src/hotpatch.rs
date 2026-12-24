@@ -13,9 +13,9 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-pub(super) const MAX_PATCHES_PER_ROOM: usize = 32;
-pub(super) const MAX_HOTPATCH_BYTES: usize = 256 * 1024;
-const MAX_PATCH_ENTRIES: usize = 256;
+pub(super) const MAX_PATCHES_PER_ROOM: usize = 512;
+pub(super) const MAX_HOTPATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PATCH_ENTRIES: usize = 4096;
 
 /// Canonical JSON formatter matching JavaScript `JSON.stringify` with sorted object keys
 /// and integer-valued float normalization so Rust and JS compute byte-identical SHA-256 digests.

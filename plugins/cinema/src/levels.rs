@@ -31,7 +31,6 @@ pub(super) struct Scene {
     pub rigs: acting::Catalog,
     pub shapes: BTreeMap<String, framing::Shape>,
     pub obstacles: clearance::Moving,
-    pub light_count: usize,
     subjects: BTreeMap<String, Subject>,
     recorded: usize,
 }
@@ -110,12 +109,6 @@ impl Scene {
             );
             subjects.insert(id.clone(), subject);
         }
-        let light_count = p
-            .scene
-            .entities
-            .iter()
-            .filter(|e| e.components.light.is_some())
-            .count();
         let obstacles = clearance::Moving::new(
             p,
             &run.state,
@@ -142,7 +135,6 @@ impl Scene {
             subjects,
             shapes,
             obstacles,
-            light_count,
             recorded: 0,
         })
     }
@@ -182,8 +174,8 @@ impl Track {
         scene.recorded += 1;
         self.moving_samples += scene.obstacles.count();
         ensure!(
-            self.moving_samples <= 4_000_000,
-            "moving clearance checks exceed 96 MB, use a shorter take"
+            self.moving_samples <= clearance::MAX_MOVING_SAMPLES,
+            "moving clearance checks exceed 1 GiB, use a shorter take"
         );
         Ok(())
     }

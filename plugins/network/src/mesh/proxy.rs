@@ -31,9 +31,7 @@ use std::{
 use world::network_view::{RelevancyConfig, can_see};
 
 /// Maximum number of deduplicated recent `MeshEvent`s retained for seat delivery.
-const MAX_RECENT_EVENTS: usize = 1024;
-/// Maximum ancestor chain depth walked for parent promotion and topological sorting.
-const MAX_HIERARCHY_DEPTH: usize = 32;
+const MAX_RECENT_EVENTS: usize = 16_384;
 
 /// Bijective table mapping globally unique mesh entity IDs (`GlobalNetId`) to
 /// stable client-facing wire NetIDs (`1..`).
@@ -532,9 +530,8 @@ impl MeshProxy {
             let mut visited = BTreeSet::new();
             visited.insert(gid);
             let mut blocked = false;
-            let mut depth = 0usize;
             while let Some(parent_gid) = cur {
-                if depth >= MAX_HIERARCHY_DEPTH || !visited.insert(parent_gid) {
+                if !visited.insert(parent_gid) {
                     break;
                 }
                 if !allowed.contains(&parent_gid) {
@@ -546,7 +543,6 @@ impl MeshProxy {
                     .merged
                     .get(&parent_gid)
                     .and_then(|e| e.parent_global_id);
-                depth += 1;
             }
             if blocked {
                 blocked_children.insert(gid);
@@ -728,8 +724,7 @@ impl MeshProxy {
             let mut bundle = Vec::new();
             let mut visited = BTreeSet::new();
             let mut cur = wire_id;
-            let mut depth = 0usize;
-            while cur != 0 && depth < MAX_HIERARCHY_DEPTH && visited.insert(cur) {
+            while cur != 0 && visited.insert(cur) {
                 if !selected_set.contains(&cur) && candidates.contains_key(&cur) {
                     bundle.push(cur);
                 }
@@ -743,7 +738,6 @@ impl MeshProxy {
                             .map(|b| b.parent_net_id)
                     })
                     .unwrap_or(0);
-                depth += 1;
             }
 
             // Compute exact incremental wire cost for `bundle` + any new name bindings.
@@ -966,10 +960,7 @@ fn merged_hierarchy_depth(
     let mut visited = BTreeSet::new();
     visited.insert(cur);
     while let Some(parent) = merged.get(&cur).and_then(|e| e.parent_global_id) {
-        if depth >= MAX_HIERARCHY_DEPTH
-            || !visited.insert(parent)
-            || !merged.contains_key(&parent)
-        {
+        if !visited.insert(parent) || !merged.contains_key(&parent) {
             break;
         }
         depth += 1;
@@ -988,7 +979,7 @@ fn baseline_hierarchy_depth(
     visited.insert(cur);
     while let Some(ent) = baselines.get(&cur) {
         let parent = ent.parent_net_id;
-        if parent == 0 || depth >= MAX_HIERARCHY_DEPTH || !visited.insert(parent) {
+        if parent == 0 || !visited.insert(parent) {
             break;
         }
         depth += 1;

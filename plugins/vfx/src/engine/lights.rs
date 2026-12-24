@@ -37,24 +37,11 @@ fn inside([x, y, z]: Vec3) -> bool {
 
 // Sort by descending priority then ascending stable ID. Slot is payload.
 type Key = (u32, u32, usize);
-#[inline(never)]
-fn insert(top: &mut [Key; LAMP_CAPACITY], len: &mut usize, key: Key) {
-    let mut k = (*len).min(LAMP_CAPACITY - 1);
-    if *len < LAMP_CAPACITY {
-        *len += 1;
-    }
-    while k != 0 && key < top[k - 1] {
-        k -= 1
-    }
-    top.copy_within(k..(*len - 1), k + 1);
-    top[k] = key;
-}
 
 impl State {
     pub(super) fn select_lights(&mut self, plan: &Plan) {
-        // Keep the best LAMP_CAPACITY sort keys without sorting the full pool.
-        let mut top = [(u32::MAX, u32::MAX, usize::MAX); LAMP_CAPACITY];
-        let mut top_len = 0usize;
+        // Keep the best LAMP_CAPACITY sort keys on the heap without fixed stack arrays.
+        let mut top: Vec<Key> = Vec::new();
         for (ei, e) in emitters(plan).iter().enumerate() {
             if e.flags & plan::NATIVE_LIGHT == 0 {
                 continue;
@@ -73,10 +60,7 @@ impl State {
                 } else {
                     let (now, prev) = projected(e, v, a, self.tick);
                     if inside(now) & inside(prev) {
-                        let key = (!spec.priority, a.id, ix);
-                        if top_len < LAMP_CAPACITY || key < top[LAMP_CAPACITY - 1] {
-                            insert(&mut top, &mut top_len, key);
-                        }
+                        top.push((!spec.priority, a.id, ix));
                         // Winners get their final rank only after all emitters.
                         OVERFLOW
                     } else {
@@ -86,10 +70,12 @@ impl State {
                 a.light_status = status;
             }
         }
-        for (rank, (_, _, ix)) in top[..top_len].iter().copied().enumerate() {
-            if ix == usize::MAX {
-                break;
-            }
+        if top.len() > LAMP_CAPACITY {
+            top.select_nth_unstable(LAMP_CAPACITY);
+            top.truncate(LAMP_CAPACITY);
+        }
+        top.sort_unstable();
+        for (rank, (_, _, ix)) in top.into_iter().enumerate() {
             self.particles[ix].light_status = (rank + 1) as u32;
         }
     }

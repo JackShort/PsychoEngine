@@ -388,8 +388,8 @@ pub fn dispatch_with(
             let outcome = adapter.apply(id, &change, package.as_ref(), &mut state)?;
             let text = serde_json::to_string(&state)?;
             ensure!(
-                text.len() <= 4 * 1024 * 1024,
-                "provider state exceeds 4 MiB"
+                text.len() <= 64 * 1024 * 1024,
+                "provider state exceeds 64 MiB"
             );
             sql.execute("INSERT INTO game_service_state(owner,document) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET document=excluded.document",params![owner,text])?;
             match outcome {

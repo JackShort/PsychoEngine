@@ -34,7 +34,7 @@ struct DimQuad {
     out.region = r;
     let verts = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
     out.clip = vec4f(verts[i], 0.0, 1.0);
-    if (spec[80u * r].y < 0.5 || spec[80u * r + 10u].w <= 0.0 || f.sun.y < 0.005) {
+    if (r >= detailSlots() || spec[80u * r].y < 0.5 || spec[80u * r + 10u].w <= 0.0 || f.sun.y < 0.005) {
         out.clip = vec4f(2.0, 2.0, 2.0, 1.0);
     }
     return out;

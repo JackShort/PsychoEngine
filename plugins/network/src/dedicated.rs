@@ -1160,7 +1160,10 @@ mod tests {
         fails(&["--project", "game", "--linger-seconds", "601"], "--linger-seconds is 0 to 600");
         fails(&["--project", "game", "--interval-ticks", "0"], "--interval-ticks is 1 to 3600");
         fails(&["--project", "game", "--interval-ticks", "3601"], "--interval-ticks is 1 to 3600");
-        fails(&["--project", "game", "--spectators", "33"], "--spectators is 0 to 32");
+        fails(
+            &["--project", "game", "--spectators", &(lobby::MAX_SPECTATORS_CAP + 1).to_string()],
+            &format!("--spectators is 0 to {}", lobby::MAX_SPECTATORS_CAP),
+        );
         fails(&["--project", "game", "--min-ready", "0"], &format!("--min-ready is 1 to {MAX_SEATS}"));
         fails(&["--project", "game", "--min-ready", "x"], &format!("--min-ready is 1 to {MAX_SEATS}"));
         fails(&["--project", "game", "--relay", "ws://r/", "--bind", "0.0.0.0:1"], "belong to a direct listener");

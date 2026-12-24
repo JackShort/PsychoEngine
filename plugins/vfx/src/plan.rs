@@ -19,7 +19,7 @@ pub const MODULE_EVENT: u32 = 4;
 pub const NATIVE_LIGHT: u32 = 1 << 7; // Emitter.flags
 pub const NATIVE_DRAW: u32 = 1 << 29; // Particle channel, never the screen-light bit
 /// Maximum dynamic native point lights submitted per tick (matches core `MAX_LAMPS`).
-pub const LAMP_CAPACITY: usize = 256;
+pub const LAMP_CAPACITY: usize = 1024;
 // Reserved plan flag. The GPU program is an immutable project product.
 pub const PRESENTATION: u32 = 1 << 1;
 // Extend the existing optional display channel with instance age and ownership.

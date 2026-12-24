@@ -8,12 +8,14 @@
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) id: vec3u) {
-    let r = id.x / 256u;
+    let sun_cols = max(2u, textureDimensions(sunmapOut).x / 256u);
+    let r = (id.y / 256u) * sun_cols + (id.x / 256u);
+    if (r >= detailSlots()) { return; }
     let g = gridOf(r);
     if (g.kind == 0u || fu.sun.y < 0.005) { return; }
     let b = 80u * r;
     let sf = sunFrame(r);
-    let uv = (vec2f(vec2u(id.x % 256u, id.y)) + 0.5) / 256.0;
+    let uv = (vec2f(vec2u(id.x % 256u, id.y % 256u)) + 0.5) / 256.0;
     let start = sf.c + sf.radius * ((2.0 * uv.x - 1.0) * sf.u + (2.0 * uv.y - 1.0) * sf.v + fu.sun.xyz);
     let q = spec[b + 2u];
     let undo = vec4f(-q.xyz, q.w);

@@ -578,19 +578,6 @@ fn arg_u32_array<const N: usize>(args: &Value, name: &str) -> [u32; N] {
     })
 }
 
-fn arg_vec4_array<const N: usize>(args: &Value, name: &str) -> [[f32; 4]; N] {
-    let Some(arr) = args.get(name).and_then(Value::as_array) else {
-        return [[0.0; 4]; N];
-    };
-    std::array::from_fn(|i| match arr.get(i) {
-        Some(Value::Number(n)) => [n.as_f64().unwrap_or(0.0) as f32, 0.0, 0.0, 0.0],
-        Some(Value::Array(row)) => {
-            std::array::from_fn(|j| row.get(j).and_then(Value::as_f64).unwrap_or(0.0) as f32)
-        }
-        _ => [0.0; 4],
-    })
-}
-
 fn arg_mat4_array<const N: usize>(args: &Value, name: &str) -> [[f32; 16]; N] {
     let Some(arr) = args.get(name).and_then(Value::as_array) else {
         return [[0.0; 16]; N];
@@ -601,6 +588,33 @@ fn arg_mat4_array<const N: usize>(args: &Value, name: &str) -> [[f32; 16]; N] {
         }
         _ => [0.0; 16],
     })
+}
+
+fn arg_param_overrides(args: &Value) -> Option<Vec<(u32, [f32; 4])>> {
+    let count = arg_u32(args, "count") as usize;
+    if count > 16 {
+        return None;
+    }
+    let keys = args.get("params").and_then(Value::as_array);
+    let vals = args.get("values").and_then(Value::as_array);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let k = match keys.and_then(|arr| arr.get(i)) {
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+            Some(Value::String(s)) => cook::key(s),
+            _ => 0,
+        };
+        let v = match vals.and_then(|arr| arr.get(i)) {
+            Some(Value::Number(n)) => [n.as_f64().unwrap_or(0.0) as f32, 0.0, 0.0, 0.0],
+            Some(Value::Bool(b)) => [u32::from(*b) as f32, 0.0, 0.0, 0.0],
+            Some(Value::Array(row)) => {
+                std::array::from_fn(|j| row.get(j).and_then(Value::as_f64).unwrap_or(0.0) as f32)
+            }
+            _ => [0.0; 4],
+        };
+        out.push((k, v));
+    }
+    Some(out)
 }
 
 fn reply_json(r: engine::Reply) -> Value {
@@ -677,22 +691,26 @@ impl SimPlugin for VfxPlugin {
             let effect_key = inst.effect.as_deref().map(cook::key).unwrap_or(0);
             let owner_key = inst.owner.as_deref().map(cook::key).unwrap_or(0);
             let req = (idx as u32) + 1;
-            let mut param_keys = [0u32; 4];
-            let mut param_vals = [[0.0f32; 4]; 4];
-            let mut count = 0u32;
-            for (k, v) in inst.params.iter().take(4) {
-                param_keys[count as usize] = cook::key(k);
-                param_vals[count as usize] = if let Some(n) = v.as_f64() {
-                    [n as f32, 0.0, 0.0, 0.0]
-                } else if let Some(arr) = v.as_array() {
-                    std::array::from_fn(|j| arr.get(j).and_then(Value::as_f64).unwrap_or(0.0) as f32)
-                } else {
-                    [0.0; 4]
-                };
-                count += 1;
-            }
-            let r = if inst.priority > 0 || count > 0 {
-                runtime.start_priority(
+            let overrides: Vec<(u32, [f32; 4])> = inst
+                .params
+                .iter()
+                .map(|(k, v)| {
+                    let val = if let Some(n) = v.as_f64() {
+                        [n as f32, 0.0, 0.0, 0.0]
+                    } else if let Some(b) = v.as_bool() {
+                        [u32::from(b) as f32, 0.0, 0.0, 0.0]
+                    } else if let Some(arr) = v.as_array() {
+                        std::array::from_fn(|j| {
+                            arr.get(j).and_then(Value::as_f64).unwrap_or(0.0) as f32
+                        })
+                    } else {
+                        [0.0; 4]
+                    };
+                    (cook::key(k), val)
+                })
+                .collect();
+            let r = if inst.priority > 0 || !overrides.is_empty() {
+                runtime.start_priority_slice(
                     &bundle.compiled.plan,
                     effect_key,
                     req,
@@ -700,9 +718,7 @@ impl SimPlugin for VfxPlugin {
                     inst.position,
                     owner_key,
                     inst.priority,
-                    count,
-                    param_keys,
-                    param_vals,
+                    &overrides,
                 )
             } else {
                 runtime.start(
@@ -1216,7 +1232,10 @@ impl SimPlugin for VfxPlugin {
                         return Ok(json!({"status": engine::MISSING, "handle": 0}));
                     }
                 }
-                let r = s.runtime.start_priority(
+                let Some(overrides) = arg_param_overrides(args) else {
+                    return Ok(json!({"status": engine::REJECTED, "handle": 0}));
+                };
+                let r = s.runtime.start_priority_slice(
                     &s.plan,
                     arg_u32(args, "effect"),
                     arg_u32(args, "request"),
@@ -1224,9 +1243,7 @@ impl SimPlugin for VfxPlugin {
                     arg_vec3(args, "position"),
                     owner,
                     arg_u32(args, "priority"),
-                    arg_u32(args, "count"),
-                    arg_u32_array(args, "params"),
-                    arg_vec4_array(args, "values"),
+                    &overrides,
                 );
                 Ok(reply_json(r))
             }
@@ -1244,16 +1261,17 @@ impl SimPlugin for VfxPlugin {
                     }
                 }
                 let r = if matches!(method, "playSet" | "startSet") {
-                    s.runtime.start_set(
+                    let Some(overrides) = arg_param_overrides(args) else {
+                        return Ok(json!({"status": engine::REJECTED, "handle": 0}));
+                    };
+                    s.runtime.start_set_slice(
                         &s.plan,
                         effect,
                         arg_u32(args, "request"),
                         arg_u32(args, "seed"),
                         arg_vec3(args, "position"),
                         owner,
-                        arg_u32(args, "count"),
-                        arg_u32_array(args, "params"),
-                        arg_vec4_array(args, "values"),
+                        &overrides,
                     )
                 } else {
                     s.runtime.start(

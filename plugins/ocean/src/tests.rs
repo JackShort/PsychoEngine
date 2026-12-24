@@ -581,7 +581,8 @@ fn gpu_agreement_fixture() {
             }
         }
     }
-    assert!(validate_point([1.0, 0.0, 10_001.0]).is_err());
+    assert!(validate_point([1.0, 0.0, 10_001.0]).is_ok());
+    assert!(validate_point([1.0, 0.0, 100_001.0]).is_err());
     assert!(validate_point([0.0, f32::NAN, 0.0]).is_err());
 }
 
@@ -1198,6 +1199,28 @@ mod author_tests {
         assert_eq!(hull["op"], "create");
         assert_eq!(hull["id"], compiled["plan"]["actors"][0]["id"]);
         assert_eq!(hull["at"], compiled["plan"]["actors"][0]["center"]);
+
+        // 8. >512 KiB ocean source & compiled plan accepted under 64 MiB COOK_LIMIT,
+        //    plus coordinates beyond ±10_000 m and lifted buoyancy hull caps.
+        let mut big = preset_document("shore").unwrap();
+        let ripples: Vec<Value> = (0..10_000u32)
+            .map(|i| {
+                json!({
+                    "tick": i + 1,
+                    "point": [(i % 200) as f64 * 100.0 - 50_000.0, 25_000.0],
+                    "amplitude": 0.2,
+                    "radius": 1.0
+                })
+            })
+            .collect();
+        big["ripples"] = json!(ripples);
+        assert!(serde_json::to_vec(&big).unwrap().len() > 512 * 1024);
+        let big_compiled = cook_handle("compile", &json!({"source": big})).unwrap();
+        assert_eq!(big_compiled["ok"], true);
+        assert!(serde_json::to_vec(&big_compiled["plan"]).unwrap().len() > 512 * 1024);
+        assert!(validate_point([50_000.0, 12_000.0, -75_000.0]).is_ok());
+        assert_eq!(crate::geometry::VERTICES, 256);
+        assert_eq!(crate::geometry::TRIANGLES, 508);
         assert_eq!(hull["components"]["PluginData"]["ocean.Hull"], json!({}));
     }
 

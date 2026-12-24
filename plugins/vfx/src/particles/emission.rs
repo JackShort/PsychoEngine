@@ -788,7 +788,7 @@ impl Simulation {
                     .ribbon
                     .as_ref()
                     .filter(|r| r.enabled)
-                    .map_or(0u32, |r| r.segments.clamp(1, 16));
+                    .map_or(0u32, |r| r.segments.clamp(1, 256));
                 let sprite_slots = config.capacity.saturating_mul(ribbon_segments.max(1));
                 let add_trail_hist = if ribbon_segments >= 2 {
                     config.capacity.saturating_mul(ribbon_segments + 1)
@@ -2864,5 +2864,48 @@ mod tests {
             assert!(places.iter().eq(live.iter().map(|(_, place)| place)), "{label}: some are lost or double");
             assert!(sorted[live.len()..].iter().all(|s| s.pos == [0.; 4]), "{label}: the dead are not last");
         }
+    }
+
+    #[test]
+    fn gpu_stateful_ribbon_supports_more_than_16_segments() {
+        let Some((d, _q)) = gpu() else { return };
+        let cfg = world::particles::Config {
+            capacity: 8,
+            lifetime: 2.0,
+            velocity: [0.0, 2.0, 0.0],
+            spread: [0.1, 0.1, 0.1],
+            radius: [0.05, 0.02],
+            opacity: 0.9,
+            gpu_sim: true,
+            ribbon: Some(world::particles::Ribbon {
+                enabled: true,
+                width: 0.04,
+                segments: 64,
+                stretch: 1.0,
+            }),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let mut project = world::fixtures::example();
+        project.game.play = Some(world::Play::default());
+        project.game.terrain = Some(world::Terrain::default());
+        project.kits.clear();
+        project.game.requirements.clear();
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [
+                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,5,18]},"Camera":{"target":[0,1.5,0],"fov":55}}},
+                {"id":"long_ribbon","name":"LongRibbon","components":{"Transform":{"translation":[0,1.0,0]},
+                    "Emitter":{"kind":"motes","rate":12.0,"color":"#44ccff","simulation":cfg}}}
+            ]
+        }))
+        .unwrap();
+        let sim = Simulation::new(&d, &project);
+        assert_eq!(sim.stateful_sites.len(), 1);
+        assert_eq!(sim.stateful_sites[0].ribbon_segments, 64);
+        assert_eq!(sim.stateful_sites[0].sprite_slots, 8 * 64);
+        assert_eq!(sim.capacity, 8 * 64);
+        assert_eq!(sim.report(None)["modeled"]["sources"][0]["ribbonSegments"], json!(64));
     }
 }

@@ -46,12 +46,16 @@ fn vfx_receives_decal(bits: u32, pixel: vec2i) -> bool {
     if (receiver == 0u) {
         return false;
     }
-    let start = 4u + 8u * vfx_emitter(bits);
+    let start = 4u + 32u * vfx_emitter(bits);
     let wanted = vec4u(receiver);
     var hit = false;
-    for (var k = 0u; k < 8u; k++) {
-        if (any(wanted == filterTable[start + k])) {
+    for (var k = 0u; k < 32u; k++) {
+        let row = filterTable[start + k];
+        if (any(wanted == row)) {
             hit = true;
+            break;
+        }
+        if (row.w == 0u) {
             break;
         }
     }

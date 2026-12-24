@@ -14,8 +14,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use world::network_view::Visibility;
 
-/// Maximum serialized S2S mesh frame size (4 MiB) to bound memory on untrusted/broken links.
-pub const MAX_MESH_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum serialized S2S mesh frame size (64 MiB) to bound memory on untrusted/broken links.
+pub const MAX_MESH_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Wire magic prefix for length-prefixed S2S mesh frames (`"PM"` = Psycho Mesh).
 pub const MESH_FRAME_MAGIC: [u8; 2] = *b"PM";
 pub const MESH_PROTOCOL_VERSION: u8 = 1;

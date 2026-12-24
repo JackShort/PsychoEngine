@@ -20,6 +20,8 @@ struct Track {
 }
 /// Lower and upper corner of a moving box in one tick, not finite while it is hidden.
 pub(super) type Extent = [f32; 6];
+/// Sample ceiling corresponding to 1 GiB of moving `Extent` bounds.
+pub(super) const MAX_MOVING_SAMPLES: usize = (1usize << 30) / std::mem::size_of::<Extent>();
 pub(super) struct Moving {
     tracks: Vec<Track>,
 }
@@ -43,8 +45,8 @@ impl Moving {
         }
         let mut add = |id: String, subject: Subject, bounds: Box3| -> Result<()> {
             ensure!(
-                (tracks.len() + 1) * (ticks as usize + 1) <= 4_000_000,
-                "moving clearance checks exceed 96 MB, use a shorter take"
+                (tracks.len() + 1).saturating_mul(ticks as usize + 1) <= MAX_MOVING_SAMPLES,
+                "moving clearance checks exceed 1 GiB, use a shorter take"
             );
             tracks.push(Track {
                 id,

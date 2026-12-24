@@ -149,7 +149,7 @@ impl Source {
                 Ok((result.placements, scatter.bounds, report))
             }
             (None, Some(path), true) => {
-                ensure!((1..=8192).contains(&path.count), "Use 1–8192 path copies");
+                ensure!((1..=262_144).contains(&path.count), "Use 1–262144 path copies");
                 let arc = checked(path.curve.prepare(p.game.terrain()))?;
                 let mut places = vec![];
                 for i in 0..path.count {
@@ -179,7 +179,7 @@ impl Source {
                 ))
             }
             (None, None, false) => {
-                ensure!(self.transforms.len() <= 8192, "Use at most 8192 transforms");
+                ensure!(self.transforms.len() <= 262_144, "Use at most 262144 transforms");
                 let positions = self
                     .transforms
                     .iter()
@@ -218,7 +218,7 @@ fn entity(
     ensure!(
         (0.999..=1.001).contains(&q.length_squared())
             && scale.min_element() > 0.
-            && scale.max_element() <= 200.,
+            && scale.max_element() <= 10_000.,
         "Invalid instance orientation or scale"
     );
     let q = q.normalize();

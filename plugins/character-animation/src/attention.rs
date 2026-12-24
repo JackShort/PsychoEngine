@@ -337,8 +337,115 @@ fn pursue(
     0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_actor(
+    actor_id: &str,
+    gain: f32,
+    fresh: bool,
+    shared: bool,
+    tick: u32,
+    seed: u32,
+    capture: bool,
+    watchers: &mut u32,
+    solved_this_tick: &mut BTreeSet<String>,
+    attentions: &mut BTreeMap<String, AttentionComponent>,
+    styles: &BTreeMap<String, AttentionStyleComponent>,
+    members: &BTreeMap<String, AttentionMemberComponent>,
+    history: &HeadingHistory,
+    roster: &mut GazeRoster,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    pose_cache: &mut BTreeMap<String, ActorJointCache>,
+) -> i32 {
+    let (watch, cadence, cfg) = if shared {
+        let Some(m) = members.get(actor_id) else {
+            return 81;
+        };
+        if capture && !m.capture {
+            return 0;
+        }
+        let Some(style_id) = m.style.as_deref().filter(|s| !s.is_empty()) else {
+            return 81;
+        };
+        let Some(s) = styles.get(style_id) else {
+            return 81;
+        };
+        if m.cadence == 0 {
+            return 81;
+        }
+        (m.capture, m.cadence, GazeConfig::from(s))
+    } else {
+        let Some(a) = attentions.get(actor_id) else {
+            return 0;
+        };
+        if capture && !a.capture {
+            return 0;
+        }
+        if a.cadence == 0 {
+            return 81;
+        }
+        (a.capture, a.cadence, GazeConfig::from(a))
+    };
+
+    if !capture {
+        *watchers += u32::from(watch);
+    }
+    if !solved_this_tick.insert(actor_id.to_owned()) {
+        return 0;
+    }
+
+    let tip = cfg.placement[3];
+    if capture {
+        let (solved_p, prior_p, obs_tick) = if let Some(cache) = pose_cache.get(actor_id)
+            && let Some(cur) = cache.matrix(tip)
+        {
+            let prev = cache.previous_matrix(tip).unwrap_or(cur);
+            (
+                cur.w_axis.truncate().to_array(),
+                prev.w_axis.truncate().to_array(),
+                cache.tick,
+            )
+        } else {
+            let root = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
+            let p = root.translation.to_array();
+            (p, p, tick)
+        };
+        if shared {
+            let entry = roster.rows.entry(actor_id.to_owned()).or_default();
+            entry.solved = solved_p;
+            entry.prior = prior_p;
+            entry.observed_tick = obs_tick;
+        } else if let Some(a) = attentions.get_mut(actor_id) {
+            a.solved = solved_p;
+            a.prior = prior_p;
+            a.observed_tick = obs_tick;
+        }
+        0
+    } else if shared {
+        let state = roster.rows.entry(actor_id.to_owned()).or_default();
+        pursue(
+            actor_id, seed, tick, gain, fresh, watch, history, &cfg, state, cadence, physics,
+            poses, pose_cache,
+        )
+    } else {
+        let Some(a) = attentions.get_mut(actor_id) else {
+            return 0;
+        };
+        let mut temp = GazeFilterState::from_individual(a, fresh);
+        let code = pursue(
+            actor_id, seed, tick, gain, fresh, watch, history, &cfg, &mut temp, cadence, physics,
+            poses, pose_cache,
+        );
+        if code == 0 {
+            temp.commit_to_individual(a, tick, watch, fresh);
+        }
+        code
+    }
+}
+
 /// Run the spatial attention scheduler and damped gaze solver (`capture == false` in `Animation`,
-/// `capture == true` in `PostPhysics`).
+/// `capture == true` in `PostPhysics`). Supports multiple `AttentionPlan` components keyed by
+/// entity ID alongside planless individual `Attention` actors.
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     tick: u32,
@@ -354,164 +461,126 @@ pub fn update(
     poses: &BTreeMap<String, Presentation>,
     pose_cache: &mut BTreeMap<String, ActorJointCache>,
 ) -> Result<()> {
-    if plans.len() > 1 {
-        return Err("character-animation: at most one AttentionPlan is allowed (code 74)".into());
-    }
-    let plan_owner = plans.keys().next().cloned();
-    let previous_watchers = plan_owner
-        .as_deref()
-        .and_then(|o| plans.get(o))
-        .map_or(0, |p| p.watchers);
-    if plan_owner.is_some() && capture && previous_watchers == 0 {
+    let mut solved_this_tick: BTreeSet<String> = BTreeSet::new();
+
+    if plans.is_empty() {
+        if !capture && !members.is_empty() {
+            return Err(
+                "character-animation: mixed AttentionMember without shared plan owner (code 79)"
+                    .into(),
+            );
+        }
+        if attentions.is_empty() {
+            return Ok(());
+        }
+        let cast: BTreeSet<String> = attentions.keys().cloned().collect();
+        let mut watchers = 0u32;
+        for id in &cast {
+            let code = apply_actor(
+                id,
+                1.0,
+                false,
+                false,
+                tick,
+                seed,
+                capture,
+                &mut watchers,
+                &mut solved_this_tick,
+                attentions,
+                styles,
+                members,
+                history,
+                roster,
+                physics,
+                poses,
+                pose_cache,
+            );
+            if code != 0 {
+                return Err(format!(
+                    "character-animation: attention solver failed with status {code}"
+                ));
+            }
+        }
         return Ok(());
     }
-    let shared = plan_owner
-        .as_deref()
-        .is_some_and(|o| members.contains_key(o));
 
-    // Enforce consistent layout mode across the scene.
+    let any_shared = plans.keys().any(|o| members.contains_key(o));
+    let any_individual = plans.keys().any(|o| !members.contains_key(o));
     if !capture {
-        if shared && !attentions.is_empty() {
-            return Err("character-animation: mixed Attention and AttentionMember layout (code 79)".into());
+        if any_shared && !any_individual && !attentions.is_empty() {
+            return Err(
+                "character-animation: mixed Attention and AttentionMember layout (code 79)".into(),
+            );
         }
-        if !shared && !members.is_empty() {
-            return Err("character-animation: mixed AttentionMember without shared plan owner (code 79)".into());
+        if !any_shared && !members.is_empty() {
+            return Err(
+                "character-animation: mixed AttentionMember without shared plan owner (code 79)"
+                    .into(),
+            );
         }
     }
 
-    if plan_owner.is_none() && attentions.is_empty() {
-        return Ok(());
-    }
-
-    let cast: BTreeSet<String> = if shared {
+    let shared_cast: BTreeSet<String> = if any_shared {
         members.keys().cloned().collect()
     } else {
+        BTreeSet::new()
+    };
+    let individual_cast: BTreeSet<String> = if any_individual {
         attentions.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
     };
 
-    let selected = if let Some(owner) = plan_owner.as_deref() {
-        let plan = plans.get_mut(owner).unwrap();
-        match schedule::select(owner, plan, tick, &cast, capture, history, physics, poses) {
-            Ok(w) => Some(w),
+    for (owner, plan) in plans.iter_mut() {
+        if capture && plan.watchers == 0 {
+            continue;
+        }
+        let shared = members.contains_key(owner);
+        let cast = if shared {
+            &shared_cast
+        } else {
+            &individual_cast
+        };
+        let window = match schedule::select(owner, plan, tick, cast, capture, history, physics, poses)
+        {
+            Ok(w) => w,
             Err(code) => {
                 return Err(format!(
                     "character-animation: AttentionPlan scheduling failed with status {code}"
                 ));
             }
-        }
-    } else {
-        None
-    };
-
-    let mut watchers = 0u32;
-    let mut apply = |actor_id: &str, gain: f32, fresh: bool| -> i32 {
-        let (watch, cadence, cfg) = if shared {
-            let Some(m) = members.get(actor_id) else {
-                return 81;
-            };
-            if capture && !m.capture {
-                return 0;
-            }
-            let Some(style_id) = m.style.as_deref().filter(|s| !s.is_empty()) else {
-                return 81;
-            };
-            let Some(s) = styles.get(style_id) else {
-                return 81;
-            };
-            if m.cadence == 0 {
-                return 81;
-            }
-            (m.capture, m.cadence, GazeConfig::from(s))
-        } else {
-            let Some(a) = attentions.get(actor_id) else {
-                return 0;
-            };
-            if capture && !a.capture {
-                return 0;
-            }
-            if a.cadence == 0 {
-                return 81;
-            }
-            (a.capture, a.cadence, GazeConfig::from(a))
         };
 
-        let tip = cfg.placement[3];
-        if capture {
-            let (solved_p, prior_p, obs_tick) = if let Some(cache) = pose_cache.get(actor_id)
-                && let Some(cur) = cache.matrix(tip)
-            {
-                let prev = cache.previous_matrix(tip).unwrap_or(cur);
-                (
-                    cur.w_axis.truncate().to_array(),
-                    prev.w_axis.truncate().to_array(),
-                    cache.tick,
-                )
-            } else {
-                let root = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
-                let p = root.translation.to_array();
-                (p, p, tick)
-            };
-            if shared {
-                let entry = roster.rows.entry(actor_id.to_owned()).or_default();
-                entry.solved = solved_p;
-                entry.prior = prior_p;
-                entry.observed_tick = obs_tick;
-            } else if let Some(a) = attentions.get_mut(actor_id) {
-                a.solved = solved_p;
-                a.prior = prior_p;
-                a.observed_tick = obs_tick;
-            }
-            0
-        } else {
-            watchers += u32::from(watch);
-            if shared {
-                let state = roster.rows.entry(actor_id.to_owned()).or_default();
-                pursue(
-                    actor_id, seed, tick, gain, fresh, watch, history, &cfg, state, cadence,
-                    physics, poses, pose_cache,
-                )
-            } else {
-                let Some(a) = attentions.get_mut(actor_id) else {
-                    return 0;
-                };
-                let mut temp = GazeFilterState::from_individual(a, fresh);
-                let code = pursue(
-                    actor_id, seed, tick, gain, fresh, watch, history, &cfg, &mut temp, cadence,
-                    physics, poses, pose_cache,
-                );
-                if code == 0 {
-                    temp.commit_to_individual(a, tick, watch, fresh);
-                }
-                code
-            }
+        let mut watchers = 0u32;
+        let code = window.visit(tick, |actor_id, gain, fresh| {
+            apply_actor(
+                actor_id,
+                gain,
+                fresh,
+                shared,
+                tick,
+                seed,
+                capture,
+                &mut watchers,
+                &mut solved_this_tick,
+                attentions,
+                styles,
+                members,
+                history,
+                roster,
+                physics,
+                poses,
+                pose_cache,
+            )
+        });
+        if code != 0 {
+            return Err(format!(
+                "character-animation: attention solver failed with status {code}"
+            ));
         }
-    };
-
-    let code = if let Some(window) = selected {
-        let c = window.visit(tick, apply);
-        if c == 0
-            && !capture
-            && let Some(owner) = plan_owner.as_deref()
-            && let Some(plan) = plans.get_mut(owner)
-        {
+        if !capture {
             plan.watchers = watchers;
         }
-        c
-    } else {
-        let mut err = 0;
-        for id in &cast {
-            err = apply(id, 1.0, false);
-            if err != 0 {
-                break;
-            }
-        }
-        err
-    };
-
-    if code != 0 {
-        return Err(format!(
-            "character-animation: attention solver failed with status {code}"
-        ));
     }
     Ok(())
 }

@@ -246,6 +246,9 @@ pub struct Render {
     /// Unpacked 32-bit render triangle vertex indices (`3 * triangles`),
     /// supporting arbitrarily large render vertex counts without 10-bit packing limits.
     pub face_indices: Vec<u32>,
+    /// Optional explicit 32-bit display triangle vertex triples (`[a, b, c]`) used when
+    /// `QualityRange.reconstruct > 0` (arbitrary vertex counts up to `SAFE_MAX_COUNT`).
+    pub display_faces: Vec<[u32; 3]>,
 }
 
 impl From<&RenderComponent> for Render {
@@ -275,6 +278,7 @@ impl From<&RenderComponent> for Render {
             uv: src.uv.clone(),
             map,
             face_indices,
+            display_faces: src.display_faces.clone(),
         }
     }
 }

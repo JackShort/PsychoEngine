@@ -12,6 +12,21 @@ impl State {
         self.start(p, 0, request, seed, position, owner)
     }
     pub fn start(&mut self, p: &Plan, effect: u32, request: u32, seed: u32, position: Vec3, owner: u32) -> Reply {
+        self.start_inner(p, effect, request, seed, position, owner, 0)
+    }
+    fn start_inner(
+        &mut self,
+        p: &Plan,
+        effect: u32,
+        request: u32,
+        seed: u32,
+        position: Vec3,
+        owner: u32,
+        priority: u32,
+    ) -> Reply {
+        if priority > 255 {
+            return reply(0, REJECTED);
+        }
         if let Some(r) = self.recorded(request, PLAY, 0) {
             return r;
         }
@@ -21,10 +36,48 @@ impl State {
         let Some(first) = p.members[..p.emitter_count as usize].iter().position(|k| *k == effect) else {
             return reply(0, REJECTED)
         };
-        let ix = match self.instances.iter().position(|i| !i.active()) {
-            Some(ix) => ix,
-            None if self.instances.len() < INSTANCES => self.instances.len(),
-            None => return reply(0, FULL),
+        let (ix, evict_handle) = match self.instances.iter().position(|i| !i.active()) {
+            Some(ix) => (ix, None),
+            None if self.instances.len() < INSTANCES => (self.instances.len(), None),
+            None => {
+                // Significance Manager eviction: when all 256 GPU instance slots are occupied,
+                // evict the least-significant eligible instance (FADING/DRAINING before PLAYING,
+                // lowest priority <= incoming priority, lowest quality tier/score, oldest generation).
+                // Higher-priority PLAYING instances are never evicted for lower-priority spawns.
+                let victim = self
+                    .instances
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, inst)| {
+                        inst.active()
+                            && (inst.phase != PLAYING || inst.quality.priority() <= priority)
+                    })
+                    .min_by_key(|(_, inst)| {
+                        let lifecycle = match inst.phase {
+                            FADING => 0u32,
+                            DRAINING => 1u32,
+                            _ => 2u32,
+                        };
+                        let score_bits =
+                            if inst.quality.score.is_finite() && inst.quality.score >= 0.0 {
+                                inst.quality.score.to_bits()
+                            } else {
+                                0u32
+                            };
+                        (
+                            lifecycle,
+                            inst.quality.priority(),
+                            inst.quality.tier,
+                            score_bits,
+                            inst.handle >> 8,
+                        )
+                    })
+                    .map(|(idx, inst)| (idx, inst.handle));
+                let Some((victim_ix, victim_handle)) = victim else {
+                    return reply(0, FULL);
+                };
+                (victim_ix, Some(victim_handle))
+            }
         };
         if self.generation >= 0x00ff_ffff {
             return reply(0, FULL);
@@ -41,6 +94,10 @@ impl State {
             return reply(0, FULL);
         }
         self.ensure_slots(p.total_slots() as usize);
+        if let Some(victim_handle) = evict_handle {
+            self.cancel_requests(victim_handle);
+            self.clear(p, victim_handle);
+        }
         self.generation += 1;
         let mut v = Instance {
             handle,
@@ -64,8 +121,11 @@ impl State {
         for a in &mut v.schedule {
             a.trail_break = 1
         }
+        let configured =
+            (if p.emitters[first].flags & plan::FIXED_QUALITY != 0 { 2 } else { 0 })
+                | (priority << 24);
         v.quality = Quality {
-            configured: if p.emitters[first].flags & plan::FIXED_QUALITY != 0 {2} else {0},
+            configured,
             tier: 3,
             multiplier: 1.,
             ..Quality::default()
@@ -383,36 +443,92 @@ impl State {
     }
     pub fn start_priority(&mut self,p:&Plan,effect:u32,request:u32,seed:u32,position:Vec3,owner:u32,
         priority:u32,count:u32,keys:[u32;4],values:[Vec4;4])->Reply{
-        if priority>255{return reply(0,REJECTED)}
-        let answer=self.start_set(p,effect,request,seed,position,owner,count,keys,values);
-        if answer.status==ACCEPTED{
-            self.priority(answer.handle,priority);
+        if priority > 255 || count > 4 {
+            return reply(0, REJECTED);
         }
-        answer
+        let mut overrides = [(0u32, [0.0f32; 4]); 4];
+        for j in 0..count as usize {
+            overrides[j] = (keys[j], values[j]);
+        }
+        self.start_priority_slice(
+            p,
+            effect,
+            request,
+            seed,
+            position,
+            owner,
+            priority,
+            &overrides[..count as usize],
+        )
     }
     pub fn start_set(&mut self, p:&Plan, effect:u32, request:u32, seed:u32, position:Vec3, owner:u32,
         count:u32, keys:[u32;4], values:[Vec4;4]) -> Reply {
-        if count > 4 || p.param_count > 16 {
+        if count > 4 {
             return reply(0, REJECTED);
         }
-        let mut slots = [0usize; 4];
+        let mut overrides = [(0u32, [0.0f32; 4]); 4];
         for j in 0..count as usize {
-            let Some(k) = param(p, keys[j]) else {
+            overrides[j] = (keys[j], values[j]);
+        }
+        self.start_set_slice(
+            p,
+            effect,
+            request,
+            seed,
+            position,
+            owner,
+            &overrides[..count as usize],
+        )
+    }
+    /// Atomic creation supporting all up to 16 plan parameters without truncating at 4.
+    pub fn start_set_slice(
+        &mut self,
+        p: &Plan,
+        effect: u32,
+        request: u32,
+        seed: u32,
+        position: Vec3,
+        owner: u32,
+        overrides: &[(u32, Vec4)],
+    ) -> Reply {
+        self.start_priority_slice(p, effect, request, seed, position, owner, 0, overrides)
+    }
+    /// Atomic prioritized creation supporting all up to 16 plan parameters without truncating at 4.
+    pub fn start_priority_slice(
+        &mut self,
+        p: &Plan,
+        effect: u32,
+        request: u32,
+        seed: u32,
+        position: Vec3,
+        owner: u32,
+        priority: u32,
+        overrides: &[(u32, Vec4)],
+    ) -> Reply {
+        if priority > 255 || overrides.len() > 16 || p.param_count > 16 {
+            return reply(0, REJECTED);
+        }
+        let mut slots = [0usize; 16];
+        for (j, &(key, value)) in overrides.iter().enumerate() {
+            let Some(k) = param(p, key) else {
                 return reply(0, REJECTED);
             };
             let d = &p.params[k];
-            if p.param_members[k] != effect || keys[..j].contains(&keys[j]) || d.binding != 0 || !validate::acceptable(d, values[j])
+            if p.param_members[k] != effect
+                || overrides[..j].iter().any(|&(prev, _)| prev == key)
+                || d.binding != 0
+                || !validate::acceptable(d, value)
             {
                 return reply(0, REJECTED);
             }
             slots[j] = k;
         }
-        let answer = self.start(p, effect, request, seed, position, owner);
+        let answer = self.start_inner(p, effect, request, seed, position, owner, priority);
         if answer.status == ACCEPTED {
             let instance = &mut self.instances[index(answer.handle)];
-            for j in 0..count as usize {
-                instance.params[slots[j]] = values[j];
-                instance.targets[slots[j]] = values[j];
+            for (j, &(_, value)) in overrides.iter().enumerate() {
+                instance.params[slots[j]] = value;
+                instance.targets[slots[j]] = value;
             }
         }
         answer

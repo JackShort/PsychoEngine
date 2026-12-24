@@ -1,5 +1,11 @@
 fn compact() -> bool { return (fu.ids.w & 6u) == 4u; }
 fn coarseSlots() -> u32 { return max(2u, fu.ids.z); }
+fn flowStride() -> u32 { return max(848u, fu.extra.x); }
+fn flowBase(layer: u32) -> u32 { return layer * flowStride(); }
+fn parcelOffset(b: u32) -> u32 {
+    let p = u32(flow[b + 15u].y);
+    return select(656u, p, p >= 16u);
+}
 fn windowSize() -> vec2u { return select(vec2u(512u, 288u), vec2u(256u, 144u), compact()); }
 // Row 15 hands a region to the detailed passes, which draw it instead.
 fn enabled(b: u32) -> bool {

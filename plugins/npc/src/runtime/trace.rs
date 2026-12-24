@@ -41,10 +41,10 @@ impl Decision {
         let mut unique = Set::new();
         if !name(&self.agent)
             || !label(&self.selected)
-            || self.conditions.len() > 32
-            || self.rejected.len() > 32
-            || self.inputs.len() > 32
-            || self.reason.as_ref().is_some_and(|v| v.len() > 512)
+            || self.conditions.len() > 256
+            || self.rejected.len() > 256
+            || self.inputs.len() > 256
+            || self.reason.as_ref().is_some_and(|v| v.len() > 4096)
             || self
                 .conditions
                 .iter()
@@ -52,13 +52,13 @@ impl Decision {
             || self.rejected.iter().any(|v| match v {
                 Alternative::Id(v) => !label(v),
                 Alternative::Detail { name, reason } => {
-                    !label(name) || reason.trim().is_empty() || reason.len() > 512
+                    !label(name) || reason.trim().is_empty() || reason.len() > 4096
                 }
             })
-            || serde_json::to_vec(self).map_or(usize::MAX, |v| v.len()) > 4096
+            || serde_json::to_vec(self).map_or(usize::MAX, |v| v.len()) > 65_536
         {
             return Err(format!(
-                "npc.decisions.{}: invalid trace. Use unique named conditions, named alternatives and at most 4096 bytes",
+                "npc.decisions.{}: invalid trace. Use unique named conditions, named alternatives and at most 65536 bytes",
                 self.agent
             ));
         }
@@ -91,7 +91,7 @@ impl Serialize for History {
 impl<'de> Deserialize<'de> for History {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let list = Vec::<Trace>::deserialize(d)?;
-        if list.len() > 16 {
+        if list.len() > world::budgets::SAFE_MAX_COUNT {
             return Err(serde::de::Error::custom(
                 "NPC trace history outside capacity",
             ));

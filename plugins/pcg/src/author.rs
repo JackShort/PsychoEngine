@@ -51,7 +51,7 @@ pub fn command_defs() -> Vec<CommandDef> {
             effect: "read",
             signature: "revision? items:array limit?:integer cursor?",
             result: "revision rows:array total:integer",
-            summary: "Validate each {shape,mass?,centerOfMass?} for one body containing 1–16 convex, cylinder or cone parts in a common frame. Inspect contact tolerance, part ranges, volumes, centroids, mass shares and aggregate inertia. Touching is allowed. Intersecting interiors fail.",
+            summary: "Validate each {shape,mass?,centerOfMass?} for one body containing 1–256 convex, cylinder or cone parts in a common frame. Inspect contact tolerance, part ranges, volumes, centroids, mass shares and aggregate inertia. Touching is allowed. Intersecting interiors fail.",
             handler: read_handler("geometry.compound"),
         },
         CommandDef {

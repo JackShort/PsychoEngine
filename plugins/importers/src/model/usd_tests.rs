@@ -684,7 +684,7 @@ fn malformed_stages_are_rejected_with_reasons() {
         source.push_str(&"}\n".repeat(depth));
         source
     };
-    assert!(text(nest(70)).contains("nests them more than 64 deep"));
+    assert!(text(nest(260)).contains("more than 256 deep"));
     assert!(text(nest(4000)).contains("nested more than 256 deep"));
     // Nesting inside the parser's limit is read on the importer's own stack,
     // whatever thread calls it.
@@ -731,7 +731,7 @@ fn malformed_stages_are_rejected_with_reasons() {
     assert_eq!(found.len(), 1);
     let mut huge = marked.clone();
     huge[found[0]..found[0] + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
-    assert!(message("stage.usdc", &huge).contains("exceeds the 256 MiB import budget"));
+    assert!(message("stage.usdc", &huge).contains("exceeds the 2 GiB import budget"));
     // Only USD layers count as the root.
     let members = archive(&[("a.usda", KIOSK.as_bytes()), ("b.usda", RIG.as_bytes())]);
     assert!(message("pair.zip", &members).contains("choose settings.file"));
@@ -987,7 +987,7 @@ fn shared_sublayers_are_measured_before_composition() {
         }
     }
     let error = format!("{:#}", open(&ladder, "a0.usda").err().unwrap());
-    assert!(error.contains("expand to more than 256 layers"), "{error}");
+    assert!(error.contains("expand to more than 4096 layers"), "{error}");
     // Every layer sublayering every other one: cycles are cut, paths are not.
     let names = (0..12).map(|i| format!("l{i}.usda")).collect::<Vec<_>>();
     let mesh_of = names
@@ -995,7 +995,7 @@ fn shared_sublayers_are_measured_before_composition() {
         .map(|n| (n.clone(), layer(&names.iter().filter(|m| *m != n).cloned().collect::<Vec<_>>(), mesh)))
         .collect::<Vec<_>>();
     let error = format!("{:#}", open(&mesh_of, "l0.usda").err().unwrap());
-    assert!(error.contains("expand to more than 256 layers"), "{error}");
+    assert!(error.contains("expand to more than 4096 layers"), "{error}");
     // An ordinary diamond and a cycle back to the root still compose.
     let diamond = [
         ("top.usda".to_string(), layer(&["left.usda".into(), "right.usda".into()], "")),
@@ -1219,4 +1219,27 @@ fn blend_shapes_inbetweens_sparse_indices_and_animated_weights() {
         let err = message("face.usda", bad.as_bytes());
         assert!(err.contains(reason), "{reason}: {err}");
     }
+}
+
+#[test]
+fn usd_accepts_deep_prim_hierarchies_above_64() {
+    // 96 nested Xform prims ending in a leaf triangle mesh (previously rejected at depth > 64).
+    let mut text = String::from("#usda 1.0\n(\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n");
+    let depth = 96usize;
+    for i in 0..depth {
+        text.push_str(&format!("def Xform \"N{i}\" {{\n"));
+    }
+    text.push_str(
+        "def Mesh \"Leaf\" {\n\
+            int[] faceVertexCounts = [3]\n\
+            int[] faceVertexIndices = [0, 1, 2]\n\
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n\
+            uniform token subdivisionScheme = \"none\"\n\
+        }\n",
+    );
+    for _ in 0..depth {
+        text.push_str("}\n");
+    }
+    let pkg = convert("deep.usda", text.as_bytes(), &json!({})).unwrap();
+    assert_eq!(pkg.report["inputTriangles"], 1);
 }

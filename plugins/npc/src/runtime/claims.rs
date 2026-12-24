@@ -6,9 +6,9 @@
 use super::*;
 use world::npc::Spot as RawSpot;
 
-pub const MAX_SPOTS: usize = 512;
-pub const MAX_SPOT_TAGS: usize = 16;
-pub const MAX_SPOT_CAPACITY: u32 = 32;
+pub const MAX_SPOTS: usize = 65_536;
+pub const MAX_SPOT_TAGS: usize = 128;
+pub const MAX_SPOT_CAPACITY: u32 = 1024;
 pub const DEFAULT_SNAP_RADIUS: f32 = 2.0;
 
 fn yes() -> bool {
@@ -161,10 +161,10 @@ fn validate_spot_fields(
         || !(1..=MAX_SPOT_CAPACITY).contains(&capacity)
         || lease_ticks.is_some_and(|v| !(1..=MAX_TICKS).contains(&v))
         || nav_profile.is_some_and(|v| !name(v))
-        || snap_radius.is_some_and(|r| !(0.05..=32.).contains(&r))
+        || snap_radius.is_some_and(|r| !(0.05..=256.).contains(&r))
     {
         return Err(format!(
-            "{path}: check position/offset, nonzero facing, up to {MAX_SPOT_TAGS} unique tags, capacity 1–{MAX_SPOT_CAPACITY}, leaseTicks 1–{MAX_TICKS} and snapRadius 0.05–32"
+            "{path}: check position/offset, nonzero facing, up to {MAX_SPOT_TAGS} unique tags, capacity 1–{MAX_SPOT_CAPACITY}, leaseTicks 1–{MAX_TICKS} and snapRadius 0.05–256"
         ));
     }
     Ok(())
@@ -331,8 +331,9 @@ pub(super) struct CompiledSpot {
 
 fn entity_chain(p: &Project, id: &str) -> Option<(Vec<HierarchyNode>, bool)> {
     let mut chain = Vec::new();
+    let mut visited = Set::new();
     let mut current = p.by_id(id)?;
-    for _ in 0..=32 {
+    while visited.insert(current.id.as_str()) {
         chain.push(HierarchyNode {
             id: current.id.clone(),
             translation: current.components.transform.translation,

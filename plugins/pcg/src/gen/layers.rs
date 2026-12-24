@@ -392,8 +392,8 @@ impl TerrainStack {
         orphans: BTreeMap<String, LayerInput>,
         mut changes: Changes,
     ) -> Result<(Self, Terrain, Changes)> {
-        if specs.len() > 128 || orphans.len() > 128 {
-            return Err("At most 128 terrain layers and 128 detached overrides".into());
+        if specs.len() > 4096 || orphans.len() > 4096 {
+            return Err("At most 4096 terrain layers and 4096 detached overrides".into());
         }
         if !specs.is_empty() && matches!(t.form, Landform::Valley | Landform::Void) {
             return Err("Choose flat, hills or island for terrain operations".into());
@@ -415,7 +415,7 @@ impl TerrainStack {
         for spec in specs {
             let id = spec.id.clone();
             if !valid_id(&id)
-                || spec.depends_on.len() > 128
+                || spec.depends_on.len() > 4096
                 || spec.depends_on.iter().collect::<BTreeSet<_>>().len() != spec.depends_on.len()
             {
                 return Err(format!(

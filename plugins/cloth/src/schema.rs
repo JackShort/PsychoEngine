@@ -14,13 +14,14 @@ use world::budgets::{SAFE_MAX_COUNT, SAFE_MAX_U32};
 use world::plugin::shift_place;
 use world::{Entity, Issue, Project, Result, valid_id};
 
-/// Default budgets (generously lifting legacy Wasm `MAX = 2`, `LIVE = 4`, `CAPACITY = 240`).
-pub const DEFAULT_MAX_PANELS: usize = 64;
-pub const DEFAULT_MAX_SHEETS: usize = 32;
-pub const DEFAULT_MAX_GARMENTS: usize = 512;
+/// Default budgets suitable for realistic scenes (auto-growing beyond default unless
+/// explicitly constrained below default; unconstrained up to `SAFE_MAX_COUNT`).
+pub const DEFAULT_MAX_PANELS: usize = 512;
+pub const DEFAULT_MAX_SHEETS: usize = 256;
+pub const DEFAULT_MAX_GARMENTS: usize = 4096;
 pub const DEFAULT_WORK_BUDGET: u32 = 32_000_000;
-pub const DEFAULT_SCENE_CAST_BUDGET: u32 = 1024;
-pub const DEFAULT_VERTEX_BUDGET: u32 = 4096;
+pub const DEFAULT_SCENE_CAST_BUDGET: u32 = 16_384;
+pub const DEFAULT_VERTEX_BUDGET: u32 = 131_072;
 
 // ============================================================================
 // Deterministic Cross-Platform Math Helpers (`glam` + `libm`)
@@ -505,6 +506,48 @@ impl ClothConfig {
         project.scene.entities.iter().any(entity_has_cloth)
     }
 
+    /// Auto-grow default (or larger) capacity budgets to fit all declared panels, sheets,
+    /// and garments in `project` up to `SAFE_MAX_COUNT`, while preserving explicit small
+    /// budgets configured below the default thresholds (e.g., `maxPanels: 2` in tests).
+    pub fn auto_grow_for_project(&mut self, project: &Project) {
+        let mut panel_count = self.panels.len();
+        let mut sheet_count = 0usize;
+        let mut garment_count = self.garments.len();
+        for entity in &project.scene.entities {
+            let has_surface = read_entity_component_raw(entity, "Surface").is_some()
+                || read_entity_component_raw(entity, "MiniSurface").is_some();
+            if read_entity_component_raw(entity, "Fabric").is_some() {
+                if has_surface {
+                    sheet_count += 1;
+                } else {
+                    panel_count += 1;
+                }
+            }
+            if read_entity_component_raw(entity, "Garment").is_some() {
+                garment_count += 1;
+            }
+            if let Some(raw) = read_entity_component_raw(entity, "Wardrobe")
+                && let Ok(comp) = world::parse_json_value::<WardrobeComponent>(raw)
+            {
+                garment_count = garment_count.saturating_add(comp.count as usize);
+            }
+            if let Some(raw) = read_entity_component_raw(entity, "GarmentSet")
+                && let Ok(comp) = world::parse_json_value::<GarmentSetComponent>(raw)
+            {
+                garment_count = garment_count.saturating_add(comp.count as usize);
+            }
+        }
+        if self.max_panels >= DEFAULT_MAX_PANELS && panel_count <= SAFE_MAX_COUNT {
+            self.max_panels = self.max_panels.max(panel_count);
+        }
+        if self.max_sheets >= DEFAULT_MAX_SHEETS && sheet_count <= SAFE_MAX_COUNT {
+            self.max_sheets = self.max_sheets.max(sheet_count);
+        }
+        if self.max_garments >= DEFAULT_MAX_GARMENTS && garment_count <= SAFE_MAX_COUNT {
+            self.max_garments = self.max_garments.max(garment_count);
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(1..=64).contains(&self.substeps) {
             return Err("cloth.substeps must be within [1, 64]".into());
@@ -642,7 +685,8 @@ impl ClothConfig {
         let mut cfg = ClothConfig::default();
         if let Some(raw) = project.game.plugin_configs.get("cloth") {
             match Self::from_value(raw) {
-                Ok(parsed) => {
+                Ok(mut parsed) => {
+                    parsed.auto_grow_for_project(project);
                     if let Err(msg) = parsed.validate() {
                         issues.push(Issue {
                             rule: "cloth.config".into(),
@@ -789,6 +833,9 @@ impl ClothConfig {
             }
         }
 
+        if project.game.plugin_configs.get("cloth").is_none() {
+            cfg.auto_grow_for_project(project);
+        }
         if panel_count > cfg.max_panels {
             issues.push(Issue {
                 rule: "cloth.capacity".into(),
@@ -1373,6 +1420,11 @@ pub struct RenderComponent {
     /// `vertices > 1024` (exceeding 10-bit packed `faces`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indices: Vec<u32>,
+    /// Optional explicit 32-bit display triangle vertex triples (`[a, b, c]`) used when
+    /// `QualityRange.reconstruct > 0` so reconstructed display meshes with `> 96` vertices
+    /// (up to `SAFE_MAX_COUNT`) avoid legacy base-96 `map[v][0]` packing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_faces: Vec<[u32; 3]>,
 }
 
 /// Render-vertex remap slot projecting cloth onto a bound visual mesh (`cloth.Scatter`).
@@ -1645,8 +1697,70 @@ pub struct QualityRangeComponent {
     pub marker: [u32; 2],
     pub inward: Vec<u32>,
     pub outward: Vec<u32>,
+    /// Optional unpacked 32-bit projection vertex triples (`[i, k, l]`) corresponding to
+    /// `to_upper` / `to_lower`, lifting the legacy 8-bit (`<= 255` vertex) packing limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inward_triples: Vec<[u32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outward_triples: Vec<[u32; 3]>,
     pub to_lower: Vec<[f32; 3]>,
     pub to_upper: Vec<[f32; 3]>,
+}
+
+impl QualityRangeComponent {
+    pub fn inward_len(&self) -> usize {
+        if !self.inward_triples.is_empty() {
+            self.inward_triples.len()
+        } else {
+            self.inward.len()
+        }
+    }
+
+    pub fn outward_len(&self) -> usize {
+        if !self.outward_triples.is_empty() {
+            self.outward_triples.len()
+        } else {
+            self.outward.len()
+        }
+    }
+
+    pub fn inward_triple(&self, idx: usize) -> Result<[u32; 3]> {
+        if !self.inward_triples.is_empty() {
+            self.inward_triples
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "cloth QualityRange inward_triples too short".into())
+        } else {
+            let ids = self
+                .inward
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "cloth QualityRange inward map too short".to_string())?;
+            if ids >> 24 != 0 {
+                return Err("cloth QualityRange projection packed indices overflow".into());
+            }
+            Ok([ids & 255, (ids >> 8) & 255, (ids >> 16) & 255])
+        }
+    }
+
+    pub fn outward_triple(&self, idx: usize) -> Result<[u32; 3]> {
+        if !self.outward_triples.is_empty() {
+            self.outward_triples
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "cloth QualityRange outward_triples too short".into())
+        } else {
+            let ids = self
+                .outward
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "cloth QualityRange outward map too short".to_string())?;
+            if ids >> 24 != 0 {
+                return Err("cloth QualityRange projection packed indices overflow".into());
+            }
+            Ok([ids & 255, (ids >> 8) & 255, (ids >> 16) & 255])
+        }
+    }
 }
 
 /// Presentation-only cubic edge curve stencil table for dense render meshes (`cloth.EdgeCurves`).

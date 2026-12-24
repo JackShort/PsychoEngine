@@ -95,7 +95,7 @@ impl FrameExt for Frame<'_> {
         }
         // Only the direction matters far away. Keep the point in the frame.
         let far = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        let scale = if far > 9000. { 9000. / far } else { 1. };
+        let scale = if far > 100_000. { 100_000. / far } else { 1. };
         if exit.is_none() {
             out.toward = v.map(|x| (x * scale) as f32);
         }

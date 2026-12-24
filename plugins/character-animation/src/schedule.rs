@@ -200,11 +200,18 @@ impl_bin_struct!(HeadingHistory {
 
 impl HeadingHistory {
     fn begin(&mut self, owner: &str, tick: u32, enabled: bool, reset: bool) {
+        let current_tick = self.records[self.index as usize].tick;
         if !enabled {
-            self.owner = None;
+            if current_tick != tick {
+                self.owner = None;
+            }
             return;
         }
-        if self.owner.as_deref() != Some(owner) || reset {
+        if current_tick == tick && self.owner.is_some() {
+            // Multiple AttentionPlans sampling on the same tick share this tick's epoch record.
+            return;
+        }
+        if self.owner.is_none() || (reset && current_tick != tick) {
             self.owner = Some(owner.to_owned());
             self.records[0] = EpochRecord::default();
             self.records[1] = EpochRecord::default();

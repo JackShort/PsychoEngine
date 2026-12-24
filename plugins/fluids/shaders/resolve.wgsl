@@ -19,7 +19,7 @@ struct Layer { rgba: vec4f, range: f32 }
 fn upsample(layer: u32, uv: vec2f, stop: f32, px: vec2f) -> Layer {
     let g = gatherFlow(layer, uv, stop);
     if (g.total == 0.0) { return Layer(vec4f(0.0), 60000.0); }
-    let b = layer * 848u;
+    let b = flowBase(layer);
     let ray = fluid_ray(uv);
     if (flow[b].y < 3.0) {
         let corrected = g.rgba.rgb + gasLight(b, layer, ray, max(0.001, stop), g.scatter, px) / g.total;

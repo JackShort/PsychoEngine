@@ -27,7 +27,7 @@ pub use engine::provenance::{
 };
 
 const API: &str = "https://www.fab.com/p/agents/";
-const LIMIT: u64 = 384 * 1024 * 1024;
+const LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 
 fn uid(s: &str) -> Result<&str> {
     ensure!(

@@ -10,7 +10,7 @@ use crate::math::{
     IDENTITY_Q, V, ZERO, add, cross, dot, len, mul, pack, rot, sat, sub, transmission, unit,
 };
 use crate::schema::{
-    CH_DEPTH, CH_FLOW, CH_POINT, GPU_FLOW_ROWS_PER_SLOT, GPU_LIGHT_BYTES, GPU_SLOTS, MODE_VISUAL,
+    CH_DEPTH, CH_FLOW, CH_POINT, GPU_LIGHT_BYTES, GPU_SLOTS, MODE_VISUAL,
     MaterialProps, SOLVER_FLIP2D, SOLVER_SHALLOW, solver_channels,
 };
 use crate::sim::FluidsState;
@@ -135,12 +135,22 @@ fn head_map(a: &Domain, state_tick: u32) -> Map<String, Value> {
 
 impl FluidsState {
     pub fn coarse_flow_bytes(&self) -> u32 {
-        (self.gpu_flow.len().max(GPU_SLOTS) * GPU_FLOW_ROWS_PER_SLOT * 16) as u32
+        (self.gpu_flow.len().max(GPU_SLOTS) * self.gpu_flow_stride() as usize * 16) as u32
+    }
+
+    pub fn detail_channel_bytes(&self) -> u32 {
+        if let Some(packets) = &self.gpu_detail {
+            (packets.spec.len()
+                * (detail::ROWS * 16 + detail::GRID * detail::GRID * 4)) as u32
+        } else if self.has_detail() {
+            detail::BYTES
+        } else {
+            0
+        }
     }
 
     pub fn published_bytes(&self) -> u32 {
-        let detail_bytes = if self.has_detail() { detail::BYTES } else { 0 };
-        self.coarse_flow_bytes() + GPU_LIGHT_BYTES + detail_bytes
+        self.coarse_flow_bytes() + GPU_LIGHT_BYTES + self.detail_channel_bytes()
     }
 
     pub fn estimated_state_bytes(&self) -> u32 {
@@ -217,7 +227,7 @@ impl FluidsState {
                 "compactCellSize": [0.0, 0.0, 0.0],
                 "compactParticles": 0,
                 "compactCapacityM3": 0.0,
-                "channelBytes": if self.has_detail() { detail::BYTES } else { 0 },
+                "channelBytes": self.detail_channel_bytes(),
             });
         };
         let d = &r.detail;
@@ -259,7 +269,7 @@ impl FluidsState {
             "compactCellSize": c_cell_size,
             "compactParticles": c_particles,
             "compactCapacityM3": c_cap_m3,
-            "channelBytes": if self.has_detail() { detail::BYTES } else { 0 },
+            "channelBytes": self.detail_channel_bytes(),
         })
     }
 

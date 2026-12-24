@@ -9,7 +9,7 @@
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(@builtin(global_invocation_id) i: vec3u) {
     let layer = i.z / 64u;
-    let b = 848u * layer;
+    let b = flowBase(layer);
     if (!enabled(b)) { return; }
     let pixel = toLayerPixel(i, textureDimensions(fields));
     var sample0 = textureLoad(fields, pixel, 0);

@@ -44,8 +44,8 @@ fn cost(row: &Value) -> (usize, usize) {
 impl Request {
     fn validate(&self, dry: bool, asset: &Asset) -> Result<()> {
         ensure!(
-            (1..=500_000).contains(&self.coarse_triangles)
-                && self.threshold.is_none_or(|v| (1..=8192).contains(&v)),
+            (1..=MAX_TRIANGLES).contains(&self.coarse_triangles)
+                && self.threshold.is_none_or(|v| (1..=1_048_576).contains(&v)),
             "invalid coarseTriangles or threshold"
         );
         let cap = match (&self.lod_advice, &self.coarse_allocation) {
@@ -78,7 +78,7 @@ impl Request {
                 );
                 ensure!(
                     (1..=MAX_PARTS).contains(&plan.targets.len())
-                        && plan.targets.iter().all(|&v| (1..=500_000).contains(&v))
+                        && plan.targets.iter().all(|&v| (1..=MAX_TRIANGLES).contains(&v))
                         && plan.targets.iter().sum::<usize>() <= self.coarse_triangles,
                     "invalid coarseAllocation targets or sum exceeds coarseTriangles"
                 );
@@ -233,7 +233,7 @@ pub(super) fn prepare(
             .as_ref()
             .map_or(112, |d| d.threshold as u32)
     });
-    ensure!((1..=8192).contains(&threshold), "invalid detail threshold");
+    ensure!((1..=1_048_576).contains(&threshold), "invalid detail threshold");
     let g = Geometry::capture(&mut package)?;
     let current = g.metrics(&package.imported, false)?;
     let fine = g.metrics(&package.imported, true)?;

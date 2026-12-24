@@ -138,10 +138,6 @@ impl AnimationState {
             load_comp!(entity, "Adaptation", AdaptationComponent, state.adaptations);
         }
 
-        if state.attention_plans.len() > 1 {
-            return Err("character-animation allows at most one AttentionPlan per scene".into());
-        }
-
         state.seed_bind_poses(project);
         Ok(state)
     }
@@ -335,12 +331,7 @@ impl AnimationState {
             "MotionDetails" => apply_patch(&mut self.motion_details, entity, patch_obj, MotionDetailsComponent::validate),
             "Warp" => apply_patch(&mut self.warps, entity, patch_obj, WarpComponent::validate),
             "Follower" => apply_patch(&mut self.followers, entity, patch_obj, FollowerComponent::validate),
-            "AttentionPlan" => {
-                if !self.attention_plans.contains_key(entity) && !self.attention_plans.is_empty() {
-                    return Err("character-animation allows at most one AttentionPlan".into());
-                }
-                apply_patch(&mut self.attention_plans, entity, patch_obj, AttentionPlanComponent::validate)
-            }
+            "AttentionPlan" => apply_patch(&mut self.attention_plans, entity, patch_obj, AttentionPlanComponent::validate),
             "Attention" => apply_patch(&mut self.attentions, entity, patch_obj, AttentionComponent::validate),
             "AttentionStyle" => apply_patch(&mut self.attention_styles, entity, patch_obj, AttentionStyleComponent::validate),
             "AttentionMember" => apply_patch(&mut self.attention_members, entity, patch_obj, AttentionMemberComponent::validate),
@@ -1111,7 +1102,7 @@ impl SimPlugin for AnimationPlugin {
                 ),
                 ScriptMethodDesc::query(
                     "clocks",
-                    "Batch-read clip clocks and contact masks for up to 32 Mover/Follower actors.",
+                    "Batch-read clip clocks and contact masks for Mover/Follower actors.",
                     json!({
                         "type": "object",
                         "required": ["actors"],

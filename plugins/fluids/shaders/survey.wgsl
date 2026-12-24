@@ -8,7 +8,7 @@
 @compute @workgroup_size(4, 1, 1)
 fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) j: u32) {
     let layer = group.x;
-    let b = 848u * layer;
+    let b = flowBase(layer);
     let i = layer * 16u + j * 4u;
     diagnostics[i] = vec4f(0.0);
     diagnostics[i + 1u] = vec4f(0.0);

@@ -160,12 +160,12 @@ fn rebuild(p: &mut Project, changes: &Changes) -> Result<Value> {
         }));
     }
     let n = rebuilt.len();
-    rebuilt.truncate(128);
+    rebuilt.truncate(4096);
     Ok(json!({
         "outputs": rebuilt,
         "affectedOutputs": n,
         "retainedOutputs": retained,
-        "truncated": n > 128,
+        "truncated": n > 4096,
         "changes": changes
     }))
 }

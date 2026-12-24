@@ -149,8 +149,8 @@ pub(super) fn edge(settings: &Value, name: &str) -> Result<u32> {
 pub(super) fn skin_map_edge(settings: &Value, name: &str) -> Result<u32> {
     let edge = material_option(settings, name, "skinMapEdge").map_or(Some(512), Value::as_u64);
     match edge {
-        Some(edge @ (512 | 1024 | 2048)) => Ok(edge as u32),
-        _ => bail!("skinMapEdge must be 512, 1024 or 2048"),
+        Some(edge @ (512 | 1024 | 2048 | 4096 | 8192)) => Ok(edge as u32),
+        _ => bail!("skinMapEdge must be 512, 1024, 2048, 4096 or 8192"),
     }
 }
 

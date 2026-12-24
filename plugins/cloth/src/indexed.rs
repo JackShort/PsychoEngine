@@ -30,24 +30,40 @@ pub struct SheetLayout {
     pub off_uv: usize,
     pub off_map: usize,
     pub off_render_faces: usize,
+    /// Offset of explicit `vec4u(a, b, c, 0)` display triangle vertex indices per render vertex
+    /// (`0` when `display_face_count == 0`, i.e., non-reconstructed sheets).
+    pub off_display_faces: usize,
+    pub display_face_count: usize,
     pub total_vec4s: usize,
 }
 
 impl SheetLayout {
-    pub fn for_counts(verts: u32, sim_tris: u32, rv: u32, rf: u32) -> Self {
+    pub fn for_counts(
+        verts: u32,
+        sim_tris: u32,
+        rv: u32,
+        rf: u32,
+        has_display_faces: bool,
+    ) -> Self {
         let verts = verts as usize;
         let sim_face_words = (3 * sim_tris as usize).div_ceil(4);
         let uv_words = (rv as usize).div_ceil(2);
         let map_words = rv as usize;
         let ren_face_words = (3 * rf as usize).div_ceil(4);
-        let off_now = 10;
+        let display_face_count = if has_display_faces { rv as usize } else { 0 };
+        let off_now = 11;
         let off_before = off_now + verts;
         let off_normal = off_before + verts;
         let off_sim_faces = off_normal + verts;
         let off_uv = off_sim_faces + sim_face_words;
         let off_map = off_uv + uv_words;
         let off_render_faces = off_map + map_words;
-        let total_vec4s = off_render_faces + ren_face_words;
+        let off_display_faces = if display_face_count > 0 {
+            off_render_faces + ren_face_words
+        } else {
+            0
+        };
+        let total_vec4s = off_render_faces + ren_face_words + display_face_count;
         Self {
             verts,
             off_now,
@@ -57,6 +73,8 @@ impl SheetLayout {
             off_uv,
             off_map,
             off_render_faces,
+            off_display_faces,
+            display_face_count,
             total_vec4s,
         }
     }
@@ -72,7 +90,7 @@ pub type EmblemPacket = [u32; 36];
 
 pub fn zero_deformation_packet(layout: SheetLayout) -> DeformationPacket {
     let mut out = vec![[0u32; 4]; layout.total_vec4s];
-    if layout.total_vec4s >= 10 {
+    if layout.total_vec4s >= 11 {
         out[8] = [
             layout.off_now as u32,
             layout.off_before as u32,
@@ -83,6 +101,12 @@ pub fn zero_deformation_packet(layout: SheetLayout) -> DeformationPacket {
             layout.off_uv as u32,
             layout.off_map as u32,
             layout.off_render_faces as u32,
+            0,
+        ];
+        out[10] = [
+            layout.off_display_faces as u32,
+            layout.display_face_count as u32,
+            0,
             0,
         ];
     }
@@ -471,6 +495,7 @@ impl Sheet {
             self.triangles,
             self.rv,
             self.rf,
+            d.display > 0,
         )
         .byte_len() as u32;
         if let Some(ref old) = saved {
@@ -547,6 +572,12 @@ impl Sheet {
             layout.off_render_faces as u32,
             slot as u32,
         ];
+        out[10] = [
+            layout.off_display_faces as u32,
+            layout.display_face_count as u32,
+            0,
+            0,
+        ];
 
         let n = self.n as usize;
         for i in 0..n {
@@ -591,6 +622,15 @@ impl Sheet {
             let mut w = [0u32; 4];
             w[..chunk.len()].copy_from_slice(chunk);
             out[layout.off_render_faces + idx] = w;
+        }
+
+        // Pack explicit 32-bit display triangle vertex triples per render vertex when reconstructed.
+        if layout.off_display_faces != 0 && layout.display_face_count >= rv {
+            for idx in 0..rv {
+                let tri = levels::resolve_display_triangle(d, r.map[idx][0])
+                    .unwrap_or([u32::MAX, u32::MAX, u32::MAX]);
+                out[layout.off_display_faces + idx] = [tri[0], tri[1], tri[2], 0];
+            }
         }
     }
 }
@@ -798,7 +838,13 @@ pub fn step_all(
         }
 
         let slot = out.sheet_bases.len();
-        let layout = SheetLayout::for_counts(p.n.max(d.display), p.triangles, p.rv, p.rf);
+        let layout = SheetLayout::for_counts(
+            p.n.max(d.display),
+            p.triangles,
+            p.rv,
+            p.rf,
+            d.display > 0,
+        );
         p.packet_bytes = layout.byte_len() as u32;
         let mut packet = zero_deformation_packet(layout);
         let mut normal = vec![Vec3::ZERO; p.n as usize];

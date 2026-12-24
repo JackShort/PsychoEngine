@@ -144,7 +144,7 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
         "Provide a source file, source argument or preset",
     )?;
     let mut doc = if let Some(data) = files.get("source") {
-        require(data.len() <= MAX_SOURCE, "Source document exceeds 4 MiB")?;
+        require(data.len() <= MAX_SOURCE, "Source document exceeds 64 MiB")?;
         serde_json::from_slice(data).map_err(|e| format!("Invalid source JSON {e}"))?
     } else if let Some(v) = args.get("source") {
         v.clone()
@@ -160,7 +160,7 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
         require(*h == digest(&doc), "Stale canonical source digest")?
     }
     if method == "edit" {
-        for action in array(&args["ops"], "ops", 1, 48)? {
+        for action in array(&args["ops"], "ops", 1, 4096)? {
             let mut step = action.clone();
             canonicalize(&mut step);
             patch(&mut doc, &step)?;
@@ -173,7 +173,7 @@ pub fn request(method: &str, args: &Value, files: &Files) -> Result<Value> {
     }
     require(
         bytes(&doc).len() <= MAX_SOURCE,
-        "Source document exceeds 4 MiB",
+        "Source document exceeds 64 MiB",
     )?;
     Ok(doc)
 }
@@ -189,7 +189,7 @@ fn patch(doc: &mut Value, action: &Value) -> Result<()> {
         .as_str()
         .ok_or("Provide a pointer to the target")?;
     require(
-        path.len() <= 300 && !path.contains('~'),
+        path.len() <= 1024 && !path.contains('~'),
         "Use simple, unescaped assembly field names",
     )?;
     let (parent, field) = path.rsplit_once('/').ok_or("Use JSON Pointer syntax")?;

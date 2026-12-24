@@ -332,10 +332,16 @@ fn dormant_activation_and_legacy_extension_fallback() {
         .insert("destruction".into(), json!({}));
     assert!(DestructionPlugin.is_active(&proj));
 
-    // Invalid config produces structured validation issues.
+    // Lifted maxDebrisPackets (up to MAX_DEBRIS_PACKETS = 4096) validates cleanly; out-of-range fails.
     proj.game
         .plugin_configs
         .insert("destruction".into(), json!({"maxDebrisPackets": 999}));
+    assert!(DestructionPlugin.validate_project(&proj).is_empty());
+
+    proj.game.plugin_configs.insert(
+        "destruction".into(),
+        json!({"maxDebrisPackets": crate::MAX_DEBRIS_PACKETS + 1}),
+    );
     let issues = DestructionPlugin.validate_project(&proj);
     assert!(!issues.is_empty());
 
@@ -1540,6 +1546,230 @@ fn author_plugin_registers_16_commands_9_schemas_and_executes_cooker_and_patch_o
         .unwrap()
         .unwrap();
     assert!(!proj.game.plugin_configs.contains_key("destruction"));
+}
+
+#[test]
+fn round2_lifted_debris_packets_palette_scheduled_fields_and_clearance() {
+    // 1. Debris packets > 64 (100 simultaneous packets) + dynamic palette > 16 (24 materials)
+    let (mut proj, mut physics) = build_panel_fixture();
+    proj.game.plugin_configs.insert(
+        "destruction".into(),
+        json!({"maxDebrisPackets": 256, "maxDebrisFragments": 65_536}),
+    );
+    let palette_mats: Vec<u32> = (1..=24u32).map(|k| 106_271_750 + k).collect();
+    let panel_ent = proj
+        .scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "panel")
+        .unwrap();
+    let mut deb: DebrisComponent = serde_json::from_value(
+        panel_ent.components.plugin_data["destruction.Debris"].clone(),
+    )
+    .unwrap();
+    deb.materials = palette_mats.clone();
+    deb.styles = vec![[0.6, 0.5, 0.4, 0.0]; 24];
+    deb.finish = vec![[0.7, 0.05, 0.0, 0.2]; 24];
+    deb.counts = vec![4; 24];
+    deb.capacity = 65_536;
+    assert!(deb.validate().is_ok());
+    deb.normalize();
+    assert_eq!(deb.materials.len(), 24);
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.Debris".into(), serde_json::to_value(&deb).unwrap());
+
+    // Palette > MAX_DEBRIS_PALETTE is rejected cleanly
+    let mut too_many_pal = deb.clone();
+    too_many_pal.materials.resize(crate::MAX_DEBRIS_PALETTE + 1, 1);
+    assert!(too_many_pal.validate().is_err());
+
+    assert!(DestructionPlugin.validate_project(&proj).is_empty());
+    let stage = Stage::from_project(&proj);
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let mut reg = PluginRegistry::new();
+    reg.register(DestructionPlugin).unwrap();
+
+    let mut state = DestructionPlugin
+        .init(&InitCtx {
+            project: &proj,
+            config: &proj.game.plugin_configs["destruction"],
+            seed: 1,
+        })
+        .unwrap();
+
+    // Emit 100 cues using all 24 materials (including the 24th entry beyond legacy 16!)
+    {
+        let mut ctx = make_tick_ctx(1, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+        for req in 1..=100u32 {
+            let mat = palette_mats[(req as usize - 1) % 24];
+            let r = DestructionPlugin
+                .script_command(
+                    state.as_mut(),
+                    "cue",
+                    &json!({
+                        "target": "panel",
+                        "revision": 4097,
+                        "request": req,
+                        "material": mat,
+                        "point": [0.0, 2.0, 0.0]
+                    }),
+                    &mut ctx,
+                )
+                .unwrap();
+            assert_eq!(r["accepted"], true, "cue {req} failed: {r}");
+        }
+    }
+    physics.step_at(&stage.terrain, stage.water_y, 1).unwrap();
+    {
+        let mut ctx = make_tick_ctx(1, &stage, &mut physics, &mut poses, &other_states, &reg);
+        DestructionPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+    let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+    assert_eq!(
+        st.debris_packets.len(),
+        100,
+        "expected > 64 GPU debris packets when maxDebrisPackets=256"
+    );
+
+    // 2. Concurrent scheduled damage fields > 4 (enqueue 40 fields, exercising active_hi >= bit 32!)
+    {
+        let mut ctx = make_tick_ctx(2, &stage, &mut physics, &mut poses, &other_states, &reg);
+        for req in 1..=40u32 {
+            let r = DestructionPlugin
+                .script_command(
+                    state.as_mut(),
+                    "apply",
+                    &json!({
+                        "target": "panel",
+                        "revision": 4097,
+                        "request": req,
+                        "amount": 0.01,
+                        "delay": 100,
+                        "duration": 5,
+                        "cause": req
+                    }),
+                    &mut ctx,
+                )
+                .unwrap();
+            assert_eq!(r["accepted"], true, "scheduled field {req} failed: {r}");
+        }
+    }
+    let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+    assert_eq!(st.collections["panel"].scheduled.slots(), 40);
+    assert_ne!(st.collections["panel"].scheduled.active_hi, 0);
+
+    // PEDE v2 snapshot/restore preserves >16 palette, 100 debris packets, and 40 scheduled fields!
+    let snap = state.snapshot();
+    assert_eq!(&snap[..8], b"PEDE\x02\0\0\0");
+    let mut restored = DestructionState::default();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+    assert_eq!(restored.debris_packets.len(), 100);
+    assert_eq!(restored.collections["panel"].debris.as_ref().unwrap().materials.len(), 24);
+    assert_eq!(restored.collections["panel"].scheduled.slots(), 40);
+    assert_eq!(
+        restored.collections["panel"].scheduled.active_mask().count_ones(),
+        40
+    );
+
+    // Cancel field #40 (in active_hi) cleanly
+    {
+        let mut ctx = make_tick_ctx(2, &stage, &mut physics, &mut poses, &other_states, &reg);
+        let cancel = DestructionPlugin
+            .script_command(
+                state.as_mut(),
+                "cancel",
+                &json!({"target": "panel", "revision": 4097, "request": 41, "field": 40}),
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(cancel["accepted"], true);
+    }
+    let st = state.as_any().downcast_ref::<DestructionState>().unwrap();
+    assert_eq!(
+        st.collections["panel"].scheduled.active_mask().count_ones(),
+        39
+    );
+
+    // 3. Clearance query with > 64 overlapping own-assembly parts passes without false BLOCKED!
+    let mut wide_physics = Physics::new(Default::default()).unwrap();
+    let count = 72usize;
+    let mut col = CollectionComponent {
+        revision: 7,
+        count: count as u32,
+        bonds: 0,
+        part: (1..=count as u32).collect(),
+        local: vec![[0.0, 1.0, 0.0]; count],
+        material: vec![1; count],
+        hold: (0..count).map(|i| Some(format!("w.pin{i}"))).collect(),
+        radius: vec![[0.5, 0.5, 0.5]; count],
+        rest: [0.0, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        original: crate::sets::PartSet::first_n(count),
+        active: count as u32,
+        rate: 8,
+        layer: 16,
+        mask: u32::MAX,
+        ..Default::default()
+    };
+    let mut disp = DispatchComponent {
+        now: (0..count).map(|i| Some(format!("w.pin{i}"))).collect(),
+        supported: crate::sets::PartSet::first_n(count),
+        pins: crate::sets::PartSet::first_n(count),
+        goal_pins: crate::sets::PartSet::first_n(count),
+        ..Default::default()
+    };
+    col.normalize();
+    disp.normalize();
+    for i in 0..count {
+        let body = Body {
+            kind: BodyKind::Kinematic,
+            shape: Shape::Box {
+                half_extents: [0.4, 0.4, 0.4],
+            },
+            enabled: true,
+            layer: 16,
+            mask: u32::MAX,
+            ..Body::default()
+        };
+        wide_physics
+            .insert(&format!("w.pin{i}"), &body, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+    }
+    let mut rt = crate::sim::CollectionRuntime {
+        id: "w".into(),
+        collection: col,
+        dispatch: disp,
+        ..Default::default()
+    };
+    rt.normalize();
+    let g = rt.graph();
+    let terrain = flat_terrain();
+    let one = crate::sets::PartSet::one(count, 0);
+    // All 72 overlapping bodies are own holders -> clearance MUST succeed!
+    assert_eq!(crate::damage::clearance(&rt, &g, &one, &wide_physics, &terrain), Ok(()));
+    // Adding 1 third-party blocker triggers BLOCKED!
+    let blocker = Body {
+        kind: BodyKind::Kinematic,
+        shape: Shape::Box {
+            half_extents: [0.4, 0.4, 0.4],
+        },
+        enabled: true,
+        layer: 16,
+        mask: u32::MAX,
+        ..Body::default()
+    };
+    wide_physics
+        .insert("intruder", &blocker, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+        .unwrap();
+    assert_eq!(
+        crate::damage::clearance(&rt, &g, &one, &wide_physics, &terrain),
+        Err(BLOCKED)
+    );
 }
 
 /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so

@@ -8,10 +8,10 @@ use std::collections::HashMap;
 
 const MAX_LINE: usize = 1 << 20;
 const MAX_ELEMENTS: usize = 200_000_000;
-const MAX_CORNERS: usize = 4096;
+const MAX_CORNERS: usize = 65_536;
 pub(super) const MAX_EAR_CORNERS: usize = 32;
-const MAX_MATERIALS: usize = 1024;
-const MAX_LIBRARIES: usize = 16;
+const MAX_MATERIALS: usize = 16_384;
+const MAX_LIBRARIES: usize = 256;
 const MAX_NAME: usize = 256;
 const NONE: u32 = u32::MAX;
 const FLAT: u32 = 1 << 31;
@@ -625,7 +625,7 @@ impl Mesh {
                 }
                 "mtllib" => {
                     ensure!(
-                        mesh.libraries.len() < MAX_LIBRARIES && rest.len() <= 2048,
+                        mesh.libraries.len() < MAX_LIBRARIES && rest.len() <= MAX_LIBRARIES * 256,
                         "too many or overlong material library references"
                     );
                     if !rest.is_empty() {

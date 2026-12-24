@@ -8,12 +8,12 @@ fn liquidNormal(layer: u32, u: vec3f, size: vec3f, ray: vec3f) -> vec3f {
         atlas(lit, layer, u + y).x - atlas(lit, layer, u - y).x,
         atlas(lit, layer, u + z).x - atlas(lit, layer, u - z).x,
     ) / size;
-    let n = rotate(flow[848u * layer + 4u], grad);
+    let n = rotate(flow[flowBase(layer) + 4u], grad);
     return select(-ray, normalize(n), dot(n, n) > 1e-10);
 }
 
 fn interfaceNormal(layer: u32, ray: vec3f, point: vec3f, sample0: vec4f) -> vec3f {
-    let b = layer * 848u;
+    let b = flowBase(layer);
     let p = localPoint(b, point);
     let size = flow[b + 2u].xyz;
     let u = p / size;

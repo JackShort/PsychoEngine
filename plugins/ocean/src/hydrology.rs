@@ -27,7 +27,7 @@ pub fn validate_point(point: [f32; 3]) -> Result<()> {
     if point.into_iter().all(valid_altitude) {
         Ok(())
     } else {
-        Err("water point must contain finite XYZ coordinates within ±10000 m".into())
+        Err("water point must contain finite XYZ coordinates within ±100000 m".into())
     }
 }
 

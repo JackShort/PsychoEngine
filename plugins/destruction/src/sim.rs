@@ -123,6 +123,12 @@ impl CollectionRuntime {
         self.size().small()
             && !self.collection.split
             && self.dispatch.last_payload.len() == PAYLOAD_WORDS
+            && self.scheduled.slots() == crate::S
+            && self.scheduled.active_hi == 0
+            && self
+                .debris
+                .as_ref()
+                .is_none_or(|d| d.materials.len() <= crate::DEBRIS_PALETTE)
     }
 }
 
@@ -799,6 +805,9 @@ impl PluginState for DestructionState {
             // ScheduledComponent
             let s = &rt.scheduled;
             w.u32(s.active);
+            if wide {
+                w.u32(s.active_hi);
+            }
             w.vec_u32(&s.request);
             w.vec_u32(&s.end);
             w.vec_u32(&s.start);
@@ -1046,19 +1055,25 @@ impl PluginState for DestructionState {
                 impulse: r.f32_array()?,
             };
 
+            let max_sched = if r.wide {
+                crate::MAX_SCHEDULED_FIELDS
+            } else {
+                crate::S
+            };
             let scheduled = ScheduledComponent {
                 active: r.u32()?,
-                request: r.vec_u32(crate::S)?,
-                end: r.vec_u32(crate::S)?,
-                start: r.vec_u32(crate::S)?,
-                amount: r.vec_f32(crate::S)?,
-                mode: r.vec_u32(crate::S)?,
-                affected: r.rows_u32(size.flag_words() * crate::S)?,
-                weights: r.rows_f32(rows * crate::S)?,
-                cause: r.vec_u32(crate::S)?,
-                reason: r.vec_u32(crate::S)?,
-                last: r.vec_u32(crate::S)?,
-                code: r.vec_u32(crate::S)?,
+                active_hi: if r.wide { r.u32()? } else { 0 },
+                request: r.vec_u32(max_sched)?,
+                end: r.vec_u32(max_sched)?,
+                start: r.vec_u32(max_sched)?,
+                amount: r.vec_f32(max_sched)?,
+                mode: r.vec_u32(max_sched)?,
+                affected: r.rows_u32(size.flag_words() * max_sched)?,
+                weights: r.rows_f32(rows * max_sched)?,
+                cause: r.vec_u32(max_sched)?,
+                reason: r.vec_u32(max_sched)?,
+                last: r.vec_u32(max_sched)?,
+                code: r.vec_u32(max_sched)?,
             };
 
             let history = HistoryComponent {
@@ -1105,13 +1120,18 @@ impl PluginState for DestructionState {
                 None
             };
 
+            let max_palette = if r.wide {
+                crate::MAX_DEBRIS_PALETTE
+            } else {
+                crate::DEBRIS_PALETTE
+            };
             let debris = if r.bool()? {
                 Some(DebrisComponent {
                     revision: r.u32()?,
-                    materials: r.vec_u32(crate::DEBRIS_PALETTE)?,
-                    styles: r.vec_v4(crate::DEBRIS_PALETTE)?,
-                    finish: r.vec_v4(crate::DEBRIS_PALETTE)?,
-                    counts: r.vec_u32(crate::DEBRIS_PALETTE)?,
+                    materials: r.vec_u32(max_palette)?,
+                    styles: r.vec_v4(max_palette)?,
+                    finish: r.vec_v4(max_palette)?,
+                    counts: r.vec_u32(max_palette)?,
                     launch: r.f32_array()?,
                     physics: r.f32_array()?,
                     cleanup: r.f32_array()?,

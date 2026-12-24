@@ -1922,9 +1922,9 @@ fn cook_probe(
 }
 
 fn cook_load(p: &Pattern, m: &CookedMesh, textile: &Value, input: &Value) -> ResultOf<Value> {
-    let wind = vecn::<3>(input, "wind", -48.0, 48.0)?;
-    if length(wind) > 48.0 {
-        return problem("wind", "magnitude exceeds 48 m/s");
+    let wind = vecn::<3>(input, "wind", -340.0, 340.0)?;
+    if length(wind) > 340.0 {
+        return problem("wind", "magnitude exceeds 340 m/s");
     }
     let q = rotation(p.fabric.get("orientation"))?;
     let origin = p

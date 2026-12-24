@@ -217,7 +217,7 @@ fn bad_inputs_return_diagnostics() {
         ("poolLimit", json!(0)),
         ("poolLimit", json!(65)),
         ("active", json!(1.5)),
-        ("cosmeticPieces", json!(2049)),
+        ("cosmeticPieces", json!(65_537)),
         ("material", json!("unknown")),
         ("joins", json!([{}])),
         ("unknown", json!(false)),
@@ -566,14 +566,104 @@ fn compound_rejects_interiors_and_oversized_owners() {
     source["anchors"] = json!([]);
     source["free"] = json!(true);
     source["groups"] = json!({});
-    let members = (0..17)
+    // 17 pieces (past legacy 16 cap) now succeeds cleanly.
+    let members17 = (0..17)
         .map(|i| json!({"id":format!("p{i}"),"size":[1.,1.,1.],"centre":[i,0,0]}))
         .collect::<Vec<_>>();
-    source["pieces"] = json!(members);
+    source["pieces"] = json!(members17);
+    let (r17, _) = cooked("compile", json!({"source":source}));
+    assert_eq!(r17["parts"], 17);
+
+    // 257 pieces in one compound owner exceeds MAX_COMPOUND_SOLIDS (256) and is rejected; 256 succeeds.
+    let ids257: Vec<String> = (0..257).map(|i| format!("p{i}")).collect();
+    let members257: Vec<Value> = (0..257)
+        .map(|i| json!({"id":format!("p{i}"),"size":[1.,1.,1.],"centre":[i,0,0]}))
+        .collect();
+    source["pieces"] = json!(members257);
+    source["groups"] = json!({"all": ids257});
+    source["clusters"] = json!(["all"]);
+    source["split"] = json!(true);
     reject("compile", json!({"source":source}));
+
     source["pieces"].as_array_mut().unwrap().pop();
-    let (r, _) = cooked("compile", json!({"source":source}));
-    assert_eq!(r["parts"], 16);
+    source["groups"]["all"].as_array_mut().unwrap().pop();
+    let (r256, _) = cooked("compile", json!({"source":source}));
+    assert_eq!(r256["parts"], 256);
+}
+
+#[test]
+fn round2_lifted_cooker_ceilings() {
+    // 1. cosmeticPieces up to 65_536 compiles cleanly (aligned with runtime schema.rs)
+    let mut src = author::preset("lintel").unwrap();
+    src["cosmeticPieces"] = json!(65_536);
+    let (_, files) = cooked("compile", json!({"source": src}));
+    let b = file(&files, "binding");
+    assert_eq!(b["records"]["lintel"]["Debris"]["capacity"], 65_536);
+
+    // 2. Edit batch > 48 ops (64 ops) and JSON pointer path > 300 chars succeed
+    let mut ops = Vec::with_capacity(64);
+    for i in 0..64 {
+        ops.push(json!({"op": "add", "path": "/cosmeticPieces", "value": 800 + i}));
+    }
+    let (r, _) = cooked("edit", json!({"ops": ops}));
+    assert_eq!(r["ok"], true);
+
+    let seg = "a".repeat(45);
+    let mut deep = json!(1);
+    for _ in 0..8 {
+        deep = json!({ seg.clone(): deep });
+    }
+    let long_path = format!("/_tmp/{}", vec![seg.as_str(); 8].join("/"));
+    assert!(long_path.len() > 350 && long_path.len() <= 1024);
+    let path_ops = json!([
+        {"op": "add", "path": "/_tmp", "value": deep},
+        {"op": "test", "path": long_path, "value": 1},
+        {"op": "remove", "path": "/_tmp"}
+    ]);
+    let (r, _) = cooked("edit", json!({"ops": path_ops}));
+    assert_eq!(r["ok"], true);
+
+    // 3. Convex hull with 72 vertices (> legacy 64 cap) compiles with collision="convex"
+    //    and sourceAsset.pieces with 40 indices (> legacy 32 cap) validates cleanly.
+    let sides = 36usize;
+    let mut positions = Vec::with_capacity(sides * 2);
+    for &y in &[-1.0_f64, 1.0_f64] {
+        for i in 0..sides {
+            let a = std::f64::consts::TAU * (i as f64) / (sides as f64);
+            positions.push(json!([a.cos(), y, -a.sin()]));
+        }
+    }
+    let mut indices = Vec::new();
+    for k in 1..sides - 1 {
+        indices.extend([0, k + 1, k]); // bottom (-Y)
+        indices.extend([sides, sides + k, sides + k + 1]); // top (+Y)
+    }
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        indices.extend([i, j, sides + j, i, sides + j, sides + i]);
+    }
+    let mut solid_doc = surface::preset();
+    solid_doc["mesh"] = json!({"positions": positions, "indices": indices});
+    solid_doc["pattern"] = json!({"type": "planes", "planes": [{"normal": [0, 1, 0], "point": [0, 0, 0]}]});
+    solid_doc["collision"] = json!("convex");
+    solid_doc["sourceAsset"] = json!({
+        "id": "prism36",
+        "digest": "0".repeat(64),
+        "pin": "a".repeat(64),
+        "meshId": "b".repeat(64),
+        "pieces": (0..40u32).collect::<Vec<_>>(),
+        "lod": "fine",
+        "author": "PsychoEngine Test",
+        "license": "MIT",
+        "distribute": true
+    });
+    let (report, products) = cooked("compileSolid", json!({"source": solid_doc}));
+    assert_eq!(report["collision"]["box"], 0);
+    let binding = file(&products, "binding");
+    let first_actor = binding["actors"].as_object().unwrap().values().next().unwrap();
+    let shape = &first_actor["body"]["shape"];
+    assert_eq!(shape["type"], "convex");
+    assert_eq!(shape["vertices"].as_array().unwrap().len(), 72);
 }
 #[test]
 fn scoped_owner_motion_and_explicit_body_policy() {

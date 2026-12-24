@@ -497,7 +497,7 @@ impl Model {
         }
         if let Some(detail) = &self.detail {
             if detail.ranges.len() != self.pieces.len()
-                || !(1.0..=8192.).contains(&detail.threshold)
+                || !(1.0..=1_048_576.).contains(&detail.threshold)
             {
                 return Err("invalid detail model ranges".into());
             }

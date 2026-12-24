@@ -44,7 +44,7 @@ fn surfaceStop(uv: vec2f) -> f32 {
 @compute @workgroup_size(64, 2, 1)
 fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) lane: vec3u) {
     let layer = group.z;
-    let b = layer * 848u;
+    let b = flowBase(layer);
     let j = lane.x;
     let ix = j + 64u * lane.y;
     let px = vec2u(group.x * 2u + lane.y, group.y);

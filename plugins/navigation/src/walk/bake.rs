@@ -402,6 +402,7 @@ impl Mesh {
                     fixed.contains_key(id) && !matches!(b.shape, Shape::Mesh { .. } | Shape::Compound { .. })
                 })
             });
+        let vertical = vertical_bounds(physics, &fixed);
         let fallback = world::plugin::services::TerrainWaterRef { terrain, water_y };
         let water_field: &dyn world::plugin::services::WaterField = water.unwrap_or(&fallback);
         let has_custom_water = water.is_some();
@@ -431,6 +432,7 @@ impl Mesh {
                 has_custom_water,
                 empty: fixed.is_empty(),
                 ground: profile.mask & physics.config().terrain_layer != 0,
+                vertical,
             };
             context.floors(&mut layer, MAX_CELLS - count)?;
             count += layer.spans.len();
@@ -470,7 +472,7 @@ impl Mesh {
         if let Some(cell) = layer.pick(point) {
             return Ok(Some(layer.spans[cell as usize].at));
         }
-        let radius = max_radius.clamp(0., 32.);
+        let radius = max_radius.clamp(0., 256.);
         if radius <= 0. {
             return Ok(None);
         }
@@ -487,14 +489,14 @@ impl Mesh {
         {
             return Ok(None);
         }
-        let cx = (((point[0] - x0) / grid.spacing[0]).floor() as i32).clamp(0, grid.width as i32 - 1);
-        let cz = (((point[2] - z0) / grid.spacing[1]).floor() as i32).clamp(0, grid.height as i32 - 1);
-        let rx = ((radius / grid.spacing[0]).ceil() as i32 + 1).min(32);
-        let rz = ((radius / grid.spacing[1]).ceil() as i32 + 1).min(32);
+        let cx = (((point[0] - x0) / grid.spacing[0]).floor() as i64).clamp(0, grid.width as i64 - 1);
+        let cz = (((point[2] - z0) / grid.spacing[1]).floor() as i64).clamp(0, grid.height as i64 - 1);
+        let rx = ((radius / grid.spacing[0]).ceil() as i64 + 1).min(grid.width as i64);
+        let rz = ((radius / grid.spacing[1]).ceil() as i64 + 1).min(grid.height as i64);
         let min_x = (cx - rx).max(0) as usize;
-        let max_x = (cx + rx).min(grid.width as i32 - 1) as usize;
+        let max_x = (cx + rx).min(grid.width as i64 - 1) as usize;
         let min_z = (cz - rz).max(0) as usize;
-        let max_z = (cz + rz).min(grid.height as i32 - 1) as usize;
+        let max_z = (cz + rz).min(grid.height as i64 - 1) as usize;
         let r2 = r * r;
         let max_dy = f64::from((layer.height_tolerance() + radius).max(2.));
         let mut best: Option<(f64, Cell, Point)> = None;
@@ -523,6 +525,36 @@ impl Mesh {
         Ok(best.map(|(_, _, p)| p))
     }
 }
+/// Safety ceiling for static colliders overlapping a single navigation grid column.
+const MAX_COLUMN_COLLIDERS: usize = 4096;
+/// Safety ceiling for vertical-face surface candidates overlapping a single navigation grid column.
+const MAX_COLUMN_SURFACES: usize = 16_384;
+/// Maximum single downward ray length within the physics engine's 100 km ray cap.
+const RAY_CHUNK: f32 = 99_000.;
+
+/// Derive padded `[y_min, y_max]` vertical ray bounds from all static colliders in `fixed`.
+pub(super) fn vertical_bounds(
+    physics: &Physics,
+    fixed: &BTreeMap<String, (Point, [f32; 4])>,
+) -> [f32; 2] {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for id in fixed.keys() {
+        if let Some((bmin, bmax)) = physics.bounds(id) {
+            lo = lo.min(bmin[1]);
+            hi = hi.max(bmax[1]);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return [-1000., 1000.];
+    }
+    let pad = 1.0f32;
+    [
+        (lo - pad).clamp(-100_000., 100_000.),
+        (hi + pad).clamp(-100_000., 100_000.),
+    ]
+}
+
 pub(super) struct Context<'a> {
     pub terrain: &'a Terrain,
     pub index: &'a QueryIndex<'a>,
@@ -531,6 +563,7 @@ pub(super) struct Context<'a> {
     pub has_custom_water: bool,
     pub empty: bool,
     pub ground: bool,
+    pub vertical: [f32; 2],
 }
 
 /// A short vertical cast is used both for support along a portal and
@@ -666,10 +699,7 @@ impl Context<'_> {
             self.column(&p, &grid, column, &mut layer.stats, &mut floors)?;
             for (at, normal, support) in floors.drain(..) {
                 if layer.spans.len() >= limit {
-                    return Err("navigation exceeds 65536 walkable floor spans".into());
-                }
-                if p.medium.is_walk() && layer.columns[column].len() >= 8 {
-                    return Err("more than eight walkable floors in a navigation column".into());
+                    return Err(format!("navigation exceeds {limit} walkable floor spans"));
                 }
                 let slot = layer.spans.len() as u32;
                 layer.spans.push(Span {
@@ -703,7 +733,7 @@ impl Context<'_> {
         let r = p.radius + p.padding;
         let floor_y = p.floor_normal();
         let mut filter = p.filter(None);
-        filter.limit = 33;
+        filter.limit = MAX_COLUMN_COLLIDERS + 1;
         let mut candidates = Vec::<(Point, Point, String)>::new();
         {
             let [x, z] = grid.centre(column);
@@ -717,31 +747,45 @@ impl Context<'_> {
                 candidates.push(([x, t.height(x, z), z], normal, GROUND_ID.into()));
             }
             if !self.empty {
-                let q = PhysicsQuery::Ray {
-                    origin: [x, 13000., z],
-                    direction: [0., -1., 0.],
-                    distance: 26000.,
-                    filter: filter.clone(),
-                };
                 if self.simple.is_some() {
                     self.index
                         .vertical_faces(x, z, &filter, |id, point, normal| {
-                            if candidates.len() <= 128 {
+                            if candidates.len() <= MAX_COLUMN_SURFACES {
                                 candidates.push((point, normal, id.into()))
                             }
                         });
-                    if candidates.len() > 128 {
-                        return Err(
-                            "more than 128 surfaces overlap a navigation column".into(),
-                        );
+                    if candidates.len() > MAX_COLUMN_SURFACES {
+                        return Err(format!(
+                            "more than {MAX_COLUMN_SURFACES} surfaces overlap a navigation column"
+                        ));
                     }
                 }
-                let hits = self.simple.unwrap_or(self.index).query(t, &q)?;
-                if hits.len() > 32 {
-                    return Err("more than 32 static colliders overlap a navigation column".into());
-                }
-                for h in hits {
-                    candidates.push((h.point, h.normal, h.id));
+                let [y_lo, y_hi] = self.vertical;
+                let mut top = y_hi;
+                let mut total_hits = 0usize;
+                loop {
+                    let span = (top - y_lo).max(1.0);
+                    let distance = span.min(RAY_CHUNK);
+                    let q = PhysicsQuery::Ray {
+                        origin: [x, top, z],
+                        direction: [0., -1., 0.],
+                        distance,
+                        filter: filter.clone(),
+                    };
+                    let hits = self.simple.unwrap_or(self.index).query(t, &q)?;
+                    total_hits += hits.len();
+                    if total_hits > MAX_COLUMN_COLLIDERS {
+                        return Err(format!(
+                            "more than {MAX_COLUMN_COLLIDERS} static colliders overlap a navigation column"
+                        ));
+                    }
+                    for h in hits {
+                        candidates.push((h.point, h.normal, h.id));
+                    }
+                    if top - distance <= y_lo {
+                        break;
+                    }
+                    top = (top - distance + 1.0).max(y_lo);
                 }
             }
             if candidates.is_empty() {

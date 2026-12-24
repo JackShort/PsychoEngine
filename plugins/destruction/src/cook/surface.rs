@@ -108,10 +108,10 @@ fn source(args: &Value, files: &Files) -> Result<Value> {
             "Select fine or coarse",
         )?;
         let mut prior = None;
-        for index in array(&asset["pieces"], "sourceAsset.pieces", 1, 32)? {
+        for index in array(&asset["pieces"], "sourceAsset.pieces", 1, 256)? {
             let current = index
                 .as_u64()
-                .filter(|v| *v < 256)
+                .filter(|v| *v < MAX_PARTS as u64)
                 .ok_or("Invalid source piece")?;
             require(
                 prior.map_or(true, |last| last < current),
@@ -340,7 +340,7 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
         models.as_object().unwrap().len() <= most,
         &format!("Use at most {most} distinct piece surfaces"),
     )?;
-    let most = (cells.len() * 128).max(4096);
+    let most = (cells.len() * 2048).max(65_536);
     require(
         triangles <= most,
         &format!("Generated mesh exceeds {most} triangles. Reduce cuts or simplify the input"),
@@ -386,7 +386,7 @@ fn streams(doc: &Value, cells: &[Cell], source: &str, out: &mut package::Outcome
     }
     let data = json!({"version":1,"source":source,"models":models,"rights":grants,"pieces":parts});
     require(
-        bytes(&data).len() <= (cells.len() * 128 * 1024).max(4 * 1024 * 1024),
+        bytes(&data).len() <= (cells.len() * 128 * 1024).max(64 * 1024 * 1024),
         "Split the solid into smaller source regions",
     )?;
     let key = digest(&data);

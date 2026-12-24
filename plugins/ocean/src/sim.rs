@@ -1976,14 +1976,14 @@ impl SimPlugin for OceanPlugin {
                     .get("radius")
                     .and_then(Value::as_f64)
                     .ok_or("ocean.ripple requires radius")? as f32;
-                if !point.iter().all(|v| v.is_finite() && v.abs() <= 10_000.0)
+                if !point.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0)
                     || !amplitude.is_finite()
                     || !(-3.0..=3.0).contains(&amplitude)
                     || !radius.is_finite()
                     || !(0.1..=16.0).contains(&radius)
                 {
                     return Err(
-                        "ocean.ripple expects point within ±10000, amplitude [-3, 3], radius [0.1, 16]"
+                        "ocean.ripple expects point within ±100000, amplitude [-3, 3], radius [0.1, 16]"
                             .into(),
                     );
                 }

@@ -20,6 +20,10 @@ fn edges_are_opt_in_and_addressable_per_named_material() {
         assert!(maps::edge(&json!({"textureEdge":n}), "stone").is_err());
     }
     assert!(maps::edge(&json!({"materials":{"skin":{"textureEdge":"1K"}}}), "skin").is_err());
+    for n in [512u32, 1024, 2048, 4096, 8192] {
+        assert_eq!(maps::skin_map_edge(&json!({"skinMapEdge": n}), "skin").unwrap(), n);
+    }
+    assert!(maps::skin_map_edge(&json!({"skinMapEdge": 16384}), "skin").is_err());
 }
 
 #[test]

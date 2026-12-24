@@ -93,7 +93,7 @@ fn invalid_controls_or_stale_pins_cannot_publish() {
     for (path, value) in [
         ("/dryRun", json!(false)),
         ("/settings/coarseTriangles", json!(0)),
-        ("/settings/threshold", json!(8193)),
+        ("/settings/threshold", json!(1_048_577)),
         ("/settings/lodAdvice/maxStreamBytes", json!(1_073_741_825)),
         ("/settings/lodAdvice/maxAddedStretch", json!(-1)),
         ("/settings/lodAdvice/maxSilhouetteError", json!(1.1)),
@@ -116,7 +116,7 @@ fn invalid_controls_or_stale_pins_cannot_publish() {
         ("sourceRecord", json!("changed")),
         ("targets", json!([1])),
         ("targets", json!([1, 0])),
-        ("targets", json!([1, 500001])),
+        ("targets", json!([1, 100_000_001])),
         ("targets", json!([100, 100000])),
         ("maxStreamBytes", json!(1)),
         ("expectedDigest", json!("wrong")),

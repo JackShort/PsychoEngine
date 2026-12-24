@@ -12,10 +12,10 @@ use world::{Run, audio::{RoomPose, RoomTracker}};
 
 /// Ticks between two checkpoints.
 pub(super) const STEP: u32 = 120;
-/// Bytes a project keeps for all its takes.
-const LIMIT: u64 = 256 << 20;
-/// Bytes of states that one take keeps, in its files and in memory.
-pub(super) const SHARE: u64 = 192 << 20;
+/// Bytes a project keeps for all its takes (2 GiB).
+pub(super) const LIMIT: u64 = 2u64 << 30;
+/// Bytes of states that one take keeps, in its files and in memory (1.5 GiB).
+pub(super) const SHARE: u64 = 1536u64 << 20;
 
 /// What a take knows of every tick, in order.
 #[derive(Default, Serialize, Deserialize)]

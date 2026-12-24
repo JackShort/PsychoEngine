@@ -31,22 +31,28 @@ pub const MAX_NOZZLES: usize = world::budgets::SAFE_MAX_COUNT;
 pub const MAX_TRANSFERS: usize = world::budgets::SAFE_MAX_COUNT;
 pub const MAX_CUSTOM_MATERIALS: usize = world::budgets::SAFE_MAX_COUNT;
 
-/// Default/minimum GPU presentation slots; coarse presentation grows dynamically beyond 2.
+/// Default/minimum GPU presentation slots; both coarse and detailed presentation grow dynamically.
 pub const GPU_SLOTS: usize = 2;
+/// Maximum simultaneous detailed 3D GPU fluid slots (hardware-bounded at runtime with
+/// camera-distance prioritization when a scene exceeds device GPU memory budget).
+pub const MAX_DETAIL_SLOTS: usize = 64;
 /// Default detailed 3D GPU brick pool capacity (configurable via `FluidsConfig::detail_bricks`).
 pub const DEFAULT_DETAIL_BRICKS: u32 = 512;
 pub const MIN_DETAIL_BRICKS: u32 = 128;
-pub const MAX_DETAIL_BRICKS: u32 = 2_048;
+pub const MAX_DETAIL_BRICKS: u32 = 16_384;
 /// Default detailed 3D GPU liquid particle pool capacity (configurable via `FluidsConfig::detail_particles`).
 pub const DEFAULT_DETAIL_PARTICLES: u32 = 131_072;
 pub const MIN_DETAIL_PARTICLES: u32 = 2_048;
 pub const MAX_DETAIL_PARTICLES: u32 = 4_194_304;
-/// Coarse presentation cell slots per GPU region (`flow` channel layout).
-pub const GPU_CELLS: usize = 320;
-/// Coarse presentation parcel slots per GPU region (`flow` channel layout).
-pub const GPU_PARCELS: usize = 96;
-/// `vec4f` rows per region in the coarse GPU `flow` storage buffer (16 + 2*320 + 2*96 = 848).
-pub const GPU_FLOW_ROWS_PER_SLOT: usize = 16 + 2 * GPU_CELLS + 2 * GPU_PARCELS;
+/// Legacy 848-row `cacheFrame` wire format cell/parcel counts.
+pub const LEGACY_GPU_CELLS: usize = 320;
+pub const LEGACY_GPU_PARCELS: usize = 96;
+/// Coarse presentation cell slots per GPU region (dynamically packed up to device storage limits).
+pub const GPU_CELLS: usize = 16_384;
+/// Coarse presentation parcel slots per GPU region (dynamically packed up to device storage limits).
+pub const GPU_PARCELS: usize = 16_384;
+/// Minimum / legacy `cacheFrame` `vec4f` rows per region in the coarse GPU `flow` storage buffer (16 + 2*320 + 2*96 = 848).
+pub const GPU_FLOW_ROWS_PER_SLOT: usize = 16 + 2 * LEGACY_GPU_CELLS + 2 * LEGACY_GPU_PARCELS;
 /// Byte size of the 2-slot coarse GPU `flow` buffer (27,136 B).
 pub const GPU_FLOW_BYTES: u32 = (GPU_SLOTS * GPU_FLOW_ROWS_PER_SLOT * 16) as u32;
 /// `vec4f` rows per region in the detailed GPU `spec` storage buffer.
@@ -669,7 +675,7 @@ impl DetailConfig {
                 "fluids detail.particles must be within {MIN_DETAIL_PARTICLES}..={MAX_DETAIL_PARTICLES}"
             ));
         }
-        if !(1..=2).contains(&self.share)
+        if !(1..=MAX_DETAIL_SLOTS as u32).contains(&self.share)
             || !self.follow.is_finite()
             || !(0.0..=20.0).contains(&self.follow)
             || !self.shadow.is_finite()
@@ -1344,13 +1350,10 @@ impl RegionConfig {
                             .into(),
                     );
                 }
-                if !detail_shares.is_empty()
-                    && (det.share != 2 || detail_shares.contains(&1) || detail_shares.len() >= 2)
-                {
-                    return Err(
-                        "at most two detailed regions are supported, and both must use share=2"
-                            .into(),
-                    );
+                if detail_shares.len() >= MAX_DETAIL_SLOTS {
+                    return Err(format!(
+                        "at most {MAX_DETAIL_SLOTS} detailed regions are supported"
+                    ));
                 }
                 detail_shares.push(det.share);
             }

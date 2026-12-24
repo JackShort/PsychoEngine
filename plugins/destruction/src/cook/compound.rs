@@ -95,11 +95,16 @@ pub fn leaves(parts: &[Part]) -> Result<Vec<Hull>> {
     Ok(solids)
 }
 
+const MAX_COMPOUND_SOLIDS: usize = 256;
+const MAX_COMPOUND_VERTICES: usize = 16_384;
+const MAX_COMPOUND_TRIANGLES: usize = 32_768;
+const MAX_COMPOUND_EXTENT: f64 = 10_000.0;
+
 pub fn combine(parts: &[Part], leaves: &[Hull], mask: &PartSet) -> Result<Candidate> {
     let count = mask.count() as usize;
     require(
-        (1..=16).contains(&count),
-        "An owner needs 1–16 compound solids",
+        (1..=MAX_COMPOUND_SOLIDS).contains(&count),
+        "An owner needs 1–256 compound solids",
     )?;
     let mut solids = Vec::with_capacity(count);
     let mut vertices = 0;
@@ -113,8 +118,8 @@ pub fn combine(parts: &[Part], leaves: &[Hull], mask: &PartSet) -> Result<Candid
         vertices += h.vertices.len();
         triangles += h.triangles.len();
         require(
-            vertices <= 256 && triangles <= 496,
-            "Compound exceeds 256 vertices or 496 triangles",
+            vertices <= MAX_COMPOUND_VERTICES && triangles <= MAX_COMPOUND_TRIANGLES,
+            "Compound exceeds 16,384 vertices or 32,768 triangles",
         )?;
         solids.push(h.clone());
         occupied += part.volume * h.ratio;
@@ -129,8 +134,10 @@ pub fn combine(parts: &[Part], leaves: &[Hull], mask: &PartSet) -> Result<Candid
     let origin = geometry::scale(centre, 1. / mass);
     for point in solids.iter().flat_map(|s| s.vertices.iter()) {
         require(
-            sub(*point, origin).iter().all(|x| x.abs() <= 1000.),
-            "Compound exceeds 1,000 metres from the local mass centre",
+            sub(*point, origin)
+                .iter()
+                .all(|x| x.abs() <= MAX_COMPOUND_EXTENT),
+            "Compound exceeds 10,000 metres from the local mass centre",
         )?;
     }
     for h in &mut solids {

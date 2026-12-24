@@ -998,3 +998,48 @@ fn generated_mesh_recipe_respects_world_entity_and_body_budgets() -> Result<()> 
     assert_eq!(p.scene.entities.len(), 16_386);
     Ok(())
 }
+
+#[test]
+fn lifted_instance_scale_and_terrain_layer_caps_work() -> Result<()> {
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
+    // Scale > 200 (up to 10_000) is accepted; > 10_000 is rejected.
+    instances::generate(
+        &mut p,
+        &json!({
+            "id": "megastructures",
+            "recipe": {
+                "visual": {"kind": "box", "size": [1, 1, 1], "color": "#888888"},
+                "transforms": [{"translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [500, 500, 500]}]
+            }
+        }),
+    )?;
+    assert!(instances::generate(
+        &mut p,
+        &json!({
+            "id": "too_big",
+            "recipe": {
+                "visual": {"kind": "box", "size": [1, 1, 1], "color": "#888888"},
+                "transforms": [{"translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [10_001, 10_001, 10_001]}]
+            }
+        }),
+    )
+    .is_err());
+
+    // Terrain layer stack accepts > 128 layers (up to 4096).
+    let mut stack = crate::geometry::TerrainStack::default();
+    let mut terrain = p.game.terrain().clone();
+    for i in 0..140 {
+        let edit: crate::geometry::LayerEdit = serde_json::from_value(json!({
+            "id": format!("layer_{i}"),
+            "input": {"type": "brush", "value": {"center": [i as f32 * 2.0, 0.0], "radius": 1.0, "add": 0.1}}
+        }))?;
+        let (next, t, _) = stack
+            .apply(&terrain, edit)
+            .map_err(anyhow::Error::msg)?;
+        stack = next;
+        terrain = t;
+    }
+    assert_eq!(stack.layers.len(), 140);
+    Ok(())
+}

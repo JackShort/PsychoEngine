@@ -7,7 +7,7 @@ struct Gather {
 fn gatherFlow(layer: u32, uv: vec2f, stop: f32) -> Gather {
     var cell: Gather;
     cell.front = 60000.0;
-    let b = layer * 848u;
+    let b = flowBase(layer);
     if (!enabled(b)) { return cell; }
     let size = vec2f(windowSize());
     let tex = clamp(uv * size - 0.5, vec2f(0.0), size - 1.0);

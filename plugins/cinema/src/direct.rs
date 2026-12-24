@@ -11,20 +11,21 @@ fn resolution(a: &Value, quality: &str) -> Result<[u32; 2]> {
             "master" => [3840, 2160],
             _ => bail!("use preview, review or master"),
         },
+        Some(v) if v == "8k" => [7680, 4320],
         Some(v) if v == "4k" => [3840, 2160],
         Some(v) if v == "1080p" => [1920, 1080],
         Some(v) if v == "720p" => [1280, 720],
         Some(v) => {
-            serde_json::from_value(v.clone()).context("use 720p, 1080p, 4k or [width,height]")?
+            serde_json::from_value(v.clone()).context("use 720p, 1080p, 4k, 8k or [width,height]")?
         }
     };
     ensure!(
         size[0] >= 64
-            && size[0] <= 3840
+            && size[0] <= 16384
             && size[1] >= 64
-            && size[1] <= 2160
+            && size[1] <= 16384
             && size.iter().all(|n| n % 2 == 0),
-        "expected even dimensions from 64x64 to 3840x2160"
+        "expected even dimensions from 64x64 to 16384x16384"
     );
     Ok(size)
 }
@@ -48,8 +49,8 @@ fn sequence(a: &Value, still: bool, [w, h]: [u32; 2]) -> Result<Value> {
         None => vec![a],
     };
     ensure!(
-        (1..=256).contains(&list.len()) && (!still || list.len() == 1),
-        "use 1..256 shots or one camera for a still"
+        (1..=4096).contains(&list.len()) && (!still || list.len() == 1),
+        "use 1..4096 shots or one camera for a still"
     );
     let mut end = 0_u32;
     let mut shots = Vec::new();
@@ -300,11 +301,13 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
             "verify the preview before promotion"
         );
         let [w, h] = [p.settings.width, p.settings.height];
-        if a.get("resolution").is_none() && size[0] * h != size[1] * w {
+        if a.get("resolution").is_none()
+            && u64::from(size[0]) * u64::from(h) != u64::from(size[1]) * u64::from(w)
+        {
             size = [w, h];
         }
         ensure!(
-            size[0] * h == size[1] * w,
+            u64::from(size[0]) * u64::from(h) == u64::from(size[1]) * u64::from(w),
             "promotion must preserve preview aspect"
         );
         input["revision"] = json!(p.revision);
@@ -412,7 +415,7 @@ pub(super) fn direct(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         "choose webm, mp4 or png for rendering"
     );
     let wait = a.int("waitMs", 90000)?;
-    ensure!(wait <= 180000, "waitMs must be 0..180000");
+    ensure!(wait <= 3_600_000, "waitMs must be 0..3600000");
     let input = setup(db, s, a, action)?;
     let (id, p) = plan::create(db, s, &input, action == "preview")?;
     let mut result = plan::summary(&id, &p);
@@ -497,5 +500,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn direct_accepts_high_resolution_up_to_16384_and_over_256_shots() {
+        assert_eq!(resolution(&json!({"resolution": "8k"}), "master").unwrap(), [7680, 4320]);
+        assert_eq!(resolution(&json!({"resolution": [16384, 16384]}), "master").unwrap(), [16384, 16384]);
+        assert!(resolution(&json!({"resolution": [16386, 16384]}), "master").is_err());
+
+        let shots: Vec<Value> = (0..300)
+            .map(|i| json!({"id": format!("s{i}"), "camera": "camera", "duration": 0.5}))
+            .collect();
+        let seq = sequence(&json!({"shots": shots}), false, [16384, 9216]).unwrap();
+        assert_eq!(seq["shots"].as_array().unwrap().len(), 300);
+        assert_eq!(seq["aspect"], json!([16384, 9216]));
     }
 }
