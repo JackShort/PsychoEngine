@@ -35,6 +35,11 @@ fn now() -> u128 {
 fn path(root: &Path, s: &str) -> Result<PathBuf> {
     project::local(root, s)
 }
+/// Characters of a fork's path on Windows. The files of its build add about a hundred.
+const LONGEST: usize = 150;
+fn fits_windows(dir: &Path) -> bool {
+    dir.to_string_lossy().encode_utf16().count() <= LONGEST
+}
 fn check_cache(root: &Path) -> Result<()> {
     let dir = path(root, "cache")?;
     ensure!(!dir.try_exists()? || dir.is_dir(), "invalid fork cache");
@@ -80,6 +85,10 @@ impl Workspace {
         ensure!(
             dir.is_absolute() && !dir.exists(),
             "choose a new absolute fork path"
+        );
+        ensure!(
+            !cfg!(windows) || fits_windows(&dir),
+            "the fork path has more than {LONGEST} characters, and the linker of Windows opens no file whose whole path reaches 260; choose a shorter one"
         );
         let parent = crate::project::canonical(dir.parent().context("expected parent folder")?)?;
         ensure!(

@@ -167,3 +167,9 @@ fn a_fork_has_every_crate_of_the_workspace() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_fork_path_leaves_room_for_the_files_of_its_build() {
+    let long = |n: usize| PathBuf::from(format!("C:/{}", "ü".repeat(n - 3)));
+    assert!(fits_windows(&long(LONGEST)));
+    assert!(!fits_windows(&long(LONGEST + 1)));
+}
