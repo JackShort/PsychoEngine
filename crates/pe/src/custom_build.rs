@@ -2298,8 +2298,9 @@ mod tests {
         let flags = |env, target| portable_rustflags(env, target, &named).unwrap();
         let split = |v: String| v.split('\u{1f}').map(str::to_owned).collect::<Vec<_>>();
         let plain = split(flags(vars(&[("HOME", "/home/ann"), ("CARGO_HOME", "/opt/cargo")]), BuildTarget::Pe));
+        // Windows joins folders with its own separator.
         let at = |v: &[String], text: &str| {
-            v.iter().position(|f| f == &format!("--remap-path-prefix={text}")).unwrap_or_else(|| panic!("{text} in {v:?}"))
+            v.iter().position(|f| f.replace('\\', "/") == format!("--remap-path-prefix={text}")).unwrap_or_else(|| panic!("{text} in {v:?}"))
         };
         // The whole home folder first and what lies in it after, since the last match counts.
         let home = at(&plain, "/home/ann=/user");
