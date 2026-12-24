@@ -91,12 +91,16 @@ async function maps(materials,prefix){
 // what the game has. After one that does not lead to the take, none is used again. `seen`
 // hears of the ticks on the way when the whole take has to be replayed. The digest of a
 // large game takes several times as long as its tick, so what only passes through a tick
-// does not `compare` it.
-let states
+// does not `compare` it, and one that many exposures share is compared once. Nothing but
+// `reach` and `replay` moves the game.
+let states,compared
 async function reach(tick,seen,compare=true){
+  if(g.tick()!==tick)compared=undefined
   const arrive=()=>{
     if(g.tick()!==tick&&g.seek(tick)!==tick)throw Error('take unavailable at tick '+tick)
-    if(compare&&settings.tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
+    if(!compare||compared===tick)return
+    if(settings.tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
+    compared=tick
   }
   if(!states)return arrive()
   const {every,count}=states
@@ -115,6 +119,7 @@ async function reach(tick,seen,compare=true){
 }
 function rewind(){
   const {recording,inputText}=settings
+  compared=undefined
   g.reset(recording.seed,recording.seat)
   // Rendering the same frame again never queues a second copy of an input.
   for(const command of inputText??recording.inputs)
