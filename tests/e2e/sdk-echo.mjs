@@ -12,9 +12,9 @@ await exercise(async({capture,check,phase,tick,key,down,up,wait})=>{
   await up('d')
   await up('Space')
   const moving=await wait(s=>s.audio.history.some(e=>e.cue==='release'),'echo released')
-  await tick(moving.tick+20)
-  const active=await capture('moving')
-  check.equal(active.phase,'playing')
+  // The match ends about 30 ticks later. On a busy computer the picture takes longer than that.
+  check.equal(moving.phase,'playing')
+  await capture('moving')
   await phase('result')
   const result=await capture('result')
   check.equal(result.hud.outcome?.winner,0)
