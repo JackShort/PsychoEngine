@@ -347,4 +347,35 @@ mod tests {
         assert_eq!((plan.grid.cols, plan.grid.rows), (32, 32));
         assert_eq!(plan.total_partitions, 1024);
     }
+
+    /// A patch gets no project folder, so the ground used to be missing from the checks and
+    /// from the export.
+    #[test]
+    fn ground_built_inside_a_patch_reaches_the_export() -> anyhow::Result<()> {
+        use engine::store;
+        crate::register_all();
+        let root = std::env::temp_dir().join(format!("pe-terrain-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        engine::project::write(&root, &engine::project::template("blank")?)?;
+        let db = store::Db::open(&root, "ada")?;
+        let caps = ["read", "stage", "commit"].map(String::from);
+        let opened = db.new_session("ada", &json!({"key": "open", "branch": "main"}), &caps)?;
+        let session = db.session("ada", opened["session"].as_str().unwrap())?;
+        let mut spec = serde_json::to_value(sample_spec())?;
+        spec["id"] = json!("isle");
+        let args = json!({"base": session.head, "requestKey": "ground", "ops": [
+            {"op": "terrain.build", "spec": spec},
+            {"op": "game.set", "field": "environment.fog", "value": 1.5},
+        ]});
+        let change = db.edit(&session, "scene.patch", &args, |p| engine::author::patch(p, "scene.patch", &args))?;
+        let project = store::read(&db.sql, change["revision"].as_str().unwrap())?;
+        let chunks = |p: &world::Project| p.assets.keys().filter(|k| k.starts_with("terrain_chunk")).count();
+        assert_eq!(chunks(&project), 16);
+        let parts = project.scene.entities.iter().filter(|e| e.id.starts_with("terrain_part"));
+        assert_eq!(parts.filter(|e| e.components.body.is_some()).count(), 16);
+        assert_eq!(chunks(&engine::project::strip_world(&project, &root)?), 16);
+        drop(db);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

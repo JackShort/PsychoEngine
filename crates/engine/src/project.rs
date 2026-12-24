@@ -266,6 +266,8 @@ fn retain_bones(root:&Path,model:&world::Asset)->Result<Option<Value>>{
 pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     let mut c=p.clone();
     crate::plugin::global_author_registry().cook_project(root,&mut c)?;
+    // Before the parts go that use them.
+    let used=c.assets.keys().filter(|k|!crate::assets::users(&c,k).is_empty()).cloned().collect::<std::collections::BTreeSet<_>>();
     // A streamed world stamps its cells from prefabs while it runs.
     let stamped=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|s.stamps.iter().map(|v|v.prefab.clone()).collect::<Vec<_>>()).unwrap_or_default();
     c.scene.recipes.clear();c.scene.instances.clear();c.scene.prefabs.retain(|k,_|stamped.contains(k));
@@ -280,7 +282,7 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     }
     // First-class materials, instances and functions are retained verbatim on `c`
     // into world.json, and assets::users(p, k) transitively keeps surfaces they reference.
-    c.assets.retain(|k,_|!crate::assets::users(p,k).is_empty());
+    c.assets.retain(|k,_|used.contains(k));
     for asset in c.assets.values_mut(){
         let binding=retain_bones(root,asset)?;
         let live=live_simulation(&asset.settings);

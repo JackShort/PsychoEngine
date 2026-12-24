@@ -41,6 +41,11 @@ pub fn read(project: &Project, id: &str) -> Result<Option<StoredTerrain>> {
     Ok(Some(stored))
 }
 
+/// Whether the terrain's partitions exist. Leaves its recipe unread, which can be long.
+pub fn is_cooked(project: &Project, id: &str) -> bool {
+    project.documents.get(&doc_key(id)).is_some_and(|doc| doc["cooked"] == true)
+}
+
 pub fn list(project: &Project) -> Vec<String> {
     project
         .documents

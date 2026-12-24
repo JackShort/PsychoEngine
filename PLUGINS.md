@@ -62,7 +62,7 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 
 #### Authoring (`engine::plugin`)
 
-- **`AuthorPlugin`**: Registers dynamic CLI/MCP commands (`CommandDef` via `CommandRegistry::register`, with explicit domain, capability grant, effect, signature, result shape, and handler taking `&AuthorCtx`), registers `SchemaDef` component schemas into `SchemaRegistry`, adds project-level validation rules, handles plugin-owned `scene.patch` operations via `patch_op`, and performs offline cooking in `cook(&self, root, project)`.
+- **`AuthorPlugin`**: Registers dynamic CLI/MCP commands (`CommandDef` via `CommandRegistry::register`, with explicit domain, capability grant, effect, signature, result shape, and handler taking `&AuthorCtx`), registers `SchemaDef` component schemas into `SchemaRegistry`, adds project-level validation rules, handles plugin-owned `scene.patch` operations via `patch_op`, and performs offline cooking in `cook(&self, root, project)`. `patch_op` gets no project folder. A plugin that needs one notes the work down there and does it in `finish_edit(&self, root, project)`, which runs after every edit, before the project is checked and stored.
 
 ### Zero-cost dormancy, project data, and dependency ordering
 

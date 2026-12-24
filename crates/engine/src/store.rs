@@ -284,7 +284,11 @@ impl Db{
                 let (tree,m):(String,Option<String>)=self.sql.query_row("select tree,merged from stages where id=? and session=? and base=?",params![k,s.id,base],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("unknown or stale stage for this session")?;
                 p=serde_json::from_slice(&pieces::load(&self.sql,&tree)?)?;merged=m;json!({"stageId":k})
             },
-            _=>apply(&mut p)?
+            _=>{
+                let details=apply(&mut p)?;
+                crate::plugin::global_author_registry().finish_edit(&self.root,&mut p)?;
+                details
+            }
         };
         project::validate(&p)?;
         let rows=change::diff(&original,&p)?;let tree=Tree::new(&p)?;

@@ -381,6 +381,7 @@ const FAMILIES: &[(PluginId, &[&str])] = &[
     ("npc", &["npc"]),
     ("ocean", &["ocean", "water"]),
     ("pcg", &["geometry"]),
+    ("terrain", &["terrain"]),
     ("ui", &["ui"]),
     ("vegetation", &["vegetation"]),
     ("vehicles", &["vehicles"]),
@@ -402,6 +403,12 @@ pub trait AuthorPlugin: Send + Sync + 'static {
     fn validate_project(&self, _project: &Project, _issues: &mut Vec<Value>) {}
 
     fn cook(&self, _root: &Path, _project: &mut Project) -> Result<()> {
+        Ok(())
+    }
+
+    /// Finish what an operation of a patch could only note down, because it gets no project
+    /// folder. Runs after every edit, before the project is checked and stored.
+    fn finish_edit(&self, _root: &Path, _project: &mut Project) -> Result<()> {
         Ok(())
     }
 
@@ -589,6 +596,19 @@ impl AuthorPluginRegistry {
     /// Invoke [`AuthorPlugin::cook`] for every registered plugin active in
     /// `project.game.plugin_configs`.
     pub fn cook_project(&self, root: &Path, project: &mut Project) -> Result<()> {
+        self.each_active(project, |plugin, project| plugin.cook(root, project))
+    }
+
+    /// Invoke [`AuthorPlugin::finish_edit`] for the same plugins.
+    pub fn finish_edit(&self, root: &Path, project: &mut Project) -> Result<()> {
+        self.each_active(project, |plugin, project| plugin.finish_edit(root, project))
+    }
+
+    fn each_active(
+        &self,
+        project: &mut Project,
+        mut run: impl FnMut(&dyn AuthorPlugin, &mut Project) -> Result<()>,
+    ) -> Result<()> {
         let active: Vec<String> = project
             .game
             .plugin_configs
@@ -598,7 +618,7 @@ impl AuthorPluginRegistry {
             .collect();
         for plugin_id in active {
             if let Some(plugin) = self.plugins.get(plugin_id.as_str()) {
-                plugin.cook(root, project)?;
+                run(plugin.as_ref(), project)?;
             }
         }
         Ok(())

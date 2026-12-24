@@ -535,6 +535,10 @@ impl AuthorPlugin for TerrainPlugin {
         cook::cook_pending(root, project)
     }
 
+    fn finish_edit(&self, root: &Path, project: &mut Project) -> Result<()> {
+        cook::cook_pending(root, project)
+    }
+
     fn audit_check(
         &self,
         check: &str,

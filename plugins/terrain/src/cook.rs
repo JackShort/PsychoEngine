@@ -115,8 +115,8 @@ pub fn cleanup_cooked(project: &mut Project, terrain_id: &str) {
 /// When `root` is `Some(project_root)`, immutable `VMD1` blobs are persisted
 /// immediately to `.engine/blobs/<digest>` and `assets/data/<digest>.model`.
 /// When `root` is `None` (e.g. inside `scene.patch`), the validated spec is
-/// persisted with `cooked = false` so `AuthorPlugin::cook` materializes blobs
-/// on disk automatically before build/preview.
+/// persisted with `cooked = false`, and `AuthorPlugin::finish_edit` cooks it
+/// after the last operation, before the project is checked and stored.
 pub fn cook_terrain(
     root: Option<&Path>,
     project: &mut Project,
@@ -342,14 +342,14 @@ pub fn cook_terrain_with_field(
     })
 }
 
-/// Materialize any deferred (`cooked == false`) terrain documents during `AuthorPlugin::cook`.
+/// Materialize any deferred (`cooked == false`) terrain documents.
 pub fn cook_pending(root: &Path, project: &mut Project) -> Result<()> {
     let ids = store::list(project);
     for id in ids {
-        let Some(stored) = store::read(project, &id)? else {
+        if store::is_cooked(project, &id) {
             continue;
-        };
-        if !stored.cooked {
+        }
+        if let Some(stored) = store::read(project, &id)? {
             cook_terrain(Some(root), project, stored.spec)?;
         }
     }
