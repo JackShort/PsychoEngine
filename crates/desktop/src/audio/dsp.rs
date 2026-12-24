@@ -162,22 +162,52 @@ pub fn pan(l: f32, r: f32, pan: f32) -> (f32, f32) {
     }
 }
 
+/// Runs `$body` with the widest registers there are. The operations and their
+/// order stay the same, and with them every bit of the result.
+macro_rules! wide {
+    ($(#[$doc:meta])* fn $name:ident($($arg:ident: $of:ty),* $(,)?) $body:block) => {
+        $(#[$doc])*
+        fn $name($($arg: $of),*) {
+            #[inline(always)]
+            fn plain($($arg: $of),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn avx2($($arg: $of),*) {
+                    plain($($arg),*)
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has just said that it can.
+                    return unsafe { avx2($($arg),*) };
+                }
+            }
+            plain($($arg),*)
+        }
+    };
+}
+
 struct Fft {
     n: usize,
     reverse: Vec<usize>,
+    /// The turns of each stage, one stage after the other.
     cos: Vec<f32>,
     sin: Vec<f32>,
 }
 impl Fft {
     fn new(n: usize) -> Self {
         let bits = n.trailing_zeros();
+        let turns = |of: fn(f32) -> f32| {
+            let whole: Vec<f32> = (0..n / 2).map(|i| of(2. * PI * i as f32 / n as f32)).collect();
+            let halves = std::iter::successors(Some(1), |half| Some(half * 2)).take_while(|half| *half < n);
+            halves.flat_map(|half| whole.iter().copied().step_by(n / (2 * half)).collect::<Vec<_>>()).collect()
+        };
         Self {
             n,
             reverse: (0..n)
                 .map(|i| i.reverse_bits() >> (usize::BITS - bits))
                 .collect(),
-            cos: (0..n / 2).map(|i| (2. * PI * i as f32 / n as f32).cos()).collect(),
-            sin: (0..n / 2).map(|i| (2. * PI * i as f32 / n as f32).sin()).collect(),
+            cos: turns(f32::cos),
+            sin: turns(f32::sin),
         }
     }
     fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
@@ -189,26 +219,46 @@ impl Fft {
                 im.swap(i, j);
             }
         }
-        let mut size = 2;
-        while size <= n {
-            let (half, stride) = (size / 2, n / size);
-            for start in (0..n).step_by(size) {
-                for k in 0..half {
-                    let (c, s) = (self.cos[k * stride], self.sin[k * stride]);
-                    let s = if inverse { s } else { -s };
-                    let (a, b) = (start + k, start + k + half);
-                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
-                }
-            }
-            size *= 2;
+        let mut half = 1;
+        while half < n {
+            let of = half - 1..2 * half - 1;
+            stage(re, im, &self.cos[of.clone()], &self.sin[of], inverse);
+            half *= 2;
         }
         if inverse {
             let k = 1. / n as f32;
             re.iter_mut().chain(im.iter_mut()).for_each(|v| *v *= k);
+        }
+    }
+}
+wide! {
+    /// One round of a transform, over pairs as far apart as there are turns.
+    fn stage(re: &mut [f32], im: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
+        let half = cos.len();
+        for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+            let (ia, ib, sin) = (&mut ia[..half], &mut ib[..half], &sin[..half]);
+            let (ra, rb) = (&mut ra[..half], &mut rb[..half]);
+            for k in 0..half {
+                let (c, s) = (cos[k], if inverse { sin[k] } else { -sin[k] });
+                let (tr, ti) = (rb[k] * c - ib[k] * s, rb[k] * s + ib[k] * c);
+                rb[k] = ra[k] - tr;
+                ib[k] = ia[k] - ti;
+                ra[k] += tr;
+                ia[k] += ti;
+            }
+        }
+    }
+}
+wide! {
+    /// Adds the product of two spectra to a third.
+    fn accumulate(to: &mut [Vec<f32>; 2], x: [&[f32]; 2], h: [&[f32]; 2]) {
+        let [re, im] = to;
+        let (re, im) = (&mut re[..BINS], &mut im[..BINS]);
+        let ([xr, xi], [hr, hi]) = (x.map(|v| &v[..BINS]), h.map(|v| &v[..BINS]));
+        for b in 0..BINS {
+            re[b] += xr[b] * hr[b] - xi[b] * hi[b];
+            im[b] += xr[b] * hi[b] + xi[b] * hr[b];
         }
     }
 }
@@ -220,7 +270,6 @@ const BINS: usize = BLOCK + 1;
 struct Response {
     re: Vec<f32>,
     im: Vec<f32>,
-    parts: usize,
 }
 /// Uniformly partitioned convolution of a stereo signal with a stereo or
 /// true-stereo impulse response. The return arrives one block late, less
@@ -231,6 +280,8 @@ pub struct Convolver {
     paths: [Option<Response>; 4],
     parts: usize,
     history: [Vec<f32>; 4],
+    /// Which blocks of each input's history hold any sound.
+    loud: [Vec<bool>; 2],
     cursor: usize,
     frame: [Vec<f32>; 2],
     fill: usize,
@@ -263,7 +314,7 @@ impl Convolver {
                 re[p * BINS..(p + 1) * BINS].copy_from_slice(&a[..BINS]);
                 im[p * BINS..(p + 1) * BINS].copy_from_slice(&b[..BINS]);
             }
-            Some(Response { re, im, parts })
+            Some(Response { re, im })
         };
         let paths = if channels == 4 {
             [response(0), response(1), response(2), response(3)]
@@ -276,6 +327,7 @@ impl Convolver {
             paths,
             parts,
             history: [spectrum(), spectrum(), spectrum(), spectrum()],
+            loud: [vec![false; parts], vec![false; parts]],
             cursor: 0,
             frame: [vec![0.; 2 * BLOCK], vec![0.; 2 * BLOCK]],
             fill: 0,
@@ -295,32 +347,36 @@ impl Convolver {
         self.cursor = (self.cursor + self.parts - 1) % self.parts;
         let mut im = vec![0.; 2 * BLOCK];
         for input in 0..2 {
-            let mut re = self.frame[input].clone();
-            im.fill(0.);
-            self.fft.run(&mut re, &mut im, false);
-            let at = self.cursor * BINS;
-            self.history[2 * input][at..at + BINS].copy_from_slice(&re[..BINS]);
-            self.history[2 * input + 1][at..at + BINS].copy_from_slice(&im[..BINS]);
+            self.loud[input][self.cursor] = self.frame[input].iter().any(|v| *v != 0.);
+            if self.loud[input][self.cursor] {
+                let mut re = self.frame[input].clone();
+                im.fill(0.);
+                self.fft.run(&mut re, &mut im, false);
+                let at = self.cursor * BINS;
+                self.history[2 * input][at..at + BINS].copy_from_slice(&re[..BINS]);
+                self.history[2 * input + 1][at..at + BINS].copy_from_slice(&im[..BINS]);
+            }
             self.frame[input].copy_within(BLOCK.., 0);
         }
-        for output in 0..2 {
-            let (mut re, mut im) = (vec![0f32; 2 * BLOCK], vec![0f32; 2 * BLOCK]);
-            for input in 0..2 {
-                let Some(h) = &self.paths[2 * input + output] else {
+        // Both outputs at once, so each spectrum comes from memory only once.
+        let mut sums: [[Vec<f32>; 2]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| vec![0f32; 2 * BLOCK]));
+        for input in 0..2 {
+            for p in 0..self.parts {
+                let block = (self.cursor + p) % self.parts;
+                if !self.loud[input][block] {
                     continue;
-                };
-                let (xr, xi) = (&self.history[2 * input], &self.history[2 * input + 1]);
-                for p in 0..h.parts {
-                    let x = ((self.cursor + p) % self.parts) * BINS;
-                    let k = p * BINS;
-                    for b in 0..BINS {
-                        let (ar, ai) = (xr[x + b], xi[x + b]);
-                        let (br, bi) = (h.re[k + b], h.im[k + b]);
-                        re[b] += ar * br - ai * bi;
-                        im[b] += ar * bi + ai * br;
+                }
+                let at = block * BINS..(block + 1) * BINS;
+                let x = [&self.history[2 * input][at.clone()], &self.history[2 * input + 1][at]];
+                for (output, sum) in sums.iter_mut().enumerate() {
+                    if let Some(h) = &self.paths[2 * input + output] {
+                        let k = p * BINS..(p + 1) * BINS;
+                        accumulate(sum, x, [&h.re[k.clone()], &h.im[k]]);
                     }
                 }
             }
+        }
+        for (output, [mut re, mut im]) in sums.into_iter().enumerate() {
             // The upper half of a real signal's spectrum mirrors the lower.
             for b in 1..BLOCK {
                 re[2 * BLOCK - b] = re[b];
@@ -475,6 +531,113 @@ mod tests {
             let want_l = 0.5 * x(&dry_l, j) + 0.125 * x(&dry_l, j - 600) + 0.75 * x(&dry_r, j - 700);
             let want_r = -0.25 * x(&dry_l, j - 3) + x(&dry_r, j - 1299);
             assert!((l[i] - want_l).abs() < 2e-3 && (r[i] - want_r).abs() < 2e-3, "frame {i}");
+        }
+    }
+    /// What the transform and the room did before they were made fast.
+    fn slow_fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
+        let n = re.len();
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if j > i {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut size = 2;
+        while size <= n {
+            for start in (0..n).step_by(size) {
+                for k in 0..size / 2 {
+                    let turn = 2. * PI * (k * (n / size)) as f32 / n as f32;
+                    let (c, s) = (turn.cos(), if inverse { turn.sin() } else { -turn.sin() });
+                    let (a, b) = (start + k, start + k + size / 2);
+                    let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            size *= 2;
+        }
+        if inverse {
+            let k = 1. / n as f32;
+            re.iter_mut().chain(im.iter_mut()).for_each(|v| *v *= k);
+        }
+    }
+    #[test]
+    fn a_fast_room_returns_every_bit_of_a_slow_one() {
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / 2147483648. - 1.
+        };
+        let frames = 5 * BLOCK + 100;
+        for channels in [2, 4] {
+            let impulse: Vec<f32> = (0..frames * channels).map(|_| noise() * 0.1).collect();
+            // Sound, a pause shorter than the room, sound on one side, then silence.
+            let input: Vec<[f32; 2]> = (0..24 * BLOCK)
+                .map(|i| match i / BLOCK {
+                    0..3 | 6..8 => [noise(), noise()],
+                    10..13 => [0., noise()],
+                    _ => [0.; 2],
+                })
+                .collect();
+            let mut c = Convolver::new(&impulse, channels, 1.);
+            let (mut l, mut r): (Vec<f32>, Vec<f32>) = input.iter().map(|x| (x[0], x[1])).unzip();
+            for (a, b) in l.chunks_mut(100).zip(r.chunks_mut(100)) {
+                c.process(a, b);
+            }
+            let spectrum = |samples: &dyn Fn(usize) -> f32, from: usize, count: usize| {
+                let mut re = vec![0f32; 2 * BLOCK];
+                (0..count).for_each(|i| re[from + i] = samples(i));
+                let mut im = vec![0f32; 2 * BLOCK];
+                slow_fft(&mut re, &mut im, false);
+                (re, im)
+            };
+            let parts = frames.div_ceil(BLOCK);
+            let response: Vec<Vec<_>> = (0..channels)
+                .map(|c| (0..parts).map(|p| spectrum(&|i| impulse[(p * BLOCK + i) * channels + c], 0, BLOCK.min(frames - p * BLOCK))).collect())
+                .collect();
+            let history: Vec<Vec<_>> = (0..2)
+                .map(|side| {
+                    (0..24)
+                        .map(|k| {
+                            let first = if k == 0 { BLOCK } else { 0 };
+                            spectrum(&|i| input[(k * BLOCK + first + i) - BLOCK][side], first, 2 * BLOCK - first)
+                        })
+                        .collect()
+                })
+                .collect();
+            for k in 0..23 {
+                for (output, heard) in [&l, &r].into_iter().enumerate() {
+                    let (mut re, mut im) = (vec![0f32; 2 * BLOCK], vec![0f32; 2 * BLOCK]);
+                    for side in 0..2 {
+                        let path = match (channels, side == output) {
+                            (4, _) => 2 * side + output,
+                            (_, true) => side,
+                            _ => continue,
+                        };
+                        for p in 0..parts.min(k + 1) {
+                            let ((xr, xi), (hr, hi)) = (&history[side][k - p], &response[path][p]);
+                            for b in 0..BINS {
+                                re[b] += xr[b] * hr[b] - xi[b] * hi[b];
+                                im[b] += xr[b] * hi[b] + xi[b] * hr[b];
+                            }
+                        }
+                    }
+                    for b in 1..BLOCK {
+                        re[2 * BLOCK - b] = re[b];
+                        im[2 * BLOCK - b] = -im[b];
+                    }
+                    slow_fft(&mut re, &mut im, true);
+                    for i in 0..BLOCK {
+                        // A room that has rung out returns zero instead of its last rounding errors.
+                        let (got, want) = (heard[(k + 1) * BLOCK + i], re[BLOCK + i]);
+                        assert!(got == want || k > 13 + parts && got == 0., "{channels} channels, block {k}, frame {i}: {got} for {want}");
+                    }
+                }
+            }
         }
     }
     #[test]

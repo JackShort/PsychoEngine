@@ -117,8 +117,9 @@ impl Ring {
         self.written.load(Acquire).wrapping_sub(self.read.load(Acquire))
     }
     /// Frames to have ready: what the device asks for and a part more, and 8 ms
-    /// at least. The rooms work in blocks, so one part can cost four times as
-    /// much as another, which a short period cannot absorb.
+    /// at least. When every processor thread is busy, a heavy part takes 3 ms,
+    /// and Windows can keep the thread waiting for 2 ms of every 10. A short
+    /// period cannot absorb that.
     pub fn ahead(&self) -> usize {
         let least = self.frames.len() / 125;
         (self.asked.load(Relaxed) + self.spare.load(Relaxed)).max(least).min(self.frames.len() - PART)

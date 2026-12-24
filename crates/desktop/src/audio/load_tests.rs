@@ -191,6 +191,23 @@ fn what_a_busy_scene_costs() {
         }
         println!("period of {} ms: {}; {touched} of {calls} touched the heap, up to {} allocations and {} frees", size / 48, spread(took), most[0], most[1]);
     }
+    let mut parts = vec![];
+    for i in 0..6000 {
+        if i * 128 / 800 != (i + 1) * 128 / 800 {
+            busy.step();
+        }
+        let start = Instant::now();
+        busy.booth.as_mut().unwrap().render(&mut [0f32; 256], 2);
+        parts.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    // The rooms work in blocks of four parts.
+    let of = |k: usize| {
+        let mut each: Vec<f64> = parts.iter().skip(k).step_by(4).copied().collect();
+        each.sort_by(f64::total_cmp);
+        each[each.len() / 2]
+    };
+    println!("the four parts of a block, medians: {:.3}, {:.3}, {:.3}, {:.3} ms", of(0), of(1), of(2), of(3));
+    println!("a part of 128 frames, which play for 2.67 ms: {}", spread(parts));
     let report = busy.mixer.inspect("null");
     println!("held by the game, per tick: {}", spread(held));
     println!("voices {}, stream {}, dropped {}, errors {}", report["active"].as_array().unwrap().len(),
@@ -288,26 +305,32 @@ fn what_the_device_asks_for() {
 
 /// What the output library does with a device: a callback every `size` frames
 /// of `rate`. Returns the loudest sample of each period, and its longest time.
+/// Its own delays are no fault of the mix, so it says how late it came at worst.
 fn device(mix: &Mixing, rate: f64, size: usize, periods: usize) -> (Vec<f32>, Duration, [u64; 2]) {
+    let (loud, longest, touched, _) = timed_device(mix, rate, size, periods);
+    (loud, longest, touched)
+}
+fn timed_device(mix: &Mixing, rate: f64, size: usize, periods: usize) -> (Vec<f32>, Duration, [u64; 2], Duration) {
     let mut feed = Feed::new(mix.shared.clone(), rate, 2);
     mix.shared.pace(Pace::Device);
     mix.shared.settle();
     std::thread::spawn(move || {
         let (mut out, mut loud) = (vec![0f32; size * 2], Vec::with_capacity(periods));
-        let (mut longest, mut touched) = (Duration::ZERO, [0; 2]);
+        let (mut longest, mut touched, mut late) = (Duration::ZERO, [0; 2], Duration::ZERO);
         let start = Instant::now();
         for i in 0..periods {
             let due = Duration::from_secs_f64((i * size) as f64 / rate);
             while let Some(left) = due.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) {
                 if left > Duration::from_millis(2) { std::thread::sleep(Duration::from_millis(1)) } else { std::hint::spin_loop() }
             }
+            late = late.max(start.elapsed().saturating_sub(due));
             let before = Instant::now();
             let ((), n) = heap(|| feed.fill(&mut out, |v| v));
             longest = longest.max(before.elapsed());
             touched = [touched[0] + n[0], touched[1] + n[1]];
             loud.push(out.iter().fold(0f32, |m, v| m.max(v.abs())));
         }
-        (loud, longest, touched)
+        (loud, longest, touched, late)
     })
     .join()
     .unwrap()
@@ -678,7 +701,7 @@ fn how_a_device_hears_a_busy_scene() {
         let mix = busy.booth.take().unwrap().spawn();
         let shared = mix.shared.clone();
         let periods = 48000 * 4 / size;
-        let sound = std::thread::spawn(move || device(&mix, 48000., size, periods));
+        let sound = std::thread::spawn(move || timed_device(&mix, 48000., size, periods));
         let (mut held, start) = (vec![], Instant::now());
         while !sound.is_finished() {
             let before = Instant::now();
@@ -690,9 +713,9 @@ fn how_a_device_hears_a_busy_scene() {
             let due = Duration::from_secs_f64(f64::from(busy.tick) / 60.);
             std::thread::sleep(due.saturating_sub(start.elapsed()));
         }
-        let (_, longest, touched) = sound.join().unwrap();
+        let (_, longest, touched, late) = sound.join().unwrap();
         let gaps = shared.ring.gaps.load(std::sync::atomic::Ordering::Relaxed);
-        println!("period of {} ms, game hangs {stall} ms: {gaps} gaps in {periods}, longest callback {longest:?}, heap {touched:?}, {:.1} ms ahead, longest part {:.2} ms, game {}",
+        println!("period of {} ms, game hangs {stall} ms: {gaps} gaps in {periods}, device {late:?} late at worst, longest callback {longest:?}, heap {touched:?}, {:.1} ms ahead, longest part {:.2} ms, game {}",
             size / 48, shared.ring.ahead() as f64 / 48., busy.mixer.inspect("null")["longestMixMs"], spread(held));
     }
 }
