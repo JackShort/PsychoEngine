@@ -49,6 +49,9 @@ struct Lit {
     /// The last sample while it was live, before the limit of the list, in the
     /// current frame.
     last: Option<Radiance>,
+    /// How far it shines past what stands around it, for as long as its cell is
+    /// not live.
+    table: Option<Box<reach::Table>>,
 }
 impl Lit {
     fn new(content: &Content, tree: (usize, usize), index: usize, profiles: &Profiles) -> Option<Self> {
@@ -85,7 +88,12 @@ impl Lit {
             row: None,
             shadow: Shadow::None,
             last: None,
+            table: None,
         })
+    }
+    /// Whether walls matter to it while its cell is not live.
+    fn shaded(&self) -> bool {
+        self.still && self.light.shadow.unwrap_or_default() != Shadow::None
     }
     fn at(&self, light: &world::Light, m: Mat4) -> Radiance {
         let mut lamp = Radiance::local(light, m);
@@ -118,6 +126,8 @@ struct Home {
     lamps: Vec<Lit>,
     /// A ball around where they rest, in the frame of the cell.
     ball: (Vec3, f32),
+    /// Whether the lamps have their tables. See `enclose`.
+    enclosed: bool,
 }
 impl Home {
     fn new(content: &Content, profiles: &Profiles) -> Self {
@@ -129,7 +139,7 @@ impl Home {
         let (lo, hi) = lamps.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), l| (lo.min(at(l)), hi.max(at(l))));
         let middle = (lo + hi) * 0.5;
         let radius = lamps.iter().map(|l| at(l).distance(middle)).fold(0., f32::max);
-        Self { lamps, ball: (middle, radius) }
+        Self { lamps, ball: (middle, radius), enclosed: false }
     }
 }
 /// How far from the first eye every lamp is known.
@@ -182,6 +192,8 @@ pub(super) struct Cells {
     on: Vec<(Cell, usize)>,
     /// The lamp of each row.
     rows: Vec<Option<(Cell, usize)>>,
+    /// Whose table the graphics card holds in the place of each row.
+    tables: Vec<Option<(Cell, usize)>>,
     /// Lamps that would shine if the list had no end.
     count: usize,
 }
@@ -202,13 +214,14 @@ impl Cells {
         }
         same
     }
-    /// Take up a cell whose lamps count although it is not live.
-    pub(super) fn learn(&mut self, content: &Content) {
+    /// Take up a cell whose lamps count although it is not live. Tells whether
+    /// what stands around them is still to be given to `enclose`.
+    pub(super) fn learn(&mut self, content: &Content) -> bool {
         let c = content.cell;
         if !self.homes.contains_key(&c) {
             let home = Home::new(content, &self.profiles);
             if home.lamps.is_empty() {
-                return;
+                return false;
             }
             self.homes.insert(c, home);
         }
@@ -216,6 +229,38 @@ impl Cells {
             self.ring.insert(at, (c, self.homes[&c].ball));
             self.held.eyes.clear();
         }
+        let home = &self.homes[&c];
+        !home.enclosed && home.lamps.iter().any(Lit::shaded)
+    }
+    /// Let the walls of a learned cell stop the light of its lamps.
+    pub(super) fn enclose(&mut self, cell: Cell, walls: &[reach::Wall]) {
+        let Some(home) = self.homes.get_mut(&cell) else { return };
+        home.enclosed = true;
+        for l in home.lamps.iter_mut().filter(|l| l.shaded()) {
+            let [x, y, z, radius] = l.rest.pos_radius;
+            l.table = reach::table(Vec3::new(x, y, z), radius, walls);
+        }
+    }
+    /// The rows whose lamp has a table that counts now.
+    fn enclosed(&self) -> impl Iterator<Item = (usize, (Cell, usize), &reach::Table)> {
+        self.rows.iter().enumerate().take(reach::MOST).filter_map(|(row, v)| {
+            let l = self.lamp((*v)?);
+            Some((row, (*v)?, l.table.as_deref().filter(|_| !l.on || l.gone.is_some())?))
+        })
+    }
+    /// Bring the tables on the graphics card up to date. Answers with the rows
+    /// that have one, each in the place of its row.
+    pub(super) fn tables(&mut self, mut write: impl FnMut(usize, &reach::Table)) -> Vec<usize> {
+        let mut held = std::mem::take(&mut self.tables);
+        held.resize(self.rows.len().min(reach::MOST).max(held.len()), None);
+        let rows = self.enclosed().map(|(row, key, table)| {
+            if held[row].replace(key) != Some(key) {
+                write(row, table);
+            }
+            row
+        }).collect();
+        self.tables = held;
+        rows
     }
     /// Name the learned cells whose lamps still count. `keep` tells which
     /// others will not be learned again.
@@ -487,8 +532,9 @@ impl Cells {
         let base = out.len();
         out.resize(base + self.rows.len(), Radiance::default());
         for ((c, i), v) in lit {
-            // Shadow maps wait until the cell is live. Boxes stand only in
-            // live cells, so elsewhere there is nothing to test against.
+            // Shadow maps wait until the cell is live. What stands in its own
+            // cell is in its table. Boxes stand only in live cells, so
+            // elsewhere there is nothing to test against.
             let near = self.live.iter().any(|&l| {
                 let to = (Vec3::from_slice(&v.pos_radius[..3]) - frame(l)).abs() - Vec3::splat(size as f32 * 0.5);
                 to.with_y(0.).max(Vec3::ZERO).length_squared() < v.pos_radius[3].powi(2)
@@ -508,7 +554,7 @@ impl Cells {
     pub(super) fn report(&self) -> Value {
         let placed = self.rows.iter().flatten().count();
         let distant = self.rows.iter().flatten().filter(|v| !self.lamp(**v).on).count();
-        json!({"lamps":self.count,"distant":distant,"room":self.room,"withoutRoom":self.count-placed.min(self.count)})
+        json!({"lamps":self.count,"distant":distant,"enclosed":self.enclosed().count(),"room":self.room,"withoutRoom":self.count-placed.min(self.count)})
     }
 }
 
@@ -629,8 +675,12 @@ mod tests {
         let eye = Vec3::from_array(run.state.presentation("hero", 1.).unwrap().translation);
         let at = world::levels::cells::Address::new(origin, eye.to_array(), 32).unwrap();
         let ring = (-4..=4).flat_map(|z| (-12..=12).map(move |x| [at.cell[0] + x, 0, z])).filter(|&c| w.exists(c)).collect::<Vec<_>>();
+        // A roof over the whole cell.
+        let roof = crate::lamps::reach::Wall::new(Mat4::from_translation(Vec3::Y * 40.), Vec3::new(-16., -34., -16.), Vec3::new(16., 0., 16.));
         for &c in &ring {
-            lamps.learn(&w.content(c).unwrap());
+            if lamps.learn(&w.content(c).unwrap()) {
+                lamps.enclose(c, roof.as_slice());
+            }
         }
         lamps.around(ring.iter().copied(), |c| ring.contains(&c));
         let metres = 11. * 32. + 16. - at.local[0].abs().max(at.local[2].abs());
@@ -702,6 +752,19 @@ mod tests {
                 assert!(w.content(cell).unwrap().entities.iter().all(|e| e.id == "lantern" || maps.contains(&e.id)));
             }
             distant = distant.max(now.len() - maps.len());
+            // Every other one shines from under its roof. A table is written once.
+            let mut written = vec![];
+            let tables = lamps.cells.tables(|row, table| written.push((row, *table)));
+            let id = |row: usize| &lamps.cells.lamp(lamps.cells.rows[row].unwrap()).id;
+            let with = tables.iter().map(|&row| id(row).clone()).collect::<std::collections::BTreeSet<_>>();
+            for row in (0..lamps.cells.rows.len()).filter(|&row| lamps.cells.rows[row].is_some()) {
+                assert!(with.contains(id(row)) || maps.contains(id(row)) || id(row) == "lantern", "tick {tick}: {}", id(row));
+            }
+            for cell in live.cells() {
+                assert!(w.content(cell).unwrap().entities.iter().all(|e| !with.contains(&e.id)), "tick {tick}");
+            }
+            assert!(tick == 0 || written.len() < 12, "tick {tick}: {}", written.len());
+            assert!(lamps.cells.tables(|row, _| panic!("{row} is written again")) == tables);
             if tick % 40 == 0 {
                 let mut film = Lamps::new(&shell, Some(&w));
                 far(&mut film, &run);

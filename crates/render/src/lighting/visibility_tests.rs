@@ -263,3 +263,102 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
     near(4, [1.041, 1.4, 0., 1.]);
     assert_eq!(out[23], 0., "a wide probe beside a pillar counts");
 }
+
+/// The light that gets out of a house with a window and an open door, against
+/// rays from its lamp: what a lamp of a distant cell reads from its table.
+#[test]
+fn a_distant_lamp_shines_out_of_the_window_and_not_through_the_walls() {
+    use crate::lamps::reach::{Wall, WORDS, table};
+    use glam::Mat4;
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let turn = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.4), vec3(3., 1., -2.));
+    // The ground is at the feet of the walls.
+    let wall = |lo: [f32; 3], hi: [f32; 3]| Wall::new(turn, lo.into(), hi.into()).unwrap().rooted(|_, _| 1.);
+    let walls = [
+        wall([-3., 0., -3.2], [3., 3., -3.]),
+        wall([-3.2, 0., -3.2], [-3., 3., 3.2]),
+        // Around a window of 2 m by 1.4 m.
+        wall([3., 0., -3.2], [3.2, 0.9, 3.2]),
+        wall([3., 2.3, -3.2], [3.2, 3., 3.2]),
+        wall([3., 0.9, -3.2], [3.2, 2.3, -1.]),
+        wall([3., 0.9, 1.], [3.2, 2.3, 3.2]),
+        // Beside a door.
+        wall([-3., 0., 3.], [-0.7, 3., 3.2]),
+        wall([0.7, 0., 3.], [3., 3., 3.2]),
+        wall([-3.2, 3., -3.2], [3.2, 3.2, 3.2]),
+        // Its own holder and a hollow thing around it let its light out.
+        wall([-0.1, 1.75, -0.1], [0.1, 1.95, 0.1]),
+        wall([-0.5, 1.2, -0.5], [0.5, 1.9, 0.5]),
+    ];
+    let at = turn.transform_point3(vec3(0., 1.6, 0.));
+    let reach = 14.;
+    let words = table(at, reach, &walls).unwrap();
+    assert_eq!(words.len(), WORDS);
+    assert!(table(at, 1.3, &walls).is_none(), "nothing stands within 1.3 m");
+    // Directions all around, near and past the walls. Then the floor before
+    // the two closed walls, and the ground behind them.
+    let (count, floor) = (6000, 2000);
+    let rays = (0..count).map(|i| {
+        let y = 1. - 2. * (i as f32 + 0.5) / count as f32;
+        let (s, c) = (i as f32 * 2.399_963).sin_cos();
+        let r = (1. - y * y).sqrt();
+        vec3(c * r, y, s * r).extend([1.5, 6., 12.][i % 3])
+    });
+    let ground = (0..floor).map(|i| {
+        let along = ((i / 4) as f32 * 0.618_034).fract() * 5.6 - 2.8;
+        let out = -[2.9 - (i / 4) as f32 * 0.005, 3.3 + (i / 4) as f32 * 0.01][i % 2];
+        let p = if i & 2 == 0 { vec3(along, 0., out) } else { vec3(out, 0., along) };
+        let ray = turn.transform_point3(p) - at;
+        ray.normalize().extend(ray.length())
+    });
+    let rays = rays.chain(ground).collect::<Vec<_>>();
+    let source = include_str!("../shaders/sources.wgsl");
+    let source = format!(
+        "struct Frame{{shadow_book:vec4u}}
+        @group(0) @binding(0) var<storage,read_write> out:array<f32>;
+        @group(0) @binding(1) var<storage,read> clusters:array<u32>;
+        @group(0) @binding(2) var<storage,read> rays:array<vec4f>;
+        const f=Frame(vec4u(0u,0u,0u,5u));
+        {}
+        @compute @workgroup_size(1) fn main(){{
+            for(var i=0u;i<arrayLength(&rays);i++){{out[i]=lamp_reach(1u,rays[i].xyz*rays[i].w,{reach:?});}}
+        }}",
+        part(source, "fn lamp_reach(", "fn lamp_unshaded("),
+    );
+    let mut held = vec![!0u32; 5 + WORDS];
+    held.extend_from_slice(&words[..]);
+    let got = run(&d, &q, source, &[buf(1, &upload(&d, "words", B::STORAGE, &held)), buf(2, &upload(&d, "rays", B::STORAGE, &rays))], count + floor);
+    let mean = |k: usize| got[count..].iter().skip(k).step_by(2).sum::<f32>() / (floor / 2) as f32;
+    let worst = got[count..].iter().skip(1).step_by(2).copied().fold(0., f32::max);
+    println!("floor {} of the light, ground behind the walls {} and {worst} at most", mean(0), mean(1));
+    assert!(mean(0) > 0.95 && mean(1) < 0.002 && worst < 0.1, "{} {} {worst}", mean(0), mean(1));
+    let clear = |ray: Vec3, far: f32| !walls[..9].iter().any(|w| w.meets(at, ray).is_some_and(|t| t < far));
+    let (mut lit, mut dark, mut lost, mut leaks) = (0, 0, 0., 0.);
+    let (mut light, mut exact) = (0., 0.);
+    for (ray, got) in rays.iter().zip(got).take(count) {
+        let (dir, far) = (ray.truncate(), ray.w);
+        // A direction is up to 15 degrees wide, and half of the next one counts.
+        let (a, b) = dir.any_orthonormal_pair();
+        let around = (0..60).map(|k| {
+            let (s, c) = (k as f32 * 2.399_963).sin_cos();
+            (dir + (a * c + b * s) * 0.42 * (k % 6) as f32 / 5.).normalize()
+        });
+        let open = around.filter(|&d| clear(d, far)).count();
+        if open == 60 {
+            lit += 1;
+            lost += 1. - got;
+            assert!(got > 0.9, "{dir} at {far} m gets {got}");
+        } else if open == 0 {
+            dark += 1;
+            leaks += got;
+            assert!(got < 0.1, "{dir} at {far} m gets {got}");
+        }
+        if far == 12. {
+            light += got;
+            exact += f32::from(clear(dir, far));
+        }
+    }
+    assert!(lit > 1500 && dark > 2000 && lost + leaks < 0.001 * (lit + dark) as f32, "{lit} {dark} {lost} {leaks}");
+    // As much gets out in all as through the real openings.
+    assert!((light / exact - 1.).abs() < 0.08, "{light} {exact}");
+}

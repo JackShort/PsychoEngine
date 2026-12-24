@@ -1525,7 +1525,7 @@ impl Contents{
       let compact=budgets.tier.compact();
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
       let world=Resources::new(device,queue,project,manifest,&base,budgets,None)?;
-      let mut transport=Transport::new_for_tier(device,&world.manifest,budgets.tier,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE));
+      let mut transport=Transport::new_for_tier(device,&world.manifest,budgets.tier,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE)).with_reach_tables(device,project);
       if let Some(coarse)=coarse{
          materials.stream(device,queue,&coarse)?;
          transport.ingest_material_albedo(queue,&coarse);
@@ -2358,6 +2358,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
       let wind=sways&&f.weather.x!=0.;
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,casters,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
+      r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
       let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.

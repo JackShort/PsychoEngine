@@ -979,8 +979,8 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       }else{
          lamp=lamp_at(list,select(i,i-list.count,behind));
          if ris_eligible{
-            let lamp_mode=oe_face_entries(lamp)>>24u;
-            if lamp_mode==0u||lamp_mode==3u{
+            let mapping=lamp_mode(lamp);
+            if mapping==0u||mapping==3u{
                let w=lamp_unshadowed_weight(lamp,p,n);
                if w>0.{
                   if proxy_count==0u{first0=lamp;}

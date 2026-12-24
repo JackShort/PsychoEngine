@@ -107,8 +107,13 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
     return shape*(lamp_tables.gains[layer_u>>2u][layer_u&3u]/cone);
 }
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
+// 0 and 3 trace proxies, 1 reads shadow maps, 2 casts none. With 8 on top the
+// lamp shines from a cell that is not live and has a table of its walls.
+fn lamp_entry_mode(entry:u32)->u32{return (entry>>24u)&7u;}
+fn lamp_mode(index:u32)->u32{return lamp_entry_mode(oe_face_entries(index));}
+fn lamp_enclosed(entry:u32)->bool{return (entry&0x8000000u)!=0u;}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
-    let mode=oe_face_entries(index)>>24u;
+    let mode=lamp_mode(index);
     return lamp_visibility(index,light,p,n,false,mode!=3u);
 }
 // Native local shadow maps: tiles of one depth atlas and a directory of
@@ -312,7 +317,38 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
 // updates skip. Everything else traces the proxy hierarchy, and the traced
 // triangles where they cover proxies.
 fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mesh:bool)->f32{
-    let mode=oe_face_entries(index)>>24u;
+    let entry=oe_face_entries(index);
+    if !lamp_enclosed(entry){return lamp_unshaded(index,light,p,n,soft,allow_mesh);}
+    let past=lamp_reach(entry&0xffffu,p+n*.05-light.pos_radius.xyz,light.pos_radius.w);
+    if past<=0.{return 0.;}
+    return past*lamp_unshaded(index,light,p,n,soft,allow_mesh);
+}
+// The part of a lamp's light that gets past the walls of its own cell: how far
+// it goes along the four nearest directions, and how much goes on from there.
+// Mirrors `table` in lamps/reach.rs.
+fn lamp_reach(table:u32,ray:vec3f,radius:f32)->f32{
+    let a=ray.xzy/max(1e-6,abs(ray.x)+abs(ray.y)+abs(ray.z));
+    let fold=(1.-abs(a.yx))*select(vec2f(-1.),vec2f(1.),a.xy>=vec2f(0.));
+    let t=select(fold,a.xy,a.z>=0.)*8.+7.5;
+    let o=floor(t);
+    let w=t-o;
+    let far=(length(ray)-.03)/max(1e-6,radius)*255.-1.;
+    var lit=0.;
+    for(var k=0;k<4;k++){
+        let c=vec2i(k&1,k>>1u);
+        var q=vec2i(o)+c;
+        // Past an edge the map goes on from the other end of the same edge.
+        if q.x<0||q.x>15{q=vec2i(clamp(q.x,0,15),15-q.y);}
+        if q.y<0||q.y>15{q=vec2i(15-q.x,clamp(q.y,0,15));}
+        let i=u32(q.y*16+q.x);
+        let v=clusters[f.shadow_book.w+table*128u+i/2u]>>(16u*(i&1u));
+        let share=mix(1.-w,w,vec2f(c));
+        lit+=share.x*share.y*select(f32((v>>8u)&255u)*(1./255.),1.,far<=f32(v&255u));
+    }
+    return lit;
+}
+fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mesh:bool)->f32{
+    let mode=lamp_mode(index);
     if mode==2u{return 1.;}
     let origin=light.pos_radius.xyz;
     if oe_lamp_maps()&&mode==1u&&(f.shading.x&LOCAL_MAPS_BIT)!=0u{

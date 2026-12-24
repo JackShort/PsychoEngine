@@ -439,6 +439,50 @@ fn proxies_of(content: &Content, shown: impl Fn(usize) -> bool) -> (Vec<f32>, Ve
     }
     (out, ids)
 }
+/// Plain opaque shapes of the static trees that `picked` picks by their first
+/// entity: centre, turn and half extents in cell-local metres. Only those that
+/// cast a shadow. What has a mesh is not here.
+pub fn solids(content: &Content, picked: impl Fn(usize) -> bool) -> Vec<(Vec3, Quat, Vec3)> {
+    fn add(v: &crate::Visual, (at, turn, size): (Vec3, Quat, Vec3), out: &mut Vec<(Vec3, Quat, Vec3)>) {
+        if !v.visible || v.shadow_only {
+            return;
+        }
+        let at = at + turn * (size * Vec3::from_array(v.translation));
+        let turn = (turn * safe_quat(v.rotation)).normalize();
+        let size = size * Vec3::from_array(v.scale);
+        // A box around something round reaches past it. This one is as large.
+        let part = match v.kind.as_str() {
+            "box" | "plane" => 1.,
+            "sphere" | "ellipsoid" | "cylinder" | "capsule" => 0.8,
+            _ => 0.,
+        };
+        if part > 0. && v.asset.is_none() && v.opacity >= 1. && v.casts_shadow {
+            out.push((at, turn, (Vec3::from_array(v.size) * size * 0.5 * part).abs()));
+        }
+        v.parts.iter().for_each(|p| add(p, (at, turn, size), out));
+    }
+    let mut out = vec![];
+    for &(i, end) in content.trees.iter().filter(|t| picked(t.0)) {
+        let tree = &content.entities[i..end];
+        if super::world::mobile(&tree[0].components) {
+            continue;
+        }
+        let mut frames: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(tree.len());
+        for e in tree {
+            let t = &e.components.transform;
+            let (at, turn, size) = (Vec3::from_array(t.translation), safe_quat(t.rotation), Vec3::from_array(t.scale));
+            let frame = match e.parent.as_ref().and_then(|p| tree.iter().position(|x| &x.id == p)).map(|k| frames[k]) {
+                Some((a, r, s)) => (a + r * (s * at), (r * turn).normalize(), s * size),
+                None => (at + Vec3::Y * content.ground.height(at.x, at.z), turn, size),
+            };
+            frames.push(frame);
+            if let Some(v) = &e.components.visual {
+                add(v, frame, &mut out);
+            }
+        }
+    }
+    out
+}
 /// The largest static proxies of a cell, merged to at most `PROXIES`.
 pub fn standins(content: &Content) -> Vec<f32> {
     standins_of(content, |_| true)

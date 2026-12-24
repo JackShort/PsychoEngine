@@ -496,6 +496,7 @@ pub struct Transport{
  quiet:u32,
  /// Where the wind has carried the cloud shadows.
  clouds:Vec2,
+ reach_tables:Option<usize>,
  /// Frames left of the extra rays around a lamp that went out.
  glow:u32,seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
@@ -518,6 +519,19 @@ impl Transport{
    let tier=if compact{crate::tier::Tier::Compact}else{crate::tier::Tier::Standard};
    Self::new_for_tier(d,manifest,tier,t,env,water_field,mesh)
  }
+ /// Make room for the tables of the lamps in cells that are not live, if this game
+ /// streams cells. Before anything binds the light list.
+ pub fn with_reach_tables(mut self,d:&w::Device,project:&world::Project)->Self{
+   if world::levels::config(project).is_some_and(|c|c.cells.as_ref().is_some_and(|c|c.stream.is_some())){
+       let before=self.cluster_words.size();
+       self.reach_tables=Some(before as usize/4);
+       self.cluster_words=empty(d,"light clusters",B::STORAGE|B::COPY_DST,before as usize+crate::lamps::reach::MOST*crate::lamps::reach::WORDS*4);
+       self.bytes+=(self.cluster_words.size()-before)as usize;
+   }
+   self
+ }
+ /// The first word of those tables in the light list.
+ pub fn reach_tables(&self)->Option<usize>{self.reach_tables}
  /// Construct `Transport` with tier-aware reflection probe resolution (8 px Mobile/Compact,
  /// 18 px Standard, 64 px High/Ultra).
  pub fn new_for_tier(d:&w::Device,manifest:&Manifest,tier:crate::tier::Tier,t:&world::Terrain,env:&world::Environment,water_field:Option<Box<dyn world::plugin::services::WaterField>>,mut mesh:crate::traced::Mesh)->Self{
@@ -590,7 +604,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}

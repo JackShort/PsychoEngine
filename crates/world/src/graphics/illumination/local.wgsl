@@ -91,7 +91,7 @@ fn oe_inverse_ray(d:vec3f)->vec3f{
 // Missing cubemap faces and points outside a mapped frustum fall back to proxies.
 fn oe_lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->OEVisibility{
     let entries=oe_face_entries(index);
-    let mode=entries>>24u;
+    let mode=(entries>>24u)&7u;
     if mode==2u{return OEVisibility(1.,true);}
     let origin=light.pos_radius.xyz;
     if oe_lamp_maps()&&mode==1u{

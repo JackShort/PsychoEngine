@@ -11,6 +11,7 @@ use world::{Entity, Presentation, Project, State, levels::{cells::Cell, stream::
 
 mod cells;
 mod film;
+pub(crate) mod reach;
 mod rows;
 pub(crate) use film::Cue;
 
@@ -120,9 +121,35 @@ impl Lamps {
     pub(crate) fn enter(&mut self, world: &std::sync::Arc<World>) -> bool {
         self.cells.enter(world)
     }
-    /// Take up a cell whose lamps count although it is not live.
-    pub(crate) fn learn(&mut self, content: &Content) {
-        self.cells.learn(content);
+    /// Take up a cell whose lamps count although it is not live. Tells whether
+    /// `enclose` should follow.
+    pub(crate) fn learn(&mut self, content: &Content) -> bool {
+        self.cells.learn(content)
+    }
+    /// Let the walls of a learned cell stop the light of its lamps while the
+    /// cell is not live.
+    pub(crate) fn enclose(&mut self, cell: Cell, walls: &[reach::Wall]) {
+        self.cells.enclose(cell, walls);
+    }
+    /// Name the lamps of this frame that shine from behind such walls, after
+    /// their shadow maps are planned.
+    pub(crate) fn bind_tables(&mut self, q: &wgpu::Queue, f: &mut crate::lighting::Frame, transport: &crate::lighting::Transport) {
+        let Some(place) = transport.reach_tables() else { return };
+        let first = self.rows.count(self.sources.len());
+        f.shadow_book[3] = place as u32;
+        if self.overridden {
+            return;
+        }
+        let words = &transport.cluster_words;
+        for row in self.cells.tables(|row, table| q.write_buffer(words, ((place + row * reach::WORDS) * 4) as u64, bytemuck::cast_slice(table))) {
+            let i = first + row;
+            if i < MAX_LAMPS {
+                let slot = &mut f.shadow_slots[i / 128][i / 4 % 32][i % 4];
+                // The map of a cell that was just released loses its casters.
+                let mode = if *slot >> 24 == 1 { 0 } else { *slot >> 24 };
+                *slot = mode << 24 | reach::FLAG | row as u32;
+            }
+        }
     }
     /// Name the learned cells whose lamps still count. `keep` tells which
     /// others will not be learned again.

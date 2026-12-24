@@ -64,20 +64,21 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     let irrad=select(peak,peak*ndl,plain);
     if irrad<=1e-4{return result;}
     let facing=dot(wi,side);
-    let lamp_mode=oe_face_entries(index)>>24u;
+    let entry=oe_face_entries(index);
+    let mapping=lamp_entry_mode(entry);
     let force_mesh=(mode&32u)!=0u;
     var transmittance=1.;
-    if lamp_mode!=2u{
+    if mapping!=2u||lamp_enclosed(entry){
         // Skip expensive proxy/triangle tracing for dim edge-of-radius
         // contributions that cannot visibly change the shaded pixel, and
         // engage triangle tracing (MESH_LAMPS) only when bright enough to
         // matter over box proxies. RIS-selected lights set force_mesh (32u)
         // to trace unbiased full mesh shadows without floor culling.
-        let proxy_path=lamp_mode==0u||lamp_mode==3u;
+        let proxy_path=mapping==0u||mapping==3u;
         let trace_floor=select(max(.004,.025*floor_irrad),0.,force_mesh);
         if !(proxy_path&&irrad<trace_floor){
             let mesh_floor=select(max(.02,.08*floor_irrad),0.,force_mesh);
-            let allow_mesh=(mode&16u)==0u&&(force_mesh||lamp_mode!=3u)&&irrad>=mesh_floor;
+            let allow_mesh=(mode&16u)==0u&&(force_mesh||mapping!=3u)&&irrad>=mesh_floor;
             transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u,allow_mesh);
             if transmittance<=0.{return result;}
         }

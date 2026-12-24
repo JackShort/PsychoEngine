@@ -670,7 +670,8 @@ impl Renderer {
                 &game.project.game.environment,
                 Some(world::plugin::services::static_water_field(&game.project, None)),
                 world.trace(crate::lighting::TRACE_BASE),
-            );
+            )
+            .with_reach_tables(d, &game.project);
             if !coarse.is_empty() {
                 transport.ingest_material_albedo(q, coarse);
             }

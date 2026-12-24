@@ -4,6 +4,7 @@
 //! Where it stands follows from the catalogue. Near enough to see past the
 //! texels of a picture, the planner places the model itself.
 use super::*;
+use crate::lamps::reach::Wall;
 use crate::visual::cells::{Beyond, ViewPiece, handover, leaving};
 pub(super) use art::visual::wind::effective_wind;
 use art::visual::wind::Wind;
@@ -584,6 +585,22 @@ impl Stands {
     }
 }
 
+/// What stops the light of a cell's lamps: its models, as the bounce light sees
+/// them, and its plain shapes.
+fn walls(content: &world::levels::stream::Content, stands: &[Stand], shapes: &HashMap<u64, Option<Shape>>) -> Vec<Wall> {
+    let mut out = far::solids(content, |i| stands.iter().all(|s| s.tree.0 != i))
+        .into_iter()
+        .filter_map(|(at, turn, half)| Wall::new(Mat4::from_rotation_translation(turn, at), -half, half))
+        .collect::<Vec<_>>();
+    for s in stands {
+        let root = Mat4::from_scale_rotation_translation(s.scale, s.rotation, s.at);
+        for p in shapes[&s.look].iter().flat_map(|s| &s.pieces) {
+            out.extend(p.solid.iter().filter_map(|&[lo, hi]| Wall::new(root * p.place, lo.into(), hi.into())));
+        }
+    }
+    out.into_iter().map(|w| w.rooted(|x, z| content.ground.height(x, z))).collect()
+}
+
 impl Renderer {
     /// Find the cells that show their models from afar, draw the pictures they
     /// need, and pick the trees that are near enough for the planner to place.
@@ -635,7 +652,7 @@ impl Renderer {
         {
             let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2] };
             if let Ok(content) = world.glimpse(c) {
-                lamps.learn(&content);
+                let shaded = lamps.learn(&content);
                 known.stands = visuals.map_or(vec![], |_| far::stands(world, &content));
                 known.stands.retain(|s| {
                     let shape = own.shapes.entry(s.look).or_insert_with(|| {
@@ -646,6 +663,9 @@ impl Renderer {
                 if !known.stands.is_empty() {
                     known.rest = far::standins_of(&content, |i| known.stands.iter().all(|s| s.tree.0 != i));
                     known.shelter = shelter(known.stands.iter().map(|s| (own.shapes[&s.look].as_ref().unwrap().half, s.scale)), size as f32);
+                }
+                if shaded {
+                    lamps.enclose(c, &walls(&content, &known.stands, &own.shapes));
                 }
             }
             own.known.insert(c, known);

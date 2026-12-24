@@ -40,6 +40,8 @@ pub(crate) struct ViewPiece {
     pub place: Mat4,
     pub min: Vec3,
     pub max: Vec3,
+    /// What of it stands in the way of light, as in `Piece::boxes`.
+    pub solid: Vec<[[f32; 3]; 2]>,
     /// Linear.
     pub color: Vec3,
     pub texture: Option<u32>,
@@ -575,6 +577,12 @@ fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece>
         place,
         min: Vec3::from_array(piece.min),
         max: Vec3::from_array(piece.max),
+        solid: match &piece.boxes[..] {
+            // Light falls through leaves.
+            _ if !part.casts || m.cutoff > 0. => vec![],
+            [] => vec![[piece.min, piece.max]],
+            boxes => boxes.to_vec(),
+        },
         color: tint * color,
         texture: m.texture,
         first: 0.,

@@ -65,7 +65,7 @@ impl Renderer {
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
         let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, self.sim_programs().as_deref())?;
-        let mut transport = Transport::new_with_water(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, Some(world::plugin::services::static_water_field(project, None)), world.trace(crate::lighting::TRACE_BASE));
+        let mut transport = Transport::new_with_water(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, Some(world::plugin::services::static_water_field(project, None)), world.trace(crate::lighting::TRACE_BASE)).with_reach_tables(d, project);
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }

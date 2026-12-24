@@ -2048,6 +2048,7 @@ mod tests {
             place: Mat4::from_translation(Vec3::X * x),
             min: Vec3::splat(-1.),
             max: Vec3::ONE,
+            solid: vec![],
             color: Vec3::ONE,
             texture: None,
             first: 0.,

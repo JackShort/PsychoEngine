@@ -196,7 +196,7 @@ fn reference_lamp(p:vec3f,n:vec3f)->ReferenceLamp{
     }
     if all(e<=vec3f(0.)){return none;}
     let v=q-p;let dist=length(v);let wi=v/max(dist,1e-6);
-    let mode=oe_face_entries(index)>>24u;
+    let mode=lamp_mode(index);
     if mode!=2u&&!reference_open(p,wi,max(0.,dist-.01)){return none;}
     return ReferenceLamp(e*total/chosen,wi);
 }
