@@ -1,7 +1,7 @@
 """Traced probe rays in the desktop player: native ray queries against the software walk.
 
 Exports each authored folder with `engine export --target native`, plays it in a window
-from its own camera with and without PSYCHOENGINE_RAY_QUERY=off, alternating the two in
+from its own camera with PSYCHOENGINE_RAY_QUERY=on and off, alternating the two in
 ROUNDS rounds, and reads the pass timestamps the player keeps in its telemetry. Where the
 adapter offers ray queries the hardware run must use them for every placement, draw the
 same image as the walk, as closely as two runs of the walk agree, and report no errors. Prints and writes the median indirect and
@@ -136,7 +136,7 @@ def main():
         last = {}
         for k in range(ROUNDS):
             for name in (["rayQueries", "walk"] if k % 2 == 0 else ["walk", "rayQueries"]):
-                state, rows = play(binary, OUT/f"{project.name}-{name}-{k}", "off" if name == "walk" else None)
+                state, rows = play(binary, OUT/f"{project.name}-{name}-{k}", "off" if name == "walk" else "on")
                 assert not state["errors"], state["errors"]
                 times[name] += rows
                 last[name] = state["metrics"]["graphics"]

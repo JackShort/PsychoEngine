@@ -59,7 +59,15 @@ def main():
     flags.add_argument("--out", type=Path)
     args = flags.parse_args()
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
-    work = (args.out or Path(tempfile.mkdtemp(prefix="desktop-split-"))).resolve()
+    if args.out:
+        return check(args, args.out.resolve())
+    # A run writes over 100 MB. Those of a failed one stay to be looked at.
+    work = Path(tempfile.mkdtemp(prefix="desktop-split-")).resolve()
+    check(args, work)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def check(args, work):
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -123,7 +131,7 @@ def main():
     assert back["pads"][0]["seat"] == 1 and back["changes"][-1]["kind"] == "rejoin", back
 
     result = dict(build=report["build"], views=views, played=one["input"]["pads"]["played"],
-                  haptics=one["input"]["haptics"], capture=str(play/"split.png"))
+                  haptics=one["input"]["haptics"], **(dict(capture=str(play/"split.png")) if args.out else {}))
     print(json.dumps(result))
 
 
