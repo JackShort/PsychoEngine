@@ -320,6 +320,8 @@ pub fn schema(op: &str, input: &mut Value) {
                 "properties":{"profile":profile,"to":xyz,"speed":{"type":"number","minimum":0.02,"maximum":18},
                     "acceptance":{"type":"number","minimum":0.002,"maximum":1},
                     "avoid":{"type":"boolean"},"priority":{"type":"number","minimum":0.01,"maximum":100},
+                    "lookAhead":{"type":"number","minimum":0,"maximum":100,"description":"Metres of route to aim ahead. Cuts corners where the body has room"},
+                    "partial":{"type":"boolean","description":"Go as near as possible when the goal can't be reached"},
                     "budget":{"type":"integer","minimum":1,"description":"Most expansions spent looking for one route"}}});
             for key in ["ticks", "stride"] {
                 fields[key] = json!({"type":"integer","minimum":1,"maximum":1200});

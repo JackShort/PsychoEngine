@@ -58,6 +58,8 @@ impl Mark {
         Self(std::array::from_fn(|k| self.0[k].wrapping_sub(o.0[k])))
     }
 }
+/// How many cells around a goal are looked at for a free one.
+const BESIDE: i32 = 64;
 pub(super) struct View<'a> {
     pub mesh: &'a Mesh,
     pub terrain: &'a Terrain,
@@ -242,6 +244,85 @@ impl<'a> View<'a> {
         )?
         .is_some())
     }
+    /// All that is solid for a follower: what the bake saw and what has come or moved since.
+    fn whole(&self) -> &QueryIndex<'a> {
+        self.shared.whole.get_or_init(|| {
+            let live = &self.shared.moved;
+            self.physics.query_index_where(|id, b, _| {
+                b.kind == BodyKind::Static && !b.sensor
+                    || live.binary_search_by(|x| x.as_str().cmp(id)).is_ok()
+            })
+        })
+    }
+    /// Whether the body gets from `a` to `b` on a straight line, over joined floor all the way. A
+    /// route from cell centre to cell centre was checked when it was planned. A line across it was
+    /// not. The profile's padding is left out, so a body that slides along a wall still has a way on.
+    pub fn straight(&self, a: Point, b: Point) -> Result<bool> {
+        let [x, z] = self.layer.grid.spacing;
+        let Some(mut here) = self.layer.pick(a) else {
+            return Ok(false);
+        };
+        let n = (dist(a, b) / (0.45 * x.min(z))).ceil().max(1.) as usize;
+        for i in 1..=n {
+            let q = Vec3::from(a).lerp(Vec3::from(b), i as f32 / n as f32);
+            // The floor may rise and fall between the two ends.
+            let Some(next) = self.layer.pick([q.x, self.at(here)[1], q.z]) else {
+                return Ok(false);
+            };
+            if next != here
+                && !self.layer.spans[here as usize]
+                    .edges
+                    .iter()
+                    .any(|e| e.to == next && e.link.is_none())
+            {
+                return Ok(false);
+            }
+            here = next;
+        }
+        if self.layer.pick(b) != Some(here) {
+            return Ok(false);
+        }
+        let mut bare = self.profile().clone();
+        bare.padding = 0.;
+        Ok(bake::blocked(self.whole(), self.terrain, &bare, a, b, self.ignore.as_deref())?.is_none())
+    }
+    /// The free cell closest to a point where the body can't stand, on the side of `from` if there is
+    /// a choice.
+    pub fn beside(&self, from: Point, to: Point) -> Result<Option<Cell>> {
+        const LEAN: f32 = 0.1;
+        let grid = &self.layer.grid;
+        let [x, z] = grid.spacing;
+        let way = dist(from, to);
+        let mut best = None::<(f32, Cell)>;
+        for ring in 0..=BESIDE {
+            // No cell further out can be better.
+            let near = (ring as f32 - 1.).max(0.) * x.min(z);
+            if best.is_some_and(|b| b.0 <= near + LEAN * (way - near).abs()) {
+                break;
+            }
+            for i in -ring..=ring {
+                for j in -ring..=ring {
+                    if i.abs().max(j.abs()) != ring {
+                        continue;
+                    }
+                    let at = [to[0] + i as f32 * x, to[1], to[2] + j as f32 * z];
+                    let Some(column) = grid.column(at) else {
+                        continue;
+                    };
+                    for &n in self.layer.columns[column].iter() {
+                        let at = self.at(n);
+                        let score = dist(to, at) + LEAN * dist(from, at) + (at[1] - to[1]).abs();
+                        if best.is_none_or(|(s, c)| score < s || score == s && n < c)
+                            && self.blocked(at, at, None)?.is_none()
+                        {
+                            best = Some((score, n));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(best.map(|b| b.1))
+    }
     pub fn dock(&self, link: &Link, at: Point, tolerance: f32) -> Result<bool> {
         let hit = bake::support(
             &self.shared.index,
@@ -370,14 +451,7 @@ impl<'a> View<'a> {
             return Ok(Some(block));
         }
         // It hangs beside the step. The character controller has to try.
-        let whole = self.shared.whole.get_or_init(|| {
-            let live = &self.shared.moved;
-            self.physics.query_index_where(|id, b, _| {
-                b.kind == BodyKind::Static && !b.sensor
-                    || live.binary_search_by(|x| x.as_str().cmp(id)).is_ok()
-            })
-        });
-        let free = graph::walk(whole, self.terrain, p, ignore, [a.at, b.at])?;
+        let free = graph::walk(self.whole(), self.terrain, p, ignore, [a.at, b.at])?;
         Ok((!free).then_some(block))
     }
     pub fn links(&self) -> Result<Vec<Value>> {

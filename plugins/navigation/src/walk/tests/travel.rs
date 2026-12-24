@@ -492,3 +492,102 @@ fn measure_flocks_beside_stopped_followers() {
         });
     }
 }
+
+/// A body that needs time to speed up and to turn takes the follower's step as a wish.
+fn heavy(m: &Mesh, t: &Terrain, p: &mut Physics, goal: Value, ticks: u32, restore: u32) -> (Vec<Point>, Value) {
+    let g = goals(json!({ "walker": goal }));
+    let mut agents = Agents::default();
+    let mut speed = Vec2::ZERO;
+    let mut way = vec![];
+    for tick in 1..=ticks {
+        if restore > 0 && tick % restore == 0 {
+            agents = serde_json::from_slice(&serde_json::to_vec(&agents).unwrap()).unwrap();
+        }
+        let intents = agents.moves(m, t, p, tick, &g).unwrap();
+        let mut step = intents["walker"].clone();
+        let wish = vec2(step.displacement[0], step.displacement[2]) * world::HZ as f32;
+        // 5 m/s² at 3 m/s: it needs 0.9 m to stop.
+        speed += (wish - speed).clamp_length_max(5. / world::HZ as f32);
+        step.displacement[0] = speed.x / world::HZ as f32;
+        step.displacement[2] = speed.y / world::HZ as f32;
+        p.apply("walker", BodyAction::MoveAndSlide(step)).unwrap();
+        p.step_at(t, -2., tick).unwrap();
+        way.push(p.pose("walker").unwrap().translation);
+        if agents.report("walker").unwrap()["status"] == "arrived" {
+            break;
+        }
+    }
+    (way, agents.report("walker").unwrap())
+}
+fn length(way: &[Point]) -> f32 {
+    way.windows(2).map(|w| dist(w[0], w[1])).sum()
+}
+
+#[test]
+fn a_body_with_momentum_rounds_a_corner_when_it_looks_ahead() {
+    let t = flat();
+    let mut p = Physics::default();
+    // One wall to go round, with the way past its south end.
+    wall(&mut p, "wall", BodyKind::Static, [0., 1., -1.5], [0.1, 1., 2.5]);
+    walker(&mut p, "walker", -3.25, -2.25);
+    let m = Mesh::bake(&open(), &t, -2., &p).unwrap();
+    let goal = json!({"to":[3.25,0,-2.25],"acceptance":0.35,"lookAhead":1.5});
+    let (way, r) = heavy(&m, &t, &mut p.clone(), goal.clone(), 600, 0);
+    assert_eq!(r["status"], "arrived", "{r}");
+    assert_eq!(r["plans"], 1, "{r}");
+    // Round the end of the wall it is 9.9 m on straight lines. Walking from cell to cell, a body
+    // that cannot stop at once runs past the cells and comes back for them.
+    let blind = heavy(&m, &t, &mut p.clone(), json!({"to":[3.25,0,-2.25],"acceptance":0.35}), 600, 0);
+    let (ahead, blind) = (length(&way), length(&blind.0));
+    assert!(ahead < 11.5 && blind > ahead * 1.1, "walked {ahead} m, and {blind} m without");
+    // The same steps come out of a run that goes through a snapshot.
+    assert_eq!(way, heavy(&m, &t, &mut p.clone(), goal, 600, 7).0);
+}
+
+#[test]
+fn looking_ahead_walks_straight_over_open_ground() {
+    let t = flat();
+    let mut p = Physics::default();
+    walker(&mut p, "walker", -4.25, -3.25);
+    let m = Mesh::bake(&open(), &t, -2., &p).unwrap();
+    let to = [4.25, 0., 0.75];
+    let walked = |ahead: f32| {
+        let g = goals(json!({"walker":{"to":to,"lookAhead":ahead}}));
+        let mut p = p.clone();
+        let mut way = vec![];
+        let trip = journey(&m, &t, &mut p, &g, 600, 0, |_, p, _| way.push(p.pose("walker").unwrap().translation));
+        assert_eq!(trip.arrived.len(), 1, "{}", trip.agents.summary());
+        length(&way)
+    };
+    let line = dist([-4.25, 0., -3.25], to);
+    assert!(walked(4.) < line * 1.01, "{} m of {line}", walked(4.));
+    assert!(walked(0.) > line * 1.05, "{} m of {line}", walked(0.));
+}
+
+#[test]
+fn a_partial_goal_ends_beside_what_covers_it_or_at_the_nearest_reachable_cell() {
+    let t = flat();
+    let mut p = Physics::default();
+    walker(&mut p, "walker", -4.25, 0.25);
+    walker(&mut p, "sentry", 2.25, 0.25);
+    let m = Mesh::bake(&open(), &t, -2., &p).unwrap();
+    let goal = |partial: bool| goals(json!({"walker":{"to":[2.25,0,0.25],"partial":partial}}));
+    let refused = travel(&m, &t, &mut p.clone(), &goal(false), 300, 0);
+    assert_eq!(refused.agents.report("walker").unwrap()["blocked"]["reason"], "targetBlocked");
+    let mut there = p.clone();
+    let trip = travel(&m, &t, &mut there, &goal(true), 400, 9);
+    let r = trip.agents.report("walker").unwrap();
+    assert_eq!((&r["status"], &r["partial"]), (&json!("arrived"), &json!(true)), "{r}");
+    let at = there.pose("walker").unwrap().translation;
+    assert!(at[0] < 2. && dist(at, [2.25, 0., 0.25]) < 1.3, "on its own side: {at:?}");
+
+    // A closed room: the wall in front of the goal is as far as it goes.
+    let mut p = Physics::default();
+    walker(&mut p, "walker", -4.25, 0.25);
+    wall(&mut p, "whole", BodyKind::Static, [0., 1., 0.], [0.1, 1., 4.]);
+    let m = Mesh::bake(&open(), &t, -2., &p).unwrap();
+    let trip = travel(&m, &t, &mut p, &goal(true), 400, 0);
+    assert_eq!(trip.arrived.len(), 1, "{}", trip.agents.report("walker").unwrap());
+    let at = p.pose("walker").unwrap().translation;
+    assert!(at[0] > -1.3 && at[0] < 0., "at the wall: {at:?}");
+}

@@ -133,6 +133,12 @@ pub(super) struct Search {
     /// Set while the route leaves the loaded level for another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     leave: Option<cross::Leaving>,
+    /// Where the route ends in place of a goal that can't be reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<Point>,
+    /// Whether it may end elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
 }
 pub(super) enum Outcome {
     Pending,
@@ -156,6 +162,23 @@ impl Search {
     }
     pub fn new(v: &View<'_>, from: Point, to: Point) -> Result<std::result::Result<Self, Block>> {
         Self::begin(v, from, Some(to), None)
+    }
+    /// The same, or a route to the place nearest to the goal that the body can reach.
+    pub fn toward(v: &View<'_>, from: Point, to: Point) -> Result<std::result::Result<Self, Block>> {
+        let free = match v.layer.pick(to) {
+            Some(end) => v.blocked(v.at(end), to, None)?.is_none(),
+            None => false,
+        };
+        let near = match free {
+            true => None,
+            false => v.beside(from, to)?.map(|n| v.at(n)),
+        };
+        let mut begun = Self::begin(v, from, Some(near.unwrap_or(to)), None)?;
+        if let Ok(s) = &mut begun {
+            s.near = near;
+            s.partial = true;
+        }
+        Ok(begun)
     }
     /// A route to the best cell on an open side of the navigation bounds.
     pub fn leave(
@@ -328,6 +351,8 @@ impl Search {
             labels: BTreeMap::from([(start, initial)]),
             open: BTreeSet::from([Self::rank(v, 0, start, aim)]),
             leave,
+            near: None,
+            partial: false,
         }))
     }
     fn trace(&self, v: &View<'_>, profile: &str, to: Point) -> Result<Outcome> {
@@ -446,6 +471,20 @@ impl Search {
         {
             self.end = cell;
             return self.trace(v, profile, v.at(cell));
+        }
+        if self.open.is_empty() && self.partial && self.started_on == v.revision {
+            // Everything the body can get to has been seen. Take what is closest to the goal.
+            let goal = Vec3::from(aim);
+            let far = |n: Cell| (Vec3::from(v.at(n)) - goal).length_squared();
+            let nearest = self
+                .labels
+                .iter()
+                .min_by(|a, b| far(*a.0).total_cmp(&far(*b.0)).then(a.1.cost.cmp(&b.1.cost)));
+            if let Some((&cell, _)) = nearest {
+                self.end = cell;
+                self.near = Some(v.at(cell));
+                return self.trace(v, profile, v.at(cell));
+            }
         }
         if self.open.is_empty() {
             // A dynamic gate may have opened behind the frontier while the

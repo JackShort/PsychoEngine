@@ -70,6 +70,9 @@ fn priority() -> f32 {
 fn standard_f32(v: &f32) -> bool {
     *v == 1.
 }
+fn zero_f32(v: &f32) -> bool {
+    *v == 0.
+}
 fn proof_ticks() -> u32 {
     360
 }
@@ -499,6 +502,14 @@ pub struct Goal {
     pub avoid: bool,
     #[serde(default = "priority", skip_serializing_if = "standard_f32")]
     pub priority: f32,
+    /// How far along the route the follower aims, in metres. At 0 it walks from cell centre to cell
+    /// centre. Above it cuts corners where the body has room, and a point it passes at a distance
+    /// counts as passed, as a body with momentum needs.
+    #[serde(default, skip_serializing_if = "zero_f32")]
+    pub look_ahead: f32,
+    /// Go to the nearest place that can be reached when the goal itself can't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

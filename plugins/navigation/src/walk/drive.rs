@@ -17,11 +17,12 @@ impl GoalExt for Goal {
             || !(0.02..=18.).contains(&self.speed)
             || !(0.002..=1.).contains(&self.acceptance)
             || !(0.01..=100.).contains(&self.priority)
+            || !(0. ..=100.).contains(&self.look_ahead)
             || self.to_level.as_deref().is_some_and(|id| !valid_id(id))
             || self.exit.is_some_and(|p| !finite(p))
             || self.budget == Some(0)
         {
-            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m, priority 0.01–100 and a budget of at least 1 expansion".into());
+            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m, priority 0.01–100, lookAhead 0–100 m and a budget of at least 1 expansion".into());
         }
         Ok(())
     }
@@ -69,6 +70,16 @@ struct Track {
 }
 /// Ticks a follower waits after it spent its search budget.
 const RETRY: u8 = 60;
+/// What a follower that looks ahead steers for.
+struct Aim {
+    /// The route point it comes to next.
+    next: usize,
+    to: Point,
+    /// Pushed so far aside that no straight way leads back.
+    lost: bool,
+    /// It steers for the end of the route.
+    end: bool,
+}
 /// The search spending of a goal with a budget. It outlives a goal that
 /// moves, so a target on the run cannot start the count again.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -118,6 +129,9 @@ impl Agent {
         }
         if let (Some(limit), Some(s)) = (self.goal.budget, self.spending) {
             r["search"] = json!({"budget":limit,"spent":s.spent,"retryIn":s.wait});
+        }
+        if self.route.as_ref().is_some_and(|p| self.goal.partial && p.to != self.goal.to) {
+            r["partial"] = json!(true);
         }
         if !self.steer.is_idle() {
             let s = &self.steer;
@@ -282,6 +296,7 @@ impl Agent {
             self.track.plans += 1;
             let begun = match leave {
                 Some(leave) => leave.search(v, at)?,
+                None if self.goal.partial => Search::toward(v, at, self.goal.to)?,
                 None => Search::new(v, at, self.goal.to)?,
             };
             match begun {
@@ -304,7 +319,7 @@ impl Agent {
         let at = self.last;
         let search = self.search.as_mut().unwrap();
         let prior = search.expansions;
-        let to = leave.and_then(|l| l.exit).unwrap_or(self.goal.to);
+        let to = leave.and_then(|l| l.exit).or(search.near).unwrap_or(self.goal.to);
         let left = match (self.goal.budget, self.spending) {
             (Some(limit), Some(s)) => limit.saturating_sub(s.spent),
             _ => usize::MAX,
@@ -396,6 +411,76 @@ impl Agent {
                 .iter()
                 .any(|e| e.link.is_none() && e.to == path.cells[from])
     }
+    /// Where a follower that looks ahead goes next: the furthest point of the route in reach of a
+    /// straight line, and the route's next point after that. Nothing while a link is in use or its
+    /// takeoff is underfoot, which take exact steps.
+    fn ahead(&self, v: &View<'_>, at: Point) -> Result<Option<Aim>> {
+        let look = self.goal.look_ahead;
+        let Some(path) = self.route.as_ref().filter(|_| {
+            look > 0. && self.track.phase == Phase::Ground && v.profile().medium.is_walk()
+        }) else {
+            return Ok(None);
+        };
+        let n = path.cells.len();
+        let index = self.track.index.min(n);
+        if index > 0 && path.links.contains_key(&(index - 1)) {
+            return Ok(None);
+        }
+        let place = |k: usize| if k < n { v.at(path.cells[k]) } else { path.to };
+        // The corridor is open up to the next link, or to the end.
+        let stop = path.links.range(index..).next().map_or(n, |(&k, _)| k);
+        if stop < n && dist(at, place(stop)) <= self.goal.acceptance {
+            return Ok(None);
+        }
+        // How far along it the body has come. It never counts as further back than before.
+        let first = index.saturating_sub(1);
+        let feet = horizontal(at);
+        let (mut off, mut leg, mut part, mut run) = (f32::MAX, first, 0., 0.);
+        for k in first..stop {
+            let a = horizontal(place(k));
+            let edge = horizontal(place(k + 1)) - a;
+            let length = edge.length();
+            let t = if length > 0. { ((feet - a).dot(edge) / (length * length)).clamp(0., 1.) } else { 1. };
+            let d = (feet - (a + edge * t)).length();
+            if d < off - 0.0001 {
+                (off, leg, part) = (d, k, t);
+            }
+            run += length;
+            if run > 2. * look + off {
+                break;
+            }
+        }
+        if first == stop {
+            (off, part) = (dist(at, place(stop)), 0.);
+        }
+        let on = |k: usize, t: f32| Vec3::from(place(k)).lerp(Vec3::from(place((k + 1).min(stop))), t).to_array();
+        // A leg close by can be on the other side of a wall.
+        if leg > first && !v.straight(at, on(leg, part))? {
+            (leg, part) = (first, 0.);
+        }
+        let next = if first == stop { stop } else { (leg + 1).max(index).min(stop) };
+        // Try the whole distance, then shorter ones.
+        for share in [1., 0.6, 0.35, 0.15] {
+            let (mut k, mut t, mut left) = (leg, part, look * share);
+            while k < stop {
+                let length = dist(place(k), place(k + 1));
+                if (1. - t) * length > left {
+                    t += left / length;
+                    break;
+                }
+                left -= (1. - t) * length;
+                (k, t) = (k + 1, 0.);
+            }
+            let to = if k < stop { on(k, t) } else { place(stop) };
+            if v.straight(at, to)? {
+                return Ok(Some(Aim { next, to, lost: false, end: stop == n && k >= stop }));
+            }
+        }
+        let [x, z] = v.layer.grid.spacing;
+        let to = place(next);
+        let lost = off > x.max(z) + v.profile().radius && !v.straight(at, to)?;
+        Ok(Some(Aim { next, to, lost, end: next == n }))
+    }
     fn direct(
         &mut self,
         v: &View<'_>,
@@ -404,10 +489,13 @@ impl Agent {
     ) -> Result<CharacterMove> {
         let profile = v.profile();
         let stationary = || profile.controller([0.; 3]);
-        if self.steer.loose > 0
-            && !self.steer.crowded
-            && self.track.phase == Phase::Ground
-            && self.astray(v, at)
+        let aim = self.ahead(v, at)?;
+        if aim.as_ref().is_some_and(|a| a.lost)
+            || aim.is_none()
+                && self.steer.loose > 0
+                && !self.steer.crowded
+                && self.track.phase == Phase::Ground
+                && self.astray(v, at)
         {
             // Giving way can end rooms away from the plan. Start again here.
             self.invalidate(Block::new("displaced", None, None));
@@ -418,7 +506,10 @@ impl Agent {
             return Ok(stationary());
         };
         let pose = v.physics.pose(v.actor.as_deref().unwrap()).unwrap();
-        let threshold = (self.goal.speed / world::HZ as f32 * 0.26).clamp(0.002, 0.035);
+        let mut threshold = (self.goal.speed / world::HZ as f32 * 0.26).clamp(0.002, 0.035);
+        if self.goal.look_ahead > 0. {
+            threshold = threshold.max(self.goal.acceptance);
+        }
         let height_tol = v.layer.height_tolerance();
         let volume = !profile.medium.is_walk();
         // On a floor a point is reached in plan, within a height band. In a
@@ -438,7 +529,8 @@ impl Agent {
         self.steer.free = true;
         // After a sidestep the walker is beside its corridor. Standing in a
         // route cell counts as passing it, as long as no link starts there.
-        if self.steer.loose > 0
+        if aim.is_none()
+            && self.steer.loose > 0
             && let Some(here) = v.layer.pick(at)
         {
             let from = self.track.index;
@@ -450,7 +542,11 @@ impl Agent {
                 self.track.index = k + 1;
             }
         }
-        while self.track.index < path.cells.len() {
+        if let Some(aim) = &aim {
+            self.track.index = aim.next;
+            target = aim.to;
+        }
+        while aim.is_none() && self.track.index < path.cells.len() {
             let i = self.track.index;
             let next = v.at(path.cells[i]);
             // A ride is an ordinary physical interaction: walk from a
@@ -595,7 +691,7 @@ impl Agent {
             target = next;
             break;
         }
-        let last = self.track.index >= path.cells.len();
+        let last = aim.map_or(self.track.index >= path.cells.len(), |a| a.end);
         if last && reached(target, self.goal.acceptance) && (volume || pose.grounded) {
             self.track.next = None;
             self.steer.free = false;
