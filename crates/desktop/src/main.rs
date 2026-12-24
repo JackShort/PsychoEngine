@@ -9,6 +9,7 @@ mod bundle;
 mod clipboard;
 mod closing;
 mod console;
+mod controllers;
 mod crash;
 mod display;
 mod frame_time;
@@ -16,8 +17,10 @@ mod frame_time;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
+mod instance;
 mod levels;
 mod pacing;
+mod placement;
 mod platform;
 mod preview_worker;
 mod relief;
@@ -28,7 +31,7 @@ mod system;
 mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
-use input::{Pad, RumbleBatch};
+use input::Pad;
 use platform::{Mods, Options, Platform};
 use runtime::PROFILES;
 use serde_json::{Value, json};
@@ -40,7 +43,6 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
@@ -57,9 +59,11 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --graphics-memory N  Size the memory pools as if the card had N MiB.
   --output MODE        auto (default), sdr or hdr. auto presents HDR where
                        the display has it. A --script run defaults to sdr.
-  --size WxH           Window size in logical pixels. Default 1280x720.
+  --size WxH           Open a window of this size in logical pixels, whatever the
+                       last run left or the game prefers. Default 1280x720.
   --window-mode MODE   windowed, borderless or fullscreen. Restores the last
-                       settled selection when omitted. F11 or Alt+Enter toggles.
+                       settled selection or else the game's own when omitted.
+                       F11 or Alt+Enter toggles.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --script FILE        Play scripted input, captures and inspections, then exit.
@@ -77,7 +81,7 @@ struct Cli {
     graphics_memory: Option<u32>,
     output: Option<String>,
     window_mode: Option<String>,
-    size: (f64, f64),
+    size: Option<[f64; 2]>,
     audio: audio::Mode,
     script: Option<PathBuf>,
     route: Option<PathBuf>,
@@ -86,7 +90,7 @@ struct Cli {
     preview_worker: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -112,8 +116,8 @@ fn arguments() -> Res<Option<Cli>> {
             }
             "--size" => {
                 let text = value()?;
-                let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
-                cli.size = size.filter(|(w, h)| (64. ..=16_384.).contains(w) && (48. ..=16_384.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?;
+                let size = text.split_once('x').and_then(|(w, h)| Some([w.parse::<f64>().ok()?, h.parse::<f64>().ok()?]));
+                cli.size = Some(size.filter(|[w, h]| (64. ..=16_384.).contains(w) && (48. ..=16_384.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?);
             }
             "--audio" => {
                 cli.audio = match value()?.as_str() {
@@ -190,11 +194,10 @@ struct Live {
     /// Where the icon came from: `game` or `default`.
     icon: &'static str,
     window: Arc<Window>,
+    place: placement::Placement,
     shell: Box<Platform>,
-    pads: Option<gilrs::Gilrs>,
-    /// Rumble effects still playing, keyed by controller index with end time.
-    /// gilrs stops an effect when its handle is dropped.
-    effects: Vec<(usize, gilrs::ff::Effect, Instant)>,
+    /// A scripted run has none. It brings its own.
+    pads: Option<controllers::Controllers>,
     mods: Mods,
     touches: input::Touches<DeviceId>,
     at: [f64; 2],
@@ -226,6 +229,9 @@ struct Host {
     pass: Instant,
     failure: Option<String>,
     awake: awake::Awake,
+    sleep: system::Sleep,
+    /// No other copy of the game writes to the same folder.
+    only: Option<instance::Only>,
     /// The game has ended in order. Only the event loop still runs.
     closed: bool,
 }
@@ -238,86 +244,6 @@ fn button(b: MouseButton) -> i64 {
         MouseButton::Back => 3,
         MouseButton::Forward => 4,
         MouseButton::Other(n) => n as i64,
-    }
-}
-/// Every connected controller in the browser's standard layout.
-fn pads(pads: &mut gilrs::Gilrs) -> Vec<Pad> {
-    while pads.next_event().is_some() {}
-    pads.gamepads().filter(|(_, g)| g.is_connected()).map(|(id, g)| pad(usize::from(id), &g)).collect()
-}
-fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
-    use gilrs::{Axis, Button};
-    const BUTTONS: [Button; 16] = [
-        Button::South, Button::East, Button::West, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2, Button::RightTrigger2,
-        Button::Select, Button::Start, Button::LeftThumb, Button::RightThumb, Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
-    ];
-    let level = |b: Button| g.button_data(b).map_or(if g.is_pressed(b) { 1. } else { 0. }, |d| (d.value() as f64).max(if d.is_pressed() { 1. } else { 0. }));
-    Pad {
-        index,
-        id: g.name().to_string(),
-        buttons: BUTTONS.map(level).to_vec(),
-        // Sticks read down and right as positive, as the page's do.
-        axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
-        rumble: g.is_ff_supported(),
-    }
-}
-/// Play rumble on the real controllers. Both motors run for the duration;
-/// a controller without force feedback was already counted as unsupported.
-/// Per-pad cancellations (on disconnect or zero-level stop) drop only that
-/// controller's active effect, and a new pulse replaces any prior effect on
-/// the same controller.
-fn rumble(
-    pads: &mut gilrs::Gilrs,
-    effects: &mut Vec<(usize, gilrs::ff::Effect, Instant)>,
-    batch: RumbleBatch,
-) {
-    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
-    let now = Instant::now();
-    if batch.stop {
-        effects.clear();
-    }
-    effects.retain(|(_, _, end)| *end > now);
-    if !batch.cancelled.is_empty() {
-        effects.retain(|(index, _, _)| !batch.cancelled.contains(index));
-    }
-    for pulse in batch.pulses {
-        effects.retain(|(index, _, _)| *index != pulse.index);
-        if pulse.strong <= 0. && pulse.weak <= 0. {
-            continue;
-        }
-        let Some(id) = pads
-            .gamepads()
-            .filter(|(_, g)| g.is_connected() && g.is_ff_supported())
-            .map(|(id, _)| id)
-            .find(|id| usize::from(*id) == pulse.index)
-        else {
-            continue;
-        };
-        let duration = Ticks::from_ms(pulse.ms);
-        let motor = |kind| BaseEffect {
-            kind,
-            scheduling: Replay {
-                after: Ticks::from_ms(0),
-                play_for: duration,
-                with_delay: Ticks::from_ms(0),
-            },
-            envelope: Default::default(),
-        };
-        let magnitude = |level: f64| (level.clamp(0., 1.) * u16::MAX as f64).round() as u16;
-        let built = EffectBuilder::new()
-            .add_effect(motor(BaseEffectType::Strong { magnitude: magnitude(pulse.strong) }))
-            .add_effect(motor(BaseEffectType::Weak { magnitude: magnitude(pulse.weak) }))
-            .gamepads(&[id])
-            .repeat(Repeat::For(duration))
-            .finish(pads);
-        match built.and_then(|effect| effect.play().map(|_| effect)) {
-            Ok(effect) => effects.push((
-                pulse.index,
-                effect,
-                now + std::time::Duration::from_millis(pulse.ms as u64 + 50),
-            )),
-            Err(e) => render::journal::say(&format!("rumble: {e}")),
-        }
     }
 }
 fn png(path: &Path, image: &render::Image8) -> Res<()> {
@@ -358,9 +284,14 @@ impl Host {
     /// Write what the player still waits for and let go of the devices.
     fn finish(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|_| !self.closed) {
-            live.effects.clear();
+            if let Some(pads) = &mut live.pads {
+                pads.still();
+            }
+            live.place.keep(&live.window, &live.shell.display);
             finish_shell(&mut live.shell);
         }
+        // Another copy may start now.
+        self.only = None;
         self.closed = true;
     }
     /// The player or the game closes the game.
@@ -376,10 +307,24 @@ impl Host {
         closing::leave();
         event_loop.exit();
     }
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Live> {
+    /// Nothing where another copy of the game has come to the front instead.
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Option<Live>> {
         let folder = bundle::locate(self.cli.content.as_deref())?;
         let bundle = Bundle::open(&folder)?;
-        let mut attributes = Window::default_attributes().with_title("Loading").with_inner_size(LogicalSize::new(self.cli.size.0, self.cli.size.1));
+        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
+        // Scripted runs without a folder of their own keep nothing and may run side by side.
+        let remember = self.script.is_none() || self.cli.data.is_some();
+        if remember {
+            match instance::claim(&data)? {
+                instance::Claim::First(only) => self.only = only,
+                instance::Claim::Shown => {
+                    render::journal::say("The game is already running. Its window comes to the front.");
+                    return Ok(None);
+                }
+            }
+        }
+        let place = placement::Placement::new((remember && self.cli.size.is_none()).then(|| storage::Store::new(&data)));
+        let mut attributes = place.attributes(event_loop, Window::default_attributes().with_title("Loading"), self.cli.size.unwrap_or([1280., 720.]));
         if self.script.is_some() {
             // Automated runs own their input, never the desktop's focus or
             // stacking order. The same ordinary window can be covered or moved.
@@ -397,16 +342,16 @@ impl Host {
             graphics_memory: self.cli.graphics_memory,
             output: self.cli.output.clone(),
             window_mode: self.cli.window_mode.clone(),
+            sized: self.cli.size.is_some(),
             scripted: self.cli.script.is_some(),
             icon: icon.image(),
         };
-        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         let build = bundle.build().to_string();
         crash::game(&folder, &data, &bundle.manifest);
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
+        Ok(Some(Live { icon: icon.source, place, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) }))
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -534,8 +479,6 @@ impl Host {
                     (Some(state), None) if state.is_object() => vec![scripted(state, 0)],
                     _ => vec![],
                 };
-                live.pads = None;
-                live.effects.clear();
                 live.shell.set_pads(list);
             }
             if let Some(focused) = step["focus"].as_bool() {
@@ -554,6 +497,9 @@ impl Host {
             // A platform command as the page would send it, such as a camera.
             if let Some(command) = step.get("command") {
                 live.shell.command(command);
+            }
+            if step["sleep"] == true {
+                live.shell.slept();
             }
             // The window's close button.
             if step["close"] == true {
@@ -625,7 +571,11 @@ impl ApplicationHandler for Host {
             return;
         }
         match self.open(event_loop) {
-            Ok(live) => self.live = Some(live),
+            Ok(Some(live)) => self.live = Some(live),
+            Ok(None) => {
+                self.closed = true;
+                event_loop.exit();
+            }
             Err(reason) => self.fail(event_loop, reason),
         }
     }
@@ -646,6 +596,9 @@ impl ApplicationHandler for Host {
         // A scripted run owns its input. The desktop it happens to run on
         // must not pause it or move its pointer.
         let scripted = self.script.is_some();
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+            live.place.moved();
+        }
         match event {
             WindowEvent::KeyboardInput { .. }
             | WindowEvent::ModifiersChanged(_)
@@ -764,9 +717,8 @@ impl ApplicationHandler for Host {
             WindowEvent::RedrawRequested => {
                 let begin = Instant::now();
                 live.shell.runtime.times.callback(begin);
-                if let Some(gilrs) = &mut live.pads {
-                    let list = pads(gilrs);
-                    live.shell.set_pads(list);
+                if let Some(pads) = &mut live.pads {
+                    live.shell.set_pads(pads.read());
                 }
                 let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
@@ -778,8 +730,8 @@ impl ApplicationHandler for Host {
                     trial.run(|| live.shell.runtime.lose_device());
                 }
                 let batch = live.shell.input.hub.take_rumble();
-                if let Some(gilrs) = &mut live.pads {
-                    rumble(gilrs, &mut live.effects, batch);
+                if let Some(pads) = &mut live.pads {
+                    pads.rumble(batch);
                 }
                 let from = self.script.is_some().then(Instant::now);
                 let next = self.script(presented);
@@ -817,7 +769,27 @@ impl ApplicationHandler for Host {
         if self.live.as_ref().is_some_and(|live| live.shell.closes()) {
             return self.close(event_loop);
         }
+        let slept = self.sleep.noticed();
         if let Some(live) = &mut self.live {
+            if self.only.as_mut().is_some_and(instance::Only::asked) {
+                live.shell.shown();
+                if self.script.is_none() {
+                    system::front(&live.window);
+                }
+            }
+            if slept {
+                live.shell.runtime.times.restart();
+                if let Some(pads) = &mut live.pads {
+                    pads.still();
+                }
+                live.shell.slept();
+            }
+            live.place.update(&live.window, &live.shell.display);
+            system::watched(live.shell.watched());
+            // Nobody watches a scripted run. It counts, for tests, and leaves the display alone.
+            if live.shell.touches() && self.script.is_none() {
+                awake::touch();
+            }
             if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
                 live.occlude(true);
             }
@@ -876,7 +848,7 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, closed: false };
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake, sleep: system::Sleep::new(), only: None, closed: false };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.

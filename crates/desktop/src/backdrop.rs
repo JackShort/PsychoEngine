@@ -13,10 +13,15 @@ pub fn open(event_loop: &ActiveEventLoop, attributes: WindowAttributes, _scripte
 /// A script's window keeps the way it was opened, because showing one later would take the focus.
 #[cfg(windows)]
 pub fn open(event_loop: &ActiveEventLoop, attributes: WindowAttributes, scripted: bool) -> Result<Window, OsError> {
-    let window = event_loop.create_window(attributes.with_visible(scripted))?;
+    // To fill the monitor a window has to be on screen, so that waits for the black too.
+    let maximized = attributes.maximized;
+    let window = event_loop.create_window(attributes.with_visible(scripted).with_maximized(false))?;
     blacken(&window, || {
         if !scripted {
             window.set_visible(true);
+        }
+        if maximized {
+            window.set_maximized(true);
         }
     });
     Ok(window)

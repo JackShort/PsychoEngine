@@ -402,3 +402,103 @@ fn many_vehicles_feel_what_each_feels_alone() {
         assert_eq!(plan.contacts[id][0].hit.as_ref().unwrap().id, "deck");
     }
 }
+
+/// A motor whose speed changes in every tick keeps its own group awake and no
+/// other. Either end of its joint may be the static one.
+#[test]
+fn a_joint_that_is_tuned_wakes_its_own_group_only() {
+    let _turn = thread_turn();
+    let mut w = row(20);
+    put(&mut w, "post", solid(cube(0.1, 0.1, 0.1)), [10., 2., 6.]);
+    for (id, x) in [("door", 10.6), ("hatch", 9.4)] {
+        put(&mut w, id, body(cube(0.4, 0.4, 0.05)), [x, 2., 6.]);
+    }
+    let motor = |speed: f32| JointKind::Hinge { axis_a: [0., 1., 0.], axis_b: [0., 1., 0.], motor_speed: speed, max_torque: 5., limits: None, spring: None };
+    let ends = [("door", "post", [-0.6, 0., 0.], [0.; 3]), ("post", "hatch", [0.; 3], [0.6, 0., 0.])];
+    for (a, b, anchor_a, anchor_b) in ends {
+        w.add_joint(Joint { anchor_a, anchor_b, ..link(a, b, motor(0.)) }).unwrap();
+    }
+    run(&mut w, 200, "touch");
+    assert!(left_out(&w, "door") && left_out(&w, "hatch") && count_left_out(&w) >= 22);
+    for (joint, id, other) in [(0, "door", "hatch"), (1, "hatch", "door")] {
+        let before = w.pose(id).unwrap().rotation;
+        for tick in 0..40 {
+            w.retune(joint, motor(1. + (tick % 5) as f32 * 0.1)).unwrap();
+            assert!(!left_out(&w, id) && left_out(&w, "box07"));
+            assert!(joint == 1 || left_out(&w, other));
+            run(&mut w, 1, "touch");
+        }
+        assert!(quat(before).dot(quat(w.pose(id).unwrap().rotation)).abs() < 0.99, "{id} did not turn");
+    }
+    // Another kind of joint starts without the load of the old one.
+    run(&mut w, 200, "touch");
+    w.retune(0, JointKind::Rope { length: 0.7 }).unwrap();
+    assert_eq!(w.0.joint_impulses[0], [0.; 6]);
+    run(&mut w, 30, "touch");
+}
+
+#[test]
+fn joints_are_tuned_together_or_not_at_all() {
+    let mut w = yard();
+    let rope = |length: f32| JointKind::Rope { length };
+    let before = w.clone();
+    assert!(w.retune_all(vec![(0, rope(0.7)), (1, rope(-1.))]).is_err());
+    assert!(w.retune_all(vec![(0, rope(0.7)), (3, rope(0.7))]).is_err());
+    assert_eq!(w, before);
+    w.retune_all(vec![(0, rope(0.7)), (1, rope(0.8))]).unwrap();
+    assert_eq!([&w.config().joints[0].kind, &w.config().joints[1].kind], [&rope(0.7), &rope(0.8)]);
+}
+
+/// A joint wakes its bodies without dropping the trees of the broad phase. A
+/// copy starts without those trees, so it finds every pair anew.
+#[test]
+fn a_joint_wakes_a_pair_that_the_broad_phase_knows_as_asleep() {
+    let _turn = thread_turn();
+    // With one restless ball the tick finds groups. Without joints that end
+    // the sleep of nothing else, a second world is told to forget them.
+    for grouped in [true, false] {
+        for contacts in [true, false] {
+            let what = format!("touch, groups {grouped}, contacts {contacts}");
+            let mut w = row(12);
+            // The pair leans on nothing, but its weight rests on the ground
+            // and the upper box on a neighbour that no joint names.
+            put(&mut w, "left", body(cube(0.25, 0.25, 0.25)), [3., 0.25, 9.]);
+            put(&mut w, "right", body(cube(0.25, 0.25, 0.25)), [3.6, 0.25, 9.]);
+            put(&mut w, "lid", body(cube(0.5, 0.1, 0.25)), [3.3, 0.61, 9.]);
+            let rod = |distance: f32| JointKind::Distance { distance, spring: None };
+            let joint = w.add_joint(Joint { contacts, ..link("left", "right", rod(0.6)) }).unwrap();
+            for _ in 0..200 {
+                w.step(&Terrain::default(), 0.).unwrap();
+            }
+            for id in ["left", "right", "lid"] {
+                assert!(w.pose(id).unwrap().sleeping, "{what}, {id}");
+            }
+            if !grouped {
+                // A full tick fills the trees with the bodies asleep.
+                w.0.forget();
+                w.step(&Terrain::default(), 0.).unwrap();
+                w.0.forget();
+            }
+            assert_eq!(w.0.groups().is_some(), grouped, "{what}");
+            // The rod pulls the boxes together until they touch.
+            for tick in 0..90u32 {
+                if tick % 3 == 0 {
+                    w.retune(joint, rod(0.598 - tick as f32 * 0.002)).unwrap();
+                    assert!(!w.pose("left").unwrap().sleeping && !w.pose("right").unwrap().sleeping, "{what}");
+                }
+                let mut anew = w.clone();
+                assert!(!anew.0.broad.is_initialized());
+                anew.0.forget();
+                anew.step(&Terrain::default(), 0.).unwrap();
+                w.step(&Terrain::default(), 0.).unwrap();
+                assert_eq!(w, anew, "{what}, tick {tick}");
+                assert_eq!(crate::fingerprint(&w), crate::fingerprint(&anew), "{what}, tick {tick}");
+                if !grouped {
+                    w.0.forget();
+                }
+            }
+            let gap = w.pose("right").unwrap().translation[0] - w.pose("left").unwrap().translation[0];
+            assert!(gap < 0.53, "{what}: the rod did not pull, gap {gap}");
+        }
+    }
+}

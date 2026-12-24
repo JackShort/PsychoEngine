@@ -35,6 +35,8 @@ for library, name, result, arguments in [
     (shell, "SHGetFileInfoW", P, [w.LPCWSTR, w.DWORD, P, w.UINT, w.UINT]),
     (version, "GetFileVersionInfoSizeW", w.DWORD, [w.LPCWSTR, P]), (version, "GetFileVersionInfoW", w.BOOL, [w.LPCWSTR, w.DWORD, w.DWORD, P]),
     (version, "VerQueryValueW", w.BOOL, [P, w.LPCWSTR, P, P]),
+    (user, "MoveWindow", w.BOOL, [w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.BOOL]),
+    (user, "SystemParametersInfoW", w.BOOL, [w.UINT, w.UINT, P, w.UINT]),
     (kernel, "GetProcessId", w.DWORD, [w.HANDLE]), (kernel, "WaitForSingleObject", w.DWORD, [w.HANDLE, w.DWORD]),
     (kernel, "GetExitCodeProcess", w.BOOL, [w.HANDLE, P]), (kernel, "TerminateProcess", w.BOOL, [w.HANDLE, w.UINT]),
     (kernel, "CreateProcessW", w.BOOL, [w.LPCWSTR, w.LPWSTR, P, P, w.BOOL, w.DWORD, P, w.LPCWSTR, P, P]),
@@ -55,6 +57,13 @@ def check(ok, what):
     if not ok:
         raise OSError(what + ": " + str(c.WinError(c.get_last_error())))
     return ok
+
+
+def free():
+    """The main monitor without the task bar: left, top, right and bottom."""
+    area = w.RECT()
+    check(user.SystemParametersInfoW(0x30, 0, c.byref(area), 0), "SystemParametersInfo")
+    return area.left, area.top, area.right, area.bottom
 
 
 def png(path, width, height, rgba):
@@ -108,6 +117,9 @@ class Window:
 
     def icon(self, large):
         return self.ask(0x7F, 1 if large else 0)
+
+    def place(self, x, y, width, height):
+        user.MoveWindow(self.handle, x, y, width, height, True)
 
     def close(self):
         user.PostMessageW(self.handle, 0x10, 0, 0)
@@ -327,8 +339,8 @@ def crash(seconds, *command):
 
 
 def driven(seconds, plan, *command):
-    """Send messages to a game that nobody sees. A step of the plan waits until a file exists, asks the
-    game to close, or asks and tells it what happens to the session or the power. Returns the answers and
+    """Send messages to a game that nobody sees. A step of the plan waits until a file exists, moves the
+    window, asks the game to close, or asks and tells it what happens to the session or the power. Returns the answers and
     the exit code, or None where the game had to be stopped."""
     out, end = [], time.monotonic() + float(seconds)
     with behind(command) as run:
@@ -336,6 +348,8 @@ def driven(seconds, plan, *command):
             while not Path(step.get("until", ".")).exists():
                 assert run.wait(.05) is None and time.monotonic() < end, (step, run.wait(0), out)
             game = next((x for x in windows(run.pid) if x.kind != "#32770"), None)
+            if "place" in step:
+                game.place(*step["place"])
             if "close" in step:
                 game.close()
             for message, a, b in step.get("ask", []):

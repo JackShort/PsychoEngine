@@ -5,6 +5,7 @@
 use super::*;
 use crate::physics::Pose;
 use psychoscript::{Args, HostCtx, HostFunction, Val};
+use std::sync::Arc;
 
 pub(crate) const MAX_VISITS: u32 = u32::MAX / 2;
 const MAX_QUERY_INPUT: usize = usize::MAX / 2;
@@ -18,14 +19,34 @@ pub(super) enum ActorMode {
     Behavior,
 }
 
+/// The actors a script can see, in the order of their names. All calls of a
+/// tick share one list, because they all read the state from before the tick.
+#[derive(Clone, Default)]
+pub(super) struct Visible(Arc<[String]>);
+
+impl Visible {
+    pub fn new(ids: Vec<String>) -> Self {
+        debug_assert!(ids.is_sorted());
+        Self(ids.into())
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.binary_search_by(|v| v.as_str().cmp(id)).is_ok()
+    }
+}
+impl std::ops::Deref for Visible {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
 pub(super) struct WorldScope {
     pub active: bool,
     pub is_world: bool,
     pub scene_graph: bool,
     pub mode: ActorMode,
     pub readable: Set<String>,
-    pub visible: Vec<String>,
-    pub visible_set: Set<String>,
+    pub visible: Visible,
     pub visits: u32,
     pub matched: u32,
     pub read_bytes: usize,
@@ -42,8 +63,7 @@ impl Default for WorldScope {
             scene_graph: false,
             mode: ActorMode::Behavior,
             readable: Set::new(),
-            visible: Vec::new(),
-            visible_set: Set::new(),
+            visible: Visible::default(),
             visits: 0,
             matched: 0,
             read_bytes: 0,
@@ -1351,7 +1371,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(Val::null());
                 };
-                if !s.world.visible_set.contains(&id) {
+                if !s.world.visible.contains(&id) {
                     return Ok(Val::null());
                 }
                 let Some(member) = s.members.get(&id) else {
@@ -1372,7 +1392,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(Val::undefined());
                 };
-                if !s.world.visible_set.contains(&id) {
+                if !s.world.visible.contains(&id) {
                     return Ok(Val::undefined());
                 }
                 charge_read_bytes(s, 512)?;
@@ -1382,7 +1402,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(Val::null());
                 };
-                if !s.world.visible_set.contains(&id) {
+                if !s.world.visible.contains(&id) {
                     return Ok(Val::null());
                 }
                 let key_arg = args.get(2);
@@ -1409,7 +1429,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(Val::null());
                 };
-                if !s.world.visible_set.contains(&id) {
+                if !s.world.visible.contains(&id) {
                     return Ok(Val::null());
                 }
                 let Some(pid) = s
@@ -1417,7 +1437,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     .hierarchy
                     .parents
                     .get(&id)
-                    .filter(|p| s.world.visible_set.contains(*p))
+                    .filter(|p| s.world.visible.contains(*p))
                 else {
                     return Ok(Val::null());
                 };
@@ -1433,7 +1453,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
                     return Ok(cx.array(&[]));
                 };
-                if !s.world.visible_set.contains(&id) {
+                if !s.world.visible.contains(&id) {
                     return Ok(cx.array(&[]));
                 }
                 let Some(kids) = s.stage.hierarchy.children.get(&id) else {
@@ -1441,7 +1461,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 };
                 let out = cx.array_with_capacity(kids.len());
                 for k in kids {
-                    if s.world.visible_set.contains(k)
+                    if s.world.visible.contains(k)
                         && let Some(member) = s.members.get(k)
                     {
                         let h = handle_val(cx, &member.handle)?;
@@ -1461,7 +1481,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let mut seen = std::collections::BTreeSet::new();
                 seen.insert(cur.clone());
                 loop {
-                    if !s.world.visible_set.contains(&cur) {
+                    if !s.world.visible.contains(&cur) {
                         break;
                     }
                     let Some(pid) = s
@@ -1469,7 +1489,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                         .hierarchy
                         .parents
                         .get(&cur)
-                        .filter(|p| s.world.visible_set.contains(*p))
+                        .filter(|p| s.world.visible.contains(*p))
                         .cloned()
                     else {
                         break;
@@ -1517,14 +1537,14 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     tags: Option<&[String]>,
                     out: &mut Vec<&'m str>,
                 ) {
-                    if depth >= max_depth || !s.world.visible_set.contains(id) {
+                    if depth >= max_depth || !s.world.visible.contains(id) {
                         return;
                     }
                     let Some(kids) = s.stage.hierarchy.children.get(id) else {
                         return;
                     };
                     for k in kids {
-                        if !s.world.visible_set.contains(k) {
+                        if !s.world.visible.contains(k) {
                             continue;
                         }
                         let ok = match tags {
@@ -1568,7 +1588,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(needle) = cx.text(args.get(2)).map(|c| c.into_owned()) else {
                     return Ok(Val::null());
                 };
-                if !s.world.visible_set.contains(&root_id) {
+                if !s.world.visible.contains(&root_id) {
                     return Ok(Val::null());
                 }
                 let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
@@ -1583,7 +1603,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     .get(&root_id)
                     .into_iter()
                     .flatten()
-                    .filter(|k| s.world.visible_set.contains(*k))
+                    .filter(|k| s.world.visible.contains(*k))
                     .map(String::as_str)
                     .filter(|k| seen.insert(*k))
                     .collect();
@@ -1612,7 +1632,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     for &k in &level {
                         if let Some(kids) = s.stage.hierarchy.children.get(k) {
                             for c in kids {
-                                if s.world.visible_set.contains(c) && seen.insert(c.as_str()) {
+                                if s.world.visible.contains(c) && seen.insert(c.as_str()) {
                                     next.push(c.as_str());
                                 }
                             }

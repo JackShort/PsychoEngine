@@ -414,23 +414,22 @@ impl Link {
         let body_rot = |part: &LinkPart, (_, r): &BonePose| {
             (quat(*r) * quat(part.node_rotation).conjugate()).normalize()
         };
-        let mut staged = w.clone();
-        let mut changed = false;
+        let mut kinds = vec![];
         for (i, part) in self.parts.iter().enumerate() {
             let (joint_index, parent_index) = {
                 let mut found = None;
                 if let Some(name) = part.joint.as_deref()
-                    && let Some(idx) = staged.joint_index(name)
+                    && let Some(idx) = w.joint_index(name)
                 {
                     let parent = part.parent.or_else(|| {
-                        let b = &staged.config().joints[idx].b;
+                        let b = &w.config().joints[idx].b;
                         self.parts.iter().position(|p| p.body == *b)
                     });
                     if let Some(p) = parent {
                         found = Some((idx, p));
                     }
                 } else {
-                    for (idx, j) in staged.config().joints.iter().enumerate() {
+                    for (idx, j) in w.config().joints.iter().enumerate() {
                         if j.a == part.body
                             && let Some(p) = self.parts.iter().position(|other| other.body == j.b)
                         {
@@ -445,8 +444,7 @@ impl Link {
                 }
             };
             let inertia = part.inertia.map(f64::from).unwrap_or_else(|| {
-                staged
-                    .body(&part.body)
+                w.body(&part.body)
                     .map_or(0.05, |b| {
                         let m = f64::from(b.mass);
                         let principal = b.principal_inertia().into_iter().fold(0f32, f32::max) as f64;
@@ -484,17 +482,13 @@ impl Link {
                 None => (limp, None),
             };
             let authored = part.rest_angle.unwrap_or(0.);
-            let current = &staged.config().joints[joint_index].kind;
+            let current = &w.config().joints[joint_index].kind;
             let next = tuned_joint_kind(current, soft, aim, authored);
             if *current != next {
-                staged.retune(joint_index, next)?;
-                changed = true;
+                kinds.push((joint_index, next));
             }
         }
-        if changed {
-            *w = staged;
-        }
-        Ok(())
+        w.retune_all(kinds)
     }
     /// Whether the bodies are switched on, judged by the root part.
     pub fn live(&self, w: &Physics) -> Result<bool> {
@@ -1006,11 +1000,11 @@ impl Ragdoll {
         if let Some((_, profile)) = target {
             profile.validate()?;
         }
-        let mut staged = w.clone();
+        let mut kinds = vec![];
         for part in &self.parts {
             let (Some(parent), Some(joint)) = (part.parent, part.joint) else { continue };
             let name = self.joints[joint].id.as_deref().unwrap_or_default();
-            let index = staged.joint_index(name).ok_or_else(|| format!("Unknown joint {name}"))?;
+            let index = w.joint_index(name).ok_or_else(|| format!("Unknown joint {name}"))?;
             let inertia = f64::from(part.inertia);
             let limp = Spring {
                 damping: (f64::from(self.damping) * inertia) as f32,
@@ -1040,11 +1034,10 @@ impl Ragdoll {
                 JointKind::Hinge { spring: Some(s), .. } => s.rest,
                 _ => 0.,
             };
-            let kind = tuned_joint_kind(&staged.config().joints[index].kind, soft, aim, authored);
-            staged.retune(index, kind)?;
+            let kind = tuned_joint_kind(&w.config().joints[index].kind, soft, aim, authored);
+            kinds.push((index, kind));
         }
-        *w = staged;
-        Ok(())
+        w.retune_all(kinds)
     }
 }
 

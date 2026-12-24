@@ -11,20 +11,27 @@ pub struct Display {
     controller: WindowMode,
     store: Option<Store>,
     settled: &'static str,
+    /// The mode the author asked for, until it is reached. It is not the player's choice, so it is not kept.
+    authored: Option<String>,
     error: Option<String>,
 }
 
-fn initial<'a>(flag: Option<&'a str>, saved: Option<&'a str>, supported: &[&str]) -> &'a str {
-    flag.or(saved.filter(|mode| supported.contains(mode))).unwrap_or("windowed")
+/// The command line comes first, then the player's choice, then the author's.
+fn initial<'a>(flag: Option<&'a str>, saved: Option<&'a str>, authored: Option<&'a str>, supported: &[&str]) -> &'a str {
+    let can = |mode: &&str| supported.contains(mode);
+    // Where only one kind of full screen exists, the author's wish means that one.
+    let authored = authored.map(|mode| if can(&mode) { mode } else { "borderless" }).filter(can);
+    flag.or(saved.filter(can)).or(authored).unwrap_or("windowed")
 }
 
 impl Display {
-    pub fn new(window: Arc<Window>, store: &Store, flag: Option<&str>, remember: bool) -> Self {
+    pub fn new(window: Arc<Window>, store: &Store, flag: Option<&str>, authored: Option<&str>, remember: bool) -> Self {
         let controller = WindowMode::new(window);
         let saved = if remember { store.get(KEY) } else { None };
-        let wanted = initial(flag, saved.as_deref(), controller.modes());
+        let wanted = initial(flag, saved.as_deref(), authored.filter(|_| remember), controller.modes());
         let mut this = Self {
             settled: controller.mode(),
+            authored: (flag.is_none() && saved.is_none()).then(|| wanted.to_string()),
             controller,
             store: remember.then(|| store.clone()),
             error: None,
@@ -44,7 +51,9 @@ impl Display {
         let current = self.controller.mode();
         if self.controller.pending().is_none() && current != self.settled {
             self.settled = current;
-            if self.controller.error().is_none()
+            let chosen = self.authored.take().is_none_or(|mode| mode != current);
+            if chosen
+                && self.controller.error().is_none()
                 && self.error.is_none()
                 && let Some(store) = &self.store
                 && store.set(KEY, current).is_err()
@@ -124,11 +133,15 @@ mod tests {
     #[test]
     fn unsupported_saved_mode_is_ignored_and_windowed_can_recover_launch() {
         let modes = ["windowed", "borderless"];
-        assert_eq!(initial(None, None, &modes), "windowed");
-        assert_eq!(initial(None, Some("fullscreen"), &modes), "windowed");
-        assert_eq!(initial(None, Some("borderless"), &modes), "borderless");
-        assert_eq!(initial(Some("windowed"), Some("borderless"), &modes), "windowed");
-        assert_eq!(initial(None, Some("unknown"), &modes), "windowed");
+        assert_eq!(initial(None, None, None, &modes), "windowed");
+        assert_eq!(initial(None, Some("fullscreen"), None, &modes), "windowed");
+        assert_eq!(initial(None, Some("borderless"), Some("fullscreen"), &modes), "borderless");
+        assert_eq!(initial(Some("windowed"), Some("borderless"), Some("fullscreen"), &modes), "windowed");
+        assert_eq!(initial(None, Some("unknown"), None, &modes), "windowed");
+        // The author's wish, and what the player chose since.
+        assert_eq!(initial(None, None, Some("fullscreen"), &modes), "borderless");
+        assert_eq!(initial(None, None, Some("fullscreen"), &["windowed", "borderless", "fullscreen"]), "fullscreen");
+        assert_eq!(initial(None, Some("windowed"), Some("fullscreen"), &modes), "windowed");
     }
 
     #[test]

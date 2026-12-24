@@ -704,7 +704,7 @@ function actions(){
     cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   // The next poll would notice too. Release a pulled controller's input now.
-  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads?.drop(e.gamepad?.index)})
+  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});if(pads?.drop(e.gamepad?.index)&&phase==='playing')change('paused')})
   addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
   watchViewport(()=>{resetPresentation();view=size()})
   document.addEventListener('fullscreenchange',()=>{

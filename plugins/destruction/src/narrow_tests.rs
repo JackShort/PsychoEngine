@@ -1,5 +1,7 @@
 //! Assemblies of up to 32 parts and 96 bonds keep their saved bytes, component JSON and script answers.
-//! `golden/narrow.json` was recorded at 24176c00, before part sets could grow.
+//! `golden/old_saves.json` was recorded at 24176c00, before part sets could grow. `golden/narrow.json` agreed with
+//! that state until the contact solver changed. That moves the debris, so the file was recorded again then. To do so
+//! after another such change, name a file in `DESTRUCTION_GOLDEN`.
 
 use crate::rig::{REVISION, Rig, STONE, Wall, set};
 use crate::schema::{
@@ -11,6 +13,7 @@ use serde_json::{Map, Value, json};
 use world::plugin::PluginState;
 
 const GOLDEN: &str = include_str!("golden/narrow.json");
+const OLD_SAVES: &str = include_str!("golden/old_saves.json");
 
 /// Hex bytes with runs of zeros as `(count)`.
 fn pack(bytes: &[u8]) -> String {
@@ -294,9 +297,9 @@ fn small_assemblies_keep_their_bytes() {
 
 #[test]
 fn an_old_save_still_loads() {
-    let golden: Value = serde_json::from_str(GOLDEN).unwrap();
+    let saves: Value = serde_json::from_str(OLD_SAVES).unwrap();
     for (name, _) in walls() {
-        let saved = unpack(golden[name]["saved"].as_str().unwrap());
+        let saved = unpack(saves[name].as_str().unwrap());
         assert_eq!(&saved[..8], b"PEDE\x01\0\0\0");
         let mut state = DestructionState::default();
         state.restore(&saved).unwrap();

@@ -29,6 +29,9 @@ interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<strin
     display?: Readonly<{ xr?: XrDisplayState, [field: string]: unknown }>,
     /** Whether command("quit") can end the game, and whether the player asked to close it. */
     quit?: Readonly<{ supported: boolean, requested: boolean }>,
+    /** In the menu after an error: the tick it stopped at. command("load",{slot:"recovery"}) goes on from there.
+     *  With `continues` so does command("load"), because the last save is of the same run or there is none. */
+    recovery?: Readonly<{ tick: number, continues: boolean }> | null,
     [field: string]: unknown }>
   state: State
   viewport: Viewport

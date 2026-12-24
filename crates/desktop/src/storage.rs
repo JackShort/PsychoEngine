@@ -100,6 +100,28 @@ fn parse(raw: Option<String>) -> Option<Value> {
         .and_then(|r| serde_json::from_str(&r).ok())
 }
 
+/// What an error left behind.
+pub struct Recovery {
+    pub item: Value,
+    /// It goes on from the last save, or there is none. Then Continue means this one.
+    pub continues: bool,
+}
+impl Recovery {
+    pub fn tick(&self) -> u64 {
+        self.item["tick"].as_u64().unwrap_or(0)
+    }
+}
+/// Whether one recording is the other one played further.
+fn follows(earlier: &Value, later: &Value) -> bool {
+    let parts = |item: &Value| parse(item["record"].as_str().map(String::from));
+    let (Some(a), Some(b)) = (parts(earlier), parts(later)) else { return false };
+    let (Some(first), Some(all), Some(at)) = (a["inputs"].as_array(), b["inputs"].as_array(), a["ticks"].as_u64()) else { return false };
+    ["epochs", "version", "simulation", "seed", "seat"].iter().all(|k| a[k] == b[k])
+        && b["ticks"].as_u64() > Some(at)
+        && all.starts_with(first)
+        && all[first.len()..].iter().all(|input| input["tick"].as_u64() >= Some(at))
+}
+
 pub struct Saves {
     game: String,
     build: String,
@@ -226,6 +248,24 @@ impl Saves {
             }
         })
     }
+    fn seen_key(&self) -> String {
+        format!("{}recovery-seen", self.prefix)
+    }
+    /// What an error left behind, unless a game was played and closed in order since.
+    pub fn recovery(&self) -> Option<Recovery> {
+        let item = self.open("recovery")?;
+        if self.store.get(&self.seen_key()).is_some_and(|seen| seen == item["generation"].to_string()) {
+            return None;
+        }
+        let continues = self.open("local").is_none_or(|local| follows(&local, &item));
+        Some(Recovery { item, continues })
+    }
+    /// Offer it no longer. It stays in its slot.
+    pub fn recovery_seen(&self) {
+        if let Some(item) = self.open("recovery") {
+            let _ = self.store.set(&self.seen_key(), &item["generation"].to_string());
+        }
+    }
     pub fn recording(&self, name: &str) -> Result<String, String> {
         self.open(name)
             .and_then(|item| item["record"].as_str().map(String::from))
@@ -280,6 +320,29 @@ mod tests {
         assert!(Saves::new("game", "build", "other", store).open("local").is_none());
         assert!(saves.import_recording(&record(7)).is_ok());
         assert!(saves.import_recording("{}").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_recovery_continues_the_run_of_the_last_save() {
+        let dir = scratch("recovery");
+        let mut saves = Saves::new("game", "build", "sim", Store::new(&dir));
+        let mut keep = |slot: &str, seed: u32, ticks: u64, inputs: &[u64]| {
+            let inputs: Vec<_> = inputs.iter().map(|tick| json!({"tick":tick,"id":format!("action-{tick}")})).collect();
+            let record = json!({"version":1,"simulation":"sim","seed":seed,"seat":0,"inputs":inputs,"ticks":ticks,"digest":ticks.to_string(),"integrity":"x"});
+            saves.commit(slot, &json!({"tick":ticks,"record":record.to_string()})).unwrap();
+            saves.recovery().map(|r| (r.tick(), r.continues))
+        };
+        assert_eq!(keep("last", 1, 50, &[]), None);
+        assert_eq!(keep("recovery", 1, 90, &[3, 40]), Some((90, true)), "nothing else is there");
+        assert_eq!(keep("local", 1, 30, &[3]), Some((90, true)));
+        assert_eq!(keep("local", 1, 30, &[3, 20]), Some((90, false)), "it went another way before the save");
+        assert_eq!(keep("local", 1, 95, &[3, 40]), Some((90, false)), "saved after it");
+        assert_eq!(keep("local", 2, 30, &[3]), Some((90, false)), "another run");
+        saves.recovery_seen();
+        assert!(saves.recovery().is_none() && saves.open("recovery").is_some());
+        // The next error leaves a new one.
+        saves.commit("recovery", &json!({"tick":4,"record":record(4)})).unwrap();
+        assert_eq!(saves.recovery().unwrap().tick(), 4);
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

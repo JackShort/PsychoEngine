@@ -158,10 +158,11 @@ export class PadHub {
   }
   get connected(){return this.rules.connected}
   reset(){this.rules.resetPads()}
+  // Returns whether somebody played with it.
   drop(index){
-    if(!this.pads.delete(index))return
-    this.rules.dropPad(index)
-    this.queue.report()
+    const known=this.pads.delete(index),used=Number.isInteger(index)&&!!this.rules.dropPad(index)
+    if(known)this.queue.report()
+    return used
   }
   // Analog levels stay in the rules for the next sample.
   read(list,menu,route){

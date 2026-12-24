@@ -9,6 +9,8 @@ mod scene_tests;
 mod qualification;
 #[path="instrumentation_tests.rs"]
 mod instrumentation_tests;
+#[path="measure_tests.rs"]
+pub(super) mod measure_tests;
 use serde_json::json;
 
 fn build(root:&str,behavior:&str,batch:bool)->Project{
@@ -124,6 +126,44 @@ fn run(p:&Project)->Run{
     let profile=batch.profiles().snapshot();
     let m=profile["rows"].as_array().unwrap().iter().find(|r|r["module"]=="motion").unwrap();
     assert_eq!(m["invocations"],20);assert_eq!(m["rows"],40);
+}
+#[test]fn every_call_reads_the_actors_from_before_the_tick(){
+    // "probe" sees what each call gets. A call that changes its answers must not change the next one's.
+    let root=r#"return {step(f){
+        const ids=Object.keys(f.actors),rows=f.query().rows
+        f.state.log=[...(f.state.log||[]),ids.join()+"|"+rows.map(r=>r.id).join()]
+        delete f.actors.a; f.actors.zz={}; ids.length=0
+        rows.reverse(); rows[0].id="changed"; rows[0].ref.id="changed"; rows.length=1
+        if(f.tick===2)f.state.h=f.spawn("copy")
+        if(f.tick===4)f.destroy(f.state.h)
+        return {}
+    }}"#;
+    let probe=r#"
+    function look(c){
+        const rows=c.query().rows
+        c.state.seen=rows.map(r=>r.id).join()+(c.valid("c")?"+":"-")
+        rows.reverse(); rows[0].id="changed"; rows[0].ref.id="changed"; rows.length=0
+    }
+    return {onTick:look,onBatch(x,rows){rows.forEach(look)}}"#;
+    for batch in [false,true]{
+        let mut p=build(root,probe,batch);
+        let spec=p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().behaviors.get_mut("motion").unwrap();
+        spec.state=serde_json::from_value(json!({"type":"object","properties":{"seen":{"type":"string","default":""}}})).unwrap();
+        let mut r=run(&p);
+        for tick in 1..=6{
+            r.step().unwrap();
+            // Nothing of the tick's list is left once the tick is over.
+            assert!(sdk::scene::with_current(|_|Ok(())).is_err());
+            // Born in tick 2 and ended in tick 4, each seen from the next tick on.
+            let there=matches!(tick,3|4);
+            let (ids,mark)=if there{("a,b,c","+")}else{("a,b","-")};
+            let play=r.state.play.as_ref().unwrap();
+            assert_eq!(play.state["log"][tick-1],format!("{ids}|{ids}"),"world, tick {tick}");
+            for id in ["a","b"]{
+                assert_eq!(play.sdk.as_ref().unwrap().members[id].bindings["move"].state["seen"],format!("{ids}{mark}"),"{id}, tick {tick}");
+            }
+        }
+    }
 }
 #[test]fn stale_references_do_not_resurrect(){
     let p=build(r#"

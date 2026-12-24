@@ -174,9 +174,10 @@ impl InputRules {
     pub fn raise(&mut self, name: &str, value: f64) {
         self.input.levels().raise(name, value);
     }
+    /// Whether somebody played with the controller that has gone.
     #[wasm_bindgen(js_name = dropPad)]
-    pub fn drop_pad(&mut self, index: usize) {
-        self.input.hub.drop_pad(index, &mut self.input.queue);
+    pub fn drop_pad(&mut self, index: usize) -> bool {
+        self.input.hub.drop_pad(index, &mut self.input.queue)
     }
     #[wasm_bindgen(js_name = resetPads)]
     pub fn reset_pads(&mut self) {

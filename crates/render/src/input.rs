@@ -169,6 +169,10 @@ impl PlayerInput {
         }
     }
     pub fn look(&mut self, dx: f64, dy: f64, motion: Motion, locked: bool) {
+        // A free pointer moves when somebody knocks against the table.
+        if motion != Motion::Pointer {
+            self.hub.set_aside();
+        }
         if motion == Motion::Captured && self.controls.look_delta {
             self.look_delta.add(dx, dy, &self.controls);
         } else {
@@ -294,6 +298,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dropped_controller_was_in_use_or_not() {
+        let mut r = rig(Order::Index, Value::Null);
+        let drop = |r: &mut Rig, index| r.input.hub.drop_pad(index, &mut r.input.queue);
+        r.poll(&[idle(0), idle(1)]);
+        assert!(!drop(&mut r, 0), "it only lay there");
+        r.poll(&[idle(0), idle(1)]);
+        r.poll(&[held(0), idle(1)]);
+        r.poll(&[idle(0), idle(1)]);
+        assert!(!drop(&mut r, 1), "the other one is in use");
+        // Also when another window has the focus, where no controller is read.
+        r.input.poll(&[], false);
+        assert!(drop(&mut r, 0) && !drop(&mut r, 0));
+        // Its owner went on with the keyboard, or with the stick again.
+        r.poll(&[idle(0)]);
+        r.poll(&[held(0)]);
+        r.input.key("KeyC", true);
+        r.poll(&[held(0)]);
+        assert!(!drop(&mut r, 0));
+        r.poll(&[idle(0)]);
+        r.poll(&[pad(0, false, 1.)]);
+        r.input.look(3., 0., Motion::Pointer, false);
+        assert!(drop(&mut r, 0));
+        // With a seat of its own a controller always belongs to somebody.
+        let mut r = rig(Order::Index, json!(["", "P2"]));
+        r.poll(&[idle(0), idle(1)]);
+        r.poll(&[idle(0), held(1)]);
+        r.input.key("KeyC", true);
+        assert!(!drop(&mut r, 0));
+        // The poll can miss it before the browser says so.
+        r.poll(&[]);
+        assert!(drop(&mut r, 1) && !drop(&mut r, 1));
+        // It returns to its seat without a press.
+        r.poll(&[idle(1)]);
+        assert!(drop(&mut r, 1));
+    }
     #[test]
     fn every_controller_drives_a_single_seat() {
         for order in [Order::Arrival, Order::Index] {
