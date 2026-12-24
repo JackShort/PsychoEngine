@@ -354,10 +354,13 @@ impl Pipelines {
     /// `lamps` adds the light of the scene's lamps. That set takes longer to
     /// compile, and a scene without lamps does without it.
     pub(crate) fn new(d: &Device, formats: &'static [TextureFormat], lamps: bool) -> Self {
-        crate::pipeline_batch::together(d, || Self::make(d, formats, lamps))
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::pipeline_batch::together(d, || Self::make(d, formats, lamps));
+        #[cfg(target_arch = "wasm32")]
+        Self::make(d, formats, lamps)
     }
     fn make(d: &Device, formats: &'static [TextureFormat], lamps: bool) -> Self {
-        let module = crate::pipeline_batch::module(d, "far field", crate::gpu::shader_source::far_field(lamps));
+        let module = crate::gpu::module(d, "far field", crate::gpu::shader_source::far_field(lamps));
         let targets = formats
             .iter()
             .enumerate()
@@ -386,7 +389,7 @@ impl Pipelines {
                 attributes: &INSTANCE_ROW,
             }),
         ];
-        let models = crate::pipeline_batch::module(d, "far models", crate::gpu::shader_source::far_stands(lamps));
+        let models = crate::gpu::module(d, "far models", crate::gpu::shader_source::far_stands(lamps));
         let stand = [Some(stands::ROW)];
         let own = layout(d);
         let [cells, look] = stands::layouts(d);
@@ -404,7 +407,7 @@ impl Pipelines {
             let model = vs.starts_with("stand");
             let module = if model { &models } else { &module };
             let (layout, buffers, targets) = (layouts[usize::from(model)].clone(), buffers.to_vec(), targets.clone());
-            crate::pipeline_batch::render(d, module, vs.into(), move |d, module| d.create_render_pipeline(&w::RenderPipelineDescriptor {
+            crate::gpu::render(d, module, vs.into(), move |d, module| d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&layout),
                 vertex: w::VertexState {
