@@ -999,6 +999,9 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     // two surfaces, and one would carry copies of the other along.
     let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
     var vm_best_uv=center_uv;
+    // The nearest texel of a viewmodel, whichever layer the centre shows.
+    var held_d=select(1e9,abs(exact_w),cur_vm);
+    var held_uv=(vec2f(cur_px)+.5)*px;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
     // At native scale the stats are filtered around the output pixel. Whole texels
@@ -1044,6 +1047,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             let same_layer=s_vm==cur_vm;
             if s_vm{has_vm=true;}
             if !same_layer{vm_has_both=true;}
+            if s_vm&&-sw<held_d{held_d=-sw;held_uv=(vec2f(tap_px)+.5)*px;}
             let tap_uv=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
             let tap_mv=select(tap_uv,(vec2f(tap_px)+.5)*px,upscaling);
             if same_layer{
@@ -1092,7 +1096,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
     if upscaling{hit_lo=lo_y;hit_hi=hi_y;}
     let out_w=select(center_d,exact_w,has_vm);
-    if has_vm{best_uv=vm_best_uv;}
+    if has_vm{best_uv=select(vm_best_uv,held_uv,vm_has_both);}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
     if any(best_uv!=uv){
@@ -1180,6 +1184,12 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             stale=true;
             support=false;
             hard_disocc=true;
+        }
+        // Along the outline of what is held, the jitter shows it in one frame and
+        // the world in the next, which uncovers nothing. The history moves with
+        // the outline there, and the clamp judges it by the colours of both.
+        if vm_has_both{
+            stale=false;edge=true;support=true;hard_disocc=false;
         }
     }
     let jittered=any(f.lens.yz!=vec2f(0.));
@@ -1434,6 +1444,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         }
         next=select(select(next,kept,kept>=LEARNING),FRESH,relit);
     }
+    // The outline of what is held is no detail of the world behind it.
+    if vm_has_both&&next<FRESH{next=LEFT;}
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
     return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),with_state(out_w,next));
 }
