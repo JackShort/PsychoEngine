@@ -261,17 +261,35 @@ impl Geometry{
     Ok(Self{mesh:Mesh{verts,indices,..Default::default()},clusters,visuals})
  }
 }
+/// The world pose an entity is authored with. The way up to the root is a list
+/// rather than calls, since a scene sets no limit to it.
 pub fn entity_matrix(project:&Project,e:&world::Entity)->Mat4{
-    let t=&e.components.transform;
-    let mut pos=Vec3::from_array(t.translation);
-    if e.parent.is_none(){pos.y+=project.game.terrain().height(pos.x,pos.z)}
-    let m=Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale),Quat::from_array(t.rotation).normalize(),pos);
-    if let Some(parent)=e.parent.as_ref().and_then(|id|project.by_id(id)){entity_matrix(project,parent)*m}else{m}
+    let local=|e:&world::Entity|{
+        let t=&e.components.transform;
+        let mut pos=Vec3::from_array(t.translation);
+        if e.parent.is_none(){pos.y+=project.game.terrain().height(pos.x,pos.z)}
+        Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale),Quat::from_array(t.rotation).normalize(),pos)
+    };
+    // No way up is longer than the scene, unless it is a loop.
+    let parent=|e:&&world::Entity|e.parent.as_ref().and_then(|id|project.by_id(id));
+    let chain:Vec<_>=std::iter::successors(Some(e),parent).take(project.scene.entities.len()+1).map(local).collect();
+    chain.into_iter().rev().reduce(|a,b|a*b).unwrap()
 }
 
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn a_long_chain_of_parents_needs_no_more_stack_than_a_short_one(){
+    let n=4096;
+    let mut p=world::fixtures::example();
+    p.scene.entities=(0..n).map(|i|serde_json::from_value(serde_json::json!({"id":format!("n{i}"),"name":"Link",
+        "components":{"Transform":{"translation":[0.25,0.5,0]}}})).unwrap()).collect();
+    for i in 1..n{p.scene.entities[i].parent=Some(format!("n{}",i-1))}
+    let ground=p.game.terrain().height(0.25,0.);
+    // The main thread of a program on Windows has this much.
+    let end=std::thread::Builder::new().stack_size(1<<20).spawn(move||entity_matrix(&p,&p.scene.entities[n-1])).unwrap().join().unwrap();
+    assert!(end.w_axis.abs_diff_eq(vec4(n as f32*0.25,n as f32*0.5+ground,0.,1.),0.01),"{end}");
+ }
  #[test]fn area_sources_pack_into_unused_point_fields(){
     let light:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100,"scattering":0.5,
         "source":{"kind":"rect","width":2,"height":0.5}})).unwrap();

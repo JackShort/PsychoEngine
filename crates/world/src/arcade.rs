@@ -248,11 +248,13 @@ impl SceneHierarchy{
         }
         let mut order=Vec::with_capacity(actor_ids.len());
         let mut visited=std::collections::BTreeSet::new();
+        // Children wait in a list, since a scene sets no limit to the depth.
         fn visit(id:&str,children:&BTreeMap<String,Vec<String>>,visited:&mut std::collections::BTreeSet<String>,order:&mut Vec<String>){
-            if !visited.insert(id.to_string()){return}
-            order.push(id.to_string());
-            if let Some(kids)=children.get(id){
-                for kid in kids{visit(kid,children,visited,order);}
+            let mut next=vec![id];
+            while let Some(id)=next.pop(){
+                if !visited.insert(id.to_string()){continue}
+                order.push(id.to_string());
+                if let Some(kids)=children.get(id){next.extend(kids.iter().rev().map(String::as_str))}
             }
         }
         for e in entities{
@@ -380,7 +382,7 @@ impl EmitterSpec{
         let simulated=|e:&Entity|e.components.emitter.as_ref().is_some_and(|em|em.simulation.is_some());
         if !entities.iter().any(simulated){return vec![]}
         let by_id: BTreeMap<&str, &Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
-        fn world_mat(terrain: &Terrain, by_id: &BTreeMap<&str, &Entity>, e: &Entity) -> glam::Mat4 {
+        fn local_mat(terrain: &Terrain, e: &Entity) -> glam::Mat4 {
             let t = &e.components.transform;
             let mut pos = Vec3::from_array(t.translation);
             if e.parent.is_none() {
@@ -388,12 +390,16 @@ impl EmitterSpec{
             }
             let q = Quat::from_array(t.rotation);
             let q = if q.is_finite() && q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
-            let m = glam::Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale), q, pos);
-            if let Some(parent) = e.parent.as_deref().and_then(|id| by_id.get(id).copied()) {
-                world_mat(terrain, by_id, parent) * m
-            } else {
-                m
-            }
+            glam::Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale), q, pos)
+        }
+        fn world_mat(terrain: &Terrain, by_id: &BTreeMap<&str, &Entity>, e: &Entity) -> glam::Mat4 {
+            // No way up is longer than the scene, unless it is a loop.
+            let parent = |e: &&Entity| e.parent.as_deref().and_then(|id| by_id.get(id).copied());
+            let chain: Vec<_> = std::iter::successors(Some(e), parent)
+                .take(by_id.len() + 1)
+                .map(|e| local_mat(terrain, e))
+                .collect();
+            chain.into_iter().rev().reduce(|a, b| a * b).unwrap()
         }
         entities.iter().filter_map(|e|{
             let emitter=e.components.emitter.as_ref()?;
@@ -2213,6 +2219,23 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn a_long_chain_of_parents_needs_no_more_stack_than_a_short_one(){
+    // Every parent moves its child, and the last entity emits.
+    let n=4096;
+    let mut entities:Vec<Entity>=(0..n).map(|i|serde_json::from_value(json!({"id":format!("n{i}"),"name":"Link",
+        "components":{"Transform":{"translation":[0.25,0.5,0]}}})).unwrap()).collect();
+    for i in 1..n{entities[i].parent=Some(format!("n{}",i-1))}
+    entities[n-1].components.emitter=Some(serde_json::from_value(json!({"kind":"spark","rate":1,"color":"#ffffff",
+        "simulation":{"space":"world"}})).unwrap());
+    let actors=entities.iter().map(|e|e.id.clone()).collect();
+    // The main thread of a program on Windows has this much.
+    std::thread::Builder::new().stack_size(1<<20).spawn(move||{
+        let order=SceneHierarchy::from_entities(true,&entities,&actors).order;
+        assert!(order.iter().eq(entities.iter().map(|e|&e.id)));
+        let specs=EmitterSpec::from_entities(&Terrain::default(),&entities,&actors);
+        assert_eq!(specs[0].static_pos,[n as f32*0.25,n as f32*0.5,0.]);
+    }).unwrap().join().unwrap();
+ }
  #[test]fn what_rests_keeps_its_exact_pose_between_ticks(){
     // Blending these with themselves changes the last bit for some alphas.
     let q=Quat::from_euler(glam::EulerRot::YXZ,0.7,0.31,-1.9).to_array();
