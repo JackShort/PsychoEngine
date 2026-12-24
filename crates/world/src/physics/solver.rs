@@ -20,7 +20,7 @@ mod constraints;
 mod fluid;
 #[path = "groups.rs"]
 mod groups;
-pub(super) use groups::{Groups, Watch};
+pub(super) use groups::{Groups, Resting, Watch};
 
 const MARGIN: f64 = 0.00025;
 /// Change of lift, in multiples of its weight, that wakes a sleeping body.

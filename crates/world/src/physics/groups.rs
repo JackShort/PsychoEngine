@@ -138,6 +138,26 @@ struct Layout {
     ccd: bool,
 }
 
+/// The static bodies and those left out, for casts. The tree over them is there
+/// already, so a cast needs a new one only over the rest.
+pub(in crate::physics) struct Resting {
+    layout: Arc<Layout>,
+    awake: Vec<bool>,
+}
+
+impl Resting {
+    /// Report the ID of every body whose bounds meet `region`, and perhaps some
+    /// near it. Returns the number of bounds that were tested.
+    pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(&str)) -> usize {
+        self.layout.tree.visit(region, &mut |b| {
+            let g = self.layout.group[b as usize];
+            if g == NONE || !self.awake[g as usize] {
+                f(self.layout.ids.get(b as usize));
+            }
+        })
+    }
+}
+
 /// Which bodies the next tick visits.
 #[derive(Clone, Debug)]
 pub(in crate::physics) struct Groups {
@@ -371,6 +391,21 @@ impl Groups {
     /// Whether a body left out may ask for swept tests.
     pub(super) fn ccd(&self) -> bool {
         self.layout.ccd
+    }
+    /// The static bodies and those left out.
+    pub(in crate::physics) fn rest(&self) -> Resting {
+        Resting { layout: self.layout.clone(), awake: self.awake.clone() }
+    }
+    /// The entries of all that `rest` lacks, and perhaps some static bodies.
+    pub(in crate::physics) fn movers<'w>(&self, world: &'w BTreeMap<String, Entry>) -> Vec<(&'w String, &'w Entry)> {
+        let mut movers = self.entries(world);
+        let woken = self.woken.iter().flat_map(|&g| self.layout.bodies.of(g as usize));
+        movers.extend(woken.filter_map(|&b| world.get_key_value(self.layout.ids.get(b as usize))));
+        movers
+    }
+    /// Whether most bodies are left out.
+    pub(in crate::physics) fn few(&self) -> bool {
+        self.bodies.len() * 4 < self.within.len()
     }
     /// Let the group of a body take part, because something acts on the body.
     /// False when it has none, so that the change may concern any group.

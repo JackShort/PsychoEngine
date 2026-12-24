@@ -424,6 +424,17 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | One ball and 1,024 sleeping boxes | 1.38 → 0.011 | 1.78 → 0.007 |
   | One ball and 4,096 sleeping boxes | 7.90 → 0.006 | 6.82 → 0.007 |
   | 32 balls among 4,096 boxes | 7.44 → 0.25 | 6.65 → 0.26 |
+
+  Walking characters and the wheels of vehicles look for the ground with casts. These use the tree over the bodies left out too, and build one of their own only over the others. The next table was measured like the last one. The characters walk in lanes, so none of them touches a box.
+
+  | Scene | 1 thread | 16 threads |
+  | --- | --- | --- |
+  | 1 character on 4,096 static tiles | 1.17 → 0.02 | 1.15 → 0.02 |
+  | 32 characters on 4,096 static tiles | 1.84 → 0.42 | 0.47 → 0.32 |
+  | 200 characters on 4,096 static tiles | 3.80 → 2.72 | 1.73 → 1.65 |
+  | 1 character between 4,096 sleeping boxes | 0.93 → 0.01 | 0.95 → 0.01 |
+  | 32 characters between 4,096 sleeping boxes | 2.98 → 0.15 | 1.46 → 0.17 |
+  | 200 characters between 4,096 sleeping boxes | 5.17 → 1.16 | 2.53 → 1.02 |
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 

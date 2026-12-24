@@ -111,11 +111,10 @@ impl Numbered {
     pub(in crate::physics) fn items(&self) -> impl Iterator<Item = (u32, Bounds)> + '_ {
         self.items.iter().map(|i| (i.data, i.bounds))
     }
-    /// Report the number of everything that meets a region.
-    pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(u32)) {
-        if let Some(root) = &self.root {
-            root.visit(&self.items, region, &mut |&k| f(k));
-        }
+    /// Report the number of everything that meets a region. Returns how many
+    /// bounds were tested.
+    pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(u32)) -> usize {
+        self.root.as_ref().map_or(0, |root| root.visit(&self.items, region, &mut |&k| f(k)))
     }
 }
 
@@ -278,9 +277,15 @@ pub(crate) struct FrameQueries {
     stats: std::cell::Cell<ScanStats>,
 }
 pub(crate) struct FrameTree {
-    fixed: std::sync::Arc<Fixed>,
+    still: Still,
     items: Vec<Item<String>>,
     root: Option<Node>,
+}
+/// What needs no new tree in every frame.
+enum Still {
+    Fixed(std::sync::Arc<Fixed>),
+    /// The static bodies and the groups that rest.
+    Resting(super::solver::Resting),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,41 +299,47 @@ pub(crate) struct ScanStats {
 impl FrameTree {
     pub(crate) fn build(p: &Physics) -> Self {
         let plane = p.config().plane;
-        let mut items =
-            p.0.bodies
-                .iter()
-                .filter(|(_, e)| e.pose.enabled && e.body.kind != BodyKind::Static)
-                .map(|(id, e)| {
-                    let mut bounds = Collider::from_entry(e).bounds_in(plane);
-                    if e.body.kind == BodyKind::Kinematic {
-                        // A controller probes its old support and its destination
-                        // pose after platform carry. Both must reach the exact scan.
-                        bounds = bounds.union(ScanTime::Target.collider(e).bounds_in(plane));
-                    }
-                    Item {
-                        bounds,
-                        data: id.clone(),
-                    }
-                })
-                .collect::<Vec<_>>();
-        Self {
-            fixed: p.0.fixed.get(p),
-            root: root(&mut items),
-            items,
-        }
+        let item = |(id, e): (&String, &Entry)| {
+            if !e.pose.enabled || e.body.kind == BodyKind::Static {
+                return None;
+            }
+            let mut bounds = Collider::from_entry(e).bounds_in(plane);
+            if e.body.kind == BodyKind::Kinematic {
+                // A controller probes its old support and its destination
+                // pose after platform carry. Both must reach the exact scan.
+                bounds = bounds.union(ScanTime::Target.collider(e).bounds_in(plane));
+            }
+            Some(Item { bounds, data: id.clone() })
+        };
+        let (still, mut items) = match p.0.groups() {
+            Some(groups) => {
+                (Still::Resting(groups.rest()), groups.movers(&p.0.bodies).into_iter().filter_map(item).collect::<Vec<_>>())
+            }
+            None => (Still::Fixed(p.0.fixed.get(p)), p.0.bodies.iter().filter_map(item).collect()),
+        };
+        Self { still, root: root(&mut items), items }
     }
     /// Return the number of bounds that were tested.
     pub(super) fn visit(&self, p: &Physics, bounds: Bounds, f: &mut impl FnMut(&str, &Entry)) -> usize {
-        [(&self.fixed.items, &self.fixed.root), (&self.items, &self.root)]
-            .into_iter()
-            .filter_map(|(items, root)| Some(root.as_ref()?.visit(items, bounds, &mut |id| f(id, &p.0.bodies[id]))))
-            .sum()
+        let mut near = |id: &str| f(id, &p.0.bodies[id]);
+        let visit = |items: &[_], root: &Option<Node>, near: &mut dyn FnMut(&str)| {
+            root.as_ref().map_or(0, |root| root.visit(items, bounds, &mut |id: &String| near(id)))
+        };
+        let still = match &self.still {
+            Still::Fixed(fixed) => visit(&fixed.items, &fixed.root, &mut near),
+            Still::Resting(rest) => rest.visit(bounds, &mut near),
+        };
+        still + visit(&self.items, &self.root, &mut near)
     }
 }
 impl FrameQueries {
     /// Small scenes and individual queries avoid the index construction cost.
     const MIN_BODIES: usize = 32;
     const MIN_QUERIES: usize = 6;
+    /// Whether the tree costs less than going through all bodies once.
+    pub(in crate::physics) fn cheap(p: &Physics) -> bool {
+        p.0.groups().is_some_and(super::solver::Groups::few)
+    }
     pub(crate) fn expect(&self, queries: usize) {
         if queries >= Self::MIN_QUERIES {
             self.many.set(true);
@@ -354,7 +365,7 @@ impl FrameQueries {
         stats.scans += 1;
         stats.full_scan += p.len() as u64;
         if p.len() >= Self::MIN_BODIES
-            && (self.many.get() || stats.scans >= Self::MIN_QUERIES as u64)
+            && (self.many.get() || stats.scans >= Self::MIN_QUERIES as u64 || Self::cheap(p))
         {
             let tree = self.tree.get_or_init(|| FrameTree::build(p));
             stats.builds = 1;

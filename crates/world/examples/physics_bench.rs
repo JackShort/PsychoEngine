@@ -18,7 +18,7 @@ use world::{BodyKind, Terrain};
 
 #[path = "support/physics_scenes.rs"]
 mod scenes;
-use scenes::scene;
+use scenes::{drive, scene};
 
 struct Outcome {
     /// Milliseconds of every tick.
@@ -40,6 +40,7 @@ fn once(name: &str, n: usize, ticks: usize) -> Result<Outcome, String> {
     for tick in 0..ticks {
         asleep.push(w.poses().zip(&movable).all(|((_, p), m)| p.sleeping || !m));
         let start = Instant::now();
+        drive(name, n, tick, &mut w);
         w.step(&terrain, 0.).map_err(|e| format!("FAILED at tick {tick}: {e}"))?;
         times.push(start.elapsed().as_secs_f64() * 1000.);
         peak_pairs = peak_pairs.max(w.events().len());

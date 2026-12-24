@@ -333,3 +333,72 @@ fn groups_hold_together_by_joints_frames_and_touch() {
     run(&mut w, 60, "touch");
     assert!(w.pose("sack").unwrap().translation[1] > 1.5);
 }
+
+/// Casts look for resting bodies in the tree of what is left out, and for the
+/// others in one of their own. Together they find what a look at all bodies
+/// finds, also when an action has just woken a group.
+#[test]
+fn casts_find_what_rests_and_what_moves() {
+    let _turn = thread_turn();
+    let mut w = yard();
+    put(&mut w, "guard", Body { kind: BodyKind::Kinematic, ..body(capsule(0.2, 0.4)) }, [-4., 0.61, 2.]);
+    run(&mut w, 200, "touch");
+    let t = Terrain::default();
+    let check = |w: &Physics, what: &str| {
+        assert!(w.0.groups().is_some(), "{what}");
+        let cache = FrameQueries::default();
+        cache.expect(64);
+        let mut found = std::collections::BTreeSet::new();
+        for k in 0..42 * 21 {
+            let at = [(k % 42) as f32 * 0.5 - 10., 0., (k / 42) as f32 * 0.5 - 5.];
+            let filter = QueryFilter { sensors: k % 2 == 0, terrain: false, ..Default::default() };
+            let down = PhysicsQuery::Ray { origin: [at[0], 6., at[2]], direction: [0., -1., 0.], distance: 7., filter: filter.clone() };
+            let around = PhysicsQuery::Overlap { shape: sphere(0.6), translation: [at[0], 0.8, at[2]], rotation: IDENTITY, filter };
+            for q in [down, around] {
+                let hits = w.query(&t, &q).unwrap();
+                assert_eq!(cache.cast(w, &t, &q).unwrap(), hits, "{what}, {q:?}");
+                found.extend(hits.into_iter().map(|h| h.id));
+            }
+        }
+        // A walk also asks where bodies will be at the end of the tick.
+        for angle in 0..16 {
+            let (z, x) = (f32::from(angle as u8) * 0.4).sin_cos();
+            let request = CharacterMove { displacement: [x * 0.6, 0., z * 0.6], ..Default::default() };
+            let walk = w.move_with_cache(&t, "guard", &request, Some(&cache)).unwrap();
+            assert_eq!(walk, w.move_and_slide(&t, "guard", &request).unwrap(), "{what}");
+        }
+        assert_eq!(found.len(), w.len(), "{what}: {found:?}");
+    };
+    check(&w, "at rest");
+    assert!(left_out(&w, "bell") && left_out(&w, "pallet") && left_out(&w, "guard"));
+    w.apply("clapper", BodyAction::Impulse([0.3, 0., 0.])).unwrap();
+    w.apply("pallet", BodyAction::Teleport { translation: [10., 1.4, 2.], rotation: IDENTITY }).unwrap();
+    w.apply("lift", BodyAction::KinematicTarget { translation: [-3.3, 0.5, 1.6], rotation: IDENTITY }).unwrap();
+    assert!(!left_out(&w, "bell") && !left_out(&w, "pallet") && left_out(&w, "caller"));
+    check(&w, "just woken");
+    run(&mut w, 5, "touch");
+    check(&w, "moving");
+}
+
+/// Wheels feel a platform where it is, and not where it will be after the tick.
+/// Several vehicles share a tree of their casts, which must not change that.
+#[test]
+fn many_vehicles_feel_what_each_feels_alone() {
+    let _turn = thread_turn();
+    let mut w = row(32);
+    let carts = ["cart", "van"];
+    put(&mut w, "deck", Body { kind: BodyKind::Kinematic, ..body(cube(2., 0.1, 2.)) }, [10., 1., 9.]);
+    for (id, x) in carts.into_iter().zip([9.2, 10.8]) {
+        put(&mut w, id, body(cube(0.3, 0.1, 0.3)), [x, 1.6, 9.]);
+    }
+    w.apply("deck", BodyAction::KinematicTarget { translation: [10., 1.2, 9.], rotation: IDENTITY }).unwrap();
+    for id in carts {
+        w.apply(id, BodyAction::Wheel(Wheel::default())).unwrap();
+    }
+    let t = Terrain::default();
+    let plan = w.wheels(&t, &w.0.bodies.iter().collect::<Vec<_>>()).unwrap();
+    for id in carts {
+        assert_eq!(plan.contacts[id], w.wheel_contacts(&t, id, &[Wheel::default()]).unwrap());
+        assert_eq!(plan.contacts[id][0].hit.as_ref().unwrap().id, "deck");
+    }
+}
