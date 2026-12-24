@@ -6,18 +6,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Most actors with hit-region links in one world.
-pub const MAX_HIT_REGION_LINKS: usize = 256;
+pub const MAX_HIT_REGION_LINKS: usize = 4096;
 /// Most hit regions attached to one actor.
-pub const MAX_REGIONS_PER_LINK: usize = 64;
+pub const MAX_REGIONS_PER_LINK: usize = 1024;
 /// Maximum UTF-8 byte length of a rig bone/node name.
-pub(super) const MAX_BONE_LEN: usize = 128;
+pub(super) const MAX_BONE_LEN: usize = 512;
 const MAX_OFFSET: f32 = 1000.;
 
 fn default_layer() -> u32 {
     1
 }
 
-/// Validates a non-empty rig node/bone name (up to 128 bytes, not whitespace-only).
+/// Validates a non-empty rig node/bone name (up to 512 bytes, not whitespace-only).
 pub(super) fn valid_bone_name(s: &str) -> bool {
     (1..=MAX_BONE_LEN).contains(&s.len()) && !s.trim().is_empty()
 }

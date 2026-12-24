@@ -468,13 +468,13 @@ impl NetworkConfig {
         if let Some(shards) = &self.shards {
             shards.validate()?;
         }
-        if self.entity_visibility.len() > 4096
-            || self.component_visibility.len() > 4096
-            || self.state_visibility.len() > 512
-            || self.state_owners.len() > 512
-            || self.state_teams.len() > 512
-            || self.entity_teams.len() > 4096
-            || self.parents.len() > 4096
+        if self.entity_visibility.len() > 65_536
+            || self.component_visibility.len() > 65_536
+            || self.state_visibility.len() > 4096
+            || self.state_owners.len() > 4096
+            || self.state_teams.len() > 4096
+            || self.entity_teams.len() > 65_536
+            || self.parents.len() > 65_536
         {
             return Err("play.network rule tables exceed limits".into());
         }
@@ -515,10 +515,8 @@ impl NetworkConfig {
             let mut seen = BTreeSet::new();
             let mut cur = Some(child.as_str());
             while let Some(node) = cur {
-                if !seen.insert(node) || seen.len() > 32 {
-                    return Err(format!(
-                        "play.network parent cycle or depth > 32 at {child:?}"
-                    ));
+                if !seen.insert(node) {
+                    return Err(format!("play.network parent cycle at {child:?}"));
                 }
                 cur = self.parents.get(node).map(String::as_str);
             }
@@ -1006,7 +1004,7 @@ fn validate_quat(q: [f32; 4], label: &str) -> Result<()> {
 }
 
 fn validate_presentation(p: &crate::Presentation) -> Result<()> {
-    validate_vec3(p.translation, 10_000.0, "presentation.translation")?;
+    validate_vec3(p.translation, 100_000.0, "presentation.translation")?;
     validate_quat(p.rotation, "presentation.rotation")?;
     if !p.scale.iter().all(|x| x.is_finite() && (0.0001..=1000.0).contains(x)) {
         return Err("presentation.scale must be 0.0001 to 1000".into());
@@ -1018,7 +1016,7 @@ fn validate_presentation(p: &crate::Presentation) -> Result<()> {
         || !(0.0..=1.0).contains(&p.opacity)
         || !p.seconds.is_finite()
         || !(0.0..=1e6).contains(&p.seconds)
-        || p.clip.as_ref().is_some_and(|s| s.len() > 160)
+        || p.clip.as_ref().is_some_and(|s| s.len() > crate::visual::MAX_CLIP_NAME)
     {
         return Err("invalid presentation style or animation field".into());
     }
@@ -1375,12 +1373,12 @@ pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
             reload: None,
         });
         for (slot, timer) in &subtree.timers {
-            if timer.interval > crate::MAX_TICKS || timer.data.to_string().len() > 2048 {
+            if timer.interval > crate::MAX_PLAY_TICKS || timer.data.to_string().len() > 65_536 {
                 return Err(format!("timer {slot:?} outside allowed limits"));
             }
             sdk.timers.insert(slot.clone(), timer.clone());
         }
-        if sdk.timers.len() > 1024 {
+        if sdk.timers.len() > 65_536 {
             return Err("too many live timers after subtree import".into());
         }
     }

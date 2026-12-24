@@ -165,7 +165,7 @@ impl Units {
             ("em", self.em),
         ] {
             if let Some(s) = v.strip_suffix(unit) {
-                return Ok((number(s)? * base).clamp(-100000., 100000.));
+                return Ok((number(s)? * base).clamp(-1e9, 1e9));
             }
         }
         number(v)

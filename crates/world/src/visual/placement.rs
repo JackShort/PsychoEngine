@@ -43,11 +43,10 @@ impl Anchor {
         let mut relative = Mat4::IDENTITY;
         let mut controller = None;
         let mut ancestors = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(entity.id.as_str());
         let mut current = entity;
         loop {
-            if ancestors.len() > 32 {
-                return Err("visual parent depth exceeds 32".into());
-            }
             let c = &current.components;
             if controller.is_none() && (c.driver.is_some() || c.body.is_some()) {
                 controller = Some(current.id.clone());
@@ -62,6 +61,9 @@ impl Anchor {
             let Some(parent) = current.parent.as_deref() else {
                 break;
             };
+            if !visited.insert(parent) {
+                return Err(format!("visual parent cycle detected at {parent}"));
+            }
             if controller.is_none() {
                 relative = local * relative;
             }

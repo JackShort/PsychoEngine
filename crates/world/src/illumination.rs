@@ -162,11 +162,11 @@ impl Light {
         }
         if next.scattering.is_some_and(|g| !(0.0..=4.).contains(&g))
             || !valid_color(&next.color)
-            || !(0.1..=MAX_RADIUS).contains(&next.radius)
-            || !(0.0..=MAX_LUMENS).contains(&next.lumens)
+            || !(next.radius.is_finite() && next.radius > 0.)
+            || !(next.lumens.is_finite() && next.lumens >= 0.)
             || next.spot.as_ref().is_some_and(|s| !s.valid())
         {
-            return Err(format!("invalid Light. Use #rrggbb, radius 0.1–{MAX_RADIUS} m, 0–{MAX_LUMENS} lm, nonzero direction and 0 ≤ inner < outer ≤ 89°").into());
+            return Err("invalid Light. Use #rrggbb, finite radius > 0 m, finite lumens >= 0, nonzero direction and 0 ≤ inner < outer ≤ 89°".into());
         }
         *self = next;
         Ok(())
@@ -324,5 +324,20 @@ mod tests {
         // An edit without a source keeps it.
         lamp.edit(serde_json::from_value(json!({"lumens":10})).unwrap()).unwrap();
         assert!(lamp.source.is_some());
+    }
+    #[test]
+    fn large_light_edit_matches_schema_without_500m_or_4m_lm_cap() {
+        let mut sun_lamp: Light = serde_json::from_value(
+            json!({"color":"#ffffff","radius":2000,"lumens":10000000}),
+        )
+        .unwrap();
+        sun_lamp
+            .edit(serde_json::from_value(json!({"color":"#ffd080"})).unwrap())
+            .unwrap();
+        assert_eq!(sun_lamp.color, "#ffd080");
+        assert_eq!(sun_lamp.radius, 2000.);
+        assert_eq!(sun_lamp.lumens, 10_000_000.);
+        assert!(sun_lamp.edit(serde_json::from_value(json!({"radius":0})).unwrap()).is_err());
+        assert!(sun_lamp.edit(serde_json::from_value(json!({"lumens":-1})).unwrap()).is_err());
     }
 }

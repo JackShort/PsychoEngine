@@ -21,8 +21,8 @@ fn error(d:psychoscript::Diagnostic)->String{
     let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
     format!("{}{at}: {}",d.kind,d.message_lossy())
 }
-pub const MAX_USER_GAMEPLAY_BYTES:usize=256*1024;
-pub const MAX_COOKED_GAMEPLAY_BYTES:usize=288*1024;
+pub const MAX_USER_GAMEPLAY_BYTES:usize=4*1024*1024;
+pub const MAX_COOKED_GAMEPLAY_BYTES:usize=4*1024*1024+32*1024;
 fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
 fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineUiRead",ui_read_host()),("__engineUiWrite",ui_write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
@@ -121,7 +121,7 @@ fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
 }
 pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
-    if depth>32{return Err("component input exceeds script nesting limit".into())}
+    if depth>256{return Err("component input exceeds script nesting limit".into())}
     use serde_json::Value;
     Ok(match value{
         Value::Null=>Val::null(),Value::Bool(b)=>Val::bool(*b),
@@ -205,7 +205,10 @@ mod tests{
   assert_eq!(out,payload);
   assert_eq!(out["nested"].as_object().unwrap().keys().collect::<Vec<_>>(),vec!["b","a"]);
 
-  let bad_len=cook_rules("return {step(){const o={};for(let i=0;i<4097;i++)o['k'+i]=1;return o}}").unwrap();
+  let ok_len=cook_rules("return {step(){const o={};for(let i=0;i<4097;i++)o['k'+i]=1;return o}}").unwrap();
+  assert_eq!(Rules::new(&ok_len).unwrap().frame(&serde_json::json!({})).unwrap().as_object().unwrap().len(),4097);
+
+  let bad_len=cook_rules("return {step(){const o={};for(let i=0;i<65537;i++)o['k'+i]=1;return o}}").unwrap();
   let err=Rules::new(&bad_len).unwrap().frame(&serde_json::json!({})).unwrap_err();
   assert!(err.contains("oversized gameplay record"),"{err}");
 
@@ -317,7 +320,7 @@ impl<'a> Detach<'a,'_>{
         let base=self.scratch.len();
         let mut oversized=false;
         if let Err(e)=c.for_each_own(v,|k,field|{
-            if self.scratch.len()-base>=4096{
+            if self.scratch.len()-base>=65_536{
                 oversized=true;
                 return Err(Val::undefined());
             }

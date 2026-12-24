@@ -842,7 +842,7 @@ impl Default for LayerInput {
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.trim().is_empty() && s.len() <= 256
+    !s.trim().is_empty() && s.len() <= crate::visual::MAX_CLIP_NAME
 }
 fn valid_point(p: &[f32; 3]) -> bool {
     p.iter().all(|v| v.abs() <= 100_000.)
@@ -1579,7 +1579,7 @@ impl MotionClip {
             } else {
                 ((a - t) / period).floor() + 1.
             };
-            for i in 0..64 {
+            for i in 0..crate::visual::graph::MAX_FIRED {
                 let at = t + (cycle + if reverse { -(i as f64) } else { i as f64 }) * period;
                 if (!reverse && at > b) || (reverse && at < b) {
                     break;
@@ -1594,7 +1594,11 @@ impl MotionClip {
                 x.0.total_cmp(&y.0)
             }
         });
-        events.into_iter().take(64).map(|(_, name)| name).collect()
+        events
+            .into_iter()
+            .take(crate::visual::graph::MAX_FIRED)
+            .map(|(_, name)| name)
+            .collect()
     }
 }
 
@@ -1740,7 +1744,7 @@ mod tests {
                 .abs_diff_eq(Vec3::NEG_X * 0.5, 1e-6)
         );
         assert_eq!(c.delta(1., 1.25, false), Vec3::ZERO);
-        assert_eq!(c.crossings(0., 1000., true, false).len(), 64);
+        assert_eq!(c.crossings(0., 1000., true, false).len(), crate::visual::graph::MAX_FIRED);
     }
     #[test]
     fn motion_is_visible_in_psychoscript_and_survives_seek_and_restore() {

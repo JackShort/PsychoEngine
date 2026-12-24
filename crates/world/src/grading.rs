@@ -388,7 +388,7 @@ pub struct Optics {
     pub sensor_height_mm: f32,
     #[serde(default = "max_radius")]
     pub max_radius_px: f32,
-    /// Optional polygonal aperture diaphragm blades (0 = circular, 5..=8 = polygon).
+    /// Optional polygonal aperture diaphragm blades (0 = circular, 3..=16 = polygon).
     #[serde(default)]
     pub blades: u32,
     /// Optional real-time cinema shutter angle in degrees (0 = off, 0..=360).
@@ -409,8 +409,8 @@ impl Optics {
         range("maxRadiusPx", self.max_radius_px, 0., 24.)?;
         range("fov", vertical_degrees, 5., 155.)?;
         range("shutterAngle", self.shutter_angle, 0., 360.)?;
-        if self.blades != 0 && !(5..=8).contains(&self.blades) {
-            return Err("blades must be 0 (circular) or 5..=8".into());
+        if self.blades != 0 && !(3..=16).contains(&self.blades) {
+            return Err("blades must be 0 (circular) or 3..=16".into());
         }
         let tan = (vertical_degrees.to_radians() * 0.5).tan();
         let sensor = self.sensor_height_mm * 0.001;
@@ -616,10 +616,15 @@ mod tests {
         assert_eq!(on.motion_blur_params(None), vec4(0.5, 24.0, 0.0, 0.0));
         let bad_mb: Grade = serde_json::from_str(r#"{"motionBlur":{"shutterAngle":420}}"#).unwrap();
         assert!(bad_mb.validate().is_err());
+        for ok in [3, 6, 16] {
+            let poly: Optics = serde_json::from_str(&format!(r#"{{"focusMeters":4,"aperture":2,"blades":{ok},"shutterAngle":90}}"#)).unwrap();
+            poly.compile(40., 1080.).unwrap();
+        }
         let hex: Optics = serde_json::from_str(r#"{"focusMeters":4,"aperture":2,"blades":6,"shutterAngle":90}"#).unwrap();
-        hex.compile(40., 1080.).unwrap();
         assert_eq!(def.motion_blur_params(Some(hex)), vec4(0.25, 24.0, 6.0, 0.0));
-        let bad_blades: Optics = serde_json::from_str(r#"{"focusMeters":4,"aperture":2,"blades":3}"#).unwrap();
-        assert!(bad_blades.compile(40., 1080.).is_err());
+        for bad in [2, 17] {
+            let bad_blades: Optics = serde_json::from_str(&format!(r#"{{"focusMeters":4,"aperture":2,"blades":{bad}}}"#)).unwrap();
+            assert!(bad_blades.compile(40., 1080.).is_err());
+        }
     }
 }

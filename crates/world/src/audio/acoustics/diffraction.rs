@@ -129,7 +129,7 @@ fn local_bounds(shape: &Shape) -> Option<(Vec3, Vec3)> {
         Shape::Convex { vertices, .. } | Shape::Mesh { vertices, .. } => {
             let first = Vec3::from(*vertices.first()?);
             let (mut lo, mut hi) = (first, first);
-            for v in vertices.iter().take(4096) {
+            for v in vertices {
                 let p = Vec3::from(*v);
                 lo = lo.min(p);
                 hi = hi.max(p);

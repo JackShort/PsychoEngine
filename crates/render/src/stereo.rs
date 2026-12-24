@@ -182,8 +182,9 @@ pub(crate) fn place(eyes:&[Eye],eye:[f32;3],target:[f32;3])->Result<Vec<Lens>,St
     #[test]fn bad_eyes_are_rejected(){
         let ok=eye(0.,Quat::IDENTITY,[0.,0.,1.,1.]);
         assert!(place(&[ok.clone()],[0.;3],[0.,0.,-1.]).is_ok());
+        assert!(place(&vec![ok.clone();5],[0.;3],[0.,0.,-1.]).is_ok());
         assert!(place(&[],[0.;3],[0.,0.,-1.]).is_err());
-        assert!(place(&vec![ok.clone();5],[0.;3],[0.,0.,-1.]).is_err());
+        assert!(place(&vec![ok.clone();MAX_VIEWS+1],[0.;3],[0.,0.,-1.]).is_err());
         for bad in [Eye{orientation:[0.,0.,0.,2.],..ok.clone()},Eye{position:[f32::NAN,0.,0.],..ok.clone()},
                     Eye{tangents:[1.,-1.,-1.,1.],..ok.clone()},Eye{rect:[0.6,0.,0.5,1.],..ok.clone()},
                     Eye{position:[0.,5000.,0.],..ok.clone()},Eye{floor_offset:25.,..ok.clone()}]{

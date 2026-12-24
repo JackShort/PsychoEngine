@@ -111,17 +111,30 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
     index.prototypes.push(Prototype{id:index_id,name:key.clone(),role:role.into(),instances:vec![],scatter:asset.settings["wild"].as_bool().unwrap_or(false)});
  }
  // A mesh names its lamp in eight bits, where zero means none.
- let emitters=project.scene.entities.iter().filter_map(|e|e.components.light.as_ref())
-    .enumerate().filter_map(|(i,l)|l.emissive.as_deref().map(|id|Ok((id,u8::try_from(i+1)
-        .map_err(|_|"an emissive light must be among the first 255 lights")?))))
-    .collect::<Result<BTreeMap<&str,u8>,String>>()?;
+ // Partition emissive-linked lights first in `index.lights` so up to 255
+ // emissive-linked prop lights always occupy indices 0..255 regardless of how
+ // many total lights exist in the scene.
+ let mut emitters:BTreeMap<&str,u8>=BTreeMap::new();
+ let mut emissive_lights=Vec::new();
+ let mut regular_lights=Vec::new();
+ for e in &project.scene.entities{
+    let Some(l)=&e.components.light else{continue};
+    let lamp=Radiance::local(l,entity_matrix(project,e));
+    if let Some(id)=l.emissive.as_deref(){
+        let slot=u8::try_from(emissive_lights.len()+1)
+            .map_err(|_|"a level holds at most 255 emissive-linked lights")?;
+        emitters.insert(id,slot);
+        emissive_lights.push(lamp);
+    }else{
+        regular_lights.push(lamp);
+    }
+ }
+ index.lights=emissive_lights;
+ index.lights.extend(regular_lights);
  for (i,e) in project.scene.entities.iter().enumerate(){
     let id=2000+i as u32;
     let mut m=entity_matrix(project,e);
     index.labels.insert(id,e.id.clone());
-    if let Some(l)=&e.components.light {
-        index.lights.push(Radiance::local(l,m))
-    }
     let Some(p)=&e.components.prop else{continue};
     if p.kind=="bridge"{m.w_axis.y=e.components.transform.translation[1]+0.02}
     m*=Mat4::from_scale(Vec3::from_array(p.size));
@@ -660,15 +673,29 @@ mod tests{
     p.scene.entities.retain(|e|e.components.light.is_none());
     p.scene.entities.extend((0..CITY).map(|i|lamp(i,None)));
     assert_eq!(cook(&p,&BTreeMap::new()).unwrap().index.lights.len(),CITY);
-    // A mesh can name only the first 255. Lamp 257 must not become lamp 1.
+    // Emissive-linked lights are partitioned first into indices 0..255 regardless
+    // of their declaration index among 5,000+ lights.
     let first=p.scene.entities.len()-CITY;
-    for (i,fits) in [(254,true),(255,false),(256,false),(CITY-1,false)]{
+    for i in [254,255,256,CITY-1]{
         p.scene.entities[first+i]=lamp(i,Some("glow"));
-        let made=cook(&p,&BTreeMap::new());
-        assert_eq!(made.is_ok(),fits,"lamp {i}");
-        if let Err(error)=made{assert!(error.contains("first 255"),"{error}")}
+        let made=cook(&p,&BTreeMap::new()).expect("late emissive light must partition into 0..255");
+        assert_eq!(made.index.lights.len(),CITY);
+        let expected_x=(i%40) as f32*20.;
+        let expected_z=(i/40) as f32*20.;
+        assert!((made.index.lights[0].pos_radius[0]-expected_x).abs()<1e-4,"lamp {i} must be partitioned to index 0");
+        assert!((made.index.lights[0].pos_radius[2]-expected_z).abs()<1e-4,"lamp {i} must be partitioned to index 0");
         p.scene.entities[first+i]=lamp(i,None);
     }
+    // Up to 255 emissive-linked lights anywhere in the scene all succeed; a 256th fails cleanly.
+    for k in 0..255usize{
+        let idx=CITY-1-k;
+        p.scene.entities[first+idx]=lamp(idx,Some(&format!("torch_{k}")));
+    }
+    assert_eq!(cook(&p,&BTreeMap::new()).unwrap().index.lights.len(),CITY);
+    p.scene.entities[first]=lamp(0,Some("torch_overflow"));
+    let err=cook(&p,&BTreeMap::new()).err().expect("256th emissive light must fail");
+    assert!(err.contains("255 emissive-linked"),"{err}");
+    assert!(MAX_PROXIES>=262_144);
  }
  #[test]fn pages(){
     let mut p=world::fixtures::example();

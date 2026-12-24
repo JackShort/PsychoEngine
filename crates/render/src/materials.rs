@@ -200,7 +200,7 @@ impl Materials{
                 frame.ground_albedo[i]=art::Vec3::from_array(avg).extend(1.);
             }
         }
-        for (i,c) in looks.cover.iter().enumerate(){
+        for (i,c) in looks.cover.iter().take(3).enumerate(){
             let (layer,_)=resolve_surface(&c.material)?;
             frame.ground_layers[1][i+1]=layer;
         }

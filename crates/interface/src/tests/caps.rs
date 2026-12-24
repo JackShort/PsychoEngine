@@ -244,3 +244,277 @@ fn select_tabs_and_rich_spans_exceed_old_arbitrary_ceilings() {
     assert_eq!(s.tree.get("nav").unwrap().tabs.as_ref().unwrap().entries.len(), 80);
     assert_eq!(s.tree.get("rich").unwrap().rich.len(), 300);
 }
+
+#[test]
+fn icon_after_300_rich_runs_mounts_and_draws_cleanly() {
+    let src = json!({
+        "jsx": r#"
+          function view(u){
+            const spans = Array.from({length: 300}, (_, i) => <span class="hl">{i + " "}</span>);
+            return <screen id="root">
+              <text id="rich">{spans}<icon id="tail" src="coin" alt=" coin"/></text>
+            </screen>;
+          }
+        "#,
+        "css": ".hl { color: #ffcc00; }",
+        "images": { "coin": "coin.png" }
+    });
+    let packed = package::compiler::build(
+        &src,
+        |_| unreachable!(),
+        |_| {
+            Ok(package::Image {
+                size: [16, 16],
+                pixels: vec![255; 16 * 16 * 4],
+            })
+        },
+    )
+    .unwrap();
+    let mut s = Surface::load(&packed).unwrap();
+    let v = s.view.clone();
+    s.update(&json!({}), v, 0., None).unwrap();
+    let rich = s.tree.get("rich").unwrap();
+    assert_eq!(rich.rich.len(), 301);
+    assert_eq!(rich.rich[300].style.icon.as_deref(), Some("coin"));
+    assert!(rich.text.ends_with(" coin"));
+    let mut atlas = draw::Atlas::from_package(&s.package).unwrap();
+    atlas.prepare(&s).unwrap();
+    assert_eq!(atlas.dropped, 0);
+}
+
+#[test]
+fn tabs_home_and_end_jump_directly_across_100_tabs() {
+    let src = json!({
+        "jsx": r#"
+          function view(u){
+            const tabs = Array.from({length: 100}, (_, i) =>
+              <tab id={"tab-" + i} value={"t" + i}>{"T" + i}</tab>
+            );
+            return <screen id="root">
+              <tabs id="nav" value={u.state.tab} onChange="pick">{tabs}</tabs>
+            </screen>;
+          }
+          function handle(e, s){
+            if(e.action === "pick") s.tab = e.detail.value;
+          }
+        "#,
+        "initial": { "tab": "t0" },
+        "css": "tabs { flex-direction: row; flex-wrap: wrap; width: 100%; } tab { width: 40px; height: 24px; }"
+    });
+    let mut s = Surface::load(&build(&src)).unwrap();
+    tick(&mut s, 0., Value::Null);
+    assert_eq!(s.router.input.focus, "tab-0");
+    assert!(s.tree.get("tab-99").unwrap().visible);
+
+    tick(&mut s, 1., json!({"type": "key", "key": "End"}));
+    assert_eq!(s.router.input.focus, "tab-99");
+    assert_eq!(s.state["tab"], "t99");
+
+    tick(&mut s, 2., json!({"type": "key", "key": "Home"}));
+    assert_eq!(s.router.input.focus, "tab-0");
+    assert_eq!(s.state["tab"], "t0");
+}
+
+#[test]
+fn virtualize_handles_100k_keyed_items_and_large_scroll_offsets() {
+    let src = json!({
+        "jsx": r#"
+          function view(u){
+            const items = new Array(100000);
+            const rows = virtualize(
+              "big",
+              items,
+              40,
+              5,
+              (_, i) => <button id={"row-" + i} class="row">{"Row " + i}</button>,
+              2,
+              (_, i) => "key-" + i
+            );
+            return <screen id="root"><list id="big">{rows}</list></screen>;
+          }
+        "#,
+        "css": r#"
+          screen { flex-direction: column; width: 100%; height: 100%; }
+          #big { overflow: scroll; flex-direction: column; width: 300px; height: 200px; flex-shrink: 0; }
+          .row { height: 40px; flex-shrink: 0; }
+        "#
+    });
+    let mut s = Surface::load(&build(&src)).unwrap();
+    let v = s.view.clone();
+    s.update(&json!({}), v.clone(), 0., None).unwrap();
+    assert_eq!(s.windows["big"]["total"], 100_000);
+    assert_eq!(s.tree.get("row-0").unwrap().props["virtualKey"], "key-0");
+    assert!(s.tree.get("big").unwrap().scroll_limit >= 3_999_000.);
+
+    s.event(&json!({"type": "scroll", "node": "big", "delta": 3_000_000.}))
+        .unwrap();
+    s.update(&json!({}), v, 16., None).unwrap();
+    assert_eq!(s.windows["big"]["index"], 75_000);
+    let mid = s.tree.get("row-75000").unwrap();
+    assert!(mid.visible);
+    assert_eq!(mid.props["virtualKey"], "key-75000");
+    assert!(s.tree.get("row-0").is_none());
+
+    let found_mounted = s.item(&json!({"list": "big", "key": "key-75000"})).unwrap();
+    assert_eq!(found_mounted["found"], true);
+    assert_eq!(found_mounted["index"], 75_000);
+    assert_eq!(found_mounted["mounted"], true);
+
+    let found_tail = s.item(&json!({"list": "big", "key": 99_999})).unwrap();
+    assert_eq!(found_tail["found"], true);
+    assert_eq!(found_tail["index"], 99_999);
+    assert_eq!(found_tail["target"], 3_999_800.);
+}
+
+#[test]
+fn css_number_and_layout_accept_500000px_containers() {
+    assert_eq!(css::number("500000").unwrap(), 500_000.);
+    assert_eq!(css::number("-500000").unwrap(), -500_000.);
+    assert_eq!(css::number("1000000000").unwrap(), 1e9);
+    assert!(css::number("2000000000").is_err());
+    assert!(css::number("NaN").is_err());
+    assert!(css::number("inf").is_err());
+
+    let src = json!({
+        "jsx": r#"function view(){return <screen id="root"><panel id="wrap"><panel id="tall"/></panel></screen>}"#,
+        "css": r#"
+          #wrap { overflow: scroll; width: 200px; height: 300px; flex-direction: column; }
+          #tall { width: 200px; height: 500000px; flex-shrink: 0; }
+        "#
+    });
+    let mut s = Surface::load(&build(&src)).unwrap();
+    let v = s.view.clone();
+    s.update(&json!({}), v, 0., None).unwrap();
+    assert_eq!(s.tree.get("tall").unwrap().local.height, 500_000.);
+    assert_eq!(s.tree.get("wrap").unwrap().scroll_limit, 499_700.);
+}
+
+#[test]
+fn editing_accepts_text_beyond_64_kib_up_to_4_mib() {
+    assert_eq!(editing::MAX_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_EDIT_BYTES, 4 * 1024 * 1024);
+
+    // End-to-end textarea paste larger than the old 64 KiB cap (76.5 KiB).
+    let src = json!({
+        "jsx": r#"
+          function view(u){
+            return <screen><textarea id="ed" value={u.state.text} onInput="write"/></screen>;
+          }
+          function handle(e, s){
+            if(e.action === "write") s.text = e.detail.text;
+          }
+        "#,
+        "initial": { "text": "" },
+        "css": "textarea { width: 400px; height: 200px; font-size: 14px; line-height: 18px; }"
+    });
+    let mut s = Surface::load(&build(&src)).unwrap();
+    tick(&mut s, 0., Value::Null);
+    let large = "0123456789abcdef\n".repeat(4500);
+    assert!(large.len() > 65_536);
+    assert!(s.event(&json!({"type": "paste", "text": large})).unwrap());
+    tick(&mut s, 1., Value::Null);
+    assert_eq!(s.state["text"].as_str().unwrap().len(), large.len());
+    assert_eq!(
+        s.tree.get("ed").unwrap().edit_value.as_deref().unwrap().len(),
+        large.len()
+    );
+    assert!(
+        s.event(&json!({"type": "paste", "text": "x".repeat(editing::MAX_BYTES + 1)}))
+            .is_err()
+    );
+
+    // Direct editing buffer check at 1 MiB and at the 4 MiB ceiling.
+    let one_mib = "a".repeat(1024 * 1024);
+    let (next, sel) = editing::Content::new("", None)
+        .replace(editing::Selection::at(0), &one_mib)
+        .unwrap();
+    assert_eq!(next.len(), 1024 * 1024);
+    assert_eq!(sel.caret, 1024 * 1024);
+    assert!(
+        editing::Content::new(&next, Some(sel))
+            .replace(sel, &"b".repeat(3 * 1024 * 1024 + 1))
+            .is_err()
+    );
+}
+
+#[test]
+fn shaping_cache_evicts_lru_half_instead_of_clearing_everything() {
+    let mut fonts = text::Fonts::portable().unwrap();
+    let style = layout::Text {
+        size: 16.,
+        line: 20.,
+        wrap: false,
+        lang: "en".into(),
+        ..Default::default()
+    };
+    let hot = fonts.paragraph("hot", &style, 400.);
+    let cold = fonts.paragraph("cold", &style, 400.);
+    for i in 0..(text::MAX_CACHE_ENTRIES - 2) {
+        if i == text::MAX_CACHE_ENTRIES - 100 {
+            let _ = fonts.paragraph("hot", &style, 400.);
+        }
+        let _ = fonts.paragraph(&i.to_string(), &style, 400.);
+    }
+    assert_eq!(fonts.cache_entries(), text::MAX_CACHE_ENTRIES);
+    let _ = fonts.paragraph("overflow", &style, 400.);
+    assert_eq!(fonts.cache_entries(), text::MAX_CACHE_ENTRIES / 2 + 1);
+    assert!(std::rc::Rc::ptr_eq(
+        &hot,
+        &fonts.paragraph("hot", &style, 400.)
+    ));
+    assert!(!std::rc::Rc::ptr_eq(
+        &cold,
+        &fonts.paragraph("cold", &style, 400.)
+    ));
+}
+
+#[test]
+fn lifted_input_and_overlay_limits_accept_larger_workloads() {
+    assert_eq!(UI_VM_STEP_LIMIT, 64_000_000);
+    let src = json!({
+        "jsx": r#"function view(){return <screen id="root"><button id="btn" onPress="go">Go</button></screen>}"#,
+        "css": "#btn { width: 200px; height: 80px; background: #334455; }"
+    });
+    let mut s = Surface::load(&build(&src)).unwrap();
+    tick(&mut s, 0., Value::Null);
+    let c = s.tree.get("btn").unwrap().bounds.center();
+
+    // Pointer ID > 48 chars (up to 256) succeeds.
+    let long_id = format!("xr-controller-{}", "a".repeat(120));
+    assert!(
+        s.event(&json!({"type": "pointerdown", "id": long_id, "x": c.x, "y": c.y}))
+            .unwrap()
+    );
+    assert!(
+        s.event(&json!({"type": "pointerup", "id": long_id, "x": c.x, "y": c.y}))
+            .unwrap()
+    );
+
+    // > 32 simultaneous contacts (40) succeed cleanly.
+    for i in 0..40 {
+        assert!(
+            s.event(&json!({"type": "touchstart", "id": i, "x": c.x, "y": c.y}))
+                .unwrap()
+        );
+    }
+    assert_eq!(s.router.input.contacts.len(), 40);
+    assert!(s.event(&json!({"type": "cancel"})).unwrap());
+
+    // > 64 overlays (80) succeed cleanly.
+    for i in 0..80 {
+        assert!(
+            s.event(&json!({
+                "type": "push",
+                "screen": {
+                    "tag": "dialog",
+                    "props": { "id": format!("ov-{i}") },
+                    "children": [],
+                    "text": "",
+                    "source": "test"
+                }
+            }))
+            .unwrap()
+        );
+    }
+    assert_eq!(s.overlays.len(), 80);
+}

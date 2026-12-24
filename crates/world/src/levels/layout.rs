@@ -38,9 +38,9 @@ impl Layout {
             || !c.scenes.contains_key(&c.initial)
             || !c.scenes.keys().all(|k| label(k))
         {
-            return Err(
-                "levels needs version 1, one to 32 named scenes and an existing initial ID".into(),
-            );
+            return Err(format!(
+                "levels needs version 1, one to {limit} named scenes and an existing initial ID"
+            ));
         }
         if c.references.len() > MAX_REFERENCES
             || !(1..=MAX_LEAD).contains(&c.lead_ticks)
@@ -48,7 +48,9 @@ impl Layout {
                 .as_deref()
                 .is_some_and(|k| !label(k) || k == "uiEvents")
         {
-            return Err("levels permits up to 128 references, 1–600 leadTicks and an optional cancelInput action".into());
+            return Err(format!(
+                "levels permits up to {MAX_REFERENCES} references, 1–{MAX_LEAD} leadTicks and an optional cancelInput action"
+            ));
         }
         let entities = p
             .scene
@@ -66,10 +68,8 @@ impl Layout {
             assign(&roots, &mut owners, root, None)?;
         }
         for (level, s) in &c.scenes {
-            if s.tags.len() > 128 || s.tags.iter().any(|tag| !label(tag)) || s.roots.len() > 16384 {
-                return Err(format!(
-                    "{level}: use at most 128 valid tags and 16384 roots"
-                ));
+            if s.tags.iter().any(|tag| !label(tag)) {
+                return Err(format!("{level}: tags must be valid IDs"));
             }
             for root in &s.roots {
                 assign(&roots, &mut owners, root, Some(level))?;
@@ -106,11 +106,11 @@ impl Layout {
                 continue;
             }
             let mut owner = *e;
-            let mut depth = 0;
+            let mut visited = Set::new();
+            visited.insert(*id);
             while let Some(k) = owner.parent.as_deref() {
-                depth += 1;
-                if depth > 32 {
-                    return Err(format!("{id}: parent cycle or depth exceeds 32"));
+                if !visited.insert(k) {
+                    return Err(format!("{id}: parent cycle detected at {k}"));
                 }
                 owner = entities
                     .get(k)
@@ -216,7 +216,7 @@ impl Layout {
         let mut game = p.game.clone();
         let play = game.play.as_mut().ok_or("levels require game.play")?;
         play.levels = None;
-        play.state = opening_state(play, d)?;
+        play.state = opening_state_for_budgets(play, d, &p.budgets())?;
         if let Some(config) = &d.navigation {
             play.navigation = Some(config.clone())
         }
@@ -276,7 +276,15 @@ impl Layout {
         })
     }
 }
+#[allow(dead_code)]
 pub(super) fn opening_state(play: &crate::Play, d: &Definition) -> Result<Value> {
+    opening_state_for_budgets(play, d, &crate::ResolvedBudgets::default())
+}
+pub(super) fn opening_state_for_budgets(
+    play: &crate::Play,
+    d: &Definition,
+    budgets: &crate::ResolvedBudgets,
+) -> Result<Value> {
     let mut v = if play.state.is_null() {
         json!({})
     } else {
@@ -285,7 +293,12 @@ pub(super) fn opening_state(play: &crate::Play, d: &Definition) -> Result<Value>
     v.as_object_mut()
         .ok_or("game.play.state must be an object")?
         .extend(d.state.clone());
-    crate::state_size::check("level opening state (play.state with the level's state)", &v, 32)?;
+    crate::state_size::check_for_budgets(
+        "level opening state (play.state with the level's state)",
+        &v,
+        32,
+        budgets,
+    )?;
     Ok(v)
 }
 
@@ -301,19 +314,9 @@ impl Config {
         if let Some(npc) = &play.npc {
             npc.validate_project(p)?;
         }
+        let budgets = p.budgets();
         for (name, d) in &self.scenes {
             layout.camera(p, name, d)?;
-            if p.scene
-                .entities
-                .iter()
-                .filter(|e| e.components.light.is_some() && layout.includes(&e.id, name))
-                .count()
-                > 1024
-            {
-                return Err(format!(
-                    "{name}: a level may contain at most 1024 local lights"
-                ));
-            }
             if let Some(t) = &d.terrain {
                 t.validate().map_err(|e| format!("{name}.terrain: {e}"))?;
                 t.check_assets(p)
@@ -341,7 +344,7 @@ impl Config {
                 e.validate_level(p)
                     .map_err(|e| format!("{name}.environment: {e}"))?
             }
-            let mut opening = opening_state(play, d).map_err(|e| format!("{name}: {e}"))?;
+            let mut opening = opening_state_for_budgets(play, d, &budgets).map_err(|e| format!("{name}: {e}"))?;
             if let Some(schema) = play.sdk.as_ref().and_then(|s| s.state_schema.as_ref()) {
                 schema.check(&format!("{name}.state"), &mut opening)?;
             }

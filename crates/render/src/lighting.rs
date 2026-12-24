@@ -77,18 +77,76 @@ pub struct Frame {
 impl Default for Frame{
     fn default()->Self{Self::zeroed()}
 }
+fn frustum_planes(clip:Mat4)->Option<[Vec4;6]>{
+    if clip==Mat4::ZERO{return None;}
+    let (r0,r1,r2,r3)=(clip.row(0),clip.row(1),clip.row(2),clip.row(3));
+    let norm=|p:Vec4|{
+        let len=p.truncate().length();
+        if len>1e-6{p/len}else{Vec4::ZERO}
+    };
+    Some([
+        norm(r3+r0),
+        norm(r3-r0),
+        norm(r3+r1),
+        norm(r3-r1),
+        norm(r2),
+        norm(r3-r2),
+    ])
+}
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
         self.storm=vec4(weather.snow,weather.lightning,
              weather.wetness.unwrap_or(self.weather.z),weather.snow_cover.unwrap_or(weather.snow));
+        self.air_counts[0]=0;
         if let Some(s)=&env.atmosphere{
-            for (target,v) in self.air.iter_mut().zip(&s.volumes){
-                target.center=v.origin(self.eye.w).extend(v.scale);
-                let scale=field.map_or(1.,|g|g.sample(target.center.truncate(),weather).density);
-                target.radius=Vec3::from_array(v.radii).extend(v.density*scale);
+            let cap=self.air.len();
+            let write_vol=|target:&mut AirCell,v:&world::climate::Volume,center:Vec3,density:f32|{
+                target.center=center.extend(v.scale);
+                target.radius=Vec3::from_array(v.radii).extend(density);
                 target.albedo=Vec3::from_array(v.albedo).extend(v.erosion);
                 target.style=[v.seed,(v.kind==world::climate::Medium::Mist) as u32,0,0];
-                self.air_counts[0]+=1;
+            };
+            if s.volumes.len()<=cap{
+                for (target,v) in self.air.iter_mut().zip(&s.volumes){
+                    let center=v.origin(self.eye.w);
+                    let scale=field.map_or(1.,|g|g.sample(center,weather).density);
+                    write_vol(target,v,center,v.density*scale);
+                    self.air_counts[0]+=1;
+                }
+            }else{
+                // Rank volumes into the 64-slot uniform window by camera containment,
+                // frustum visibility, and angular radius * optical depth instead of
+                // declaration-order truncation.
+                let origin=self.origin.truncate();
+                let eye_local=self.eye.truncate()-origin;
+                let planes=frustum_planes(self.clip);
+                let mut ranked:Vec<(usize,u8,f32,Vec3,f32)>=s.volumes.iter().enumerate().map(|(i,v)|{
+                    let center=v.origin(self.eye.w);
+                    let scale=field.map_or(1.,|g|g.sample(center,weather).density);
+                    let density=(v.density*scale).max(0.);
+                    let radii=Vec3::from_array(v.radii);
+                    let max_r=radii.max_element().max(0.1);
+                    let rel=(eye_local-center)/radii.max(Vec3::splat(1e-3));
+                    let inside=rel.length_squared()<=1.;
+                    let in_frustum=inside||planes.is_none_or(|ps|{
+                        let w=center+origin;
+                        ps.iter().all(|p|p.truncate().dot(w)+p.w>=-max_r)
+                    });
+                    let dist=((eye_local-center).length()-max_r).max(0.);
+                    let tier=if density<=0.{0}else if inside{3}else if in_frustum{2}else{1};
+                    let score=if density<=0.{0.}else{(max_r/(dist+1.))*(density*max_r).min(4.)};
+                    (i,tier,score,center,density)
+                }).collect();
+                let cmp=|a:&(usize,u8,f32,Vec3,f32),b:&(usize,u8,f32,Vec3,f32)|{
+                    b.1.cmp(&a.1).then_with(||b.2.total_cmp(&a.2)).then_with(||a.0.cmp(&b.0))
+                };
+                ranked.select_nth_unstable_by(cap,cmp);
+                ranked.truncate(cap);
+                ranked.sort_unstable_by_key(|r|r.0);
+                for (target,(i,_,_,center,density)) in self.air.iter_mut().zip(ranked){
+                    write_vol(target,&s.volumes[i],center,density);
+                    self.air_counts[0]+=1;
+                }
             }
         }
     }
@@ -334,6 +392,50 @@ pub struct Traced{
 }
 /// First row of the traced geometry in the occluder buffer.
 pub const TRACE_BASE:u32=rigid::ROWS as u32;
+/// Minimum dynamic box proxies always reserved for moving actors/visuals so
+/// dense static scenery never starves moving-actor GI to zero.
+pub const MIN_DYNAMIC_PROXIES:usize=2_048;
+/// Maximum static proxies admitted into the static prefix of the occluder
+/// partition while preserving at least `MIN_DYNAMIC_PROXIES * 2` dynamic rows.
+const MAX_STATIC_PROXIES:usize=(rigid::ROWS-MIN_DYNAMIC_PROXIES*2)/2;
+/// Dynamic proxy budget available to `Visuals::update` given static proxy
+/// count and per-frame extra boxes. Never drops below `MIN_DYNAMIC_PROXIES`.
+pub fn dynamic_proxy_budget(static_proxies:usize,extra_boxes:usize)->usize{
+    let static_rows=if static_proxies==0{
+        0
+    }else{
+        static_proxies
+            .saturating_mul(2)
+            .saturating_sub(1)
+            .min(rigid::ROWS-MIN_DYNAMIC_PROXIES*2)
+    };
+    let avail_proxies=(rigid::ROWS.saturating_sub(static_rows)+1)/2;
+    avail_proxies.saturating_sub(extra_boxes).max(MIN_DYNAMIC_PROXIES)
+}
+/// Select up to `limit` highest-priority box proxies around `focus` by solid
+/// angle (radius / distance) and emission boost, returning kept indices in
+/// ascending original order for deterministic BVH construction and diffing.
+fn prioritize_proxies(proxies:&[BoxProxy],focus:Vec3,limit:usize)->Vec<usize>{
+    if limit==0||proxies.is_empty(){return Vec::new();}
+    if proxies.len()<=limit{return (0..proxies.len()).collect();}
+    let mut ranked:Vec<(usize,f32)>=proxies.iter().enumerate().map(|(i,p)|{
+        let lo=Vec3::from_slice(&p.min);
+        let hi=Vec3::from_slice(&p.max);
+        let center=(lo+hi)*0.5;
+        let half=(hi-lo).abs()*0.5;
+        let outside=((focus-center).abs()-half).max(Vec3::ZERO);
+        let dist=outside.length();
+        let radius=half.length().max(0.05);
+        let emit=p.max[3].max(-1.-p.max[3]).max(0.);
+        let score=(radius/(dist+0.5))*(1.+emit.min(16.)*0.25);
+        (i,if score.is_finite(){score}else{0.})
+    }).collect();
+    ranked.select_nth_unstable_by(limit,|a,b|b.1.total_cmp(&a.1).then_with(||a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    let mut out:Vec<usize>=ranked.into_iter().map(|r|r.0).collect();
+    out.sort_unstable();
+    out
+}
 /// Maximum traced triangle/instance rows admitted into the occluder buffer.
 pub const TRACED_ROW_BUDGET:usize=crate::traced::VISUAL_ROWS+crate::traced::SCENERY_ROWS;
 /// Uses of the traced geometry in `Frame::mesh`.
@@ -390,10 +492,10 @@ pub struct Transport{
  /// Frames left of the extra rays around a lamp that went out.
  glow:u32,seen:Vec<BoxProxy>,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
- pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
+ pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
- pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
+ pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,dirty_probe_slots:Vec<u32>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
  water_field:Option<Box<dyn world::plugin::services::WaterField>>,
  /// The traced rows as ray-query structures, where the device traces in hardware.
  #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
@@ -463,8 +565,19 @@ impl Transport{
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"probes to update",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
-   let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
-   Self{rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
+   let mut covered_statics=cover(&manifest.proxies,&traced.summary.covered);
+   let (statics,statics_all)=if covered_statics.len()<=MAX_STATIC_PROXIES{
+       let mut statics=Vec::new();
+       flatten(&mut statics,&mut covered_statics,0);
+       (statics,Vec::new())
+   }else{
+       let kept=prioritize_proxies(&covered_statics,Vec3::ZERO,MAX_STATIC_PROXIES);
+       let mut subset:Vec<BoxProxy>=kept.into_iter().map(|i|covered_statics[i]).collect();
+       let mut statics=Vec::new();
+       flatten(&mut statics,&mut subset,0);
+       (statics,covered_statics)
+   };
+   Self{rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -577,8 +690,9 @@ impl Transport{
     }
     q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
     let reach:Vec<[f32;4]>=lights.iter().map(|l|{let [x,y,z,r]=l.pos_radius;[x,y,z,if l.color_watts[3]!=0.{r}else{0.}]}).collect();
+    let powers:Vec<f32>=lights.iter().map(clusters::light_power).collect();
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
-    self.clusters.build_3d(self.layout,self.cluster_focus,y_slices,&reach);
+    self.clusters.build_3d_weighted(self.layout,self.cluster_focus,y_slices,&reach,&powers);
     q.write_buffer(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
     // authorized for this presentation, not a tail from an earlier frame.
@@ -599,8 +713,6 @@ impl Transport{
         q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
-    // Clusters and tiles keep to the heights a world spans.
-    let focus=focus.with_y(focus.y.clamp(-128.,256.));
     let focus_xz=[focus.x,focus.z];
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
     let tiles_shifted=tile_origin!=self.tile_origin||self.layout!=self.clusters.layout||self.layout.grids(focus_xz)!=self.clusters.grids
@@ -610,15 +722,46 @@ impl Transport{
     f.domain=vec4(tile_origin[0],tile_origin[1],self.relief.near[0],self.relief.near[1]);
     f.terrain_wide=vec4(self.relief.wide[0],self.relief.wide[1],relief::WIDE_STEP,0.);
     self.place(f,probes_at);
+    let mut statics_rebuilt=false;
+    if !self.statics_all.is_empty()&&self.statics_focus.distance(focus)>8.{
+        let kept=prioritize_proxies(&self.statics_all,focus,MAX_STATIC_PROXIES);
+        let mut subset:Vec<BoxProxy>=kept.into_iter().map(|i|self.statics_all[i]).collect();
+        self.statics.clear();
+        flatten(&mut self.statics,&mut subset,0);
+        self.statics_focus=focus;
+        statics_rebuilt=true;
+    }
     let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
     dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
+    // Prioritize dynamic proxies by camera solid angle if static + dynamic ever
+    // exceeds the rigid-proxy partition so traced rows at TRACE_BASE can never be overwritten.
+    let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
+    let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
+    let (plane_offset,plane_slice):(usize,&[(usize,BoxProxy)])=if dynamic.len()>max_dynamic{
+        let kept=prioritize_proxies(&dynamic,focus,max_dynamic);
+        let mut remap=vec![usize::MAX;dynamic.len()];
+        let mut filtered=Vec::with_capacity(kept.len());
+        for (new_idx,&old_idx) in kept.iter().enumerate(){
+            remap[old_idx]=new_idx;
+            filtered.push(dynamic[old_idx]);
+        }
+        remapped_planes.extend(planes.iter().filter_map(|&(idx,row)|{
+            let old=offset.checked_add(idx)?;
+            let &new_idx=remap.get(old)?;
+            (new_idx!=usize::MAX).then_some((new_idx,row))
+        }));
+        dynamic=filtered;
+        (0,&remapped_planes)
+    }else{
+        (offset,planes)
+    };
     // `prepare` below replaces the tags.
     let raw=dynamic.clone();
     // Switching the trace changes what every probe sees.
     let trace=traced&&self.traced.tree>0;
     // Taken whatever else changed, or the next frame refreshes every probe again.
     let dirty=std::mem::take(&mut self.traced.dirty);
-    let changed=invalidate||trace!=self.traced.active||dirty;
+    let changed=invalidate||trace!=self.traced.active||dirty||statics_rebuilt;
     self.traced.active=trace;
     f.mesh[0]=rigid::ROWS as u32;
     f.mesh[1]=if trace{self.traced.tree}else{0};
@@ -626,8 +769,8 @@ impl Transport{
     let relight=self.bright!=lights;
     if relight||changed||tiles_shifted{self.assign(q,lights)}
     f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
-    let previous_nodes=self.nodes.len()+self.rigid.rows.len();
-    self.rigid.prepare(self.statics.len(),&mut dynamic,offset,planes);
+    let previous_nodes=(self.nodes.len()+self.rigid.rows.len()).min(rigid::ROWS);
+    self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed);
     self.last.clone_from(&dynamic);
@@ -653,29 +796,85 @@ impl Transport{
     self.rays=self.field.scheduled;
     self.changed=self.field.woken;
     f.trace=[self.field.list.len()as u32,rays,self.count as u32,changed as u32];
-    self.quiet=if changed||relight||moved||film||self.field.woken>0{0}else{self.quiet.saturating_add(1)};
-    let new_indices=world::reflections::select_nearest(&self.all_probes,focus,self.probe_capacity);
-    let probes_changed=!self.probe_initialized||new_indices!=self.active_probe_indices;
-    if probes_changed{
-        self.active_probe_indices=new_indices;
+    let wanted=world::reflections::select_nearest(&self.all_probes,focus,self.probe_capacity);
+    let first_probes=!self.probe_initialized;
+    let mut probes_changed=false;
+    if first_probes{
+        self.active_probe_indices=wanted;
         self.probes=self.active_probe_indices.iter().map(|&i|self.all_probes[i].clone()).collect();
+        self.dirty_probe_slots.clear();
         self.probe_cursor=0;
         self.probe_initialized=true;
+        probes_changed=true;
+    }else{
+        // Preserve stable cubemap layer slots across frames for unchanged probes;
+        // recycle only departed slots for newly admitted probes and trace only
+        // dirty slots instead of retracing all active probes in one frame.
+        let mut free_slots=Vec::new();
+        for (slot,&idx) in self.active_probe_indices.iter().enumerate(){
+            if wanted.binary_search(&idx).is_err(){free_slots.push(slot);}
+        }
+        let mut entering=Vec::new();
+        for &idx in &wanted{
+            if !self.active_probe_indices.contains(&idx){entering.push(idx);}
+        }
+        if !free_slots.is_empty()||!entering.is_empty(){
+            probes_changed=true;
+            let mut free_iter=free_slots.into_iter();
+            for idx in entering{
+                if let Some(slot)=free_iter.next(){
+                    self.active_probe_indices[slot]=idx;
+                    self.probes[slot]=self.all_probes[idx].clone();
+                    if !self.dirty_probe_slots.contains(&(slot as u32)){
+                        self.dirty_probe_slots.push(slot as u32);
+                    }
+                }else if self.active_probe_indices.len()<self.probe_capacity{
+                    let slot=self.active_probe_indices.len();
+                    self.active_probe_indices.push(idx);
+                    self.probes.push(self.all_probes[idx].clone());
+                    if !self.dirty_probe_slots.contains(&(slot as u32)){
+                        self.dirty_probe_slots.push(slot as u32);
+                    }
+                }
+            }
+            let leftover:Vec<usize>=free_iter.collect();
+            for &slot in leftover.iter().rev(){
+                self.active_probe_indices.remove(slot);
+                self.probes.remove(slot);
+            }
+            self.dirty_probe_slots.retain(|&s|(s as usize)<self.probes.len());
+            self.dirty_probe_slots.sort_unstable();
+            self.dirty_probe_slots.dedup();
+        }
     }
+    self.quiet=if changed||relight||moved||film||self.field.woken>0||probes_changed||!self.dirty_probe_slots.is_empty(){0}else{self.quiet.saturating_add(1)};
     let side=self.reflection_map.width;
     let n=self.probes.len()as u32;
+    let batch=if self.compact{4u32}else{8u32};
     let (reflection_rays,first_layer)=if n==0||f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){
         (0,0)
-    }else if self.quiet>REFLECTION_SETTLE&&!probes_changed&&f.counts[3]%REFLECTION_REST!=0{
+    }else if changed||relight||high_rays>0||f.counts[3]==0||first_probes||(n<=4&&self.quiet<=REFLECTION_SETTLE){
+        self.probe_cursor=0;
+        self.dirty_probe_slots.clear();
+        (n*6*side*side,0)
+    }else if !self.dirty_probe_slots.is_empty(){
+        let start=self.dirty_probe_slots[0];
+        let mut count=1u32;
+        while (count as usize)<self.dirty_probe_slots.len()
+            && count<batch
+            && self.dirty_probe_slots[count as usize]==start+count
+        {
+            count+=1;
+        }
+        self.dirty_probe_slots.drain(..count as usize);
+        (count*6*side*side,start*6)
+    }else if self.quiet>REFLECTION_SETTLE&&f.counts[3]%REFLECTION_REST!=0{
         // The probes have settled, so the volumes only need an occasional look.
         (0,self.probe_cursor%n*6)
-    }else if n<=4&&self.quiet<=REFLECTION_SETTLE||changed||relight||probes_changed||high_rays>0||f.counts[3]==0{
-        self.probe_cursor=0;
-        (n*6*side*side,0)
     }else{
-        let batch=if self.quiet>REFLECTION_SETTLE{1}else if self.compact{4}else{8};
+        let step=if self.quiet>REFLECTION_SETTLE{1}else{batch};
         let start=self.probe_cursor%n;
-        let count=batch.min(n-start);
+        let count=step.min(n-start);
         self.probe_cursor=(start+count)%n;
         (count*6*side*side,start*6)
     };
@@ -694,6 +893,8 @@ impl Transport{
     f.counts[1]=self.nodes.len()as u32;f.counts[2]=lights.len()as u32;
     let valid_nodes=self.nodes.len();
     self.nodes.extend_from_slice(&self.rigid.rows);
+    debug_assert!(self.nodes.len()<=rigid::ROWS);
+    self.nodes.truncate(rigid::ROWS);
     if previous_nodes>self.nodes.len() { self.nodes.resize(previous_nodes,BoxProxy::default()); }
     if !self.nodes.is_empty(){q.write_buffer(&self.acceleration,0,bytemuck::cast_slice(&self.nodes))}
     self.nodes.truncate(valid_nodes);
@@ -1034,14 +1235,32 @@ impl Transport{
     }
     assert_eq!(rested,2*6*side*side);
 
+    // Shifting focus by 10 probes evicts only the 10 departing probes from slots 0..10,
+    // keeps all unchanged probes in their exact cached cubemap slots, and retraces only
+    // the 10 dirty slots in bounded batches (8 + 2) instead of retracing all active probes.
+    let kept_slot_10_before=transport.probes[10].id.clone();
+    let shift_x=(expected_cap as f32+19.)*10.;
     f.counts[3]=163;
-    let far_x=(total_probes-1)as f32*20.;
-    transport.update(&q,&mut f,vec3(far_x,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
-    assert_eq!(f.reflection_counts[2],expected_cap as u32*6*side*side);
+    transport.update(&q,&mut f,vec3(shift_x,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(transport.probes[10].id,kept_slot_10_before,"unchanged probe must retain its cached cubemap slot");
+    assert_eq!(f.reflection_counts[2],8*6*side*side,"only a bounded dirty batch (8) traces on the swap frame");
     assert_eq!(f.reflection_counts[3],0);
+    f.counts[3]=164;
+    transport.update(&q,&mut f,vec3(shift_x,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(f.reflection_counts[2],2*6*side*side,"remaining 2 dirty slots drain on the next frame");
+    assert_eq!(f.reflection_counts[3],8*6);
+    // Moving to the far end activates the last probe and drops probe_0, and vertical
+    // focus above 256 m or below -128 m flows unclamped into cluster_focus.
+    let far_x=(total_probes-1)as f32*20.;
+    f.counts[3]=165;
+    transport.update(&q,&mut f,vec3(far_x,1500.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(transport.cluster_focus[1],1500.);
     let far_ids:Vec<&str>=transport.probes.iter().map(|p|p.id.as_str()).collect();
     let last_id=format!("probe_{}",total_probes-1);
     assert!(far_ids.contains(&last_id.as_str())&&!far_ids.contains(&"probe_0"));
+    f.counts[3]=166;
+    transport.update(&q,&mut f,vec3(far_x,-600.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(transport.cluster_focus[1],-600.);
 
     // Real GPU verification: write a distinct color into cubemap slice (high slot past old 64 cap on 2048-layer GPUs)
     // via the D2Array storage view and sample it back via the hardware texture_cube_array view.
@@ -1417,5 +1636,68 @@ impl Transport{
     assert_eq!(bytes,38_768);
     assert!(bytes<49_152,"Frame uniform exceeds 49,152 B headroom: {bytes} B");
     assert!(bytes<=65_536,"Frame uniform exceeds 64 KiB WebGPU limit: {bytes} B");
+ }
+ #[test]fn dynamic_proxy_budget_never_starves_actors_and_prioritizes_by_solid_angle(){
+    // At 32,768 static proxies, dynamic actor GI keeps >8,000 slots; even at
+    // full mega-city art::scene::MAX_PROXIES (262,144) or extreme extra box
+    // counts, MIN_DYNAMIC_PROXIES is always reserved for moving actors.
+    assert!(dynamic_proxy_budget(32_768,0)>=8_192);
+    assert_eq!(dynamic_proxy_budget(art::scene::MAX_PROXIES,0),MIN_DYNAMIC_PROXIES);
+    assert_eq!(dynamic_proxy_budget(art::scene::MAX_PROXIES,50_000),MIN_DYNAMIC_PROXIES);
+    let mut boxes=Vec::new();
+    for i in 0..100{
+        // Far tiny boxes at indices 0..90, large close boxes at 90..100.
+        let p=if i<90{vec3(500.+i as f32*5.,0.,0.)}else{vec3((i-90)as f32,0.,0.)};
+        let half=if i<90{Vec3::splat(0.2)}else{Vec3::splat(4.)};
+        boxes.push(BoxProxy::bounds(p-half,p+half,Vec3::ONE,i as u32,0.));
+    }
+    let kept=prioritize_proxies(&boxes,Vec3::ZERO,10);
+    assert_eq!(kept,(90..100).collect::<Vec<_>>());
+ }
+ #[test]fn atmosphere_ranks_fog_volumes_by_camera_containment_and_importance(){
+    let mut env=world::Environment::default();
+    let mut atmo=world::climate::Atmosphere::default();
+    // 80 distant tiny volumes followed by a nearby large cloud (index 80) and a
+    // mist volume containing the eye (index 81).
+    for i in 0..80{
+        atmo.volumes.push(world::climate::Volume{
+            id:format!("far_{i}"),
+            center:[500.+i as f32*10.,20.,0.],
+            radii:[2.,2.,2.],
+            density:0.2,
+            seed:i as u32,
+            ..Default::default()
+        });
+    }
+    atmo.volumes.push(world::climate::Volume{
+        id:"near_hero".into(),
+        center:[0.,4.,-12.],
+        radii:[8.,6.,8.],
+        density:0.8,
+        seed:8001,
+        ..Default::default()
+    });
+    atmo.volumes.push(world::climate::Volume{
+        id:"eye_mist".into(),
+        kind:world::climate::Medium::Mist,
+        center:[0.,2.,0.],
+        radii:[10.,5.,10.],
+        density:0.5,
+        seed:8002,
+        ..Default::default()
+    });
+    env.atmosphere=Some(atmo);
+    let mut f=Frame::default();
+    let eye=vec3(0.,2.,0.);
+    f.eye=eye.extend(0.);
+    let proj=crate::lens::perspective_reverse_z(60f32.to_radians(),16./9.,0.1,1000.);
+    let view=Mat4::look_to_rh(eye,Vec3::NEG_Z,Vec3::Y);
+    f.clip=proj*view;
+    let weather=world::climate::Weather::from(&env);
+    f.atmosphere(&env,&weather,None);
+    assert_eq!(f.air_counts[0]as usize,world::climate::MAX_VOLUMES);
+    let seeds:Vec<u32>=f.air[..f.air_counts[0]as usize].iter().map(|c|c.style[0]).collect();
+    assert!(seeds.contains(&8001),"nearby in-frustum fog volume past index 63 must be admitted");
+    assert!(seeds.contains(&8002),"fog volume containing the camera eye must be admitted");
  }
 }

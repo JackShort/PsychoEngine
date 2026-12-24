@@ -166,7 +166,7 @@ fn expand(
         return Ok(());
     }
     if list.len() > MAX_NODES {
-        return Err("graph exceeds 48 nodes".into());
+        return Err(format!("graph exceeds {MAX_NODES} nodes"));
     }
     let mut reserved = BTreeSet::new();
     for node in list.iter() {
@@ -226,7 +226,7 @@ fn expand(
         }
 
         if result.len() + def.nodes.len() > MAX_NODES {
-            return Err("expanded graph exceeds 48 nodes".into());
+            return Err(format!("expanded graph exceeds {MAX_NODES} nodes"));
         }
         let mut controls = call.controls;
         for (name, p) in &def.controls {
@@ -257,7 +257,7 @@ fn expand(
         result.extend(body(def, &wires, &controls)?);
     }
     if result.len() > MAX_NODES {
-        return Err("expanded graph exceeds 48 nodes".into());
+        return Err(format!("expanded graph exceeds {MAX_NODES} nodes"));
     }
     *list = result;
     if infer {

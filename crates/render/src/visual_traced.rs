@@ -7,7 +7,10 @@
 //! whenever their traced instance is active. See traced.rs.
 use super::*;
 use crate::traced::{Library, TriangleSurface};
-use art::trace::{Cooked, Triangle, model_triangles, opaque, rigid_piece};
+use art::trace::{
+    Bounds, COARSE_FALLBACK_TRIANGLES, Cooked, MODEL_TRIANGLES, Triangle, decimate_for_trace,
+    model_triangles, opaque, rigid_piece,
+};
 use std::collections::BTreeMap;
 
 /// Whether this piece of a part can be replaced by its triangles. The
@@ -131,19 +134,27 @@ pub(super) fn instance_tint(part: &Part, state_tint: Vec3) -> Vec3 {
     }
 }
 
+struct TraceCandidate {
+    root_idx: usize,
+    part_idx: usize,
+    pieces: Vec<bool>,
+    repeat_key: u32,
+    world: Mat4,
+    score: f32,
+}
+
 impl Planner {
     /// Build the model trees of every qualifying rigid opaque part (static,
-    /// static-body, and moving rigid) within `budget` rows and record each
-    /// part's traced pieces and stable TLAS slot.
+    /// static-body, and moving rigid) within `budget` rows, prioritizing larger
+    /// and closer world surfaces (and emissive bounce emitters) over tiny
+    /// distant clutter when approaching `VISUAL_ROWS`.
     pub(super) fn trace(&mut self, catalog: &Catalog, cooked: &Cooked, stream: &Stream, budget: usize) -> Library {
         let mut library = Library::new(budget);
-        // Share one resident model BLAS/triangle tree across static and dynamic
-        // placements of the same model + piece mask (+ override layer/repeat when present).
-        let mut trees: BTreeMap<(usize, bool, Option<u32>, u32, Vec<bool>), Option<usize>> = BTreeMap::new();
-        for root in &mut self.roots {
+        let mut candidates = Vec::new();
+        for (root_idx, root) in self.roots.iter_mut().enumerate() {
             let direct = root.controller.as_deref() == Some(root.id.as_str());
             let reachable = root.visible || direct;
-            for part in &mut root.parts {
+            for (part_idx, part) in root.parts.iter_mut().enumerate() {
                 let model = &catalog.models[part.slot];
                 part.traced = vec![false; model.pieces.len()];
                 part.traced_slot = None;
@@ -154,25 +165,110 @@ impl Planner {
                 if !pieces.contains(&true) {
                     continue;
                 }
-                let repeat_key = if part.override_layer.is_some() || (part.imported && (part.finish.repeat - 1.).abs() > 1e-6) {
+                let repeat_key = if part.override_layer.is_some()
+                    || (part.imported && (part.finish.repeat - 1.).abs() > 1e-6)
+                {
                     part.finish.repeat.to_bits()
                 } else {
                     1.0f32.to_bits()
                 };
-                let key = (part.slot, part.imported, part.override_layer, repeat_key, pieces.clone());
-                let tree = *trees.entry(key).or_insert_with(|| {
-                    let mut triangles = model_triangles(model, stream, &pieces, part.imported);
-                    let surfaces = model_surfaces(model, stream, &pieces, part.imported, part.override_layer, &part.finish, &mut triangles);
-                    library.model_with_surfaces(&triangles, &surfaces, cooked.model(part.slot, part.imported, &pieces))
-                });
-                let Some(tree) = tree else { continue };
                 let world = root.fallback * part.local;
-                let tint = instance_tint(part, Vec3::ONE);
-                let active = root.visible && (0..pieces.len().min(32)).all(|i| !pieces[i] || (part.section_mask & (1u32 << i)) != 0);
-                if let Some(slot) = library.place_instance(tree, world, tint, part.emission, root.tag, root.movable, active) {
-                    part.traced = pieces;
-                    part.traced_slot = Some(slot);
+                let mut bounds = Bounds::EMPTY;
+                let mut emissive = part.emission > 0.;
+                for (piece, &on) in model.pieces.iter().zip(&pieces) {
+                    if on {
+                        let b = Bounds {
+                            lo: Vec3::from_array(piece.min),
+                            hi: Vec3::from_array(piece.max),
+                        }
+                        .transform(world);
+                        bounds = bounds.union(b);
+                        if part.imported && Vec3::from_array(piece.material.glow).max_element() > 0. {
+                            emissive = true;
+                        }
+                    }
                 }
+                let area = bounds.area();
+                let dist = if bounds.valid() { bounds.center().length() } else { 0. };
+                let mut score = if area.is_finite() && dist.is_finite() {
+                    area / (1.0 + dist * 0.02)
+                } else {
+                    0.0
+                };
+                if emissive {
+                    score *= 4.0;
+                }
+                candidates.push(TraceCandidate {
+                    root_idx,
+                    part_idx,
+                    pieces,
+                    repeat_key,
+                    world,
+                    score,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.root_idx.cmp(&b.root_idx))
+                .then_with(|| a.part_idx.cmp(&b.part_idx))
+        });
+
+        // Share one resident model BLAS/triangle tree across static and dynamic
+        // placements of the same model + piece mask (+ override layer/repeat when present).
+        let mut trees: BTreeMap<(usize, bool, Option<u32>, u32, Vec<bool>), Option<usize>> = BTreeMap::new();
+        for cand in candidates {
+            let root = &mut self.roots[cand.root_idx];
+            let part = &mut root.parts[cand.part_idx];
+            let model = &catalog.models[part.slot];
+            let key = (part.slot, part.imported, part.override_layer, cand.repeat_key, cand.pieces.clone());
+            let tree = *trees.entry(key).or_insert_with(|| {
+                let mut triangles = model_triangles(model, stream, &cand.pieces, part.imported);
+                let mut surfaces = model_surfaces(
+                    model,
+                    stream,
+                    &cand.pieces,
+                    part.imported,
+                    part.override_layer,
+                    &part.finish,
+                    &mut triangles,
+                );
+                if triangles.len() > MODEL_TRIANGLES {
+                    let (coarse, keep) = decimate_for_trace(&triangles, COARSE_FALLBACK_TRIANGLES);
+                    triangles = coarse;
+                    surfaces = keep
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(new_row, old_idx)| {
+                            let mut s = *surfaces.get(old_idx)?;
+                            s.row = new_row;
+                            Some(s)
+                        })
+                        .collect();
+                }
+                library.model_with_surfaces(
+                    &triangles,
+                    &surfaces,
+                    cooked.model(part.slot, part.imported, &cand.pieces),
+                )
+            });
+            let Some(tree) = tree else { continue };
+            let tint = instance_tint(part, Vec3::ONE);
+            let active = root.visible
+                && (0..cand.pieces.len().min(32))
+                    .all(|i| !cand.pieces[i] || (part.section_mask & (1u32 << i)) != 0);
+            if let Some(slot) = library.place_instance(
+                tree,
+                cand.world,
+                tint,
+                part.emission,
+                root.tag,
+                root.movable,
+                active,
+            ) {
+                part.traced = cand.pieces;
+                part.traced_slot = Some(slot);
             }
         }
         library

@@ -163,21 +163,39 @@ impl Router {
         let rtl = owner.paint.text.rtl && !vertical;
         // Arrows wrap around the list. The D-pad stops at its ends so the
         // same press can leave the list for whatever lies beyond it.
-        let (step, wrap): (isize, bool) = match (key, vertical) {
-            ("TabNext", _) => (1, true),
-            ("TabPrevious", _) => (-1, true),
-            ("ArrowRight", false) | ("ArrowDown", true) => (1, true),
-            ("ArrowLeft", false) | ("ArrowUp", true) => (-1, true),
-            ("DPadRight", false) | ("DPadDown", true) => (1, false),
-            ("DPadLeft", false) | ("DPadUp", true) => (-1, false),
-            ("Home", _) => (-64, false),
-            ("End", _) => (64, false),
+        enum TabMove {
+            Step { delta: isize, wrap: bool },
+            First,
+            Last,
+        }
+        let movement = match (key, vertical) {
+            ("TabNext", _) => TabMove::Step {
+                delta: 1,
+                wrap: true,
+            },
+            ("TabPrevious", _) => TabMove::Step {
+                delta: -1,
+                wrap: true,
+            },
+            ("ArrowRight", false) | ("ArrowDown", true) => TabMove::Step {
+                delta: 1,
+                wrap: true,
+            },
+            ("ArrowLeft", false) | ("ArrowUp", true) => TabMove::Step {
+                delta: -1,
+                wrap: true,
+            },
+            ("DPadRight", false) | ("DPadDown", true) => TabMove::Step {
+                delta: 1,
+                wrap: false,
+            },
+            ("DPadLeft", false) | ("DPadUp", true) => TabMove::Step {
+                delta: -1,
+                wrap: false,
+            },
+            ("Home", _) => TabMove::First,
+            ("End", _) => TabMove::Last,
             _ => return Ok(None),
-        };
-        let step = if rtl && !shoulder && step.abs() == 1 {
-            -step
-        } else {
-            step
         };
         let list = t
             .tabs_of(&owner.id)
@@ -186,22 +204,28 @@ impl Router {
         if list.is_empty() {
             return Ok(None);
         }
-        let len = list.len() as isize;
-        let current = if shoulder {
-            list.iter().position(|n| n.flag("selected"))
-        } else {
-            list.iter().position(|n| n.id == self.input.focus)
+        let next = match movement {
+            TabMove::First => 0,
+            TabMove::Last => list.len() - 1,
+            TabMove::Step { delta, wrap } => {
+                let step = if rtl && !shoulder { -delta } else { delta };
+                let len = list.len() as isize;
+                let current = if shoulder {
+                    list.iter().position(|n| n.flag("selected"))
+                } else {
+                    list.iter().position(|n| n.id == self.input.focus)
+                };
+                let at = current.map_or(if step > 0 { -1 } else { len }, |i| i as isize);
+                let mut idx = at + step;
+                if wrap {
+                    idx = idx.rem_euclid(len);
+                } else if !(0..len).contains(&idx) {
+                    return Ok(None);
+                }
+                idx as usize
+            }
         };
-        let at = current.map_or(if step > 0 { -1 } else { len }, |i| i as isize);
-        let mut next = at + step;
-        if step.abs() > 1 {
-            next = next.clamp(0, len - 1)
-        } else if wrap {
-            next = next.rem_euclid(len)
-        } else if !(0..len).contains(&next) {
-            return Ok(None);
-        }
-        let tab = list[next as usize];
+        let tab = list[next];
         self.focus(t, &tab.id, e)?;
         if shoulder || owner.attr("activation") != Some("manual") {
             self.tab_select(t, e, tab)

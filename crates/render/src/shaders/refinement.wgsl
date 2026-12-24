@@ -79,6 +79,7 @@ const FOLIAGE_DENSE:u32=128u;
 const SW_CLUSTER_MAX_PX:f32=64.;
 const SW_TRI_MAX_PX:f32=4.;
 const SW_MAX_TRIS:u32=512u;
+const SW_MAX_BBOX_PIXELS:i32=4096;
 const FOLIAGE_DENSE_TRI_PX:f32=6.;
 
 struct Box {mid:vec3f,extent:vec3f}
@@ -147,6 +148,32 @@ fn screen_extent_px(box:Box)->f32{
   if front<=camera_near()*1.25{return 1e6;}
   return min(1e6,2.*length(box.extent)*f.lens.x/front);
 }
+// Exact conservative screen-space pixel bounding box check over all 8 AABB
+// corners. By convexity of perspective projection on w > 0, every triangle
+// inside `box` projects within [lo, hi], so if all corners stay safely ahead
+// of the near guard and the padded pixel bbox fits inside SW_MAX_BBOX_PIXELS,
+// `vis_raster.wgsl` is guaranteed never to drop a triangle.
+fn sw_bbox_safe(box:Box)->bool{
+  let near_guard=camera_near()*1.25;
+  let dim=f.screen.xy;
+  let dim_i=vec2i(dim);
+  var lo=vec2f(1e30);
+  var hi=vec2f(-1e30);
+  for(var corner=0u;corner<8u;corner++){
+    let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
+    let c=f.clip*vec4f(box.mid+dir*box.extent,1.);
+    if c.w<=near_guard{return false;}
+    let p=(c.xy/c.w*vec2f(.5,-.5)+.5)*dim;
+    lo=min(lo,p);
+    hi=max(hi,p);
+  }
+  let min_px=max(vec2i(0),vec2i(ceil(lo-1.5)));
+  let max_px=min(dim_i-vec2i(1),vec2i(floor(hi+0.5)));
+  if min_px.x>max_px.x||min_px.y>max_px.y{return true;}
+  let span=max_px-min_px+vec2i(1);
+  if span.x>SW_MAX_BBOX_PIXELS||span.y>SW_MAX_BBOX_PIXELS{return false;}
+  return span.x*span.y<=SW_MAX_BBOX_PIXELS;
+}
 // Only non-fallback (parent/leaf) small clusters route to compute SW raster,
 // keeping fallback support spans contiguous on hardware.
 fn is_sw_node(flags:u32,reason:u32)->bool{
@@ -171,7 +198,7 @@ fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:
       if tris>0u{
         let ext_px=screen_extent_px(box);
         let tri_px=ext_px/sqrt(max(1.,f32(tris)));
-        if f.rtt.x==0u&&(placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS{
+        if f.rtt.x==0u&&(placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS&&sw_bbox_safe(box){
           flags|=SW_RASTER;
         }
         if (placement.control.y&PLACE_FOLIAGE)!=0u&&tri_px<=FOLIAGE_DENSE_TRI_PX{

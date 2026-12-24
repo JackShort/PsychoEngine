@@ -24,6 +24,9 @@ pub fn ray(matrix: [f32; 16], size: [f32; 2], point: [f32; 2]) -> Option<(Vec3, 
     (start.is_finite() && direction.is_finite()).then_some((start, direction))
 }
 
+const MAX_RAYMARCH_DISTANCE: f32 = 100_000.;
+const NEAR_RAYMARCH_DISTANCE: f32 = 2000.;
+
 fn ground(terrain: &world::Terrain, a: Vec3, dir: Vec3) -> Option<Vec3> {
     if terrain.form == world::Landform::Void {
         return None;
@@ -38,11 +41,13 @@ fn ground(terrain: &world::Terrain, a: Vec3, dir: Vec3) -> Option<Vec3> {
     if h <= 0. {
         return None;
     }
-    for _ in 0..512 {
-        let next = last + (h * 0.33).clamp(0.16, 32.);
-        if next > 2000. {
-            break;
-        }
+    for _ in 0..768 {
+        let step = if last <= NEAR_RAYMARCH_DISTANCE {
+            (h * 0.33).clamp(0.16, 32.)
+        } else {
+            (h * 0.33).clamp((last * 0.01).max(4.), (last * 0.05).max(32.))
+        };
+        let next = (last + step).min(MAX_RAYMARCH_DISTANCE);
         h = height(next);
         if h <= 0. {
             let mut hi = next;
@@ -56,6 +61,9 @@ fn ground(terrain: &world::Terrain, a: Vec3, dir: Vec3) -> Option<Vec3> {
             }
             let p = point(hi);
             return (!terrain.hole(p.x, p.z)).then_some(p);
+        }
+        if next >= MAX_RAYMARCH_DISTANCE {
+            break;
         }
         last = next
     }
@@ -126,7 +134,7 @@ fn check_obstruction(
         let query = world::physics::PhysicsQuery::Ray {
             origin: origin.to_array(),
             direction: dir.to_array(),
-            distance: nearest.min(100000.),
+            distance: nearest.min(MAX_RAYMARCH_DISTANCE),
             filter: world::physics::QueryFilter {
                 ignore: ignore.clone(),
                 mask,
@@ -243,7 +251,7 @@ pub fn pick_ray(
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.001)
             .map(|v| v as f32)
-            .unwrap_or_else(|| (n.local.width * 0.002).clamp(0.05, 4.0));
+            .unwrap_or_else(|| (n.local.width * 0.002).clamp(0.01, 500.0));
         let height_m = width_m * (n.local.height / n.local.width.max(1.0));
         let point = origin + dir * t;
         let rel = point - center;
@@ -475,4 +483,21 @@ fn viewport_center_picks_terrain_with_and_without_perspective() {
         assert!(ground(&flat, a, d).unwrap().length() < 0.002);
     }
     assert!(ray([0.; 16], [1280., 720.], [0., 0.]).is_none());
+}
+
+#[test]
+fn terrain_raymarch_reaches_100_km_with_adaptive_steps() {
+    let flat = world::Terrain::default();
+    for (alt, dist) in [(500., 25_000.), (1000., 90_000.)] {
+        let origin = Vec3::new(0., alt, 0.);
+        let dir = Vec3::new(0., -alt, -dist).normalize();
+        let hit = ground(&flat, origin, dir).unwrap_or_else(|| panic!("missed at {dist} m"));
+        assert!(
+            (hit - Vec3::new(0., 0., -dist)).length() < 0.25,
+            "inaccurate hit at {dist} m: {hit:?}"
+        );
+    }
+    let far_origin = Vec3::new(0., 1000., 0.);
+    let far_dir = Vec3::new(0., -1000., -150_000.).normalize();
+    assert!(ground(&flat, far_origin, far_dir).is_none());
 }

@@ -421,12 +421,15 @@ fn a_long_battle_mixes_whole_and_an_endless_one_is_refused() {
     // Nothing in the long mix steps further than the short takes do.
     let step = |v: &[Vec2]| v.windows(2).map(|w| (w[1] - w[0]).abs().max_element()).fold(0., f32::max);
     assert!(step(&mix.frames) <= step(&tail).max(step(&head)) * 1.001);
-    // A minute of a full voice pool is refused with what to change.
-    let events = (0..64 * 30)
-        .map(|i| json!({"cue":"shot","sample":i/64*96000,"at":[2,1,-20],"pitch":1.01}))
+    // Offline mixes also accept >4096 listener keys (no 68-second hard cap).
+    let keys = (0..4100)
+        .map(|i| json!({"sample": i * 800, "eye": [0, 1.6, 0], "target": [0, 1.6, -1]}))
         .collect::<Vec<_>>();
-    let error = render(&mut bank, &request(json!({"samples":2_880_000,"loops":false,"events":events}))).err().unwrap();
-    assert!(error.contains("million voice units") && error.contains("graphMix.voices"), "{error}");
+    let long_listeners = render(
+        &mut bank,
+        &request(json!({"samples": 4800, "loops": false, "listeners": keys, "events": [{"cue": "shot", "sample": 0, "at": [2, 1, -20]}]})),
+    );
+    assert!(long_listeners.is_ok(), "{:?}", long_listeners.err());
 }
 #[test]
 fn panning_modes_place_a_source_and_the_legacy_mix_is_untouched() {
@@ -468,7 +471,7 @@ fn panning_modes_place_a_source_and_the_legacy_mix_is_untouched() {
         json!({"headRadius":0.5}),
         json!({"air":-1}),
         json!({"distance":{"model":"linear","rolloff":2}}),
-        json!({"occlusion":{"rays":12}}),
+        json!({"occlusion":{"rays":65}}),
         json!({"occlusion":{"surfaces":{"wall":"brick"}}}),
         json!({"portals":[{"id":"door","zones":["nowhere"],"center":[0,0,0],"halfExtents":[1,1,1]}]}),
         json!({"unknown":1}),
@@ -1359,4 +1362,21 @@ fn a_live_listener_jumps_with_the_rooms_when_the_frame_shifts() {
         let (jumps, glides) = (apart(play(Some(12), true, first)), apart(play(Some(12), false, first)));
         assert!(jumps < 0.1 && glides > 0.3, "{first}: {jumps} {glides}");
     }
+}
+
+#[test]
+fn occlusion_probe_traces_up_to_64_rays_without_disc_panic() {
+    let config: Occlusion = serde_json::from_value(json!({
+        "rays": 32,
+        "radius": 0.5,
+        "budget": 10000
+    }))
+    .unwrap();
+    config.validate().unwrap();
+    let physics = crate::Physics::new(crate::PhysicsConfig::default()).unwrap();
+    let terrain = crate::Terrain::default();
+    let mut tracer = Tracer::new(&physics, &terrain, &config);
+    let obs = tracer.path(glam::vec3(0., 2., 0.), glam::vec3(0., 2., -10.), 32).unwrap();
+    assert_eq!(tracer.rays, 32);
+    assert_eq!(obs, Obstruction::CLEAR);
 }

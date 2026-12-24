@@ -7,26 +7,26 @@ use crate::Landform;
 /// The scene loader validates all authored heights once. Check indexing and
 /// noise preconditions here too so an ad-hoc malformed query cannot panic.
 pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
-    if !(1.0..=200.).contains(&t.wavelength)
-        || !(0.0..=32.).contains(&t.relief)
-        || !(-40.0..=40.).contains(&t.elevation)
-        || !(1.0..=80.).contains(&t.shore)
-        || !t.center.iter().all(|x| x.abs() <= 512.)
-        || !t.radius.iter().all(|x| (1.0..=256.).contains(x))
-        || t.brushes.len() > 128
+    if !(1.0..=10_000.).contains(&t.wavelength)
+        || !(0.0..=10_000.).contains(&t.relief)
+        || !(-10_000.0..=10_000.).contains(&t.elevation)
+        || !(1.0..=10_000.).contains(&t.shore)
+        || !t.center.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)
+        || !t.radius.iter().all(|x| (1.0..=100_000.).contains(x))
+        || t.brushes.len() > 4096
         || t.brushes.iter().any(|b| {
-            !b.center.iter().all(|x| x.abs() <= 512.)
-                || !(0.5..=256.).contains(&b.radius)
+            !b.center.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)
+                || !(0.5..=100_000.).contains(&b.radius)
                 || !(0.0..=0.99).contains(&b.core)
-                || !(-40.0..=40.).contains(&b.add)
-                || b.level.is_some_and(|y| !(-40.0..=40.).contains(&y))
+                || !(-10_000.0..=10_000.).contains(&b.add)
+                || b.level.is_some_and(|y| !(-10_000.0..=10_000.).contains(&y))
         })
         || t.field.as_ref().is_some_and(|f| {
-            !(2..=513).contains(&f.columns)
-                || !(2..=513).contains(&f.rows)
-                || f.cm.len() != f.columns * f.rows
+            !(2..=4097).contains(&f.columns)
+                || !(2..=4097).contains(&f.rows)
+                || f.columns.checked_mul(f.rows) != Some(f.cm.len())
                 || !(0.25..=128.).contains(&f.spacing)
-                || !t.placed(f, 512.)
+                || !t.placed(f, 100_000.)
         })
     {
         return Err("Invalid terrain sampling dimensions".into());
@@ -165,7 +165,7 @@ pub(in crate::physics) fn cast(
     t: &Terrain,
     accept: impl Fn(Cast) -> bool,
 ) -> Option<Cast> {
-    let top = 80.;
+    let top = t.max_height_bound();
     if t.form == Landform::Void || m.bounds().min.y > top + CAST_EPS {
         return None;
     }

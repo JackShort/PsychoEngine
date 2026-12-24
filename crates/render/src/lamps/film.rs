@@ -40,14 +40,13 @@ impl Lamps {
         if operations.is_empty() {
             return Ok(&self.current);
         }
-        if operations.len() > 8 || self.overridden || self.rows.count(self.sources.len()) + self.cells.rows() != self.current.len() {
+        if self.overridden || self.rows.count(self.sources.len()) + self.cells.rows() != self.current.len() {
             return Err("invalid film light controls".into());
         }
-        let mut edited = Vec::new();
-        for (i, cue) in operations.iter().enumerate() {
-            if !world::valid_id(cue.name())
-                || operations[..i].iter().any(|v| v.name() == cue.name())
-            {
+        let mut seen_names = std::collections::HashSet::with_capacity(operations.len());
+        let mut edited = std::collections::HashSet::new();
+        for cue in operations {
+            if !world::valid_id(cue.name()) || !seen_names.insert(cue.name()) {
                 return Err("invalid or repeated film light".into());
             }
             match cue {
@@ -63,10 +62,9 @@ impl Lamps {
                         continue;
                     }
                     let index = index.ok_or("missing film dimmer target")?;
-                    if index >= MAX_LAMPS || edited.contains(&index) || !(0.0..=1.).contains(dimmer) {
+                    if index >= MAX_LAMPS || !edited.insert(index) || !(0.0..=1.).contains(dimmer) {
                         return Err("invalid or duplicate film dimmer".into());
                     }
-                    edited.push(index);
                     self.current[index].color_watts[3] *= *dimmer;
                 }
                 Cue::Add {
@@ -79,7 +77,7 @@ impl Lamps {
                     spot,
                 } => {
                     if self.current.len() >= MAX_LAMPS
-                        || position.iter().any(|v| !(-10000.0..=10000.).contains(v))
+                        || position.iter().any(|v| !v.is_finite())
                         || linear_rgb.iter().any(|v| !(0.0..=1.).contains(v))
                     {
                         return Err("invalid film light or renderer capacity exceeded".into());
@@ -202,5 +200,48 @@ mod tests {
         assert_eq!(fixture.pos_radius, [1., 2., 3., 8.]);
         assert_eq!(fixture.color_watts[..3], [0.2, 0.6, 1.]);
         assert_eq!(fixture.cone[1], 0.5);
+    }
+
+    #[test]
+    fn allows_many_film_dims_and_adds_and_unclamped_world_positions() {
+        let mut lamps = setup(24);
+        let original = lamps.current.clone();
+        let mut ops = Vec::new();
+        for i in 0..20 {
+            ops.push(Cue::Dim {
+                id: format!("dim{i}"),
+                source: format!("lamp{i}"),
+                dimmer: 0.5,
+            });
+        }
+        for i in 0..12 {
+            ops.push(Cue::Add {
+                id: format!("add{i}"),
+                position: [50_000. + i as f32, 25_000., -80_000.],
+                linear_rgb: [1., 0.8, 0.6],
+                lumens: 300.,
+                radius: 10.,
+                scattering: 0.,
+                spot: None,
+            });
+        }
+        let out = lamps.direct(&ops).unwrap();
+        assert_eq!(out.len(), 24 + 12);
+        for i in 0..20 {
+            assert_eq!(out[i].color_watts[3], original[i].color_watts[3] * 0.5);
+        }
+        assert_eq!(out[24].pos_radius, [50_000., 25_000., -80_000., 10.]);
+        // Non-finite positions are still rejected.
+        let mut lamps2 = setup(1);
+        let bad = Cue::Add {
+            id: "nan".into(),
+            position: [f32::NAN, 0., 0.],
+            linear_rgb: [1., 1., 1.],
+            lumens: 100.,
+            radius: 5.,
+            scattering: 0.,
+            spot: None,
+        };
+        assert!(lamps2.direct(&[bad]).is_err());
     }
 }

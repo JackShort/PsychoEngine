@@ -265,7 +265,7 @@ fn authored_partitions_validate_even_before_visiting() {
         ("/references", json!(["missing"])),
         ("/scenes/hall/roots", json!(["marker"])),
         ("/scenes/hall/camera", json!("beacon")),
-        ("/scenes/hall/terrain/elevation", json!(9000)),
+        ("/scenes/hall/terrain/elevation", json!(20000)),
         ("/scenes/hall/environment/fog", json!(-1)),
     ] {
         let mut cfg = json!(config(&base));
@@ -411,7 +411,7 @@ fn reload_on_second_level_dispatches_against_its_stage() {
 }
 
 #[test]
-fn levels_allow_up_to_1024_local_lights() {
+fn levels_allow_more_than_1024_local_lights_and_large_opening_state_when_unconstrained() {
     let make = |count: usize| {
         let mut p = fixture("return {step(){return {}}}");
         for i in 0..count {
@@ -432,6 +432,23 @@ fn levels_allow_up_to_1024_local_lights() {
     };
     assert!(make(256).validate().is_ok());
     assert!(make(1024).validate().is_ok());
-    let err = make(1025).validate().unwrap_err();
-    assert!(err.contains("at most 1024 local lights"), "{err}");
+    assert!(make(1200).validate().is_ok());
+
+    let mut big_state = fixture("return {step(){return {}}}");
+    big_state
+        .game
+        .play
+        .as_mut()
+        .unwrap()
+        .levels
+        .as_mut()
+        .unwrap()
+        .scenes
+        .get_mut("dock")
+        .unwrap()
+        .state
+        .insert("blob".into(), json!("x".repeat(48 * 1024)));
+    assert!(big_state.validate().is_ok());
+    big_state.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
+    assert!(big_state.validate().is_err());
 }

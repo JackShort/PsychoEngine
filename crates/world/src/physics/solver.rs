@@ -17,7 +17,7 @@ mod groups;
 pub(super) use groups::{Groups, Watch};
 
 const MARGIN: f64 = 0.00025;
-const MAX_IMPACTS: usize = 4096;
+const MAX_IMPACTS: usize = 65_536;
 /// Change of lift, in multiples of its weight, that wakes a sleeping body.
 const LIFT_CHANGE: f32 = 0.01;
 const MAX_CANDIDATES: usize = crate::budgets::SAFE_MAX_COUNT;
@@ -1032,9 +1032,9 @@ impl<'a> Scene<'a> {
     ) -> Result<()> {
         let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd) || self.part.is_some_and(Groups::ccd);
         let mut left = self.dt;
-        for _ in 0..=MAX_IMPACTS {
+        for impact in 0..=MAX_IMPACTS {
             let mut fraction = 1.;
-            if ccd {
+            if ccd && impact < MAX_IMPACTS {
                 let mut touches = vec![];
                 let candidates = self.swept(bodies, left, memory.scratch.near())?;
                 let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
@@ -1139,7 +1139,7 @@ impl<'a> Scene<'a> {
                 return Ok(());
             }
         }
-        Err("Physics CCD impact budget exceeded".into())
+        Ok(())
     }
 }
 

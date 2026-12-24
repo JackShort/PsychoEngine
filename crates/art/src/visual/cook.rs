@@ -16,6 +16,8 @@ struct Cook<'a> {
     known: BTreeMap<String, u32>,
     vertices: usize,
     indices: usize,
+    max_clustered_vertices: usize,
+    max_clustered_indices: usize,
     deltas: usize,
 }
 impl Cook<'_> {
@@ -54,6 +56,7 @@ impl Cook<'_> {
                 }
                 if let Some(name) = &v.asset {
                     let slot = self.catalog.models.len() as u32;
+                    let page_start = FIRST_DETAIL + self.details.len() as u32;
                     let settings = self
                         .project
                         .assets
@@ -64,12 +67,22 @@ impl Cook<'_> {
                         settings,
                         slot,
                         self.base.indices.len() as u32,
-                        FIRST_DETAIL + self.details.len() as u32,
+                        page_start,
                         &mut data,
                         &mut self.catalog.hierarchy,
                         &mut self.details,
                     )?;
-                    if reason != "clustered" {
+                    if reason == "clustered" {
+                        let page_end = FIRST_DETAIL + self.details.len() as u32;
+                        for page_id in page_start..page_end {
+                            if let Some(page) = self.details.get(&page_id) {
+                                self.max_clustered_vertices =
+                                    self.max_clustered_vertices.max(page.vertices.len());
+                                self.max_clustered_indices =
+                                    self.max_clustered_indices.max(page.indices.len());
+                            }
+                        }
+                    } else {
                         self.catalog.conventional.insert(slot, reason.into());
                     }
                 }
@@ -77,12 +90,12 @@ impl Cook<'_> {
                 self.indices += data.stream.indices.len() + data.detail.indices.len();
                 self.deltas += data.stream.deltas.len() + data.detail.deltas.len();
                 let geom = self.project.budgets().geometry;
-                if self.vertices > geom.vertices
-                    || self.indices > geom.indices
-                {
+                let resident_v = self.vertices.saturating_add(self.max_clustered_vertices);
+                let resident_i = self.indices.saturating_add(self.max_clustered_indices);
+                if resident_v > geom.vertices || resident_i > geom.indices {
                     return Err(format!(
-                        "visual geometry budget exceeded: observed {} vertices (limit {}) and {} indices (limit {})",
-                        self.vertices, geom.vertices, self.indices, geom.indices
+                        "visual geometry budget exceeded: resident floor {resident_v} vertices (limit {}) and {resident_i} indices (limit {})",
+                        geom.vertices, geom.indices
                     ));
                 }
                 if self.deltas > max_morph_deltas(native)
@@ -168,6 +181,8 @@ pub fn compile(
         known: BTreeMap::new(),
         vertices: 0,
         indices: 0,
+        max_clustered_vertices: 0,
+        max_clustered_indices: 0,
         deltas: 0,
     };
     for e in &project.scene.entities {
@@ -182,11 +197,31 @@ pub fn compile(
     c.catalog.validate_for(c.base, native)?;
     let geom = project.budgets().geometry;
     let page_limit = crate::refinement::Limits::for_native(native).detail_pages;
-    let total_v = c.base.vertices.len() + c.details.values().map(|s| s.vertices.len()).sum::<usize>();
-    let total_i = c.base.indices.len() + c.details.values().map(|s| s.indices.len()).sum::<usize>();
-    if c.details.len() > page_limit || total_v > geom.vertices || total_i > geom.indices {
+    let clustered_pages: BTreeSet<u32> = c
+        .catalog
+        .hierarchy
+        .iter()
+        .flat_map(|g| g.nodes.iter().map(|n| n.geometry[0]))
+        .filter(|&page| page != 0)
+        .collect();
+    let mut fixed_v = c.base.vertices.len();
+    let mut fixed_i = c.base.indices.len();
+    let mut max_clustered_v = 0usize;
+    let mut max_clustered_i = 0usize;
+    for (page_id, stream) in &c.details {
+        if clustered_pages.contains(page_id) {
+            max_clustered_v = max_clustered_v.max(stream.vertices.len());
+            max_clustered_i = max_clustered_i.max(stream.indices.len());
+        } else {
+            fixed_v = fixed_v.saturating_add(stream.vertices.len());
+            fixed_i = fixed_i.saturating_add(stream.indices.len());
+        }
+    }
+    let resident_v = fixed_v.saturating_add(max_clustered_v);
+    let resident_i = fixed_i.saturating_add(max_clustered_i);
+    if c.details.len() > page_limit || resident_v > geom.vertices || resident_i > geom.indices {
         return Err(format!(
-            "visual geometry or page budget exceeded: {} pages (limit {page_limit}), {total_v} vertices (limit {}), {total_i} indices (limit {})",
+            "visual geometry or page budget exceeded: {} pages (limit {page_limit}), resident floor {resident_v} vertices (limit {}), {resident_i} indices (limit {})",
             c.details.len(),
             geom.vertices,
             geom.indices

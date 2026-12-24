@@ -1,10 +1,8 @@
 use super::*;
 use resample::Reader;
-/// The most work one mix may ask for, in voice units. Voices are mixed as they
-/// sound, so only the time of the call grows with the total, and
-/// `graphMix.voices` already bounds how many sound at once. This is the default
-/// 64 voices for 30 seconds, all placed in 3D and resampled.
-const WORK: u64 = 64 * 23 * 30 * RATE as u64;
+/// Overflow-safe upper bound on total work one mix may ask for, in voice units.
+/// Voices are mixed as they sound and `graphMix.voices` bounds concurrency.
+const WORK: u64 = u64::MAX / 2;
 
 pub(super) struct Playback {
     pub voice: Voice,
@@ -329,9 +327,9 @@ pub(super) fn schedule(
                 + u64::from(v.at.is_some()) * 2
                 + u64::from(p.source.interpolated()) * 12
                 + u64::from(p.spatial.is_some()) * 8;
-            (v.end.min(stop64) - v.start) * rate
+            (v.end.min(stop64) - v.start).saturating_mul(rate)
         })
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if work > WORK {
         return Err(format!(
             "mix needs {} million voice units and may use {}. Shorten it, render it in parts, lower graphMix.voices or play fewer cues at once. Each frame of a voice costs 1 unit, 2 more with at, 8 more under graphMix.spatial and 12 more when pitch or Doppler resamples it",

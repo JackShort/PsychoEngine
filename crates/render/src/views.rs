@@ -131,27 +131,21 @@ impl Renderer{
         first: View,
         lenses: &[Lens],
         extra: &[View],
-    ) -> ([View; MAX_VIEWS + world::MAX_RENDER_TARGETS], usize) {
-        let mut all = [first; MAX_VIEWS + world::MAX_RENDER_TARGETS];
-        let mut n = 1;
+    ) -> Vec<View> {
+        let mut all = Vec::with_capacity(1 + self.subs.len() + extra.len());
+        all.push(first);
         for (lens, sub) in lenses.iter().skip(1).zip(&self.subs) {
             let size = sub.targets.dimensions();
             let optic = lens.optic(size[0] as f32, size[1] as f32);
-            all[n] = View {
+            all.push(View {
                 eye: Vec3::from_array(lens.eye),
                 clip: optic.proj * optic.view,
                 px: optic.px,
                 compact: self.compact,
-            };
-            n += 1;
+            });
         }
-        for &view in extra {
-            if n < all.len() {
-                all[n] = view;
-                n += 1;
-            }
-        }
-        (all, n)
+        all.extend_from_slice(extra);
+        all
     }
     /// Draw the full-screen output triangle into this view's part of the display.
     pub(super) fn present(&self,e:&mut w::CommandEncoder,name:&str,p:&RenderPipeline,bindings:&BindGroup,display:&w::TextureView,k:usize,

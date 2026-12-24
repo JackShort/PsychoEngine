@@ -4,6 +4,10 @@ use crate::{Project, Result, valid_color};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Maximum byte length of an animation clip name across visuals, rigs,
+/// animation graphs, dynamic presentations, and network views.
+pub const MAX_CLIP_NAME: usize = 512;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Visual {
@@ -339,12 +343,11 @@ impl Visual {
             || self
                 .clip
                 .as_deref()
-                .is_some_and(|c| c.is_empty() || c.len() > 256)
+                .is_some_and(|c| c.is_empty() || c.len() > MAX_CLIP_NAME)
         {
-            return Err(
-                "Expected speed between -32 and 32 and a nonempty clip name of at most 256 bytes"
-                    .into(),
-            );
+            return Err(format!(
+                "Expected speed between -32 and 32 and a nonempty clip name of at most {MAX_CLIP_NAME} bytes"
+            ));
         }
         if self.kind != "model" && (self.asset.is_some() || self.clip.is_some()) {
             return Err("asset and clip belong on a model".into());
@@ -621,25 +624,30 @@ mod tests {
         assert_eq!(rt.fov, 22.0);
         assert_eq!(rt.mode, crate::RttMode::Monitor);
 
-        // Invalid RenderTarget fields (FOV, size, odd size, exposure, cadence, hide, capacity > 4) fail issues().
+        // Invalid RenderTarget fields (FOV, size, odd size, exposure, cadence, hide) fail issues().
         for bad_rt in [
             json!({"fov": 4.0}),
             json!({"fov": 160.0}),
             json!({"size": [32, 512]}),
-            json!({"size": [512, 4096]}),
+            json!({"size": [512, 16386]}),
             json!({"size": [513, 512]}),
             json!({"exposure": 0.01}),
             json!({"exposure": 20.0}),
             json!({"every": 61}),
             json!({"nearMeters": 10.0, "farMeters": 5.0}),
             json!({"hide": ["nonexistent"]}),
-            json!({"hide": ["housing", "scope_lens", "scope_cam"]}),
+            json!({"hide": vec!["housing"; 257]}),
         ] {
             let mut bad = p.clone();
             bad.scene.entities.iter_mut().find(|e| e.id == "scope_cam").unwrap().components.render_target =
                 Some(serde_json::from_value(bad_rt.clone()).unwrap());
             assert!(!bad.issues().is_empty(), "expected issues for bad RenderTarget {bad_rt}");
         }
+        // RenderTarget supports >2 hidden entities and up to 16384x16384 size.
+        let mut large_rt = p.clone();
+        large_rt.scene.entities.iter_mut().find(|e| e.id == "scope_cam").unwrap().components.render_target =
+            Some(serde_json::from_value(json!({"size": [4096, 16384], "hide": ["housing", "scope_lens", "scope_cam"]})).unwrap());
+        assert!(large_rt.issues().is_empty(), "expected large RenderTarget with 3 hidden actors to validate: {:?}", large_rt.issues());
         // Up to MAX_RENDER_TARGETS (16) at up to 2048x2048 validate cleanly.
         let mut at_limit = base.clone();
         for i in 0..crate::MAX_RENDER_TARGETS {

@@ -88,6 +88,8 @@ pub(crate) struct Budget {
     largest: usize,
     vertices: usize,
     indices: usize,
+    max_page_vertices: usize,
+    max_page_indices: usize,
     support: Support,
     limits: Limits,
 }
@@ -105,6 +107,8 @@ impl Budget {
             largest: 0,
             vertices: 0,
             indices: 0,
+            max_page_vertices: 0,
+            max_page_indices: 0,
             support: Support::default(),
             limits,
         }
@@ -129,6 +133,7 @@ impl Budget {
 }
 pub(crate) struct Models {
     uses: BTreeMap<String, Use>,
+    clustered_candidates: BTreeSet<String>,
     budget: Budget,
     max_vertices: usize,
     max_indices: usize,
@@ -172,9 +177,12 @@ impl Models {
                 continue;
             };
             let mut moving = false;
+            let mut visited = BTreeSet::new();
             let mut entity = Some(e);
-            for _ in 0..=32 {
-                let Some(e) = entity else { break };
+            while let Some(e) = entity {
+                if !visited.insert(e.id.as_str()) {
+                    break;
+                }
                 let c = &e.components;
                 moving |= c.driver.is_some()
                     || c.body
@@ -188,24 +196,36 @@ impl Models {
         let max_vertices = geom.vertices.min(u32::MAX as usize);
         let max_indices = geom.indices.min(u32::MAX as usize);
         let mut budget = Budget::for_project(p);
+        let mut clustered_candidates = BTreeSet::new();
         let mut dense_triangles = 0usize;
         for (key, u) in &uses {
             let Some(model) = models.get(key) else {
                 continue;
             };
-            budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
-            budget.indices += model.stream.indices.len() + model.detail.indices.len();
-            if !u.blend
+            let settings = p
+                .assets
+                .get(key)
+                .map_or(&serde_json::Value::Null, |a| &a.settings);
+            let eligible = !u.blend
                 && !Self::model_transparent(&model.model)
-                && !Self::model_deformed(&model.model)
-            {
+                && !Self::model_deformed(&model.model);
+            let may_cluster = eligible
+                && settings.get("clustered").is_some()
+                && Settings::resolve(settings).ok().flatten().is_some();
+            if may_cluster {
+                clustered_candidates.insert(key.clone());
+            } else {
+                budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
+                budget.indices += model.stream.indices.len() + model.detail.indices.len();
+            }
+            if eligible {
                 let tris = Self::source_triangles(model);
                 if tris >= ADVICE_MODEL_TRIANGLES {
                     dense_triangles = dense_triangles.saturating_add(tris.saturating_mul(u.placements));
                 }
             }
         }
-        Self { uses, budget, max_vertices, max_indices, dense_triangles }
+        Self { uses, clustered_candidates, budget, max_vertices, max_indices, dense_triangles }
     }
 
     /// The placement verdict alone, before any mesh is examined.
@@ -226,6 +246,38 @@ impl Models {
         data: &mut Imported,
         groups: &mut Vec<Group>,
         pages: &mut BTreeMap<u32, Stream>,
+    ) -> Result<&'static str, String> {
+        let was_candidate = self.clustered_candidates.remove(name);
+        let reason = self.cook_inner(
+            name,
+            settings,
+            slot,
+            base_first,
+            page_start,
+            data,
+            groups,
+            pages,
+            was_candidate,
+        )?;
+        if reason != "clustered" && was_candidate {
+            self.budget.vertices += data.stream.vertices.len() + data.detail.vertices.len();
+            self.budget.indices += data.stream.indices.len() + data.detail.indices.len();
+        }
+        Ok(reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cook_inner(
+        &mut self,
+        name: &str,
+        settings: &serde_json::Value,
+        slot: u32,
+        base_first: u32,
+        page_start: u32,
+        data: &mut Imported,
+        groups: &mut Vec<Group>,
+        pages: &mut BTreeMap<u32, Stream>,
+        was_candidate: bool,
     ) -> Result<&'static str, String> {
         // Clusters are a per-model choice, off unless the settings ask. The
         // cooker cannot see cameras or how large a model appears, so it
@@ -346,18 +398,22 @@ impl Models {
         if built.is_empty() {
             return Ok("no reducible cluster");
         }
-        budget.vertices = budget
-            .vertices
-            .saturating_sub(data.stream.vertices.len() + data.detail.vertices.len())
-            + foundation.vertices.len()
-            + staged.iter().map(|p| p.vertices.len()).sum::<usize>();
-        budget.indices = budget
-            .indices
-            .saturating_sub(data.stream.indices.len() + data.detail.indices.len())
-            + foundation.indices.len()
-            + staged.iter().map(|p| p.indices.len()).sum::<usize>();
-        if budget.vertices > self.max_vertices
-            || budget.indices > self.max_indices
+        if !was_candidate {
+            budget.vertices = budget
+                .vertices
+                .saturating_sub(data.stream.vertices.len() + data.detail.vertices.len());
+            budget.indices = budget
+                .indices
+                .saturating_sub(data.stream.indices.len() + data.detail.indices.len());
+        }
+        budget.vertices += foundation.vertices.len();
+        budget.indices += foundation.indices.len();
+        let largest_page_v = staged.iter().map(|p| p.vertices.len()).max().unwrap_or(0);
+        let largest_page_i = staged.iter().map(|p| p.indices.len()).max().unwrap_or(0);
+        budget.max_page_vertices = budget.max_page_vertices.max(largest_page_v);
+        budget.max_page_indices = budget.max_page_indices.max(largest_page_i);
+        if budget.vertices.saturating_add(budget.max_page_vertices) > self.max_vertices
+            || budget.indices.saturating_add(budget.max_page_indices) > self.max_indices
         {
             return Ok("stream budget");
         }

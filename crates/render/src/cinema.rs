@@ -293,7 +293,7 @@ impl Renderer {
         if let Some(v) = &mut r.world.visuals {
             v.set_wind(weather.x, camera.seconds);
             v.set_presentation_sim(dt, true, false);
-            let budget = 4096usize.saturating_sub(r.world.manifest.proxies.len() + camera.boxes.len());
+            let budget = crate::lighting::dynamic_proxy_budget(r.world.manifest.proxies.len(), camera.boxes.len());
             v.update(&self.queue, &r.world.manifest.visuals, state, sight, camera.alpha, true, false, budget, None);
         }
         if r.fx.has_stateful() {
@@ -325,7 +325,6 @@ pub(super) fn overrides(
     alpha: f32,
     layers: &std::collections::BTreeMap<String,Value>
 ) -> JsResult<world::State> {
-    if layers.len()>128 {return Err(err("film override budget exceeded"))}
     let mut state=source.clone();
     let play=state.play.as_mut().ok_or_else(||err("animation tracks require a driven scene"))?;
     for (id,layer) in layers{

@@ -3,7 +3,12 @@
 //! manifests, animation and diagnostic volumes never reach this channel.
 use super::{BoxProxy, Vec3};
 
-pub(super) const ROWS: usize = 8192;
+/// Total rows reserved before `TRACE_BASE` for static + dynamic box proxy BVH
+/// nodes and oriented plane records (`81_920 * 48 B = 3.75 MiB`). Fits the full
+/// `art::scene::MAX_PROXIES` (32,768 static proxies -> 65,535 BVH rows) plus a
+/// generous dynamic actor + oriented plane budget without ever overwriting
+/// traced mesh rows.
+pub(super) const ROWS: usize = 81_920;
 #[derive(Default)]
 pub(super) struct Records {
     pub rows: Vec<BoxProxy>,
@@ -106,14 +111,31 @@ mod tests {
         let mut side = Records::default();
         let mut input = [BoxProxy::default(); 4];
         let planes = [(0, plane()), (2, plane()), (3, plane())];
-        // 8192 - (8183 static + 7 dynamic nodes) = 2 plane rows.
-        side.prepare(8183, &mut input, 0, &planes);
-        let mut nodes = vec![BoxProxy::default(); 8183];
+        // ROWS - ((ROWS - 9) static + 7 dynamic nodes) = 2 plane rows.
+        let static_len = ROWS - 9;
+        side.prepare(static_len, &mut input, 0, &planes);
+        let mut nodes = vec![BoxProxy::default(); static_len];
         flatten(&mut nodes, &mut input, side.rows.len());
         assert_eq!((nodes.len() + side.rows.len(), side.fallbacks), (ROWS, 1));
-        let mut tags: Vec<_> = nodes[8183..].iter().map(|p| p.max[3] as u32).collect();
+        let mut tags: Vec<_> = nodes[static_len..].iter().map(|p| p.max[3] as u32).collect();
         tags.sort_unstable();
         assert_eq!(tags, [0, 0, 0, 1, 1, 2, 3]);
+    }
+    #[test]
+    fn full_manifest_static_proxies_leave_room_for_dynamic_actors_and_planes() {
+        let mut side = Records::default();
+        // 32,768 static proxies (65,535 BVH rows) fit comfortably inside ROWS = 81,920
+        // alongside dynamic actor BVH rows and oriented planes. Larger manifests (up to
+        // art::scene::MAX_PROXIES = 262,144) are prioritized into <= 38,912 static proxies
+        // by lighting::prioritize_proxies before reaching rigid::prepare.
+        let static_bvh_rows = 2 * 32_768 - 1;
+        let mut dynamic = vec![BoxProxy::default(); 512];
+        let planes: Vec<_> = (0..128).map(|i| (i, plane())).collect();
+        side.prepare(static_bvh_rows, &mut dynamic, 0, &planes);
+        let dyn_bvh_rows = 2 * dynamic.len() - 1;
+        assert_eq!(side.rows.len(), 128);
+        assert_eq!(side.fallbacks, 0);
+        assert!(static_bvh_rows + dyn_bvh_rows + side.rows.len() <= ROWS);
     }
     #[test]
     fn turned_in_place_refreshes_history_and_shifted_row_number_does_not() {

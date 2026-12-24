@@ -123,7 +123,7 @@ pub(super) fn physics(game: &Game, sketch: &mut Sketch) -> Value {
     let mut shapes = vec![];
     let mut constraints = vec![];
     let mut total = 0;
-    let mut mesh_budget = 32768usize;
+    let mut mesh_budget = 262_144usize;
     if let Some(arcade) = game.run.state.play.as_ref() {
         let physics = &arcade.physics;
         for (id, pose) in physics.poses() {

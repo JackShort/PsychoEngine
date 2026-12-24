@@ -11,7 +11,7 @@ use glam::Vec2;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) const MAX_BYTES: usize = 65_536;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Selection {
@@ -203,7 +203,7 @@ impl<'a> Content<'a> {
     pub fn replace(&self, selection: Selection, insert: &str) -> Result<(String, Selection)> {
         let bytes = self.bytes(selection);
         if self.value.len() - bytes.len() + insert.len() > MAX_BYTES {
-            return Err("text input exceeds 64 KiB".into());
+            return Err(format!("text input exceeds {} MiB", MAX_BYTES >> 20));
         }
         let mut text = self.value.to_owned();
         let end = bytes.start + insert.len();

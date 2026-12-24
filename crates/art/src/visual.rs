@@ -279,12 +279,16 @@ impl Catalog {
     /// streamed cells place. Posed models share fixed pools, so their copies
     /// are halved until the pools hold every placement.
     pub fn bind_cells(&mut self, keys: &[String], places: &std::collections::BTreeMap<String, u32>) -> Result<(), String> {
+        self.bind_cells_for(keys, places, true)
+    }
+    /// Variant of [`Self::bind_cells`] checking `placement_counts_for(native)`.
+    pub fn bind_cells_for(&mut self, keys: &[String], places: &std::collections::BTreeMap<String, u32>, native: bool) -> Result<(), String> {
         let first = self.slots.len().checked_sub(keys.len()).ok_or("missing cell model slots")?;
         for (key, slot) in keys.iter().zip(self.slots.split_off(first)) {
             let places = places.get(key).copied().unwrap_or(1).max(1);
             self.cells.insert(key.clone(), CellModel { slot, places });
         }
-        while let Err(error) = self.placement_counts() {
+        while let Err(error) = self.placement_counts_for(native) {
             let models = &self.models;
             let posed = |c: &CellModel| !models[c.slot as usize].rig.is_empty() || models[c.slot as usize].morph_rows() > 0;
             let most = self.cells.values_mut().filter(|c| c.places > 1 && posed(c)).max_by_key(|c| c.places).ok_or(error)?;

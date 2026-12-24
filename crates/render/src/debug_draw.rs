@@ -13,10 +13,15 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
 use serde_json::Value;
 
-/// Marks drawn per frame. A box is 12, a sphere 72, a label one per character.
-pub const MAX_MARKS: usize = 16384;
+/// Initial GPU mark buffer capacity. Grows dynamically by doubling up to the
+/// adapter's `max_storage_buffer_binding_size / size_of::<Mark>()`.
+pub const DEFAULT_MARK_CAPACITY: usize = 16_384;
+/// Default portable ceiling for standalone `build()` calls (128 MiB / 64 B).
+/// `Pass::record` queries the live device limit directly so native GPUs can
+/// exceed this ceiling when their storage binding limit allows.
+pub const MAX_MARKS: usize = 2_097_152;
 /// Characters drawn per label.
-pub const MAX_LABEL: usize = 64;
+pub const MAX_LABEL: usize = 512;
 const SPHERE_SEGMENTS: usize = 24;
 const DEFAULT_COLOR: [f32; 4] = [1., 0.85, 0.2, 1.];
 
@@ -102,10 +107,11 @@ fn flags(item: &Value, kind: u32) -> Option<u32> {
 
 struct Builder {
     out: Built,
+    limit: usize,
 }
 impl Builder {
     fn room(&self, marks: usize) -> bool {
-        self.out.marks.len() + marks <= MAX_MARKS
+        self.out.marks.len().saturating_add(marks) <= self.limit
     }
     fn stroke(&mut self, a: Vec3, b: Vec3, half: f32, color: [f32; 4], flags: u32) {
         self.out.marks.push(Mark {
@@ -136,9 +142,15 @@ impl Builder {
     }
 }
 
-/// Convert a step's `debug` value to marks. Never fails.
+/// Convert a step's `debug` value to marks up to `MAX_MARKS`. Never fails.
 pub fn build(debug: &Value) -> Built {
-    let mut b = Builder { out: Built::default() };
+    build_with_limit(debug, MAX_MARKS)
+}
+
+/// Convert a step's `debug` value to marks up to `max_marks` (typically derived
+/// from `device.limits().max_storage_buffer_binding_size / size_of::<Mark>()`).
+pub fn build_with_limit(debug: &Value, max_marks: usize) -> Built {
+    let mut b = Builder { out: Built::default(), limit: max_marks };
     if !debug.is_object() {
         b.out.skipped = 1;
         return b.out;
@@ -368,15 +380,35 @@ const FONT: [u64; 95] = [
     g(b"...../...../.#.../#.#.#/...#./...../....."), // ~
 ];
 
+pub(crate) fn grow_mark_capacity(current: usize, needed: usize, max_cap: usize) -> usize {
+    let target = needed.min(max_cap);
+    let mut cap = current.max(DEFAULT_MARK_CAPACITY.min(max_cap)).max(1);
+    while cap < target && cap < max_cap {
+        cap = cap.saturating_mul(2).min(max_cap);
+    }
+    cap.min(max_cap)
+}
+
 pub(crate) use pass::Pass;
 mod pass {
-    use super::{Built, MAX_MARKS, Mark, build};
+    use super::{Built, DEFAULT_MARK_CAPACITY, Mark, build_with_limit, grow_mark_capacity};
     use crate::gpu::{attach, buf, empty, group, tex, upload};
     use bytemuck::Zeroable;
     use serde_json::{Value, json};
     use std::sync::Arc;
     use wasm_bindgen::prelude::*;
     use wgpu as w;
+
+    fn max_mark_capacity(d: &w::Device) -> usize {
+        let mark_bytes = std::mem::size_of::<Mark>() as u64;
+        let by_storage = u64::from(d.limits().max_storage_buffer_binding_size) / mark_bytes;
+        let by_buffer = d.limits().max_buffer_size / mark_bytes;
+        by_storage
+            .min(by_buffer)
+            .min(usize::MAX as u64)
+            .min(u64::from(u32::MAX))
+            .max(1) as usize
+    }
 
     /// Matches `Scene` in the shader: 96 bytes.
     #[repr(C)]
@@ -391,6 +423,7 @@ mod pass {
     struct Gpu {
         pipeline: w::RenderPipeline,
         marks: w::Buffer,
+        marks_capacity: usize,
         scene: w::Buffer,
         format: w::TextureFormat,
     }
@@ -438,9 +471,11 @@ mod pass {
                 cache: None,
             });
             let usage = w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST;
+            let initial_cap = DEFAULT_MARK_CAPACITY.min(max_mark_capacity(d)).max(1);
             Gpu {
                 pipeline,
-                marks: empty(d, "debug draw marks", usage, MAX_MARKS * std::mem::size_of::<Mark>()),
+                marks: empty(d, "debug draw marks", usage, initial_cap * std::mem::size_of::<Mark>()),
+                marks_capacity: initial_cap,
                 scene: upload(d, "debug draw scene", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, &[Scene::zeroed()]),
                 format,
             }
@@ -474,9 +509,16 @@ mod pass {
                 self.gpu = Some(Self::gpu(d, format));
                 self.source = None;
             }
-            let gpu = self.gpu.as_ref().unwrap();
+            let gpu = self.gpu.as_mut().unwrap();
             if !self.source.as_ref().is_some_and(|old| Arc::ptr_eq(old, layer)) {
-                let Built { marks, accepted, skipped } = build(layer);
+                let max_cap = max_mark_capacity(d);
+                let Built { marks, accepted, skipped } = build_with_limit(layer, max_cap);
+                if marks.len() > gpu.marks_capacity {
+                    let new_cap = grow_mark_capacity(gpu.marks_capacity, marks.len(), max_cap);
+                    let usage = w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST;
+                    gpu.marks = empty(d, "debug draw marks", usage, new_cap * std::mem::size_of::<Mark>());
+                    gpu.marks_capacity = new_cap;
+                }
                 if !marks.is_empty() {
                     q.write_buffer(&gpu.marks, 0, bytemuck::cast_slice(&marks));
                 }
@@ -515,7 +557,8 @@ mod pass {
         /// What the last drawn frame's `debug` value produced.
         pub fn debug_draw_report(&self) -> String {
             let p = &self.debug_draw;
-            json!({"enabled":p.enabled,"marks":p.count,"capacity":MAX_MARKS,"skipped":p.skipped,
+            let capacity = p.gpu.as_ref().map_or(DEFAULT_MARK_CAPACITY, |g| g.marks_capacity);
+            json!({"enabled":p.enabled,"marks":p.count,"capacity":capacity,"skipped":p.skipped,
                 "lines":p.accepted[0],"boxes":p.accepted[1],"spheres":p.accepted[2],"points":p.accepted[3],"labels":p.accepted[4]})
             .to_string()
         }
@@ -661,20 +704,30 @@ mod tests {
     fn output_is_capped_and_whole_shapes_are_dropped() {
         let line = json!({"from":[0,0,0],"to":[1,0,0]});
         let sphere = json!({"center":[0,0,0],"radius":1});
-        let built = build(&json!({
-            "lines":vec![line.clone(); MAX_MARKS - 100],
+        let cap = 256usize;
+        let built = build_with_limit(&json!({
+            "lines":vec![line.clone(); cap - 100],
             "spheres":vec![sphere; 3],
             "points":vec![json!({"at":[0,0,0]}); 40],
-            "labels":[{"at":[0,0,0],"text":"x".repeat(200)}]
-        }));
+            "labels":[{"at":[0,0,0],"text":"x".repeat(600)}]
+        }), cap);
         // One sphere fits in the last 100 marks, two do not, and no ring is left partial.
-        assert_eq!(built.accepted, [(MAX_MARKS - 100) as u32, 0, 1, 28, 0]);
-        assert_eq!(built.marks.len(), MAX_MARKS);
+        assert_eq!(built.accepted, [(cap - 100) as u32, 0, 1, 28, 0]);
+        assert_eq!(built.marks.len(), cap);
         assert_eq!(built.skipped, 2 + 12 + 1);
-        let long = build(&json!({"labels":[{"at":[0,0,0],"text":"y".repeat(200)}]}));
+        // Labels accept up to MAX_LABEL = 512 characters cleanly.
+        assert_eq!(MAX_LABEL, 512);
+        let medium = build(&json!({"labels":[{"at":[0,0,0],"text":"y".repeat(300)}]}));
+        assert_eq!(medium.marks.len(), 300);
+        let long = build(&json!({"labels":[{"at":[0,0,0],"text":"y".repeat(600)}]}));
         assert_eq!(long.marks.len(), MAX_LABEL);
-        let over = build(&json!({"lines":vec![line; MAX_MARKS + 5]}));
-        assert_eq!((over.marks.len(), over.skipped), (MAX_MARKS, 5));
+        // Default build accepts well beyond the old 16,384 mark cap.
+        let many = build(&json!({"lines":vec![line.clone(); DEFAULT_MARK_CAPACITY + 4_000]}));
+        assert_eq!((many.marks.len(), many.skipped), (DEFAULT_MARK_CAPACITY + 4_000, 0));
+        // Capacity grows by doubling up to hardware max_cap.
+        assert_eq!(grow_mark_capacity(DEFAULT_MARK_CAPACITY, DEFAULT_MARK_CAPACITY + 1, 1_000_000), DEFAULT_MARK_CAPACITY * 2);
+        assert_eq!(grow_mark_capacity(DEFAULT_MARK_CAPACITY, 70_000, 1_000_000), 131_072);
+        assert_eq!(grow_mark_capacity(DEFAULT_MARK_CAPACITY, 900_000, 500_000), 500_000);
     }
 
     #[test]

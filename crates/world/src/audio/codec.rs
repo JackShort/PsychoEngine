@@ -273,7 +273,7 @@ fn parse_adpcm(data: &[u8]) -> Result<Option<StreamAsset>> {
 
 fn parse_flac(data: &[u8]) -> Result<StreamAsset> {
     if data.len() as u64 > MAX_BYTES {
-        return Err("streamed FLAC audio exceeds 24 MiB".into());
+        return Err(format!("streamed FLAC audio exceeds {MAX_BYTES} bytes"));
     }
     if data.len() < 42 {
         return Err("truncated streamed FLAC header".into());
@@ -287,7 +287,7 @@ fn parse_flac(data: &[u8]) -> Result<StreamAsset> {
             return Err("truncated FLAC metadata header".into());
         }
         blocks_seen += 1;
-        if blocks_seen > 16 {
+        if blocks_seen > 256 {
             return Err("too many FLAC metadata blocks".into());
         }
         let header = data[pos];
@@ -318,7 +318,6 @@ fn parse_flac(data: &[u8]) -> Result<StreamAsset> {
                 let frames = packed & 0xF_FFFF_FFFF;
                 if !(16..=65535).contains(&min_bs)
                     || min_bs != max_bs
-                    || max_bs > 8192
                     || !(8000..=96000).contains(&rate)
                     || !(1..=2).contains(&channels)
                     || bps != 16

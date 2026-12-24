@@ -3,9 +3,9 @@
 //! committed frame, so recordings and state digests cannot depend on it.
 use super::*;
 
-pub const MAX_RUMBLES:usize=8;
-/// Five seconds, the longest effect a browser actuator accepts.
-pub const MAX_RUMBLE_TICKS:u32=300;
+pub const MAX_RUMBLES:usize=64;
+/// One minute at 60 Hz.
+pub const MAX_RUMBLE_TICKS:u32=3600;
 pub const MAX_LOCAL_SEATS:u8=4;
 
 #[derive(Debug,Clone,Copy,Deserialize,Serialize,PartialEq,Eq)]
@@ -92,9 +92,9 @@ mod tests{
         assert_eq!(loud.events.iter().filter(|e|e.kind=="haptic").count(),8);
     }
     #[test]fn invalid_rumble_rejects_the_tick_atomically(){
-        for bad in ["[{strong:2,ticks:1}]","[{weak:-0.1,ticks:1}]","[{strong:1}]","[{strong:1,ticks:0}]","[{strong:1,ticks:301}]",
+        for bad in ["[{strong:2,ticks:1}]","[{weak:-0.1,ticks:1}]","[{strong:1}]","[{strong:1,ticks:0}]","[{strong:1,ticks:3601}]",
             "[{seat:4,strong:1,ticks:1}]","[{hand:'center',strong:1,ticks:1}]","[{strong:1,ticks:1,pad:0}]","{strong:1,ticks:1}","[1]",
-            "Array.from({length:9},()=>({strong:1,ticks:1}))"]{
+            "Array.from({length:65},()=>({strong:1,ticks:1}))"]{
             let mut r=start(&format!("if(f.tick===2){{out.events=[{{kind:'a'}}];out.rumble={bad}}}"));
             r.step().unwrap();
             let (digest,events)=(r.state.digest(),r.events.len());

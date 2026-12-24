@@ -99,8 +99,8 @@ pub(super) fn validate_tracks(tracks: &Motion) -> Result<()> {
             || (track.looping && matches!(track.kind, Gait::Start | Gait::Stop | Gait::Turn))
             || (n - 1) as f32 > c.seconds * 60. + 1.01
             || rig.is_some_and(|old| r != old)
-            || !(1..=4).contains(&r.feet.len())
-            || points > 16
+            || !(1..=16).contains(&r.feet.len())
+            || points > 64
             || !matches!(track.follow_joint.len(), l if l == 0 || l == r.feet.len())
             || track.follow_joint.iter().any(|&v| !unit(v))
             || !valid_name(&r.pelvis)
@@ -123,7 +123,7 @@ pub(super) fn validate_tracks(tracks: &Motion) -> Result<()> {
             })
             || track.samples.iter().any(|s| {
                 s.pose.len() != points
-                    || s.contacts >> r.feet.len() != 0
+                    || u32::from(s.contacts) >> r.feet.len() != 0
                     || s.path.iter().any(|x| x.unsigned_abs() > 100_000_000)
             })
             || track.samples[0].path != [0; 3]

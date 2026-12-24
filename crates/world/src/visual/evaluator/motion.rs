@@ -224,7 +224,7 @@ impl Rig {
         for clip in &self.clips {
             if !names.insert(&clip.name)
                 || clip.name.is_empty()
-                || clip.name.len() > 256
+                || clip.name.len() > crate::visual::MAX_CLIP_NAME
                 || !(0.0..=86_400.).contains(&clip.length)
                 || clip.channels.is_empty()
                 || clip.channels.len() > self.nodes.len() * 3 + packed

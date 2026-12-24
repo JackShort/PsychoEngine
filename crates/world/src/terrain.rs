@@ -129,10 +129,10 @@ impl Terrain{
  pub fn has_ground(&self)->bool{self.form!=Landform::Void}
  pub fn validate(&self)->Result<()>{
     if let Some(config)=&self.surfaces{config.validate()?}
-    let point=|v:&[f32;2]|v.iter().all(|p|p.abs()<=512.);
-    if !(self.elevation.abs()<=40.&&(0.0..=32.).contains(&self.relief)&&(1.0..=200.).contains(&self.wavelength)
-        &&point(&self.center)&&self.radius.iter().all(|x|(1.0..=256.).contains(x))&&(1.0..=80.).contains(&self.shore)
-        &&(0.0..=5.).contains(&self.max_grade)&&(0.0..=40.).contains(&self.wade_depth)){
+    let point=|v:&[f32;2]|v.iter().all(|p|p.is_finite()&&p.abs()<=100_000.);
+    if !(self.elevation.is_finite()&&self.elevation.abs()<=10_000.&&(0.0..=10_000.).contains(&self.relief)&&(1.0..=10_000.).contains(&self.wavelength)
+        &&point(&self.center)&&self.radius.iter().all(|x|(1.0..=100_000.).contains(x))&&(1.0..=10_000.).contains(&self.shore)
+        &&(0.0..=5.).contains(&self.max_grade)&&(0.0..=10_000.).contains(&self.wade_depth)){
         return Err("Invalid terrain dimensions, grade or wading limit".into())
     }
     if [&self.turf,&self.beach,&self.trail,&self.water_color].iter().any(|v|!valid_color(v)){return Err("Terrain colors use #RRGGBB".into())}
@@ -140,18 +140,40 @@ impl Terrain{
     if self.legacy()&&(!self.paths.is_empty()||!self.brushes.is_empty()||self.field.is_some()||self.elevation!=0.||self.water!=Water::River){
         return Err("Use flat, hills or island to edit elevation, paths and water".into())
     }
-    if self.paths.iter().map(|p|p.points.len()).sum::<usize>()>4096||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
-        return Err("Paths require at least two points, width 0.48–64 m and at most 4096 total points".into())
+    if self.paths.iter().map(|p|p.points.len()).sum::<usize>()>65_536||self.paths.iter().any(|p|p.points.len()<2||!(0.48..=64.).contains(&p.width)||!p.points.iter().all(point)){
+        return Err("Paths require at least two points, width 0.48–64 m and at most 65536 total points".into())
     }
-    if self.brushes.len()>128||self.brushes.iter().any(|b|!point(&b.center)||!(0.5..=256.).contains(&b.radius)||!(0.0..=0.99).contains(&b.core)||!(b.add.abs()<=40.)||b.level.is_some_and(|y|!(y.abs()<=40.))){
-        return Err("At most 128 terrain brushes, radius 0.5–256 m, core fraction 0–0.99 and height ±40 m".into())
+    if self.brushes.len()>4096||self.brushes.iter().any(|b|!point(&b.center)||!(0.5..=100_000.).contains(&b.radius)||!(0.0..=0.99).contains(&b.core)||!(b.add.is_finite()&&b.add.abs()<=10_000.)||b.level.is_some_and(|y|!(y.is_finite()&&y.abs()<=10_000.))){
+        return Err("At most 4096 terrain brushes, radius 0.5–100000 m, core fraction 0–0.99 and height ±10000 m".into())
     }
     if let Some(f)=&self.field{
-        if !self.placed(f,512.)||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
-            return Err("Expected 2–513 rows and columns of signed centimetres (±8000), spacing 0.25–128 m".into())
+        if !self.placed(f,100_000.)||!(0.25..=128.).contains(&f.spacing)||!(2..=4097).contains(&f.rows)||!(2..=4097).contains(&f.columns)||f.rows.checked_mul(f.columns)!=Some(f.cm.len())||f.cm.iter().any(|cm|!(-32767..=32767).contains(cm)){
+            return Err("Expected 2–4097 rows and columns of signed centimetres (±32767), spacing 0.25–128 m".into())
         }
     }
     Ok(())
+ }
+ /// Conservative upper bound on `self.height(x, z)` for physics broadphase/raycast culling.
+ pub(crate) fn max_height_bound(&self)->f64{
+    if self.form==Landform::Void{return f64::NEG_INFINITY}
+    if self.cell_patch.is_some(){return 328.0}
+    if self.legacy(){return 80.0}
+    let mut upper=f64::from(self.elevation);
+    if matches!(self.form,Landform::Hills|Landform::Island){
+        upper+=f64::from(self.relief)*2.0;
+    }
+    if self.field.is_some(){
+        upper+=327.68;
+    }
+    for b in &self.brushes{
+        if let Some(level)=b.level{
+            upper=upper.max(f64::from(level)+f64::from(b.add));
+        }
+        if b.add>0.{
+            upper+=f64::from(b.add);
+        }
+    }
+    (upper+1.0).min(10_000.0)
  }
  /// Whether a height field starts where it may: an authored one within
  /// `reach`, the ground of a live region where its cells begin.
@@ -165,7 +187,7 @@ impl Terrain{
  pub fn height(&self,x:f32,z:f32)->f32{
     if let (Some(p),Some(field))=(&self.cell_patch,&self.field){return p.height(field,x,z);}
     if self.legacy(){return height(x,z)}
-    self.relief_at(x,z,self.brushes.iter()).clamp(-80.,80.)
+    self.relief_at(x,z,self.brushes.iter()).clamp(-10_000.,10_000.)
  }
  /// Relief evaluated with the given brushes.
  pub(crate) fn relief_at<'a>(&self,x:f32,z:f32,brushes:impl Iterator<Item=&'a Brush>)->f32{
@@ -266,4 +288,69 @@ impl Terrain{
         Water::Sea=>(self.height(x,z)-level-0.06)*2.8,
     }
  }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::{Body, BodyKind, Physics, PhysicsConfig, PhysicsQuery, QueryFilter, Shape};
+
+    #[test]
+    fn high_altitude_terrain_and_query_index_exceed_legacy_80m_and_13km_caps() {
+        let terrain = Terrain {
+            form: Landform::Flat,
+            elevation: 250.0,
+            brushes: vec![Brush {
+                center: [2000.0, -3000.0],
+                radius: 500.0,
+                core: 0.5,
+                add: 150.0,
+                level: None,
+            }],
+            ..Default::default()
+        };
+        terrain.validate().unwrap();
+        assert_eq!(terrain.height(0.0, 0.0), 250.0);
+        assert_eq!(terrain.height(2000.0, -3000.0), 400.0);
+
+        let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+        physics
+            .insert(
+                "sky_tower",
+                &Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Mesh {
+                        vertices: vec![
+                            [-5.0, 0.0, -5.0],
+                            [5.0, 0.0, -5.0],
+                            [5.0, 0.0, 5.0],
+                            [-5.0, 0.0, 5.0],
+                        ],
+                        triangles: vec![[0, 2, 1], [0, 3, 2]],
+                    },
+                    ..Default::default()
+                },
+                [0.0, 25_000.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            )
+            .unwrap();
+        let ray = PhysicsQuery::Ray {
+            origin: [2000.0, 450.0, -3000.0],
+            direction: [0.0, -1.0, 0.0],
+            distance: 100.0,
+            filter: QueryFilter::default(),
+        };
+        let hits = physics.query(&terrain, &ray).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].point[1] - 400.0).abs() < 0.05, "{hits:?}");
+
+        let index = physics.query_index();
+        let mut saw_tower = false;
+        index.vertical_faces(0.0, 0.0, &QueryFilter::default(), |id, p, _| {
+            if id == "sky_tower" && p[1] > 24_000.0 {
+                saw_tower = true;
+            }
+        });
+        assert!(saw_tower, "vertical_faces should detect bodies above 13 km");
+    }
 }

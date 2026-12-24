@@ -1,13 +1,15 @@
 //! Phase 2 GPU programmable custom-material runtime:
 //! - Deterministic 32 KiB uniform parameter buffer (`@group(0) @binding(16)`, 2048 `vec4f`s)
 //! - Zero storage buffers consumed (`vis_resolve` stays at <= 6/8, <= 7/8 with `+rays`)
-//! - Slot 0 reserved for the terrain ground custom-material header
-//! - Per-frame static packing for `MaterialAsset` & `MaterialInstance` with 60 Hz
-//!   `State::named_material_params` interpolation, plus dynamic per-actor `MaterialOverride.params`
+//! - Slot 0 reserved exclusively for the terrain ground custom-material header
+//! - Last slot (`FALLBACK_ZERO_SLOT = 2047`) permanently zeroed as a clean overflow
+//!   fallback block so `oe_mat_params.data[min(base + row, 2047u)]` never aliases slot 0
+//! - Hash-consed / deduplicated parameter rows across static materials and dynamic
+//!   per-actor overrides, with scene-referenced and terrain materials prioritized first
 //! - WPO `maxDisplacementMeters` packed into `custom_mat[3]` and `has_vertex` bit 4 (`16`) in `custom_mat[2]`
 //! - Fast `slot_hash(master_id, param_base)` for shadow-cache invalidation on WPO / masked parameter changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use wgpu as w;
 use world::materials::{
     BlendMode, MAX_MATERIAL_PARAMS_VEC4, ParamKind, ParamLayout, ParamValue, ResolvedMaterial,
@@ -19,6 +21,13 @@ pub(crate) const UNBOUND_SURFACE_SLOT: u32 = art::material::MAX_LAYERS as u32;
 
 /// Byte size of the GPU `OEMaterialParamTable` uniform buffer (`2048 * 16 = 32,768 B < 49,152 B`).
 pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
+
+/// Permanently zeroed fallback row at the tail of `OEMaterialParamTable`.
+/// Because generated WGSL unpackers clamp every row access via
+/// `min(base + row, MAX_MATERIAL_PARAMS_VEC4 - 1)`, pointing any paramless or
+/// overflowing material at `FALLBACK_ZERO_SLOT` guarantees every row reads clean
+/// zeros and NEVER aliases terrain header slot `0` or another material's rows.
+pub(crate) const FALLBACK_ZERO_SLOT: u32 = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32;
 
 /// Packs custom material flags into `custom_mat.z` (and `oe_mat_params.data[0].z`):
 /// - bit 0 (`1`): `two_sided`
@@ -94,6 +103,142 @@ struct StaticSlot {
     evaluated_params: BTreeMap<String, ParamValue>,
 }
 
+/// CPU-side parameter table packer with hash-consed row deduplication and
+/// strict slot-0 (terrain header) + tail (`FALLBACK_ZERO_SLOT`) isolation.
+struct ParamPacker {
+    data: Vec<[f32; 4]>,
+    cursor: u32,
+    packed_cache: HashMap<Vec<[u32; 4]>, u32>,
+    overflow_count: u32,
+}
+
+impl ParamPacker {
+    fn new() -> Self {
+        Self {
+            data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
+            cursor: 1,
+            packed_cache: HashMap::new(),
+            overflow_count: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = 1;
+        self.data.fill([0.0; 4]);
+        self.packed_cache.clear();
+        self.overflow_count = 0;
+    }
+
+    /// Hash-cons and allocate `rows` inside `data[1..FALLBACK_ZERO_SLOT]`.
+    /// Identical packed rows share a single slot. Never touches slot `0` or
+    /// `FALLBACK_ZERO_SLOT`. Returns `None` on overflow.
+    fn alloc_rows(&mut self, rows: &[[f32; 4]]) -> Option<u32> {
+        if rows.is_empty() {
+            return Some(FALLBACK_ZERO_SLOT);
+        }
+        let key: Vec<[u32; 4]> = rows.iter().map(|r| r.map(f32::to_bits)).collect();
+        if let Some(&existing) = self.packed_cache.get(&key) {
+            return Some(existing);
+        }
+        if (self.cursor as usize) + rows.len() > FALLBACK_ZERO_SLOT as usize {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+            return None;
+        }
+        let base = self.cursor;
+        self.data[base as usize..base as usize + rows.len()].copy_from_slice(rows);
+        self.cursor += rows.len() as u32;
+        self.packed_cache.insert(key, base);
+        Some(base)
+    }
+}
+
+fn visit_visual_materials<'a>(
+    v: &'a world::Visual,
+    project: &'a world::Project,
+    out: &mut BTreeSet<&'a str>,
+) {
+    if let Some(id) = v.material.as_deref() {
+        out.insert(id);
+    }
+    for id in v.materials.values() {
+        out.insert(id.as_str());
+    }
+    if let Some(asset_id) = v.asset.as_deref()
+        && let Some(asset) = project.assets.get(asset_id)
+        && let Some(mats) = asset.settings.get("materials").and_then(|m| m.as_object())
+    {
+        for entry in mats.values() {
+            if let Some(id) = entry.get("material").and_then(|s| s.as_str()) {
+                out.insert(id);
+            }
+        }
+    }
+    for child in &v.parts {
+        visit_visual_materials(child, project, out);
+    }
+}
+
+/// Deterministic packing order that prioritizes:
+/// 0. Terrain ground custom material (and its master)
+/// 1. Scene-referenced and actively animated materials (and their masters)
+/// 2. Remaining programmable master materials (so overflowing instances can
+///    inherit their own master's valid defaults)
+/// 3. Remaining unreferenced material instances
+fn collect_prioritized_ids<'a>(
+    project: &'a world::Project,
+    state: &'a world::State,
+) -> Vec<&'a str> {
+    let mut seen = BTreeSet::new();
+    let mut ordered =
+        Vec::with_capacity(project.materials.len() + project.material_instances.len());
+    let mut push = |id: &'a str| {
+        if (project.materials.contains_key(id) || project.material_instances.contains_key(id))
+            && seen.insert(id)
+        {
+            ordered.push(id);
+        }
+    };
+
+    if let Some(surfaces) = &project.game.terrain().surfaces {
+        let gid = surfaces.ground.material.as_str();
+        if let Some(resolved) = resolve(project, gid) {
+            push(resolved.master_id);
+        }
+        push(gid);
+    }
+
+    let mut active = BTreeSet::new();
+    for e in &project.scene.entities {
+        if let Some(v) = &e.components.visual {
+            visit_visual_materials(v, project, &mut active);
+        }
+    }
+    if let Some(play) = &state.play {
+        for id in play.named_material_params.keys() {
+            active.insert(id.as_str());
+        }
+        for id in play.previous_named_material_params.keys() {
+            active.insert(id.as_str());
+        }
+    }
+    for &id in &active {
+        if let Some(resolved) = resolve(project, id) {
+            push(resolved.master_id);
+        }
+    }
+    for id in active {
+        push(id);
+    }
+
+    for id in project.materials.keys() {
+        push(id.as_str());
+    }
+    for id in project.material_instances.keys() {
+        push(id.as_str());
+    }
+    ordered
+}
+
 /// Resident GPU runtime state for programmable custom materials.
 pub(crate) struct CustomMaterials {
     pub enabled: bool,
@@ -106,8 +251,7 @@ pub(crate) struct CustomMaterials {
     master_row_counts: BTreeMap<u32, u32>,
     /// Row and lane of each surface parameter of the masters that have any.
     surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
-    data: Vec<[f32; 4]>,
-    cursor: u32,
+    packer: ParamPacker,
     static_slots: BTreeMap<String, StaticSlot>,
     /// [`scene_flags`] of the masters that have any.
     scene_readers: BTreeMap<u32, u32>,
@@ -131,8 +275,7 @@ impl CustomMaterials {
             shader_fingerprint: [0u8; 32],
             master_row_counts: BTreeMap::new(),
             surface_lanes: BTreeMap::new(),
-            data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
-            cursor: 1,
+            packer: ParamPacker::new(),
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
         };
@@ -183,14 +326,15 @@ impl CustomMaterials {
             self.terrain_master_id = mid;
         }
         self.static_slots.clear();
-        self.cursor = 1;
+        self.packer.reset();
     }
 
     /// Resets the per-frame parameter cursor to `1` (slot `0` is reserved for
-    /// terrain), pre-allocates static slots for every programmable `MaterialAsset`
-    /// and `MaterialInstance` (evaluated with `state.named_material_params`), and
-    /// populates `data[0]` when `terrain.surfaces.ground` resolves to a programmable
-    /// material.
+    /// terrain and `FALLBACK_ZERO_SLOT` for overflow isolation), pre-allocates
+    /// deduplicated static slots for programmable `MaterialAsset` and
+    /// `MaterialInstance` entries prioritizing terrain & scene-referenced
+    /// materials first, and populates `data[0]` when `terrain.surfaces.ground`
+    /// resolves to a programmable material.
     pub fn begin_frame(
         &mut self,
         project: &world::Project,
@@ -211,23 +355,14 @@ impl CustomMaterials {
         alpha: f32,
         surface_slot: impl Fn(&str) -> u32,
     ) {
-        self.cursor = 1;
+        self.packer.reset();
         self.static_slots.clear();
-        self.data[0] = [0.0; 4];
         self.terrain_master_id = 0;
         if !self.enabled {
             return;
         }
-        // Clear working table so unused rows stay deterministic zeros.
-        self.data.fill([0.0; 4]);
 
-        let ids: Vec<&str> = project
-            .materials
-            .keys()
-            .chain(project.material_instances.keys())
-            .map(String::as_str)
-            .collect();
-
+        let ids = collect_prioritized_ids(project, state);
         for id in ids {
             let Some(resolved) = resolve(project, id) else {
                 continue;
@@ -243,17 +378,18 @@ impl CustomMaterials {
             };
             let values = state.named_material_params(id, resolved.master, &resolved.params, alpha);
             let rows = pack_instance_params(layout, &values, &surface_slot);
-            let param_base = if rows.is_empty() {
-                0
-            } else if (self.cursor as usize) + rows.len() <= MAX_MATERIAL_PARAMS_VEC4 {
-                let base = self.cursor;
-                self.data[base as usize..base as usize + rows.len()].copy_from_slice(&rows);
-                self.cursor += rows.len() as u32;
-                base
-            } else {
-                0
+            let param_base = match self.packer.alloc_rows(&rows) {
+                Some(base) => base,
+                None => self
+                    .static_slots
+                    .get(resolved.master_id)
+                    .map(|s| s.param_base)
+                    .filter(|&b| b != 0 && b < FALLBACK_ZERO_SLOT)
+                    .unwrap_or(FALLBACK_ZERO_SLOT),
             };
-            let flags = material_flags(&resolved) | self.scene_readers.get(&master_id).copied().unwrap_or(0);
+            debug_assert_ne!(param_base, 0);
+            let flags = material_flags(&resolved)
+                | self.scene_readers.get(&master_id).copied().unwrap_or(0);
             let max_displacement_m = resolved.max_displacement_m.unwrap_or(0.0).max(0.0);
             self.static_slots.insert(
                 id.to_owned(),
@@ -272,7 +408,7 @@ impl CustomMaterials {
         if let Some(surfaces) = &project.game.terrain().surfaces
             && let Some(slot) = self.static_slots.get(&surfaces.ground.material)
         {
-            self.data[0] = [
+            self.packer.data[0] = [
                 f32::from_bits(slot.master_id),
                 f32::from_bits(slot.param_base),
                 f32::from_bits(slot.flags),
@@ -284,10 +420,11 @@ impl CustomMaterials {
         }
     }
 
-    /// Packs a fresh dynamic parameter slice for a per-actor `MaterialOverride.params`
-    /// override when at least one overridden key matches `master_name`'s parameter layout.
-    /// Returns `Some(param_base)` if a fresh slice was allocated, or `None` if no keys
-    /// matched or the 2048-vec4 budget is full.
+    /// Packs (or hash-cons reuses) a dynamic parameter slice for a per-actor
+    /// `MaterialOverride.params` override when at least one overridden key
+    /// matches `master_name`'s parameter layout. Returns `Some(param_base)`
+    /// (guaranteed `1..FALLBACK_ZERO_SLOT`, never slot 0) if a slice was
+    /// allocated or deduplicated, or `None` if no keys matched or the table is full.
     pub fn alloc_override(
         &mut self,
         master_name: &str,
@@ -319,12 +456,8 @@ impl CustomMaterials {
             }
         }
         let rows = pack_instance_params(layout, &merged, surface_slot);
-        if (self.cursor as usize) + rows.len() > MAX_MATERIAL_PARAMS_VEC4 {
-            return None;
-        }
-        let base = self.cursor;
-        self.data[base as usize..base as usize + rows.len()].copy_from_slice(&rows);
-        self.cursor += rows.len() as u32;
+        let base = self.packer.alloc_rows(&rows)?;
+        debug_assert_ne!(base, 0);
         Some(base)
     }
 
@@ -356,6 +489,7 @@ impl CustomMaterials {
                 param_base = dyn_base;
             }
         }
+        debug_assert_ne!(param_base, 0);
         Some([master_id, param_base, flags, max_disp_bits])
     }
 
@@ -364,10 +498,15 @@ impl CustomMaterials {
     pub fn surfaces(&self, master_id: u32, param_base: u32) -> impl Iterator<Item = u32> + '_ {
         self.surface_lanes
             .get(&master_id)
-            .filter(|_| param_base != 0)
+            .filter(|_| param_base != 0 && param_base < FALLBACK_ZERO_SLOT)
             .into_iter()
             .flatten()
-            .filter_map(move |&(row, lane)| self.data.get((param_base + row) as usize).map(|r| r[lane as usize].to_bits()))
+            .filter_map(move |&(row, lane)| {
+                self.packer
+                    .data
+                    .get((param_base + row) as usize)
+                    .map(|r| r[lane as usize].to_bits())
+            })
             .filter(|&slot| slot < UNBOUND_SURFACE_SLOT)
     }
 
@@ -377,12 +516,12 @@ impl CustomMaterials {
     pub fn slot_hash(&self, master_id: u32, param_base: u32) -> u64 {
         let rows = self.master_row_counts.get(&master_id).copied().unwrap_or(0) as usize;
         let base = param_base as usize;
-        if rows == 0 || base == 0 || base >= self.data.len() {
+        if rows == 0 || base == 0 || base >= FALLBACK_ZERO_SLOT as usize {
             return u64::from(master_id);
         }
-        let end = (base + rows).min(self.data.len());
+        let end = (base + rows).min(FALLBACK_ZERO_SLOT as usize);
         let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(master_id);
-        for row in &self.data[base..end] {
+        for row in &self.packer.data[base..end] {
             for f in row {
                 h ^= u64::from(f.to_bits());
                 h = h.wrapping_mul(0x100000001b3);
@@ -396,16 +535,157 @@ impl CustomMaterials {
         if !self.enabled {
             return;
         }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.data));
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.packer.data));
     }
 
     #[cfg(test)]
     pub fn data(&self) -> &[[f32; 4]] {
-        &self.data
+        &self.packer.data
     }
 
     #[cfg(test)]
     pub fn cursor(&self) -> u32 {
-        self.cursor
+        self.packer.cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use world::materials::{MaterialAsset, MaterialInstance, ParamSpec};
+
+    fn scalar_spec(default: f32) -> ParamSpec {
+        ParamSpec {
+            kind: ParamKind::Scalar,
+            default: ParamValue::Scalar(default),
+            min: None,
+            max: None,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn param_packer_deduplicates_identical_rows_and_isolates_slot_zero_and_tail() {
+        let mut packer = ParamPacker::new();
+        let row_a = [[0.25, 0.5, 0.75, 1.0], [1.0, 2.0, 3.0, 4.0]];
+        // 5,000 identical allocations hash-cons into a single 2-row slice.
+        for _ in 0..5_000 {
+            assert_eq!(packer.alloc_rows(&row_a), Some(1));
+        }
+        assert_eq!(packer.cursor, 3);
+        assert_eq!(packer.overflow_count, 0);
+
+        // Fill every remaining row up to FALLBACK_ZERO_SLOT (2047).
+        let remaining = (FALLBACK_ZERO_SLOT - packer.cursor) as usize;
+        for i in 0..remaining {
+            let base = packer.alloc_rows(&[[(i as f32) + 10.0, 0.0, 0.0, 0.0]]);
+            assert_eq!(base, Some(3 + i as u32));
+        }
+        assert_eq!(packer.cursor, FALLBACK_ZERO_SLOT);
+        // Existing identical rows still resolve cleanly even when the table is full.
+        assert_eq!(packer.alloc_rows(&row_a), Some(1));
+        // A new unique row overflows cleanly without overwriting slot 0 or FALLBACK_ZERO_SLOT.
+        assert_eq!(packer.alloc_rows(&[[99999.0, 1.0, 2.0, 3.0]]), None);
+        assert_eq!(packer.overflow_count, 1);
+        assert_eq!(packer.data[0], [0.0; 4]);
+        assert_eq!(packer.data[FALLBACK_ZERO_SLOT as usize], [0.0; 4]);
+        // Paramless materials resolve to FALLBACK_ZERO_SLOT, never slot 0.
+        assert_eq!(packer.alloc_rows(&[]), Some(FALLBACK_ZERO_SLOT));
+    }
+
+    #[test]
+    fn prioritize_and_overflow_never_alias_terrain_header_slot_zero() {
+        let mut project = world::fixtures::example();
+        project.materials.insert(
+            "m_ground".into(),
+            MaterialAsset {
+                params: BTreeMap::from([("v".into(), scalar_spec(7.0))]),
+                surface: Some("var o = oe_surface(p); o.roughness = params.v; return o;".into()),
+                ..Default::default()
+            },
+        );
+        project.materials.insert(
+            "m_prop".into(),
+            MaterialAsset {
+                params: BTreeMap::from([("v".into(), scalar_spec(42.0))]),
+                surface: Some("var o = oe_surface(p); o.roughness = params.v; return o;".into()),
+                ..Default::default()
+            },
+        );
+        // Add 2,500 alphabetically earlier unused instances plus 1 late active scene instance.
+        for i in 0..2_500usize {
+            project.material_instances.insert(
+                format!("a_unused_{i:04}"),
+                MaterialInstance {
+                    parent: "m_prop".into(),
+                    params: BTreeMap::from([("v".into(), ParamValue::Scalar(100.0 + i as f32))]),
+                    ..Default::default()
+                },
+            );
+        }
+        project.material_instances.insert(
+            "z_active_hero".into(),
+            MaterialInstance {
+                parent: "m_prop".into(),
+                params: BTreeMap::from([("v".into(), ParamValue::Scalar(0.3125))]),
+                ..Default::default()
+            },
+        );
+        project.scene.entities.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "hero_box",
+                "name": "Hero",
+                "components": {
+                    "Transform": {"translation": [0, 1, 0]},
+                    "Visual": {"kind": "box", "material": "z_active_hero"}
+                }
+            }))
+            .unwrap(),
+        );
+        let nav = world::Navigation::cook(&project);
+        let state = world::State::start(&project, &nav, 1, 0).unwrap();
+
+        let ids = collect_prioritized_ids(&project, &state);
+        let pos_hero = ids.iter().position(|&id| id == "z_active_hero").unwrap();
+        let pos_unused = ids.iter().position(|&id| id == "a_unused_0000").unwrap();
+        assert!(
+            pos_hero < pos_unused,
+            "scene-referenced z_active_hero ({pos_hero}) must pack before unused a_unused_0000 ({pos_unused})"
+        );
+
+        // Simulate full packing of all 2,503 materials and verify ZERO slot-0 aliasing.
+        let layouts: BTreeMap<String, ParamLayout> = project
+            .materials
+            .iter()
+            .map(|(k, m)| (k.clone(), layout_params(&m.params)))
+            .collect();
+        let mut packer = ParamPacker::new();
+        let mut bases: BTreeMap<&str, u32> = BTreeMap::new();
+        for id in ids {
+            let resolved = resolve(&project, id).unwrap();
+            let layout = &layouts[resolved.master_id];
+            let values = state.named_material_params(id, resolved.master, &resolved.params, 1.0);
+            let rows = pack_instance_params(layout, &values, |_| UNBOUND_SURFACE_SLOT);
+            let base = match packer.alloc_rows(&rows) {
+                Some(b) => b,
+                None => bases
+                    .get(resolved.master_id)
+                    .copied()
+                    .filter(|&b| b != 0 && b < FALLBACK_ZERO_SLOT)
+                    .unwrap_or(FALLBACK_ZERO_SLOT),
+            };
+            assert_ne!(base, 0, "material {id} must never alias terrain header slot 0");
+            bases.insert(id, base);
+        }
+        // Active hero material got its exact unique parameter value, not evicted by unused instances.
+        let hero_base = bases["z_active_hero"] as usize;
+        assert!(hero_base >= 1 && hero_base < FALLBACK_ZERO_SLOT as usize);
+        assert!((packer.data[hero_base][0] - 0.3125).abs() < 1e-6);
+        // Overflowing unused instances inherited master m_prop's valid default row, never slot 0.
+        assert!(packer.overflow_count > 0);
+        let master_base = bases["m_prop"];
+        assert_eq!(bases["a_unused_2499"], master_base);
+        // Tail fallback row remains clean zero.
+        assert_eq!(packer.data[FALLBACK_ZERO_SLOT as usize], [0.0; 4]);
     }
 }

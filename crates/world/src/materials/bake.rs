@@ -17,8 +17,8 @@ use naga::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNBOUND_SURFACE_SLOT: u32 = 2016;
-const MAX_LOOP_ITERS: u32 = 4096;
-const MAX_CALL_DEPTH: usize = 32;
+const MAX_LOOP_ITERS: u32 = 65_536;
+const MAX_CALL_DEPTH: usize = 128;
 const DEFAULT_ROUGHNESS: f32 = 0.55;
 
 /// Input surface texture layer supplied to `bake_material` for `base_surface` or
@@ -146,9 +146,9 @@ pub fn bake_material(
 }
 
 fn validate_options(opts: &BakeOptions) -> crate::Result<()> {
-    if opts.edge < 8 || opts.edge > 4096 || !opts.edge.is_multiple_of(2) {
+    if opts.edge < 8 || opts.edge > 16384 || !opts.edge.is_multiple_of(2) {
         return Err(format!(
-            "bake edge must be an even integer in 8..=4096 (got {})",
+            "bake edge must be an even integer in 8..=16384 (got {})",
             opts.edge
         ));
     }
@@ -4557,7 +4557,8 @@ return o;"#
         assert!(bake_material(&project, "missing", &BTreeMap::new(), &valid_opts).is_err());
         assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { edge: 7, ..valid_opts }).is_err());
         assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { edge: 15, ..valid_opts }).is_err());
-        assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { edge: 8192, ..valid_opts }).is_err());
+        assert!(validate_options(&BakeOptions { edge: 16384, ..valid_opts }).is_ok());
+        assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { edge: 16386, ..valid_opts }).is_err());
         assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { time: f32::NAN, ..valid_opts }).is_err());
         assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { wetness: 1.5, ..valid_opts }).is_err());
         assert!(bake_material(&project, "procedural_brick", &BTreeMap::new(), &BakeOptions { tile_scale: 0.0, ..valid_opts }).is_err());

@@ -4,14 +4,16 @@ use super::{Cast, Contact};
 use art::scene::{Geometry, INSTANCE, Manifest};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use world::visual::{evaluator, placement};
 
-pub(super) const MAX_BYTES: usize = 16 << 20;
-const MAX_FACES: usize = 131_072;
-const MAX_INSTANCES: usize = 4096;
+/// Foundation size is bounded only by available memory and `Geometry::decode_for`
+/// verification (no arbitrary 16 MiB cap).
+pub(super) const MAX_BYTES: usize = usize::MAX;
 const BLOCK: usize = 16;
-// Per cast. A saturated broad phase conservatively clips to the instance
-// bound. A saturated narrow phase uses the intersected block's bound.
+const TLAS_LEAF: usize = 4;
+// Per cast safety valve for degenerate coincident-triangle piles. Normal
+// geometry prunes in O(log N) via the two-level CPU BVH.
 const MAX_BLOCKS: usize = 4096;
 const MAX_TESTS: usize = 8192;
 
@@ -21,17 +23,25 @@ struct Bounds {
     half: Vec3,
 }
 impl Bounds {
-    fn new(faces: &[[Vec3; 3]]) -> Self {
-        let mut low = faces[0][0];
-        let mut high = low;
-        for &v in faces.iter().flatten() {
-            low = low.min(v);
-            high = high.max(v);
-        }
+    fn from_min_max(low: Vec3, high: Vec3) -> Self {
         Self {
             center: (low + high) * 0.5,
             half: (high - low) * 0.5,
         }
+    }
+
+    fn face(tri: &[Vec3; 3]) -> Self {
+        let low = tri[0].min(tri[1]).min(tri[2]);
+        let high = tri[0].max(tri[1]).max(tri[2]);
+        Self::from_min_max(low, high)
+    }
+
+    fn min(self) -> Vec3 {
+        self.center - self.half
+    }
+
+    fn max(self) -> Vec3 {
+        self.center + self.half
     }
 
     fn placed(self, model: Mat4) -> Self {
@@ -68,9 +78,85 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BvhNode {
+    bounds: Bounds,
+    /// Leaf when `count > 0`: slice `first..first + count`.
+    /// Interior when `count == 0`: left child is `idx + 1`, right child is `first`.
+    first: u32,
+    count: u32,
+}
+
+fn build_bvh<T>(
+    items: &mut [T],
+    leaf_size: usize,
+    bounds_of: impl Fn(&T) -> Bounds,
+) -> Vec<BvhNode> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let leaf = leaf_size.max(1);
+    let mut nodes = Vec::with_capacity((items.len() / leaf).saturating_mul(2).max(1));
+    build_bvh_node(&mut nodes, items, 0, leaf, &bounds_of);
+    nodes
+}
+
+fn build_bvh_node<T>(
+    nodes: &mut Vec<BvhNode>,
+    items: &mut [T],
+    base: usize,
+    leaf_size: usize,
+    bounds_of: &impl Fn(&T) -> Bounds,
+) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut c_lo = Vec3::splat(f32::INFINITY);
+    let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
+    for item in items.iter() {
+        let b = bounds_of(item);
+        lo = lo.min(b.min());
+        hi = hi.max(b.max());
+        c_lo = c_lo.min(b.center);
+        c_hi = c_hi.max(b.center);
+    }
+    let bounds = Bounds::from_min_max(lo, hi);
+    let idx = nodes.len();
+    nodes.push(BvhNode {
+        bounds,
+        first: base as u32,
+        count: items.len() as u32,
+    });
+    if items.len() <= leaf_size {
+        return;
+    }
+    let span = c_hi - c_lo;
+    let axis = if span.x >= span.y && span.x >= span.z {
+        0
+    } else if span.y >= span.z {
+        1
+    } else {
+        2
+    };
+    let mid = items.len() / 2;
+    if span[axis] > 1e-6 {
+        items.select_nth_unstable_by(mid, |a, b| {
+            bounds_of(a).center[axis].total_cmp(&bounds_of(b).center[axis])
+        });
+    }
+    let (left, right) = items.split_at_mut(mid);
+    build_bvh_node(nodes, left, base, leaf_size, bounds_of);
+    let right_idx = nodes.len() as u32;
+    build_bvh_node(nodes, right, base + mid, leaf_size, bounds_of);
+    nodes[idx] = BvhNode {
+        bounds,
+        first: right_idx,
+        count: 0,
+    };
+}
+
 struct Mesh {
     faces: Box<[[Vec3; 3]]>,
-    blocks: Box<[Bounds]>,
+    nodes: Box<[BvhNode]>,
     bounds: Bounds,
 }
 
@@ -82,10 +168,23 @@ struct Instance {
     source: &'static str,
 }
 
+struct Tlas {
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+}
+impl Tlas {
+    fn build(instances: &[Instance]) -> Self {
+        let mut order: Vec<u32> = (0..instances.len() as u32).collect();
+        let nodes = build_bvh(&mut order, TLAS_LEAF, |&i| instances[i as usize].bounds);
+        Self { nodes, order }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     meshes: Vec<Mesh>,
     instances: Vec<Instance>,
+    tlas: OnceLock<Tlas>,
     faces: usize,
     skipped_dynamic: usize,
     skipped_scatter: usize,
@@ -106,18 +205,17 @@ pub(super) struct Coverage {
 }
 
 impl Index {
-    fn store(&mut self, faces: Vec<[Vec3; 3]>) -> Result<usize, String> {
-        if faces.is_empty()
-            || self.faces + faces.len() > MAX_FACES
-            || self.meshes.len() == MAX_INSTANCES
-        {
-            return Err("empty camera mesh or index capacity exceeded".into());
+    fn store(&mut self, mut faces: Vec<[Vec3; 3]>) -> Result<usize, String> {
+        if faces.is_empty() {
+            return Err("empty camera mesh".into());
         }
+        let nodes = build_bvh(&mut faces, BLOCK, Bounds::face);
+        let bounds = nodes[0].bounds;
         self.faces += faces.len();
         let handle = self.meshes.len();
         self.meshes.push(Mesh {
-            bounds: Bounds::new(&faces),
-            blocks: faces.chunks(BLOCK).map(Bounds::new).collect(),
+            bounds,
+            nodes: nodes.into_boxed_slice(),
             faces: faces.into_boxed_slice(),
         });
         Ok(handle)
@@ -130,13 +228,11 @@ impl Index {
         mesh: usize,
         source: &'static str,
     ) -> Result<(), String> {
-        if self.instances.len() == MAX_INSTANCES {
-            return Err("camera index exceeds 4096 placements".into());
-        }
         let bounds = self.meshes[mesh].bounds.placed(world);
         if !bounds.center.is_finite() || !bounds.half.is_finite() {
             return Err("invalid camera mesh transform".into());
         }
+        self.tlas.take();
         self.instances.push(Instance {
             id: id.into(),
             world,
@@ -171,52 +267,184 @@ impl Index {
             skipped_scatter: self.skipped_scatter,
             ..Default::default()
         };
-        for instance in &self.instances {
-            if ray.arm.ignore.as_deref() == Some(instance.id.as_str()) {
+        let tlas = self.tlas.get_or_init(|| Tlas::build(&self.instances));
+        let Some(root) = tlas.nodes.first() else {
+            return coverage;
+        };
+        let Some(root_entry) = root.bounds.entry(ray) else {
+            return coverage;
+        };
+        let mut t_stack = [(0u32, root_entry); 64];
+        let mut t_top = 1usize;
+        while t_top > 0 {
+            t_top -= 1;
+            let (node_idx, node_entry) = t_stack[t_top];
+            if hit.as_ref().is_some_and(|h| node_entry >= h.distance) {
                 continue;
             }
-            let Some(entry) = instance.bounds.entry(ray) else {
-                continue;
-            };
-            if hit.as_ref().is_some_and(|h| entry >= h.distance) {
-                continue;
-            }
-            let model = &self.meshes[instance.mesh];
-            if coverage.blocks + model.blocks.len() > blocks {
-                Contact::record(hit, entry, &instance.id, "instanceBounds");
-                coverage.bounds_fallback = true;
-                continue;
-            }
-            coverage.blocks += model.blocks.len();
-            for (bounds, faces) in model.blocks.iter().zip(model.faces.chunks(BLOCK)) {
-                let Some(entry) = bounds.placed(instance.world).entry(ray) else {
-                    continue;
-                };
-                if hit.as_ref().is_some_and(|h| entry >= h.distance) {
-                    continue;
-                }
-                if coverage.tested_faces + faces.len() > tests {
-                    Contact::record(hit, entry, &instance.id, "blockBounds");
-                    coverage.bounds_fallback = true;
-                    continue;
-                }
-                coverage.tested_faces += faces.len();
-                for face in faces {
-                    let points = face.map(|p| instance.world.transform_point3(p).as_dvec3());
-                    let sweep = art::camera::sweep_triangle(
-                        points,
-                        ray.target.as_dvec3(),
-                        ray.eye.as_dvec3(),
-                        f64::from(ray.arm.radius),
-                    );
-                    if sweep.contact <= 1. {
-                        Contact::record(
-                            hit,
-                            sweep.contact as f32 * ray.length,
-                            &instance.id,
-                            instance.source,
-                        );
+            let node = tlas.nodes[node_idx as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                let end = first + node.count as usize;
+                for &inst_idx in &tlas.order[first..end] {
+                    let instance = &self.instances[inst_idx as usize];
+                    if ray.arm.ignore.as_deref() == Some(instance.id.as_str()) {
+                        continue;
                     }
+                    let Some(entry) = instance.bounds.entry(ray) else {
+                        continue;
+                    };
+                    if hit.as_ref().is_some_and(|h| entry >= h.distance) {
+                        continue;
+                    }
+                    if coverage.blocks >= blocks {
+                        Contact::record(hit, entry, &instance.id, "instanceBounds");
+                        coverage.bounds_fallback = true;
+                        continue;
+                    }
+                    let model = &self.meshes[instance.mesh];
+                    let Some(m_root) = model.nodes.first() else {
+                        continue;
+                    };
+                    let Some(m_entry) = m_root.bounds.placed(instance.world).entry(ray) else {
+                        continue;
+                    };
+                    if hit.as_ref().is_some_and(|h| m_entry >= h.distance) {
+                        continue;
+                    }
+                    let mut m_stack = [(0u32, m_entry); 64];
+                    let mut m_top = 1usize;
+                    while m_top > 0 {
+                        m_top -= 1;
+                        let (m_idx, leaf_entry) = m_stack[m_top];
+                        if hit.as_ref().is_some_and(|h| leaf_entry >= h.distance) {
+                            continue;
+                        }
+                        let m_node = model.nodes[m_idx as usize];
+                        if m_node.count > 0 {
+                            if coverage.blocks >= blocks {
+                                let min_rem = m_stack[..m_top]
+                                    .iter()
+                                    .map(|s| s.1)
+                                    .fold(leaf_entry, f32::min);
+                                Contact::record(hit, min_rem, &instance.id, "blockBounds");
+                                coverage.bounds_fallback = true;
+                                break;
+                            }
+                            coverage.blocks += 1;
+                            let f0 = m_node.first as usize;
+                            let f1 = f0 + m_node.count as usize;
+                            let faces = &model.faces[f0..f1];
+                            if coverage.tested_faces + faces.len() > tests {
+                                let min_rem = m_stack[..m_top]
+                                    .iter()
+                                    .map(|s| s.1)
+                                    .fold(leaf_entry, f32::min);
+                                Contact::record(hit, min_rem, &instance.id, "blockBounds");
+                                coverage.bounds_fallback = true;
+                                break;
+                            }
+                            coverage.tested_faces += faces.len();
+                            for face in faces {
+                                let points =
+                                    face.map(|p| instance.world.transform_point3(p).as_dvec3());
+                                let sweep = art::camera::sweep_triangle(
+                                    points,
+                                    ray.target.as_dvec3(),
+                                    ray.eye.as_dvec3(),
+                                    f64::from(ray.arm.radius),
+                                );
+                                if sweep.contact <= 1. {
+                                    Contact::record(
+                                        hit,
+                                        sweep.contact as f32 * ray.length,
+                                        &instance.id,
+                                        instance.source,
+                                    );
+                                }
+                            }
+                        } else {
+                            let left = m_idx + 1;
+                            let right = m_node.first;
+                            let le = model.nodes[left as usize]
+                                .bounds
+                                .placed(instance.world)
+                                .entry(ray)
+                                .filter(|&e| !hit.as_ref().is_some_and(|h| e >= h.distance));
+                            let re = model.nodes[right as usize]
+                                .bounds
+                                .placed(instance.world)
+                                .entry(ray)
+                                .filter(|&e| !hit.as_ref().is_some_and(|h| e >= h.distance));
+                            match (le, re) {
+                                (Some(l), Some(r)) => {
+                                    if l <= r {
+                                        if m_top + 2 <= m_stack.len() {
+                                            m_stack[m_top] = (right, r);
+                                            m_stack[m_top + 1] = (left, l);
+                                            m_top += 2;
+                                        }
+                                    } else if m_top + 2 <= m_stack.len() {
+                                        m_stack[m_top] = (left, l);
+                                        m_stack[m_top + 1] = (right, r);
+                                        m_top += 2;
+                                    }
+                                }
+                                (Some(l), None) => {
+                                    if m_top < m_stack.len() {
+                                        m_stack[m_top] = (left, l);
+                                        m_top += 1;
+                                    }
+                                }
+                                (None, Some(r)) => {
+                                    if m_top < m_stack.len() {
+                                        m_stack[m_top] = (right, r);
+                                        m_top += 1;
+                                    }
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                }
+            } else {
+                let left = node_idx + 1;
+                let right = node.first;
+                let le = tlas.nodes[left as usize]
+                    .bounds
+                    .entry(ray)
+                    .filter(|&e| !hit.as_ref().is_some_and(|h| e >= h.distance));
+                let re = tlas.nodes[right as usize]
+                    .bounds
+                    .entry(ray)
+                    .filter(|&e| !hit.as_ref().is_some_and(|h| e >= h.distance));
+                match (le, re) {
+                    (Some(l), Some(r)) => {
+                        if l <= r {
+                            if t_top + 2 <= t_stack.len() {
+                                t_stack[t_top] = (right, r);
+                                t_stack[t_top + 1] = (left, l);
+                                t_top += 2;
+                            }
+                        } else if t_top + 2 <= t_stack.len() {
+                            t_stack[t_top] = (left, l);
+                            t_stack[t_top + 1] = (right, r);
+                            t_top += 2;
+                        }
+                    }
+                    (Some(l), None) => {
+                        if t_top < t_stack.len() {
+                            t_stack[t_top] = (left, l);
+                            t_top += 1;
+                        }
+                    }
+                    (None, Some(r)) => {
+                        if t_top < t_stack.len() {
+                            t_stack[t_top] = (right, r);
+                            t_top += 1;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
@@ -232,8 +460,8 @@ fn append(
     position: impl Fn(usize) -> Option<[f32; 3]>,
     model: Mat4,
 ) -> Result<(), String> {
-    if count % 3 != 0 || count as usize / 3 > MAX_FACES - faces.len() {
-        return Err("invalid or oversized camera triangle range".into());
+    if count % 3 != 0 {
+        return Err("invalid camera triangle range".into());
     }
     let end = first.checked_add(count).ok_or("camera index overflow")?;
     let range = indices
@@ -269,9 +497,6 @@ impl Index {
             .first()
             .filter(|page| page.id == 0)
             .ok_or("missing camera foundation")?;
-        if page.bytes > MAX_BYTES {
-            return Err("camera foundation exceeds 16 MiB".into());
-        }
         let data = Geometry::decode_for(page, bytes, true)?;
         let mut index = Self::default();
         for cluster in &data.clusters {
@@ -356,6 +581,7 @@ impl Index {
         if visuals.cursor.next().is_some() {
             return Err("unused camera Visual slot".into());
         }
+        let _ = index.tlas.get_or_init(|| Tlas::build(&index.instances));
         Ok(index)
     }
 }
@@ -642,7 +868,7 @@ mod tests {
         let mut forged = bytes;
         forged[0] ^= 1;
         assert!(Index::build(&project, &manifest, &forged).is_err());
-        manifest.pages[0].bytes = MAX_BYTES + 1;
+        manifest.pages[0].bytes = forged.len() + 1;
         assert!(Index::build(&project, &manifest, &forged).is_err());
     }
 
@@ -691,5 +917,73 @@ mod tests {
             assert!(coverage.blocks <= MAX_BLOCKS && coverage.tested_faces <= MAX_TESTS);
             assert!(hit.unwrap().distance <= 4.5);
         }
+    }
+
+    #[test]
+    fn cpu_bvh_handles_large_worlds_beyond_old_caps_in_log_time() {
+        let mut index = Index::default();
+        // >131,072 faces spanning across the ray's root AABB so the ray enters the
+        // mesh BLAS and must prune in O(log N) without hitting block/test caps.
+        let mut big_faces: Vec<[Vec3; 3]> = (0..140_000usize)
+            .map(|i| {
+                let x = -100. + (i % 400) as f32 * 0.5;
+                let z = 12. + (i / 400) as f32 * 0.5;
+                [vec3(x, 0., z), vec3(x + 0.3, 0., z), vec3(x, 0.3, z)]
+            })
+            .collect();
+        big_faces.push([vec3(-2., 0., 8.), vec3(2., 0., 8.), vec3(0., 4., 8.)]);
+        let big_mesh = index.store(big_faces).unwrap();
+        index.place("big", Mat4::IDENTITY, big_mesh, "prop").unwrap();
+
+        // >4,096 instances spread across a grid (no 4096 crash, TLAS prunes in O(log N)).
+        let wall_mesh = index
+            .store(vec![[
+                vec3(-2., -2., 0.),
+                vec3(2., -2., 0.),
+                vec3(0., 2., 0.),
+            ]])
+            .unwrap();
+        for i in 0..8_192usize {
+            let col = (i % 128) as f32 * 10. + 50.;
+            let row = (i / 128) as f32 * 10. + 50.;
+            index
+                .place(
+                    &format!("inst_{i}"),
+                    Mat4::from_translation(vec3(col, 2., row)),
+                    wall_mesh,
+                    "visual",
+                )
+                .unwrap();
+        }
+        // Place one target wall directly in front of the camera arm at z = 5.
+        index
+            .place(
+                "hero_wall",
+                Mat4::from_translation(vec3(0., 2., 5.)),
+                wall_mesh,
+                "visual",
+            )
+            .unwrap();
+
+        let mut hit = None;
+        let coverage = index.cast(&Cast::new(&query()).unwrap(), &mut hit);
+        assert!(!coverage.bounds_fallback);
+        assert_eq!(coverage.instances, 8_194);
+        assert_eq!(coverage.stored_faces, 140_002);
+        assert!(coverage.blocks <= 16 && coverage.tested_faces <= 64, "BVH must prune large worlds: blocks={}, faces={}", coverage.blocks, coverage.tested_faces);
+        let contact = hit.unwrap();
+        assert_eq!(contact.entity, "hero_wall");
+        assert!((contact.distance - 4.5).abs() < 1e-4);
+
+        // Ignoring hero_wall sweeps cleanly into big_mesh's BLAS and finds the z = 8 face in O(log N).
+        let mut lens = query();
+        lens.arm.as_mut().unwrap().ignore = Some("hero_wall".into());
+        let mut hit2 = None;
+        let cov2 = index.cast(&Cast::new(&lens).unwrap(), &mut hit2);
+        assert!(!cov2.bounds_fallback);
+        assert!(cov2.blocks <= 16 && cov2.tested_faces <= 64, "BLAS must prune 140k faces: blocks={}, faces={}", cov2.blocks, cov2.tested_faces);
+        let contact2 = hit2.unwrap();
+        assert_eq!(contact2.entity, "big");
+        assert!((contact2.distance - 7.5).abs() < 1e-4);
     }
 }

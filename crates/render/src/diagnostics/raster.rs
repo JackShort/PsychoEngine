@@ -64,7 +64,7 @@ impl Lists {
             "prototype":describe(&self.instances,self.indirect[1]),"visual":describe(&self.models,self.indirect[0])})
     }
     pub fn submissions(&self) -> Value {
-        const LIMIT: usize = 8192;
+        const LIMIT: usize = 65_536;
         let mut rows = vec![];
         let mut total = 0;
         let mut group = |key: &str, batches: &[Batch]| {

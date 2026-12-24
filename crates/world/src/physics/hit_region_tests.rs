@@ -998,8 +998,8 @@ fn hit_region_validation_checkpoint_canonicalization_and_stage_errors() {
     let mut bad = link.clone();
     bad.regions[0].name = "-invalid".into();
     check_err(PhysicsConfig { hit_regions: vec![bad], ..Default::default() }, "invalid region name");
-    // Empty / whitespace bone name
-    for bad_bone in ["", "   ", &"b".repeat(129)] {
+    // Empty / whitespace bone name or > 512 bytes
+    for bad_bone in ["", "   ", &"b".repeat(513)] {
         let mut bad = link.clone();
         bad.regions[0].bone = bad_bone.into();
         check_err(PhysicsConfig { hit_regions: vec![bad], ..Default::default() }, "bad bone");

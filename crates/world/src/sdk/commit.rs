@@ -365,7 +365,7 @@ fn message(&mut self,owner:&str,c:&Value,broadcast:bool)->Result<()>{
         }else{
             let delay=value::<u32>(&c["delay"])?.max(1);let interval=value::<u32>(&c["interval"])?;
             let data_limit=self.cap(2048);
-            if delay>crate::MAX_TICKS||interval>crate::MAX_TICKS||c["data"].to_string().len()>data_limit{return Err("timer outside allowed duration or data size".into())}
+            if delay>crate::MAX_PLAY_TICKS||interval>crate::MAX_PLAY_TICKS||c["data"].to_string().len()>data_limit{return Err("timer outside allowed duration or data size".into())}
             self.store.timers.insert(slot,Timer{owner:owner.into(),key:name.into(),due:self.tick+delay,interval,data:c["data"].clone()});
             if self.store.timers.len()>self.cap(1024){return Err("too many live timers".into())}
             Ok(())
@@ -458,8 +458,8 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                     self.visits+=4096;
                     if self.visits>self.cap(16384){return Err("navigation budget exceeded".into())}
                     let path=self.nav.path(a,b,(r*100.).round()as i32);
-                    let points=if query["type"]=="path"{path.iter().flatten().take(128).map(|p|p.xy()).collect::<Vec<_>>()}else{vec![]};
-                    json!({"reachable":path.is_some(),"points":points,"truncated":path.is_some_and(|p|p.len()>128)})
+                    let points=if query["type"]=="path"{path.iter().flatten().take(4096).map(|p|p.xy()).collect::<Vec<_>>()}else{vec![]};
+                    json!({"reachable":path.is_some(),"points":points,"truncated":path.is_some_and(|p|p.len()>4096)})
                 }
             },
             Some("bone"|"hitRegions")=>{

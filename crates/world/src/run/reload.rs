@@ -96,7 +96,7 @@ impl Run{
 /// Atomically replace a running module at the current committed tick.
     pub fn reload(&mut self,next:&Run,from:&str,to:&str)->Result<Epoch>{
         if !self.interventions().is_empty(){return Err("restore a clean snapshot before reloading code".into())}
-        if self.transitions.len()>=32{return Err("at most 32 code epochs per run".into())}
+        if self.transitions.len()>=4096{return Err("at most 4096 code epochs per run".into())}
         let next=next.edition();
         let (state,rules)=self.try_edition(&next)?;
         let epoch=Epoch{tick:self.state.tick,from:from.into(),to:to.into(),source:self.simulation.clone(),
@@ -113,7 +113,7 @@ impl Run{
     /// any other project for an epoch fails before executing its rules.
     pub fn trust_epoch(&mut self,epoch:Epoch,next:&Run)->Result<()>{
         let source=self.transitions.last().map_or(&self.simulation,|t|&t.epoch.target);
-        if self.state.tick!=0||self.transitions.len()>=32||*source!=epoch.source||next.simulation!=epoch.target||
+        if self.state.tick!=0||self.transitions.len()>=4096||*source!=epoch.source||next.simulation!=epoch.target||
            self.transitions.last().is_some_and(|t|t.epoch.tick>epoch.tick)||epoch.tick>self.initial.limit{
             return Err("wrong module for recording epoch".into())
         }
@@ -365,7 +365,7 @@ impl Run{
     /// Atomically hot-swap gameplay bytecode (`orders.psbc`) at the current committed tick
     /// for both SDK and standard scripted `game.play` scenes. Leaves `self` untouched on error.
     pub fn reload_program(&mut self,next_project:&Project,next_code:&[u8],from:&str,to:&str)->Result<Epoch>{
-        if self.transitions.len()>=32{return Err("at most 32 live epochs per run".into())}
+        if self.transitions.len()>=4096{return Err("at most 4096 live epochs per run".into())}
         next_project.validate()?;
         let next_sim=fingerprint(&(next_project.simulation_id(),digest(next_code),"world-6"));
         let next_nav=self.nav.clone();
@@ -395,7 +395,7 @@ impl Run{
     /// Atomically hot-swap authored scene entities, props, lights, materials and environment
     /// at the current committed tick while respecting `pose_mode`. Leaves `self` untouched on error.
     pub fn swap_scene(&mut self,next_project:&Project,from:&str,to:&str,pose_mode:PoseMode)->Result<(Epoch,Vec<Value>)>{
-        if self.transitions.len()>=32{return Err("at most 32 live epochs per run".into())}
+        if self.transitions.len()>=4096{return Err("at most 4096 live epochs per run".into())}
         let (effective,next_nav,fresh_initial,candidate,baked_ops)=self.apply_scene_edition(next_project,pose_mode)?;
         let next_sim=fingerprint(&(effective.simulation_id(),digest(&self.code),"world-6"));
         let rules=Rules::new(&self.code)?;

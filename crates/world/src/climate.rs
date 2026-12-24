@@ -13,7 +13,11 @@ mod inspection;
 #[cfg(test)] mod tests;
 pub use clouds::{CloudShadows, Clouds, ResolvedClouds};
 
+/// GPU uniform slot count for simultaneously rendered atmosphere volumes.
 pub const MAX_VOLUMES: usize = 64;
+/// Maximum authored atmosphere volumes held in a scene; the renderer
+/// prioritizes the nearest `MAX_VOLUMES` cleanly.
+pub const MAX_SCENE_VOLUMES: usize = 4096;
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Medium {
@@ -79,8 +83,8 @@ impl Atmosphere {
     pub fn validate(&self) -> Result<()> {
         if let Some(o)=self.optics {o.validate()?;}
         if let Some(c)=self.clouds {c.validate()?;}
-        if self.volumes.len() > MAX_VOLUMES {
-            return Err(format!("at most {MAX_VOLUMES} atmosphere volumes"));
+        if self.volumes.len() > MAX_SCENE_VOLUMES {
+            return Err(format!("at most {MAX_SCENE_VOLUMES} atmosphere volumes"));
         }
         if ![
             Some(self.snow),
@@ -102,13 +106,13 @@ impl Atmosphere {
             if !(0.0..=4.).contains(&v.density)
                 || !unit(v.erosion)
                 || !(0.25..=512.).contains(&v.scale)
-                || !v.center.iter().all(|x| x.abs() <= 10000.)
-                || !v.velocity.iter().all(|x| x.abs() <= 80.)
+                || !v.center.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)
+                || !v.velocity.iter().all(|x| x.is_finite() && x.abs() <= 80.)
                 || !v.albedo.into_iter().all(unit)
                 || !v.radii.iter().all(|r| (0.1..=2000.).contains(r))
             {
                 return Err(format!(
-                    "invalid volume {}: density 0..4, scale 0.25..512 m, radii 0.1..2000 m, erosion and albedo 0..1, center ±10000 m, velocity ±80 m/s",
+                    "invalid volume {}: density 0..4, scale 0.25..512 m, radii 0.1..2000 m, erosion and albedo 0..1, center ±100000 m, velocity ±80 m/s",
                     v.id
                 ));
             }

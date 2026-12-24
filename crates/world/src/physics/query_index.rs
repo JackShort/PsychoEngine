@@ -44,6 +44,11 @@ enum Node {
 }
 
 impl Node {
+    fn bounds(&self) -> Bounds {
+        match self {
+            Self::Branch { bounds, .. } | Self::Leaf { bounds, .. } => *bounds,
+        }
+    }
     fn build<T: Named>(items: &mut [Item<T>], first: usize) -> Self {
         let bounds = items.iter().fold(items[0].bounds, |b, i| b.union(i.bounds));
         if items.len() <= LEAF {
@@ -245,10 +250,26 @@ impl QueryIndex<'_> {
         filter: &QueryFilter,
         mut visit: impl FnMut(&str, [f32; 3], [f32; 3]),
     ) {
-        let at = dvec3(f64::from(x), 0., f64::from(z));
+        let mut y_min = f64::INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        if let Some(fixed) = &self.fixed
+            && let Some(root) = &fixed.root
+        {
+            let b = root.bounds();
+            y_min = y_min.min(b.min.y);
+            y_max = y_max.max(b.max.y);
+        }
+        if let Some(root) = &self.root {
+            let b = root.bounds();
+            y_min = y_min.min(b.min.y);
+            y_max = y_max.max(b.max.y);
+        }
+        if !y_min.is_finite() || !y_max.is_finite() {
+            return;
+        }
         let bounds = Bounds {
-            min: at - V::Y * 13000.,
-            max: at + V::Y * 13000.,
+            min: dvec3(f64::from(x), y_min, f64::from(z)),
+            max: dvec3(f64::from(x), y_max, f64::from(z)),
         }
         .grow(CAST_EPS);
         self.visit(bounds, &mut |id, e| {

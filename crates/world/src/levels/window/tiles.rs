@@ -306,7 +306,7 @@ impl Tiles {
                     + noise(x, z, 2 * n, self.seed ^ 0x0d3a) * 0.15
                     - 1.);
         }
-        (h.clamp(-80., 80.) * 100.).round() as i16
+        (h.clamp(-327.67, 327.67) * 100.).round() as i16
     }
 }
 /// Canonical owner and first incident owner. Interior samples have one owner,

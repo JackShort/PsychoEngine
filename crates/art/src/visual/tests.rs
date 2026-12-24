@@ -651,4 +651,23 @@ fn native_target_lifts_part_and_morph_validation_limits() {
     assert!(Stream::read_for(&encoded, false).is_err());
     let decoded = Stream::read_for(&encoded, true).unwrap();
     assert_eq!(decoded.deltas.len(), MAX_MORPH_DELTAS + 1);
+
+    // bind_cells / bind_cells_for(true) accept > MAX_PARTS (65_536) slots up to NATIVE_MAX_PARTS,
+    // while portable bind_cells_for(false) enforces MAX_PARTS.
+    let places = BTreeMap::from([("cell_prop".to_string(), 64)]);
+    let mut native_cells = Catalog {
+        models: vec![Model { pieces: vec![Piece::default()], ..Default::default() }],
+        slots: vec![0; MAX_PARTS + 2],
+        ..Default::default()
+    };
+    native_cells.bind_cells(&["cell_prop".into()], &places).unwrap();
+    assert_eq!(native_cells.slots.len(), MAX_PARTS + 1);
+    assert_eq!(native_cells.cells["cell_prop"], CellModel { slot: 0, places: 64 });
+
+    let mut portable_cells = Catalog {
+        models: vec![Model { pieces: vec![Piece::default()], ..Default::default() }],
+        slots: vec![0; MAX_PARTS + 2],
+        ..Default::default()
+    };
+    assert!(portable_cells.bind_cells_for(&["cell_prop".into()], &places, false).is_err());
 }

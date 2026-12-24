@@ -458,6 +458,13 @@ impl Default for ResolvedBudgets {
     }
 }
 
+impl ResolvedParticleBudgets {
+    /// True when particle budgets are not artificially capped.
+    pub fn is_unconstrained(self) -> bool {
+        self.slots >= UNLIMITED_U32
+    }
+}
+
 impl ResolvedSimulationBudgets {
     /// True when simulation actor/change counts are not artificially capped.
     pub fn is_unconstrained(self) -> bool {

@@ -298,8 +298,9 @@ fn declarative_clouds_schema_validation_and_backward_compat() {
 }
 
 #[test]
-fn atmosphere_allows_up_to_64_local_volumes() {
+fn atmosphere_allows_up_to_4096_scene_volumes() {
     assert_eq!(MAX_VOLUMES, 64);
+    assert_eq!(MAX_SCENE_VOLUMES, 4096);
     let make = |n: usize| Atmosphere {
         volumes: (0..n)
             .map(|i| Volume {
@@ -311,7 +312,8 @@ fn atmosphere_allows_up_to_64_local_volumes() {
             .collect(),
         ..Default::default()
     };
-    assert!(make(MAX_VOLUMES).validate().is_ok());
-    let err = make(MAX_VOLUMES + 1).validate().unwrap_err();
-    assert!(err.contains("at most 64 atmosphere volumes"), "{err}");
+    assert!(make(MAX_VOLUMES + 64).validate().is_ok());
+    assert!(make(MAX_SCENE_VOLUMES).validate().is_ok());
+    let err = make(MAX_SCENE_VOLUMES + 1).validate().unwrap_err();
+    assert!(err.contains(&format!("at most {MAX_SCENE_VOLUMES} atmosphere volumes")), "{err}");
 }

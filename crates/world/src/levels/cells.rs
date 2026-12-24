@@ -115,7 +115,7 @@ pub struct Plan {
     pub owners: Map<String, String>,
 }
 
-const LOCAL_LIMIT: f32 = 10_000.;
+const LOCAL_LIMIT: f32 = 100_000.;
 fn valid_size(size: u32) -> Result<()> {
     if !(8..=2048).contains(&size) {
         return Err("cells.size must be 8–2048 metres".into());
@@ -130,7 +130,7 @@ impl Address {
         for i in 0..3 {
             let x = f64::from(local[i]);
             if !x.is_finite() || x.abs() > f64::from(LOCAL_LIMIT) {
-                return Err("cell offset must be finite and within 10000 m".into());
+                return Err("cell offset must be finite and within 100000 m".into());
             }
             let n = ((x + s * 0.5) / s).floor() as i32;
             out.cell[i] = cell[i].checked_add(n).ok_or("cell address overflow")?;
@@ -149,7 +149,7 @@ impl Address {
             let x = d as f64 * f64::from(size) + f64::from(self.local[i]);
             if !x.is_finite() || x.abs() > f64::from(LOCAL_LIMIT) {
                 return Err(
-                    "rebased point exceeds the 10000 m local frame. Supply an arrival placement"
+                    "rebased point exceeds the 100000 m local frame. Supply an arrival placement"
                         .into(),
                 );
             }
@@ -224,8 +224,8 @@ impl Grid {
         if let Some(s) = &self.stream {
             s.validate(p, config, self)?;
         }
-        if self.tracks.len() > 64 {
-            return Err("at most 64 persistent activity tracks".into());
+        if self.tracks.len() > 4096 {
+            return Err("at most 4096 persistent activity tracks".into());
         }
         for (id, t) in &self.tracks {
             if !label(id) || owners.get(&t.entity).and_then(Option::as_ref).is_none() {

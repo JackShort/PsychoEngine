@@ -1379,38 +1379,20 @@ impl Planner {
             }
         }
         let mut morphs = MorphRows::new(catalog);
-        // Reserve space in the dynamic delta prefix for composable Substrate
-        // slab rows (2 rows max per piece: header + 128-bit slab descriptor).
-        // When morphs exist and no piece statically declares slabs, preserve
-        // exact legacy morph row offsets.
+        // Always reserve dynamic slab headroom in the delta prefix for
+        // composable Substrate slab rows (2 rows max per piece: header + 128-bit
+        // slab descriptor), even when morph targets exist, so runtime
+        // MaterialOverride slabs on any entity are never silently dropped.
         let mut total_pieces = 0usize;
-        let mut static_slab_pieces = 0usize;
         for root in &roots {
             for part in &root.parts {
-                for (piece_idx, piece) in catalog.models[part.slot].pieces.iter().enumerate() {
-                    total_pieces += 1;
-                    let pm_shading = part
-                        .piece_materials
-                        .get(piece_idx)
-                        .and_then(|m| m.as_ref())
-                        .and_then(|m| m.shading);
-                    let s = part.finish.shading.or(pm_shading).or(piece.material.shading).unwrap_or_default();
-                    if s.has_slab() {
-                        static_slab_pieces += 1;
-                    }
-                }
+                total_pieces += catalog.models[part.slot].pieces.len();
             }
         }
         for (model, &[_, reserved]) in catalog.models.iter().zip(&copies) {
-            let slabs = model.pieces.iter().filter(|p| p.material.shading.unwrap_or_default().has_slab()).count();
             total_pieces += reserved as usize * model.pieces.len();
-            static_slab_pieces += reserved as usize * slabs;
         }
-        let slab_capacity = if morphs.capacity == 0 {
-            total_pieces * 2
-        } else {
-            static_slab_pieces * 2
-        };
+        let slab_capacity = total_pieces * 2;
         morphs.capacity += slab_capacity;
         let discoveries: Vec<crate::gpu_sim::PartDiscovery> = roots
             .iter()
@@ -2097,7 +2079,12 @@ impl Planner {
                             custom_mat = slot;
                             custom_param_hash = cm.slot_hash(slot[0], slot[1]);
                         } else if pm.fallback_master_id != 0 {
-                            custom_mat = [pm.fallback_master_id, 0, pm.flags, pm.max_displacement.to_bits()];
+                            custom_mat = [
+                                pm.fallback_master_id,
+                                crate::materials::custom::FALLBACK_ZERO_SLOT,
+                                pm.flags,
+                                pm.max_displacement.to_bits(),
+                            ];
                         }
                     }
                     let has_wpo = custom_mat[0] != 0 && (custom_mat[2] & 16) != 0;
@@ -3207,6 +3194,31 @@ fn vis_missing(clustered: bool, vertex_bytes: u64, binding: u64) -> Option<Strin
     })
 }
 
+/// Validates the resident model geometry floor (fixed non-clustered geometry
+/// plus the largest single clustered streaming page) against the project's
+/// geometry budget, allowing scenes whose sum of non-resident streamed pages
+/// exceeds the resident ceiling.
+fn check_visual_geometry_budget(
+    fixed_vertices: usize,
+    fixed_indices: usize,
+    largest_clustered_page: (u32, u32),
+    limit_vertices: usize,
+    limit_indices: usize,
+) -> Result<(), String> {
+    let resident_min_v = fixed_vertices
+        .checked_add(largest_clustered_page.0 as usize)
+        .ok_or("model vertex overflow")?;
+    let resident_min_i = fixed_indices
+        .checked_add(largest_clustered_page.1 as usize)
+        .ok_or("model index overflow")?;
+    if resident_min_v > limit_vertices || resident_min_i > limit_indices {
+        return Err(format!(
+            "scene exceeds model capacity: resident floor {resident_min_v} vertices (limit {limit_vertices}) and {resident_min_i} indices (limit {limit_indices})"
+        ));
+    }
+    Ok(())
+}
+
 impl Visuals {
     pub fn new(
         d: &Device,
@@ -3266,30 +3278,40 @@ impl Visuals {
         let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
-        let max_v = manifest
+        let total_v = manifest
             .pages
             .iter()
             .try_fold(0usize, |sum, v| sum.checked_add(v.visual_vertices as usize))
             .ok_or("model vertex overflow")?;
-        let max_i = manifest
+        let total_i = manifest
             .pages
             .iter()
             .try_fold(0usize, |sum, v| sum.checked_add(v.visual_indices as usize))
             .ok_or("model index overflow")?;
-        let geom = p.budgets().geometry;
-        if max_v > geom.vertices || max_i > geom.indices {
-            return Err(format!(
-                "scene exceeds model capacity: observed {max_v} vertices (limit {}) and {max_i} indices (limit {})",
-                geom.vertices, geom.indices
-            ));
-        }
         // Hierarchy pages move to a pool sized by the profile budget. Every
         // other model page keeps its permanent place in the fixed region.
         let stride = std::mem::size_of::<ModelVertex>();
         let clustered = cuts.as_ref().map(|c| manifest.pages.iter().filter(|p| c.pages.contains(&p.id))
             .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
-        let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
-        let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
+        let clustered_v = clustered
+            .iter()
+            .try_fold(0usize, |sum, p| sum.checked_add(p.0 as usize))
+            .ok_or("model vertex overflow")?;
+        let clustered_i = clustered
+            .iter()
+            .try_fold(0usize, |sum, p| sum.checked_add(p.1 as usize))
+            .ok_or("model index overflow")?;
+        let fixed_vertices = total_v - clustered_v;
+        let fixed_indices = total_i - clustered_i;
+        let largest_page = clustered.iter().fold((0u32, 0u32), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+        let geom = p.budgets().geometry;
+        check_visual_geometry_budget(
+            fixed_vertices,
+            fixed_indices,
+            largest_page,
+            geom.vertices,
+            geom.indices,
+        )?;
         let max_buf = d.limits().max_buffer_size as usize;
         let max_storage = d.limits().max_storage_buffer_binding_size as usize;
         let residency = cuts.as_ref().map(|c| {
@@ -3307,7 +3329,6 @@ impl Visuals {
                 .map(|p| (p.id, p.visual_vertices as usize * stride + p.visual_indices as usize * 4)).collect();
             r
         });
-        let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
         let max_v = fixed_vertices + pool_v as usize;
         let max_i = fixed_indices + pool_i as usize;
@@ -3603,6 +3624,53 @@ impl Visuals {
                 dt,
                 frame.sim_offline,
             );
+        }
+    }
+    /// Temporarily aliases visual instances whose entity tag appears in
+    /// `hide_tags[2..]` onto `hide_tags[0]` (already bound in `f.rtt.z`) for a
+    /// single RTT camera pass, enabling unlimited hidden actors with zero extra
+    /// GPU bindings or shader changes.
+    pub(crate) fn apply_rtt_hide_tags(&mut self, q: &Queue, hide_tags: &[u32]) -> Vec<(usize, u32)> {
+        if hide_tags.len() <= 2 {
+            return Vec::new();
+        }
+        let alias = hide_tags[0] & TAG_MASK;
+        if alias == 0 {
+            return Vec::new();
+        }
+        let extra = &hide_tags[2..];
+        let stride = std::mem::size_of::<Object>() as u64;
+        let meta_off = std::mem::offset_of!(Object, meta) as u64;
+        let buf_len = self.instances.size();
+        let mut saved = Vec::new();
+        for (idx, obj) in self.planner.instances.iter_mut().enumerate() {
+            let tag = obj.meta[0] & TAG_MASK;
+            if tag != 0 && extra.contains(&tag) {
+                let orig = obj.meta[0];
+                let patched = (orig & !TAG_MASK) | alias;
+                let offset = idx as u64 * stride + meta_off;
+                if offset + 4 <= buf_len {
+                    obj.meta[0] = patched;
+                    q.write_buffer(&self.instances, offset, bytemuck::bytes_of(&patched));
+                    saved.push((idx, orig));
+                }
+            }
+        }
+        saved
+    }
+    /// Restores `Object.meta[0]` words patched by [`Self::apply_rtt_hide_tags`].
+    pub(crate) fn restore_rtt_hide_tags(&mut self, q: &Queue, saved: Vec<(usize, u32)>) {
+        if saved.is_empty() {
+            return;
+        }
+        let stride = std::mem::size_of::<Object>() as u64;
+        let meta_off = std::mem::offset_of!(Object, meta) as u64;
+        for (idx, orig) in saved {
+            if let Some(obj) = self.planner.instances.get_mut(idx) {
+                obj.meta[0] = orig;
+                let offset = idx as u64 * stride + meta_off;
+                q.write_buffer(&self.instances, offset, bytemuck::bytes_of(&orig));
+            }
         }
     }
     /// Match the placements to the live cells of a streamed world.

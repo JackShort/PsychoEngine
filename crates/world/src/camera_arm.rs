@@ -60,11 +60,11 @@ impl CameraArm {
         }
         if self.subjects.len() > 8
             || self.subjects.iter().any(|s| {
-                !s[..3].iter().all(|p| (-10000.0..=10000.).contains(p))
+                !s[..3].iter().all(|p| (-100_000.0..=100_000.).contains(p))
                     || !(0.0..=100.).contains(&s[3])
             })
         {
-            return Err("camera.arm.subjects requires up to 8 [x,y,z,radius] spheres within ±10000 m and radius 0..100 m".into());
+            return Err("camera.arm.subjects requires up to 8 [x,y,z,radius] spheres within ±100000 m and radius 0..100 m".into());
         }
         Ok(())
     }

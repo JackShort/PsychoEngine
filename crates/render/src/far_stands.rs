@@ -14,7 +14,7 @@ use world::levels::stream::far::{self, Stand};
 const FRAMES: u32 = 8;
 const LEVELS: u32 = 6;
 /// Models drawn as pictures at once.
-const MOST: usize = 1 << 16;
+const MOST: usize = 1 << 20;
 /// Bytes of all pictures.
 pub(super) const BUDGET: u64 = 64 << 20;
 /// Triangles of the models that stand past the live cells.
@@ -491,7 +491,31 @@ impl Stands {
                 }
             }
             own.count = rows.len();
-            own.rows = (!rows.is_empty()).then(|| upload(d, "far models", w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST, &rows));
+            if rows.is_empty() {
+                own.rows = None;
+            } else {
+                let bytes = std::mem::size_of_val(rows.as_slice()) as u64;
+                let max_buf = d.limits().max_buffer_size;
+                if let Some(buf) = &own.rows
+                    && buf.size() >= bytes
+                {
+                    q.write_buffer(buf, 0, bytemuck::cast_slice(&rows));
+                } else {
+                    let cap = bytes
+                        .checked_next_power_of_two()
+                        .unwrap_or(bytes)
+                        .min(max_buf)
+                        .max(bytes);
+                    let buf = empty(
+                        d,
+                        "far models",
+                        w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                        cap as usize,
+                    );
+                    q.write_buffer(&buf, 0, bytemuck::cast_slice(&rows));
+                    own.rows = Some(buf);
+                }
+            }
         }
         let Some(buffer) = &own.rows else { return };
         let mut models = BTreeSet::new();
@@ -513,10 +537,22 @@ impl Stands {
         let table = self.shown.iter().map(row).collect::<Vec<_>>();
         if table != own.table {
             let size = std::mem::size_of_val(table.as_slice()) as u64;
+            let max_storage = u64::from(d.limits().max_storage_buffer_binding_size);
             match &own.cells {
                 Some((b, _)) if b.size() >= size => q.write_buffer(b, 0, bytemuck::cast_slice(&table)),
                 _ => {
-                    let b = upload(d, "far model cells", w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &table);
+                    let cap = size
+                        .checked_next_power_of_two()
+                        .unwrap_or(size)
+                        .min(max_storage)
+                        .max(size);
+                    let b = empty(
+                        d,
+                        "far model cells",
+                        w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                        cap as usize,
+                    );
+                    q.write_buffer(&b, 0, bytemuck::cast_slice(&table));
                     let bind = d.create_bind_group(&w::BindGroupDescriptor { label: Some("far model cells"), layout: &layouts(d)[0], entries: &[buf(0, &b)] });
                     own.cells = Some((b, bind));
                 }
@@ -694,11 +730,17 @@ impl Renderer {
             own.version += 1;
             own.shown.clear();
             let mut count = 0;
+            let limits = self.device.limits();
+            let row_limit = MOST.min(limits.max_buffer_size as usize / std::mem::size_of::<Row>());
+            let cell_limit = (limits.max_storage_buffer_binding_size as usize / std::mem::size_of::<[f32; 8]>()).max(1);
             for cell in cells(own) {
+                if own.shown.len() >= cell_limit {
+                    break;
+                }
                 let known = &own.known[&cell];
                 if known.stands.iter().all(|s| own.shapes[&s.look].as_ref().is_some_and(|s| s.picture.is_some())) {
                     count += known.stands.len();
-                    if count > MOST {
+                    if count > row_limit {
                         break;
                     }
                     let texel = |s: &far::Stand| {

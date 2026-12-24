@@ -206,7 +206,7 @@ impl IndexedClip {
         let at = |j: usize| self.samples[j].landmarks[foot + 1].point;
         (
             at(i).lerp(at(i + 1), f - i as f32),
-            self.samples[self.frame(seconds)].contacts & (1 << foot) != 0,
+            (u32::from(self.samples[self.frame(seconds)].contacts) & (1u32 << foot)) != 0,
         )
     }
 }

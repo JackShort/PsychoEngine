@@ -6,6 +6,10 @@ use super::{
     *,
 };
 use glam::Vec2;
+
+const MAX_PENDING_EVENTS: usize = 16_384;
+const MAX_CONTACTS: usize = 128;
+const MAX_POINTER_ID_LEN: usize = 256;
 #[derive(Clone, Debug)]
 pub enum RoutePoint {
     Screen(Vec2),
@@ -29,7 +33,7 @@ fn key<'a>(e: &'a Value, k: &str) -> &'a str {
 }
 fn coord(e: &Value, k: &str) -> Result<f32> {
     e[k].as_f64()
-        .filter(|v| v.abs() <= 1.0e6)
+        .filter(|v| v.is_finite() && v.abs() <= 1.0e9)
         .map(|v| v as f32)
         .ok_or_else(|| format!("input requires a finite {k}"))
 }
@@ -160,7 +164,10 @@ impl Router {
             "text" | "paste" | "composition" | "compositionend" => {
                 let value = e["text"].as_str().ok_or("expected text input")?;
                 if value.len() > editing::MAX_BYTES {
-                    return Err("text event exceeds 64 KiB".into());
+                    return Err(format!(
+                        "text event exceeds {} MiB",
+                        editing::MAX_BYTES >> 20
+                    ));
                 }
                 let value = editing::clean(value, multiline);
                 if key == "composition" {
@@ -262,7 +269,9 @@ impl Router {
         let id = e.get("id").or_else(|| e.get("pointerId"));
         match id {
             None | Some(Value::Null) => Ok("0".into()),
-            Some(Value::String(v)) if !v.is_empty() && v.len() <= 48 => Ok(v.clone()),
+            Some(Value::String(v)) if !v.is_empty() && v.len() <= MAX_POINTER_ID_LEN => {
+                Ok(v.clone())
+            }
             Some(v) if v.is_i64() => Ok(v.to_string()),
             _ => Err("use an integer or short string pointer id".into()),
         }
@@ -535,7 +544,7 @@ impl Router {
         hot: &Fields,
         point_override: Option<RoutePoint>,
     ) -> Result<bool> {
-        if self.events.len() > 2048 {
+        if self.events.len() > MAX_PENDING_EVENTS {
             return Err("too many pending UI events".into());
         }
         self.serial = self.serial.saturating_add(1);
@@ -808,10 +817,13 @@ impl Router {
                     self.send(t,&hit.id,"wheel",e,json!({"point":p.to_array(),"delta":coord(e,"delta")?,"world":e["world"],"surface":e["surface"],"ray":e["ray"]}));
                     return Ok(true);
                 };
-                let delta = coord(e, "delta")?;
-                let value = (self.input.scroll.get(&id).copied().unwrap_or(0.)
-                    + delta / t.viewport.scale)
-                    .clamp(0., n.scroll_limit);
+                let delta = e["delta"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= 1.0e9)
+                    .ok_or_else(|| "input requires a finite delta".to_string())?;
+                let value = (f64::from(self.input.scroll.get(&id).copied().unwrap_or(0.))
+                    + delta / f64::from(t.viewport.scale))
+                .clamp(0., f64::from(n.scroll_limit)) as f32;
                 self.input.scroll.insert(id.clone(), value);
                 self.input.pinned = true;
                 self.send(t, &id, "scroll", e, json!({"offset":value,"delta":delta}))
@@ -883,8 +895,10 @@ impl Router {
                         self.send(t, &old.target, "cancel", e, json!({"pointer":contact}))
                     }
                     if let Some(n) = target.filter(|n| !n.disabled && n.action()) {
-                        if self.input.contacts.len() >= 32 {
-                            return Err("at most 32 simultaneous UI contacts".into());
+                        if self.input.contacts.len() >= MAX_CONTACTS {
+                            return Err(format!(
+                                "at most {MAX_CONTACTS} simultaneous UI contacts"
+                            ));
                         }
                         if n.focusable {
                             self.focus(t, id, e)?;

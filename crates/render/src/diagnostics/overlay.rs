@@ -2,7 +2,7 @@
 //! Offscreen overlays share the sampled camera and respect the measured depth.
 use super::*;
 use std::collections::BTreeMap;
-const MAX_LINES: usize = 65_536;
+const MAX_LINES: usize = 524_288;
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -110,7 +110,11 @@ impl Sketch {
         if all.is_empty() {
             return None;
         }
-        let count = all.len().min(MAX_LINES * 4) as u32;
+        let gpu_cap = (d.limits().max_storage_buffer_binding_size as usize) / std::mem::size_of::<Stroke>();
+        let count = all.len().min(gpu_cap).min(u32::MAX as usize) as u32;
+        if count == 0 {
+            return None;
+        }
         let buffer = upload(d, "live diagnostic strokes", w::BufferUsages::STORAGE, &all[..count as usize]);
         Some((buffer, count))
     }

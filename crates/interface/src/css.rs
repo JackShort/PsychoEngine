@@ -601,7 +601,7 @@ fn ease(name: &str, x: f32) -> f32 {
 pub fn number(n: &str) -> Result<f32> {
     n.parse::<f32>()
         .ok()
-        .filter(|v| v.abs() <= 100000.)
+        .filter(|v| v.is_finite() && v.abs() <= 1e9)
         .ok_or_else(|| format!("expected a finite CSS number, got {n}"))
 }
 pub fn color(v: &str) -> Result<Color> {

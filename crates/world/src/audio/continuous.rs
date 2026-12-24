@@ -463,13 +463,14 @@ impl Stream {
     /// Advance a private mixer through a replay prefix. Gaps with no active
     /// processors are skipped exactly. Ramps are functions of absolute sample.
     pub(super) fn preroll(&mut self, history: &[StreamEvent], until: u64) -> Result<()> {
-        if history.len() > 65_536
+        if history.len() > crate::budgets::SAFE_MAX_COUNT
             || history.iter().any(|row| row.sample >= until)
             || until > u64::from(crate::MAX_PLAY_TICKS) * u64::from(TICK)
         {
-            return Err(
-                "invalid continuous replay history or history exceeds 65536 commands".into(),
-            );
+            return Err(format!(
+                "invalid continuous replay history or history exceeds {} commands",
+                crate::budgets::SAFE_MAX_COUNT
+            ));
         }
         let mut ordered = history.to_vec();
         ordered.sort_by_key(|e| e.sample);

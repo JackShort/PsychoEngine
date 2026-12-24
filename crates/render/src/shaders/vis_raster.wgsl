@@ -88,7 +88,9 @@ struct NodeBone {
 
 const SHADE_VERTEX_TANGENTS: u32 = 8388608u;
 const VERTEX_WORDS: u32 = 11u; // 44 bytes = ModelVertex
-const MAX_RASTER_BBOX_PIXELS: i32 = 4096;
+// Defense-in-depth bbox ceiling (4x above `refinement.wgsl::SW_MAX_BBOX_PIXELS = 4096`)
+// so clusters admitted by `sw_bbox_safe` never drop triangles while malformed inputs stay TDR-safe.
+const MAX_RASTER_BBOX_PIXELS: i32 = 16384;
 
 struct RawVertex {
     pos: vec3f,
@@ -213,7 +215,7 @@ fn setup_tri(cluster: SwCluster, tri: u32, dim: vec2f, dim_i: vec2i) -> TriScree
     let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
     if min_px.x > max_px.x || min_px.y > max_px.y { return out; }
     let span = max_px - min_px + vec2i(1);
-    if span.x * span.y > MAX_RASTER_BBOX_PIXELS { return out; }
+    if span.x > MAX_RASTER_BBOX_PIXELS || span.y > MAX_RASTER_BBOX_PIXELS || span.x * span.y > MAX_RASTER_BBOX_PIXELS { return out; }
     out.valid = true;
     out.p0 = p0; out.p1 = p1; out.p2 = p2;
     out.z0 = z0; out.z1 = z1; out.z2 = z2;

@@ -91,10 +91,12 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         let active = now != 0. || old != 0.;
         assert_eq!(plan.instances[0].meta[3] >> 8, active as u32);
         if active {
+            assert_eq!(plan.morphs.capacity, 4);
             assert_eq!(plan.morphs.rows[0], [0, 1, 3, 0]);
+            let delta_offset = (plan.morphs.capacity * 4) as u32;
             assert_eq!(
                 plan.morphs.rows[1],
-                [8, 2f32.to_bits(), now.to_bits(), old.to_bits()]
+                [delta_offset, 2f32.to_bits(), now.to_bits(), old.to_bits()]
             );
         } else {
             assert!(plan.morphs.rows.is_empty());
@@ -3598,4 +3600,109 @@ fn repeated_sections_fit_the_adapter_including_shadow_passes() {
     }
     assert!(instance_capacity(usize::MAX, true, u64::MAX).is_err());
     assert_eq!(instance_capacity(0, true, size_of::<Object>() as u64), Ok(1));
+}
+
+#[test]
+fn dynamic_substrate_slabs_are_not_dropped_when_morphs_exist() {
+    let p = project(json!([
+        {"id":"face","name":"Face","components":{"Driver":{},"Visual":{"kind":"model","asset":"face"}}},
+        {"id":"armor","name":"Armor","components":{"Driver":{},"Visual":{"kind":"model","asset":"armor"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "face");
+    triangle(&mut m, &mut g, "armor");
+    m.visuals.slots = vec![0, 1];
+    {
+        let face = &mut m.visuals.models[0];
+        face.rig.nodes.push(Node {
+            name: "head".into(),
+            ..Default::default()
+        });
+        face.rig.morphs.insert(
+            0,
+            vec![MorphTarget {
+                name: "smile".into(),
+                weight: 0.,
+                wrinkle: [0.; 4],
+            }],
+        );
+        face.pieces[0].node = Some(0);
+        face.pieces[0].morph = Some(MorphSpan {
+            vertex: 0,
+            vertices: 3,
+            first: 0,
+            scales: vec![1.],
+            blocks: vec![],
+            ends: vec![],
+        });
+    }
+    m.visuals.models[1].pieces[0].material_name = Some("plate".into());
+    g.deltas = vec![MorphDelta::pack(Vec3::Y, Vec3::ZERO, 1.); 3];
+
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    // 2 morph rows for face + 2*2=4 dynamic slab headroom rows = 6.
+    assert_eq!(plan.morphs.capacity, 6);
+
+    let mut armor_mats = BTreeMap::new();
+    armor_mats.insert(
+        "plate".into(),
+        world::MaterialOverride {
+            coat_weight: Some(0.85),
+            coat_roughness: Some(0.1),
+            sheen_weight: Some(0.5),
+            sheen_roughness: Some(0.4),
+            ..Default::default()
+        },
+    );
+    let mut face_mats = BTreeMap::new();
+    face_mats.insert(
+        "0".into(),
+        world::MaterialOverride {
+            coat_weight: Some(0.4),
+            ..Default::default()
+        },
+    );
+    plan.extract(&m.visuals, &camera(), 0., true, false, 16, None, |id| match id {
+        "face" => Some(Presentation {
+            animation: Some(
+                serde_json::from_value(json!({"morphs":[{"node":"head","target":"smile","weight":0.75}]}))
+                    .unwrap(),
+            ),
+            materials: face_mats.clone(),
+            ..Default::default()
+        }),
+        "armor" => Some(Presentation {
+            materials: armor_mats.clone(),
+            ..Default::default()
+        }),
+        _ => None,
+    });
+    // Face uses 2 morph rows + 1 attached slab row; Armor uses 2 slab rows (header + slab).
+    assert_eq!(plan.stats.morph_parts, 1);
+    assert_eq!(plan.stats.slab_rows, 3);
+    assert_eq!(plan.morphs.rows.len(), 5);
+    // Morph delta offset stays cleanly aligned past the full descriptor prefix.
+    assert_eq!(plan.morphs.rows[1][0], (plan.morphs.capacity * 4) as u32);
+    // Both face's attached slab and armor's standalone slab are populated.
+    let face_slab_tag = plan.morphs.rows[0][2];
+    assert_ne!(face_slab_tag & 0x8000_0000, 0);
+    let face_slab = plan.morphs.rows[((face_slab_tag & 0x7fff_ffff) - 1) as usize];
+    assert_ne!(face_slab[0] & 255, 0, "morphed entity runtime coat slab must survive");
+
+    let armor_slab_tag = plan.morphs.rows[3][2];
+    assert_ne!(armor_slab_tag & 0x8000_0000, 0);
+    let armor_slab = plan.morphs.rows[((armor_slab_tag & 0x7fff_ffff) - 1) as usize];
+    assert_ne!(armor_slab[0] & 255, 0, "unmorphed entity runtime coat slab must survive when morphs exist");
+    assert_ne!(armor_slab[1] & 255, 0, "unmorphed entity runtime sheen slab must survive when morphs exist");
+}
+
+#[test]
+fn visual_geometry_budget_checks_fixed_plus_largest_clustered_page() {
+    // 100 clustered pages totaling 5_000_000 vertices (50_000 each) with 20_000 fixed vertices
+    // fit a 100_000 resident limit because resident floor = 20_000 + 50_000 = 70_000 <= 100_000.
+    assert!(check_visual_geometry_budget(20_000, 60_000, (50_000, 150_000), 100_000, 300_000).is_ok());
+    // Exceeding resident floor (fixed + largest clustered page) is rejected cleanly.
+    assert!(check_visual_geometry_budget(60_000, 60_000, (50_000, 150_000), 100_000, 300_000).is_err());
+    assert!(check_visual_geometry_budget(20_000, 200_000, (50_000, 150_000), 100_000, 300_000).is_err());
 }

@@ -57,23 +57,26 @@ function send(event) { __commands.push({kind:"event",event}) }
 function virtualize(id, items, rowHeight, count, make, overscan = 2, keyOf) {
     if (typeof id !== "string" || !id || __windows[id] !== undefined ||
         !Array.isArray(items) || !Number.isInteger(count) || count < 1 ||
-        !Number.isInteger(overscan) || overscan < 0 || !(rowHeight > 0) ||
-        !(items.length * rowHeight < 100000000)) throw new Error("Invalid virtual window " + id)
-    // Very large datasets retain their inexpensive positional window.
-    if (keyOf && items.length > 65536) throw new Error("Keyed window exceeds 65536 items: " + id)
+        !Number.isInteger(overscan) || overscan < 0 || !Number.isFinite(rowHeight) ||
+        !(rowHeight > 0) || !Number.isFinite(items.length * rowHeight) ||
+        items.length * rowHeight > 1e9) throw new Error("Invalid virtual window " + id)
+    function itemKey(item, i) {
+        let key = keyOf ? keyOf(item,i) : item
+        if (!keyOf && typeof item === "object") key = item?.key ?? item?.id ?? i
+        if (typeof key !== "string" && !Number.isInteger(key)) throw new Error("Expected string or integer key in " + id)
+        return String(key)
+    }
+    // Very large datasets (> 65536 rows) retain an inexpensive positional window
+    // and evaluate keyOf only for the mounted overscan rows.
     const keys = []
     if (items.length <= 65536) {
-        for (let i=0; i<items.length; i++) {
-            const item = items[i]
-            let key = keyOf ? keyOf(item,i) : item
-            if (!keyOf && typeof item === "object") key = item?.key ?? item?.id ?? i
-            if (typeof key !== "string" && !Number.isInteger(key)) throw new Error("Expected string or integer key in " + id)
-            keys.push(String(key))
-        }
+        for (let i=0; i<items.length; i++) keys.push(itemKey(items[i],i))
     }
     // Layout clamps the previous scroll offset only after rows are mounted.
     // Keep the last full window available when filtering shortens the list.
-    const position = Math.max(0, Math.min(items.length - count, (ui.scroll[id] || 0) / rowHeight))
+    const maxIndex = Math.max(0, items.length - count)
+    const scroll = Number(ui.scroll[id] || 0)
+    const position = Math.max(0, Math.min(maxIndex, Number.isFinite(scroll) ? scroll / rowHeight : 0))
     const index = Math.floor(position)
     const from = Math.max(0, index - overscan)
     const to = Math.min(items.length, Math.ceil(position) + count + overscan)
@@ -84,7 +87,7 @@ function virtualize(id, items, rowHeight, count, make, overscan = 2, keyOf) {
     }
     gap(from)
     for (let i=from; i<to; i++) {
-        const key = keys.length ? keys[i] : String(i)
+        const key = keys.length ? keys[i] : (keyOf ? itemKey(items[i],i) : String(i))
         const row = make(items[i],i)
         if (!row || typeof row.tag !== "string") throw new Error("Expected one row per item in " + id)
         const props = {key,...row.props,virtualList:id,virtualKey:key,virtualIndex:i,virtualCount:items.length}

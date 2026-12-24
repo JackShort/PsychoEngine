@@ -205,8 +205,10 @@ impl Fonts {
             f32::INFINITY
         };
         let key = format!("rich|{runs:?}|{base:?}|{w:.2}");
-        if let Some(cached) = self.rich_cache.get(&key) {
-            return cached.clone();
+        if let Some(entry) = self.rich_cache.get_mut(&key) {
+            self.stamp += 1;
+            entry.used = self.stamp;
+            return entry.para.clone();
         }
         let mut text = String::new();
         let mut spans = vec![];
@@ -288,17 +290,20 @@ impl Fonts {
                 .ceil(),
             result.lines.iter().map(|l| l.height).sum::<f32>().ceil(),
         ];
-        if self.entries + self.rich_cache.len() >= super::MAX_CACHE_ENTRIES
-            || self.count + text.len() > super::MAX_CACHE_BYTES
-        {
-            self.cache.clear();
-            self.rich_cache.clear();
-            self.entries = 0;
-            self.count = 0
-        }
-        self.count += text.len();
         let result = Rc::new(result);
-        self.rich_cache.insert(key, result.clone());
+        if text.len() <= super::MAX_CACHE_BYTES {
+            self.trim_cache(text.len());
+            self.stamp += 1;
+            self.count += text.len();
+            self.rich_cache.insert(
+                key,
+                super::CachedRich {
+                    para: result.clone(),
+                    bytes: text.len(),
+                    used: self.stamp,
+                },
+            );
+        }
         result
     }
 }

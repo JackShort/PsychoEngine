@@ -13,7 +13,8 @@ use world::physics::{PhysicsQuery, QueryFilter};
 use world::{Landform, Terrain};
 const MAX_SAMPLES: usize = 2_400_000;
 const MAX_BYTES: usize = 96 * 1024 * 1024;
-const MAX_JOINTS: usize = 4096;
+pub(super) const MAX_JOINTS: usize = 65_536;
+const MAX_SPANS: usize = 65_536;
 
 #[derive(Default)]
 struct Budget {
@@ -35,8 +36,10 @@ async fn gather(
         return Ok(vec![]);
     }
     budget.bytes = budget.bytes.saturating_add(required);
-    if budget.bytes > MAX_BYTES || spans.len() > 8192 {
-        return Err("selected geometry exceeds the 96 MiB or 8192 span observation budget".into());
+    if budget.bytes > MAX_BYTES || spans.len() > MAX_SPANS {
+        return Err(format!(
+            "selected geometry exceeds the 96 MiB or {MAX_SPANS} span observation budget"
+        ));
     }
     let staging = r.staging(required);
     let mut e = r.device.create_command_encoder(&Default::default());

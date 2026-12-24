@@ -97,8 +97,8 @@ impl Inline<'_> {
                         .images
                         .get(src)
                         .ok_or_else(|| format!("unknown image {src}"))?;
-                    if self.runs.len() >= 256 {
-                        return Err("text holds at most 256 inline runs".into());
+                    if self.runs.len() >= MAX_RUNS {
+                        return Err(format!("text holds at most {MAX_RUNS} inline runs"));
                     }
                     inner.icon = Some(src.to_owned());
                     inner.tint = props["tint"] == true;

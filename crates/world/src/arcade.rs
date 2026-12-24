@@ -11,7 +11,7 @@ mod decals;
 mod haptics;
 mod seats;
 pub mod xr;
-pub use bends::{BendSample,MAX_BENDS,RuntimeBend,RuntimeBends};
+pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
 pub use seats::{SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
@@ -51,7 +51,7 @@ impl RenderTargetState{
     pub fn validate(&self)->Result<()>{
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         let (eye,target)=(Vec3::from_array(self.eye),Vec3::from_array(self.target));
-        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)
+        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>100_000.)
             ||(eye-target).length_squared()<0.0001
             ||!self.fov.is_finite()||!(5.0..=155.).contains(&self.fov)
             ||!self.roll.is_finite()||self.roll.abs()>100.
@@ -566,16 +566,16 @@ impl Lens{
     pub fn validate(&self)->Result<()>{
         if let Some(arm)=self.arm.as_deref(){
             arm.validate()?;
-            if Vec3::from_array(self.eye).distance(Vec3::from_array(self.target))>250.{
-                return Err("camera.arm requires an eye within 250 m of its target".into())
+            if Vec3::from_array(self.eye).distance(Vec3::from_array(self.target))>10_000.{
+                return Err("camera.arm requires an eye within 10000 m of its target".into())
             }
         }
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
-        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
-            ||!(5.0..=155.).contains(&self.fov)||self.roll.abs()>100.||!(0.0..=10000.).contains(&self.focus){
+        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>100_000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
+            ||!(5.0..=155.).contains(&self.fov)||self.roll.abs()>100.||!(0.0..=100_000.).contains(&self.focus){
             return Err("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus".into())
         }
         Ok(())
@@ -818,7 +818,7 @@ impl Presentation{
     }
     fn validate(&self)->Result<()>{
         let ok=|a:&[f32],lo,hi|a.iter().all(|v| (lo..=hi).contains(v));
-        if !ok(&self.translation,-10000.,10000.)||!ok(&self.scale,0.0001,1000.)||!ok(&self.tint,0.,64.)||
+        if !ok(&self.translation,-100_000.,100_000.)||!ok(&self.scale,0.0001,1000.)||!ok(&self.tint,0.,64.)||
             !ok(&[self.emission],0.,1e4)||!ok(&[self.opacity],0.,1.)||!ok(&[self.seconds],0.,1e6)||
             self.roughness.is_some_and(|v|!(0.0..=1.0).contains(&v))||
             self.metallic.is_some_and(|v|!(0.0..=1.0).contains(&v))||
@@ -826,7 +826,7 @@ impl Presentation{
             self.layer_blend.is_some_and(|v|!(0.0..=1.0).contains(&v))||
             self.layer_blend_offset.is_some_and(|v|!(-1.0..=1.0).contains(&v))||
             (self.layer_blend.is_some()&&self.layer_blend_offset.is_some())||
-            !(0.999..=1.001).contains(&Quat::from_array(self.rotation).length_squared())||self.clip.as_ref().is_some_and(|s| s.len()>160){
+            !(0.999..=1.001).contains(&Quat::from_array(self.rotation).length_squared())||self.clip.as_ref().is_some_and(|s| s.len()>crate::visual::MAX_CLIP_NAME){
             return Err("invalid dynamic transform, material or animation value".into())
         }
         crate::visual::validate_material_overrides(&self.materials)?;
@@ -1494,7 +1494,7 @@ impl Arcade{
             local.rotation=q.normalize().to_array();
         }
         if let Some(v)=c.translation{
-            if !v.iter().all(|x|x.is_finite()&&x.abs()<=10000.){return Err("invalid local translation".into())}
+            if !v.iter().all(|x|x.is_finite()&&x.abs()<=100_000.){return Err("invalid local translation".into())}
             local.translation=v;
         }
         if let Some(v)=c.scale{
@@ -1869,8 +1869,8 @@ impl Arcade{
         Ok(())
     }
 }
-pub const MAX_UI_EVENTS:usize=128;
-pub const MAX_UI_EVENTS_BYTES:usize=64*1024;
+pub const MAX_UI_EVENTS:usize=2048;
+pub const MAX_UI_EVENTS_BYTES:usize=1024*1024;
 pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     crate::network_view::parse_controls(input).map(|p|p.flat)
 }
@@ -2812,7 +2812,7 @@ mod tests{
         "{decals:{spawn:[{size:[1,1,1],attach:'nobody'}]}}",
         "{decals:{spawn:[{size:[1,1,1],ttlTicks:0}]}}",
         "{decals:{set:{missing:{opacity:0.5}}}}",
-        "{decals:{spawn:Array.from({length:65},()=>({size:[1,1,1]}))}}",
+        "{decals:{spawn:Array.from({length:4097},()=>({size:[1,1,1]}))}}",
     ]{
         let mut t=start(&format!("return {{step(){{return {bad}}}}}"));
         let d=t.state.digest();

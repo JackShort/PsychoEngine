@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// project limit since Phase 2 compiles each programmable Master Material individually).
 pub const MAX_CUSTOM_MATERIALS: usize = 64;
 pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048; // 32 KiB uniform buffer
-pub const MAX_MATERIAL_FUNCTIONS: usize = 128;
-pub const MAX_REPEAT_ITERATIONS: u32 = 64;
+pub const MAX_MATERIAL_FUNCTIONS: usize = 1024;
+pub const MAX_REPEAT_ITERATIONS: u32 = 1024;
 pub const MATERIAL_STDLIB_WGSL: &str = include_str!("stdlib.wgsl");
 
 /// Static GPU resource bindings referenced by a single compiled Master Material.
@@ -71,7 +71,7 @@ impl CompiledMasterShader {
 
 const UNBOUND_SURFACE_SLOT: u32 = 2016;
 const MAX_REPEAT_NESTING: usize = 2;
-const MAX_EXPANDED_BYTES: usize = 256 * 1024;
+const MAX_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1532,9 +1532,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 
     const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bend_scene", "oe_bump_height", "oe_depth_fade", "oe_sample", "oe_triplanar"];
 
-    const MAX_USER_LOCALS: usize = 64;
-    const MAX_BLOCK_DEPTH: usize = 16;
-    const MAX_NESTED_LOOP_PRODUCT: u64 = 256;
+    const MAX_USER_LOCALS: usize = 512;
+    const MAX_BLOCK_DEPTH: usize = 64;
+    const MAX_NESTED_LOOP_PRODUCT: u64 = 65_536;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ValidationStage {
@@ -2837,7 +2837,8 @@ s += f32(i + j);
         assert!(expand_repeats(too_deep).is_err());
         // Out of range count rejected.
         assert!(expand_repeats("// oe:repeat 0 i\n// oe:end").is_err());
-        assert!(expand_repeats("// oe:repeat 65 i\n// oe:end").is_err());
+        assert!(expand_repeats("// oe:repeat 65 i\n// oe:end").is_ok());
+        assert!(expand_repeats("// oe:repeat 1025 i\n// oe:end").is_err());
         // Unterminated / stray end / shadow variable rejected.
         assert!(expand_repeats("// oe:repeat 2 i\nx += 1.0;").is_err());
         assert!(expand_repeats("// oe:end").is_err());
@@ -2941,12 +2942,27 @@ return o;"#
         };
         assert!(validate_material("bad_dyn_for", &bad_dyn_for, &empty_fns).is_err());
 
-        // Loop counter exceeding MAX_REPEAT_ITERATIONS rejected.
-        let bad_too_many = MaterialAsset {
+        // Loop counter up to MAX_REPEAT_ITERATIONS accepted; exceeding it rejected.
+        let ok_loop_65 = MaterialAsset {
             surface: Some(
                 r#"var o = oe_surface(p);
 var acc = 0.0;
 for (var i = 0u; i < 65u; i += 1u) {
+    acc += 0.01;
+}
+o.base = vec3f(acc);
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(validate_material("ok_loop_65", &ok_loop_65, &empty_fns).is_ok());
+
+        let bad_too_many = MaterialAsset {
+            surface: Some(
+                r#"var o = oe_surface(p);
+var acc = 0.0;
+for (var i = 0u; i < 1025u; i += 1u) {
     acc += 0.01;
 }
 o.base = vec3f(acc);
@@ -3171,7 +3187,7 @@ return o;"#
         .validate(&bake_mod)
         .unwrap();
 
-        // Nested 4x4 bounded for loop accepted; 32x32 (=1024 > 256) rejected.
+        // Nested 4x4 and 32x32 bounded for loops accepted; 257x257 (=66049 > 65536) rejected.
         let empty = BTreeMap::new();
         let nested_ok = MaterialAsset {
             surface: Some(
@@ -3190,12 +3206,29 @@ return o;"#
         };
         validate_material("nested_ok", &nested_ok, &empty).unwrap();
 
-        let nested_too_heavy = MaterialAsset {
+        let nested_32 = MaterialAsset {
             surface: Some(
                 r#"var o = oe_surface(p);
 var s = 0.0;
 for (var i = 0u; i < 32u; i += 1u) {
     for (var j = 0u; j < 32u; j += 1u) {
+        s += 0.001;
+    }
+}
+o.base = vec3f(clamp(s, 0.0, 1.0));
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        validate_material("nested_32", &nested_32, &empty).unwrap();
+
+        let nested_too_heavy = MaterialAsset {
+            surface: Some(
+                r#"var o = oe_surface(p);
+var s = 0.0;
+for (var i = 0u; i < 257u; i += 1u) {
+    for (var j = 0u; j < 257u; j += 1u) {
         s += 0.001;
     }
 }

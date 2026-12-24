@@ -6,7 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use std::{cell::RefCell, rc::Rc};
 use wgpu::{BufferUsages as Usage, TextureFormat as Format};
 
-const MAX_SELECTED: usize = 64;
+const MAX_SELECTED_VEC4: usize = 64;
+const MAX_SELECTED: usize = MAX_SELECTED_VEC4 * 4;
 
 /// All 20 supported live buffer/view modes.
 /// Returns `(present_mode, shaded_channel_opt, needs_wire, needs_cost)`.
@@ -51,23 +52,23 @@ pub(crate) struct LiveView {
     pub freeze_shadows: bool,
 }
 
-#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct LiveFilterUniform {
     params: [u32; 4], // x=isolate, y=tagCount, z=xray, w=0
-    tags: [[u32; 4]; 16],
+    tags: [[u32; 4]; MAX_SELECTED_VEC4],
 }
 
-#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct LivePresentUniform {
     info: [u32; 4],   // x=mode, y=width, z=height, w=flags
     params: [f32; 4], // x=exposure, y=tagCount, z=0, w=0
-    tags: [[u32; 4]; 16],
+    tags: [[u32; 4]; MAX_SELECTED_VEC4],
 }
 
-fn pack_tags(tags: &[u32]) -> (u32, [[u32; 4]; 16]) {
-    let mut out = [[0u32; 4]; 16];
+fn pack_tags(tags: &[u32]) -> (u32, [[u32; 4]; MAX_SELECTED_VEC4]) {
+    let mut out = [[0u32; 4]; MAX_SELECTED_VEC4];
     let n = tags.len().min(MAX_SELECTED);
     for (i, &tag) in tags.iter().take(n).enumerate() {
         out[i / 4][i % 4] = tag;
@@ -291,11 +292,13 @@ impl LiveInspector {
         if r.program.signals.presentation_sim {
             forward = world::graphics::deformation::link(forward);
         }
-        let diag = include_str!("../shaders/diagnostic_live.wgsl");
+        let diag = include_str!("../shaders/diagnostic_live.wgsl")
+            .replace("tags:array<vec4u,16>", "tags:array<vec4u,64>")
+            .replace("min(live_filter.params.y,64u)", "min(live_filter.params.y,256u)");
         let diag_module = shader(
             d,
             "live diagnostic raster",
-            &[forward.as_str(), diag].join("\n"),
+            &[forward.as_str(), diag.as_str()].join("\n"),
             true,
         );
         let mut custom_diag_modules = std::collections::BTreeMap::new();
@@ -305,11 +308,12 @@ impl LiveInspector {
             let linked = crate::gpu::shader_source::link_custom(&src, true, disable_deriv);
             custom_diag_modules.insert(master_id, module(d, "live diagnostic custom", linked));
         }
+        let present_src = include_str!("../shaders/diagnostic_live_present.wgsl")
+            .replace("tags:array<vec4u,16>", "tags:array<vec4u,64>")
+            .replace("min(u32(cfg.params.y),64u)", "min(u32(cfg.params.y),256u)");
         let present_module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("live diagnostic present"),
-            source: w::ShaderSource::Wgsl(
-                include_str!("../shaders/diagnostic_live_present.wgsl").into(),
-            ),
+            source: w::ShaderSource::Wgsl(present_src.into()),
         });
 
         let [depth, sight, shaded, wire] = Self::images(d, width, height);
@@ -864,7 +868,7 @@ impl LiveInspector {
         if sketch.needs("skeleton") || sketch.needs("joints") {
             let g = &r.steady.world;
             let (joints, _) = if let Some(v) = &g.visuals {
-                v.posed_joints(&g.manifest.visuals, 1, 0x00ff_ffff, 4096)
+                v.posed_joints(&g.manifest.visuals, 1, 0x00ff_ffff, pose::MAX_JOINTS)
                     .unwrap_or_default()
             } else {
                 (vec![], 0)

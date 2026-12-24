@@ -15,7 +15,7 @@ use taffy::prelude::*;
 pub const MAX_NODES: usize = 65_536;
 pub const MAX_DEPTH: usize = 128;
 pub const MAX_ID_LEN: usize = 2048;
-pub const MAX_TEXT_BYTES: usize = 262_144;
+pub const MAX_TEXT_BYTES: usize = editing::MAX_BYTES;
 
 #[derive(Clone, Copy, Default, Debug, Serialize, PartialEq)]
 pub struct Box2 {
@@ -938,7 +938,7 @@ impl Tree {
             text = spans.plain;
             rich = spans.runs;
         }
-        if text.len() > MAX_TEXT_BYTES {
+        if field.is_none() && text.len() > MAX_TEXT_BYTES {
             return Err(format!("{path} {id} text exceeds {MAX_TEXT_BYTES} bytes"));
         }
         let measure = if let Some(src) = props["src"].as_str() {
@@ -1425,7 +1425,7 @@ impl Tree {
                 .bounds
                 .coords()
                 .iter()
-                .all(|v| v.is_finite() && v.abs() < 1e8)
+                .all(|v| v.is_finite() && v.abs() <= 1e10)
             {
                 return Err(format!("invalid transform for {}", n.id));
             }

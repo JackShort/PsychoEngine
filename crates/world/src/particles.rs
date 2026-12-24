@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 pub const MAX_EMITTERS: usize = 128;
 pub const MAX_CAPACITY: u32 = 32768;
 pub const MAX_SOURCE: u32 = 8192;
-pub const MAX_TRAIL_SAMPLES: usize = 256;
+pub const MAX_TRAIL_SAMPLES: usize = 4096;
 /// Particles in a scene that play a sheet. They are drawn sorted, in one GPU pass over all.
 pub const MAX_SHEET_PARTICLES: u32 = 4096;
 /// Metres. A sheet of a large explosion or a dust storm fills most of a view.
@@ -127,7 +127,7 @@ pub struct Ribbon {
     pub enabled: bool,
     /// Ribbon half-width in metres (0 uses particle radius; 0..4).
     pub width: f32,
-    /// Connected segments per particle (1 = velocity-stretched spark, 2..=16 = trail ribbon).
+    /// Connected segments per particle (1 = velocity-stretched spark, 2..=256 = trail ribbon).
     pub segments: u32,
     /// Velocity stretch scale for sparks (0..10).
     pub stretch: f32,
@@ -147,7 +147,7 @@ impl Default for Ribbon {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct SubEmitter {
-    /// Particles spawned per impact event (1..=32).
+    /// Particles spawned per impact event (1..=4096).
     pub burst_count: u32,
     /// Random velocity spread in m/s (0..50).
     pub spread: f32,
@@ -414,11 +414,11 @@ impl Config {
         let range = |v: f32, a: f32, b: f32| (a..=b).contains(&v);
         let vec = |v: [f32; 3], a: f32, b: f32| v.into_iter().all(|n| range(n, a, b));
         if !(1..=max_source).contains(&self.capacity)
-            || !range(self.lifetime, 0.01, 30.)
+            || !range(self.lifetime, 0.01, 3600.)
             || !range(self.start, 0., 86400.)
         {
             return Err(format!(
-                "capacity must be 1..{max_source} (got {}), lifetime 0.01..30 s and start 0..86400 s",
+                "capacity must be 1..{max_source} (got {}), lifetime 0.01..3600 s and start 0..86400 s",
                 self.capacity
             ));
         }
@@ -510,15 +510,15 @@ impl Config {
         }
         if let Some(r) = &self.ribbon
             && (!range(r.width, 0., 4.)
-                || !(1..=16).contains(&r.segments)
+                || !(1..=256).contains(&r.segments)
                 || !range(r.stretch, 0., 10.))
         {
             return Err(
-                "ribbon requires width 0..4, segments 1..16 and stretch 0..10".into(),
+                "ribbon requires width 0..4, segments 1..256 and stretch 0..10".into(),
             );
         }
         if let Some(se) = &self.sub_emitter
-            && (!(1..=32).contains(&se.burst_count)
+            && (!(1..=4096).contains(&se.burst_count)
                 || !range(se.spread, 0., 50.)
                 || !range(se.speed, 0., 100.)
                 || !crate::valid_color(&se.color)
@@ -526,7 +526,7 @@ impl Config {
                 || !range(se.radius, 0.002, 4.))
         {
             return Err(
-                "subEmitter requires burstCount 1..32, spread 0..50, speed 0..100, #RRGGBB color, lifetime 0.05..10 and radius 0.002..4"
+                "subEmitter requires burstCount 1..4096, spread 0..50, speed 0..100, #RRGGBB color, lifetime 0.05..10 and radius 0.002..4"
                     .into(),
             );
         }
@@ -1891,8 +1891,9 @@ mod tests {
             json!({"attractor": {"axis": [0.0, 0.0, 0.0]}}),
             json!({"attractor": {"strength": 500.0}}),
             json!({"ribbon": {"segments": 0}}),
-            json!({"ribbon": {"segments": 32}}),
+            json!({"ribbon": {"segments": 257}}),
             json!({"subEmitter": {"burstCount": 0}}),
+            json!({"subEmitter": {"burstCount": 4097}}),
             json!({"subEmitter": {"color": "not-a-color"}}),
             json!({"subEmitter": {"lifetime": 0.01}}),
         ];

@@ -8,10 +8,11 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Volumes a level can hold at once, authored and scripted together, and the
-/// rows the renderer draws. One more is an error. Volumes that were removed
-/// and are still easing out share the rows left over, most pressed first.
+/// GPU uniform row count for simultaneously rendered bend volumes.
 pub const MAX_BENDS: usize = 64;
+/// Maximum authored and runtime bend volumes held in a level; the renderer
+/// prioritizes up to `MAX_BENDS` nearest/active rows cleanly.
+pub const MAX_SCENE_BENDS: usize = 4096;
 const DT: f32 = 1. / 60.;
 
 fn unit() -> [f32; 4] {
@@ -125,8 +126,8 @@ impl RuntimeBend {
             (self.pose.at, self.pose.turn),
             (self.previous_pose.at, self.previous_pose.turn),
         ] {
-            if at.iter().any(|v| !v.is_finite() || v.abs() > 20000.) {
-                return Err("translation must be within ±20000 m".into());
+            if at.iter().any(|v| !v.is_finite() || v.abs() > 100_000.) {
+                return Err("translation must be within ±100000 m".into());
             }
             let q = Quat::from_array(turn);
             if !q.is_finite() || !(0.999..=1.001).contains(&q.length_squared()) {
@@ -224,9 +225,9 @@ impl RuntimeBends {
         Ok(out)
     }
     fn capacity(&self) -> Result<()> {
-        if self.items.len() > MAX_BENDS {
+        if self.items.len() > MAX_SCENE_BENDS {
             return Err(format!(
-                "bends: at most {MAX_BENDS} volumes, observed {} (remove one before adding another)",
+                "bends: at most {MAX_SCENE_BENDS} volumes, observed {} (remove one before adding another)",
                 self.items.len()
             ));
         }
@@ -234,7 +235,7 @@ impl RuntimeBends {
     }
     pub fn validate(&self) -> Result<()> {
         self.capacity()?;
-        if self.fading.len() > MAX_BENDS {
+        if self.fading.len() > MAX_SCENE_BENDS {
             return Err("bends: too many fading volumes".into());
         }
         for (id, b) in &self.items {
@@ -250,7 +251,7 @@ impl RuntimeBends {
             return;
         }
         self.fading.push(bend);
-        if self.fading.len() > MAX_BENDS {
+        if self.fading.len() > MAX_SCENE_BENDS {
             let least = (0..self.fading.len()).min_by(|&a, &b| self.fading[a].level.total_cmp(&self.fading[b].level)).unwrap();
             self.fading.remove(least);
         }
@@ -355,7 +356,7 @@ impl RuntimeBends {
         let mut fading = self.fading.iter().map(|b| b.sample(alpha)).filter(|s| s.press > 0.).collect::<Vec<_>>();
         fading.sort_by(|a, b| b.press.total_cmp(&a.press));
         rows.extend(fading);
-        rows.truncate(MAX_BENDS);
+        rows.truncate(MAX_SCENE_BENDS);
         rows
     }
 }
@@ -388,20 +389,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_bends_support_up_to_64_active_volumes() {
+    fn runtime_bends_support_up_to_4096_scene_volumes() {
         assert_eq!(MAX_BENDS, 64);
+        assert_eq!(MAX_SCENE_BENDS, 4096);
         let mut bends = RuntimeBends::default();
-        for i in 0..MAX_BENDS {
+        for i in 0..200 {
+            let mut b = RuntimeBend::new(&BendVolume::sized([200., 64., 200.]), [i as f32 * 3., 0., 0.], unit(), None);
+            b.level = 1.;
+            b.previous_level = 1.;
+            bends.items.insert(format!("b{i}"), b);
+        }
+        assert!(bends.validate().is_ok());
+        assert_eq!(bends.samples(1.).len(), 200);
+        for i in 200..MAX_SCENE_BENDS {
             let mut b = RuntimeBend::new(&BendVolume::sized([2., 1.5, 2.]), [i as f32 * 3., 0., 0.], unit(), None);
             b.level = 1.;
             b.previous_level = 1.;
             bends.items.insert(format!("b{i}"), b);
         }
         assert!(bends.validate().is_ok());
-        assert_eq!(bends.samples(1.).len(), MAX_BENDS);
+        assert_eq!(bends.samples(1.).len(), MAX_SCENE_BENDS);
         let extra = RuntimeBend::new(&BendVolume::sized([2., 1.5, 2.]), [200., 0., 0.], unit(), None);
         bends.items.insert("overflow".into(), extra);
         let err = bends.validate().unwrap_err();
-        assert!(err.contains("at most 64 volumes"), "{err}");
+        assert!(err.contains(&format!("at most {MAX_SCENE_BENDS} volumes")), "{err}");
     }
 }

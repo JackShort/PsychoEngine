@@ -7,7 +7,7 @@ use super::motion::{rotation_delta, transform_tensor};
 use super::query::ScanTime;
 use super::*;
 
-pub const MAX_WHEELS: usize = 16;
+pub const MAX_WHEELS: usize = 64;
 const WHEEL_PARALLEL_THRESHOLD: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

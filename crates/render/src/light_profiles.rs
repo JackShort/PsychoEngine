@@ -2,7 +2,7 @@
 //! layer of one sRGB texture array, binding 45, which sources.wgsl samples
 //! in source_power. Lamps carry their layer in art::scene::Radiance::profile.
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use wgpu as w;
 use world::{
     Project,
@@ -17,27 +17,74 @@ pub struct Slot {
     pub projected: bool,
 }
 
+#[derive(Default, Clone, Copy)]
+struct Demand {
+    /// Active (lumens > 0, radius > 0) lights in the primary scene.
+    scene_active: u64,
+    /// Total active lights across scene and streamed cells.
+    total_active: u64,
+    /// Combined luminous flux across active lights using this profile.
+    total_lumens: f64,
+    /// Total references including dimmed lights that scripts may enable.
+    total_refs: u64,
+}
+
 /// The profile assets that the lights of the project and of the cells of its
-/// streamed world name, in asset order, at most MAX_PROFILES. A malformed
-/// asset is left out and its lights stay plain.
-pub fn used(p: &Project, world: Option<&World>) -> Vec<(String, Raster)> {
+/// streamed world name, prioritized by active usage/demand up to `limit` and
+/// then ordered deterministically by asset ID. A malformed asset is left out
+/// and its lights stay plain.
+fn used_up_to(p: &Project, world: Option<&World>, limit: usize) -> Vec<(String, Raster)> {
     let cells = world.map(cell_lights).unwrap_or_default();
-    let named: BTreeSet<&str> = p
-        .scene
-        .entities
-        .iter()
-        .filter_map(|e| e.components.light.as_ref())
-        .chain(cells.iter().map(|v| &v.0))
-        .filter_map(|l| Some(l.profile.as_ref()?.asset.as_str()))
-        .collect();
-    named
+    let mut demand: BTreeMap<&str, Demand> = BTreeMap::new();
+    for light in p.scene.entities.iter().filter_map(|e| e.components.light.as_ref()) {
+        if let Some(prof) = light.profile.as_ref() {
+            let entry = demand.entry(prof.asset.as_str()).or_default();
+            entry.total_refs = entry.total_refs.saturating_add(1);
+            if light.lumens > 0. && light.radius > 0. {
+                entry.scene_active = entry.scene_active.saturating_add(1);
+                entry.total_active = entry.total_active.saturating_add(1);
+                entry.total_lumens += f64::from(light.lumens);
+            }
+        }
+    }
+    for (light, copies) in &cells {
+        if let Some(prof) = light.profile.as_ref() {
+            let n = (*copies).max(1);
+            let entry = demand.entry(prof.asset.as_str()).or_default();
+            entry.total_refs = entry.total_refs.saturating_add(n);
+            if light.lumens > 0. && light.radius > 0. {
+                entry.total_active = entry.total_active.saturating_add(n);
+                entry.total_lumens += f64::from(light.lumens) * n as f64;
+            }
+        }
+    }
+    let mut valid: Vec<(String, Demand, Raster)> = demand
         .into_iter()
-        .filter_map(|id| {
+        .filter_map(|(id, d)| {
             let a = p.assets.get(id).filter(|a| a.format == "profile")?;
-            Some((id.to_string(), Raster::from_settings(&a.settings["profile"]).ok()?))
+            Some((id.to_string(), d, Raster::from_settings(&a.settings["profile"]).ok()?))
         })
-        .take(MAX_PROFILES)
-        .collect()
+        .collect();
+    if valid.len() > limit {
+        valid.sort_unstable_by(|a, b| {
+            (b.1.scene_active > 0)
+                .cmp(&(a.1.scene_active > 0))
+                .then_with(|| b.1.total_active.cmp(&a.1.total_active))
+                .then_with(|| b.1.total_lumens.total_cmp(&a.1.total_lumens))
+                .then_with(|| b.1.total_refs.cmp(&a.1.total_refs))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        valid.truncate(limit);
+        valid.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    valid.into_iter().map(|(id, _, raster)| (id, raster)).collect()
+}
+
+/// The profile assets that the lights of the project and of the cells of its
+/// streamed world name, prioritized by active usage/demand, at most MAX_PROFILES.
+/// A malformed asset is left out and its lights stay plain.
+pub fn used(p: &Project, world: Option<&World>) -> Vec<(String, Raster)> {
+    used_up_to(p, world, MAX_PROFILES)
 }
 pub fn slots(p: &Project, world: Option<&World>) -> BTreeMap<String, Slot> {
     used(p, world)
@@ -75,8 +122,7 @@ impl Profiles {
     /// adapters both work cleanly.
     pub fn new(d: &w::Device, p: &Project, world: Option<&World>, tier: crate::tier::Tier) -> Self {
         let capacity = MAX_PROFILES.min(d.limits().max_texture_array_layers as usize).max(1);
-        let mut list = used(p, world);
-        list.truncate(capacity);
+        let list = used_up_to(p, world, capacity);
         let edge = if list.is_empty() { 1 } else { edge(tier) };
         let layers = list.len().max(1) as u32;
         let texture = d.create_texture(&w::TextureDescriptor {
@@ -180,5 +226,81 @@ mod tests {
         let mapped = slots(&p, None);
         assert_eq!(mapped.len(), MAX_PROFILES);
         assert_eq!(mapped["prof_255"].layer, 255);
+    }
+
+    #[test]
+    fn prioritizes_active_high_demand_profiles_over_inactive_or_low_demand_earlier_names() {
+        let mut p = world::fixtures::example();
+        let raster = Raster {
+            mapping: Mapping::Projected,
+            channels: 1,
+            texels: vec![255; world::light_profile::SIZE * world::light_profile::SIZE],
+            solid_angle: 0.,
+            peak_candela: 0.,
+            lumens: 0.,
+        };
+        let settings = json!({"profile": raster.settings()});
+        p.scene.entities.clear();
+        let add_profile = |p: &mut Project, id: &str| {
+            p.assets.insert(
+                id.to_string(),
+                world::Asset {
+                    digest: "0".repeat(64),
+                    format: "profile".into(),
+                    source: String::new(),
+                    license: "test".into(),
+                    author: "test".into(),
+                    distribute: false,
+                    bytes: 1,
+                    settings: settings.clone(),
+                },
+            );
+        };
+        // 260 low/inactive profiles with alphabetically early IDs ("a_000".."a_259").
+        for i in 0..MAX_PROFILES + 4 {
+            let id = format!("a_{i:03}");
+            add_profile(&mut p, &id);
+            let lumens = if i < 10 { 0 } else { 50 };
+            let entity = json!({
+                "id": format!("early_{i:03}"),
+                "name": format!("Early {i}"),
+                "components": {
+                    "Transform": {"translation": [0, 3, 0]},
+                    "Light": {
+                        "color": "#ffffff",
+                        "lumens": lumens,
+                        "radius": 6,
+                        "spot": {"inner": 10, "outer": 35, "direction": [0, -1, 0]},
+                        "profile": {"asset": id}
+                    }
+                }
+            });
+            p.scene.entities.push(serde_json::from_value(entity).unwrap());
+        }
+        // Alphabetically late hero profile used by 5 bright active spots.
+        add_profile(&mut p, "z_hero_spot");
+        for k in 0..5 {
+            let entity = json!({
+                "id": format!("hero_{k}"),
+                "name": format!("Hero {k}"),
+                "components": {
+                    "Transform": {"translation": [k, 3, 0]},
+                    "Light": {
+                        "color": "#ffffff",
+                        "lumens": 4000,
+                        "radius": 18,
+                        "spot": {"inner": 10, "outer": 35, "direction": [0, -1, 0]},
+                        "profile": {"asset": "z_hero_spot"}
+                    }
+                }
+            });
+            p.scene.entities.push(serde_json::from_value(entity).unwrap());
+        }
+        let mapped = slots(&p, None);
+        assert_eq!(mapped.len(), MAX_PROFILES);
+        assert!(mapped.contains_key("z_hero_spot"), "active high-demand late profile must be retained");
+        // All 10 dark profiles ("a_000".."a_009") have 0 active lights so at least 5 are dropped first.
+        let dropped_dark = (0..10).filter(|i| !mapped.contains_key(&format!("a_{i:03}"))).count();
+        assert_eq!(dropped_dark, 5);
     }
 }

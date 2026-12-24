@@ -160,23 +160,27 @@ fn ime_replaces_only_the_selected_graphemes_once_and_survives_restore() {
 #[test]
 fn damaged_ranges_and_text_limits_cannot_mutate_committed_text() {
     let max = editing::MAX_BYTES;
-    let mut s = editor(&"W".repeat(max), "");
-    select(&mut s, max, max - 1);
+    let len = 16;
+    let mut s = editor(&"W".repeat(len), "");
+    select(&mut s, len, len - 1);
     let before = s.digest();
+    let over_by_one_utf8 = format!("{}é", "a".repeat(max - len));
+    let over_by_one_ascii = "a".repeat(max - len + 2);
     for event in [
-        json!({"type":"selection","anchor":0,"caret":max + 1}),
+        json!({"type":"selection","anchor":0,"caret":len + 1}),
         json!({"type":"selection","anchor":-1,"caret":0}),
         json!({"type":"selection","anchor":0,"caret":1.25}),
         json!({"type":"text","text":42}),
-        json!({"type":"text","text":"é"}),
-        json!({"type":"composition","text":"ab"}),
+        json!({"type":"text","text":over_by_one_utf8}),
+        json!({"type":"composition","text":over_by_one_ascii}),
+        json!({"type":"text","text":"x".repeat(max + 1)}),
     ] {
         assert!(s.event(&event).is_err());
         assert_eq!(s.digest(), before);
     }
     let mut bad = s.snapshot();
     bad["state"]["value"] = json!("x");
-    bad["interaction"]["selections"]["line"]["anchor"] = json!(999999);
+    bad["interaction"]["selections"]["line"]["anchor"] = json!(max + 1);
     assert!(s.restore(&bad).is_err());
     assert_eq!(s.digest(), before);
     send(&mut s, json!({"type":"text","text":"x"}));

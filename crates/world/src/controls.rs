@@ -197,7 +197,7 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
             )?;
         }
     }
-    for axis in items(source, "axes", 12)? {
+    for axis in items(source, "axes", 64)? {
         let id = axis["id"].as_str().ok_or("missing axis ID")?;
         for (i, dir) in ["negative", "positive"].iter().enumerate() {
             let sign = if i == 0 { -1 } else { 1 };
@@ -219,7 +219,7 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
             )?;
         }
     }
-    for (i, action) in items(source, "actions", 24)?.iter().enumerate() {
+    for (i, action) in items(source, "actions", 256)?.iter().enumerate() {
         let id = action["id"].as_str().ok_or("missing action ID")?;
         let key = json!(["Space", "KeyE", "ShiftLeft", "KeyR", "KeyF", "KeyQ"].get(i));
         let pad = json!([0, 2, 1, 3, 4, 5].get(i));
@@ -260,7 +260,7 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
 /// keyboard. Every further seat is a controller whose actions and sticks carry
 /// its suffix, so all seats travel in the one input record of a tick, as the
 /// axes of network seats do. A single player adds nothing to the plan.
-pub const MAX_PLAYERS: u64 = 4;
+pub const MAX_PLAYERS: u64 = 16;
 pub fn seat_suffix(seat: usize) -> String {
     if seat == 0 {
         String::new()
@@ -300,8 +300,8 @@ fn players(source: &Value, rows: &[Value]) -> Result<Option<Vec<String>>> {
     }
     // The captured mouse contributes only to the first seat.
     let pointer_axes = if source["lookDelta"] == true { 2 } else { 0 };
-    if names.len() * suffixes.len() + pointer_axes > 48 {
-        return Err("controls with these players exceed 48 input axes".into());
+    if names.len() * suffixes.len() + pointer_axes > 512 {
+        return Err("controls with these players exceed 512 input axes".into());
     }
     Ok(Some(suffixes))
 }
@@ -381,12 +381,12 @@ mod tests {
         ] {
             assert!(resolve(&bad, &Value::Null).is_err());
         }
-        src["players"] = json!(4);
+        src["players"] = json!(16);
         let actions = |n| json!((0..n).map(|i| json!({"id":format!("a{i}")})).collect::<Vec<_>>());
-        src["actions"] = actions(7);
+        src["actions"] = actions(27);
         assert!(resolve(&src, &Value::Null).is_ok());
-        src["actions"] = actions(8);
-        assert!(resolve(&src, &Value::Null).unwrap_err().contains("48"));
+        src["actions"] = actions(28);
+        assert!(resolve(&src, &Value::Null).unwrap_err().contains("512"));
         src["lookDelta"] = json!(false);
         assert!(resolve(&src, &Value::Null).is_ok());
     }
@@ -430,7 +430,7 @@ mod tests {
         let plan = resolve(&four, &Value::Null).unwrap();
         assert_eq!(plan["players"], json!(["", "P2", "P3", "P4"]));
         assert_eq!(plan["bindings"], single["bindings"]);
-        for bad in [json!(0), json!(5), json!("2"), json!(2.5)] {
+        for bad in [json!(0), json!(17), json!("2"), json!(2.5)] {
             let mut s = src.clone();
             s["players"] = bad;
             assert!(resolve(&s, &Value::Null).is_err());
@@ -441,7 +441,7 @@ mod tests {
         let stick = json!({"actions":[{"id":"moveXP3"}],"players":3});
         assert!(resolve(&stick, &Value::Null).is_err());
         // Every seat's axes still fit one input record.
-        let many = json!({"actions":(0..12).map(|i|json!({"id":format!("a{i}")})).collect::<Vec<_>>(),"look":true,"players":4});
-        assert!(resolve(&many, &Value::Null).unwrap_err().contains("48"));
+        let many = json!({"actions":(0..30).map(|i|json!({"id":format!("a{i}")})).collect::<Vec<_>>(),"look":true,"players":16});
+        assert!(resolve(&many, &Value::Null).unwrap_err().contains("512"));
     }
 }

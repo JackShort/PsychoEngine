@@ -74,7 +74,7 @@ pub(crate) struct Lamps {
 impl Lamps {
     pub fn new(p: &Project, world: Option<&World>) -> Self {
         let slots = crate::light_profiles::slots(p, world);
-        let sources: Vec<_> = p
+        let mut sources: Vec<_> = p
             .scene
             .entities
             .iter()
@@ -95,6 +95,9 @@ impl Lamps {
                 })
             })
             .collect();
+        // Match `art::props::cook` emissive-first partition so emissive-linked
+        // lights occupy rows `0..255` regardless of entity declaration order.
+        sources.sort_by_key(|s| s.light.emissive.is_none());
         let rows = rows::Rows::new(&sources, world.is_some());
         Self {
             cells: cells::Cells::new(slots, rows.count(sources.len())),
@@ -154,7 +157,33 @@ impl Lamps {
         self.current.clear();
         self.film_names.clear();
         if let Some(lights) = overrides {
-            self.current.extend_from_slice(lights);
+            if lights.len() <= MAX_LAMPS {
+                self.current.extend_from_slice(lights);
+            } else {
+                // Prioritize the top MAX_LAMPS active lights by screen-space angular
+                // importance (min eye distance / radius), matching `lamps/rows.rs`.
+                let rank = |l: &Radiance| {
+                    if l.color_watts[3] <= 0. || l.pos_radius[3] <= 0. {
+                        return f32::INFINITY;
+                    }
+                    let at = Vec3::from_slice(&l.pos_radius[..3]);
+                    let dist = if eyes.is_empty() {
+                        at.length()
+                    } else {
+                        eyes.iter().map(|e| e.distance(at)).fold(f32::MAX, f32::min)
+                    };
+                    dist / l.pos_radius[3].max(1e-3)
+                };
+                let mut order: Vec<(f32, usize)> = lights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| (rank(l), i))
+                    .collect();
+                order.select_nth_unstable_by(MAX_LAMPS, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                order.truncate(MAX_LAMPS);
+                order.sort_unstable_by_key(|&(_, i)| i);
+                self.current.extend(order.into_iter().map(|(_, i)| lights[i]));
+            }
             return &self.current;
         }
         self.current.reserve(self.sources.len());
@@ -271,5 +300,25 @@ mod tests {
         let sampled = lamps.sample(&stale, &state, 0., &[Vec3::ZERO], true, None);
         assert!(sampled.is_empty(), "deleted entity lights must not remain active from scenery.lights");
         assert_eq!(lamps.source_count(), 0);
+    }
+    #[test]
+    fn override_lights_above_max_lamps_prioritize_by_screen_importance() {
+        let project = world::fixtures::example();
+        let nav = world::Navigation::cook(&project);
+        let state = State::start(&project, &nav, 1, 0).unwrap();
+        let mut lamps = Lamps::new(&project, None);
+        let mut overrides = Vec::with_capacity(MAX_LAMPS + 20);
+        // Distant small lights first, then close large lights past MAX_LAMPS.
+        for i in 0..MAX_LAMPS + 10 {
+            overrides.push(Radiance::point(vec3(500. + i as f32 * 2., 2., 0.), 2., Vec3::ONE, 100., 0.));
+        }
+        for i in 0..10 {
+            overrides.push(Radiance::point(vec3(i as f32, 2., 0.), 25., Vec3::ONE, 500., 0.));
+        }
+        let sampled = lamps.sample(&Manifest::default(), &state, 0., &[vec3(4., 2., 0.)], true, Some(&overrides));
+        assert_eq!(sampled.len(), MAX_LAMPS);
+        for i in 0..10 {
+            assert!(sampled.iter().any(|l| l.pos_radius == [i as f32, 2., 0., 25.]), "close large override light {i} must be prioritized");
+        }
     }
 }

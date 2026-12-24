@@ -29,7 +29,7 @@ pub(super) struct RttSpec {
     pub mode: world::RttMode,
     pub exposure: f32,
     pub taa: bool,
-    pub hide_tags: [u32; 2],
+    pub hide_tags: Vec<u32>,
 }
 
 impl RttSpec {
@@ -83,9 +83,14 @@ pub(super) fn extract_specs(project: &world::Project) -> Vec<RttSpec> {
         .take(world::MAX_RENDER_TARGETS)
         .enumerate()
         .map(|(slot, (e, rt))| {
-            let mut hide_tags = [0u32; 2];
-            for (dst, id) in hide_tags.iter_mut().zip(rt.hide.iter()) {
-                *dst = tags.get(id.as_str()).copied().unwrap_or(0);
+            let mut hide_tags = Vec::with_capacity(rt.hide.len());
+            for id in &rt.hide {
+                if let Some(&tag) = tags.get(id.as_str())
+                    && tag != 0
+                    && !hide_tags.contains(&tag)
+                {
+                    hide_tags.push(tag);
+                }
             }
             RttSpec {
                 id: e.id.clone(),
@@ -157,20 +162,28 @@ impl RttAtlas {
             (1, 1)
         } else {
             let max_dim = d.limits().max_texture_dimension_2d;
-            let cap = if compact { 256 } else { 2048 }.min(max_dim).max(64);
+            let cap = if compact { 512 } else { max_dim }.min(max_dim).max(64);
             let requested = specs
                 .iter()
                 .flat_map(|s| s.size)
                 .max()
                 .unwrap_or(512);
-            let edge = requested.clamp(64, cap).next_power_of_two().min(cap);
+            let edge = requested
+                .clamp(64, cap)
+                .checked_next_power_of_two()
+                .unwrap_or(cap)
+                .min(cap);
             let mips = edge.ilog2().saturating_sub(4).max(5).min(edge.ilog2() + 1);
             (edge, mips)
         };
-        let bytes: usize = layers as usize
-            * (0..mip_levels)
-                .map(|k| (atlas_edge >> k).max(1) as usize * (atlas_edge >> k).max(1) as usize * 8)
-                .sum::<usize>();
+        let bytes: usize = (layers as usize).saturating_mul(
+            (0..mip_levels)
+                .map(|k| {
+                    let side = (atlas_edge >> k).max(1) as usize;
+                    side.saturating_mul(side).saturating_mul(8)
+                })
+                .fold(0usize, usize::saturating_add),
+        );
         let texture = d.create_texture(&w::TextureDescriptor {
             label: Some("rtt targets"),
             size: w::Extent3d {
@@ -761,7 +774,16 @@ pub(super) struct RttPlan {
     pub view: View,
     pub mode: world::RttMode,
     pub taa: bool,
-    pub hide_tags: [u32; 2],
+    pub hide_tags: Vec<u32>,
+}
+
+impl RttPlan {
+    pub(super) fn gpu_hide_tags(&self) -> [u32; 2] {
+        [
+            self.hide_tags.first().copied().unwrap_or(0),
+            self.hide_tags.get(1).copied().unwrap_or(0),
+        ]
+    }
 }
 
 impl Renderer {
@@ -885,7 +907,7 @@ impl Renderer {
                 view,
                 mode: spec.mode,
                 taa: spec.taa,
-                hide_tags: spec.hide_tags,
+                hide_tags: spec.hide_tags.clone(),
             });
         }
         Ok(due)
@@ -1032,11 +1054,12 @@ impl Renderer {
                 world::RttMode::Optical => 0.0,
                 world::RttMode::Monitor => 1.0,
             };
+            let gpu_hide = plan.gpu_hide_tags();
             f.rtt = [
                 (plan.slot + 1) as u32,
                 populated_mask,
-                plan.hide_tags[0],
-                plan.hide_tags[1],
+                gpu_hide[0],
+                gpu_hide[1],
             ];
             {
                 let r = &mut self.steady;
@@ -1086,6 +1109,34 @@ impl Renderer {
                     false,
                 );
             }
+            let saved_visual_hide = self
+                .steady
+                .world
+                .visuals
+                .as_mut()
+                .map(|v| v.apply_rtt_hide_tags(&self.queue, &plan.hide_tags))
+                .unwrap_or_default();
+            let mut saved_scenery_hide = Vec::new();
+            if plan.hide_tags.len() > 2 {
+                let extra = &plan.hide_tags[2..];
+                let stride = std::mem::size_of::<art::scene::Cluster>() as u64;
+                let fine2_off = std::mem::offset_of!(art::scene::Cluster, fine) as u64 + 8;
+                let buf_len = self.steady.world.clusters.size();
+                for (idx, c) in self.steady.world.ranges.iter().enumerate() {
+                    if extra.contains(&c.coarse[2]) && (c.fine[2] & art::scene::INSTANCE) == 0 {
+                        let offset = idx as u64 * stride + fine2_off;
+                        if offset + 4 <= buf_len {
+                            let patched = c.fine[2] | art::scene::INSTANCE;
+                            self.queue.write_buffer(
+                                &self.steady.world.clusters,
+                                offset,
+                                bytemuck::bytes_of(&patched),
+                            );
+                            saved_scenery_hide.push((idx, c.fine[2]));
+                        }
+                    }
+                }
+            }
             let mut e = self
                 .device
                 .create_command_encoder(&w::CommandEncoderDescriptor {
@@ -1093,6 +1144,23 @@ impl Renderer {
                 });
             self.record_rtt_slot(&mut e, &slot, &f, plan.slot, probe_idx, cluster_depth);
             self.queue.submit([e.finish()]);
+            if !saved_visual_hide.is_empty()
+                && let Some(vis) = self.steady.world.visuals.as_mut()
+            {
+                vis.restore_rtt_hide_tags(&self.queue, saved_visual_hide);
+            }
+            if !saved_scenery_hide.is_empty() {
+                let stride = std::mem::size_of::<art::scene::Cluster>() as u64;
+                let fine2_off = std::mem::offset_of!(art::scene::Cluster, fine) as u64 + 8;
+                for (idx, orig) in saved_scenery_hide {
+                    let offset = idx as u64 * stride + fine2_off;
+                    self.queue.write_buffer(
+                        &self.steady.world.clusters,
+                        offset,
+                        bytemuck::bytes_of(&orig),
+                    );
+                }
+            }
             slot.frame = f;
             slot.generation = slot.generation.saturating_add(1);
             slot.history_idx = 1 - slot.history_idx;
@@ -1609,6 +1677,49 @@ mod tests {
         assert_eq!(specs[15].slot, 15);
         assert_eq!(specs[15].slot_dims(2048), [2048, 2048]);
         assert_eq!(specs[15].slot_dims(256), [256, 256]);
+    }
+
+    #[test]
+    fn extract_specs_preserves_unlimited_hide_tags_and_high_res_dims() {
+        let mut project = world::fixtures::example();
+        let base_idx = project.scene.entities.len();
+        let mut hide_ids = Vec::new();
+        for i in 0..6usize {
+            let id = format!("hide_part_{i}");
+            hide_ids.push(id.clone());
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": id,
+                    "name": format!("Part {i}"),
+                    "components": {
+                        "Transform": { "translation": [i as f32, 1.0, 0.0] },
+                        "Visual": { "kind": "box" }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        project.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "hi_res_cam",
+                "name": "HiRes",
+                "components": {
+                    "Transform": { "translation": [0.0, 3.0, 5.0] },
+                    "RenderTarget": {
+                        "target": [0.0, 1.0, 0.0],
+                        "size": [4096, 4096],
+                        "hide": hide_ids
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let specs = extract_specs(&project);
+        assert_eq!(specs.len(), 1);
+        let expected: Vec<u32> = (0..6).map(|i| 2000 + (base_idx + i) as u32).collect();
+        assert_eq!(specs[0].hide_tags, expected, "all hidden entity tags must be preserved without 2-slot truncation");
+        assert_eq!(specs[0].slot_dims(4096), [4096, 4096]);
+        assert_eq!(specs[0].slot_dims(8192), [4096, 4096]);
     }
 
     #[test]

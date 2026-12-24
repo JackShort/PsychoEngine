@@ -22,8 +22,8 @@ impl Renderer{
     #[cfg(target_arch="wasm32")]
     pub fn survey(&mut self,requests:&str)->JsResult<js_sys::Promise>{
         let probes:Vec<(u32,[f32;3])>=world::parse_json(requests).map_err(err)?;
-        if self.frames==0||probes.is_empty()||probes.len()>16||probes.iter().any(|(tag,p)|*tag==0||*tag>0xffffff||p.iter().any(|x|!x.is_finite())){
-            return Err(err("survey requires one to sixteen positive 24-bit tags and world positions after a draw"))
+        if self.frames==0||probes.is_empty()||probes.len()>256||probes.iter().any(|(tag,p)|*tag==0||*tag>0xffffff||p.iter().any(|x|!x.is_finite())){
+            return Err(err("survey requires 1 to 256 positive 24-bit tags and world positions after a draw"))
         }
         let [width,height,_,_]=self.targets.dimensions();
         let d=&self.device;

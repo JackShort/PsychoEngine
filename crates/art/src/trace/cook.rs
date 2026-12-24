@@ -13,11 +13,128 @@ use world::{Entity, Project, Visual};
 
 /// Rows the standard profile may spend on legacy scenery.
 pub const SCENERY_ROWS: usize = 262_144;
-/// A coarse model with more triangles keeps its box proxies.
+/// Models above this triangle count fall back to a deterministic coarse GI /
+/// reflection decimation (`COARSE_FALLBACK_TRIANGLES`) rather than being dropped.
 pub const MODEL_TRIANGLES: usize = Plan::MAX_TRIANGLES;
+/// Target triangle count for deterministic coarse traced GI / reflection
+/// fallback when a model exceeds [`MODEL_TRIANGLES`]. Fits 16-bit `Plan`
+/// indices cleanly so dense buildings still cast bounce light and reflections.
+pub const COARSE_FALLBACK_TRIANGLES: usize = 65_536;
 /// Rows an instance adds to the instance tree: a node above it, its leaf
 /// and two rows for its inverse world matrix and material.
 pub const INSTANCE_ROWS: usize = 4;
+
+/// Deterministically decimate an overly dense triangle set into a coarse
+/// GI/reflection representation of at most `target` triangles, returning both
+/// the decimated triangles and their 1:1 original source triangle indices.
+pub fn decimate_for_trace(triangles: &[Triangle], target: usize) -> (Vec<Triangle>, Vec<usize>) {
+    if triangles.is_empty() || target == 0 {
+        return (vec![], vec![]);
+    }
+    if triangles.len() <= target {
+        return (triangles.to_vec(), (0..triangles.len()).collect());
+    }
+    let bounds = triangles
+        .iter()
+        .fold(super::Bounds::EMPTY, |b, t| b.union(t.bounds()));
+    let tri_area = |p: [Vec3; 3]| (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5;
+    if bounds.valid() && bounds.lo.is_finite() && bounds.hi.is_finite() {
+        let extent = (bounds.hi - bounds.lo).max(Vec3::splat(1e-6));
+        let max_extent = extent.max_element();
+        if max_extent.is_finite() && max_extent > 0. {
+            for res in [128u32, 64, 32, 16, 8] {
+                let cell = (max_extent / res as f32).max(1e-6);
+                let inv = 1.0 / cell;
+                let res_f = res as f32;
+                let quant = |p: Vec3| -> [i32; 3] {
+                    let q = ((p - bounds.lo) * inv)
+                        .floor()
+                        .clamp(Vec3::ZERO, Vec3::splat(res_f));
+                    [q.x as i32, q.y as i32, q.z as i32]
+                };
+                let mut cells: std::collections::HashMap<[i32; 3], (Vec3, u32)> =
+                    std::collections::HashMap::new();
+                let mut seen: std::collections::HashMap<[[i32; 3]; 3], (usize, f32)> =
+                    std::collections::HashMap::new();
+                for (idx, t) in triangles.iter().enumerate() {
+                    if !t.points.iter().all(|p| p.is_finite()) {
+                        continue;
+                    }
+                    let q = t.points.map(quant);
+                    for (k, p) in q.into_iter().zip(t.points) {
+                        let entry = cells.entry(k).or_insert((Vec3::ZERO, 0));
+                        entry.0 += p;
+                        entry.1 += 1;
+                    }
+                    if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] {
+                        continue;
+                    }
+                    let mut key = q;
+                    key.sort_unstable();
+                    let area = tri_area(t.points);
+                    seen.entry(key)
+                        .and_modify(|cur| {
+                            if area > cur.1 {
+                                *cur = (idx, area);
+                            }
+                        })
+                        .or_insert((idx, area));
+                }
+                if seen.is_empty() {
+                    continue;
+                }
+                let mut kept: Vec<(usize, f32)> = seen.into_values().collect();
+                if kept.len() > target && res > 8 {
+                    continue;
+                }
+                if kept.len() > target {
+                    kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    kept.truncate(target);
+                }
+                kept.sort_unstable_by_key(|&(idx, _)| idx);
+                let mut out_tris = Vec::with_capacity(kept.len());
+                let mut out_idx = Vec::with_capacity(kept.len());
+                for (idx, _) in kept {
+                    let src = &triangles[idx];
+                    let q = src.points.map(quant);
+                    let pts = q.map(|k| {
+                        let (sum, count) = cells[&k];
+                        sum / count.max(1) as f32
+                    });
+                    let orig_n = (src.points[1] - src.points[0]).cross(src.points[2] - src.points[0]);
+                    let new_n = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
+                    if !new_n.is_finite() || new_n.length_squared() <= 1e-12 {
+                        continue;
+                    }
+                    out_tris.push(
+                        Triangle {
+                            points: pts,
+                            albedo: src.albedo,
+                            emission: src.emission,
+                            two_sided: src.two_sided,
+                        }
+                        .facing(orig_n),
+                    );
+                    out_idx.push(idx);
+                }
+                if !out_tris.is_empty() {
+                    return (out_tris, out_idx);
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(usize, f32)> = triangles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, tri_area(t.points)))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(target);
+    ranked.sort_unstable_by_key(|&(i, _)| i);
+    let out_idx: Vec<usize> = ranked.into_iter().map(|(i, _)| i).collect();
+    let out_tris: Vec<Triangle> = out_idx.iter().map(|&i| triangles[i]).collect();
+    (out_tris, out_idx)
+}
 
 /// Tree shapes shipped in a package manifest.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -167,15 +284,18 @@ pub fn scenery(g: &Geometry, budget: usize) -> Scenery {
 /// Whether a simulation may move an entity: it or an ancestor has a driver
 /// or a body. The player draws such placements from their controller.
 fn controlled(p: &Project, entity: &Entity) -> bool {
+    let mut visited = BTreeSet::new();
     let mut current = Some(entity);
-    for _ in 0..=32 {
-        let Some(e) = current else { return false };
+    while let Some(e) = current {
+        if !visited.insert(e.id.as_str()) {
+            return true;
+        }
         if e.components.driver.is_some() || e.components.body.is_some() {
             return true;
         }
         current = e.parent.as_deref().and_then(|id| p.by_id(id));
     }
-    true
+    false
 }
 
 /// Shapes for every model a fixed placement may trace and for scenery.
@@ -216,9 +336,9 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &Geometry) -> Cooked {
         if !pieces.contains(&true) {
             continue;
         }
-        let triangles = model_triangles(model, &base.visuals, &pieces, imported);
+        let mut triangles = model_triangles(model, &base.visuals, &pieces, imported);
         if triangles.len() > MODEL_TRIANGLES {
-            continue;
+            triangles = decimate_for_trace(&triangles, COARSE_FALLBACK_TRIANGLES).0;
         }
         if let Some(plan) = Model::plan(&triangles) {
             cooked.models.push(CookedModel { slot, imported, pieces, plan });
@@ -246,5 +366,63 @@ mod tests {
         assert!(back.traced.model(0, false, &[true]).is_none());
         assert_eq!(SCENERY_ROWS, 262_144);
         assert_eq!(MODEL_TRIANGLES, 524_288);
+    }
+
+    #[test]
+    fn decimate_for_trace_preserves_dense_mesh_within_target_deterministically() {
+        // Build a 100x100 subdivided plane (20,000 triangles) and decimate to <= 512.
+        let mut tris = Vec::with_capacity(20_000);
+        for y in 0..100 {
+            for x in 0..100 {
+                let p00 = Vec3::new(x as f32, 0.0, y as f32);
+                let p10 = Vec3::new((x + 1) as f32, 0.0, y as f32);
+                let p11 = Vec3::new((x + 1) as f32, 0.0, (y + 1) as f32);
+                let p01 = Vec3::new(x as f32, 0.0, (y + 1) as f32);
+                tris.push(Triangle {
+                    points: [p00, p10, p11],
+                    albedo: Vec3::splat(0.6),
+                    emission: 0.0,
+                    two_sided: true,
+                });
+                tris.push(Triangle {
+                    points: [p00, p11, p01],
+                    albedo: Vec3::splat(0.6),
+                    emission: 0.0,
+                    two_sided: true,
+                });
+            }
+        }
+        let (a_tris, a_idx) = decimate_for_trace(&tris, 512);
+        let (b_tris, b_idx) = decimate_for_trace(&tris, 512);
+        assert!(!a_tris.is_empty() && a_tris.len() <= 512);
+        assert_eq!(a_tris, b_tris, "decimation must be bit-for-bit deterministic");
+        assert_eq!(a_idx, b_idx);
+        assert_eq!(a_tris.len(), a_idx.len());
+        assert!(a_idx.windows(2).all(|w| w[0] < w[1]), "source indices must stay sorted");
+        let plan = Model::plan(&a_tris).expect("decimated mesh must cook a valid BVH Plan");
+        assert!(Model::with_plan(&a_tris, &plan).is_some());
+    }
+
+    #[test]
+    fn controlled_walk_handles_deep_hierarchies_and_cycles_without_depth_cap() {
+        let mut project = world::fixtures::example();
+        project.scene.entities.clear();
+        // Chain of 50 static entities (depth > 32), none with driver/body.
+        for i in 0..50usize {
+            project.scene.entities.push(Entity {
+                id: format!("node_{i}"),
+                name: format!("node_{i}"),
+                parent: (i > 0).then(|| format!("node_{}", i - 1)),
+                tags: vec![],
+                components: Default::default(),
+            });
+        }
+        assert!(
+            !controlled(&project, &project.scene.entities[49]),
+            "static hierarchy deeper than 32 levels must not be falsely treated as controlled"
+        );
+        // Attach a cycle and verify termination without infinite loop.
+        project.scene.entities[0].parent = Some("node_49".into());
+        assert!(controlled(&project, &project.scene.entities[49]));
     }
 }

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 /// evicts the oldest decal deterministically by `(born_tick, serial)`.
 pub const MAX_RUNTIME_DECALS: usize = 2048;
 /// Maximum decal mutation operations (`clear`, `remove`, `spawn`, `set`) per tick.
-pub const MAX_DECAL_OPS_PER_TICK: usize = 64;
+pub const MAX_DECAL_OPS_PER_TICK: usize = 4096;
 
 fn unit_quat() -> [f32; 4] {
     [0., 0., 0., 1.]
@@ -107,8 +107,8 @@ pub struct RuntimeDecal {
 impl RuntimeDecal {
     pub fn validate(&self) -> Result<()> {
         let ok = |a: &[f32], lo: f32, hi: f32| a.iter().all(|v| (lo..=hi).contains(v));
-        if !ok(&self.translation, -10000., 10000.) {
-            return Err("decals: translation out of bounds (±10000 m)".into());
+        if !ok(&self.translation, -100_000., 100_000.) {
+            return Err("decals: translation out of bounds (±100000 m)".into());
         }
         let q = Quat::from_array(self.rotation);
         if !q.is_finite() || !(0.999..=1.001).contains(&q.length_squared()) {

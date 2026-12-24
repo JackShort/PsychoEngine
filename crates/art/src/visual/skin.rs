@@ -281,7 +281,7 @@ pub const SKIN8_MAGIC: [u8; 4] = *b"SKN8";
 pub const SKIN8_VERSION: u32 = 1;
 const MAX_SIDECAR_PIECES: usize = 1_048_576;
 const MAX_SIDECAR_VERTICES: usize = 256_000_000;
-const MAX_SIDECAR_NAME_LEN: usize = 256;
+const MAX_SIDECAR_NAME_LEN: usize = 4096;
 
 /// Up to 8 normalized bone influences for a single vertex, ordered by descending
 /// weight. Quantized `u8` weights always sum to 255, matching [`ModelVertex::weights`].
@@ -1015,5 +1015,21 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(Skin8Sidecar::decode_binary(&bad_magic).is_err());
         assert!(sidecar.validate(&[4]).is_err());
+
+        // Long hierarchical mesh piece names (> 256 bytes, up to 4096 bytes) round-trip cleanly.
+        let long_sidecar = Skin8Sidecar {
+            version: SKIN8_VERSION,
+            pieces: vec![Skin8Piece {
+                name: "Rig/Character/".repeat(40),
+                skin: 0,
+                vertices: vec![v8],
+                source_max_influences: 8,
+                vertices_over_four: 1,
+                vertices_over_eight: 0,
+            }],
+        };
+        assert!(long_sidecar.pieces[0].name.len() > 256);
+        long_sidecar.validate(&[8]).unwrap();
+        assert_eq!(Skin8Sidecar::decode_binary(&long_sidecar.encode_binary()).unwrap(), long_sidecar);
     }
 }

@@ -22,7 +22,7 @@ pub struct Stamp {
     /// Restrict to these cells. Defaults to every cell of the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cells: Option<Extent>,
-    /// Instances per stamped cell, 1–64.
+    /// Instances per stamped cell, 1–4096.
     pub count: u32,
     /// Probability that a cell receives this stamp at all.
     #[serde(default = "one")]
@@ -62,18 +62,18 @@ impl Stamp {
         let ok = valid_id(&self.id)
             && self.id.len() <= 24
             && !self.id.contains('.')
-            && (1..=64).contains(&self.count)
+            && (1..=4096).contains(&self.count)
             && (0.0..=1.).contains(&self.chance)
             && (0.0..size * 0.5).contains(&self.margin)
             && (0.0..=size).contains(&self.spacing)
             && (0.01..=100.).contains(&self.scale[0])
             && (self.scale[0]..=100.).contains(&self.scale[1])
             && self.lift.abs() <= 100.
-            && self.tags.len() <= 16
+            && self.tags.len() <= 128
             && self.tags.iter().all(|t| label(t));
         if !ok {
             return Err(format!(
-                "stamp {}: use an ID of up to 24 characters without dots, count 1–64, chance 0–1, margin below half a cell, spacing up to a cell, scale 0.01–100 and lift ±100 m",
+                "stamp {}: use an ID of up to 24 characters without dots, count 1–4096, chance 0–1, margin below half a cell, spacing up to a cell, scale 0.01–100 and lift ±100 m",
                 self.id
             ));
         }
@@ -91,7 +91,7 @@ impl Stamp {
                 if d.pool.is_some() {
                     return Err(format!("stamp {}: stamped prefabs cannot belong to a spawn pool", self.id));
                 }
-                if d.bindings.len() > 16 || d.components.len() > 64 {
+                if d.bindings.len() > 128 || d.components.len() > 64 {
                     return Err(format!("stamp {}: binding or component budget exceeded", self.id));
                 }
                 for (id, b) in &d.bindings {

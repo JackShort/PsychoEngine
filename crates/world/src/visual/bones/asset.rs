@@ -1,7 +1,7 @@
 //! A checked, opt-in model subset for simulation. The renderer can stream
 //! geometry independently. A headless and a Web run receive identical keys.
 use crate::Result;
-use crate::visual::evaluator::{Key, MAX_KEYS, Rig};
+use crate::visual::evaluator::{Key, NATIVE_MAX_KEYS, Rig};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use glam::Mat4;
 use serde_json::Value;
@@ -9,9 +9,12 @@ use serde_json::Value;
 use serde_json::json;
 
 pub const FIELD: &str = "poseBinding";
-pub const MAX_KEYS_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_RIG_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_KEYS_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const MAX_RIG_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+pub const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_TOTAL_BYTES: usize = usize::MAX;
 
 pub struct Data {
     pub rig: Rig,
@@ -83,12 +86,14 @@ fn blob(v: &Value, name: &str, max: usize, total: &mut usize) -> Result<Vec<u8>>
     let text = v[name]
         .as_str()
         .ok_or_else(|| format!("pose binding needs {name}"))?;
-    if text.len() > max.div_ceil(3) * 4 || text.len() > MAX_TOTAL_BYTES.saturating_sub(*total) {
+    if text.len() > max.div_ceil(3).saturating_mul(4)
+        || text.len() > MAX_TOTAL_BYTES.saturating_sub(*total)
+    {
         return Err(format!(
             "pose binding {name} exceeds {max} bytes, or {MAX_TOTAL_BYTES} bytes in the scene"
         ));
     }
-    *total += text.len();
+    *total = total.saturating_add(text.len());
     let decoded = STANDARD
         .decode(text)
         .map_err(|_| format!("invalid pose binding {name} encoding"))?;
@@ -116,7 +121,7 @@ impl Data {
         let bytes = blob(v, "keys", MAX_KEYS_BYTES, total)?;
         check_sizes(rig_bytes.len(), bytes.len())?;
         if !bytes.len().is_multiple_of(size_of::<Key>())
-            || bytes.len() / size_of::<Key>() > MAX_KEYS
+            || bytes.len() / size_of::<Key>() > NATIVE_MAX_KEYS
         {
             return Err("invalid pose key count".into());
         }

@@ -53,7 +53,7 @@ pub struct Occlusion {
     pub terrain: Material,
     /// Bodies that never block, such as the player's own capsule.
     pub ignore: Vec<String>,
-    /// Rays per voice, 1–9. The extra rays fan out around the source so an
+    /// Rays per voice, 1–64. The extra rays fan out around the source so an
     /// edge closes gradually.
     pub rays: u32,
     pub radius: f32,
@@ -92,22 +92,22 @@ impl Default for Occlusion {
 impl Occlusion {
     pub(super) fn validate(&self) -> Result<()> {
         let named = |name: &String| self.materials.contains_key(name);
-        if self.materials.len() > 64
-            || self.surfaces.len() > 1024
+        if self.materials.len() > 1024
+            || self.surfaces.len() > 65_536
             || self.layers.len() > 32
-            || self.ignore.len() > 64
+            || self.ignore.len() > 1024
             || !self.materials.iter().all(|(k, m)| valid_id(k) && m.valid())
             || !self.surfaces.values().all(named)
             || !self.layers.iter().all(|l| named(&l.material))
             || !self.default.valid()
             || !self.terrain.valid()
-            || !(1..=9).contains(&self.rays)
+            || !(1..=64).contains(&self.rays)
             || !(0.0..=10.).contains(&self.radius)
             || !(0.0..=10.).contains(&self.clearance)
-            || !(1..=4096).contains(&self.budget)
+            || !(1..=65_536).contains(&self.budget)
             || !(0.0..=2000.).contains(&self.smooth_ms)
         {
-            return Err("graphMix.spatial.occlusion accepts up to 64 materials {transmission 0–1, lowpass 20–20000 Hz}, surfaces and layers naming them, rays 1–9, radius and clearance 0–10 m, budget 1–4096 rays per tick and smoothMs 0–2000".into());
+            return Err("graphMix.spatial.occlusion accepts up to 1024 materials {transmission 0–1, lowpass 20–20000 Hz}, up to 65536 surfaces and layers naming them, up to 1024 ignored bodies, rays 1–64, radius and clearance 0–10 m, budget 1–65536 rays per tick and smoothMs 0–2000".into());
         }
         self.diffraction.validate()
     }
@@ -192,6 +192,17 @@ const DISC: [[f32; 2]; 8] = [
     [0.70710677, -0.70710677],
     [-0.70710677, 0.70710677],
 ];
+
+fn disc_offset(j: usize, extra_total: usize) -> [f32; 2] {
+    if let Some(&p) = DISC.get(j) {
+        return p;
+    }
+    let idx = (j - DISC.len()) as f32 + 0.5;
+    let count = extra_total.saturating_sub(DISC.len()).max(1) as f32;
+    let r = (idx / count).sqrt().min(1.0);
+    let dir = glam::Vec2::from_angle(idx * 2.3999632);
+    [dir.x * r, dir.y * r]
+}
 
 /// Rays against one immutable frame. The collider tree is built on first use.
 pub struct Tracer<'a> {
@@ -298,9 +309,13 @@ impl<'a> Tracer<'a> {
         let ends = [c.clearance.min(0.5 * line.length()), c.clearance];
         let (mut pass, mut hz) = (0., 0.);
         let mut blocker = None;
+        let extra = (rays as usize).saturating_sub(1);
         for i in 0..rays as usize {
             let to = match i.checked_sub(1) {
-                Some(j) => source + (u * DISC[j][0] + v * DISC[j][1]) * c.radius,
+                Some(j) => {
+                    let [dx, dy] = disc_offset(j, extra);
+                    source + (u * dx + v * dy) * c.radius
+                }
                 None => source,
             };
             let mut one = Obstruction::CLEAR;

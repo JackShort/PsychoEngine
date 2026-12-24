@@ -28,7 +28,7 @@ pub use bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material};
 pub const MAX_PARAMS_PER_MATERIAL: usize = 16;
 
 /// Maximum byte length of an authored WGSL material function, surface, or mask body.
-pub const MAX_MATERIAL_SOURCE_BYTES: usize = 16_384;
+pub const MAX_MATERIAL_SOURCE_BYTES: usize = 256 * 1024;
 
 /// Blending mode controlling pipeline routing and alpha clipping for a material.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

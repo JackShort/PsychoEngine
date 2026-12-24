@@ -111,7 +111,7 @@ fn make_project(
     let navigation = play.navigation.take();
     if let Some(name) = initial {
         let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
-        play.state = layout::opening_state(play, &d)?;
+        play.state = layout::opening_state_for_budgets(play, &d, &p.budgets())?;
     }
     let shared_ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
     play.physics
@@ -201,9 +201,9 @@ impl Region {
         let members = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
-        if span * n + 3 > 513 {
+        if span * n + 3 > 4097 {
             return Err(format!(
-                "a live region of {span} cells per edge exceeds the 513-sample ground patch. Lower cells.stream release or cells.terrain.segments"
+                "a live region of {span} cells per edge exceeds the 4097-sample ground patch. Lower cells.stream release or cells.terrain.segments"
             ));
         }
         let terrain = w.ground(live.origin, span)?;
@@ -266,9 +266,9 @@ impl Region {
         let members = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
-        if span * n + 3 > 513 {
+        if span * n + 3 > 4097 {
             return Err(format!(
-                "a live region of {span} cells per edge exceeds the 513-sample ground patch. Lower cells.stream release or cells.terrain.segments"
+                "a live region of {span} cells per edge exceeds the 4097-sample ground patch. Lower cells.stream release or cells.terrain.segments"
             ));
         }
         let (prev_origin, prev_span, mut nav) = prev;

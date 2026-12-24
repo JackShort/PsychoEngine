@@ -129,15 +129,103 @@ impl ParaKey {
         }
     }
 }
+struct CachedPara {
+    key: ParaKey,
+    para: Rc<Paragraph>,
+    bytes: usize,
+    used: u64,
+}
+struct CachedRich {
+    para: Rc<Paragraph>,
+    bytes: usize,
+    used: u64,
+}
 #[derive(Default)]
 pub struct Fonts {
     pub faces: Vec<Font>,
-    cache: std::collections::HashMap<u64, Vec<(ParaKey, Rc<Paragraph>)>>,
-    rich_cache: Map<String, Rc<Paragraph>>,
+    cache: std::collections::HashMap<u64, Vec<CachedPara>>,
+    rich_cache: Map<String, CachedRich>,
     entries: usize,
     count: usize,
+    stamp: u64,
 }
 impl Fonts {
+    #[cfg(all(test, feature = "compiler"))]
+    pub(crate) fn cache_entries(&self) -> usize {
+        self.entries + self.rich_cache.len()
+    }
+    /// Evict the oldest half / least-recently-used entries when the shaping
+    /// cache approaches its entry or byte budget instead of wiping the whole
+    /// cache and causing a frame hitch.
+    fn trim_cache(&mut self, incoming_bytes: usize) {
+        let total_entries = self.entries + self.rich_cache.len();
+        if total_entries < MAX_CACHE_ENTRIES
+            && self.count.saturating_add(incoming_bytes) <= MAX_CACHE_BYTES
+        {
+            return;
+        }
+        let mut items: Vec<(u64, usize)> = Vec::with_capacity(total_entries);
+        for bucket in self.cache.values() {
+            for entry in bucket {
+                items.push((entry.used, entry.bytes));
+            }
+        }
+        for entry in self.rich_cache.values() {
+            items.push((entry.used, entry.bytes));
+        }
+        if items.is_empty() {
+            self.entries = 0;
+            self.count = 0;
+            return;
+        }
+        items.sort_unstable_by_key(|&(used, _)| used);
+        let entry_target = if total_entries >= MAX_CACHE_ENTRIES {
+            MAX_CACHE_ENTRIES / 2
+        } else {
+            total_entries
+        };
+        let byte_target = MAX_CACHE_BYTES
+            .saturating_sub(incoming_bytes)
+            .min(MAX_CACHE_BYTES / 2);
+        let mut remaining_entries = items.len();
+        let mut remaining_bytes = self.count;
+        let mut evict = 0usize;
+        while evict < items.len()
+            && (remaining_entries > entry_target || remaining_bytes > byte_target)
+        {
+            remaining_entries -= 1;
+            remaining_bytes = remaining_bytes.saturating_sub(items[evict].1);
+            evict += 1;
+        }
+        if evict == 0 {
+            return;
+        }
+        let cutoff = items[evict - 1].0;
+        let mut removed_plain = 0usize;
+        let mut removed_bytes = 0usize;
+        self.cache.retain(|_, bucket| {
+            bucket.retain(|entry| {
+                if entry.used <= cutoff {
+                    removed_plain += 1;
+                    removed_bytes += entry.bytes;
+                    false
+                } else {
+                    true
+                }
+            });
+            !bucket.is_empty()
+        });
+        self.rich_cache.retain(|_, entry| {
+            if entry.used <= cutoff {
+                removed_bytes += entry.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.entries = self.entries.saturating_sub(removed_plain);
+        self.count = self.count.saturating_sub(removed_bytes);
+    }
     /// The same portable face used when compiling a UI package. Host-side
     /// review sheets can shape labels without depending on system fonts.
     #[cfg(feature = "compiler")]
@@ -165,6 +253,7 @@ impl Fonts {
         self.rich_cache.clear();
         self.entries = 0;
         self.count = 0;
+        self.stamp = 0;
         Ok(())
     }
     pub fn paragraph(&mut self, text: &str, style: &Text, width: f32) -> Rc<Paragraph> {
@@ -179,10 +268,14 @@ impl Fonts {
             i64::MAX
         };
         let hash = ParaKey::hash_parts(text, style, w_centi);
-        if let Some(bucket) = self.cache.get(&hash)
-            && let Some((_, cached)) = bucket.iter().find(|(k, _)| k.matches(text, style, w_centi))
+        if let Some(bucket) = self.cache.get_mut(&hash)
+            && let Some(entry) = bucket
+                .iter_mut()
+                .find(|e| e.key.matches(text, style, w_centi))
         {
-            return cached.clone();
+            self.stamp += 1;
+            entry.used = self.stamp;
+            return entry.para.clone();
         }
         let mut result = Paragraph::default();
         let preferred = style
@@ -381,21 +474,19 @@ impl Fonts {
                 .ceil(),
             (result.lines.len() as f32 * style.line).ceil(),
         ];
-        if self.entries + self.rich_cache.len() >= MAX_CACHE_ENTRIES
-            || self.count + text.len() > MAX_CACHE_BYTES
-        {
-            self.cache.clear();
-            self.rich_cache.clear();
-            self.entries = 0;
-            self.count = 0;
-        }
-        self.entries += 1;
-        self.count += text.len();
         let result = Rc::new(result);
-        self.cache
-            .entry(hash)
-            .or_default()
-            .push((ParaKey::from_parts(text, style, w_centi), result.clone()));
+        if text.len() <= MAX_CACHE_BYTES {
+            self.trim_cache(text.len());
+            self.stamp += 1;
+            self.entries += 1;
+            self.count += text.len();
+            self.cache.entry(hash).or_default().push(CachedPara {
+                key: ParaKey::from_parts(text, style, w_centi),
+                para: result.clone(),
+                bytes: text.len(),
+                used: self.stamp,
+            });
+        }
         result
     }
 }

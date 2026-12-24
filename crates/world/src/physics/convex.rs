@@ -64,12 +64,12 @@ pub(super) fn prepare(shape: &Shape) -> Result<Option<Box<Hull>>> {
 impl Hull {
     pub(super) fn new(vertices: &[[f32; 3]], raw: &[[u16; 3]]) -> Result<Self> {
         let count = vertices.len();
-        if !(4..=64).contains(&count)
-            || !(4..=124).contains(&raw.len())
-            || !vertices.iter().all(|p| bounded(*p, 1000.))
+        if !(4..=256).contains(&count)
+            || !(4..=508).contains(&raw.len())
+            || !vertices.iter().all(|p| bounded(*p, 10_000.))
         {
             return Err(
-                "Convex requires 4–64 finite local vertices (±1000 m) and 4–124 triangles".into(),
+                "Convex requires 4–256 finite local vertices (±10000 m) and 4–508 triangles".into(),
             );
         }
         // Match checkpoint normalization before building the cached topology.

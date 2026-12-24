@@ -76,33 +76,42 @@ impl Surface {
             _ => key
                 .parse::<usize>()
                 .ok()
-                .filter(|i| *i < total && i.to_string() == key),
+                .filter(|i| *i < total && i.to_string() == key)
+                .or_else(|| {
+                    self.tree.nodes.iter().find_map(|n| {
+                        (n.attr("virtualList") == Some(list)
+                            && n.attr("virtualKey") == Some(key.as_str()))
+                        .then(|| n.props["virtualIndex"].as_u64().map(|i| i as usize))
+                        .flatten()
+                    })
+                }),
         };
         let Some(index) = index else {
             return Ok(json!({"list":list,"key":key,"found":false,"total":total}));
         };
         let height = window["rowHeight"]
             .as_f64()
-            .filter(|v| *v > 0.)
-            .ok_or("invalid row height")? as f32;
+            .filter(|v| v.is_finite() && *v > 0.)
+            .ok_or("invalid row height")?;
         let row = self
             .tree
             .nodes
             .iter()
             .find(|n| n.attr("virtualList") == Some(list) && n.props["virtualIndex"] == index);
-        let top = height * index as f32;
-        let start = owner.scroll;
-        let end = start + owner.content.height;
-        let target = if top < start || height > owner.content.height {
+        let top = height * index as f64;
+        let start = f64::from(owner.scroll);
+        let content_height = f64::from(owner.content.height);
+        let end = start + content_height;
+        let target = if top < start || height > content_height {
             top
         } else if top + height > end {
-            top + height - owner.content.height
+            top + height - content_height
         } else {
             start
         };
-        let target = target.clamp(0., owner.scroll_limit);
+        let target = target.clamp(0., f64::from(owner.scroll_limit));
         let clip = owner.bounds.intersect(owner.clip);
-        let scale = self.tree.viewport.scale;
+        let scale = f64::from(self.tree.viewport.scale);
         let available =
             owner.visible && owner.paint.scrollable && !owner.disabled && self.tree.in_scope(owner);
         Ok(
@@ -110,7 +119,7 @@ impl Surface {
             "node":row.map(|n|&n.id),"mounted":row.is_some(),"visible":row.is_some_and(|n|n.visible),
             "selected":row.map(|n|n.flag("selected")),"available":available,
             "scroll":start,"target":target,"delta":(target-start)*scale,
-            "point":(clip.center()*scale).to_array(),"units":"CSS pixels for point and delta, logical pixels for offsets"}),
+            "point":(clip.center()*self.tree.viewport.scale).to_array(),"units":"CSS pixels for point and delta, logical pixels for offsets"}),
         )
     }
     fn scroll_to(&mut self, list: &str, key: &Value, event: &Value) -> Result<bool> {

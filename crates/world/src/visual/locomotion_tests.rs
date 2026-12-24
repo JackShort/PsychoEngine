@@ -538,3 +538,47 @@ fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
         }
     }
 }
+
+#[test]
+fn locomotion_supports_up_to_16_feet_and_64_landmarks_without_shift_overflow() {
+    let feet = (0..12)
+        .map(|i| Foot {
+            root: format!("hip_{i}"),
+            joint: format!("knee_{i}"),
+            node: format!("foot_{i}"),
+            toe: None,
+            sole: [0., -0.05, 0.],
+            up: [0., 1., 0.],
+            forward: [0., 0., 1.],
+            height: 0.1,
+        })
+        .collect::<Vec<_>>();
+    let features = (0..8).map(|i| format!("landmark_{i}")).collect::<Vec<_>>();
+    let points = 1 + feet.len() + features.len(); // 21 > old 16 cap
+    let rig = GaitRig { pelvis: "pelvis".into(), feet, features };
+    let samples = (0..6)
+        .map(|k| GaitSample {
+            path: [0, k * 100, 0],
+            pose: vec![[0, 1000, 0]; points],
+            contacts: 0xAA,
+        })
+        .collect::<Vec<_>>();
+    let clip = MotionClip {
+        seconds: 1.0,
+        markers: vec![],
+        root: vec![],
+        locomotion: Some(GaitTrack {
+            kind: Gait::Cycle,
+            looping: true,
+            rig,
+            follow_joint: vec![],
+            samples,
+        }),
+    };
+    let tracks = Motion::from([("crawl".into(), clip)]);
+    let index = MotionIndex::new(&tracks).unwrap();
+    for foot in 0..12 {
+        let (_, contact) = index.clips["crawl"].sole(foot, 0.25);
+        assert_eq!(contact, foot < 8 && (0xAAu32 & (1 << foot)) != 0);
+    }
+}

@@ -63,8 +63,11 @@ impl Key {
         })
     }
     pub fn keys(listeners: &[Listener], zones: &[Zone]) -> Result<Vec<Self>> {
-        if listeners.len() > 4096 {
-            return Err("at most 4096 listener keys".into());
+        if listeners.len() > crate::budgets::SAFE_MAX_COUNT {
+            return Err(format!(
+                "at most {} listener keys",
+                crate::budgets::SAFE_MAX_COUNT
+            ));
         }
         if listeners.is_empty() {
             return Ok(vec![Self::new(&Listener::default(), zones)?]);

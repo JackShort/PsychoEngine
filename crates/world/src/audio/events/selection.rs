@@ -26,8 +26,8 @@ impl Condition {
 }
 impl Layer {
     pub(super) fn validate(&self, audio: &Value, plan: &EventBank) -> Result<()> {
-        if !(1..=16).contains(&self.variants.len()) || self.after_samples as u64 > WINDOW {
-            return Err("expected 1..16 variants and delay of at most 30 seconds".into());
+        if !(1..=256).contains(&self.variants.len()) || self.after_samples as u64 > WINDOW {
+            return Err("expected 1..256 variants and delay of at most 30 seconds".into());
         }
         if let Some(c) = &self.when {
             c.validate(plan)?

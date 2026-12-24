@@ -24,7 +24,7 @@ impl SeatView{
         let (eye,target)=(Vec3::from_array(self.eye),Vec3::from_array(self.target));
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
         crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
-        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)||(eye-target).length_squared()<0.0001
+        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>100_000.)||(eye-target).length_squared()<0.0001
             ||!(5.0..=155.).contains(&self.fov)||!self.roll.is_finite()||self.roll.abs()>100.{
             return Err("a view requires distinct eye and target, FOV 5–155 degrees and finite roll".into())
         }
@@ -160,8 +160,8 @@ mod tests{
         for body in ["out.views=[{eye:[0,0,0],target:[0,0,0],fov:50}]","out.views=[{eye:[0,1,0],target:[0,0,0],fov:2}]",
                      "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,grade:{}}]","out.views={}",
                      "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,nearMeters:0.005}]",
-                     "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,farMeters:10001}]",
-                     "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,nearMeters:0.01,farMeters:2000}]",
+                     "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,farMeters:10000001}]",
+                     "out.views=[{eye:[0,1,0],target:[0,0,0],fov:50,nearMeters:10,farMeters:5}]",
                      "out.views=[1,2,3,4,5].map(i=>({eye:[i,1,0],target:[0,0,0],fov:50}))"]{
             let mut r=start(&format!("if(f.tick===2){{{body}}}"));
             r.step().unwrap();

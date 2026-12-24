@@ -316,7 +316,7 @@ fn numeric_aggregates_include_far_rows_and_classify_absence(){
 #[test]
 fn invalid_filters_are_transactional(){
     for filter in ["{columns:['Body']}","{has:['unbound']}","{radius:3}",
-        "{near:[0,0]}","{limit:300}","{min:[1,0,0],max:[0,1,1]}",
+        "{near:[0,0]}","{limit:65537}","{min:[1,0,0],max:[0,1,1]}",
         "{aggregate:{value:['Transform','translation']}}","{radii:2}"]{
         let src=format!("return {{onTick(c){{c.state.n++;c.query({filter})}}}}");
         let mut r=run(&build("return {step(f){return {}}}",&src,false));

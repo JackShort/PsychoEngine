@@ -65,7 +65,7 @@ pub struct Live {
 }
 
 const HISTORY: usize = 16;
-pub(super) const MAX_VISITORS: usize = 1024;
+pub(super) const MAX_VISITORS: usize = 65_536;
 
 /// Every cell that qualifies for a focus set, nearest first. `held` are
 /// the cells live now, which stay within `release`.
@@ -74,7 +74,7 @@ pub(super) fn rule(w: &World, origin: Cell, foci: &[Address], held: &[Cell]) -> 
     let (load, release) = (w.stream.load(size).powi(2), w.stream.release(size).powi(2));
     let reach = (w.stream.release(size) / f64::from(size)).ceil() as i32 + 1;
     let mut found = Map::<Cell, (f64, &'static str)>::new();
-    let limit = 10_000. - f64::from(size) * 0.5;
+    let limit = 100_000. - f64::from(size) * 0.5;
     for f in foci {
         for dy in -reach..=reach {
             for dz in -reach..=reach {
@@ -120,7 +120,7 @@ pub(super) fn ring(w: &World, origin: Cell, f: &Address, limit2: f64) -> Vec<(Ce
                     f.cell[2].saturating_add(dz),
                 ];
                 let d = gap2(f, c, size);
-                if d <= limit2 && w.exists(c) && offset(c, origin, size).iter().all(|v| v.abs() <= 9000.) {
+                if d <= limit2 && w.exists(c) && offset(c, origin, size).iter().all(|v| v.abs() <= 100_000.) {
                     out.push((c, d, "ahead"))
                 }
             }
@@ -572,7 +572,7 @@ impl Arcade {
         }
         self.release_actors_batch(&park_release)?;
         if live.visitors.len() > MAX_VISITORS {
-            return Err("more than 1024 actors outside their home cells".into());
+            return Err(format!("more than {MAX_VISITORS} actors outside their home cells"));
         }
         // Recenter on the primary focus.
         let target = foci[0].cell;

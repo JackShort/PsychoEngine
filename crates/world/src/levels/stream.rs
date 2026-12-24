@@ -136,18 +136,18 @@ impl Config {
             || !(1..=MAX_LIVE).contains(&b.max_live)
             || !(1..=b.max_live).contains(&b.loads_per_tick)
             || !(1..=65536).contains(&b.max_entities)
-            || b.max_parked > 4096
+            || b.max_parked > 65_536
             || !(1..=256).contains(&self.far.cells)
             || self.far.standins > 65536
-            || self.focus.len() > 8
+            || self.focus.len() > 256
         {
-            return Err("cells.stream expects load 0–4 cells, release load–load+2 cells, recenter 1–8, maxLive 1–121, loadsPerTick up to maxLive, maxEntities 1–65536, maxParked up to 4096, far.cells 1–256, far.standins up to 65536 and up to 8 extra focus actors".into());
+            return Err("cells.stream expects load 0–4 cells, release load–load+2 cells, recenter 1–8, maxLive 1–121, loadsPerTick up to maxLive, maxEntities 1–65536, maxParked up to 65536, far.cells 1–256, far.standins up to 65536 and up to 256 extra focus actors".into());
         }
         // The farthest live point must stay inside the local working range.
         let reach = (f64::from(self.recenter()) + 1.5) * f64::from(g.size) + self.release(g.size);
-        if reach > 9000. {
+        if reach > 100_000. {
             return Err(format!(
-                "cells.stream reaches {reach:.0} m from its origin. Lower recenter, release or the cell size to stay within 9000 m"
+                "cells.stream reaches {reach:.0} m from its origin. Lower recenter, release or the cell size to stay within 100000 m"
             ));
         }
         if let Some(e) = &self.extent

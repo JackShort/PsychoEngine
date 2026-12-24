@@ -266,8 +266,8 @@ impl Track {
             Ok(())
         };
         let check_keys = |keys: &[Key]| -> Result<()> {
-            if !(1..=4096).contains(&keys.len()) {
-                return Err("expected 1–4096 keys".into());
+            if !(1..=262_144).contains(&keys.len()) {
+                return Err("expected 1–262144 keys".into());
             }
             let mut prev = None;
             for k in keys {
@@ -289,8 +289,8 @@ impl Track {
             Self::Constant(n) => check(*n, false),
             Self::Animated(c) => {
                 check_keys(&c.keys)?;
-                if c.additive.len() > 8 {
-                    return Err("at most eight additive layers".into());
+                if c.additive.len() > 64 {
+                    return Err("at most 64 additive layers".into());
                 }
                 for layer in &c.additive {
                     if !(0.0..=1.0).contains(&layer.weight) {
@@ -376,8 +376,8 @@ impl Sequence {
         if d == 0 || d > 100_000 || n < d || n > 120 * d {
             return Err("fps is a rational pair from 1 to 120 fps".into());
         }
-        if !(1..=256).contains(&self.shots.len()) {
-            return Err("expected 1–256 shots".into());
+        if !(1..=4096).contains(&self.shots.len()) {
+            return Err("expected 1–4096 shots".into());
         }
         if !(4.0..=120.0).contains(&self.sensor_mm) {
             return Err("sensorMm outside 4–120 mm".into());
@@ -446,7 +446,7 @@ impl Sequence {
             }
             end = next;
         }
-        if self.cues.len() > 4096 || self.markers.len() > 4096 || self.triggers.len() > 4096 {
+        if self.cues.len() > 65_536 || self.markers.len() > 65_536 || self.triggers.len() > 65_536 {
             return Err("too many cues, markers or triggers".into());
         }
         for trig in &self.triggers {

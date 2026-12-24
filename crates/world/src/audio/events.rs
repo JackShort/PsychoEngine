@@ -230,7 +230,7 @@ impl SoundTimeline {
     }
     fn push(&mut self, sample: u64, action: Action) -> Result<()> {
         if self.pending.len() >= MAX_PENDING {
-            return Err("sound schedule exceeds 256 entries".into());
+            return Err(format!("sound schedule exceeds {MAX_PENDING} entries"));
         }
         self.pending.push(Scheduled { sample, action });
         Ok(())
@@ -250,7 +250,7 @@ impl SoundTimeline {
                 || call.priority.is_some_and(|v| v > 5)
                 || call
                     .at
-                    .is_some_and(|v| v.into_iter().any(|n| !(-100000.0..=100000.).contains(&n)))
+                    .is_some_and(|v| v.into_iter().any(|n| !(-REACH..=REACH).contains(&n)))
                 || call.range.is_some_and(|v| !(0.1..=10000.).contains(&v))
             {
                 return Err("invalid sound event position, range, gain, priority or pitch".into());
@@ -310,7 +310,7 @@ impl SoundTimeline {
             if !t.moved.as_deref().is_some_and(valid_id)
                 || packet.as_object().unwrap().len() != fields
                 || t.at
-                    .is_some_and(|v| v.into_iter().any(|n| !(-100000.0..=100000.).contains(&n)))
+                    .is_some_and(|v| v.into_iter().any(|n| !(-REACH..=REACH).contains(&n)))
             {
                 return Err("a sound move takes an instance, at and velocity".into());
             }

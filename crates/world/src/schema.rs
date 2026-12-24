@@ -178,8 +178,8 @@ impl Default for Environment {
     fn default()->Self { Self{sun:[-0.64,0.59,-0.49],sun_strength:3.6,fog:0.7,exposure:1.05,wind:1.,clouds:0.45,rain:0.,water_y:-0.6,vegetation:1.,day_cycle:0.,terrain_seed:83,sky:None,grade:None,reflection_probes:vec![],atmosphere:None}}
 }
 
-pub const MAX_PREFAB_DEPTH: usize = 8;
-pub const MAX_PREFAB_NODES: usize = 256;
+pub const MAX_PREFAB_DEPTH: usize = 64;
+pub const MAX_PREFAB_NODES: usize = 65_536;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -771,14 +771,14 @@ pub fn validate_viewmodel(viewmodel_fov:Option<f32>,viewmodel_near_meters:Option
     }
     Ok((viewmodel_fov,near))
 }
-/// Validate camera near/far clip planes in metres. Matches offline cinema rules:
-/// 0.01 <= near < far <= 10000, far >= near * 1.0001, and far / near <= 100000.
+/// Validate camera near/far clip planes in metres (Reverse-Z depth):
+/// 0.01 <= near < far <= 1e7, far >= near * 1.0001, and far / near <= 1e9.
 pub fn validate_clip_planes(near:Option<f32>,far:Option<f32>)->Result<(f32,f32)>{
     let n=near.unwrap_or(DEFAULT_NEAR_METERS);
     let f=far.unwrap_or(DEFAULT_FAR_METERS);
-    if !n.is_finite()||!f.is_finite()||!(0.01..=10000.).contains(&n)||!(0.01..=10000.).contains(&f)
-        ||f<n*1.0001||f>n*100000.{
-        return Err("nearMeters and farMeters require 0.01 <= near < far <= 10000, far >= near * 1.0001 and far / near <= 100000".into())
+    if !n.is_finite()||!f.is_finite()||!(0.01..=1e7).contains(&n)||!(0.01..=1e7).contains(&f)
+        ||f<n*1.0001||f>n*1e9{
+        return Err("nearMeters and farMeters require 0.01 <= near < far <= 10000000, far >= near * 1.0001 and far / near <= 1000000000".into())
     }
     Ok((n,f))
 }
@@ -918,7 +918,7 @@ impl BendVolume{
     }
     pub fn check(&self)->crate::Result<()>{
         let ok=|v:f32,lo:f32,hi:f32|(lo..=hi).contains(&v);
-        if !self.size.iter().all(|v|ok(*v,0.05,16.)){return Err("size axes must be within 0.05-16 m".into())}
+        if !self.size.iter().all(|v|ok(*v,0.05,256.)){return Err("size axes must be within 0.05-256 m".into())}
         if !self.offset.iter().all(|v|ok(*v,-100.,100.)){return Err("offset must be within ±100 m".into())}
         if !((self.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001){return Err("rotation must be a unit quaternion".into())}
         if !ok(self.edge,0.01,4.){return Err("edge must be within 0.01-4 m".into())}
@@ -1036,8 +1036,9 @@ impl Project {
             let id=&e.id;
             check(valid_id(id)&&ids.insert(id),"entity.id",id,"Invalid or repeated ID");
             let mut parent=e.parent.as_ref(); let mut seen=BTreeSet::new();
+            seen.insert(id);
             while let Some(p)=parent {
-                if !seen.insert(p)||seen.len()>32{check(false,"transform.cycle",id,"Parent cycle or hierarchy depth above 32");break;}
+                if !seen.insert(p){check(false,"transform.cycle",id,"Parent cycle detected");break;}
                 let Some(pe)=self.by_id(p) else {check(false,"parent.missing",id,"Parent does not exist");break};
                 check(pe.components.transform.scale==[1.;3],"transform.parent_scale",id,"Parent must have unit scale");
                 parent=pe.parent.as_ref();
@@ -1076,22 +1077,22 @@ impl Project {
                 let eye=self.position(e);
                 let distinct=(glam::Vec3::from_array(eye)-glam::Vec3::from_array(rt.target)).length_squared()>=0.0001;
                 check(
-                    rt.target.iter().all(|v|v.is_finite()&&v.abs()<=10000.)
+                    rt.target.iter().all(|v|v.is_finite()&&v.abs()<=100_000.)
                         &&distinct
                         &&rt.fov.is_finite()&&(5.0..=155.).contains(&rt.fov)
                         &&rt.roll.is_finite()&&rt.roll.abs()<=100.
-                        &&rt.size.iter().all(|&s|(64..=2048).contains(&s)&&s%2==0)
+                        &&rt.size.iter().all(|&s|(64..=16384).contains(&s)&&s%2==0)
                         &&rt.every<=60
                         &&rt.exposure.is_finite()&&(0.05..=16.).contains(&rt.exposure),
                     "renderTarget.bounds",
                     id,
-                    "Invalid renderTarget target, FOV (5-155), roll, even size (64-2048), cadence (0-60) or exposure (0.05-16)"
+                    "Invalid renderTarget target, FOV (5-155), roll, even size (64-16384), cadence (0-60) or exposure (0.05-16)"
                 );
                 check(
-                    rt.hide.len()<=2&&rt.hide.iter().all(|h|self.by_id(h).is_some()),
+                    rt.hide.len()<=256&&rt.hide.iter().all(|h|self.by_id(h).is_some()),
                     "renderTarget.hide",
                     id,
-                    "renderTarget.hide accepts up to 2 existing entity IDs"
+                    "renderTarget.hide accepts up to 256 existing entity IDs"
                 );
             }
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
@@ -1113,8 +1114,8 @@ impl Project {
             }
             if let Some(v)=&c.bend_volume{
                 bends+=1;
-                let bend_cap_msg=format!("Scene has more than {} bend volumes",crate::MAX_BENDS);
-                check(bends<=crate::MAX_BENDS,"bendVolume.capacity",id,&bend_cap_msg);
+                let bend_cap_msg=format!("Scene has more than {} bend volumes",crate::MAX_SCENE_BENDS);
+                check(bends<=crate::MAX_SCENE_BENDS,"bendVolume.capacity",id,&bend_cap_msg);
                 if let Err(message)=v.check(){check(false,"bendVolume.bounds",id,&message)}
             }
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&d.rate.is_finite()&&d.rate>=0.,"emitter.bounds",id,"Invalid emitter settings");
@@ -1125,7 +1126,7 @@ impl Project {
                     if let Some(sheet)=&config.sheet{
                         check(self.assets.get(&sheet.surface).is_some_and(|a|a.format=="surface"),"emitter.sheet",id,"An emitter's sheet must name a surface asset");
                         sheets=sheets.saturating_add(config.capacity);
-                        if sheets>crate::particles::MAX_SHEET_PARTICLES{
+                        if !pb.is_unconstrained()&&sheets>crate::particles::MAX_SHEET_PARTICLES{
                             let msg=format!("The emitters with a sheet hold {sheets} particles in all, the limit is {} per scene. Lower their capacity",crate::particles::MAX_SHEET_PARTICLES);
                             check(false,"emitter.sheet",id,&msg);
                         }
@@ -1190,8 +1191,10 @@ impl Project {
         use glam::{Vec3,Quat};
         let mut v=Vec3::from_array(e.components.transform.translation);
         let mut current=e;
-        for _ in 0..32{
-            let Some(parent)=current.parent.as_ref().and_then(|id|self.by_id(id))else{break};
+        let mut seen=BTreeSet::new();
+        seen.insert(current.id.as_str());
+        while let Some(parent)=current.parent.as_ref().and_then(|id|self.by_id(id)){
+            if !seen.insert(parent.id.as_str()){break}
             let tr=&parent.components.transform;
             v=Vec3::from_array(tr.translation)+Quat::from_array(tr.rotation).normalize()*v;
             current=parent;
@@ -1277,7 +1280,7 @@ impl Environment{
             check(s.asset.as_ref().is_none_or(|k|p.assets.get(k).is_some_and(|v|v.format=="sky")),"sky.reference","game.environment.sky","Import the sky asset before selecting it");
             check(valid_color(&s.tint)&&s.yaw.abs()<100.&&(0.0..=64.).contains(&s.brightness)&&(0.0..=64.).contains(&s.ambient),"sky.parameters","game.environment.sky","Sky tint, orientation or radiance out of range");
         }
-        check((0.0..=10.).contains(&env.sun_strength)&&(0.1..=4.).contains(&env.exposure)&&(0.0..=2.).contains(&env.vegetation)&&(0.0..=4.).contains(&env.fog)&&crate::climate::light::valid_direction(env.sun)&&env.wind.abs()<=10.&&(0.0..=1.).contains(&env.rain)&&(0.0..=1.).contains(&env.clouds)&&env.water_y.abs()<=10.&&(0.0..=60.).contains(&env.day_cycle),"environment.range","environment","Invalid sun, weather or exposure value");
+        check((0.0..=1000.).contains(&env.sun_strength)&&(0.1..=64.).contains(&env.exposure)&&(0.0..=2.).contains(&env.vegetation)&&(0.0..=4.).contains(&env.fog)&&crate::climate::light::valid_direction(env.sun)&&env.wind.is_finite()&&env.wind.abs()<=340.&&(0.0..=1.).contains(&env.rain)&&(0.0..=1.).contains(&env.clouds)&&env.water_y.is_finite()&&env.water_y.abs()<=100_000.&&(0.0..=60.).contains(&env.day_cycle),"environment.range","environment","Invalid sun, weather or exposure value");
     }
     pub(crate) fn validate_level(&self,p:&Project)->Result<()>{
         let mut result=Ok(());
@@ -1332,5 +1335,62 @@ mod release_tests{
         assert!(serde_json::from_value::<Release>(json!({"vendor":"x"})).is_err());
         let issues=format!("{:?}",with(json!({"version":"one"})).validate());
         assert!(issues.contains("game.release"),"{issues}");
+    }
+    #[test]
+    fn lifted_world_clip_planes_environment_hierarchy_and_sheet_particles() {
+        assert!(validate_clip_planes(Some(0.05), Some(1_000_000.)).is_ok());
+        assert!(validate_clip_planes(Some(0.01), Some(1e7)).is_ok());
+        assert!(validate_clip_planes(Some(0.01), Some(1.0001e7)).is_err());
+
+        let mut p = crate::fixtures::example();
+        p.game.environment.water_y = 250.0;
+        p.game.environment.sun_strength = 120.0;
+        p.game.environment.exposure = 16.0;
+        p.game.environment.wind = -180.0;
+        // Parent chain of depth 40 (> old 32 cap) validates cleanly.
+        let mut parent = None::<String>;
+        for i in 0..40 {
+            let id = format!("chain_{i}");
+            p.scene.entities.push(Entity {
+                id: id.clone(),
+                name: id.clone(),
+                parent: parent.clone(),
+                tags: vec![],
+                components: Components::default(),
+            });
+            parent = Some(id);
+        }
+        // Sheet emitter > MAX_SHEET_PARTICLES passes unconstrained, fails under web profile.
+        p.assets.insert(
+            "smoke_sheet".into(),
+            serde_json::from_value(json!({
+                "format": "surface",
+                "source": "smoke.png",
+                "license": "Test",
+                "digest": "test"
+            }))
+            .unwrap(),
+        );
+        p.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "big_sheet",
+                "name": "Big Sheet",
+                "components": {
+                    "Emitter": {
+                        "kind": "smoke",
+                        "color": "#ffffff",
+                        "rate": 100.0,
+                        "simulation": {
+                            "capacity": 8192,
+                            "sheet": {"surface": "smoke_sheet"}
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(p.issues().is_empty(), "{:?}", p.issues());
+        p.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
+        assert!(p.issues().iter().any(|i| i.rule == "emitter.sheet"));
     }
 }

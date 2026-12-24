@@ -300,12 +300,12 @@ pub struct LinkPart {
 }
 
 /// Most linked ragdolls in one world.
-pub const MAX_LINKS: usize = 256;
+pub const MAX_LINKS: usize = 4096;
 
 impl Link {
     pub fn validate(&self) -> Result<()> {
         let fail = || Err(format!(
-            "ragdolls.{}: expected 1–{} parts with valid unique body IDs other than the actor, unique nodes of 1–128 bytes, rest poses within ±100 km, offsets within ±1000 m and unit quaternions",
+            "ragdolls.{}: expected 1–{} parts with valid unique body IDs other than the actor, unique nodes of 1–512 bytes, rest poses within ±100 km, offsets within ±1000 m and unit quaternions",
             self.actor,
             crate::visual::ragdoll::MAX_BONES
         ));
@@ -316,7 +316,7 @@ impl Link {
         for (i, p) in self.parts.iter().enumerate() {
             if !valid_id(&p.body)
                 || p.body == self.actor
-                || !(1..=128).contains(&p.node.len())
+                || !(1..=512).contains(&p.node.len())
                 || !bodies.insert(p.body.as_str())
                 || !nodes.insert(p.node.as_str())
                 || check_transform(p.translation, p.rotation).is_err()

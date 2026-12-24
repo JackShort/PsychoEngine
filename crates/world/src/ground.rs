@@ -89,23 +89,23 @@ impl Surfaces {
                 return Err("Supply a surface asset and repeat size of 0.05..500 meters".into());
             }
         }
-        if self.cover.len() > 3 || self.cover.iter().map(|c| c.density).sum::<f32>() > 8. {
-            return Err("Use up to three cover species and a combined density of at most 8 per square metre".into());
+        if self.cover.len() > 32 || self.cover.iter().map(|c| c.density).sum::<f32>() > 64. {
+            return Err("Use up to 32 cover species and a combined density of at most 64 per square metre".into());
         }
         for c in &self.cover {
             if !valid_id(&c.material)
                 || !crate::valid_color(&c.tint)
                 || c.rects.is_empty()
-                || c.rects.len() > 64
+                || c.rects.len() > 1024
                 || c.rects.iter().any(|r| {
                     r.iter().any(|v| !(0.0..=1.).contains(v)) || r[0] >= r[2] || r[1] >= r[3]
                 })
             {
                 return Err(
-                    "Cover needs an atlas material, tint and 1..64 ordered UV rectangles".into(),
+                    "Cover needs an atlas material, tint and 1..1024 ordered UV rectangles".into(),
                 );
             }
-            if !(0.0..=8.).contains(&c.density)
+            if !(0.0..=64.).contains(&c.density)
                 || !(0.01..=4.).contains(&c.height[0])
                 || !(c.height[0]..=4.).contains(&c.height[1])
                 || !(0.05..=5.).contains(&c.width)
@@ -182,7 +182,11 @@ mod tests {
                 .contains("deep")
         );
         s.cover.push(s.cover[0].clone());
+        s.validate().unwrap();
+        s.cover[0].density = 40.;
+        s.cover[1].density = 40.;
         assert!(s.validate().is_err());
+        s.cover[0].density = 5.;
         s.cover[1].density = 1.;
         s.cover[1].rects[0][0] = 1.;
         assert!(s.validate().is_err());

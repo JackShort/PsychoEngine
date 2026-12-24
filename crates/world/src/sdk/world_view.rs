@@ -988,8 +988,8 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         Some(v) => {
             let n = v
                 .as_i64()
-                .filter(|&n| (0..=256).contains(&n))
-                .ok_or_else(|| bad_query("limit must be 0..256"))?;
+                .filter(|&n| (0..=65_536).contains(&n))
+                .ok_or_else(|| bad_query("limit must be 0..65536"))?;
             n as usize
         }
     };
@@ -1458,7 +1458,9 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     return Ok(cx.array(&[]));
                 };
                 let out = cx.array_with_capacity(8);
-                for _ in 0..32 {
+                let mut seen = std::collections::BTreeSet::new();
+                seen.insert(cur.clone());
+                loop {
                     if !s.world.visible_set.contains(&cur) {
                         break;
                     }
@@ -1472,6 +1474,9 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     else {
                         break;
                     };
+                    if !seen.insert(pid.clone()) {
+                        break;
+                    }
                     let Some(member) = s.members.get(&pid) else {
                         break;
                     };
@@ -1569,6 +1574,8 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
                 let exact_prefixed = format!("{root_id}--{needle}");
                 let suffix = format!("--{needle}");
+                let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+                seen.insert(root_id.as_str());
                 let mut level: Vec<&str> = s
                     .stage
                     .hierarchy
@@ -1578,11 +1585,9 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     .flatten()
                     .filter(|k| s.world.visible_set.contains(*k))
                     .map(String::as_str)
+                    .filter(|k| seen.insert(*k))
                     .collect();
-                for _ in 0..32 {
-                    if level.is_empty() {
-                        break;
-                    }
+                while !level.is_empty() {
                     for &k in &level {
                         let name = s
                             .stage
@@ -1607,7 +1612,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     for &k in &level {
                         if let Some(kids) = s.stage.hierarchy.children.get(k) {
                             for c in kids {
-                                if s.world.visible_set.contains(c) {
+                                if s.world.visible_set.contains(c) && seen.insert(c.as_str()) {
                                     next.push(c.as_str());
                                 }
                             }

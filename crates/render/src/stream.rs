@@ -325,7 +325,7 @@ impl Resources{
         if estimate>=c.fine[3]as f32*0.64&&!self.requests.contains(&page){self.requests.push(page)}
     }
     if let Some(visuals)=&mut self.visuals{
-        let budget=(crate::lighting::TRACE_BASE as usize/2).saturating_sub(self.manifest.proxies.len()+extra);
+        let budget=crate::lighting::dynamic_proxy_budget(self.manifest.proxies.len(),extra);
         visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget,custom);
         self.requests.extend(visuals.requests());
     }

@@ -23,9 +23,9 @@ mod tests;
 mod transfer;
 
 pub use layout::Layout;
-pub const MAX_SCENES: usize = 32;
-pub const MAX_REFERENCES: usize = 128;
-pub const MAX_TRANSFERS: usize = 128;
+pub const MAX_SCENES: usize = 4096;
+pub const MAX_REFERENCES: usize = 4096;
+pub const MAX_TRANSFERS: usize = 4096;
 pub const MAX_LEAD: u32 = 600;
 fn lead() -> u32 {
     2
@@ -283,7 +283,9 @@ impl Request {
             || self.carry.state.len() > MAX_TRANSFERS
             || self.carry.state.iter().any(|k| !label(k))
         {
-            return Err("carry needs up to 128 actors and 128 named state fields".into());
+            return Err(format!(
+                "carry needs up to {MAX_TRANSFERS} actors and {MAX_TRANSFERS} named state fields"
+            ));
         }
         for id in &self.carry.entities {
             if !c.shared.contains(id) {
@@ -296,7 +298,7 @@ impl Request {
             }
             if place
                 .translation
-                .is_some_and(|t| !t.into_iter().all(|v| v.abs() <= 10000.))
+                .is_some_and(|t| !t.into_iter().all(|v| v.is_finite() && v.abs() <= 100_000.))
                 || place.rotation.is_some_and(|q| {
                     !(0.999..=1.001).contains(&glam::Quat::from_array(q).length_squared())
                 })

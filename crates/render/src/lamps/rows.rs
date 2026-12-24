@@ -26,12 +26,15 @@ pub(super) struct Rows {
     waiting: usize,
 }
 impl Rows {
-    /// A streamed world shares the list with the lamps of its cells.
+    /// A streamed world shares the list with the lamps of its cells, and every
+    /// non-streamed scene keeps `FILM` headroom so film fixtures always fit.
+    /// Trigger shared row management whenever `sources.len() > room` so
+    /// `513..=1024` shared sources never starve streamed cell lights to zero.
     pub(super) fn new(sources: &[Source], streamed: bool) -> Self {
-        if sources.len() <= MAX_LAMPS {
+        let room = if streamed { MAX_LAMPS / 2 } else { MAX_LAMPS - FILM };
+        if sources.len() <= room {
             return Self::default();
         }
-        let room = if streamed { MAX_LAMPS / 2 } else { MAX_LAMPS - FILM };
         let mut v = Self { rows: vec![None; room], of: vec![None; sources.len()], fixed: vec![false; sources.len()], ..Default::default() };
         for (i, _) in sources.iter().enumerate().take(room).filter(|(_, s)| s.light.emissive.is_some()) {
             (v.rows[i], v.of[i], v.fixed[i]) = (Some(i), Some(i), true);
@@ -139,11 +142,44 @@ mod tests {
 
     #[test]
     fn a_level_that_fits_keeps_every_lamp_in_its_own_row() {
-        let mut lamps = city(32, |_, _| {});
+        let mut lamps = city(31, |_, _| {});
         let seen = show(&mut lamps, vec3(0., 60., 0.), false);
-        assert_eq!(seen.len(), 1024);
+        assert_eq!(seen.len(), 961);
         assert!(seen.iter().all(|(i, (row, light))| i == row && *light == lamps.sources[*i].rest.color_watts[3]));
-        assert_eq!(lamps.named().0, 1024);
+        assert_eq!(lamps.named().0, 961);
+    }
+    #[test]
+    fn streamed_world_never_starves_cell_lights_between_513_and_1024_shared_sources() {
+        for count in [513, 600, 1024] {
+            let sources = (0..count).map(|i| {
+                let light: world::Light = serde_json::from_value(json!({"color":"#ffb878","lumens":9000,"radius":27})).unwrap();
+                let rest = Radiance::local(&light, tr(i as f32 * 5., 6., 0.));
+                Source { id: format!("s{i}"), mount: Mount { root: format!("s{i}"), direct: true, local: Mat4::IDENTITY }, light, rest, profile: None }
+            }).collect::<Vec<_>>();
+            let rows = Rows::new(&sources, true);
+            assert!(rows.shared(), "count={count} must enable shared row management");
+            assert_eq!(rows.count(sources.len()), MAX_LAMPS / 2);
+            let cell_room = MAX_LAMPS.saturating_sub(rows.count(sources.len()) + FILM);
+            assert_eq!(cell_room, MAX_LAMPS / 2 - FILM, "cell lights must keep 504 slots for count={count}");
+        }
+    }
+    #[test]
+    fn scene_sources_between_1017_and_1024_preserve_film_light_room() {
+        let mut lamps = city(32, |_, _| {});
+        let seen = show(&mut lamps, vec3(320., 60., 320.), true);
+        assert_eq!(seen.len(), MAX_LAMPS - FILM);
+        let add: Vec<Cue> = (0..FILM)
+            .map(|i| Cue::Add {
+                id: format!("film{i}"),
+                position: [i as f32, 4., 0.],
+                linear_rgb: [1., 1., 1.],
+                lumens: 200.,
+                radius: 8.,
+                scattering: 0.,
+                spot: None,
+            })
+            .collect();
+        assert_eq!(lamps.direct(&add).unwrap().len(), MAX_LAMPS);
     }
     #[test]
     fn a_city_shows_the_lamps_that_look_largest() {

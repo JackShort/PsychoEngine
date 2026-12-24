@@ -28,7 +28,7 @@ pub const MAX_FADES: usize = 16;
 /// Clips blended into one base pose, after the smallest shares are dropped.
 pub const MAX_SAMPLES: usize = 128;
 /// Matches the clip name bound of a dynamic presentation.
-const MAX_CLIP_NAME: usize = 160;
+pub const MAX_CLIP_NAME: usize = crate::visual::MAX_CLIP_NAME;
 const ANY: &str = "*";
 
 /// A parameter value as gameplay sets and reads it.

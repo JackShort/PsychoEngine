@@ -29,7 +29,7 @@ pub struct Portal {
 impl Portal {
     pub(super) fn validate(portals: &[Self], zones: &[Zone]) -> Result<()> {
         if portals.len() > MAX_PORTALS {
-            return Err("at most 32 audio portals".into());
+            return Err(format!("at most {MAX_PORTALS} audio portals"));
         }
         let mut ids = BTreeSet::new();
         for p in portals {

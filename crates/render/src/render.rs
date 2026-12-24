@@ -1036,6 +1036,8 @@ pub struct Renderer{
    /// Lazy per-slot targets for secondary RenderTarget cameras (0 bytes until activated).
    /// Boxed: four of them in here would be nearly half of the renderer.
    rtt_slots:[Option<Box<rtt::RttSlot>>;world::MAX_RENDER_TARGETS],
+   /// Previous frame's stable bend row keys for key-matched stir heat (`bends.rs`).
+   bend_keys:crate::bends::Keys,
    /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
    #[cfg(target_arch="wasm32")]live:Option<Box<diagnostics::LiveInspector>>,
@@ -1644,7 +1646,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -1924,7 +1926,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
-      if camera.boxes.len()>4096||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
       // The local shadow atlas changes size only here, before any view of
       // this frame binds it. Later views rebuild their groups by stamp.
       if self.steady.local.resize(&self.device,&self.queue){
@@ -2028,7 +2029,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Sun cascades and probes are drawn once for every view.
       let (anchor,near_size)=crate::lens::anchor(focus,(eye.distance(focus)*0.895).clamp(18.,56.),&lenses);
       let shadows=self.steady.shadow[0].width;
-      let center=vec3(anchor.x,anchor.y.clamp(-128.,256.),anchor.z);
+      let center=anchor;
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y+origin.y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
@@ -2095,22 +2096,23 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let vm_near_opt_0=lenses.first().and_then(|l|l.viewmodel_near_meters).or(camera.viewmodel_near_meters);
       let vm_tangents_0=lenses.first().and_then(|l|l.tangents);
       let (vm_proj_0,vm_px_0,vm_near_0,vm_far_0)=crate::lens::viewmodel_projection(camera.fov,vm_tangents_0,vm_fov_0,vm_near_opt_0,width,height);
-      let mut vm_sights=[View{eye,clip:tr(jitter.x,jitter.y,0.)*vm_proj_0*cam_view,px:vm_px_0,compact:self.compact};crate::lens::MAX_VIEWS];
-      let mut vm_seen=usize::from(vm_enabled_0);
+      let mut vm_sights=Vec::with_capacity(1+self.subs.len());
+      if vm_enabled_0{
+          vm_sights.push(View{eye,clip:tr(jitter.x,jitter.y,0.)*vm_proj_0*cam_view,px:vm_px_0,compact:self.compact});
+      }
       for (n,(lens,sub)) in lenses.iter().skip(1).zip(&self.subs).enumerate(){
-          if crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,stereo)&&vm_seen<vm_sights.len(){
+          if crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,stereo){
               let sub_size=sub.dimensions();
               let optic=lens.optic(sub_size[0]as f32,sub_size[1]as f32);
               let (vp,vpx,_,_)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,sub_size[0]as f32,sub_size[1]as f32);
-              vm_sights[vm_seen]=View{eye:Vec3::from_array(lens.eye),clip:vp*optic.view,px:vpx,compact:self.compact};
-              vm_seen+=1;
+              vm_sights.push(View{eye:Vec3::from_array(lens.eye),clip:vp*optic.view,px:vpx,compact:self.compact});
           }
       }
       let alpha=camera.alpha.clamp(0.,1.);
       let due_rtt=self.plan_rtt(game,&camera,alpha,cut).map_err(err)?;
       let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
-      let (sights,seen)=self.sights(view,&lenses,&rtt_views);
+      let sights=self.sights(view,&lenses,&rtt_views);
       self.admit_needs()?;
       let run=camera.film_run.filter(|_|offline);
       let motion=match run{Some(run)=>Some(self.film_motion(game,run)?),None=>None};
@@ -2123,7 +2125,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       };
       let r=&mut self.steady;
       let prep=super::timestamp();
-      let sight=Sight::new(&sights[..seen]);
+      let sight=Sight::new(&sights);
       let poses=super::timestamp();
       // On the way to a shot its actors may not be there yet.
       if advance{camera.film_actors.retain(|id,_|game.run.state.presentation(id,camera.alpha).is_some())}
@@ -2137,8 +2139,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       // The depth on screen is from the last draw, which can be of any other moment of a film.
       r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects,run.is_none());
-      crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
-      crate::bends::carry(&mut f,&last,reset);
+      let bend_keys=crate::bends::load_tracked(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
+      crate::bends::carry_with_keys(&mut f,&last,reset,&bend_keys,&self.bend_keys);
       if let Some(v)=&mut r.world.visuals{v.set_origin(origin.truncate());v.set_film_motion(motion,r.fx.collides(),self.film.is_some());}
       if advance{
           let state=layered.as_ref().unwrap_or(&game.run.state);
@@ -2168,8 +2170,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
-      let beyond=self.far_models(game,&sights[..seen],alpha,!camera.live);
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights);v.set_bends(&f);}
+      let beyond=self.far_models(game,&sights,alpha,!camera.live);
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
           v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
@@ -2342,16 +2344,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           }
       }
       let r=&mut self.steady;
-      if offline && !camera.film_lights.is_empty()
-        && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
-         return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
-      }
       r.medium.setup(&mut f);
       f.rtt=[0,self.rtt_populated_mask(),0,0];
       let r=&mut self.steady;
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
       *self.frame=f;
+      self.bend_keys=bend_keys;
       self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,sim_reset,offline);
       self.prepare_cells(game,alpha);
       self.admit_ground()?;

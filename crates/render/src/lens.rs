@@ -4,7 +4,7 @@ use crate::lighting::Frame;
 use art::*;
 use serde::Deserialize;
 
-pub(crate) const MAX_VIEWS:usize=4;
+pub(crate) const MAX_VIEWS:usize=16;
 pub(crate) const DEFAULT_NEAR:f32=world::DEFAULT_NEAR_METERS;
 pub(crate) const DEFAULT_FAR:f32=world::DEFAULT_FAR_METERS;
 pub(crate) const DEFAULT_VIEWMODEL_NEAR:f32=world::DEFAULT_VIEWMODEL_NEAR_METERS;
@@ -86,12 +86,12 @@ pub(crate) fn planes(
         return Err("invalid offline filmClip planes");
     }
     let Some([near, far]) = clip.or(film) else { return Ok(None) };
-    // Match cinema's limits, checking in f64 before narrowing the GPU values.
-    if !(near >= 0.01 && far <= 10000. && far >= near * 1.0001 && far <= near * 100000.) {
+    // Check Reverse-Z clip bounds in f64 before narrowing the GPU values.
+    if !(near.is_finite() && far.is_finite() && near >= 0.001 && far <= 1e7 && far >= near * 1.0001) {
         return Err(if offline {
             "invalid offline filmClip planes"
         } else {
-            "clip needs [near, far] in metres with 0.01 <= near, near * 1.0001 <= far <= 10000 and far / near <= 100000"
+            "clip needs finite [near, far] in metres with 0.001 <= near and near * 1.0001 <= far <= 10000000"
         });
     }
     Ok(Some([near as f32, far as f32]))
@@ -219,14 +219,28 @@ impl Lens{
     }
 }
 /// Screen areas for local players: two side by side on a landscape display
-/// and stacked on a portrait one, three or four in a two by two grid with
-/// the fourth corner left dark for three.
+/// and stacked on a portrait one, three or four in a two by two grid, and
+/// up to `MAX_VIEWS` in a balanced grid that tiles the display without gaps.
 pub(crate) fn split(players:usize,[w,h]:[u32;2])->Vec<[f32;4]>{
     match players{
         0|1=>vec![[0.,0.,1.,1.]],
         2 if w>=h=>vec![[0.,0.,0.5,1.],[0.5,0.,0.5,1.]],
         2=>vec![[0.,0.,1.,0.5],[0.,0.5,1.,0.5]],
-        n=>[[0.,0.,0.5,0.5],[0.5,0.,0.5,0.5],[0.,0.5,0.5,0.5],[0.5,0.5,0.5,0.5]][..n.min(MAX_VIEWS)].to_vec(),
+        3|4=>[[0.,0.,0.5,0.5],[0.5,0.,0.5,0.5],[0.,0.5,0.5,0.5],[0.5,0.5,0.5,0.5]][..players].to_vec(),
+        n=>{
+            let count=n.min(MAX_VIEWS);
+            let mut cols=(count as f32).sqrt().ceil()as usize;
+            let mut rows=count.div_ceil(cols);
+            if h>w{std::mem::swap(&mut cols,&mut rows);}
+            (0..count).map(|i|{
+                let (c,r)=(i%cols,i/cols);
+                let x0=c as f32/cols as f32;
+                let x1=(c+1)as f32/cols as f32;
+                let y0=r as f32/rows as f32;
+                let y1=(r+1)as f32/rows as f32;
+                [x0,y0,x1-x0,y1-y0]
+            }).collect()
+        }
     }
 }
 /// Where the lighting every view shares is placed: the sun cascades and the
@@ -259,7 +273,11 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         assert!(planes(live, live, true, false).is_err());
         assert!(planes(None, live, false, false).is_err());
         assert!(planes(live, None, false, true).is_err());
-        for invalid in [[0., 490.], [0.01, 1001.], [10., 10.0001], [5., 10001.], [f64::NAN, 1.]] {
+        for valid in [[0.01, 1001.], [0.001, 1e7], [0.05, 500_000.], [5., 10001.]] {
+            assert_eq!(planes(Some(valid), None, false, false), Ok(Some([valid[0] as f32, valid[1] as f32])));
+            assert_eq!(planes(None, Some(valid), true, false), Ok(Some([valid[0] as f32, valid[1] as f32])));
+        }
+        for invalid in [[0., 490.], [0.0005, 100.], [10., 10.0001], [5., 1e7 + 1.], [f64::NAN, 1.], [0.1, f64::INFINITY]] {
             assert!(planes(Some(invalid), None, false, false).is_err());
             assert!(planes(None, Some(invalid), true, false).is_err());
         }
@@ -314,12 +332,15 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         assert_eq!(split(2,[1280,720]),vec![[0.,0.,0.5,1.],[0.5,0.,0.5,1.]]);
         assert_eq!(split(2,[720,1280]),vec![[0.,0.,1.,0.5],[0.,0.5,1.,0.5]]);
         assert_eq!(split(3,[1280,720]).len(),3);
-        let four=split(9,[1280,720]);
-        assert_eq!(four.len(),4);
-        // Every pixel belongs to exactly one view.
-        let mut covered=vec![0u8;1281*721];
-        for r in &four{let [x,y,w,h]=place(*r,[1281,721]);for j in y..y+h{for i in x..x+w{covered[(j*1281+i)as usize]+=1}}}
-        assert!(covered.iter().all(|&c|c==1));
+        for n in [4usize,9,16]{
+            let grid=split(n,[1280,720]);
+            assert_eq!(grid.len(),n);
+            // Every pixel belongs to exactly one view.
+            let mut covered=vec![0u8;1281*721];
+            for r in &grid{let [x,y,w,h]=place(*r,[1281,721]);for j in y..y+h{for i in x..x+w{covered[(j*1281+i)as usize]+=1}}}
+            assert!(covered.iter().all(|&c|c==1),"exact pixel coverage failed for {n} views");
+        }
+        assert_eq!(split(MAX_VIEWS+5,[1280,720]).len(),MAX_VIEWS);
     }
     #[test]fn rects_tile_the_display_without_gaps(){
         assert_eq!(place([0.,0.,0.5,1.],[1281,720]),[0,0,641,720]);
@@ -369,15 +390,13 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         for lens in [Lens{rect:[0.5,0.,0.6,1.],..Default::default()},Lens{rect:[0.,0.,0.,1.],..Default::default()},
                      Lens{orientation:Some([0.,0.,0.,2.]),..Default::default()},Lens{tangents:Some([0.2,0.1,-1.,1.]),..Default::default()},
                      Lens{fov:f32::NAN,..Default::default()},
-                     Lens{near_meters:Some(0.005),..Default::default()},
-                     Lens{far_meters:Some(10001.),..Default::default()},
-                     Lens{near_meters:Some(10.),far_meters:Some(10.),..Default::default()},
-                     Lens{near_meters:Some(0.01),far_meters:Some(2000.),..Default::default()}]{
+                     Lens{near_meters:Some(0.0),..Default::default()},
+                     Lens{far_meters:Some(f32::NAN),..Default::default()},
+                     Lens{near_meters:Some(10.),far_meters:Some(10.),..Default::default()}]{
             assert!(lens.check().is_err(),"{lens:?}")
         }
         assert!(Lens::default().check().is_ok());
         assert!(Lens{near_meters:Some(0.01),far_meters:Some(1000.),..Default::default()}.check().is_ok());
-        assert!(Lens{near_meters:Some(0.01),far_meters:Some(1000.1),..Default::default()}.check().is_err());
         assert!(Lens{near_meters:Some(0.07),far_meters:Some(2000.),..Default::default()}.check().is_ok());
         assert!(Lens{near_meters:Some(0.5),far_meters:Some(10000.),..Default::default()}.check().is_ok());
         assert!(Lens{viewmodel_fov:Some(60.),viewmodel_near_meters:Some(0.01),viewmodel:Some(true),..Default::default()}.check().is_ok());
@@ -464,5 +483,12 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
             let ulps=z_top.to_bits()-z_base.to_bits();
             assert!(ulps>=50,"expected generous Reverse-Z ULP separation for gap={gap}m at {dist}m (far={far}m), got {ulps} ULPs");
         }
+        // Long Reverse-Z far planes (up to 10,000 km) preserve depth order and analytic inverse.
+        let [near,far]=planes(Some([0.01,1e7]),None,false,false).unwrap().unwrap();
+        let proj=perspective_reverse_z(45f32.to_radians(),16./9.,near,far);
+        let z_at=|d:f32|{let c=proj*vec4(0.,0.,-d,1.);c.z/c.w};
+        let z_near=z_at(100_000. - 1.0);
+        let z_far=z_at(100_000.);
+        assert!(z_near>z_far&&z_far>0.,"Reverse-Z must separate 1 m at 100 km with far=1e7 m");
     }
 }

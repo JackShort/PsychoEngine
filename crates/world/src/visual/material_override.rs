@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 pub const MAX_MATERIAL_OVERRIDES_PER_ACTOR: usize = 256;
 
 /// Maximum byte length of a material slot key or camera texture identifier.
-pub const MAX_MATERIAL_SLOT_LEN: usize = 64;
+pub const MAX_MATERIAL_SLOT_LEN: usize = 256;
 
 /// Authoritative per-slot runtime material overrides stored on `Presentation`.
 ///
@@ -758,7 +758,7 @@ mod tests {
             MaterialOverride { uv_scale: Some([1001.0, 1.0]), ..Default::default() },
             MaterialOverride { render_target: Some("".into()), ..Default::default() },
             MaterialOverride { render_target: Some("bad space".into()), ..Default::default() },
-            MaterialOverride { render_target: Some("a".repeat(65)), ..Default::default() },
+            MaterialOverride { render_target: Some("a".repeat(257)), ..Default::default() },
             MaterialOverride { coat_weight: Some(-0.01), ..Default::default() },
             MaterialOverride { coat_weight: Some(1.01), ..Default::default() },
             MaterialOverride { coat_roughness: Some(f32::NAN), ..Default::default() },
@@ -929,6 +929,7 @@ mod tests {
         assert!(valid_material_slot("Mat.001 Left"));
         assert!(!valid_material_slot(""));
         assert!(!valid_material_slot("bad\nkey"));
-        assert!(!valid_material_slot(&"x".repeat(65)));
+        assert!(valid_material_slot(&"x".repeat(256)));
+        assert!(!valid_material_slot(&"x".repeat(257)));
     }
 }

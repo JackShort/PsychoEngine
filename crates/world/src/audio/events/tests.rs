@@ -113,7 +113,7 @@ fn moves_reach_a_playing_stream_in_order_and_reject_the_rest() {
     for v in [
         json!({"move":"gone","at":[0,0,0]}),
         json!({"move":"wind","at":[0,0,0],"gain":2}),
-        json!({"move":"wind","at":[0,200000,0]}),
+        json!({"move":"wind","at":[0,20000000,0]}),
         json!({"move":"wind","velocity":[0,2000,0]}),
         json!({"cue":"a","velocity":[0,2000,0]}),
         json!({"cue":"a","spatial":{"doppler":9}}),
