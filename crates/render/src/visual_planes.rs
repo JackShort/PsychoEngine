@@ -4,19 +4,42 @@ use super::{Bounds, BoxProxy, Mat4, Vec3};
 
 #[derive(Default)]
 pub(super) struct Rigid(pub Vec<(usize, BoxProxy)>);
-impl Rigid {
-    /// The planes of a box that is thin or long enough to need them. May grow
-    /// the proxy to hold what they pad.
-    pub fn planes(rest: Bounds, world: Mat4, proxy: &mut BoxProxy) -> Option<BoxProxy> {
+
+/// What the planes of a box need to know of the way its model stands. All boxes of a piece share
+/// it, and a frame can have ten thousand of them.
+pub(super) struct Stand {
+    squares: Vec3,
+    /// For each pair of sides: its normal, the height of a unit cube along it, the axis itself and
+    /// the most that may be added to half the height.
+    pairs: Option<[(Vec3, f32, Vec3, f32); 3]>,
+}
+impl Stand {
+    pub fn new(world: Mat4) -> Self {
         let axes = [
             world.x_axis.truncate(),
             world.y_axis.truncate(),
             world.z_axis.truncate(),
         ];
+        let pair = |i: usize| {
+            // Cross the other two basis vectors to include mirrored,
+            // non-uniform and sheared transforms without assuming TRS.
+            let n = axes[(i + 1) % 3].cross(axes[(i + 2) % 3]).try_normalize()?;
+            let height = axes[i].dot(n).abs();
+            (height.is_finite() && height >= 1e-8).then(|| (n, height, axes[i].abs(), 0.05 * height / axes[i].length()))
+        };
+        Self {
+            squares: Vec3::from_array(axes.map(|v| v.length_squared())),
+            pairs: pair(0).zip(pair(1)).zip(pair(2)).map(|((x, y), z)| [x, y, z]),
+        }
+    }
+    /// The planes of a box that is thin or long enough to need them, `center` being where its
+    /// middle is in the world. May grow the proxy to hold what they pad.
+    pub fn planes(&self, rest: Bounds, center: Vec3, proxy: &mut BoxProxy) -> Option<BoxProxy> {
         let size = rest.hi - rest.lo;
-        let lengths = Vec3::from_array(axes.map(|v| v.length_squared())) * size * size;
+        let lengths = self.squares * size * size;
         // Use physical shape rather than projected size. A change in view
         // must never change the number of leaves receiving a plane test.
+        // The root is `f32`'s own, a single instruction also in WebAssembly.
         let long = (lengths.max_element().sqrt() * 100.).round();
         let thin = (lengths.min_element().sqrt() * 100.).round();
         if long < 90. || long < 2. * thin || !long.is_finite() {
@@ -24,28 +47,18 @@ impl Rigid {
         }
         let mut rows = [[0.; 4]; 3];
         let mut envelope = Vec3::ZERO;
-        for i in 0..3 {
-            // Cross the other two basis vectors to include mirrored,
-            // non-uniform and sheared transforms without assuming TRS.
-            let Some(n) = axes[(i + 1) % 3].cross(axes[(i + 2) % 3]).try_normalize() else {
-                return None;
-            };
-            let height = axes[i].dot(n).abs();
-            if !height.is_finite() || height < 1e-8 {
-                return None;
-            }
+        for (i, &(n, height, axis, most)) in self.pairs.as_ref()?.iter().enumerate() {
             // Keep paper-thin panels visible to indirect rays. Bound padding
             // in world space even for a nearly singular sheared transform.
             let base = 0.5 * size[i] * height;
-            let half = base + (0.015 - base).max(0.).min(0.05 * height / axes[i].length());
-            envelope += axes[i].abs() * (half / height);
+            let half = base + (0.015 - base).max(0.).min(most);
+            envelope += axis * (half / height);
             rows[i] = n.extend(half).to_array();
         }
         if !envelope.is_finite() {
             return None;
         }
         // The broad phase must contain the padded slab in every direction.
-        let center = rest.transform(world).center();
         for i in 0..3 {
             proxy.min[i] = proxy.min[i].min(center[i] - envelope[i]);
             proxy.max[i] = proxy.max[i].max(center[i] + envelope[i]);
@@ -79,7 +92,7 @@ mod tests {
                 );
                 world.z_axis += world.y_axis.normalize() * 0.012;
                 let center = rest.transform(world).center();
-                let p = Rigid::planes(rest, world, &mut BoxProxy::default()).unwrap();
+                let p = Stand::new(world).planes(rest, center, &mut BoxProxy::default()).unwrap();
                 for mask in 0..8 {
                     let mut x = rest.lo;
                     for i in 0..3 {
@@ -105,7 +118,7 @@ mod tests {
         };
         let m = Mat4::from_rotation_z(0.61);
         let mut proxy = BoxProxy::default();
-        assert_eq!(Rigid::planes(pane, m, &mut proxy).unwrap().max[3], 0.015);
+        assert_eq!(Stand::new(m).planes(pane, pane.transform(m).center(), &mut proxy).unwrap().max[3], 0.015);
         for x in [-2., 2.] {
             for y in [-0.015, 0.015] {
                 for z in [-1., 1.] {

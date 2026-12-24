@@ -240,7 +240,8 @@ impl Bounds {
         (self.lo + self.hi) * 0.5
     }
     fn radius(self) -> f32 {
-        (self.hi - self.lo).length() * 0.5
+        // The root of `f32` is one instruction also in WebAssembly, and that of `length` is not.
+        (self.hi - self.lo).length_squared().sqrt() * 0.5
     }
     fn transform(self, m: Mat4) -> Self {
         let p = m.transform_point3(self.center());
@@ -2810,9 +2811,10 @@ impl Planner {
                             .then(|| self.pres_sim.piece_box(sim_key, sim_root(&self.pres_sim, sim_key, matrix, &part.pose)))
                             .flatten();
                         let flat = sheet.is_some() && opacity >= 1. && !response.blend;
+                        let stand = rigid.then(|| planes::Stand::new(matrix));
                         // `local` has its own axes. A box that is `loose` around a
                         // sheet too small or too round for them is open inside.
-                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, Mat4)>, loose: Option<f32>| {
+                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
                                 return None;
@@ -2835,7 +2837,7 @@ impl Planner {
                                 proxy = proxy.envelope(root.tag);
                             }
                             let planes = local.filter(|_| (rigid || flat) && coverage>=1.)
-                                .and_then(|(local, axes)| planes::Rigid::planes(local, axes, &mut proxy));
+                                .and_then(|(local, stand)| stand.planes(local, b.center(), &mut proxy));
                             if let Some(fill) = loose.filter(|_| planes.is_none()) {
                                 if fill * coverage < 1. {
                                     proxy.albedo[3] = -fill * coverage;
@@ -2857,7 +2859,7 @@ impl Planner {
                         } else {
                             piece.boxes.iter().filter_map(|&[lo, hi]| {
                                 let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-                                leaf(local.displaced(offset).transform(matrix),1.,Some((local,matrix)),None)
+                                leaf(local.displaced(offset).transform(matrix),1.,stand.as_ref().map(|s|(local,s)),None)
                             }).collect()
                         };
                         let whole = if let Some(sheet) = sheet {
@@ -2866,9 +2868,9 @@ impl Planner {
                             let world = local.transform(axes);
                             let d = (world.hi - world.lo).max(Vec3::splat(0.03));
                             let fill = sheet.area * sheet.turn.z_axis.abs().element_sum() / (d.x * d.y + d.y * d.z + d.z * d.x);
-                            leaf(world, 1., Some((local, axes)), Some(fill.min(1.)))
+                            leaf(world, 1., Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)))
                         } else {
-                            leaf(solid, volume.coverage, Some((volume.rest, matrix)), None)
+                            leaf(solid, volume.coverage, stand.as_ref().map(|s| (volume.rest, s)), None)
                         };
                         if !sheer {
                             leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });
