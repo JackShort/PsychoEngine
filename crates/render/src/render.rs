@@ -2713,8 +2713,8 @@ impl Renderer{
       report
   }
   /// How streamed ground takes the light of lamps, once that is compiled.
-  fn ground_lamps(&self,i:usize)->Option<(&far_field::Pipelines,&BindGroup)>{
-      self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats())).zip(Some(&self.bind.plugin_frame[i]))
+  fn ground_lamps(&self)->Option<&far_field::Pipelines>{
+      self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats()))
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
@@ -3304,7 +3304,7 @@ impl Renderer{
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw(0..3,0..1);
         }
-        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),self.ground_lamps(i));
+        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),&self.bind.plugin_frame[i],self.ground_lamps());
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
