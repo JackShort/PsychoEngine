@@ -6,10 +6,13 @@
 use super::{Model, Plan, Triangle, closed};
 use crate::scene::{Geometry, INSTANCE, MOVEMENT};
 use crate::visual::{Catalog, Finish, Piece, Stream};
-use crate::Vec3;
+use crate::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use world::{Entity, Project, Visual};
+use std::collections::{BTreeMap, BTreeSet};
+use world::{Project, Visual, visual::placement};
+
+#[cfg(feature = "cook")]
+mod coarse;
 
 /// Rows the standard profile may spend on legacy scenery.
 pub const SCENERY_ROWS: usize = 262_144;
@@ -20,6 +23,8 @@ pub const MODEL_TRIANGLES: usize = Plan::MAX_TRIANGLES;
 /// fallback when a model exceeds [`MODEL_TRIANGLES`]. Fits 16-bit `Plan`
 /// indices cleanly so dense buildings still cast bounce light and reflections.
 pub const COARSE_FALLBACK_TRIANGLES: usize = 65_536;
+/// Rows the standard profile may spend on model parts.
+pub const MODEL_ROWS: usize = 1_572_864;
 /// Rows an instance adds to the instance tree: a node above it, its leaf
 /// and two rows for its inverse world matrix and material.
 pub const INSTANCE_ROWS: usize = 4;
@@ -139,6 +144,9 @@ pub fn decimate_for_trace(triangles: &[Triangle], target: usize) -> (Vec<Triangl
 /// Tree shapes shipped in a package manifest.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cooked {
+    /// Models that rays see coarser than they are drawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coarse: Vec<Coarse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<CookedModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,9 +161,41 @@ pub struct CookedModel {
     pub pieces: Vec<bool>,
     pub plan: Plan,
 }
+/// Where a model's triangles for rays lie in `Stream::traced` of the base
+/// page. The cooker makes them when the models of a project do not fit
+/// `MODEL_ROWS` as drawn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Coarse {
+    pub slot: u32,
+    /// The simplifier's largest distance from the drawn surface, in metres
+    /// of the model.
+    pub error: f32,
+    /// First index, number of indices and whether the drawn piece is closed.
+    /// A piece without indices is traced as it is drawn.
+    pub pieces: Vec<[u32; 3]>,
+}
+impl Coarse {
+    fn piece<'a>(&self, piece: usize, stream: &'a Stream) -> Option<(&'a [u32], bool)> {
+        let &[first, count, solid] = self.pieces.get(piece)?;
+        let run = stream.traced.get(first as usize..(first as usize).checked_add(count as usize)?)?;
+        (count > 0 && count % 3 == 0).then_some((run, solid != 0))
+    }
+}
+/// The indices that rays see of one piece, and whether the piece is closed
+/// if the cooker found out.
+pub fn piece_indices<'a>(model: &crate::visual::Model, piece: usize, stream: &'a Stream, coarse: Option<&Coarse>) -> Option<(&'a [u32], Option<bool>)> {
+    if let Some((run, solid)) = coarse.and_then(|c| c.piece(piece, stream)) {
+        return Some((run, Some(solid)));
+    }
+    let p = &model.pieces[piece];
+    stream.indices.get(p.first as usize..(p.first + p.count) as usize).map(|run| (run, None))
+}
 impl Cooked {
     pub fn is_empty(&self) -> bool {
-        self.models.is_empty() && self.scenery.is_none()
+        self.models.is_empty() && self.scenery.is_none() && self.coarse.is_empty()
+    }
+    pub fn coarse(&self, slot: usize) -> Option<&Coarse> {
+        self.coarse.iter().find(|c| c.slot as usize == slot)
     }
     pub fn model(&self, slot: usize, imported: bool, pieces: &[bool]) -> Option<&Plan> {
         self.models.iter().find(|m| m.slot as usize == slot && m.imported == imported && m.pieces == pieces).map(|m| &m.plan)
@@ -184,20 +224,21 @@ fn normal(n: [i8; 4]) -> Vec3 {
     Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32)
 }
 
+fn corners(indices: &[u32], stream: &Stream) -> Vec<[Vec3; 3]> {
+    indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| Vec3::from_array(stream.vertices[i as usize].pos))).collect()
+}
 /// Triangles of the chosen pieces of a model from the stream that holds its
 /// coarse geometry, in model space. An imported piece carries its own
 /// material. A shape's albedo is its vertex colour: the placement tints it.
-pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[bool], imported: bool) -> Vec<Triangle> {
+/// `coarse` replaces the drawn triangles of the pieces that it covers.
+pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[bool], imported: bool, coarse: Option<&Coarse>) -> Vec<Triangle> {
     let mut triangles = vec![];
-    for (piece, _) in model.pieces.iter().zip(pieces).filter(|(_, on)| **on) {
-        let Some(indices) = stream.indices.get(piece.first as usize..(piece.first + piece.count) as usize) else {
+    for (k, (piece, _)) in model.pieces.iter().zip(pieces).enumerate().filter(|(_, (_, on))| **on) {
+        let Some((indices, solid)) = piece_indices(model, k, stream, coarse) else {
             continue;
         };
-        let points: Vec<[Vec3; 3]> = indices
-            .chunks_exact(3)
-            .map(|t| [t[0], t[1], t[2]].map(|i| Vec3::from_array(stream.vertices[i as usize].pos)))
-            .collect();
-        let open = !closed(&points);
+        let points = corners(indices, stream);
+        let open = !solid.unwrap_or_else(|| closed(&points));
         let m = &piece.material;
         let (material, glow) = if imported {
             let base = Vec3::from_slice(&m.color[..3]) * Vec3::from_array(m.average) * (1. - m.metallic * 0.25);
@@ -281,49 +322,43 @@ pub fn scenery(g: &Geometry, budget: usize) -> Scenery {
     out
 }
 
-/// Whether a simulation may move an entity: it or an ancestor has a driver
-/// or a body. The player draws such placements from their controller.
-fn controlled(p: &Project, entity: &Entity) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut current = Some(entity);
-    while let Some(e) = current {
-        if !visited.insert(e.id.as_str()) {
-            return true;
-        }
-        if e.components.driver.is_some() || e.components.body.is_some() {
-            return true;
-        }
-        current = e.parent.as_deref().and_then(|id| p.by_id(id));
-    }
-    false
-}
-
-/// Shapes for every model a fixed placement may trace and for scenery.
-/// `base` is the package's base page as it will be encoded. Placements are
+/// Shapes for every model a placement may trace and for scenery. `base` is
+/// the package's base page as it will be encoded. It gains the coarser
+/// triangles of large models when the drawn ones do not fit. Placements are
 /// visited in the order the cooker gave them slots.
-pub fn cook(project: &Project, catalog: &Catalog, base: &Geometry) -> Cooked {
-    fn visit(v: &Visual, slots: &mut std::slice::Iter<'_, u32>, fixed: bool, alpha: f32, root: bool, out: &mut BTreeSet<(u32, bool)>) {
+pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked {
+    fn visit(v: &Visual, catalog: &Catalog, slots: &mut std::slice::Iter<'_, u32>, parent: Mat4, shown: bool, alpha: f32, root: bool, out: &mut Uses) {
+        let local = placement::local(parent, v);
         let alpha = if root || v.visible { alpha * v.opacity } else { 0. };
-        let fixed = fixed && v.gi && alpha >= 1.;
+        let shown = shown && v.gi && !v.shadow_only && alpha >= 1.;
         if v.kind != "group" {
             let Some(&slot) = slots.next() else { return };
-            if fixed {
-                out.insert((slot, v.kind == "model"));
+            if shown {
+                let world = placement::fit(local, v.size, catalog.models.get(slot as usize).and_then(|m| m.correction.as_ref()));
+                let axes = [world.x_axis, world.y_axis, world.z_axis].map(|a| a.length());
+                let entry = out.entry((slot, v.kind == "model")).or_default();
+                entry.placements += 1;
+                entry.scale = axes.into_iter().fold(entry.scale, f32::max);
+                entry.looks.insert((v.material.as_deref().unwrap_or_default().into(), v.repeat.to_bits()));
             }
         }
         for child in &v.parts {
-            visit(child, slots, fixed, alpha, false, out);
+            visit(child, catalog, slots, local, shown, alpha, false, out);
         }
     }
-    let mut cooked = Cooked::default();
-    let mut uses = BTreeSet::new();
+    let mut uses = Uses::new();
     let mut slots = catalog.slots.iter();
     for e in &project.scene.entities {
         if let Some(v) = &e.components.visual {
-            visit(v, &mut slots, v.visible && !controlled(project, e), 1., true, &mut uses);
+            // A simulation may show what starts hidden, so the player traces
+            // whatever has a controller of its own.
+            let direct = e.components.driver.is_some() || e.components.body.is_some();
+            visit(v, catalog, &mut slots, crate::scene::entity_matrix(project, e), v.visible || direct, 1., true, &mut uses);
         }
     }
-    for (slot, imported) in uses {
+    let mut cooked = Cooked::default();
+    let mut found = vec![];
+    for (&(slot, imported), used) in &uses {
         let Some(model) = catalog.models.get(slot as usize) else { continue };
         if !model.rig.is_empty() {
             continue;
@@ -333,10 +368,16 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &Geometry) -> Cooked {
             .iter()
             .map(|p| rigid_piece(p) && (!imported || (opaque(&p.material, p.material.shading.unwrap_or_default()) && p.material.color[3] >= 1.)))
             .collect();
-        if !pieces.contains(&true) {
-            continue;
+        if pieces.contains(&true) {
+            found.push(Found { slot, imported, pieces, placements: used.placements, looks: used.looks.len(), scale: used.scale });
         }
-        let mut triangles = model_triangles(model, &base.visuals, &pieces, imported);
+    }
+    #[cfg(feature = "cook")]
+    {
+        cooked.coarse = coarse::fit(catalog, &mut base.visuals, &found, MODEL_ROWS);
+    }
+    for Found { slot, imported, pieces, .. } in found {
+        let mut triangles = model_triangles(&catalog.models[slot as usize], &base.visuals, &pieces, imported, cooked.coarse(slot as usize));
         if triangles.len() > MODEL_TRIANGLES {
             triangles = decimate_for_trace(&triangles, COARSE_FALLBACK_TRIANGLES).0;
         }
@@ -346,6 +387,25 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &Geometry) -> Cooked {
     }
     cooked.scenery = Model::plan(&scenery(base, SCENERY_ROWS).triangles);
     cooked
+}
+/// The placements of a model as an import or a shape.
+type Uses = BTreeMap<(u32, bool), Use>;
+#[derive(Default)]
+struct Use {
+    placements: usize,
+    /// The largest scale of a placement.
+    scale: f32,
+    /// Surfaces laid over it. Each may get a tree of its own.
+    looks: BTreeSet<(String, u32)>,
+}
+#[cfg_attr(not(feature = "cook"), allow(dead_code))]
+struct Found {
+    slot: u32,
+    imported: bool,
+    pieces: Vec<bool>,
+    placements: usize,
+    looks: usize,
+    scale: f32,
 }
 
 #[cfg(test)]
@@ -401,28 +461,5 @@ mod tests {
         assert!(a_idx.windows(2).all(|w| w[0] < w[1]), "source indices must stay sorted");
         let plan = Model::plan(&a_tris).expect("decimated mesh must cook a valid BVH Plan");
         assert!(Model::with_plan(&a_tris, &plan).is_some());
-    }
-
-    #[test]
-    fn controlled_walk_handles_deep_hierarchies_and_cycles_without_depth_cap() {
-        let mut project = world::fixtures::example();
-        project.scene.entities.clear();
-        // Chain of 50 static entities (depth > 32), none with driver/body.
-        for i in 0..50usize {
-            project.scene.entities.push(Entity {
-                id: format!("node_{i}"),
-                name: format!("node_{i}"),
-                parent: (i > 0).then(|| format!("node_{}", i - 1)),
-                tags: vec![],
-                components: Default::default(),
-            });
-        }
-        assert!(
-            !controlled(&project, &project.scene.entities[49]),
-            "static hierarchy deeper than 32 levels must not be falsely treated as controlled"
-        );
-        // Attach a cycle and verify termination without infinite loop.
-        project.scene.entities[0].parent = Some("node_49".into());
-        assert!(controlled(&project, &project.scene.entities[49]));
     }
 }

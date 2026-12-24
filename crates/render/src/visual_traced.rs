@@ -8,8 +8,8 @@
 use super::*;
 use crate::traced::{Library, TriangleSurface};
 use art::trace::{
-    Bounds, COARSE_FALLBACK_TRIANGLES, Cooked, MODEL_TRIANGLES, Triangle, decimate_for_trace,
-    model_triangles, opaque, rigid_piece,
+    Bounds, COARSE_FALLBACK_TRIANGLES, Coarse, Cooked, MODEL_TRIANGLES, Triangle, decimate_for_trace,
+    model_triangles, opaque, piece_indices, rigid_piece,
 };
 use std::collections::BTreeMap;
 
@@ -36,6 +36,7 @@ fn linear_vertex_rgb(c: [u8; 4]) -> Vec3 {
 /// When `override_layer` is set, updates `triangles` in place to carry the
 /// override layer's fallback average/metallic so `SurfaceAlbedoCache` enriches
 /// both imported models and textured primitives without double-multiplying.
+#[allow(clippy::too_many_arguments)]
 fn model_surfaces(
     model: &art::visual::Model,
     stream: &Stream,
@@ -43,12 +44,13 @@ fn model_surfaces(
     imported: bool,
     override_layer: Option<u32>,
     finish: &Finish,
+    coarse: Option<&Coarse>,
     triangles: &mut [Triangle],
 ) -> Vec<TriangleSurface> {
     let mut surfaces = Vec::with_capacity(triangles.len());
     let mut tri_idx = 0usize;
-    for (piece, _) in model.pieces.iter().zip(pieces).filter(|(_, on)| **on) {
-        let Some(indices) = stream.indices.get(piece.first as usize..(piece.first + piece.count) as usize) else {
+    for (k, (piece, _)) in model.pieces.iter().zip(pieces).enumerate().filter(|(_, (_, on))| **on) {
+        let Some((indices, _)) = piece_indices(model, k, stream, coarse) else {
             continue;
         };
         let m = &piece.material;
@@ -224,7 +226,8 @@ impl Planner {
             let model = &catalog.models[part.slot];
             let key = (part.slot, part.imported, part.override_layer, cand.repeat_key, cand.pieces.clone());
             let tree = *trees.entry(key).or_insert_with(|| {
-                let mut triangles = model_triangles(model, stream, &cand.pieces, part.imported);
+                let less = cooked.coarse(part.slot);
+                let mut triangles = model_triangles(model, stream, &cand.pieces, part.imported, less);
                 let mut surfaces = model_surfaces(
                     model,
                     stream,
@@ -232,6 +235,7 @@ impl Planner {
                     part.imported,
                     part.override_layer,
                     &part.finish,
+                    less,
                     &mut triangles,
                 );
                 if triangles.len() > MODEL_TRIANGLES {

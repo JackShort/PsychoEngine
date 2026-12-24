@@ -88,21 +88,41 @@ A skinned piece has one box for each of its main bones, around the triangles tha
 
 | | Compact | Standard | Film |
 | --- | --- | --- | --- |
-| Traced rows | none | up to 196,608 for model parts and 65,536 for scenery | as standard |
-| Triangles in one model | | 65,536 | 65,536 |
+| Traced rows | none | up to 1,572,864 for model parts and 262,144 for scenery | as standard |
+| Triangles in one model | | 524,288 | 524,288 |
 | Steps of one probe ray | | 4,096 | 8,192 |
 | Reflection reach | | 48 m | 96 m |
 | Reflection roughness | | full to 0.2, none from 0.42 | full to 0.22, none from 0.45 |
 | Steps of one reflection ray | | 1,024 | 4,096 |
 | Steps of one lamp shadow ray | | 128 | 512 |
 
-A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 8,192 box rows and the level's traced rows, at most 12.4 MiB.
+A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 8,192 box rows and the level's traced rows, at most 84.4 MiB. It is only as large as the level needs.
+
+### Large models are coarser for rays
+
+A model without [clusters](clustered-geometry.md) is resident as it is drawn, so a ground of 370,000 triangles would put as many into the traced scene, and a few of them leave no room for anything else. When the models of a project don't fit, or one has more triangles than a tree takes, the cooker (`crates/art/src/trace/cook/coarse.rs`) adds simplified triangles that only rays see:
+
+- All models that rays can meet count, also those that start hidden and have a driver or a body of their own, since a level can show them later.
+- They share one bound on how far the surface may move, the smallest of thirteen steps from 2 mm to 128 mm with which everything fits. No model moves by more than 0.4 percent of its size. The room left over goes to finer versions, smallest models first, and most small models end up as they are drawn.
+- Open borders stay, so pieces that meet still meet. A piece that is closed as drawn counts as closed.
+- A model that still has more than 524,288 triangles is thinned to 65,536 on a grid, also at load when its package was cooked before this.
+- The triangles use the vertices of the drawn model and lie at the end of the base page (`Stream::traced`). They are not uploaded for drawing.
+
+In a forest game the 61 models that rays can meet have 2.05 million triangles, 1.48 million of them in four grounds, one for each starting place. As drawn, the ground and the trees of one place filled the scene. The other places had no traced ground, so the shaded forest floor there was black. Now 29 models are coarser, the grounds by up to 32 mm, and everything fits in 73 MB of rows:
+
+- In six views of the forest and its cabins, the picture is 46 to 62 dB (PSNR) from one that traces every model as it is drawn.
+- Where no ground was traced before, the probe update takes 2.7 instead of 1.7 ms, on a busy M3 Max. In the place whose ground was traced, it takes 2.5 instead of 2.3 ms.
+- Cooking takes 2 seconds longer, and the package grows by 14 MB, to 738 MB.
+
+A ray that leaves a drawn surface starts 3 cm above it. With a bound of 32 mm, 0.2 to 0.4 percent of the drawn ground lies more than 3 cm under the traced one, so next to no ray meets the surface it left. At 64 mm it would be 6 percent.
+
+A project that fits, as most do, keeps the drawn triangles, and its package doesn't change. The [reference](#path-traced-reference) traces the same rows, so it sees the coarser models too.
 
 ### Cooked tree shapes
 
 When it compiles a package, the cooker (`crates/art/src/trace/cook.rs`) gathers the same triangles the player will trace, from the base page's coarse geometry, and plans one tree for each model and set of traced pieces, and one for the scenery. A plan records only the order of the triangles and the shape of the tree, in base64 in the scene manifest's `traced` member: 19.8 KB of text for the courtyard's 9 models and 5,100 triangles, 50.4 KB for the showcase's 25 models and 13,124 triangles. At load the player checks that a plan names each of its triangles once, then computes every node's bounds from the triangles. A plan that does not suit the triangles can only make the walk slower, never give a wrong hit. Where the package has no plan, or the plan does not fit, the player builds the tree as before, so packages cooked before plans existed still load. The instance tree is small and is still built at load.
 
-Fitting is about ten times faster than building: 2 ms against 24 ms natively for a 60,000-triangle model. In the browser the courtyard's trees now take 0.7 to 0.9 ms at load instead of 4.7 ms, and the showcase's 1.0 to 1.2 ms instead of 7.4 ms. The cooker plans every still placement's model without reading a shape's finish, so a glass shape gets a plan the player never uses: the showcase package holds 25 plans, and the player fits 22 trees, as many as it traces, leaving the plans of its three glass shapes unused.
+Fitting is about ten times faster than building: 2 ms against 24 ms natively for a 60,000-triangle model. In the browser the courtyard's trees now take 0.7 to 0.9 ms at load instead of 4.7 ms, and the showcase's 1.0 to 1.2 ms instead of 7.4 ms. The cooker plans the model of every placement that rays can meet, moving ones too, without reading a shape's finish, so a glass shape gets a plan the player never uses: the showcase package holds 25 plans, and the player fits 22 trees, as many as it traces, leaving the plans of its three glass shapes unused.
 
 ### Streaming and moving placements
 

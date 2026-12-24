@@ -44,6 +44,8 @@ pub const fn max_parts(native: bool) -> usize {
 }
 const MAGIC: u32 = u32::from_le_bytes(*b"VIZ3");
 const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ4");
+/// Opens the part of a stream that holds triangles for rays.
+const TRACED_MAGIC: u32 = u32::from_le_bytes(*b"RAY1");
 /// Streams written before vertices carried a tangent: 40-byte vertices,
 /// read with no tangent.
 const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
@@ -96,6 +98,10 @@ pub struct Stream {
     pub indices: Vec<u32>,
     pub keys: Vec<Key>,
     pub deltas: Vec<MorphDelta>,
+    /// Coarser triangles of large models for rays only, over the same
+    /// vertices. `trace::Coarse` says which model each run belongs to. They
+    /// are never drawn.
+    pub traced: Vec<u32>,
 }
 // A serialized visual page can be larger than any one project's preset.
 // The cooker and player enforce project budgets. The wire format needs
@@ -121,6 +127,7 @@ impl Stream {
             } else {
                 4 + self.deltas.len() * std::mem::size_of::<MorphDelta>()
             }
+            + if self.traced.is_empty() { 0 } else { 8 + self.traced.len() * 4 }
     }
     pub fn write(&self, out: &mut Vec<u8>) {
         if self.vertices.is_empty() {
@@ -143,6 +150,10 @@ impl Stream {
         if !self.deltas.is_empty() {
             out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
+        }
+        if !self.traced.is_empty() {
+            out.extend_from_slice(bytemuck::cast_slice(&[TRACED_MAGIC, self.traced.len() as u32]));
+            out.extend_from_slice(bytemuck::cast_slice(&self.traced));
         }
     }
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -202,6 +213,15 @@ impl Stream {
             } else {
                 vec![]
             },
+            traced: if bytes.is_empty() {
+                vec![]
+            } else {
+                let h = read::<u32>(&mut bytes, 2)?;
+                if h[0] != TRACED_MAGIC || h[1] == 0 {
+                    return Err("trailing visual bytes".into());
+                }
+                read(&mut bytes, h[1] as usize)?
+            },
         };
         if !bytes.is_empty() {
             return Err("trailing visual bytes".into());
@@ -217,9 +237,11 @@ impl Stream {
             || self.keys.len() > max_keys(native)
             || self.deltas.len() > max_morph_deltas(native)
             || self.indices.len() % 3 != 0
+            || self.traced.len() % 3 != 0
             || self
                 .indices
                 .iter()
+                .chain(&self.traced)
                 .any(|&i| i as usize >= self.vertices.len())
         {
             return Err(format!(

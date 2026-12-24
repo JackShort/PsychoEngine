@@ -833,8 +833,8 @@ fn static_opaque_parts_are_traced_and_flag_their_proxies() {
     assert_eq!(plan.trace(&m.visuals, &none, &g, 0).instances.len(), 0);
     // The cooker ships the shape of the fixed part's tree, and the planner
     // fits it once and shares it across static, static-body, and driven instances.
-    let base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
-    let cooked = art::trace::cook(&p, &m.visuals, &base);
+    let mut base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
+    let cooked = art::trace::cook(&p, &m.visuals, &mut base);
     assert_eq!(cooked.models.iter().map(|c| (c.slot, c.imported, c.pieces.clone())).collect::<Vec<_>>(), [(0, true, vec![true])]);
     let g = base.visuals;
     let fitted = plan.trace(&m.visuals, &cooked, &g, crate::traced::VISUAL_ROWS);
