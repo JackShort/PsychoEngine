@@ -177,7 +177,7 @@ An exported folder becomes one file for players in up to three steps:
 - **The zip is checked after writing.** The engine reads every file back from it and compares the SHA-256 with what it read from the folder. Only then does the new zip take its name. Until that moment a zip that is already there stays as it was, also when something fails.
 - **Large games.** Files and zips over 4 GB work, with the zip format's fields for them. Python, .NET and the `tar` of Windows unpacked a game with files of 4.5 and 5.3 GB. FAT32 drives hold no file over 4 GB. Names beyond ASCII are stored as UTF-8.
 
-It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it.
+It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it. `warnings` says once more when the folder holds a shader compiler that is [not cleared for giving to others](#direct3d-12-and-its-shader-compiler).
 
 **Signing.** The engine holds no certificate, and nothing it exports carries your name. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
 
