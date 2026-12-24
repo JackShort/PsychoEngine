@@ -787,21 +787,21 @@ where
     }
 }
 
-/// Run `f(stage, item)` for every item of every stage. `stages` tells how many
-/// items each has. A stage begins once the one before it is finished, but the
-/// threads are woken only once for all.
+/// Run `f(stage, item)` for every item of every stage on up to `threads` threads.
+/// `stages` tells how many items each has. A stage begins once the one before it
+/// is finished, but the threads are woken only once for all.
 ///
 /// Each thread begins with the same share of the items in every stage, and in the
 /// next call too, so what it works on stays in the cache of its core. Only then
 /// it helps the others.
-pub(crate) fn par_stages<F>(stages: &[usize], f: F)
+pub(crate) fn par_stages<F>(stages: &[usize], threads: usize, f: F)
 where
     F: Fn(usize, usize) + Sync,
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let most = stages.iter().copied().max().unwrap_or(0);
-        let workers = worker_count(most / ITEMS_PER_THREAD, 2);
+        let workers = worker_count(most, 2).min(threads);
         if workers > 1 {
             // Whether an item is taken, and how many of each stage are not done.
             let taken: Vec<AtomicBool> = (0..stages.iter().sum()).map(|_| AtomicBool::new(false)).collect();
@@ -840,36 +840,32 @@ where
             return;
         }
     }
+    let _ = threads;
     for (stage, &count) in stages.iter().enumerate() {
         (0..count).for_each(|item| f(stage, item));
     }
 }
-
-/// Every thread should get at least so many items of the longest stage, or waiting
-/// for it costs more than it does.
-#[cfg(not(target_arch = "wasm32"))]
-const ITEMS_PER_THREAD: usize = if cfg!(debug_assertions) { 1 } else { 3 };
 
 /// How often a thread looks whether a stage is finished before it lets another
 /// thread have its core.
 #[cfg(not(target_arch = "wasm32"))]
 const STAGE_SPINS: u32 = 4096;
 
-/// Mutate every element of `slice`, each thread the same ones in every call if it
-/// can. See [`par_stages`].
-pub(crate) fn par_for_each_mut_at_home<T, F>(slice: &mut [T], parallel: bool, f: F)
+/// Mutate every element of `slice` on up to `threads` threads, each the same ones in
+/// every call if it can. See [`par_stages`].
+pub(crate) fn par_for_each_mut_at_home<T, F>(slice: &mut [T], threads: usize, f: F)
 where
     T: Send,
     F: Fn(&mut T) + Sync,
 {
-    if !parallel {
+    if threads <= 1 {
         slice.iter_mut().for_each(f);
         return;
     }
     let len = slice.len();
     let base = SyncMutPtr::new(slice);
     // SAFETY: Every item is in bounds and runs once.
-    par_stages(&[len], |_, item| f(unsafe { &mut *base.add(item) }));
+    par_stages(&[len], threads, |_, item| f(unsafe { &mut *base.add(item) }));
 }
 
 /// Append `f(index, item)` of every item to `out` in exact input index order.
@@ -1108,7 +1104,7 @@ mod tests {
                 let ran: Vec<Vec<AtomicUsize>> =
                     stages.iter().map(|&count| (0..count).map(|_| AtomicUsize::new(0)).collect()).collect();
                 with_threads(threads, || {
-                    par_stages(&stages, |stage, item| {
+                    par_stages(&stages, threads, |stage, item| {
                         let all = |stage: &Vec<AtomicUsize>, n| stage.iter().all(|x| x.load(Ordering::SeqCst) == n);
                         assert!(ran[..stage].iter().all(|before| all(before, 1)), "{threads} threads: stage {stage}");
                         assert!(ran[stage + 1..].iter().all(|after| all(after, 0)), "{threads} threads: stage {stage}");
@@ -1125,13 +1121,13 @@ mod tests {
         for round in 0..20 {
             let caught = std::panic::catch_unwind(|| {
                 with_threads(4, || {
-                    par_stages(&[16, 16], |stage, item| assert!(stage == 1 || item != round % 16, "planned"));
+                    par_stages(&[16, 16], 4, |stage, item| assert!(stage == 1 || item != round % 16, "planned"));
                 });
             });
             assert!(caught.is_err());
         }
         let ran = AtomicUsize::new(0);
-        with_threads(4, || par_stages(&[16], |_, _| _ = ran.fetch_add(1, Ordering::SeqCst)));
+        with_threads(4, || par_stages(&[16], 4, |_, _| _ = ran.fetch_add(1, Ordering::SeqCst)));
         assert_eq!(ran.into_inner(), 16);
     }
 

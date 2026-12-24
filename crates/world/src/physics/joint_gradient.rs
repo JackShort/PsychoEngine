@@ -259,14 +259,14 @@ impl Gradient {
 
     /// Note where a pass starts. Each of `parts` gives the rows of some joints
     /// with their bodies. The parts and their joints are always the same ones in
-    /// the same order. If `parallel`, threads share the parts.
+    /// the same order. Up to `threads` threads share the parts.
     pub fn before<'a, J>(
         &mut self,
         parts: impl Iterator<Item = J>,
         bodies: &[SolverBody],
         inv_h: f64,
         bias: bool,
-        parallel: bool,
+        threads: usize,
     ) where
         J: Iterator<Item = (LocalPair, &'a [JointRow])> + Clone + Send,
     {
@@ -284,7 +284,7 @@ impl Gradient {
             self.chunks.resize_with(self.used, Chunk::default);
         }
         let mut work: Vec<_> = self.chunks.iter_mut().zip(parts).collect();
-        par_for_each_mut_at_home(&mut work, parallel, |(chunk, joints)| {
+        par_for_each_mut_at_home(&mut work, threads, |(chunk, joints)| {
             if !ready {
                 chunk.list(joints.clone(), bodies);
             }
@@ -293,19 +293,19 @@ impl Gradient {
     }
 
     /// Replace the pass that ran since [`Self::before`] by a better step. `parts`
-    /// hold the rows as they were there. If `parallel`, threads share the work.
+    /// hold the rows as they were there. Up to `threads` threads share the work.
     /// Returns the largest change of the pass, as [`solve_rows_dir`] does.
     pub fn after<'a>(
         &mut self,
         parts: impl Iterator<Item = &'a mut [JointRow]>,
         bodies: &mut [SolverBody],
-        parallel: bool,
+        threads: usize,
     ) -> f64 {
         let mut work: Vec<_> = self.chunks[..self.used].iter_mut().zip(parts).collect();
         // Joints that lie together go to the same thread, whatever their colour.
         work.sort_by_key(|(chunk, _)| chunk.place());
         let (all, speeds, last) = (&*bodies, &self.speeds, self.last);
-        par_for_each_mut_at_home(&mut work, parallel, |(chunk, rows)| {
+        par_for_each_mut_at_home(&mut work, threads, |(chunk, rows)| {
             chunk.guess(rows, all, speeds, last > 0.);
         });
         // What a step leaves to do is a parabola over its length. The step before
@@ -333,7 +333,7 @@ impl Gradient {
         let useful = useful(slope, best);
         let go = useful.then_some([mix, length]);
         let mut change = 0f64;
-        if parallel {
+        if threads > 1 {
             let rows = work.into_iter().filter(|_| useful).map(|(chunk, rows)| (chunk.place(), Work::Rows(chunk, rows)));
             let lists = bodies.chunks_mut(BODIES).zip(self.speeds.chunks_mut(BODIES)).zip(self.step.chunks_mut(BODIES));
             let bodies = lists.enumerate().map(|(k, ((bodies, speeds), step))| {
@@ -341,7 +341,7 @@ impl Gradient {
             });
             let mut work: Vec<_> = rows.chain(bodies).collect();
             work.sort_by_key(|(place, _)| *place);
-            par_for_each_mut_at_home(&mut work, true, |(_, work)| match work {
+            par_for_each_mut_at_home(&mut work, threads, |(_, work)| match work {
                 Work::Rows(chunk, rows) => chunk.go(rows, mix, length),
                 Work::Bodies(bodies, speeds, step, change) => *change = go_bodies(bodies, speeds, step, go),
             });

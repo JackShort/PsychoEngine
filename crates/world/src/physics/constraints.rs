@@ -59,6 +59,11 @@ const JOINT_COLOR_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } e
 const JOINT_COLOR_MIN_CHUNK: usize = if cfg!(debug_assertions) { 4 } else { 16 };
 /// Threads share a colour in pieces of so many joints.
 const JOINTS_PER_SHARE: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+/// From this many coloured joints on, threads share the passes over them. With
+/// fewer, waiting for each other costs more than it spares.
+const SHARED_COLORED_JOINTS: usize = if cfg!(debug_assertions) { 32 } else { 1000 };
+/// More threads than this gain nothing there.
+const MOST_JOINT_THREADS: usize = 8;
 /// So many joints of one colour make a part of the gradient step.
 const JOINTS_PER_PART: usize = if cfg!(debug_assertions) { 8 } else { 128 };
 
@@ -1623,10 +1628,10 @@ fn sweep_joints<const MEASURE: bool>(
     bodies: &mut [SolverBody],
     inv_h: f64,
     use_bias: bool,
-    parallel: bool,
+    threads: usize,
 ) -> f64 {
     #[cfg(debug_assertions)]
-    if parallel {
+    if threads > 1 {
         batches.iter().for_each(|batch| debug_assert_joint_color_disjoint(batch, bodies));
     }
     let colors = batches.len();
@@ -1650,7 +1655,7 @@ fn sweep_joints<const MEASURE: bool>(
             }
         }
     };
-    if !parallel {
+    if threads <= 1 {
         let mut change = 0f64;
         for &(color, forward) in order {
             let groups = lists[color].1.iter();
@@ -1667,7 +1672,7 @@ fn sweep_joints<const MEASURE: bool>(
     let stages: Vec<_> = order.iter().map(|&(color, _)| lists[color].1.len().div_ceil(share(color))).collect();
     // Squares are never negative, so their bits order as they do.
     let change = AtomicU64::new(0);
-    par_stages(&stages, |stage, item| {
+    par_stages(&stages, threads, |stage, item| {
         let (color, forward) = order[stage];
         let groups = lists[color].1.chunks(share(color)).nth(item).unwrap_or(&[]).iter();
         let solve = |group| solve(color, group);
@@ -2153,6 +2158,8 @@ fn solve_large_island(
     let use_colored_joints = assembled.is_none();
     let assemblies = &mut rows.assemblies[..assembled.unwrap_or(0)];
     let free = touch_count == 0;
+    let shared = link_ids.len() >= SHARED_COLORED_JOINTS;
+    let joint_threads = if shared { max_threads.min(MOST_JOINT_THREADS) } else { 1 };
     let share_joints = use_parallel && link_ids.len() >= SHARED_JOINTS;
     if !use_colored_joints {
         rows.joint_states.clear();
@@ -2288,7 +2295,7 @@ fn solve_large_island(
 
         // 2. Build substep joint rows (if any) & warm-start joints and contacts.
         let has_joint_rows = if use_colored_joints {
-            if use_parallel && active_joint_colors > 1 {
+            if joint_threads > 1 && active_joint_colors > 1 {
                 let states_ptr = SyncMutPtr::new(&mut rows.joint_states);
                 let moving_ref: &[SolverBody] = &rows.moving;
                 let cg_ref = &*color_graph;
@@ -2339,7 +2346,7 @@ fn solve_large_island(
 
             rows.joint_ws.begin(&rows.moving);
             for batch in &joint_batches[..active_joint_colors] {
-                batch.warm_start(&mut rows.moving, use_parallel);
+                batch.warm_start(&mut rows.moving, joint_threads > 1);
             }
             joint_overflow.warm_start(&mut rows.moving, false);
 
@@ -2399,23 +2406,23 @@ fn solve_large_island(
                 let guided = loops && (!run_contacts || free);
                 if guided {
                     let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
-                    gradient.before(joints, &rows.moving, inv_h, true, use_parallel);
+                    gradient.before(joints, &rows.moving, inv_h, true, joint_threads);
                 } else {
                     gradient.interrupt();
                 }
                 let batches = &mut joint_batches[..active_joint_colors];
                 let mut change = 0f64;
                 if guided && !run_contacts {
-                    sweep_joints::<false>(batches, joint_overflow, &around, &mut rows.moving, inv_h, true, use_parallel);
+                    sweep_joints::<false>(batches, joint_overflow, &around, &mut rows.moving, inv_h, true, joint_threads);
                 } else {
-                    sweep_joints::<false>(batches, joint_overflow, &there, &mut rows.moving, inv_h, true, use_parallel);
+                    sweep_joints::<false>(batches, joint_overflow, &there, &mut rows.moving, inv_h, true, joint_threads);
                     if run_contacts {
                         solve(&mut rows.moving);
                     }
-                    change = sweep_joints::<true>(batches, joint_overflow, &back, &mut rows.moving, inv_h, true, use_parallel);
+                    change = sweep_joints::<true>(batches, joint_overflow, &back, &mut rows.moving, inv_h, true, joint_threads);
                 }
                 if guided {
-                    change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, use_parallel);
+                    change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, joint_threads);
                 } else if trees && !joint_passes.settled(change) {
                     solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, true, p);
                 }
@@ -2560,18 +2567,18 @@ fn solve_large_island(
                 for pass in 0..scene.joint_passes.relax {
                     if loops {
                         let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
-                        rows.joint_ws.gradient.before(joints, &rows.moving, inv_h, false, use_parallel);
+                        rows.joint_ws.gradient.before(joints, &rows.moving, inv_h, false, joint_threads);
                     }
                     let batches = &mut joint_batches[..active_joint_colors];
                     let mut change = 0f64;
                     if loops {
-                        sweep_joints::<false>(batches, joint_overflow, &around_again, &mut rows.moving, inv_h, false, use_parallel);
+                        sweep_joints::<false>(batches, joint_overflow, &around_again, &mut rows.moving, inv_h, false, joint_threads);
                     } else {
-                        sweep_joints::<false>(batches, joint_overflow, &back, &mut rows.moving, inv_h, false, use_parallel);
-                        change = sweep_joints::<true>(batches, joint_overflow, &there, &mut rows.moving, inv_h, false, use_parallel);
+                        sweep_joints::<false>(batches, joint_overflow, &back, &mut rows.moving, inv_h, false, joint_threads);
+                        change = sweep_joints::<true>(batches, joint_overflow, &there, &mut rows.moving, inv_h, false, joint_threads);
                     }
                     if loops {
-                        change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, use_parallel);
+                        change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, joint_threads);
                     }
                     if scene.joint_passes.settled(change) {
                         break;

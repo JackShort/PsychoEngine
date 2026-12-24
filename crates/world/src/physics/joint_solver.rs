@@ -544,7 +544,7 @@ impl JointWorkspace {
     pub fn solve_there(&mut self, bodies: &mut [SolverBody], inv_h: f64, joints_only: bool) {
         self.guided = joints_only && self.tangled(bodies);
         if self.guided {
-            self.gradient.before(once(joints(&self.rows)), bodies, inv_h, true, false);
+            self.gradient.before(once(joints(&self.rows)), bodies, inv_h, true, 1);
         } else {
             self.gradient.interrupt();
         }
@@ -575,7 +575,7 @@ impl JointWorkspace {
     ) -> f64 {
         if self.guided {
             solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, true, false);
-            return self.gradient.after(once(&mut self.rows[..]), bodies, false);
+            return self.gradient.after(once(&mut self.rows[..]), bodies, 1);
         }
         let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, false);
         if !passes.settled(change) && self.solve_trees(bodies, inv_h, true, pass, alone) {
@@ -611,10 +611,10 @@ impl JointWorkspace {
         let guided = self.tangled(bodies);
         for pass in 0..passes.relax {
             let settled = if guided {
-                self.gradient.before(once(joints(&self.rows)), bodies, inv_h, false, false);
+                self.gradient.before(once(joints(&self.rows)), bodies, inv_h, false, 1);
                 solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, false);
                 solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, true);
-                passes.settled(self.gradient.after(once(&mut self.rows[..]), bodies, false))
+                passes.settled(self.gradient.after(once(&mut self.rows[..]), bodies, 1))
             } else {
                 passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, false))
                     || passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true))
