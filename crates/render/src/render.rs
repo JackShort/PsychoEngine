@@ -727,10 +727,10 @@ impl Targets{
     r.fx.create_dust_groups(d,&p.particles,&ctx)
  }
  /// What a glossy ray lights its hits with.
- fn glossy_scene<'a>(p:&'a Programs,r:&'a Persistent)->Vec<w::BindGroupEntry<'a>>{
+ fn glossy_scene<'a>(p:&'a Programs,r:&'a Persistent,uniform:&'a Buffer)->Vec<w::BindGroupEntry<'a>>{
     let t=&r.transport;
     #[allow(unused_mut)]
-    let mut list=vec![buf(0,&r.uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
+    let mut list=vec![buf(0,uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
         buf(28,&t.lights),buf(29,&t.cluster_words),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),tex(37,&r.distant.image.view),
         tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())];
     #[cfg(not(target_arch="wasm32"))]
@@ -741,11 +741,21 @@ impl Targets{
  /// picture never ask for. Returns whether the pass can run.
  pub(super) fn ensure_glossy(&mut self,d:&Device,p:&Programs,r:&Persistent)->bool{
     let s=&self.signals;
-    let (Some(programs),Some(notes),Some(separated))=(&p.glossy,s.glossy.as_ref().or(s.scatter.as_ref()),s.indirect.as_ref().or(s.scatter.as_ref()))else{return false};
+    let (Some(programs),Some(notes),Some(separated))=(&p.glossy,s.notes(),s.separated())else{return false};
     if self.glossy.is_none(){
         let inputs=crate::glossy::Inputs{uniform:&r.uniform,depth:&self.depth.view,color:&self.color.view,motion:&self.motion.view,notes:&notes.view,separated:&separated.view};
-        self.glossy=Some(crate::glossy::Targets::new(d,programs,[self.color.width,self.color.height],&inputs,&Self::glossy_scene(p,r)));
+        self.glossy=Some(crate::glossy::Targets::new(d,programs,[self.color.width,self.color.height],&inputs,&Self::glossy_scene(p,r,&r.uniform)));
     }
+    true
+ }
+ /// Lets held equipment use the reflection pass, once `ensure_glossy` and
+ /// `ensure_viewmodel` have run. Returns whether it can.
+ pub(super) fn hold_glossy(&mut self,d:&Device,p:&Programs,r:&Persistent,uniform:&Buffer)->bool{
+    let s=&self.signals;
+    let (Some(targets),Some(programs),Some(depth))=(&mut self.glossy,&p.glossy,&self.viewmodel_depth)else{return false};
+    let (Some(notes),Some(separated))=(s.notes(),s.separated())else{return false};
+    let inputs=crate::glossy::Inputs{uniform,depth:&depth.view,color:&self.color.view,motion:&self.motion.view,notes:&notes.view,separated:&separated.view};
+    targets.hold(d,programs,&inputs,&Self::glossy_scene(p,r,uniform));
     true
  }
  pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
@@ -824,7 +834,7 @@ impl Targets{
     self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
     self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace,&self.ssgi);
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
-    if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r));}
+    if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r,&r.uniform));}
     self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
@@ -936,7 +946,8 @@ impl Targets{
         self.viewmodel_depth=Some(Image::new(d,"viewmodel depth",self.color.width,self.color.height,DEPTH));
     }
  }
- fn viewmodel_attachments<'a>(&'a self,color:&'a w::TextureView)->[Option<w::RenderPassColorAttachment<'a>>;7]{
+ /// With `noted`, the signals keep what the pass for reflections reads of held equipment.
+ fn viewmodel_attachments<'a>(&'a self,color:&'a w::TextureView,noted:bool)->[Option<w::RenderPassColorAttachment<'a>>;7]{
     let mut out=[
         attach(color,true),
         attach(&self.motion.view,true),
@@ -948,6 +959,9 @@ impl Targets{
             ||self.signals.holds_indirect(img)
         {
             a.ops=w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Discard};
+        }
+        if noted&&[self.signals.notes(),self.signals.separated()].into_iter().flatten().any(|s|std::ptr::eq(s,img)){
+            a.ops=w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Store};
         }
         *slot=Some(a);
     }
@@ -2599,7 +2613,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Build the viewmodel uniform after RTT updates `self.frame.rtt` so
       // first-person weapon scopes read live RTT targets with zero-frame lag.
       if vm_active_0 && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
-          let (vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip.map(|m|crate::lens::settle_clip(m,moved)));
+          let (mut vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip.map(|m|crate::lens::settle_clip(m,moved)));
+          if vm_frame.occlusion_range.w>0.&&!self.targets.hold_glossy(&self.device,&self.program,&self.steady,&vm_bind.uniform){vm_frame.occlusion_range.w=0.;}
           self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
           self.viewmodel_clip=Some(vm_clip);
           self.viewmodel_active=true;
@@ -3604,7 +3619,7 @@ impl Renderer{
         if let Some((programs,targets))=glossy{
             drop(pass);
             journal.add(Pass::Glossy);
-            targets.record(e,programs,i,&v.color.view,compute(crate::timing::Timer::lighting_pair(12)));
+            targets.record(e,programs,i,&v.color.view,compute(crate::timing::Timer::lighting_pair(12)),false);
             // Transparent surfaces go on over the result.
             pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward after reflections"),timestamp_writes:None,
                 color_attachments:&v.continue_forward_attachments(self.frame.shading[1]&1!=0,self.frame.settings[2]==0)[..p.signals.formats().len()],
@@ -3826,7 +3841,7 @@ impl Renderer{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
                 label:Some("first-person viewmodel depth"),
                 timestamp_writes:None,
-                color_attachments:&v.viewmodel_attachments(target)[..p.signals.formats().len()],
+                color_attachments:&v.viewmodel_attachments(target,false)[..p.signals.formats().len()],
                 depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{
                     view:&vm_depth.view,
                     depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Store}),
@@ -3862,15 +3877,16 @@ impl Renderer{
             }
         }
     }
+    let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|(_,g)|self.frame.occlusion_range.w>0.&&!ids&&g.holds());
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
         label:Some("first-person viewmodel"),
         timestamp_writes:None,
-        color_attachments:&v.viewmodel_attachments(target)[..p.signals.formats().len()],
+        color_attachments:&v.viewmodel_attachments(target,glossy.is_some())[..p.signals.formats().len()],
         depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{
             view:&vm_depth.view,
             depth_ops:Some(w::Operations{
                 load:if has_vm_custom_gbuf{w::LoadOp::Load}else{w::LoadOp::Clear(0.)},
-                store:w::StoreOp::Discard,
+                store:if glossy.is_some(){w::StoreOp::Store}else{w::StoreOp::Discard},
             }),
             stencil_ops:None,
         }),
@@ -3952,6 +3968,18 @@ impl Renderer{
     }
     // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
     let vm_trans=models.viewmodel_transparent_draws_slice();
+    if let Some((programs,targets))=glossy{
+        drop(pass);
+        targets.record(e,programs,i,target,None,true);
+        if vm_trans.is_empty(){return}
+        pass=e.begin_render_pass(&w::RenderPassDescriptor{
+            label:Some("first-person viewmodel after reflections"),
+            timestamp_writes:None,
+            color_attachments:&v.viewmodel_attachments(target,false)[..p.signals.formats().len()],
+            depth_stencil_attachment:z_load(&vm_depth.view),
+            ..Default::default()
+        });
+    }
     if !vm_trans.is_empty(){
         models.bind_model_buffers(&mut pass);
         let mut active_master:Option<u32>=None;

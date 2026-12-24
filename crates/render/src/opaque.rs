@@ -90,10 +90,10 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
 /// Which pixels leave their reflection to glossy.rs. The frame gives the
 /// roughness that starts it, or zero for a picture without the pass. Up to
 /// half as much again, blocks of two by two pixels change over at random,
-/// so that a roughness map shows no edge between the two. Coats,
-/// brushed metal, fibres, skin, glass and held equipment keep their rays.
+/// so that a roughness map shows no edge between the two. Coats, brushed
+/// metal, fibres, skin and glass keep their rays.
 const GLOSSY_HELD: &str = "if f.occlusion_range.w>0.&&spec_rough>=f.occlusion_range.w*(1.25+.5*note_noise(floor(s.pos_xy*.5)))&&spec_rough<f.mesh_reach.z
-        &&!(has_coat||hair||flesh||canopy||is_viewmodel||(deep&&(living||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
+        &&!(has_coat||hair||flesh||canopy||(deep&&(living||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
         &&max(split.x,max(split.y,split.z))>MESH_SHARE.x{glossy_note=note_surface(n,spec_rough);}";
 const DITHER: &str = "let u=note_noise(s.pos_xy);ambient_spec=note_light(ambient_spec,u);spec_weight=note_weight(spec_weight,-u);";
 impl Demand {
@@ -305,6 +305,14 @@ impl Maps {
     /// Tags the coverage test writes, tile feedback included.
     pub fn coverage(&self) -> impl Iterator<Item = &Image> {
         self.ids.iter().chain(self.material_ids.iter()).chain(self.feedback.iter())
+    }
+    /// Where the forward pass notes the surfaces of glossy.wgsl.
+    pub(super) fn notes(&self) -> Option<&Image> {
+        self.glossy.as_ref().or(self.scatter.as_ref())
+    }
+    /// Where it leaves the light that glossy.wgsl replaces.
+    pub(super) fn separated(&self) -> Option<&Image> {
+        self.indirect.as_ref().or(self.scatter.as_ref())
     }
     fn holds_scatter(&self, image: &Image) -> bool {
         self.scatter.as_ref().is_some_and(|s| std::ptr::eq(s, image))
