@@ -1314,10 +1314,11 @@ impl Arcade{
     pub(crate) fn frame_with_xr(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<Value>{
         let (mut frame,rows,_)=self.frame_parts(stage,tick,seed,previous,previous_xr)?;
         frame["actors"]=crate::rules::FrameActors::json(&rows)?;
+        frame["contacts"]=json!(self.physics.pending_contacts());
         Ok(frame)
     }
     /// The frame with its actors apart, and how many actors can receive one. The frame holds an
-    /// empty object in their place.
+    /// empty object in their place, and no contacts.
     fn frame_parts<'a>(&'a self,stage:&'a Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,rows::Rows<'a>,usize)>{
         let mut shown=vec![];
         let sdk_managed=stage.plan.is_some();
@@ -1346,13 +1347,12 @@ impl Arcade{
             if *v!=0&&self.controls.get(key).copied().unwrap_or(0)==0{released.insert(key.clone(),json!(true));}
         }
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
-        let contacts=self.physics.pending_contacts();
         let recv_limit=stage.budgets.simulation.receiving_actors;
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
         }
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
-            "contacts":contacts,"hits":null,"state":null,"input":held,"pressed":pressed,"released":released});
+            "contacts":[],"hits":null,"state":null,"input":held,"pressed":pressed,"released":released});
         if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
@@ -2001,6 +2001,7 @@ impl State{
         let vm_scale=stage.budgets.simulation.vm_scale();
         let answer=if locks.has("scripts"){drop(rows);Ok(Changes::default())}else if stage.plan.is_some(){
             drop(rows);
+            view["contacts"]=json!(game.physics.pending_contacts());
             Err(crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?)
         }else{
             let changes=rules.step_with_actors(view,&rows,vm_scale,Changes::from_json)?;

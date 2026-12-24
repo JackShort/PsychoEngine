@@ -6,9 +6,11 @@ use super::{MAX_NESTING, set};
 use psychoscript::{HostCtx, Val};
 use serde::ser::{self, Serialize};
 
-/// The actors of a frame. They are written when the script's call is made, not before.
+/// The actors of a frame, and its contacts. They are written when the script's call is made, not
+/// before.
 #[doc(hidden)]
 pub trait FrameActors {
+    fn contacts(&self) -> &[crate::physics::ContactEvent];
     fn json(&self) -> crate::Result<serde_json::Value>;
     fn write<'a>(&self, c: &mut HostCtx<'a>, depth: usize) -> crate::Result<Val<'a>>;
 }

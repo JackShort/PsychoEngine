@@ -152,7 +152,7 @@ impl CallFrame for serde_json::Value{
     fn write<'a>(&self,c:&mut HostCtx<'a>)->Result<Val<'a>>{component(c,self,0)}
     fn json(&self)->Result<serde_json::Value>{Ok(self.clone())}
 }
-/// A frame whose empty `actors` are written from the world.
+/// A frame whose empty `actors` and `contacts` are written from the world.
 struct WithActors<'f>(&'f serde_json::Value,&'f dyn FrameActors);
 impl CallFrame for WithActors<'_>{
     fn rows(&self)->Option<usize>{self.0.rows()}
@@ -161,7 +161,11 @@ impl CallFrame for WithActors<'_>{
         let serde_json::Value::Object(fields)=self.0 else{return self.0.write(c)};
         let arg=c.object_with_capacity(fields.len());
         for (key,value) in fields{
-            let v=if key=="actors"{self.1.write(c,1)?}else{component(c,value,1)?};
+            let v=match key.as_str(){
+                "actors"=>self.1.write(c,1)?,
+                "contacts"=>values::value(c,self.1.contacts(),1)?,
+                _=>component(c,value,1)?,
+            };
             set(c,arg,key,v)?;
         }
         Ok(arg)
@@ -169,6 +173,7 @@ impl CallFrame for WithActors<'_>{
     fn json(&self)->Result<serde_json::Value>{
         let mut frame=self.0.clone();
         frame["actors"]=self.1.json()?;
+        frame["contacts"]=serde_json::json!(self.1.contacts());
         Ok(frame)
     }
 }
@@ -189,10 +194,11 @@ pub trait OrderPolicy{
     }
     fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,_scale:u32)->Result<serde_json::Value>{self.frame(frame)}
-    /// A frame whose empty `actors` are filled in here.
+    /// A frame whose empty `actors` and `contacts` are filled in here.
     #[doc(hidden)]
     fn frame_with_actors(&mut self,mut frame:serde_json::Value,actors:&dyn FrameActors,scale:u32)->Result<serde_json::Value>{
         frame["actors"]=actors.json()?;
+        frame["contacts"]=serde_json::json!(actors.contacts());
         self.frame_with_scale(&frame,scale)
     }
     /// The same, with the reply as a `T`. `json` reads one that comes as JSON.

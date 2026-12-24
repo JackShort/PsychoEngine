@@ -63,7 +63,7 @@ struct Row<'a> {
     handle: Option<crate::sdk::Handle>,
 }
 /// The actors that a frame shows, in the order of their names.
-pub(crate) struct Rows<'a>(Vec<Row<'a>>);
+pub(crate) struct Rows<'a>(Vec<Row<'a>>, &'a [physics::ContactEvent]);
 
 const MASS: [&str; 6] = [
     "mass",
@@ -109,7 +109,7 @@ impl<'a> Rows<'a> {
                 handle: game.level_handle(stage, key),
             })
         })
-        .map(Self)
+        .map(|rows| Self(rows, game.physics.pending_contacts()))
     }
 }
 
@@ -188,6 +188,9 @@ impl Row<'_> {
     }
 }
 impl FrameActors for Rows<'_> {
+    fn contacts(&self) -> &[physics::ContactEvent] {
+        self.1
+    }
     fn json(&self) -> Result<Value> {
         let values = crate::parallel::par_try_map_indexed(&self.0, 32, |_, row| row.json())?;
         Ok(Value::Object(
@@ -213,6 +216,29 @@ mod tests {
     use super::*;
     use crate::rules::{Rules, values::tests::same};
 
+    /// Contacts with and without what they may leave out.
+    fn contacts(n: usize) -> Vec<physics::ContactEvent> {
+        let speed = |k: usize| (k % 3) as f32 * 0.7;
+        (0..n)
+            .map(|k| physics::ContactEvent {
+                a: format!("a{k}"),
+                b: format!("b{k}"),
+                phase: [physics::ContactPhase::Begin, physics::ContactPhase::Stay, physics::ContactPhase::End][k % 3],
+                sensor: k % 2 == 0,
+                point: [k as f32 * 0.1, -0., 3.3],
+                normal: [0., 1., 0.],
+                penetration: 0.01,
+                impulse: if k % 5 == 4 { f32::NAN } else { 2.5 },
+                tangent_impulse: speed(k),
+                closing_speed: speed(k + 1),
+                tangent_speed: speed(k + 2),
+                part_a: (k % 2 == 1).then_some(3),
+                part_b: (k % 3 == 1).then_some(0),
+                surface_a: (k % 4 == 1).then(|| "wood".into()),
+                surface_b: (k % 4 > 1).then(|| "stone".into()),
+            })
+            .collect()
+    }
     /// An actor as frames held it while they were JSON as a whole.
     fn old(game: &Arcade, stage: &Stage, key: &str) -> Option<Value> {
         let pose = game.poses.get(key)?;
@@ -312,6 +338,11 @@ mod tests {
         Rules::new(&code).unwrap().in_script(|c| {
             let [a, b] = [component(c, &before, 1)?, rows.write(c, 1)?];
             same(c, a, b, "actors");
+            for n in [0, 1, 8, 9, 40] {
+                let list = contacts(n);
+                let [a, b] = [component(c, &json!(list), 1)?, values::value(c, &list[..], 1)?];
+                same(c, a, b, "contacts");
+            }
             Ok(())
         });
     }
