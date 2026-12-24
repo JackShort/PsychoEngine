@@ -31,6 +31,8 @@ mod query;
 mod solver_types;
 mod contact_solver;
 mod joint_solver;
+mod graph;
+mod wide;
 mod solver;
 mod stream;
 pub use solver::{set_threads, threads};

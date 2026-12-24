@@ -976,3 +976,511 @@ fn quality_phase4_stitched_mesh_slide_has_no_ghost_snag() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: Speculative Contacts & Per-Island Bullet TOI Tests
+// ---------------------------------------------------------------------------
+
+/// 50 fast `ccd: true` bullets (150 m/s) in 50 isolated bays firing at 50 thin
+/// 2 cm walls with behind-wall sensors in one world. All 50 impact on substep 0
+/// of tick 1, exceeding the old global `MAX_IMPACTS = 32` budget in one substep.
+fn fifty_bullet_gallery() -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for k in 0..50usize {
+        let z = k as f32 * 8.0;
+        // Stagger x slightly inside [-0.475, -0.25] so all 50 bullets hit their
+        // 2 cm walls at distinct TOI fractions within substep 0 of tick 1
+        // (150 m/s * 1/240 s = 0.625 m/substep).
+        let start_x = WALL_X - 0.25 - (k % 10) as f32 * 0.025;
+        put(
+            &mut w,
+            &format!("wall_{k:02}"),
+            solid(cube(0.01, 2.0, 2.0)),
+            [WALL_X, 2.0, z],
+        );
+        put(
+            &mut w,
+            &format!("behind_{k:02}"),
+            Body {
+                sensor: true,
+                ..solid(cube(0.05, 2.0, 2.0))
+            },
+            [WALL_X + 0.26, 2.0, z],
+        );
+        put(
+            &mut w,
+            &format!("bullet_{k:02}"),
+            Body {
+                shape: sphere(0.1),
+                ccd: true,
+                velocity: [150.0, 0.0, 0.0],
+                restitution: 0.6,
+                friction: 0.2,
+                ..Default::default()
+            },
+            [start_x, 2.0, z],
+        );
+    }
+    w.validate().unwrap();
+    w
+}
+
+#[test]
+fn fifty_simultaneous_bullets_exceed_old_global_cap() {
+    let terrain = Terrain::default();
+    let ticks = 60u32;
+
+    let run_gallery = |threads: usize, checkpoint_every: Option<u32>| -> Vec<String> {
+        with_threads(threads, || {
+            let mut w = fifty_bullet_gallery();
+            let mut hit_wall = [false; 50];
+            let mut rebounded = [false; 50];
+            let mut digests = Vec::with_capacity(ticks as usize);
+
+            for tick in 1..=ticks {
+                w.step_at(&terrain, 0.0, tick).unwrap_or_else(|e| {
+                    panic!("fifty_bullet_gallery (threads={threads}) failed at tick {tick}: {e}")
+                });
+                assert_finite_poses(&w, &format!("fifty_bullet_gallery tick {tick}"));
+
+                for k in 0..50usize {
+                    let b = w.pose(&format!("bullet_{k:02}")).unwrap();
+                    assert!(
+                        b.translation[0] < WALL_X,
+                        "bullet_{k:02} tunneled past thin wall at tick {tick}: {b:?}"
+                    );
+                    if b.velocity[0] < 0.0 {
+                        rebounded[k] = true;
+                    }
+                }
+
+                for ev in w.events() {
+                    assert!(
+                        !ev.a.starts_with("behind_") && !ev.b.starts_with("behind_"),
+                        "behind-wall sensor fired at tick {tick}: {ev:?}"
+                    );
+                    if ev.phase == ContactPhase::Begin {
+                        if let Some(rest) = ev.a.strip_prefix("bullet_")
+                            && ev.b == format!("wall_{rest}")
+                        {
+                            let k: usize = rest.parse().unwrap();
+                            hit_wall[k] = true;
+                        } else if let Some(rest) = ev.b.strip_prefix("bullet_")
+                            && ev.a == format!("wall_{rest}")
+                        {
+                            let k: usize = rest.parse().unwrap();
+                            hit_wall[k] = true;
+                        }
+                    }
+                }
+
+                digests.push(crate::fingerprint(&w));
+                if checkpoint_every.is_some_and(|stride| tick % stride == 0) {
+                    let json = serde_json::to_string(&w).unwrap();
+                    w = serde_json::from_str::<Physics>(&json).unwrap();
+                    assert_eq!(
+                        crate::fingerprint(&w),
+                        *digests.last().unwrap(),
+                        "fifty_bullet_gallery checkpoint digest changed after restore at tick {tick}"
+                    );
+                }
+            }
+
+            for k in 0..50usize {
+                assert!(hit_wall[k], "bullet_{k:02} never hit wall_{k:02}");
+                assert!(rebounded[k], "bullet_{k:02} never rebounded off wall_{k:02}");
+            }
+            digests
+        })
+    };
+
+    let reference = run_gallery(1, None);
+    for threads in [2usize, 4, 8] {
+        let parallel = run_gallery(threads, None);
+        let first_diff = reference.iter().zip(&parallel).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "fifty_simultaneous_bullets: 1 thread vs {threads} threads diverged at tick {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+
+    let checkpointed = run_gallery(1, Some(15));
+    let first_diff = reference.iter().zip(&checkpointed).position(|(a, b)| a != b);
+    assert_eq!(
+        first_diff,
+        None,
+        "fifty_simultaneous_bullets: uninterrupted vs JSON checkpoint diverged at tick {}",
+        first_diff.unwrap_or(0) + 1
+    );
+}
+
+#[test]
+fn fast_bullet_does_not_disturb_unrelated_resting_stack() {
+    let terrain = Terrain::default();
+    let mut settled = tall_tower(6);
+    let mut settle_tick = 0u32;
+    for tick in 1..=300u32 {
+        settled.step_at(&terrain, 0.0, tick).unwrap();
+        settle_tick = tick;
+        if (0..6).all(|i| settled.pose(&format!("box_{i:02}")).unwrap().sleeping) {
+            break;
+        }
+    }
+    assert!(
+        (0..6).all(|i| settled.pose(&format!("box_{i:02}")).unwrap().sleeping),
+        "6-box tower did not settle to sleep within 300 ticks"
+    );
+
+    let add_bullet_bay = |w: &mut Physics| {
+        put(
+            w,
+            "wall",
+            solid(cube(0.01, 2.0, 2.0)),
+            [WALL_X, 2.0, 20.0],
+        );
+        put(
+            w,
+            "behind_sensor",
+            Body {
+                sensor: true,
+                ..solid(cube(0.05, 2.0, 2.0))
+            },
+            [WALL_X + 0.26, 2.0, 20.0],
+        );
+        put(
+            w,
+            "bullet",
+            Body {
+                shape: sphere(0.1),
+                ccd: true,
+                velocity: [180.0, 0.0, 0.0],
+                restitution: 0.6,
+                friction: 0.2,
+                ..Default::default()
+            },
+            [WALL_X - 4.0, 2.0, 20.0],
+        );
+        w.validate().unwrap();
+    };
+
+    let run_with = |threads: usize| -> (Vec<String>, bool) {
+        with_threads(threads, || {
+            let mut alone = settled.clone();
+            let mut with_bullet = settled.clone();
+            add_bullet_bay(&mut with_bullet);
+            let mut digests = Vec::with_capacity(60);
+            let mut bullet_rebounded = false;
+
+            for step in 1..=60u32 {
+                let tick = settle_tick + step;
+                alone.step_at(&terrain, 0.0, tick).unwrap();
+                with_bullet.step_at(&terrain, 0.0, tick).unwrap();
+
+                let b = with_bullet.pose("bullet").unwrap();
+                assert!(
+                    b.translation[0] < WALL_X,
+                    "bullet tunneled past wall at tick {tick}: {b:?}"
+                );
+                if b.velocity[0] < 0.0 {
+                    bullet_rebounded = true;
+                }
+                for ev in with_bullet.events() {
+                    assert!(
+                        ev.a != "behind_sensor" && ev.b != "behind_sensor",
+                        "behind_sensor fired at tick {tick}: {ev:?}"
+                    );
+                }
+
+                // Every box in the resting 6-box tower must stay asleep and
+                // bit-identical to stepping the tower alone.
+                for i in 0..6usize {
+                    let id = format!("box_{i:02}");
+                    let p_alone = alone.pose(&id).unwrap();
+                    let p_bullet = with_bullet.pose(&id).unwrap();
+                    assert!(
+                        p_bullet.sleeping,
+                        "{id} woke up at step {step} while bullet fired 20 m away: {p_bullet:?}"
+                    );
+                    assert_eq!(
+                        p_bullet, p_alone,
+                        "{id} pose diverged from tower_alone at step {step}"
+                    );
+                }
+                digests.push(crate::fingerprint(&with_bullet));
+            }
+            (digests, bullet_rebounded)
+        })
+    };
+
+    let (reference, rebounded) = run_with(1);
+    assert!(rebounded, "bullet did not rebound off the wall 20 m away");
+    for threads in [4usize, 8] {
+        let (parallel, par_rebounded) = run_with(threads);
+        assert!(par_rebounded);
+        let first_diff = reference.iter().zip(&parallel).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "fast_bullet_does_not_disturb_unrelated_resting_stack: 1 vs {threads} threads diverged at step {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+}
+
+fn convex_cube(h: f32) -> Shape {
+    Shape::Convex {
+        vertices: vec![
+            [-h, -h, -h],
+            [h, -h, -h],
+            [h, h, -h],
+            [-h, h, -h],
+            [-h, -h, h],
+            [h, -h, h],
+            [h, h, h],
+            [-h, h, h],
+        ],
+        triangles: vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ],
+    }
+}
+
+#[test]
+fn speculative_contacts_stop_fast_non_ccd_body_without_false_events() {
+    // Zero gravity so gap arithmetic on ticks 1 and 2 is exact:
+    // - Thin 2 cm static floor spans y in [-0.02, 0.0], with a sensor just beneath.
+    // - Non-CCD box, sphere, and convex cube (half-height 0.15 m) start at y = 0.26
+    //   (gap = 0.11 m) moving down at -6.0 m/s (-0.10 m/tick, 5x floor thickness!).
+    // - Tick 1: `patch_tick` generates an extended speculative manifold (ext = 0.12 m
+    //   >= 0.11 m), yet bodies end at gap = 0.01 m > MARGIN -> ZERO ContactEvents!
+    // - Tick 2: bodies impact the 2 cm floor -> stopped cleanly on y ≈ 0.15 m with
+    //   zero tunneling, zero under-floor sensor triggers, and ContactEvent::Begin!
+    let mut w = Physics::new(PhysicsConfig {
+        gravity: [0.0, 0.0, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    put(
+        &mut w,
+        "floor",
+        solid(cube(10.0, 0.01, 10.0)),
+        [0.0, -0.01, 0.0],
+    );
+    put(
+        &mut w,
+        "under_sensor",
+        Body {
+            sensor: true,
+            ..solid(cube(10.0, 0.01, 10.0))
+        },
+        [0.0, -0.05, 0.0],
+    );
+
+    let cases = [
+        ("box_drop", cube(0.15, 0.15, 0.15), -3.0_f32),
+        ("sphere_drop", sphere(0.15), 0.0_f32),
+        ("convex_drop", convex_cube(0.15), 3.0_f32),
+    ];
+    let ids = ["box_drop", "sphere_drop", "convex_drop"];
+    for (id, shape, x) in cases {
+        put(
+            &mut w,
+            id,
+            Body {
+                shape,
+                ccd: false,
+                velocity: [0.0, -6.0, 0.0],
+                restitution: 0.0,
+                friction: 0.5,
+                terrain: false,
+                ..Default::default()
+            },
+            [x, 0.26, 0.0],
+        );
+    }
+    w.validate().unwrap();
+    let terrain = void();
+
+    // Tick 1: inside extended speculative envelope, but still 1 cm above the floor.
+    w.step_at(&terrain, 0.0, 1).unwrap();
+    assert!(
+        w.events().is_empty(),
+        "speculative contact emitted premature ContactEvent before actual touch: {:?}",
+        w.events()
+    );
+    for id in ids {
+        let p = w.pose(id).unwrap();
+        assert!(
+            (p.translation[1] - 0.16).abs() < 0.002,
+            "{id} should still be ~0.01 m above floor after tick 1: {p:?}"
+        );
+    }
+
+    // Tick 2: fast approach (-0.10 m against 0.02 m floor) must be stopped without tunneling.
+    w.step_at(&terrain, 0.0, 2).unwrap();
+    let mut began = [false; 3];
+    for ev in w.events() {
+        assert!(
+            ev.a != "under_sensor" && ev.b != "under_sensor",
+            "under_sensor triggered on tick 2: {ev:?}"
+        );
+        for (idx, &id) in ids.iter().enumerate() {
+            if ((ev.a == id && ev.b == "floor") || (ev.a == "floor" && ev.b == id))
+                && ev.phase == ContactPhase::Begin
+            {
+                began[idx] = true;
+                assert!(
+                    ev.impulse > 0.0,
+                    "{id} Begin event should have positive impact impulse: {ev:?}"
+                );
+            }
+        }
+    }
+    for (idx, &id) in ids.iter().enumerate() {
+        assert!(began[idx], "{id} did not emit ContactEvent::Begin on touch tick 2");
+        let p = w.pose(id).unwrap();
+        assert!(
+            p.translation[1] >= 0.145 && p.translation[1] <= 0.155,
+            "{id} tunneled or bounced erroneously at tick 2: {p:?}"
+        );
+    }
+
+    // Keep stepping: bodies remain cleanly on the top side of the thin floor.
+    for tick in 3..=30u32 {
+        w.step_at(&terrain, 0.0, tick).unwrap();
+        for ev in w.events() {
+            assert!(
+                ev.a != "under_sensor" && ev.b != "under_sensor",
+                "under_sensor triggered on tick {tick}: {ev:?}"
+            );
+        }
+        for id in ids {
+            let p = w.pose(id).unwrap();
+            assert!(
+                p.translation[1] >= 0.145,
+                "{id} tunneled through thin floor at tick {tick}: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jointed_ccd_sub_island_respects_joints_and_slow_ccd_stays_clean() {
+    // 1. A fast `ccd: true` bullet (0.1 kg at 120 m/s) strikes one bob of a
+    //    dynamic 2 kg ball-jointed pair; the local CCD sub-island must pull in
+    //    the jointed partner, transmit the impact instantaneously across the
+    //    joint, and keep the joint closed.
+    let mut w = Physics::new(PhysicsConfig {
+        gravity: [0.0, 0.0, 0.0],
+        joints: vec![Joint {
+            id: Some("bar".into()),
+            a: "target_a".into(),
+            b: "target_b".into(),
+            anchor_a: [0.0, 0.5, 0.0],
+            anchor_b: [0.0, -0.5, 0.0],
+            kind: JointKind::Ball,
+            contacts: false,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    put(
+        &mut w,
+        "target_a",
+        Body {
+            shape: sphere(0.2),
+            mass: 2.0,
+            restitution: 0.5,
+            terrain: false,
+            ..Default::default()
+        },
+        [0.0, -0.5, 0.0],
+    );
+    put(
+        &mut w,
+        "target_b",
+        Body {
+            shape: sphere(0.2),
+            mass: 2.0,
+            restitution: 0.5,
+            terrain: false,
+            ..Default::default()
+        },
+        [0.0, 0.5, 0.0],
+    );
+    put(
+        &mut w,
+        "bullet",
+        Body {
+            shape: sphere(0.1),
+            ccd: true,
+            mass: 0.1,
+            velocity: [120.0, 0.0, 0.0],
+            restitution: 0.5,
+            terrain: false,
+            ..Default::default()
+        },
+        [-1.0, -0.5, 0.0],
+    );
+    w.validate().unwrap();
+    let terrain = void();
+    for tick in 1..=20u32 {
+        w.step_at(&terrain, 0.0, tick).unwrap();
+        let (gap, _) = max_joint_anchor_gap(&w);
+        assert!(
+            gap < 0.02,
+            "jointed CCD sub-island separated at tick {tick}: gap={gap:.5} m"
+        );
+        if tick == 1 {
+            let pa = w.pose("target_a").unwrap();
+            let pb = w.pose("target_b").unwrap();
+            assert!(
+                pa.velocity[0] > 2.0,
+                "target_a did not receive bullet impulse on tick 1: {pa:?}"
+            );
+            assert!(
+                pb.velocity[0] > 0.1,
+                "jointed partner target_b did not receive impulse on tick 1: {pb:?}"
+            );
+        }
+    }
+
+    // 2. A resting/slow `ccd: true` body stays cleanly supported on the fast
+    //    once-per-tick speculative path and settles to sleep deterministically.
+    let mut slow = Physics::new(PhysicsConfig::default()).unwrap();
+    put(
+        &mut slow,
+        "slow_ccd",
+        Body {
+            shape: cube(0.25, 0.25, 0.25),
+            ccd: true,
+            velocity: [0.1, 0.0, 0.0],
+            friction: 0.8,
+            ..Default::default()
+        },
+        [0.0, 0.25, 0.0],
+    );
+    slow.validate().unwrap();
+    let flat = Terrain::default();
+    for tick in 1..=120u32 {
+        slow.step_at(&flat, 0.0, tick).unwrap();
+    }
+    let ps = slow.pose("slow_ccd").unwrap();
+    assert!(
+        ps.sleeping && ps.grounded && (ps.translation[1] - 0.25).abs() < 0.005,
+        "slow ccd body failed to rest and sleep cleanly: {ps:?}"
+    );
+}

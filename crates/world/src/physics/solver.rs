@@ -9,13 +9,14 @@ use super::*;
 use glam::DMat3 as Mat;
 use std::collections::BTreeSet;
 
+#[path = "ccd.rs"]
+mod ccd;
 #[path = "constraints.rs"]
 mod constraints;
 #[path = "fluid.rs"]
 mod fluid;
 
 const MARGIN: f64 = 0.00025;
-const MAX_IMPACTS: usize = 32;
 const MAX_CANDIDATES: usize = 65536;
 const MAX_EXTENDED_SPECULATIVE: f64 = 0.25;
 type Pair = (usize, usize);
@@ -972,16 +973,24 @@ impl<'a> Scene<'a> {
         self.examine_with(bodies, patches, fresh, |pair| self.patch_tick(bodies, pair));
     }
     /// Parallel narrow phase with uniform `margin` for the per-substep path.
+    /// Sensors always use `MARGIN`; when `ccd_exact` is true, pairs involving
+    /// any `ccd: true` body also use `MARGIN` so bullet TOI is never damped
+    /// prematurely by speculative contacts while unrelated non-CCD pairs keep
+    /// full speculative margins.
     fn examine_at(
         &self,
         bodies: &[Rigid],
         patches: &mut [Witnessed],
         fresh: &[usize],
         margin: f64,
+        ccd_exact: bool,
     ) {
         self.examine_with(bodies, patches, fresh, |pair| {
             let (i, j) = pair;
-            let m = if bodies[i].body.sensor || bodies[j].body.sensor {
+            let m = if bodies[i].body.sensor
+                || bodies[j].body.sensor
+                || (ccd_exact && (bodies[i].body.ccd || bodies[j].body.ccd))
+            {
                 MARGIN
             } else {
                 margin
@@ -1026,6 +1035,7 @@ impl<'a> Scene<'a> {
                 Shape::Sphere { .. }
                     | Shape::Capsule { .. }
                     | Shape::Box { .. }
+                    | Shape::Convex { .. }
                     | Shape::Mesh { .. }
             )
         };
@@ -1077,80 +1087,6 @@ impl<'a> Scene<'a> {
             r.drift_in_frame(before[fi], after[fi], step_dt)?;
         }
         Ok(())
-    }
-
-    /// The earliest solid impact partitions the time interval. Sensor hits
-    /// beyond it are discarded and recomputed after the response, so a wall
-    /// cannot trigger a sensor behind it merely by intercepting a fast body.
-    fn travel(
-        &self,
-        bodies: &mut [Rigid],
-        seen: &mut Observations,
-        memory: &mut Memory,
-    ) -> Result<()> {
-        let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
-        let mut left = self.h;
-        for _ in 0..=MAX_IMPACTS {
-            let mut fraction = 1.;
-            if ccd {
-                let mut touches = vec![];
-                let candidates = self.candidates(bodies, BroadMode::Ccd(left))?;
-                let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
-                    let a = &bodies[i];
-                    let b = &bodies[j];
-                    if a.v == b.v && a.w == V::ZERO && b.w == V::ZERO {
-                        return None;
-                    }
-                    let hit = self.cast(bodies, pair, left)?;
-                    if hit.fraction <= 1e-10 {
-                        return None;
-                    }
-                    let sensor = a.body.sensor || b.body.sensor;
-                    let passthrough = sensor || (!a.dynamic() && !b.dynamic());
-                    Some((pair, hit, sensor, passthrough))
-                };
-                if candidates.len() >= CCD_PARALLEL_THRESHOLD && threads() > 1 {
-                    let hits = crate::parallel::par_map_indexed(
-                        &candidates,
-                        CCD_PARALLEL_THRESHOLD,
-                        |_, &pair| eval_cast(pair),
-                    );
-                    for (pair, hit, sensor, passthrough) in hits.into_iter().flatten() {
-                        if passthrough {
-                            touches.push((pair, hit, sensor));
-                        } else if hit.fraction < fraction {
-                            fraction = hit.fraction;
-                        }
-                    }
-                } else {
-                    for pair in candidates {
-                        if let Some((pair, hit, sensor, passthrough)) = eval_cast(pair) {
-                            if passthrough {
-                                touches.push((pair, hit, sensor));
-                            } else if hit.fraction < fraction {
-                                fraction = hit.fraction;
-                            }
-                        }
-                    }
-                }
-                for (pair, hit, sensor) in touches {
-                    if hit.fraction <= fraction + 1e-10 {
-                        seen.record(pair, hit.contact, sensor)?;
-                    }
-                }
-            }
-            let step_dt = left * fraction;
-            self.drift_all(bodies, step_dt)?;
-            if fraction >= 1. {
-                return Ok(());
-            }
-            left *= 1. - fraction;
-            constraints::solve_impact(self, bodies, seen, memory)?;
-            if left < 1e-12 {
-                return Ok(());
-            }
-        }
-        Err("Physics CCD impact budget exceeded".into())
     }
 }
 
@@ -1356,8 +1292,13 @@ pub(super) fn step(
     let has_dynamic_frame = bodies
         .iter()
         .any(|r| r.frame.is_some_and(|fi| bodies[fi].dynamic()));
+    let needs_ccd_toi = any_ccd
+        && (config.plane.is_some()
+            || any_water_field
+            || has_dynamic_frame
+            || ccd::needs_bullet_toi(&scene, &bodies));
     let fast_once_per_tick =
-        !any_ccd && !any_water_field && config.plane.is_none() && !has_dynamic_frame;
+        !needs_ccd_toi && !any_water_field && config.plane.is_none() && !has_dynamic_frame;
 
     let contact_impulses = if fast_once_per_tick {
         let frame_traj = FrameTraj::build(&bodies, usize::from(config.substeps), scene.h);
@@ -1454,7 +1395,7 @@ pub(super) fn step(
                 &mut substep_cache,
                 substep == 0,
                 substep + 1 == config.substeps,
-                any_ccd,
+                needs_ccd_toi,
             )?;
         }
         substep_cache

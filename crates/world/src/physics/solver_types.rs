@@ -109,6 +109,7 @@ pub(super) struct SolverBody {
     /// Current orientation quaternion (unit XYZW).
     pub q: Q,
     /// Orientation quaternion at the start of the tick.
+    #[allow(dead_code)]
     pub q0: Q,
     /// Inverse mass (`0.0` for static or kinematic bodies).
     pub mass_inv: f64,

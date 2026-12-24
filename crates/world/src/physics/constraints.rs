@@ -6,10 +6,11 @@
 //!
 //! - Fast path (`step_tick`): broadphase + parallel narrowphase once per tick
 //!   with speculative margins, island-level sleeping, and all `config.substeps`
-//!   substeps solved in-place per parallel island task.
-//! - Substepped path (`step_substep` + `solve_impact`): used when `ccd: true`,
-//!   custom `WaterField`, planar mode, or dynamic `Body.frame` requires
-//!   per-substep narrowphase or `Scene::travel` CCD barriers.
+//!   substeps solved in-place per parallel island task (including 3D worlds
+//!   whose `ccd: true` bodies stay inside the speculative envelope).
+//! - Substepped path (`step_substep` + `ccd::travel_islands`): used when fast
+//!   `ccd: true` bullet TOI, custom `WaterField`, planar mode, or dynamic
+//!   `Body.frame` requires per-substep narrowphase or per-island CCD barriers.
 use super::contact_solver::ContactConstraint;
 use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
 use super::solver_types::{SLOP, SolverBody};
@@ -1402,7 +1403,7 @@ pub(super) fn step_substep(
         r.support = None;
         r.supported_up = false;
     }
-    let margin = if scene.config.plane.is_some() || any_ccd {
+    let margin = if scene.config.plane.is_some() {
         MARGIN
     } else if scene.config.speculative_distance > 0.0 {
         f64::from(scene.config.speculative_distance).max(MARGIN)
@@ -1434,7 +1435,7 @@ pub(super) fn step_substep(
             };
             patches.push(Witnessed { pair, poses, patch });
         }
-        scene.examine_at(bodies, patches, fresh, margin);
+        scene.examine_at(bodies, patches, fresh, margin, any_ccd);
     }
 
     collect_touches(bodies, &memory.patches, substep_cache, &mut memory.scratch, false);
@@ -1599,9 +1600,9 @@ pub(super) fn step_substep(
         }
     }
 
-    // Drift all bodies over substep `h` (with swept CCD barriers if `any_ccd`).
+    // Drift all bodies over substep `h` (with per-island swept CCD barriers if `any_ccd`).
     if any_ccd {
-        scene.travel(bodies, seen, memory)?;
+        ccd::travel_islands(scene, bodies, seen, memory)?;
     } else {
         scene.drift_all(bodies, h)?;
     }
@@ -1799,166 +1800,5 @@ pub(super) fn step_substep(
         }
     }
 
-    Ok(())
-}
-
-/// Instantaneous rigid impact solve invoked inside `Scene::travel` when a swept
-/// CCD cast intercepts a solid barrier mid-substep. Takes zero time: no gravity,
-/// springs, motors, or warm-start overwrites.
-pub(super) fn solve_impact(
-    scene: &Scene,
-    bodies: &mut [Rigid],
-    seen: &mut Observations,
-    memory: &mut Memory,
-) -> Result<()> {
-    let candidates = scene.candidates(bodies, BroadMode::Static(MARGIN))?;
-    let mut patches = Vec::with_capacity(candidates.len());
-    for pair @ (i, j) in candidates {
-        let patch = scene.patch_at(bodies, pair, MARGIN);
-        if !patch.contacts().is_empty() {
-            patches.push(Witnessed {
-                pair,
-                poses: [pose_bits(&bodies[i]), pose_bits(&bodies[j])],
-                patch,
-            });
-        }
-    }
-    if patches.is_empty() {
-        return Ok(());
-    }
-
-    // Separate sensor / non-dynamic touches from dynamic solid contacts.
-    let mut moving = Vec::new();
-    let mut global_to_local = vec![u32::MAX; bodies.len()];
-    let ensure = |i: usize, moving: &mut Vec<SolverBody>, map: &mut [u32]| -> u32 {
-        if map[i] == u32::MAX {
-            map[i] = moving.len() as u32;
-            moving.push(bodies[i].to_solver_body(i));
-        }
-        map[i]
-    };
-
-    let mut contacts = Vec::new();
-    for (idx, Witnessed { pair, patch, .. }) in patches.iter().enumerate() {
-        let pair @ (i, j) = *pair;
-        let Some(c) = patch.deepest() else { continue };
-        let sensor = bodies[i].body.sensor || bodies[j].body.sensor;
-        if sensor {
-            seen.record(pair, c, true)?;
-            continue;
-        }
-        if !bodies[i].dynamic() && !bodies[j].dynamic() {
-            seen.record(pair, c, false)?;
-            continue;
-        }
-        let la = ensure(i, &mut moving, &mut global_to_local);
-        let lb = ensure(j, &mut moving, &mut global_to_local);
-        let (a_rig, b_rig) = (&bodies[i], &bodies[j]);
-        let friction = (f64::from(a_rig.body.friction) * f64::from(b_rig.body.friction)).sqrt();
-        let restitution = f64::from(a_rig.body.restitution.max(b_rig.body.restitution));
-        // `hertz = 0.0` selects `Softness::RIGID` (`bias_rate = 0, mass_scale = 1, impulse_scale = 0`).
-        contacts.push(ContactConstraint::prepare(
-            (la, lb),
-            pair,
-            idx as u32,
-            &moving[la as usize],
-            &moving[lb as usize],
-            patch,
-            friction,
-            restitution,
-            0.0,
-            0.0,
-            f64::from(scene.config.contact_speed),
-            SLOP,
-            0.0,
-            None,
-        ));
-    }
-
-    if contacts.is_empty() {
-        return Ok(());
-    }
-
-    // Include any enabled joints touching bodies involved in this impact so
-    // rigid linkages transmit the impact instantaneously.
-    let mut joint_ws = JointWorkspace::new();
-    let mut joint_states = Vec::new();
-    for (l_idx, link) in scene.links.iter().enumerate() {
-        let (i, j) = link.pair;
-        if !bodies[i].enabled || !bodies[j].enabled {
-            continue;
-        }
-        if global_to_local[i] == u32::MAX && global_to_local[j] == u32::MAX {
-            continue;
-        }
-        let la = ensure(i, &mut moving, &mut global_to_local);
-        let lb = ensure(j, &mut moving, &mut global_to_local);
-        joint_states.push(JointState::from_impulses((la, lb), l_idx as u32, [V::ZERO; 2]));
-    }
-    if !joint_states.is_empty() {
-        // `h = 0.0` disables springs/motors and yields `Softness::RIGID` for joints.
-        joint_ws.build_substep(&scene.config.joints, &mut joint_states, &moving, 0.0, 0.0, false);
-    }
-
-    let iters = scene.bias_iters.max(4);
-    for _ in 0..iters {
-        if !joint_ws.rows.is_empty() {
-            joint_ws.solve(&mut moving, 0.0, false);
-        }
-        // `inv_h = 0.0` with `use_bias = true` and `Softness::RIGID` resolves both
-        // `eff_sep > 0` (at CAST_EPS) and `eff_sep <= 0` rigidly with zero bias.
-        for c in &mut contacts {
-            c.solve(&mut moving, 0.0, true);
-        }
-    }
-    for c in &mut contacts {
-        c.apply_restitution(&mut moving);
-        c.record_substep_impulse();
-    }
-
-    for sb in &moving {
-        if !sb.dynamic {
-            continue;
-        }
-        let r = &mut bodies[sb.global as usize];
-        r.v = sb.v;
-        r.w = sb.w;
-        if sb.woken {
-            r.wake();
-        }
-    }
-
-    for c in &contacts {
-        if !c.any_touched() {
-            continue;
-        }
-        if let Some(contact) = c.deepest_touched(&moving) {
-            let pair = c.global_pair;
-            let imp = c.total_event_impulse();
-            match seen.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
-                Ok(k) => {
-                    seen.0[k].1.deepen(contact);
-                    seen.0[k].1.impulse += imp;
-                }
-                Err(k) => seen.0.insert(
-                    k,
-                    (
-                        pair,
-                        Observation {
-                            contact,
-                            sensor: false,
-                            impulse: imp,
-                        },
-                    ),
-                ),
-            }
-        }
-        c.check_supports(&moving, |body_g, sup_g, n| {
-            let r = &mut bodies[body_g];
-            r.mark_support(sup_g, n.dot(r.up));
-        });
-    }
-    seen.check()?;
-    let _ = memory;
     Ok(())
 }
