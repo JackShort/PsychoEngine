@@ -3,7 +3,7 @@
 Dense sheets, each a model of its own, stand in two walls, one in front of the
 camera and one behind it. Small pages take the scene past the 1,024 of a browser:
 
-- For any target, some sheets keep conventional levels. The build must name each
+- With `target: "web"`, some sheets keep conventional levels. The build must name each
   of them, and say that a desktop game can lift the limit.
 - For the desktop alone, every sheet has clusters and the build says nothing.
   The web export must refuse the build and name its target.
@@ -112,7 +112,7 @@ def main():
         revision, "scene",
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        budgets(512),
+        budgets(512, "web"),
         dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
         dict(op="ui.set", source=dict(version=1, css="", jsx="""
 function view(u){return u.game.phase==="playing"?<screen/>:<screen><button id="begin" autofocus onPress="begin">Start</button></screen>}
@@ -121,11 +121,11 @@ function handle(e){if(e.action==="begin")command("start")}""")),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=FRONT["target"], fov=FRONT["fov"])),
         *placed)
 
-    # Any target: the browser's page limit holds, and the build says who missed out.
-    warning = named(build(c, revision, "any"))
+    # For browsers their page limit holds, and the build says who missed out.
+    warning = named(build(c, revision, "web"))
     assert warning, "The scene fits a browser. Raise --density."
     missed = {row["asset"]: row for row in warning["models"]}
-    print("Without a target:", warning["message"], flush=True)
+    print("For browsers:", warning["message"], flush=True)
     assert 0 < len(missed) == warning["count"] < len(names) and set(missed) < set(names), warning
     for row in missed.values():
         assert row["reason"] == "page budget" and str(BROWSER_PAGES) in row["message"] and row["scenes"] == ["initial"], row
