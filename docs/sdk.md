@@ -138,6 +138,18 @@ Within the spawning tick only the creating context may address the new generatio
 
 An entity created and retired in the same tick never enters a committed view. It consumes its generation and reservation, receives no lifecycle callbacks, and leaves no pending deliveries. Duplicate retirement aborts the whole tick. See the [serial and batch checks](../crates/world/src/sdk/lifecycle_tests.rs).
 
+### Calls on several threads
+
+All behavior calls of a tick read the state from before it, so outside the browser the engine makes them on several threads. A game does not notice: its state and its errors are the same on any number of threads and in the browser. The world script is one call and runs before them.
+
+Three things need the order of the calls. The engine makes such a call again in its turn, so write them as you like, but they gain little from more threads:
+
+- `c.spawn`, if an earlier call took the free slot.
+- `route` and `routeCheck` in `c.scene`. Use `navigate` for actors that follow a route.
+- `spots` and navigation reports, after a route search in the same tick.
+
+A batch is one call with up to 128 owners. Batches save the most work, single calls spread better. With a few hundred owners or more and many threads, measure both.
+
 ## Query a committed view
 
 A behavior declares each readable component. Spatial filters also require `Transform`. `read`, `readMany` and selection results are detached. Editing a returned object does not affect a later query in the same batch. Use `write` to stage a validated change. Spawned handles become readable in the next committed view.

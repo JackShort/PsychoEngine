@@ -47,21 +47,22 @@ impl std::ops::Deref for Visible {
 pub(super) struct Places {
     of: Option<Visible>,
     /// Empty if somebody is nowhere. Then queries go through all actors.
-    index: Option<PointIndex>,
+    index: Option<Arc<PointIndex>>,
 }
 impl Places {
-    fn prepare(scene: &mut scene::Scene) {
+    fn prepare(scene: &scene::Scene) -> Option<Arc<PointIndex>> {
         let visible = &scene.world.visible;
-        if !scene.places.of.as_ref().is_some_and(|of| Arc::ptr_eq(&of.0, &visible.0)) {
-            scene.places = Self { of: Some(visible.clone()), index: None };
-        } else if scene.places.index.is_none() {
+        let mut places = scene.places.lock().unwrap_or_else(|e| e.into_inner());
+        if !places.of.as_ref().is_some_and(|of| Arc::ptr_eq(&of.0, &visible.0)) {
+            *places = Self { of: Some(visible.clone()), index: None };
+        } else if places.index.is_none() {
             let index = PointIndex::new(visible.iter().map(|id| actor_translation(scene, id)));
-            scene.places.index = Some(index.unwrap_or_default());
+            places.index = Some(Arc::new(index.unwrap_or_default()));
         }
+        places.index.clone()
     }
     /// The actors in a box in ascending order, if that is known without asking all of them.
-    fn within(&self, min: [f64; 3], max: [f64; 3]) -> Option<Vec<usize>> {
-        let index = self.index.as_ref()?;
+    fn within(index: &PointIndex, min: [f64; 3], max: [f64; 3]) -> Option<Vec<usize>> {
         let mut found = Vec::new();
         let stats = index.visit(min, max, |i, _| found.push(i));
         found.sort_unstable();
@@ -288,7 +289,7 @@ fn write_body_fields<'a>(
         set(cx, obj, "autoInertia", Val::bool(def.inertia.is_none()))?;
     }
     if include_world_pos_nav
-        && let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id))
+        && let Some(nav) = scene.route_report(id)
     {
         let v = json_val(cx, &nav)?;
         set(cx, obj, "navigation", v)?;
@@ -538,7 +539,7 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
             }
             if let Some(body) = scene.physics.pose(id) {
                 write_body_fields(cx, o, scene, id, body, true)?;
-            } else if let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id)) {
+            } else if let Some(nav) = scene.route_report(id) {
                 let v = json_val(cx, &nav)?;
                 set(cx, o, "navigation", v)?;
             }
@@ -657,7 +658,7 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                             }
                         }
                         "navigation" => {
-                            if let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id)) {
+                            if let Some(nav) = scene.route_report(id) {
                                 let v = json_val(cx, &nav)?;
                                 set(cx, o, "navigation", v)?;
                             }
@@ -914,7 +915,7 @@ fn read_agg_value(scene: &scene::Scene, id: &str, comp: &str, path: &[AggSeg]) -
                 }
                 val["autoInertia"] = json!(def.inertia.is_none());
                 if include_nav
-                    && let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id))
+                    && let Some(nav) = scene.route_report(id)
                 {
                     val["navigation"] = nav;
                 }
@@ -1209,7 +1210,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
 
     let mut region = None;
     if radius.is_some() || min.is_some() || max.is_some() {
-        Places::prepare(scene);
+        let places = Places::prepare(scene);
         let (mut lo, mut hi) = (min.unwrap_or([f64::NEG_INFINITY; 3]), max.unwrap_or([f64::INFINITY; 3]));
         if let (Some(c), Some(r)) = (near, radius) {
             for i in 0..3 {
@@ -1218,17 +1219,14 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
                 (lo[i], hi[i]) = (lo[i].max(c[i] - r), hi[i].min(c[i] + r));
             }
         }
-        region = Some((lo, hi));
+        region = places.map(|places| (places, lo, hi));
     }
-    let plan = scene
-        .stage
-        .plan
-        .as_ref()
-        .ok_or("missing SDK plan for query")?;
+    let stage = scene.stage.clone();
+    let plan = stage.plan.as_ref().ok_or("missing SDK plan for query")?;
     // Every query counts all visible actors, however few of them it looks at.
     let (before, all) = (scene.world.visits, scene.world.visible.len());
     let after = visited(&mut scene.world.visits, all)?;
-    let some = region.and_then(|(lo, hi)| scene.places.within(lo, hi));
+    let some = region.and_then(|(places, lo, hi)| Places::within(&places, lo, hi));
     let mut found: Vec<(usize, f64)> = Vec::new();
     for i in 0..some.as_ref().map_or(all, Vec::len) {
         let idx = some.as_ref().map_or(i, |some| some[i]);

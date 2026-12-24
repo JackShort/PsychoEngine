@@ -232,7 +232,7 @@ impl Game{
         std::panic::set_hook(Box::new(|info|web_sys::console::error_1(&info.to_string().into())));
         let project=Project::from_text(project).map_err(err)?;
         let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
-        run.rules.preflight().map_err(err)?;
+        run.warm().map_err(err)?;
         let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
         game.sync_level()?;
         Ok(game)

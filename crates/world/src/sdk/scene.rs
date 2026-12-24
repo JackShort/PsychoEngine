@@ -9,7 +9,10 @@ use crate::{
     physics::{CharacterMove, FrameQueries, PhysicsQuery, ScanStats},
 };
 use psychoscript::{Args, HostCtx, HostFunction, Val};
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
 const ITEMS: usize = usize::MAX / 2;
 const PREVIEWS: usize = usize::MAX / 2;
@@ -71,7 +74,8 @@ struct Invocation {
     before: ScanStats,
     meter: Meter,
 }
-pub(super) struct Scene {
+/// The state from before the tick. All calls of a tick read it, on any thread.
+pub(super) struct Frozen {
     pub(super) tick: u32,
     seed: u32,
     pub(super) physics: Physics,
@@ -85,17 +89,56 @@ pub(super) struct Scene {
     weather: crate::climate::Weather,
     pub(super) navigation: Option<Agents>,
     pub(super) stage: Arc<Stage>,
+    pub(super) places: Mutex<world_view::Places>,
+}
+/// What makes the order of the calls count. Route searches share a budget, and the first one of a
+/// tick can rebuild a part of the navigation mesh.
+#[derive(Default)]
+pub(super) struct Turn {
+    /// A call asked for a route ahead of its turn.
+    pub early: bool,
+    /// A call read what a route search can change.
+    pub mesh: std::cell::Cell<bool>,
+    /// A route was searched in its turn.
+    searched: bool,
+}
+/// What the calls on one thread see and use.
+pub(super) struct Scene {
+    frozen: Arc<Frozen>,
     access: Invocation,
     pub(super) world: world_view::WorldScope,
-    pub(super) places: world_view::Places,
     reservation: Reservation,
+    turn: Turn,
     hits: usize,
     previews: usize,
     traffic: usize,
 }
+impl std::ops::Deref for Scene {
+    type Target = Frozen;
+    fn deref(&self) -> &Frozen {
+        &self.frozen
+    }
+}
 impl Scene {
+    fn new(frozen: Arc<Frozen>) -> Self {
+        Self {
+            frozen,
+            access: Invocation::default(),
+            world: world_view::WorldScope::default(),
+            reservation: Reservation::default(),
+            turn: Turn::default(),
+            hits: 0,
+            previews: 0,
+            traffic: 0,
+        }
+    }
     pub(super) fn previous_poses(&self) -> &Map<String, Presentation> {
         &self.previous
+    }
+    /// How an actor gets on with its route.
+    pub(super) fn route_report(&self, id: &str) -> Option<Value> {
+        self.turn.mesh.set(true);
+        self.navigation.as_ref()?.report(id)
     }
 }
 
@@ -115,7 +158,7 @@ impl<'a> Guard<'a> {
                 return Err("nested SDK scene dispatch".into());
             }
             let (native_states, native_extra) = game.native_states.take_for_registry(&stage.native_plugins);
-            *slot = Some(Scene {
+            *slot = Some(Scene::new(Arc::new(Frozen {
                 tick,
                 seed,
                 weather: game.weather(&stage).clone(),
@@ -129,21 +172,17 @@ impl<'a> Guard<'a> {
                 members: store.members.clone(),
                 npc: game.npc.take(),
                 navigation: game.navigation.take(),
-                access: Invocation::default(),
-                world: world_view::WorldScope::default(),
-                places: world_view::Places::default(),
-                reservation: Reservation::default(),
-                hits: 0,
-                previews: 0,
-                traffic: 0,
-            });
+                places: Mutex::default(),
+            })));
             Ok(())
         })?;
         Ok(Self(Some(game)))
     }
     fn restore(&mut self) -> Option<Reservation> {
         let game = self.0.take()?;
-        let scene = CURRENT.with(RefCell::take)?;
+        let Scene { frozen, reservation, .. } = CURRENT.with(RefCell::take)?;
+        // The seats of other threads are gone by now.
+        let scene = Arc::into_inner(frozen)?;
         game.native_states
             .restore_from_registry(scene.native_states, scene.native_extra);
         game.poses = scene.poses;
@@ -152,7 +191,7 @@ impl<'a> Guard<'a> {
         game.physics = scene.physics;
         game.npc = scene.npc;
         game.navigation = scene.navigation;
-        Some(scene.reservation)
+        Some(reservation)
     }
     pub fn finish(mut self) -> Result<Reservation> {
         self.restore().ok_or("lost SDK scene barrier".into())
@@ -162,6 +201,38 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+/// A place at the same frozen state for the calls of one thread, until it is dropped.
+pub(super) struct Seat(Option<Scene>);
+impl Seat {
+    pub fn take(frozen: &Arc<Frozen>) -> Self {
+        Self(CURRENT.with(|cell| cell.replace(Some(Scene::new(frozen.clone())))))
+    }
+}
+impl Drop for Seat {
+    fn drop(&mut self) {
+        CURRENT.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+/// The state that the calls of this tick read.
+pub(super) fn frozen() -> Result<Arc<Frozen>> {
+    current(|s| Ok(s.frozen.clone()))
+}
+/// What the calls since the last question did that depends on their turn.
+pub(super) fn turn() -> Result<Turn> {
+    current(|s| Ok(std::mem::take(&mut s.turn)))
+}
+/// Whether a route was searched in this tick, in its turn.
+pub(super) fn searched() -> bool {
+    current(|s| Ok(s.turn.searched)).unwrap_or(true)
+}
+/// Count the scene queries of a call that another thread made.
+pub(super) fn add_queries(n: usize) -> Result<()> {
+    current(|s| {
+        s.reservation.queries += n;
+        Ok(())
+    })
 }
 
 pub(super) fn with_current<T>(f: impl FnOnce(&mut Scene) -> Result<T>) -> Result<T> {
@@ -210,7 +281,7 @@ pub(super) fn begin(
     })
 }
 /// What the calls of a tick have used of its scene limits.
-pub(super) struct Used([usize; 4]);
+pub(super) struct Used(pub [usize; 4]);
 pub(super) fn used() -> Result<Used> {
     current(|s| Ok(Used([s.reservation.queries, s.hits, s.previews, s.traffic])))
 }
@@ -419,16 +490,24 @@ impl Scene {
                     .map_err(Clone::clone)?
                     .as_ref()
                     .ok_or("route queries need play.navigation")?;
+                // Ahead of its turn a call fails here, even if its script catches the error.
+                let Some(frozen) = Arc::get_mut(&mut self.frozen) else {
+                    self.turn.early = true;
+                    return Err("route searches wait for their turn".into());
+                };
+                self.turn.searched = true;
+                let Frozen { navigation, native_states, physics, tick, .. } = frozen;
                 let native = stage.native_plugins.iter().find_map(|p| {
-                    let state = self.native_states.get(p.id())?;
+                    let state = native_states.get(p.id())?;
                     p.water_field(state.as_ref())
                 });
-                self.navigation
+                navigation
                     .as_mut()
                     .ok_or("navigation state unavailable")?
-                    .query_with_water(mesh, terrain, &self.physics, self.tick, request, &crate::navigation::walk::Frame::of(stage), native)
+                    .query_with_water(mesh, terrain, physics, *tick, request, &crate::navigation::walk::Frame::of(stage), native)
             }
             "spots" => {
+                self.turn.mesh.set(true);
                 let mesh = stage
                     .walk
                     .as_ref()

@@ -67,6 +67,13 @@ pub struct Run{
  pub(crate) exchange:crate::progress::Exchange,
 }
 impl Run{
+ /// Get the VMs of the game ready, so that the first tick need not start them.
+ pub fn warm(&mut self)->Result<()>{
+     self.rules.preflight()?;
+     let calls=self.state.play.as_ref().and_then(|g|g.sdk.as_ref()).zip(self.nav.stage.as_ref().and_then(|s|s.plan.as_ref()))
+         .map_or(0,|(store,plan)|crate::sdk::calls(store,&plan.config));
+     self.rules.warm(calls)
+ }
  pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
      Self::new_with_navigation(project,code,seed,seat,&[])
  }

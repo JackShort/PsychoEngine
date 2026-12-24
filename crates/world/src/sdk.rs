@@ -523,4 +523,4 @@ pub fn link(project:&Project,game:&str)->Result<crate::Program>{
     text.push_str("\n}\nreturn {step:runFrame}\n");
     Ok(text)
 }
-pub(crate) use dispatch::dispatch;
+pub(crate) use dispatch::{SDK_CALL_PARALLEL_THRESHOLD, calls, dispatch};

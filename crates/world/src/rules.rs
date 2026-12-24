@@ -18,18 +18,104 @@ pub use timing::ScriptTiming;
 pub(crate) mod values;
 pub use values::FrameActors;
 use crate::Result;
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,Weak,atomic::{AtomicUsize,Ordering::Relaxed}}};
 use psychoscript::{HostCtx, CompiledModule, DisabledClock, DisabledRandom, LiveSession, ProgramOptions, Limits, Root, Runtime, Val};
 
 pub struct Rules {
-    vm:Option<LiveSession>,
-    entry:Root,
-    module:CompiledModule,
+    /// Gone after an error.
+    machine:Option<Machine>,
+    crew:Arc<Crew>,
     /// The last call ran out of steps.
     exhausted:bool,
-    /// How many rows the VM has the SDK's functions for.
-    places:usize,
     pub invocations:u64,
     pub evaluated:u64
+}
+/// A VM with a script in it. It stays on its thread.
+struct Machine{
+    vm:LiveSession,
+    entry:Root,
+    /// How many rows it has the SDK's functions for.
+    places:usize,
+}
+impl Machine{
+    fn start(m:&CompiledModule)->Result<Self>{
+        let mut vm=LiveSession::start_boot_only(&runtime(),&ProgramOptions::new()).map_err(error)?;
+        let entry=vm.enter(|ctx|{
+            let value=ctx.eval_compiled(m).map_err(|e|ctx.format_val(e))?;
+            ctx.root(value).ok_or_else(||"failed to pin gameplay entry point".to_string())
+        }).map_err(error)??;
+        Ok(Self{vm,entry,places:0})
+    }
+}
+/// What all VMs with the same script share. A script can't leave anything in one for a later call,
+/// so any of them can make a call, for any run of the game.
+#[doc(hidden)]
+pub struct Crew{
+    module:CompiledModule,
+    digest:String,
+    /// Modules whose calls ahead of their turn were for nothing, and for how many passes they stay
+    /// in order.
+    paused:Mutex<BTreeMap<String,u32>>,
+}
+std::thread_local!{
+    /// The VMs that this thread keeps for calls ahead of their turn, and whose they are.
+    static HANDS:std::cell::RefCell<Vec<(Weak<Crew>,Machine)>>=const{std::cell::RefCell::new(vec![])};
+}
+impl Crew{
+    fn of(code:&[u8])->Result<Arc<Self>>{
+        static CREWS:Mutex<Vec<Weak<Crew>>>=Mutex::new(vec![]);
+        let digest=crate::digest(code);
+        let mut crews=CREWS.lock().unwrap_or_else(|e|e.into_inner());
+        crews.retain(|crew|crew.strong_count()>0);
+        if let Some(crew)=crews.iter().filter_map(Weak::upgrade).find(|crew|crew.digest==digest){return Ok(crew)}
+        let module=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
+        let crew=Arc::new(Self{module,digest,paused:Default::default()});
+        crews.push(Arc::downgrade(&crew));
+        Ok(crew)
+    }
+    /// The modules that stay in order in this pass.
+    pub(crate) fn paused(&self)->BTreeSet<String>{
+        let mut paused=self.paused.lock().unwrap_or_else(|e|e.into_inner());
+        let now=paused.keys().cloned().collect();
+        paused.retain(|_,left|{*left-=1;*left>0});
+        now
+    }
+    pub(crate) fn pause(&self,module:&str){self.paused.lock().unwrap_or_else(|e|e.into_inner()).insert(module.into(),60);}
+    fn take(&self)->Option<Machine>{
+        HANDS.with_borrow_mut(|hands|{
+            hands.retain(|(of,_)|of.strong_count()>0);
+            let at=hands.iter().position(|(of,_)|std::ptr::eq(of.as_ptr(),self))?;
+            Some(hands.swap_remove(at).1)
+        })
+    }
+    fn keep(self:&Arc<Self>,machine:Machine){HANDS.with_borrow_mut(|hands|hands.push((Arc::downgrade(self),machine)))}
+    /// This thread's VM, or a new one.
+    pub(crate) fn hand(self:&Arc<Self>)->Hand{
+        Hand(Rules{machine:self.take(),crew:self.clone(),exhausted:false,invocations:0,evaluated:0})
+    }
+    /// Start the VMs of `threads` threads, so that the first tick need not.
+    fn warm(self:&Arc<Self>,threads:usize){
+        let (begun,start)=(AtomicUsize::new(0),std::time::Instant::now());
+        crate::parallel::par_map_seated(&vec![();threads],2,||(),|_,()|{
+            // A script that fails here fails again in the tick, where it is reported.
+            let _=self.hand().0.preflight();
+            // Nobody takes the place of a thread that is still waking up.
+            begun.fetch_add(1,Relaxed);
+            while begun.load(Relaxed)<threads&&start.elapsed()<std::time::Duration::from_millis(20){std::thread::yield_now()}
+        });
+    }
+}
+/// A thread's own VM for calls ahead of their turn. The thread keeps it for the next tick.
+pub(crate) struct Hand(Rules);
+impl OrderPolicy for Hand{
+    fn call(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        if self.0.machine.is_none(){self.0.machine=Some(Machine::start(&self.0.crew.module)?);}
+        self.0.call(frame,budget,clock,sample)
+    }
+    fn renew(&mut self)->Result<bool>{self.0.renew()}
+}
+impl Drop for Hand{
+    fn drop(&mut self){if let Some(machine)=self.0.machine.take(){self.0.crew.keep(machine)}}
 }
 fn error(d:psychoscript::Diagnostic)->String{
     let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
@@ -87,17 +173,20 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
 }
 impl Rules{
     pub fn new(code:&[u8])->Result<Self>{
-        let m=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
-        let (vm,entry)=Self::start(&m)?;
-        Ok(Self{vm:Some(vm),entry,module:m,exhausted:false,places:0,invocations:0,evaluated:0})
+        let crew=Crew::of(code)?;
+        Ok(Self{machine:Some(Machine::start(&crew.module)?),crew,exhausted:false,invocations:0,evaluated:0})
     }
-    fn start(m:&CompiledModule)->Result<(LiveSession,Root)>{
-        let mut vm=LiveSession::start_boot_only(&runtime(),&ProgramOptions::new()).map_err(error)?;
-        let entry=vm.enter(|ctx|{
-            let value=ctx.eval_compiled(m).map_err(|e|ctx.format_val(e))?;
-            ctx.root(value).ok_or_else(||"failed to pin gameplay entry point".to_string())
-        }).map_err(error)??;
-        Ok((vm,entry))
+    fn vm(&mut self)->Result<&mut LiveSession>{
+        self.machine.as_mut().map(|m|&mut m.vm).ok_or("invalidated gameplay VM, restore a committed checkpoint".into())
+    }
+    /// As `preflight`, for the VMs of the other threads that `calls` in one tick would use.
+    pub(crate) fn warm(&mut self,calls:usize)->Result<()>{
+        let threads=crate::parallel::worker_count(calls,crate::sdk::SDK_CALL_PARALLEL_THRESHOLD);
+        if threads>1&&let Some(crew)=self.lend(){
+            crew.warm(threads);
+            self.reclaim()?;
+        }
+        Ok(())
     }
     /// Prime bytecode and lazy host-call stubs outside the first frame. Use the same
     /// tick-zero preflight accepted by the compiler, without executing a live gameplay step.
@@ -108,14 +197,14 @@ impl Rules{
             if reply.as_bool()!=Some(true){return Err("invalid gameplay preflight result".into())}
             Ok(())
         })?;
-        self.vm.as_mut().ok_or("invalidated gameplay VM")?.collect_garbage();
+        self.vm()?.collect_garbage();
         self.invocations=0;self.evaluated=0;Ok(())
     }
-    pub fn heap_bytes(&self)->usize{self.vm.as_ref().map_or(0,LiveSession::heap_bytes)}
+    pub fn heap_bytes(&self)->usize{self.machine.as_ref().map_or(0,|m|m.vm.heap_bytes())}
     /// Shared VM snapshot for developer tools. The runtime estimates live
     /// reachability and backing capacity using different memory models.
     pub fn memory_estimate(&self)->Option<serde_json::Value>{
-        let vm=self.vm.as_ref()?;
+        let vm=&self.machine.as_ref()?.vm;
         let b=vm.allocated_bytes();
         Some(serde_json::json!({
             "shared":true,"estimated":true,"unit":"bytes","retained":vm.heap_bytes(),
@@ -127,12 +216,12 @@ impl Rules{
             "scope":"VM at the committed cursor. Allocated includes backing capacity. Retained uses the heap-limit model. Do not sum the two."
         }))
     }
-    pub(crate) fn invalidate(&mut self){self.vm=None;}
+    pub(crate) fn invalidate(&mut self){self.machine=None;}
     // A thrown exception and a hard interpreter limit must both retire the
     // session. Only replay or reset may create a successor from trusted code.
     fn enter<T>(&mut self,limits:&Limits,f:impl FnOnce(&mut HostCtx<'_>,Root)->Result<T>)->Result<T>{
-        let vm=self.vm.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
-        let result=vm.enter_with(limits,|c|f(c,self.entry));
+        let Machine{vm,entry,..}=self.machine.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
+        let result=vm.enter_with(limits,|c|f(c,*entry));
         self.exhausted=result.as_ref().is_err_and(|d|d.kind==psychoscript::DiagnosticKind::StepExceeded);
         let result=result.map_err(error).and_then(|r|r);
         if result.is_err(){self.invalidate()}
@@ -141,6 +230,23 @@ impl Rules{
 }
 #[cfg(test)]
 impl Rules{
+    /// The VMs of all threads for this script, and the bytes that they take together.
+    pub(crate) fn crew_memory(&mut self)->[u64;2]{
+        let crew=self.lend().unwrap();
+        let (begun,start)=(AtomicUsize::new(0),std::time::Instant::now());
+        let seen=Mutex::new(BTreeMap::new());
+        crate::parallel::par_map_seated(&[();16],2,||(),|_,()|{
+            if let Some(machine)=crew.take(){
+                seen.lock().unwrap().insert(format!("{:?}",std::thread::current().id()),machine.vm.allocated_bytes().total() as u64);
+                crew.keep(machine);
+            }
+            begun.fetch_add(1,Relaxed);
+            while begun.load(Relaxed)<16&&start.elapsed()<std::time::Duration::from_millis(200){std::thread::yield_now()}
+        });
+        self.reclaim().unwrap();
+        let seen=seen.into_inner().unwrap();
+        [seen.len() as u64,seen.values().sum()]
+    }
     pub(crate) fn in_script(&mut self,f:impl FnOnce(&mut HostCtx<'_>)->Result<()>){self.enter(&limits(),|c,_|f(c)).unwrap()}
 }
 /// What a call hands to its script.
@@ -186,6 +292,16 @@ impl CallFrame for WithActors<'_>{
 /// Common boundary for the real rule module and a native reference implementation in tests.
 pub trait OrderPolicy{
     fn retained(&self)->usize{0}
+    /// What other threads need to make calls to the same script. The VM of this one goes along,
+    /// until `reclaim`.
+    #[doc(hidden)]
+    fn lend(&mut self)->Option<Arc<Crew>>{None}
+    /// Take the VM back.
+    #[doc(hidden)]
+    fn reclaim(&mut self)->Result<()>{Ok(())}
+    /// Count a call that another VM made.
+    #[doc(hidden)]
+    fn credit(&mut self){}
     /// Whether the last call ran out of steps. If so, the VM starts anew.
     fn renew(&mut self)->Result<bool>{Ok(false)}
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,_clock:fn()->f64,_sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
@@ -251,6 +367,17 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
     })
 }
 impl OrderPolicy for Rules{
+    fn lend(&mut self)->Option<Arc<Crew>>{
+        self.crew.keep(self.machine.take()?);
+        Some(self.crew.clone())
+    }
+    fn reclaim(&mut self)->Result<()>{
+        // A call that failed took its VM with it. It is made again in order, and needs one.
+        let machine=match self.crew.take(){Some(m)=>m,None=>Machine::start(&self.crew.module)?};
+        self.machine=Some(machine);
+        Ok(())
+    }
+    fn credit(&mut self){self.invocations+=1;self.evaluated+=1;}
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
         let s=scale.clamp(1,64);
@@ -271,8 +398,7 @@ impl OrderPolicy for Rules{
     fn retained(&self)->usize{self.heap_bytes()}
     fn renew(&mut self)->Result<bool>{
         if !std::mem::take(&mut self.exhausted){return Ok(false)}
-        let (vm,entry)=Self::start(&self.module)?;
-        self.vm=Some(vm);self.entry=entry;self.places=0;
+        self.machine=Some(Machine::start(&self.crew.module)?);
         Ok(true)
     }
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
@@ -588,7 +714,7 @@ impl Rules{
     /// Make the SDK's functions for a call with so many rows. Its steps count for no call, so
     /// one takes the same steps whatever this VM ran before.
     fn reserve(&mut self,rows:usize)->Result<()>{
-        if rows<=self.places{return Ok(())}
+        if self.machine.as_ref().is_some_and(|m|rows<=m.places){return Ok(())}
         let want=rows.next_power_of_two();
         let made=self.enter(&limits(),|c,entry|{
             let f=c.get_root(entry).ok_or("missing gameplay module")?;
@@ -596,7 +722,7 @@ impl Rules{
             Ok(reply.as_f64())
         })?;
         // A script without the SDK has none to make.
-        self.places=made.map_or(usize::MAX,|n|n as usize);
+        if let Some(m)=&mut self.machine{m.places=made.map_or(usize::MAX,|n|n as usize);}
         Ok(())
     }
 }

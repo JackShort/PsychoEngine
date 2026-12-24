@@ -1,4 +1,6 @@
 use crate::*;
+#[path="thread_tests.rs"]
+mod thread_tests;
 #[path="lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path="projection_tests.rs"]
