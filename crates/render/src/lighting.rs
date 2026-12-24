@@ -1,4 +1,4 @@
-use art::{*,scene::{BoxProxy,Radiance,Manifest},trace::boxes::{flatten,BoxTree}};
+use art::{*,scene::{BoxProxy,Radiance,Manifest},trace::boxes::{flatten,BoxTree,Model}};
 use wgpu::{self as w,Buffer,BufferUsages as B};
 use super::gpu::*;
 use bytemuck::{Pod,Zeroable};
@@ -421,6 +421,10 @@ impl Chosen{
     /// The end of a frame.
     fn keep(&mut self){self.before.clone_from(&self.place)}
 }
+/// The owners of boxes, which are the runs of the same tag.
+fn owners(boxes:&[BoxProxy])->Vec<Model>{
+    boxes.chunk_by(|a,b|a.min[3]==b.min[3]).map(|v|Model{key:v[0].min[3]as i32 as u32,boxes:v.len()as u32}).collect()
+}
 /// The boxes that only one of two lists has. Things that come and go at several
 /// places of a list leave everything between them as it was.
 fn came_or_went(old:&[BoxProxy],now:&[BoxProxy])->Vec<BoxProxy>{
@@ -817,10 +821,12 @@ impl Transport{
     let lit=if relight{self.lit_volumes(lights)}else{None};
     if relight||changed||tiles_shifted{self.assign(q,lights)}
     f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
+    // A box names its owner until the planes take that place.
+    let models=owners(&dynamic);
     let (previous_tree,previous_nodes)=(self.nodes.len(),self.nodes.len()+self.rigid.rows.len());
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed,relight);
-    let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len());
+    let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len(),&models);
     self.last=dynamic;
     self.chosen.keep();
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
