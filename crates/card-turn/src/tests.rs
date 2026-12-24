@@ -8,6 +8,7 @@ use std::{
 };
 
 const CHILD: &str = "PSYCHOENGINE_CARD_TURN_CHILD";
+const WORKER: &str = "PSYCHOENGINE_CARD_TURN_WORKER";
 
 fn turns(most: usize, patience: Duration) -> &'static Turns {
     Box::leak(Box::new(Turns::new(most, patience)))
@@ -91,6 +92,11 @@ fn the_child() {
     let Some(path) = std::env::var_os(CHILD) else { return };
     // Where the parent has the card, the child does not ask for the lock.
     let _held = if std::env::var_os(PARENT).is_some() { None } else { Some(hold(Path::new(&path)).unwrap()) };
+    // It reads the same pipe as this process, so it stays when this one is stopped.
+    let _worker = std::env::var_os(WORKER).map(|_| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["tests::the_child", "--exact", "--nocapture"]).env(PARENT, "1").env_remove(WORKER).spawn().unwrap()
+    });
     println!("\nthe child holds it");
     // Until the parent closes the pipe or stops this process.
     let _ = io::stdin().read(&mut [0]);
@@ -98,8 +104,9 @@ fn the_child() {
 #[test]
 fn one_process_has_the_card_until_it_ends() {
     let path = std::env::temp_dir().join(format!("psychoengine-card-turn-{}.lock", std::process::id()));
-    let mut first = child(&path, |_| ());
+    let mut first = child(&path, |command| _ = command.env(WORKER, "1"));
     until_held(&mut first);
+    let mut worker = first.stdin.take().unwrap();
     let file = File::open(&path).unwrap();
     assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
 
@@ -116,6 +123,8 @@ fn one_process_has_the_card_until_it_ends() {
     first.wait().unwrap();
     let (mut second, held) = waits.join().unwrap();
     assert!(held > stopped);
+    // The worker that the first left behind still reads, and did not keep the lock.
+    worker.write_all(b"x").unwrap();
 
     // A child that works for a test has no lock to wait for.
     let mut third = child(&path, |command| _ = command.env(PARENT, "1"));
