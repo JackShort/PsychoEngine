@@ -5,7 +5,7 @@ use world::physics::ragdoll::{Bone, Options, Ragdoll};
 use world::physics::{Joint, JointKind, Spring};
 use world::{Body, BodyKind, Physics, PhysicsConfig, Shape};
 
-pub const NAMES: [&str; 5] = ["boxes", "spheres", "chains", "ragdolls", "machines"];
+pub const NAMES: [&str; 7] = ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles"];
 
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 
@@ -39,6 +39,33 @@ fn boxes(n: usize) -> Physics {
         let z = (column / side) as f32 * 1.1;
         let shape = Shape::Box { half_extents: [0.25; 3] };
         w.insert(&format!("b{i:05}"), &dynamic(shape), [x, 0.26 + level * 0.52, z], IDENTITY).unwrap();
+    }
+    w
+}
+
+/// The stacks of `boxes`, and a ball that rolls past them without end. With no
+/// boxes it is the ball alone.
+fn roller(n: usize) -> Physics {
+    let mut w = boxes(n);
+    let ball = Body { velocity: [1., 0., 0.], can_sleep: false, ..dynamic(Shape::Sphere { radius: 0.3 }) };
+    w.insert("ball", &ball, [0., 0.3, -1.5], IDENTITY).unwrap();
+    w
+}
+
+/// Separate boxes and 32 balls that never stop, rolling between them, over them
+/// and against them. Most boxes sleep, and a few wake in many ticks.
+fn skittles(n: usize) -> Physics {
+    let mut w = world(vec![]);
+    let side = ((n as f32).sqrt().ceil() as usize).max(1);
+    for i in 0..n {
+        let at = [(i % side) as f32 * 1.2, 0.25, (i / side) as f32 * 1.2];
+        w.insert(&format!("b{i:05}"), &dynamic(Shape::Box { half_extents: [0.24, 0.25, 0.24] }), at, IDENTITY).unwrap();
+    }
+    for k in 0..32 {
+        let ball = Body { velocity: [3., 0., 0.4], can_sleep: false, ..dynamic(Shape::Sphere { radius: 0.2 }) };
+        // Half of the IDs sort before the boxes and half after them.
+        let id = format!("{}{k:02}", if k % 2 == 0 { "a" } else { "z" });
+        w.insert(&id, &ball, [-0.6, 0.2, 0.6 + k as f32 * side as f32 * 0.03], IDENTITY).unwrap();
     }
     w
 }
@@ -245,6 +272,8 @@ pub fn scene(name: &str, n: usize) -> Physics {
         "chains" => chains(n),
         "ragdolls" => ragdolls(n),
         "machines" => machines(n),
+        "roller" => roller(n),
+        "skittles" => skittles(n),
         other => panic!("unknown scene {other}. Expected one of {NAMES:?}"),
     }
 }

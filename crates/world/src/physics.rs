@@ -1160,10 +1160,13 @@ impl Physics {
         } else {
             None
         };
-        let state = &mut *self.0;
-        let entry = state.bodies.get_mut(id).ok_or_else(|| format!("Unknown body {id}"))?;
+        if matches!(action, BodyAction::Frame(_)) {
+            // The body may join another group.
+            self.0.forget();
+        }
+        let (entry, config) = self.0.touch(id).ok_or_else(|| format!("Unknown body {id}"))?;
         let was_frame = entry.pose.frame.clone();
-        motion::apply(entry, action, state.config.plane)?;
+        motion::apply(entry, action, config.plane)?;
         if entry.pose.frame != was_frame {
             entry.frame_motion = seed_motion;
         }
@@ -1208,6 +1211,13 @@ impl Physics {
             solver::rest(need);
             return Ok(());
         }
+        if self.0.groups().is_some() {
+            if tick > 0 && water_y.is_finite() && self.step_groups(terrain, water_y, tick, water).is_ok() {
+                return Ok(());
+            }
+            // An error is rare. A full tick finds the one to report.
+            self.0.forget();
+        }
         self.check_links()?;
         if tick == 0 {
             return Err("Physics step must end at a positive tick".into());
@@ -1219,13 +1229,49 @@ impl Physics {
             solver::rest(0);
             return Ok(());
         }
-        let moves = self.moves(terrain)?;
-        let wheels = self.wheels(terrain)?;
-        let still = solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)?;
-        if let Some(need) = still {
-            self.0.settle(terrain, water_y, need);
+        let entries = self.0.bodies.iter().collect::<Vec<_>>();
+        let moves = self.moves(terrain, &entries)?;
+        let wheels = self.wheels(terrain, &entries)?;
+        let (state, groups, watch) = self.0.parts();
+        if let solver::Done::Tick(found) =
+            solver::step(state, None, Some(watch), terrain, water_y, tick, &moves, &wheels, water)?
+        {
+            *groups = found;
         }
         Ok(())
+    }
+    /// A tick that leaves out the groups that rest.
+    fn step_groups(
+        &mut self,
+        terrain: &Terrain,
+        water_y: f32,
+        tick: u32,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<()> {
+        if let (_, Some(groups), _) = self.0.parts() {
+            groups.refresh();
+        }
+        let (mut moves, mut wheels) = Default::default();
+        // Only an action asks a body to walk or to drive.
+        if let Some(groups) = self.0.groups().filter(|g| g.asked) {
+            let entries = groups.entries(&self.0.bodies);
+            (moves, wheels) = (self.moves(terrain, &entries)?, self.wheels(terrain, &entries)?);
+        }
+        for id in wheels.forces.keys() {
+            self.0.touch(id);
+        }
+        while let (state, Some(groups), watch) = self.0.parts() {
+            groups.asked = false;
+            groups.refresh();
+            let done = solver::step(state, Some(groups), Some(watch), terrain, water_y, tick, &moves, &wheels, water)?;
+            if let solver::Done::Tick(found) = done {
+                if let Some(found) = found {
+                    *self.0.parts().1 = Some(found);
+                }
+                return Ok(());
+            }
+        }
+        Err("A body without a group was pushed".into())
     }
 }
 
@@ -1369,9 +1415,10 @@ impl Physics {
             entry.force = [0.; 3];
             entry.torque = [0.; 3];
         }
-        let moves = scratch.moves(terrain)?;
-        let wheels = scratch.wheels(terrain)?;
-        solver::step(&mut scratch.0, terrain, water_y, tick, &moves, &wheels, water)?;
+        let entries = scratch.0.bodies.iter().collect::<Vec<_>>();
+        let moves = scratch.moves(terrain, &entries)?;
+        let wheels = scratch.wheels(terrain, &entries)?;
+        solver::step(&mut scratch.0, None, None, terrain, water_y, tick, &moves, &wheels, water)?;
         for (key, entry) in keep {
             scratch.0.bodies.insert(key, entry);
         }
