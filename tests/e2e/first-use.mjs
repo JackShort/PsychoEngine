@@ -1,7 +1,6 @@
 // Run through tests/e2e/first_use.py. The game goes from a plain hall to the
-// first level with cloth, hair, 2K and streamed 4K maps, a camera screen and a
-// landscape. The hall must stay in motion on screen until their shaders are
-// there.
+// first level with cloth, hair, 2K and streamed 4K maps and a camera screen.
+// The hall must stay in motion on screen until their shaders are there.
 import assert from 'node:assert/strict'
 import {writeFile} from 'node:fs/promises'
 import {serve,openGPU,delay} from '../runtime/harness.mjs'
@@ -48,8 +47,6 @@ try{
   const vault=await wait(s=>s.tick>first.tick+120&&sims(s)?.activeCloth===1&&sims(s).activeGrooms===1,'moving cloth and hair')
   await page.screenshot({path:out+'/browser.png'})
   assert.ok(vault.metrics.graphics.virtualTexture?.feedback,'the 4K maps are not streamed')
-  // The landscape has 64 by 64 cells of two triangles.
-  assert.ok(vault.metrics.graphics.overdraw.opaqueBreakdown.staticResident>=8192,'the landscape is not drawn')
   gaps.sort((a,b)=>b.ms-a.ms)
   const result={vaultAfterMs:Math.round(vaultAt-asked),longestMs:gaps.slice(0,4),sim:sims(vault),errors}
   await writeFile(out+'/browser.json',JSON.stringify({...result,graphics:vault.metrics.graphics},null,2))

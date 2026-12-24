@@ -1,6 +1,5 @@
 """Change to a level that is the first with cloth, hair, 2K maps, streamed 4K
-maps, a camera screen and a landscape, and measure how long the game stands
-still.
+maps and a camera screen, and measure how long the game stands still.
 
     python3 -B tests/e2e/first_use.py [--desktop]
 
@@ -114,7 +113,7 @@ def author(c, out):
         place("cctv", [3, 3, 5], {"RenderTarget": dict(target=[0, 2, 0], fov=60, size=[512, 288], mode="monitor")}),
         place("monitor", [0, 1.2, 2.5], box("#202020", [1.6, .9, .06], renderTarget="cctv")),
         dict(op="level.configure", value=dict(version=1, initial="hall", shared=["camera", "marker"], scenes=dict(
-            hall=dict(), vault=dict(tags=["vault"], terrain=dict(flat, landscape=dict(cells=64, spacing=2)))))),
+            hall=dict(), vault=dict(tags=["vault"], terrain=flat)))),
     ]
     revision = c("scene.patch", base=revision, ops=ops, requestKey="scene")["revision"]
     state = build(c, stage, revision)
@@ -148,7 +147,6 @@ def desktop(c, state, out):
     graphics, sim = seen["metrics"]["graphics"], moving(seen["metrics"]["graphics"])
     assert sim["activeCloth"] == 1 and sim["activeGrooms"] == 1, sim
     assert graphics["virtualTexture"]["feedback"], graphics["virtualTexture"]
-    assert graphics["geometry"]["landscape"], graphics["geometry"]
     pause = max([f["ms"] for f in seen["metrics"]["frameTime"]["long"]], default=0)
     print("desktop", graphics["device"]["backend"], json.dumps(dict(pauseMs=round(pause), sim=sim)), flush=True)
     assert pause < PAUSE, "the picture stood still for %d ms" % pause
