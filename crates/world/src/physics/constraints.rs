@@ -28,10 +28,13 @@ use std::sync::Mutex;
 const ISLAND_WORK_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 128 };
 /// Small islands share a task up to about this many weighted substep rows.
 const TASK_WEIGHT: usize = if cfg!(debug_assertions) { 1 } else { 64 };
-/// Minimum total constraints (`contacts + joints`) in an active island to route
-/// through the deterministic Box3D graph-colored 4-wide SoA solver instead of
-/// the in-place per-island solver. Must NEVER depend on `threads()`.
+/// Minimum contact count in an active island to route through the deterministic
+/// Box3D graph-colored 4-wide SoA solver instead of the in-place per-island solver.
+/// Must NEVER depend on `threads()`.
 const LARGE_ISLAND_GRAPH_THRESHOLD: usize = if cfg!(debug_assertions) { 32 } else { 128 };
+/// Minimum joint count in a single active island to route through the outer
+/// graph-colored solver (medium ragdoll clusters parallelize better across islands).
+const LARGE_JOINT_ISLAND_GRAPH_THRESHOLD: usize = if cfg!(debug_assertions) { 64 } else { 512 };
 /// Minimum dynamic bodies in a large island before parallelizing kick / drift.
 const LARGE_BODY_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 256 } else { 1024 };
 /// Minimum touches in a large island before parallelizing `ContactConstraint::prepare`.
@@ -49,9 +52,9 @@ const WIDE_WARM_BLOCKS_PER_WORKER: usize = if cfg!(debug_assertions) { 4 } else 
 /// Target multi-point contacts per worker for per-color multi-point passes.
 const MULTI_CONTACTS_PER_WORKER: usize = 16;
 /// Minimum joint groups in a color before dispatching parallel joint passes.
-const JOINT_COLOR_PARALLEL_THRESHOLD: usize = 16;
+const JOINT_COLOR_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } else { 128 };
 /// Minimum chunk of joint groups per worker in a parallel joint color pass.
-const JOINT_COLOR_MIN_CHUNK: usize = 4;
+const JOINT_COLOR_MIN_CHUNK: usize = if cfg!(debug_assertions) { 4 } else { 16 };
 
 #[cfg(test)]
 thread_local! {
@@ -1731,7 +1734,7 @@ fn solve_large_island(
 
     // Build deterministic ColorGraph once for the tick (independent of `threads()`).
     let body_count = rows.moving.len();
-    let use_colored_joints = rows.joint_states.len() >= LARGE_ISLAND_GRAPH_THRESHOLD;
+    let use_colored_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
     {
         let moving_ref: &[SolverBody] = &rows.moving;
         let is_dynamic = |idx: u32| moving_ref[idx as usize].dynamic;
@@ -2973,7 +2976,9 @@ pub(super) fn step_tick(
             if island.dormant {
                 continue;
             }
-            if island.touches.len() + island.links.len() >= LARGE_ISLAND_GRAPH_THRESHOLD {
+            if island.touches.len() >= LARGE_ISLAND_GRAPH_THRESHOLD
+                || island.links.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD
+            {
                 large_island_indices.push(k);
                 continue;
             }
