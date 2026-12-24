@@ -1,4 +1,4 @@
-use art::{*,scene::{BoxProxy,Radiance,Manifest}};
+use art::{*,scene::{BoxProxy,Radiance,Manifest},trace::boxes::{flatten,BoxTree}};
 use wgpu::{self as w,Buffer,BufferUsages as B};
 use super::gpu::*;
 use bytemuck::{Pod,Zeroable};
@@ -6,7 +6,6 @@ use serde_json::{json,Value};
 mod tiles;
 pub(crate) mod clusters;
 mod rigid;
-mod partition;
 mod field;
 mod relief;
 pub(crate) use relief::Cells;
@@ -221,77 +220,6 @@ fn cover(proxies:&[BoxProxy],covered:&std::collections::BTreeSet<u32>)->Vec<BoxP
         p
     }).collect()
 }
-fn mid(a:&BoxProxy)->Vec3{(Vec4::from_array(a.min)+Vec4::from_array(a.max)).truncate()*0.5}
-/// Depth-first stackless traversal. A miss jumps to the next sibling, or exits the root.
-/// A leaf stores the material regardless of which visual page is resident.
-/// When a subtree contains only covered proxies (replaced by traced triangles),
-/// its interior root carries `albedo[3] = -1.` so traced rays skip the whole subtree
-/// in one step while box-only rays and probe relocation still descend normally.
-fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
-    flatten_impl::<true>(out,primitives,plane_count);
-}
-fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
-    if primitives.is_empty(){return}
-    // Partition uncovered leaves left and covered leaves right at the tree root
-    // so traced rays skip every covered proxy with a single branch.
-    let mut uncovered=0usize;
-    for i in 0..primitives.len(){
-        if primitives[i].max[3]>=0.{
-            primitives.swap(i,uncovered);
-            uncovered+=1;
-        }
-    }
-    if uncovered>0&&uncovered<primitives.len(){
-        let start=out.len();
-        let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
-        for b in primitives.iter(){
-            lo=lo.min(Vec4::from_array(b.min).truncate());hi=hi.max(Vec4::from_array(b.max).truncate());
-        }
-        out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
-        let (left,right)=primitives.split_at_mut(uncovered);
-        flatten_rec::<SURFACE>(out,left,plane_count,1);
-        flatten_rec::<SURFACE>(out,right,plane_count,1);
-        out[start].min[3]=out.len()as f32;
-        return;
-    }
-    flatten_rec::<SURFACE>(out,primitives,plane_count,0);
-}
-fn flatten_rec<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize,depth:u32)->bool{
-    if primitives.is_empty(){return true}
-    let start=out.len();
-    if primitives.len()==1{
-        let mut node=primitives[0];
-        // Interior nodes have hi.w=0. Leaf hi.w is the mean opacity.
-        // Keep the GPU hierarchy at 48 bytes per node.
-        let coverage=if node.albedo[3]<0.{(-node.albedo[3]).clamp(1e-5,1.)}else{1.};
-        // Dynamic leaves with a narrow phase carry a private row number
-        // in place of a positive source tag. Emission remains independent.
-        let covered=node.max[3]<0.;
-        node.albedo[3]=node.max[3];
-        let tag = -node.min[3];
-        node.max[3]=if tag>=2. && tag<=plane_count as f32+1. && tag.fract()==0. {tag}else{coverage};
-        node.min[3]=(start+1)as f32;
-        out.push(node);return covered
-    }
-    let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
-    for b in primitives.iter(){
-        lo=lo.min(Vec4::from_array(b.min).truncate());hi=hi.max(Vec4::from_array(b.max).truncate())
-    }
-    let span=hi-lo;
-    let axis=if span.x>span.y&&span.x>span.z{0}else if span.y>span.z{1}else{2};
-    let k=if SURFACE&&depth<40{partition::split(primitives,lo,hi)}else{None}.unwrap_or_else(||{
-        let k=primitives.len()/2;
-        primitives.select_nth_unstable_by(k,|a,b|mid(a)[axis].total_cmp(&mid(b)[axis]));
-        k
-    });
-    out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
-    let (left,right)=primitives.split_at_mut(k);
-    let a=flatten_rec::<SURFACE>(out,left,plane_count,depth+1);
-    let b=flatten_rec::<SURFACE>(out,right,plane_count,depth+1);
-    out[start].min[3]=out.len()as f32;
-    if a&&b{out[start].albedo[3]=-1.;}
-    a&&b
-}
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
     crate::cascades::matrix(center,sun,width,res,118.)
 }
@@ -472,6 +400,8 @@ impl Chosen{
     /// Its place in the frame before and in this one, if it is traced in both.
     fn both(&self,i:usize)->Option<(usize,usize)>{Self::at(&self.before,i).zip(self.place(i))}
     fn any(&self,i:usize)->bool{self.place(i).is_some()||Self::at(&self.before,i).is_some()}
+    /// Rank the boxes in the next `follow`, however near the last focus was.
+    fn forget(&mut self){self.place.clear()}
     /// The end of a frame.
     fn keep(&mut self){self.before.clone_from(&self.place)}
 }
@@ -553,7 +483,7 @@ pub struct Transport{
  /// Frames left of the extra rays around a lamp that went out.
  glow:u32,seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
- pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
+ pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,dirty_probe_slots:Vec<u32>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
@@ -626,16 +556,16 @@ impl Transport{
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"probes to update",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
-   let mut covered_statics=cover(&manifest.proxies,&traced.summary.covered);
+   let covered_statics=cover(&manifest.proxies,&traced.summary.covered);
    let (statics,statics_all)=if covered_statics.len()<=MAX_STATIC_PROXIES{
        let mut statics=Vec::new();
-       flatten(&mut statics,&mut covered_statics,0);
+       flatten(&mut statics,&covered_statics,0);
        (statics,Vec::new())
    }else{
        let kept=prioritize_proxies(&covered_statics,Vec3::ZERO,MAX_STATIC_PROXIES);
-       let mut subset:Vec<BoxProxy>=kept.into_iter().map(|i|covered_statics[i]).collect();
+       let subset:Vec<BoxProxy>=kept.into_iter().map(|i|covered_statics[i]).collect();
        let mut statics=Vec::new();
-       flatten(&mut statics,&mut subset,0);
+       flatten(&mut statics,&subset,0);
        (statics,covered_statics)
    };
    let carry={
@@ -645,7 +575,7 @@ impl Transport{
        (pipeline,bind,by)
    };
    Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
-       nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
+       nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
  }
@@ -796,11 +726,11 @@ impl Transport{
     self.place(f,probes_at);
     // The nearest boxes in place of ones that are far for their size. Both are too
     // small to see in the light, so the probes keep what they hold.
-    if !self.statics_all.is_empty()&&self.statics_focus.distance(focus)>8.{
+    if !self.statics_all.is_empty()&&self.statics_focus.distance(focus)>if film{0.}else{8.}{
         let kept=prioritize_proxies(&self.statics_all,focus,MAX_STATIC_PROXIES);
-        let mut subset:Vec<BoxProxy>=kept.into_iter().map(|i|self.statics_all[i]).collect();
+        let subset:Vec<BoxProxy>=kept.into_iter().map(|i|self.statics_all[i]).collect();
         self.statics.clear();
-        flatten(&mut self.statics,&mut subset,0);
+        flatten(&mut self.statics,&subset,0);
         self.statics_focus=focus;
     }
     let mut raw=Vec::with_capacity(actors.len()+extra.len());
@@ -808,6 +738,8 @@ impl Transport{
     // Prioritize dynamic proxies by camera solid angle if static + dynamic ever
     // exceeds the rigid-proxy partition so traced rows at TRACE_BASE can never be overwritten.
     let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
+    // A picture of a film depends on nothing before it.
+    if film{self.chosen.forget();self.tree.forget()}
     self.chosen.follow(&raw,focus,max_dynamic);
     let mut dynamic=self.chosen.pick(&raw);
     let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
@@ -831,13 +763,9 @@ impl Transport{
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed);
-    self.last.clone_from(&dynamic);
+    self.tree.follow(&mut self.nodes,&dynamic,self.rigid.rows.len());
+    self.last=dynamic;
     self.chosen.keep();
-    if self.rigid.rows.len() >= 16 {
-        flatten_impl::<true>(&mut self.nodes,&mut dynamic,self.rigid.rows.len());
-    }else{
-        flatten(&mut self.nodes,&mut dynamic,self.rigid.rows.len());
-    }
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
     // Extra angular samples near bright sources reduce sparkle on colored bounce.
     if self.glow>0{
@@ -1112,9 +1040,9 @@ impl Transport{
     let dark=BoxProxy::bounds(Vec3::splat(2.),Vec3::splat(3.),Vec3::splat(0.5),7,0.);
     let open=BoxProxy::bounds(Vec3::splat(4.),Vec3::splat(5.),Vec3::splat(0.5),9,1.5);
     let covered=[7u32].into_iter().collect();
-    let mut flagged=cover(&[lit,dark,open],&covered);
+    let flagged=cover(&[lit,dark,open],&covered);
     let mut out=vec![];
-    flatten(&mut out,&mut flagged,0);
+    flatten(&mut out,&flagged,0);
     let leaves:Vec<_>=out.iter().filter(|n|n.max[3]!=0.).collect();
     assert_eq!(leaves.len(),3);
     let glow=|w:f32|w.max(-1.-w);
@@ -1234,6 +1162,13 @@ impl Transport{
     chosen.follow(&all,vec3(75.,0.,0.),200);
     let (was,is)=chosen.both(150).unwrap();
     assert!(is<was&&chosen.pick(&all)[is].min==all[150].min);
+    // A picture of a film chooses as if it were the first.
+    let (kept,near)=(chosen.kept.clone(),vec3(78.,0.,0.));
+    chosen.follow(&all,near,200);
+    assert_eq!(chosen.kept,kept);
+    chosen.forget();chosen.follow(&all,near,200);
+    assert_eq!(chosen.kept,prioritize_proxies(&all,near,200));
+    assert_ne!(chosen.kept,kept);
     assert!(chosen.any(0)&&chosen.place(0).is_none()&&chosen.both(0).is_none());
     // All of them fit again.
     chosen.keep();chosen.follow(&all,Vec3::ZERO,600);
@@ -1262,7 +1197,7 @@ impl Transport{
     let mut leaf=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::ONE,8,0.37);
     leaf.albedo[3]= -0.23;
     let mut nodes=vec![];
-    flatten(&mut nodes,&mut[leaf],0);
+    flatten(&mut nodes,&[leaf],0);
     assert_eq!((nodes[0].max[3],nodes[0].albedo[3]),(0.23,0.37));
  }
  #[test]fn tree(){
@@ -1271,7 +1206,7 @@ impl Transport{
        let p=vec3(d.f(-10.,10.),d.f(-2.,2.),d.f(-8.,8.));
        src.push(BoxProxy::bounds(p,p+Vec3::ONE,Vec3::ONE,i,0.))
     }
-    let mut out=vec![];flatten(&mut out,&mut src[..50],0);flatten(&mut out,&mut src[50..],0);
+    let mut out=vec![];flatten(&mut out,&src[..50],0);flatten(&mut out,&src[50..],0);
     assert_eq!(out.len(),198);
     assert_eq!(out[0].min[3],99.);
     assert_eq!(out[99].min[3],198.);

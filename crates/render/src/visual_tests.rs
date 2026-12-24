@@ -1494,6 +1494,23 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         }
     }
     assert!(!kept.planes.0.is_empty());
+
+    // A picture of a film keeps nothing, and works out no boxes that have no room. It hands on the same ones.
+    let mut split = vec![];
+    for limit in 0..6 {
+        for (plan, filming) in [(&mut kept, false), (&mut anew, true)] {
+            plan.forget();
+            plan.filming = filming;
+            plan.extract(&m.visuals, &camera(), 60., true, false, limit, None, |_| Some(state.clone()));
+        }
+        let boxes = |p: &Planner| {
+            let planes: Vec<_> = p.planes.0.iter().map(|(i, p)| (*i, p.min, p.max, p.albedo)).collect();
+            (p.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(), planes, p.stats.omitted_proxies)
+        };
+        assert_eq!(boxes(&kept), boxes(&anew), "limit {limit}");
+        split.push(kept.proxies.len());
+    }
+    assert_eq!(split, [3, 3, 3, 3, 4, 4], "one box for each piece, or two for the wall");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

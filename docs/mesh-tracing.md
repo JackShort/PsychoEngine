@@ -110,7 +110,7 @@ A skinned piece has one box for each of its main bones, around the triangles tha
 | Steps of one reflection ray | | 1,024 | 4,096 |
 | Steps of one lamp shadow ray | | 128 | 512 |
 
-A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 8,192 box rows and the level's traced rows, at most 84.4 MiB. It is only as large as the level needs.
+A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 81,920 box rows and the level's traced rows, at most 87.8 MiB. It is only as large as the level needs.
 
 ### Large models are coarser for rays
 

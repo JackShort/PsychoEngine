@@ -402,6 +402,8 @@ struct Births {
     /// life.
     life: u32,
     clear: bool,
+    /// Until when, on the kernel's own clock, a particle given a slot so far may live.
+    until: Option<f64>,
 }
 /// Where an emitter's births are counted.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -544,14 +546,15 @@ impl Births {
             }
             self.next = self.next.max(t - gap) + gap;
         }
-        self.place(birth, t, capacity);
+        self.place(birth, t, life, capacity);
     }
     fn refuse(&mut self, t: f64) {
         self.refused.push_back(t);
         self.dropped = self.dropped.wrapping_add(1);
     }
-    fn place(&mut self, birth: Birth, t: f64, capacity: u32) {
+    fn place(&mut self, birth: Birth, t: f64, life: f64, capacity: u32) {
         self.live.push_back(t);
+        self.until = Some(self.until.map_or(t + life, |u| u.max(t + life)));
         self.pending.push(Pending {
             slot: self.cursor,
             birth,
@@ -577,6 +580,7 @@ impl Births {
         self.live.clear();
         self.refused.clear();
         self.pending.clear();
+        self.until = None;
     }
 }
 
@@ -992,11 +996,15 @@ impl Simulation {
     pub fn remembers(&self) -> bool {
         self.sub_capacity > 0 || self.stateful_sites.iter().any(|s| s.ribbon_segments >= 2)
     }
-    /// Whether a particle can hit the scene.
+    /// Whether the step that was prepared last may hold a particle that can hit the scene. This
+    /// follows from what `hold` keeps, so a resumed film has the same answer.
     pub fn collides(&self) -> bool {
         self.stateful_sites.iter().any(|s| {
             let c = s.site.source.simulation.as_ref().unwrap();
-            c.collide_scene.as_ref().is_some_and(|c| c.enabled)
+            // What a particle leaves on impact outlives it, and hits the scene too.
+            let after = c.sub_emitter.as_ref().map_or(0., |v| f64::from(v.lifetime).max(0.05));
+            // The card adds up its ages in single precision. The slack is far above the error.
+            c.collide_scene.as_ref().is_some_and(|c| c.enabled) && s.births.until.is_some_and(|t| t + after + 0.05 > self.clock)
         })
     }
     /// Keep what the last recorded step left, for `resume`.
@@ -1491,7 +1499,7 @@ impl Simulation {
                         if !first {
                             births.admit(*b, t, life, c.capacity);
                         } else if n <= room || (i + 1) * room / n > i * room / n {
-                            births.place(*b, t, c.capacity);
+                            births.place(*b, t, life, c.capacity);
                         } else {
                             births.refuse(t);
                         }
@@ -2527,6 +2535,31 @@ mod tests {
             worst[em] = worst[em].max(off);
         }
         assert!(found >= 40 && worst.iter().all(|m| *m < 0.01), "{found} {worst:?}");
+
+        // The boxes of the scene matter from the first birth until the last spark of a hit is gone.
+        let mut pulse = project.clone();
+        pulse.scene.entities.truncate(2);
+        let e = &mut pulse.scene.entities[1].components;
+        e.driver = Some(Default::default());
+        let emitter = e.emitter.as_mut().unwrap();
+        emitter.rate = 0.;
+        emitter.simulation.as_mut().unwrap().lifetime = 0.2;
+        let script = "return {step(f){return {actors:{sparks:{emitter:{rate:f.tick>=20&&f.tick<26?60:0}}}}}}";
+        pulse.scripts.insert(pulse.game.rules.clone(), script.into());
+        let mut run = world::Run::new(&pulse, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
+        let mut sim = Simulation::new(&d, &pulse);
+        let (mut alive, mut asked) = (vec![], vec![]);
+        for t in 1..121 {
+            run.advance(1).unwrap();
+            let (stats, ..) = run_frames(&mut sim, &run.state, t..t + 1, false);
+            alive.extend((stats[0] > 0).then_some(t));
+            asked.extend(sim.collides().then_some(t));
+        }
+        let ends = |v: &[u32]| [v[0], v[v.len() - 1]];
+        let ([from, to], [first, last]) = (ends(&alive), ends(&asked));
+        assert!(from >= 20 && to > from + 18 + 12, "sparks outlive what they came from: {from} {to}");
+        assert!((from - 1..=from).contains(&first) && (to..to + 8).contains(&last), "{from} {to} {first} {last}");
+        assert_eq!(asked.len() as u32, last - first + 1);
 
         // A local emitter takes its live particles and ribbons along. One in the world leaves them.
         let mut moving = project.clone();

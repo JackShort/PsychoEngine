@@ -87,7 +87,7 @@ mod tests {
         let mut proxy = BoxProxy::bounds(Vec3::ZERO, Vec3::ONE, Vec3::ONE, 1, 1.75);
         proxy.min[3] = -2.;
         let mut nodes = vec![];
-        flatten(&mut nodes, &mut [proxy], 0);
+        flatten(&mut nodes, &[proxy], 0);
         assert_eq!(nodes[0].max[3], 1.);
         assert_eq!(nodes[0].albedo[3], 1.75);
         let mut side = Records::default();
@@ -115,7 +115,7 @@ mod tests {
         let static_len = ROWS - 9;
         side.prepare(static_len, &mut input, 0, &planes);
         let mut nodes = vec![BoxProxy::default(); static_len];
-        flatten(&mut nodes, &mut input, side.rows.len());
+        flatten(&mut nodes, &input, side.rows.len());
         assert_eq!((nodes.len() + side.rows.len(), side.fallbacks), (ROWS, 1));
         let mut tags: Vec<_> = nodes[static_len..].iter().map(|p| p.max[3] as u32).collect();
         tags.sort_unstable();

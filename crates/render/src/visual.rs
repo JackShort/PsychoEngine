@@ -2561,7 +2561,9 @@ impl Planner {
                             let planes = local.filter(|_| rigid && coverage>=1.).and_then(|local| planes::Rigid::planes(local, matrix, &mut proxy));
                             Some((proxy, planes))
                         };
-                        let split = if !divides {
+                        // Without room for them now there is none later in this frame either.
+                        let full = self.proxies.len().saturating_add(proxies) > proxy_limit;
+                        let split = if !divides || full && row.is_none() {
                             vec![]
                         } else if let Some(skin) = piece.skin {
                             let start = part.pose.starts[skin];
@@ -2879,14 +2881,15 @@ impl Planner {
                 // Then draw all of them, in the order of the model.
                 let mut fresh = fresh.drain(..).peekable();
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    let new = fresh.next_if(|f| f.index == i);
+                    // Most pieces are kept, so this looks before it takes.
+                    let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
                         let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= proxy_limit);
-                        for &(proxy, planes) in if split { leaves.split.as_slice() } else { leaves.whole.as_slice() } {
-                            self.planes.0.extend(planes.map(|p| (self.proxies.len(), p)));
-                            self.proxies.push(row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy)));
-                        }
+                        let first = self.proxies.len();
+                        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
+                        self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));
+                        self.planes.0.extend(of.iter().zip(first..).filter_map(|((_, planes), at)| planes.map(|p| (at, p))));
                     }
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,

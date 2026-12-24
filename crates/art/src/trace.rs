@@ -11,6 +11,7 @@
 use crate::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
+pub mod boxes;
 mod cook;
 pub use cook::*;
 
