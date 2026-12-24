@@ -2480,7 +2480,14 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        v.dye.rgb, v.data.zw,
        dx, dy, ds, dt, bend_x, bend_y,
    );
-   return shade_lit_surface(lit,model_slot,living,deep);
+   return without_shadow(shade_lit_surface(lit,model_slot,living,deep),model_slot&&v.data.y<0.);
+}
+// The sign of the reflection's strength says that a model casts no shadow, for
+// the short sun shadow that is found in the depth of the picture.
+fn without_shadow(shaded:Pixel,yes:bool)->Pixel{
+   var o=shaded;
+   if yes{o.motion.w=-1.-o.motion.w;}
+   return o;
 }
 fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
@@ -2518,7 +2525,8 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let g0=textureLoad(vis_gbuf0,px,0);
    if g0.x==0u{discard;}
    let g1=textureLoad(vis_gbuf1,px,0);
-   let z=bitcast<f32>(g0.x);
+   // The free sign of the depth marks a model that casts no shadow.
+   let z=bitcast<f32>(g0.x&0x7fffffffu);
    let axial=camera_axial(z);
    let ray=camera_ray(q.uv);
    let dir=ray*axial;
@@ -2574,7 +2582,7 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
        vec3f(0.), vec2f(0.),
        vec3f(0.), vec3f(0.), vec2f(0.), vec2f(0.), vec3f(0.), vec3f(0.),
    );
-   return shade_lit_surface(lit,true,false,false);
+   return without_shadow(shade_lit_surface(lit,true,false,false),(g0.x>>31u)!=0u);
 }
 struct VisPixel{
    @location(0) color:vec4f,

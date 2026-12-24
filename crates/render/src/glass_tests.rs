@@ -15,6 +15,8 @@ struct Room {
     /// against it. Both sides of a pane draw in the order of the mesh, and
     /// only the far one first is right.
     far_first: bool,
+    /// The scene's `Visual` says so.
+    shadowless: bool,
 }
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
@@ -73,7 +75,7 @@ impl Room {
         project.assets.insert("room".into(), serde_json::from_value(asset).unwrap());
         project.scene = serde_json::from_value(json!({"schema":1,"scene":project.game.scene,"entities":[
             {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,1,0],"fov":50}}},
-            {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room"}}}
+            {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room","castsShadow":!self.shadowless}}}
         ]}))
         .unwrap();
         if self.flying > 0 {
@@ -379,4 +381,23 @@ fn one_face_of_a_pane_moves_like_its_two_sides() {
         assert!(moved > 50, "nothing moves");
         assert!(one != two && worst < 0.01 && jump < 0.004, "orbit {orbit:?}: {off:?}");
     }
+}
+
+/// The short sun shadow looks for blockers in the depth of the picture.
+#[test]
+fn a_box_without_a_shadow_leaves_the_ground_lit() {
+    let ground = |shadowless| {
+        let mut room = Room { shadowless, ..Default::default() };
+        room.boxes(paint([0.5; 3], [0.; 3]), &[(vec3(0., 0.4, 0.), vec3(6., 0.1, 6.)), (vec3(0., 0.8, 0.), Vec3::splat(0.3))]);
+        // The sun is behind the box, so its marks are in front.
+        let more = json!({"sun":[-0.8,0.6,0.],"shading":{"ambientOcclusion":false}});
+        let shot = shoot(room, [2.6, 1.7, 0.4], [0.4, 0.5, 0.], more, if shadowless { "shadowless" } else { "shadow" });
+        (0..SIZE[1]).rev().step_by(2).map(|y| shot.at(SIZE[0] / 2, y)[1]).collect::<Vec<_>>()
+    };
+    let (dark, lit) = (ground(false), ground(true));
+    // From the camera to the foot of the box, whose own shade follows.
+    let foot = lit.iter().position(|&v| v < 0.5 * lit[0]).unwrap();
+    let least = |v: &[f32]| v[..foot - 1].iter().copied().fold(f32::MAX, f32::min) / v[0];
+    assert!(foot > 40 && least(&dark) < 0.4, "{foot} {dark:?}");
+    assert!(least(&lit) > 0.93, "{lit:?}");
 }

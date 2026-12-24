@@ -232,6 +232,9 @@ fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
    let fade=(1.-smoothstep(f.occlusion_range.x,f.occlusion_range.y,d))*smoothstep(2.,4.,reach);
    return 1.-f.occlusion.y*fade*(1.-sat(seen/open));
 }
+// How strongly a pixel reflects the screen. Below zero it also says that its
+// model casts no shadow.
+fn reflection_strength(w:f32)->f32{return select(w,-1.-w,w<0.);}
 // Directional screen-space contact shadow: closes shadow-map bias gaps on
 // sun-lit ground contacts without darkening already-shadowed interiors.
 fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
@@ -262,7 +265,7 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
       if sz<=0.{continue;}
       let gap=u.w-camera_axial(sz);
       let thick=clamp(.045+dist*.32,.045,.28);
-      if gap>bias&&gap<thick{
+      if gap>bias&&gap<thick&&textureLoad(vectors,vec2i(v*f.screen.xy),0).w>=0.{
          let edge_fade=sat((.5-max(abs(v.x-.5),abs(v.y-.5)))*16.);
          let depth_fade=1.-smoothstep(thick*.62,thick,gap);
          let ray_fade=1.-smoothstep(.58,1.,dist/reach);
@@ -551,8 +554,8 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
    let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
    var spec_delta=vec3f(0.);
    if d<72.{
-      let data=textureLoad(vectors,ipx,0);
-      if data.w>.16{
+      let shine=reflection_strength(textureLoad(vectors,ipx,0).w);
+      if shine>.16{
          let n=depth_normal(uv,p);
          if dot(n,n)>.5{
             let r=reflect(ray,n);
@@ -561,7 +564,7 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
             if ind.valid{
                if hit.a>0.{
                   let ssr_spec=ind.spec_weight*hit.rgb;
-                  let swap=hit.a*smoothstep(.16,.30,data.w)*dist_fade;
+                  let swap=hit.a*smoothstep(.16,.30,shine)*dist_fade;
                   spec_delta=(ssr_spec-ind.env_spec)*swap;
                   c=max(vec3f(0.),c+spec_delta*seen);
                }
@@ -571,7 +574,7 @@ fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:
                var fallback=c;
                if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
                let refl_rgb=mix(fallback,hit.rgb,hit.a);
-               let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a)*seen;
+               let strength=shine*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a)*seen;
                c=mix(c,refl_rgb,strength);
             }
          }
@@ -668,8 +671,8 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
 fn compose_legacy_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32)->vec3f{
    var c=c_in;
    if d<72.{
-      let data=textureLoad(vectors,ipx,0);
-      if data.w>.16{
+      let shine=reflection_strength(textureLoad(vectors,ipx,0).w);
+      if shine>.16{
          let n=depth_normal(uv,p);
          if dot(n,n)>.5{
             let r=reflect(ray,n);
@@ -680,7 +683,7 @@ fn compose_legacy_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:v
             var fallback=c;
             if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
             let refl_rgb=mix(fallback,hit.rgb,hit.a);
-            let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
+            let strength=shine*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
             c=mix(c,refl_rgb,strength);
          }
       }

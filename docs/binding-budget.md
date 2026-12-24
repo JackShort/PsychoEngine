@@ -35,7 +35,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Screen-space GI `ssgi_half` / `ssgi_filter` | 5 / 2 | 1 / 0 | 0 | 1 | 1 | 8,560 B |
 | Temporal super-resolution `temporal` (TSR) | 3 | 1 | 0 | 0 | 1 | 8,560 B |
 | Medium `inject_medium` / `integrate_medium` | 5 / 1 | 3 / 0 | 3 / 0 | 1 | 3 / 1 | 44,032 B / 8,560 B |
-| Contact shadows `contact_half` / `contact_filter` | 2 / 1 | 1 / 0 | 0 | 1 | 1 / 0 | 8,560 B / 0 B |
+| Contact shadows `contact_half` / `contact_filter` | 3 / 1 | 1 / 0 | 0 | 1 | 1 / 0 | 8,560 B / 0 B |
 | Display transfer `present` | 5 | 1 | 1 | 0 | 1 | 8,560 B |
 | Live diagnostic `live_shaded` | 10 | 4 | 4 | 0 | 5 | 44,032 B |
 | Clouds `cloud_bake_shape` / `detail` / `weather` | 0 | 0 | 0 | 1 | 1 | 16 B |

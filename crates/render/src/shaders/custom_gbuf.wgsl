@@ -792,7 +792,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     if is_fabric{flags|=CGBUF_FABRIC;}
     if cloth{flags|=CGBUF_CLOTH;}
 
-    let z_bits=max(1u,bitcast<u32>(v.pos.z));
+    let z_bits=max(1u,bitcast<u32>(v.pos.z))|select(0u,0x80000000u,v.data.y<0.);
     let base_enc=vec4f(sqrt(clamp(base,vec3f(0.),vec3f(1.))),sat(ao));
     let rmvw=vec4f(sat(rough),sat(metal),sat(spec_var*(1./.09)),sat(wetness));
     let cs=vec4f(select(0.,coat_w,has_coat),sat(coat_r),sat(pack_sheen_w),sat(pack_sheen_r));

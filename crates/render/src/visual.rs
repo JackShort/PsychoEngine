@@ -2848,7 +2848,8 @@ impl Planner {
                             // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
-                            if response.blend { 1. } else { 0. } + glass,
+                            // An opaque model below zero casts no shadow.
+                            if !part.casts && !response.blend && transmission <= 0. { -1. } else if response.blend { 1. } else { 0. } + glass,
                         ),
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),

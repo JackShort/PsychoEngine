@@ -462,6 +462,7 @@ impl RttSlot {
             &p.contact_half,
             &[
                 buf(0, u),
+                tex(2, &motion.view),
                 tex(3, &depth.view),
                 tex(8, &r.shadow.view),
                 tex(9, &contact_trace.view),
@@ -672,6 +673,7 @@ impl RttSlot {
             &p.contact_half,
             &[
                 buf(0, u),
+                tex(2, &self.motion.view),
                 tex(3, &self.depth.view),
                 tex(8, &r.shadow.view),
                 tex(9, &self.contact_trace.view),

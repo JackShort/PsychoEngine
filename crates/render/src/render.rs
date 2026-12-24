@@ -992,7 +992,7 @@ impl Targets{
     let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
+    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(2,&motion.view),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
     let indirect_view=&signals.indirect.as_ref().or(indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
     let ssgi_pass=Self::ssgi_groups(d,p,u,&color,&motion,&depth,&history,indirect_view,&ssgi_trace);
