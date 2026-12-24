@@ -1230,7 +1230,8 @@ impl Transport{
         required_limits:adapter.limits(),
         ..Default::default()
     };
-    if crate::ray_query::wanted(adapter.features()){
+    // Also where the player would pass them over.
+    if adapter.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY){
         desc.required_features=w::Features::EXPERIMENTAL_RAY_QUERY;
     }
     let Ok((d,q))=wait(None,crate::ray_query::request_device(&adapter,desc)) else { return; };
