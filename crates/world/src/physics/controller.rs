@@ -573,6 +573,7 @@ impl Physics {
             terrain: e.body.terrain,
             limit: 1,
             hit_regions: false,
+            subtick: None,
         };
         let frame = e
             .pose
@@ -603,6 +604,52 @@ impl Physics {
             terrain,
             request,
             filter,
+            floor_y: request.floor_normal(),
+        }
+        .plan()
+    }
+    /// Read-only character-controller prediction step against static bodies (or
+    /// all bodies when `static_only` is false) and terrain. Used by client-side
+    /// prediction in Server-Projected multiplayer without mutating simulation state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_character_step(
+        &self,
+        terrain: &Terrain,
+        body: &Body,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        request: &CharacterMove,
+        ignore: Option<&str>,
+        static_only: bool,
+    ) -> Result<Movement> {
+        request.validate()?;
+        check_transform(translation, rotation)?;
+        let mut transient = body.clone();
+        transient.kind = BodyKind::Kinematic;
+        transient.sensor = false;
+        let mut alone = Physics::with_body_limit(self.config().clone(), 1)?;
+        alone.insert("walker", &transient, translation, rotation)?;
+        let entry = alone.0.bodies.remove("walker").unwrap();
+        let index = self.query_index_where(|id, body, _| {
+            ignore != Some(id) && (!static_only || body.kind == BodyKind::Static)
+        });
+        Controller {
+            physics: self,
+            cache: MoveIndex::Still(&index),
+            entry: &entry,
+            facing: quat(rotation),
+            up: V::Y,
+            frame: None,
+            terrain,
+            request,
+            filter: QueryFilter {
+                layer: entry.body.layer,
+                mask: entry.body.mask,
+                terrain: entry.body.terrain,
+                ignore: ignore.map(str::to_string),
+                limit: 1,
+                ..Default::default()
+            },
             floor_y: request.floor_normal(),
         }
         .plan()
@@ -763,5 +810,166 @@ impl QueryIndex<'_> {
             },
             floor_y: request.floor_normal(),
         }
+    }
+}
+
+#[cfg(test)]
+mod predict_tests {
+    use super::*;
+
+    fn capsule_body() -> Body {
+        Body {
+            kind: BodyKind::Kinematic,
+            shape: Shape::Capsule {
+                radius: 0.35,
+                half_height: 0.55,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn predict_character_step_blocks_on_static_wall_slides_and_steps_up() {
+        let mut physics = Physics::default();
+        // Flat floor at y = 0 (top face at y = 0).
+        physics
+            .insert(
+                "floor",
+                &Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Box {
+                        half_extents: [20.0, 0.5, 20.0],
+                    },
+                    ..Default::default()
+                },
+                [0.0, -0.5, 0.0],
+                IDENTITY,
+            )
+            .unwrap();
+        // Tall static wall at x = 1.0 (faces x = 0.5..1.5, y = 0..4).
+        physics
+            .insert(
+                "wall",
+                &Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Box {
+                        half_extents: [0.5, 2.0, 4.0],
+                    },
+                    ..Default::default()
+                },
+                [1.0, 2.0, 0.0],
+                IDENTITY,
+            )
+            .unwrap();
+        // Low static stair step at z = -1.5 (height 0.20 m <= step_height 0.30 m).
+        physics
+            .insert(
+                "stair",
+                &Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Box {
+                        half_extents: [2.0, 0.10, 0.5],
+                    },
+                    ..Default::default()
+                },
+                [-2.0, 0.10, -1.5],
+                IDENTITY,
+            )
+            .unwrap();
+        // Dynamic crate in the middle; ignored when static_only = true.
+        physics
+            .insert(
+                "crate",
+                &Body {
+                    kind: BodyKind::Dynamic,
+                    shape: Shape::Box {
+                        half_extents: [0.4, 0.4, 0.4],
+                    },
+                    ..Default::default()
+                },
+                [-1.0, 0.4, 0.0],
+                IDENTITY,
+            )
+            .unwrap();
+
+        let terrain = Terrain::default();
+        let player = capsule_body();
+        let before_count = physics.len();
+
+        // 1. Diagonal move into wall at x = 0.5 (capsule center starts at x = 0.0, y = 0.90).
+        // Must block along X (stopping near x = 0.15 = 0.5 - 0.35 radius) while sliding along Z!
+        let wall_move = physics
+            .predict_character_step(
+                &terrain,
+                &player,
+                [0.0, 0.90, 0.0],
+                IDENTITY,
+                &CharacterMove {
+                    displacement: [0.4, 0.0, 0.3],
+                    ..Default::default()
+                },
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(wall_move.blocked, "static wall must block penetration");
+        assert!(wall_move.translation[0] <= 0.16, "stopped before wall: {:?}", wall_move.translation);
+        assert!(wall_move.translation[2] > 0.25, "must slide tangentially along wall: {:?}", wall_move.translation);
+        assert!(wall_move.grounded);
+
+        // 2. Move onto low 0.20 m stair step must step up cleanly.
+        let step_move = physics
+            .predict_character_step(
+                &terrain,
+                &player,
+                [-2.0, 0.90, -0.6],
+                IDENTITY,
+                &CharacterMove {
+                    displacement: [0.0, 0.0, -0.5],
+                    step_height: 0.30,
+                    ..Default::default()
+                },
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(step_move.grounded);
+        assert!(step_move.stepped, "low stair must trigger step-up: {step_move:?}");
+        assert!(step_move.translation[1] > 1.05, "elevated onto stair: {:?}", step_move.translation);
+
+        // 3. static_only = true ignores dynamic crate; static_only = false collides with it.
+        let ignore_dyn = physics
+            .predict_character_step(
+                &terrain,
+                &player,
+                [-0.2, 0.90, 0.0],
+                IDENTITY,
+                &CharacterMove {
+                    displacement: [-0.8, 0.0, 0.0],
+                    ..Default::default()
+                },
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(!ignore_dyn.blocked);
+        let hit_dyn = physics
+            .predict_character_step(
+                &terrain,
+                &player,
+                [-0.2, 0.90, 0.0],
+                IDENTITY,
+                &CharacterMove {
+                    displacement: [-0.8, 0.0, 0.0],
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(hit_dyn.blocked);
+
+        // Read-only invariant: Physics body map is untouched.
+        assert_eq!(physics.len(), before_count);
     }
 }

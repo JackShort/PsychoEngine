@@ -44,7 +44,7 @@ impl PhysicsQuery {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueryFilter {
     pub layer: u32,
@@ -55,6 +55,11 @@ pub struct QueryFilter {
     pub limit: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hit_regions: bool,
+    /// Optional intra-tick interpolation fraction in `0.0..=1.0` (`0.0` = previous
+    /// committed tick pose, `1.0` = current tick pose) for deterministic sub-tick
+    /// hit evaluation across bodies and animated hit regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtick: Option<f32>,
 }
 impl Default for QueryFilter {
     fn default() -> Self {
@@ -66,6 +71,7 @@ impl Default for QueryFilter {
             terrain: true,
             limit: 64,
             hit_regions: false,
+            subtick: None,
         }
     }
 }
@@ -253,6 +259,12 @@ pub(super) enum ScanTime<'a> {
     Frame(&'a FrameQueries, bool),
     SharedTree(&'a FrameTree, bool),
     Target,
+    /// Deterministic intra-tick body interpolation between `previous` (`alpha = 0`)
+    /// and current physics pose (`alpha = 1`).
+    Subtick {
+        alpha: f64,
+        previous: &'a std::collections::BTreeMap<String, crate::Presentation>,
+    },
 }
 impl ScanTime<'_> {
     pub fn collider(self, e: &Entry) -> Collider<'_> {
@@ -276,6 +288,21 @@ impl ScanTime<'_> {
             )
         }
     }
+    pub fn collider_for<'a>(self, id: &str, e: &'a Entry) -> Collider<'a> {
+        if let Self::Subtick { alpha, previous } = self {
+            let now = Collider::from_entry(e);
+            if e.body.kind == BodyKind::Static || alpha >= 1.0 {
+                return now;
+            }
+            if let Some(prev) = previous.get(id) {
+                let p = vec(prev.translation).lerp(now.p, alpha);
+                let q = quat(prev.rotation).slerp(now.q, alpha).normalize();
+                return Collider { p, q, ..now };
+            }
+            return now;
+        }
+        self.collider(e)
+    }
 }
 
 impl Physics {
@@ -292,6 +319,21 @@ impl Physics {
         hit_regions: &[hit_region::ActorRegions],
     ) -> Result<Vec<Hit>> {
         self.query_at(terrain, query, ScanTime::Current, Some(hit_regions))
+    }
+    /// Deterministic intra-tick query interpolating non-static body colliders
+    /// between `previous` (`alpha = 0`) and current poses (`alpha = 1`).
+    pub fn query_subtick(
+        &self,
+        terrain: &Terrain,
+        query: &PhysicsQuery,
+        alpha: f64,
+        previous: &std::collections::BTreeMap<String, crate::Presentation>,
+        hit_regions: Option<&[hit_region::ActorRegions]>,
+    ) -> Result<Vec<Hit>> {
+        if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err("subtick fraction must be a finite number in 0..1".into());
+        }
+        self.query_at(terrain, query, ScanTime::Subtick { alpha, previous }, hit_regions)
     }
     fn query_at(
         &self,
@@ -403,6 +445,11 @@ impl Physics {
         hit_regions: Option<&[hit_region::ActorRegions]>,
         keep: impl Fn(&Hit) -> bool,
     ) -> Result<Vec<Hit>> {
+        if let Some(s) = filter.subtick
+            && (!s.is_finite() || !(0.0..=1.0).contains(&s))
+        {
+            return Err("subtick fraction must be a finite number in 0..1".into());
+        }
         let limit_cap = self.most_hits();
         if !(1..=limit_cap).contains(&filter.limit)
             || filter
@@ -513,7 +560,7 @@ impl Physics {
             {
                 return;
             }
-            let other = time.collider(e);
+            let other = time.collider_for(id, e);
             if !bounds.intersects(other.bounds_in(plane)) {
                 return;
             }

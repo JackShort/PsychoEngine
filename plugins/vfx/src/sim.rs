@@ -460,6 +460,7 @@ impl Environment for WorldEnv<'_> {
             terrain: false,
             limit: 1,
             hit_regions: false,
+            subtick: None,
         };
         let query = if radius <= 0.0 {
             PhysicsQuery::Ray {

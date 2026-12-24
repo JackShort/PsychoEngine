@@ -18,6 +18,8 @@ pub const MAX_COMPACT_SEATS: usize = 254;
 pub const MAX_SEAT_AXES: usize = 32;
 /// Maximum total active axes across all seats in one tick.
 pub const MAX_TOTAL_AXES: usize = 2048;
+/// Maximum per-tick sub-tick action timestamps carried in one input record.
+pub const MAX_SUBTICK_ACTIONS: usize = 32;
 
 /// Declarative replication visibility for entities, components, or state keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,7 +735,33 @@ pub fn filter_play_state(
 pub struct ParsedControls {
     pub flat: BTreeMap<String, i16>,
     pub by_seat: BTreeMap<u8, BTreeMap<String, i16>>,
+    /// Deterministic fixed-point sub-tick offsets in `0..=1000` (`[0.0, 1.0]`)
+    /// keyed by action ID for discrete inputs raised within this tick.
+    pub subtick: BTreeMap<String, u16>,
     pub version: u8,
+}
+
+fn parse_subtick_map(v: &Value) -> Result<BTreeMap<String, u16>> {
+    let map = v
+        .as_object()
+        .ok_or("subtick must be an object mapping action IDs to 0..1")?;
+    if map.len() > MAX_SUBTICK_ACTIONS {
+        return Err(format!(
+            "at most {MAX_SUBTICK_ACTIONS} subtick action timestamps per tick"
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        let f = val
+            .as_f64()
+            .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            .ok_or("subtick action fraction must be a finite number in 0..1")?;
+        if !valid_id(k) {
+            return Err(format!("invalid subtick action ID {k:?}"));
+        }
+        out.insert(k.clone(), (f * 1000.0).round() as u16);
+    }
+    Ok(out)
 }
 
 fn validate_reserved_fields(name: &str, v: &Value) -> Result<bool> {
@@ -766,6 +794,10 @@ fn validate_reserved_fields(name: &str, v: &Value) -> Result<bool> {
     }
     if name == "xr" {
         crate::arcade::xr::parse_opt(v)?;
+        return Ok(true);
+    }
+    if name == "subtick" {
+        parse_subtick_map(v)?;
         return Ok(true);
     }
     if name == crate::PROGRESS && v.is_object() {
@@ -819,7 +851,7 @@ pub fn parse_controls(input: &Value) -> Result<ParsedControls> {
             for (axis, val) in axes_obj {
                 let value = val.as_f64().ok_or("input action must be a number")?;
                 if !valid_id(axis)
-                    || matches!(axis.as_str(), "uiEvents" | "params" | "triggers" | "xr" | "v" | "seats")
+                    || matches!(axis.as_str(), "uiEvents" | "params" | "triggers" | "xr" | "subtick" | "v" | "seats")
                     || !(-1.0..=1.0).contains(&value)
                 {
                     return Err("invalid control or range, expected -1..1".into());
@@ -843,9 +875,14 @@ pub fn parse_controls(input: &Value) -> Result<ParsedControls> {
                 flat.insert(axis.clone(), q);
             }
         }
+        let subtick = match fields.get("subtick") {
+            Some(v) => parse_subtick_map(v)?,
+            None => BTreeMap::new(),
+        };
         return Ok(ParsedControls {
             flat,
             by_seat,
+            subtick,
             version: INPUT_RECORD_V2,
         });
     }
@@ -868,11 +905,25 @@ pub fn parse_controls(input: &Value) -> Result<ParsedControls> {
             axes.insert(name.clone(), n);
         }
     }
+    let subtick = match fields.get("subtick") {
+        Some(v) => parse_subtick_map(v)?,
+        None => BTreeMap::new(),
+    };
     Ok(ParsedControls {
         flat: axes,
         by_seat: BTreeMap::new(),
+        subtick,
         version: 1,
     })
+}
+
+/// Convert fixed-point sub-tick action timestamps to the normalized JS view exposed as `frame.subtick`.
+pub fn subtick_json(subtick: &BTreeMap<String, u16>) -> Value {
+    let mut out = Map::new();
+    for (k, &v) in subtick {
+        out.insert(k.clone(), json!(f64::from(v) / 1000.0));
+    }
+    Value::Object(out)
 }
 
 /// Convert per-seat fixed-point controls to the normalized JS view exposed as `frame.seatInputs`.

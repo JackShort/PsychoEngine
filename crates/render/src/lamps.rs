@@ -171,7 +171,21 @@ impl Lamps {
         });
         (if shared { 0 } else { self.sources.len() }, chosen.chain(self.cells.shadows()))
     }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn sample(
+        &mut self,
+        manifest: &Manifest,
+        state: &State,
+        alpha: f32,
+        eyes: &[Vec3],
+        whole: bool,
+        overrides: Option<&[Radiance]>,
+    ) -> &[Radiance] {
+        self.sample_with_preview(manifest, state, alpha, eyes, whole, overrides, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_with_preview(
         &mut self,
         _manifest: &Manifest,
         state: &State,
@@ -179,6 +193,7 @@ impl Lamps {
         eyes: &[Vec3],
         whole: bool,
         overrides: Option<&[Radiance]>,
+        preview: Option<&crate::presentation_preview::PresentationPreview>,
     ) -> &[Radiance] {
         self.overridden = overrides.is_some();
         self.current.clear();
@@ -215,7 +230,11 @@ impl Lamps {
         }
         self.current.reserve(self.sources.len());
         for source in &self.sources {
-            let lamp = if let Some(pose) = state.presentation(&source.mount.root, alpha) {
+            let pose = match preview {
+                Some(p) if !p.is_empty() => p.lookup(state, &source.mount.root, alpha),
+                _ => state.presentation(&source.mount.root, alpha),
+            };
+            let lamp = if let Some(pose) = pose {
                 let changed = if source.mount.direct {
                     pose.light.as_ref()
                 } else {

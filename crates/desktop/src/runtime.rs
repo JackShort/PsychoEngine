@@ -157,6 +157,7 @@ pub struct FrameArgs {
     pub stop_at_tick: Option<u32>,
     pub input: Option<Map<String, Value>>,
     pub pulse: Option<Map<String, Value>>,
+    pub look_preview: Option<render::input::LookPreviewConfig>,
     pub camera: Option<Value>,
     pub reduced_motion: bool,
     /// Shading that automatic resolution turned off.
@@ -1902,6 +1903,7 @@ pub struct Runtime {
     scripted: bool,
     // Simulation pacing.
     carry: f64,
+    last_committed_look: [f64; 2],
     control_key: Option<String>,
     cut_tick: i64,
     view_cut_tick: i64,
@@ -2075,6 +2077,7 @@ impl Runtime {
             connecting: None,
             opening: None,
             carry: 0.,
+            last_committed_look: [0., 0.],
             control_key: None,
             cut_tick: -1,
             view_cut_tick: -1,
@@ -3281,6 +3284,7 @@ impl Runtime {
     fn changed(&mut self) {
         self.arm_active = false;
         self.carry = 0.;
+        self.last_committed_look = [0., 0.];
         self.must_refresh = true;
         self.control_key = None;
         self.cut_tick = -1;
@@ -3338,12 +3342,14 @@ impl Runtime {
                 Ok(Tick::Held) => {
                     self.level_held = true;
                     self.carry = 0.;
+        self.last_committed_look = [0., 0.];
                     break;
                 }
                 Ok(Tick::Loaded(bundle)) => {
                     self.level_held = false;
                     self.publish_level(bundle);
                     self.carry = 0.;
+        self.last_committed_look = [0., 0.];
                     break;
                 }
                 Ok(Tick::Advanced) => {
@@ -3489,6 +3495,13 @@ impl Runtime {
         }
         let holding = self.hold.is_some();
         let rate = if holding { 0. } else { clamp(args.speed, 0., 16.) };
+        let pulse_look = args.pulse.as_ref().map_or([0., 0.], |p| {
+            [
+                p.get("lookDX").and_then(Value::as_f64).unwrap_or(0.),
+                p.get("lookDY").and_then(Value::as_f64).unwrap_or(0.),
+            ]
+        });
+        let tick_before = self.game.tick();
         if rate != 0. && !self.game.ended() {
             self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
             let max_steps = (30. * rate.max(1.)).min(240.) as u32;
@@ -3516,6 +3529,19 @@ impl Runtime {
                 self.carry -= steps as f64;
             }
         }
+        let advanced = self.game.tick().saturating_sub(tick_before);
+        let uncommitted_look = if args.menu || rate == 0. || self.game.ended() {
+            self.last_committed_look = [0., 0.];
+            [0., 0.]
+        } else if advanced == 1 {
+            self.last_committed_look = pulse_look;
+            [0., 0.]
+        } else if advanced >= 2 {
+            self.last_committed_look = [0., 0.];
+            [0., 0.]
+        } else {
+            pulse_look
+        };
         // A scripted inspection can follow a video preference immediately.
         // Publish the actual renderer state with the first changed frame,
         // leaving live resize and pacing measurements on their usual cadence.
@@ -3562,6 +3588,29 @@ impl Runtime {
         let split = !views.is_empty();
         if split {
             opts.insert("views".into(), Value::Array(views));
+        }
+        let frame_cut = args.cut || self.must_refresh || cut;
+        if frame_cut {
+            self.last_committed_look = [0., 0.];
+        }
+        if !args.menu && !split && !chosen && rate != 0. && !ended
+            && let Some(cfg) = args.look_preview
+        {
+            let carry_back = if frame_cut { 0. } else { (1. - alpha).max(0.) };
+            let dx = uncommitted_look[0] + carry_back * self.last_committed_look[0];
+            let dy = uncommitted_look[1] + carry_back * self.last_committed_look[1];
+            if dx != 0. || dy != 0. {
+                let limit = f64::from(std::f32::consts::TAU);
+                opts.insert(
+                    "lookPreview".into(),
+                    json!({
+                        "yaw": (dx * cfg.yaw_rad).clamp(-limit, limit),
+                        "pitch": (dy * cfg.pitch_rad).clamp(-limit, limit),
+                        "maxPitchDeg": cfg.max_pitch_deg,
+                        "viewmodel": cfg.viewmodel,
+                    }),
+                );
+            }
         }
         if let Some(rtt) = self.render_targets(alpha, &missed) {
             opts.insert("renderTargets".into(), Value::Object(rtt));

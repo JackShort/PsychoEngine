@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   tangents,rect,eyes,support,quatFromYaw,yawFromQuat,forwardOf,applyOffset,
-  readInputSources,pulseSources,anchorDiegetic,Stereo,
+  readInputSources,pulseSources,anchorDiegetic,buildXrHandsPreview,Stereo,
 } from '../../web/xr.mjs'
 import {connect,Haptics,XrInput,quantizeXrFrame} from '../../web/input.mjs'
 
@@ -460,4 +460,28 @@ test('hand-pinch ray switches dominant hand and quantizeXrFrame is idempotent fo
   // Idempotent quantization (no -0 or rounding drift).
   const req=quantizeXrFrame({head:a.frames[1].head,inputs:{left:a.frames[1].left,right:a.frames[1].right},space:'local-floor',yawOffset:a.frames[1].yawOffset})
   assert.equal(JSON.stringify(req),JSON.stringify(a.frames[1]))
+})
+
+test('buildXrHandsPreview sanitizes fresh hand poses for presentation-only late-latching',()=>{
+  assert.equal(buildXrHandsPreview(null),undefined)
+  assert.equal(buildXrHandsPreview({left:null,right:null}),undefined)
+  const payload=buildXrHandsPreview(
+    {
+      left:{
+        grip:{position:[-0.25,1.2,-0.3],orientation:[0,0,0,1],extraField:99},
+        trigger:0.8,
+        hand:{wrist:{position:[-0.24,1.18,-0.28],orientation:[0,0,0,1]},pinch:0.9,pinching:true},
+      },
+      right:{
+        aim:{position:[0.2,1.25,-0.35],orientation:[0,0,0,1]},
+        buttons:1,
+      },
+    },
+    [{id:'sword',hand:'right',space:'grip',mode:'delta'}],
+  )
+  assert.deepEqual(Object.keys(payload).sort(),['actors','left','right'])
+  assert.deepEqual(Object.keys(payload.left).sort(),['grip','wrist'])
+  assert.deepEqual(Object.keys(payload.left.grip).sort(),['orientation','position'])
+  assert.deepEqual(Object.keys(payload.right).sort(),['aim'])
+  assert.deepEqual(payload.actors,[{id:'sword',hand:'right',space:'grip',mode:'delta'}])
 })

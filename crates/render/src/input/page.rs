@@ -192,6 +192,11 @@ impl InputRules {
         self.input.hub.inspect().to_string()
     }
 
+    /// Stamp an intra-tick fraction (`[0.0, 1.0]`) onto the next pressed action, or clear with null/undefined.
+    #[wasm_bindgen(js_name = setSubtick)]
+    pub fn set_subtick(&mut self, fraction: Option<f64>) {
+        self.input.set_subtick(fraction);
+    }
     /// Input for the next frame as `{"values", "pulse"}`, or nothing at rest.
     pub fn sample(&mut self, playing: bool, menu: bool, focused: bool, locked: bool, captured: bool) -> Option<String> {
         let sample = self.input.sample(Moment { playing, menu, focused, locked, captured });
@@ -203,6 +208,23 @@ impl InputRules {
             out["pulse"] = Value::Object(pulse);
         }
         Some(out.to_string())
+    }
+    /// Resolved presentation-only look preview config as JSON, or nothing when disabled.
+    #[wasm_bindgen(js_name = lookPreviewConfig)]
+    pub fn look_preview_config(&self) -> Option<String> {
+        let cfg = self.input.controls.look_preview?;
+        Some(json!({
+            "yawRad": cfg.yaw_rad,
+            "pitchRad": cfg.pitch_rad,
+            "maxPitchDeg": cfg.max_pitch_deg,
+            "viewmodel": cfg.viewmodel,
+        }).to_string())
+    }
+    /// Uncommitted normalized look displacement `[lookDX, lookDY]` for presentation preview.
+    #[wasm_bindgen(js_name = lookPreviewDelta)]
+    pub fn look_preview_delta(&self, captured: bool) -> Vec<f64> {
+        let [dx, dy] = self.input.look_preview_delta(captured);
+        vec![dx, dy]
     }
     /// A tick used the last sample.
     pub fn commit(&mut self) {

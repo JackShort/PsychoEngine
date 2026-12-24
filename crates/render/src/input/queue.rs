@@ -91,7 +91,8 @@ impl<S: Into<String>> FromIterator<(S, f64)> for Levels {
 struct Edge {
     value: f64,
     confirmed: f64,
-    levels: VecDeque<f64>,
+    /// Queued `(level, optional_subtick_thousandths)` transitions waiting for a tick.
+    levels: VecDeque<(f64, Option<u16>)>,
 }
 /// Analog devices are sampled continuously. Key, pointer and button
 /// transitions use a queue, so a short tap and its release never cancel. A
@@ -102,6 +103,8 @@ pub struct ActionQueue {
     edges: Vec<(String, Edge)>,
     sent: Vec<(String, f64)>,
     changes: Vec<Change>,
+    /// Optional intra-tick fraction (`0..=1000`) stamped onto newly pressed actions.
+    subtick: Option<u16>,
     pub dropped: u32,
 }
 impl ActionQueue {
@@ -109,6 +112,14 @@ impl ActionQueue {
         self.sources.clear();
         self.edges.clear();
         self.sent.clear();
+        self.subtick = None;
+    }
+    /// Set the quantized intra-tick offset (`[0.0, 1.0]`) to attach to newly
+    /// pressed action transitions, or `None` to leave them unstamped.
+    pub fn set_subtick(&mut self, fraction: Option<f64>) {
+        self.subtick = fraction
+            .filter(|f| f.is_finite())
+            .map(|f| (f.clamp(0.0, 1.0) * 1000.0).round() as u16);
     }
     pub fn source(&self, source: &str) -> Option<&Binding> {
         self.sources.iter().find(|(s, ..)| s == source).map(|(_, b, _)| b)
@@ -160,21 +171,22 @@ impl ActionQueue {
         q.value = value;
         // Axis reversals should respond immediately without a forced neutral tick.
         let n = q.levels.len();
-        let prior = if n >= 2 { q.levels[n - 2] } else { q.confirmed };
-        if !binding.action && value * prior < 0. && q.levels.back() == Some(&0.) {
+        let prior = if n >= 2 { q.levels[n - 2].0 } else { q.confirmed };
+        if !binding.action && value * prior < 0. && q.levels.back().is_some_and(|(v, _)| *v == 0.) {
             q.levels.pop_back();
         }
         if q.levels.len() >= EDGES {
             q.levels.drain(1..3);
             self.dropped += 2;
         }
-        q.levels.push_back(value);
+        let stamp = if down && value != 0. { self.subtick } else { None };
+        q.levels.push_back((value, stamp));
     }
     /// The levels to offer the next tick. They repeat until `commit`.
     pub fn sample(&mut self, mut levels: Levels, order: Order) -> Map<String, Value> {
         self.sent.clear();
         for (id, q) in &self.edges {
-            let v = q.levels.front().copied().unwrap_or(q.value);
+            let v = q.levels.front().map_or(q.value, |(v, _)| *v);
             if !q.levels.is_empty() {
                 self.sent.push((id.clone(), v));
             }
@@ -185,11 +197,24 @@ impl ActionQueue {
         }
         levels.0.into_iter().map(|(k, v)| (k, round3(clamp(v)))).filter(|(_, v)| *v != 0.).map(|(k, v)| (k, json!(v))).collect()
     }
+    /// Quantized sub-tick offsets (`0.0..=1.0`) for queued rising transitions
+    /// offered on the next tick. Empty when no timestamps were recorded.
+    pub fn sample_subtick(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        for (id, q) in &self.edges {
+            if let Some(&(v, Some(stamp))) = q.levels.front()
+                && v != 0.
+            {
+                out.insert(id.clone(), json!(f64::from(stamp) / 1000.0));
+            }
+        }
+        out
+    }
     pub fn commit(&mut self) {
         for (id, v) in std::mem::take(&mut self.sent) {
             if let Some((_, q)) = self.edges.iter_mut().find(|(e, _)| *e == id) {
                 q.confirmed = v;
-                if q.levels.front() == Some(&v) {
+                if q.levels.front().is_some_and(|(front, _)| *front == v) {
                     q.levels.pop_front();
                 }
             }
@@ -288,5 +313,23 @@ mod tests {
         assert_eq!(q.dropped, 6);
         assert_eq!(q.take_changes().len(), 30);
         assert!(q.take_changes().is_empty());
+    }
+    #[test]
+    fn subtick_stamps_survive_skipped_frames_and_retire_on_commit() {
+        let mut q = ActionQueue::default();
+        let fire = binding("fire", 1., true);
+        q.set_subtick(Some(0.4126));
+        q.set("mouse0", &fire, true);
+        q.set_subtick(None);
+        q.set("mouse0", &fire, false);
+        assert_eq!(sample(&mut q), json!({"fire": 1.}));
+        assert_eq!(Value::Object(q.sample_subtick()), json!({"fire": 0.413}));
+        // Uncommitted frame repeats both the action and its sub-tick offset.
+        assert_eq!(sample(&mut q), json!({"fire": 1.}));
+        assert_eq!(Value::Object(q.sample_subtick()), json!({"fire": 0.413}));
+        q.commit();
+        // Release transition carries no sub-tick stamp.
+        assert_eq!(sample(&mut q), json!({}));
+        assert!(q.sample_subtick().is_empty());
     }
 }

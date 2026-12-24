@@ -259,6 +259,7 @@ fn clearance_check(
             terrain: true,
             limit: 2,
             hit_regions: false,
+            subtick: None,
         },
     };
     let Ok(hits) = physics.query(terrain, &ray) else {
@@ -286,6 +287,7 @@ fn clearance_check(
             terrain: false,
             limit: 2,
             hit_regions: false,
+            subtick: None,
         },
     };
     if physics

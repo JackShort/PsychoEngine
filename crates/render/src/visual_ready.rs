@@ -175,6 +175,7 @@ impl Ready {
         keys: &Tracks,
         seconds: f32,
         joints: Option<(&History, f32)>,
+        viewmodel_preview: Option<Mat4>,
         skips: impl Fn(usize) -> bool,
         lookup: &mut impl FnMut(&str) -> Option<Presentation>,
     ) {
@@ -212,7 +213,11 @@ impl Ready {
                         looping,
                         speed: part.speed,
                         animated: animation.is_some(),
-                        model: stand.parent * part.local,
+                        model: if part.viewmodel {
+                            viewmodel_preview.map_or(stand.parent * part.local, |m| m * (stand.parent * part.local))
+                        } else {
+                            stand.parent * part.local
+                        },
                         names,
                         source: Source::Own,
                         pose: Pose::default(),

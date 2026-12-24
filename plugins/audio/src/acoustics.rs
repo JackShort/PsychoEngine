@@ -398,6 +398,7 @@ fn make_ray(
             terrain,
             limit: 8,
             hit_regions: false,
+            subtick: None,
         },
     })
 }

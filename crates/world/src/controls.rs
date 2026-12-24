@@ -61,6 +61,40 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
         Some(Value::Bool(true)) => return Err("controls.lookDelta requires look:true".into()),
         _ => return Err("controls.lookDelta expects a boolean".into()),
     };
+    let look_preview = match source.get("lookPreview") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) if look_delta => Some(json!({
+            "yawRad": 1.0,
+            "pitchRad": 1.0,
+            "maxPitchDeg": 89.0,
+            "viewmodel": true,
+        })),
+        Some(Value::Object(map)) if look_delta => {
+            for k in map.keys() {
+                if !matches!(k.as_str(), "yawRad" | "pitchRad" | "maxPitchDeg" | "viewmodel") {
+                    return Err(format!("unknown controls.lookPreview field {k}"));
+                }
+            }
+            let yaw_rad = number(source.get("lookPreview").unwrap(), "yawRad", 0., 10., 1.)?;
+            let pitch_rad = number(source.get("lookPreview").unwrap(), "pitchRad", 0., 10., 1.)?;
+            let max_pitch_deg = number(source.get("lookPreview").unwrap(), "maxPitchDeg", 1., 89.9, 89.)?;
+            let viewmodel = match map.get("viewmodel") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("controls.lookPreview.viewmodel expects a boolean".into()),
+            };
+            Some(json!({
+                "yawRad": yaw_rad,
+                "pitchRad": pitch_rad,
+                "maxPitchDeg": max_pitch_deg,
+                "viewmodel": viewmodel,
+            }))
+        }
+        Some(Value::Bool(true) | Value::Object(_)) => {
+            return Err("controls.lookPreview requires lookDelta:true".into());
+        }
+        Some(_) => return Err("controls.lookPreview expects a boolean or config object".into()),
+    };
     let cursor = match source.get("cursor") {
         None => "visible",
         Some(Value::String(s)) if matches!(s.as_str(), "visible" | "hidden" | "captured") => {
@@ -251,6 +285,9 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
     if look_delta {
         plan["lookDelta"] = json!(true);
     }
+    if let Some(preview) = look_preview {
+        plan["lookPreview"] = preview;
+    }
     if let Some(suffixes) = players(source, &rows)? {
         plan["players"] = json!(suffixes);
     }
@@ -381,6 +418,39 @@ mod tests {
         ] {
             assert!(resolve(&bad, &Value::Null).is_err());
         }
+    }
+    #[test]
+    fn look_preview_requires_look_delta_and_validates_config() {
+        let base = json!({"look":true,"lookDelta":true,"cursor":"captured"});
+        assert!(resolve(&base, &Value::Null).unwrap().get("lookPreview").is_none());
+        let mut enabled = base.clone();
+        enabled["lookPreview"] = json!(true);
+        assert_eq!(
+            resolve(&enabled, &Value::Null).unwrap()["lookPreview"],
+            json!({"yawRad":1.0,"pitchRad":1.0,"maxPitchDeg":89.0,"viewmodel":true})
+        );
+        let mut custom = base.clone();
+        custom["lookPreview"] = json!({"yawRad":2.4,"pitchRad":1.8,"maxPitchDeg":82.0,"viewmodel":false});
+        assert_eq!(
+            resolve(&custom, &Value::Null).unwrap()["lookPreview"],
+            json!({"yawRad":2.4,"pitchRad":1.8,"maxPitchDeg":82.0,"viewmodel":false})
+        );
+        for bad in [
+            json!({"look":true,"lookPreview":true}),
+            json!({"look":true,"lookDelta":true,"lookPreview":"fast"}),
+            json!({"look":true,"lookDelta":true,"lookPreview":{"yawRad":-1}}),
+            json!({"look":true,"lookDelta":true,"lookPreview":{"maxPitchDeg":90}}),
+            json!({"look":true,"lookDelta":true,"lookPreview":{"viewmodel":"yes"}}),
+            json!({"look":true,"lookDelta":true,"lookPreview":{"extra":1}}),
+        ] {
+            assert!(resolve(&bad, &Value::Null).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn look_delta_reserves_only_the_first_seats_pointer_axes_extra() {
+        let legacy = json!({"look":true,"cursor":"captured"});
+        let mut src = legacy.clone();
+        src["lookDelta"] = json!(true);
         src["players"] = json!(16);
         let actions = |n| json!((0..n).map(|i| json!({"id":format!("a{i}")})).collect::<Vec<_>>());
         src["actions"] = actions(27);

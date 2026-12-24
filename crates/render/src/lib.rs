@@ -62,6 +62,7 @@ mod stream;
 pub use stream::{PageReader,ReadyPage};
 mod levels;
 mod camera_arm;
+mod presentation_preview;
 #[doc(hidden)]
 pub mod tier;
 mod pools;
@@ -467,6 +468,77 @@ impl Game{
         serde_json::to_string(&events[from.min(events.len())..]).unwrap()
     }
     pub fn receipts(&self)->String{serde_json::to_string(&self.run.receipts).unwrap()}
+    /// Read-only static-world character controller step for client-side prediction
+    /// in Server-Projected multiplayer. Never mutates `world::State` or digests.
+    #[wasm_bindgen(js_name = predictMove)]
+    pub fn predict_move(&self, request_json: &str) -> JsResult<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PredictMoveRequest {
+            translation: [f32; 3],
+            #[serde(default = "default_identity")]
+            rotation: [f32; 4],
+            displacement: [f32; 3],
+            #[serde(default)]
+            entity_id: Option<String>,
+            #[serde(default)]
+            radius: Option<f32>,
+            #[serde(default)]
+            half_height: Option<f32>,
+            #[serde(default)]
+            step_height: Option<f32>,
+            #[serde(default)]
+            snap_distance: Option<f32>,
+            #[serde(default)]
+            max_slope_degrees: Option<f32>,
+            #[serde(default)]
+            max_slides: Option<u8>,
+            #[serde(default)]
+            ignore: Option<String>,
+            #[serde(default = "default_true_flag")]
+            static_only: bool,
+        }
+        fn default_identity() -> [f32; 4] { [0., 0., 0., 1.] }
+        fn default_true_flag() -> bool { true }
+
+        let req: PredictMoveRequest = world::parse_json(request_json).map_err(err)?;
+        let play = self.run.state.play.as_ref().ok_or_else(|| err("predictMove requires an active scripted world"))?;
+        let base_body = req
+            .entity_id
+            .as_deref()
+            .and_then(|id| play.physics.body(id).cloned())
+            .unwrap_or_else(|| world::physics::Body {
+                kind: world::BodyKind::Kinematic,
+                shape: world::physics::Shape::Capsule {
+                    radius: req.radius.unwrap_or(0.35).clamp(0.05, 5.0),
+                    half_height: req.half_height.unwrap_or(0.55).clamp(0.0, 10.0),
+                },
+                ..Default::default()
+            });
+        let mut move_req = world::physics::CharacterMove {
+            displacement: req.displacement,
+            carry: false,
+            ..Default::default()
+        };
+        if let Some(v) = req.step_height { move_req.step_height = v; }
+        if let Some(v) = req.snap_distance { move_req.snap_distance = v; }
+        if let Some(v) = req.max_slope_degrees { move_req.max_slope_degrees = v; }
+        if let Some(v) = req.max_slides { move_req.max_slides = v; }
+        let ignore = req.ignore.as_deref().or(req.entity_id.as_deref());
+        let moved = play
+            .physics
+            .predict_character_step(
+                self.project.game.terrain(),
+                &base_body,
+                req.translation,
+                req.rotation,
+                &move_req,
+                ignore,
+                req.static_only,
+            )
+            .map_err(err)?;
+        Ok(serde_json::to_string(&moved).unwrap())
+    }
     /// Select just the poses needed for a live, read-only trajectory sample.
     pub fn motion_sample(&self,ids:&str,alpha:f32)->JsResult<String>{
         let ids:Vec<String>=world::parse_json(ids).map_err(err)?;
@@ -577,5 +649,59 @@ mod param_preview_tests {
         // A valid set_param clears the preview and enqueues for tick 1.
         assert_eq!(game.set_param_value("fuse.progress", json!(1.0)).unwrap(), 1);
         assert!(game.preview_params.is_empty());
+    }
+
+    #[test]
+    fn predict_move_collides_with_static_wall_and_preserves_state_digest() {
+        let mut p = world::fixtures::example();
+        p.game.play = Some(world::Play::default());
+        p.game.terrain = Some(world::Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": [
+                {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+                {"id":"floor","name":"Floor","components":{
+                    "Transform":{"translation":[0,-0.5,0]},
+                    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[10,0.5,10]}}
+                }},
+                {"id":"wall","name":"Wall","components":{
+                    "Transform":{"translation":[1.0,2.0,0]},
+                    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,2.0,4.0]}}
+                }}
+            ]
+        })).unwrap();
+        let src = "return {step(f){return {}}}";
+        p.scripts.insert(p.game.rules.clone(), src.into());
+        let code = world::cook_rules(src).unwrap();
+        let run = Run::new(&p, &code, p.game.seed, 0).unwrap();
+        let game = Game {
+            renderer_epoch: scene_epoch(),
+            base_revision: String::new(),
+            shell_source: Default::default(),
+            project: p,
+            run,
+            metrics: Vec::new(),
+            monitoring: false,
+            spans: Vec::new(),
+            preview_params: Default::default(),
+            sequence: None,
+        };
+        let digest_before = game.digest();
+        let raw = game
+            .predict_move(&json!({
+                "translation": [0.0, 0.9, 0.0],
+                "displacement": [0.4, 0.0, 0.25],
+                "radius": 0.35,
+                "halfHeight": 0.55
+            }).to_string())
+            .unwrap();
+        let moved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(moved["blocked"], true);
+        assert!(moved["translation"][0].as_f64().unwrap() <= 0.16);
+        assert!(moved["translation"][2].as_f64().unwrap() > 0.20);
+        assert_eq!(game.digest(), digest_before);
     }
 }

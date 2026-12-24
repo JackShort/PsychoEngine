@@ -87,6 +87,10 @@ struct Camera{
     /// Headset eyes in the session's reference space, placed at eye and
     /// target. Draws one view per eye and replaces `views`.
     stereo:Vec<crate::stereo::Eye>,
+    /// Presentation-only yaw/pitch preview for high-refresh-rate mouse look.
+    look_preview:Option<crate::presentation_preview::LookPreview>,
+    /// Presentation-only fresh XR hand/controller poses for 90/120 Hz late-latching.
+    xr_hands:Option<crate::presentation_preview::XrHandsPreview>,
     /// Optional per-frame overrides for scene `RenderTarget` secondary cameras.
     render_targets:std::collections::BTreeMap<String,world::RenderTargetState>,
 }
@@ -95,7 +99,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -1943,12 +1947,23 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // interface runs without being drawn.
       let stereo=!camera.stereo.is_empty();
       if stereo&&(!camera.views.is_empty()||self.film.is_some()){return Err(err("stereo replaces views and needs a live presentation"))}
+      let viewmodel_mat=if !stereo&&camera.views.is_empty()&&self.film.is_none(){
+          if let Some(lp)=camera.look_preview{
+              let (new_target,q)=lp.apply(camera.eye,camera.target).map_err(err)?;
+              camera.target=new_target;
+              (lp.viewmodel&&q!=Quat::IDENTITY).then(||crate::presentation_preview::LookPreview::pivot_matrix(camera.eye,q))
+          }else{None}
+      }else{None};
       let (xr_rig,mut lenses)=if stereo{
           camera.optics=None;
           let rig=crate::stereo::Rig::from_camera(camera.eye,camera.target,camera.stereo[0].floor_offset).map_err(err)?;
           let lenses=rig.place(&camera.stereo,camera.eye,camera.target).map_err(err)?;
           (Some(rig),lenses)
       }else{(None,std::mem::take(&mut camera.views))};
+      let xr_actors=if let (Some(rig),Some(hands))=(xr_rig.as_ref(),camera.xr_hands.as_ref()){
+          crate::presentation_preview::resolve_xr_hands(rig,&game.project,&game.run.state,hands).map_err(err)?
+      }else{Default::default()};
+      let preview=crate::presentation_preview::PresentationPreview{viewmodel_mat,actors:xr_actors};
       world::validate_viewmodel(camera.viewmodel_fov,camera.viewmodel_near_meters).map_err(err)?;
       for lens in &mut lenses{
           if lens.near_meters.is_none(){lens.near_meters=camera.near_meters;}
@@ -2215,7 +2230,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());}
       let beyond=self.far_models(game,&sights,alpha,!camera.live);
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
@@ -2234,7 +2249,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       // Before the models, which need to know what the lamps reach.
-      r.lamps.sample(&r.world.manifest,posed_state,camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
+      r.lamps.sample_with_preview(&r.world.manifest,posed_state,camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref(),(!preview.is_empty()).then_some(&preview));
       let (own,others)=r.lamps.named();
       r.local.plan.follow(own,others);
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
@@ -2328,7 +2343,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let runtime_decals=posed.play.as_ref().map(|g|&g.decals);
       let decal_vis=r.world.visuals.as_ref();
       let decal_catalog=&r.world.manifest.visuals;
-      if r.decals.update_with_attachments(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|posed.presentation(id,decal_alpha),|id,bone|decal_vis.and_then(|v|v.decal_attachment(decal_catalog,id,bone)),|id|r.materials.slot(id)){
+      if r.decals.update_with_attachments(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|preview.lookup(posed,id,decal_alpha),|id,bone|decal_vis.and_then(|v|v.decal_attachment(decal_catalog,id,bone)),|id|r.materials.slot(id)){
           for (at,words) in r.decals.sections(){
               self.queue.write_buffer(&r.transport.cluster_words,(at*4)as u64,bytemuck::cast_slice(words));
           }

@@ -386,6 +386,7 @@ fn hover_probe(
         terrain: true,
         limit: 8,
         hit_regions: false,
+        subtick: None,
     };
     let query = if radius > 0.0 {
         PhysicsQuery::Sweep {

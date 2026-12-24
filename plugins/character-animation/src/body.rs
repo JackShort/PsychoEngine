@@ -310,6 +310,7 @@ fn surface_ray(
             terrain: true,
             limit: 1,
             hit_regions: false,
+            subtick: None,
         },
     };
     let hits = physics.query(terrain, &query).ok()?;

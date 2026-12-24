@@ -1636,6 +1636,7 @@ impl Wrecks {
                                     terrain: false,
                                     limit: 16,
                                     hit_regions: false,
+                                    subtick: None,
                                 },
                             };
                             let blocked = ctx

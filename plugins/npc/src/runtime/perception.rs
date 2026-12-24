@@ -144,6 +144,7 @@ fn ray_first_indexed(
         layer: line.layer,
         mask: line.mask,
         hit_regions: false,
+        subtick: None,
     };
     let q = PhysicsQuery::Ray {
         origin: position(line.from),
@@ -224,6 +225,7 @@ pub(super) fn ray_blocker<'a>(
         layer,
         mask,
         hit_regions: false,
+        subtick: None,
     };
     let q = PhysicsQuery::Ray {
         origin: position(from),

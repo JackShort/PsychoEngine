@@ -223,7 +223,7 @@ const virtualPages=new VirtualPages({
   // After a jump of the camera many are wanted at once. One per decoder.
   fetches:8,decodes:()=>maxDecoders(),
 })
-let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
+let eventsIndex = 0, lastHud = -90, carry = 0, lastCommittedLook = [0, 0], mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
@@ -914,7 +914,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
+    carry=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -944,6 +944,8 @@ async function render(data) {
   const before = now()
   if(data.menu||data.stereo||timeline)hold=null
   const rate = hold?0:normal(data.speed,0,16)
+  const pulseLook=[Number(data.pulse?.lookDX)||0,Number(data.pulse?.lookDY)||0]
+  const tickBefore=g.tick()
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
     if(timeline.playing&&seconds>0){
@@ -969,6 +971,17 @@ async function render(data) {
       if(steps>consumed&&!g.ended())g.advance_profiled(steps-consumed)
       carry-=steps
     }
+  }
+  const advanced=Math.max(0,g.tick()-tickBefore)
+  let uncommittedLook=[0,0]
+  if(data.menu||!rate||g.ended()||timeline){
+    lastCommittedLook=[0,0]
+  }else if(advanced===1){
+    lastCommittedLook=pulseLook
+  }else if(advanced>=2){
+    lastCommittedLook=[0,0]
+  }else{
+    uncommittedLook=pulseLook
   }
   configureTarget(data)
   const drawn = now()
@@ -998,7 +1011,28 @@ async function render(data) {
   const stereo=headset(data)
   const views=stereo?[]:seatViews(data,sample,alpha,missed)
   if(views.length)opts.views=views
-  if(stereo)opts.stereo=stereo
+  if(stereo){
+    opts.stereo=stereo
+    if(data.xrHands)opts.xrHands=data.xrHands
+  }
+  if(opts.cut)lastCommittedLook=[0,0]
+  if(!stereo&&!views.length&&!sample&&!data.camera&&!data.menu&&rate&&!g.ended()&&data.lookPreview){
+    const lp=data.lookPreview
+    const carryBack=opts.cut?0:Math.max(0,1-alpha)
+    const dx=uncommittedLook[0]+carryBack*lastCommittedLook[0]
+    const dy=uncommittedLook[1]+carryBack*lastCommittedLook[1]
+    if(dx!==0||dy!==0){
+      const limit=Math.PI*2
+      const yawRad=Number.isFinite(lp.yawRad)?lp.yawRad:1
+      const pitchRad=Number.isFinite(lp.pitchRad)?lp.pitchRad:1
+      opts.lookPreview={
+        yaw:Math.max(-limit,Math.min(limit,dx*yawRad)),
+        pitch:Math.max(-limit,Math.min(limit,dy*pitchRad)),
+        maxPitchDeg:Number.isFinite(lp.maxPitchDeg)?lp.maxPitchDeg:89,
+        viewmodel:lp.viewmodel!==false,
+      }
+    }
+  }
   const renderTargets=renderTargetViews(alpha,missed)
   if(renderTargets)opts.renderTargets=renderTargets
   const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
@@ -1083,7 +1117,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
+  carry=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){

@@ -84,6 +84,7 @@ impl ProfileExt for Profile {
             layer: self.layer,
             mask: self.mask,
             hit_regions: false,
+            subtick: None,
         }
     }
     fn floor_normal(&self) -> f32 {

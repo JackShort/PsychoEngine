@@ -1129,3 +1129,129 @@ fn hit_region_validation_checkpoint_canonicalization_and_stage_errors() {
         "got: {err}"
     );
 }
+
+#[test]
+fn subtick_action_timestamps_and_interpolated_queries_are_deterministic() {
+    // Target box moves from x = 0 to x = 2 in a single tick (120 m/s fast target).
+    // At tick 2, firing with subtick = 0.5 evaluates the target at x = 1.0 (midpoint),
+    // where a ray at x = 1.0 hits at subtick = 0.5 and misses at subtick = 1.0 (x = 2.0).
+    let script = r#"
+return {
+  step(f) {
+    const out = { state: { ...(f.state || {}) } };
+    if (f.tick === 1) {
+      out.actors = { target: { translation: [2.0, 0.5, 0.0] } };
+    }
+    if (f.pressed && f.pressed.fire) {
+      const st = f.subtick && typeof f.subtick.fire === 'number' ? f.subtick.fire : 1.0;
+      out.state.seenSubtick = st;
+      out.queries = {
+        mid: { type: 'ray', origin: [1.0, 0.5, 3.0], direction: [0, 0, -1], distance: 10, filter: { subtick: st } },
+        end: { type: 'ray', origin: [1.0, 0.5, 3.0], direction: [0, 0, -1], distance: 10, filter: { subtick: 1.0 } }
+      };
+    }
+    if (f.tick === 3 && f.hits) {
+      out.state.midHits = (f.hits.mid || []).map(h => h.id);
+      out.state.endHits = (f.hits.end || []).map(h => h.id);
+    }
+    return out;
+  }
+}
+"#;
+    let mut p = crate::fixtures::example();
+    p.game.play = Some(crate::Play::default());
+    p.game.terrain = Some(crate::Terrain::default());
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.scene = serde_json::from_value(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,0.5,0],"fov":50}}},
+            {"id":"target","name":"Target","components":{
+                "Transform":{"translation":[0,0.5,0]},
+                "Driver":{},
+                "Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.25,0.25,0.25]}}
+            }}
+        ]
+    }))
+    .unwrap();
+    p.scripts.insert(p.game.rules.clone(), script.into());
+    let code = crate::cook_rules(script).unwrap();
+    let mut run = crate::Run::new(&p, &code, 42, 0).unwrap();
+
+    // Tick 1 moves target from x = 0 -> x = 2 (previous stays x = 0, current becomes x = 2).
+    run.advance(1).unwrap();
+    // Tick 2 fires with subtick = 0.5; query evaluates between previous (0) and current (2) -> x = 1!
+    run.control(json!({"fire": 1.0, "subtick": {"fire": 0.5}})).unwrap();
+    run.advance(1).unwrap();
+    // Tick 3 clears subtick automatically and observes query hits.
+    run.control(json!({})).unwrap();
+    run.advance(1).unwrap();
+
+    let state = &run.state.play.as_ref().unwrap().state;
+    assert_eq!(state["seenSubtick"], json!(0.5));
+    assert_eq!(state["midHits"], json!(["target"]));
+    assert_eq!(state["endHits"], json!([]));
+    assert!(run.state.play.as_ref().unwrap().subtick.is_empty());
+
+    // Seek/replay determinism: rewinding to tick 0 and replaying yields the exact same digest.
+    let digest = run.state.digest();
+    let rec = run.recording();
+    run.seek(0).unwrap();
+    run.advance(3).unwrap();
+    assert_eq!(run.state.digest(), digest);
+    let mut replay = crate::Run::new(&p, &code, 42, 0).unwrap();
+    replay.restore(&rec).unwrap();
+    assert_eq!(replay.state.digest(), digest);
+}
+
+#[test]
+fn subtick_animated_hit_regions_interpolate_between_ticks_and_cache() {
+    let script = "return {step(f){return {}}}";
+    let p = project_with_enemy(script, vec![sample_hit_region_link("enemy", true)], None, false);
+    let code = crate::cook_rules(script).unwrap();
+    let mut run = crate::Run::new(&p, &code, 7, 0).unwrap();
+    // Advance 15 ticks so head is midway through its ducking animation (x moves smoothly each tick).
+    run.advance(15).unwrap();
+    let play = run.state.play.as_ref().unwrap();
+    let stage = run.nav.stage.as_deref().unwrap();
+    let fq = FrameQueries::default();
+    let cache = PoseCache::default();
+
+    // Evaluate at subtick = 0.0 (previous tick), 0.5 (midpoint), and 1.0 (current tick).
+    let q_at = |st: f32| PhysicsQuery::Ray {
+        origin: [0.0, 1.5, 3.0],
+        direction: [0.0, 0.0, -1.0],
+        distance: 10.0,
+        filter: QueryFilter {
+            hit_regions: true,
+            subtick: Some(st),
+            ..Default::default()
+        },
+    };
+    let prev_x = play.previous.get("enemy").unwrap().seconds;
+    let cur_x = play.poses.get("enemy").unwrap().seconds;
+    assert!(cur_x > prev_x, "animation seconds must advance across ticks");
+
+    // Repeated queries at the same subtick fraction reuse the PoseCache entry.
+    let _ = crate::physics::animated::query_physics_at(
+        stage, &play.physics, &play.poses, Some(&play.previous), 15, &fq, &cache, &q_at(0.5),
+    ).unwrap();
+    let _ = crate::physics::animated::query_physics_at(
+        stage, &play.physics, &play.poses, Some(&play.previous), 15, &fq, &cache, &q_at(0.5),
+    ).unwrap();
+    assert_eq!(cache.evaluations(), 1, "same subtick fraction must hit PoseCache");
+
+    let _ = crate::physics::animated::query_physics_at(
+        stage, &play.physics, &play.poses, Some(&play.previous), 15, &fq, &cache, &q_at(1.0),
+    ).unwrap();
+    assert_eq!(cache.evaluations(), 2, "distinct subtick fraction evaluates separately");
+
+    // Out-of-range subtick is rejected cleanly.
+    assert!(
+        crate::physics::animated::query_physics_at(
+            stage, &play.physics, &play.poses, Some(&play.previous), 15, &fq, &cache, &q_at(1.5),
+        ).is_err()
+    );
+}

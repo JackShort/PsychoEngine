@@ -230,10 +230,23 @@ struct EvaluatedPose {
 /// animated skeleton once. Never serialized into checkpoints.
 #[derive(Default)]
 pub(crate) struct PoseCache {
-    poses: RefCell<BTreeMap<(String, u32), Arc<EvaluatedPose>>>,
-    regions: RefCell<BTreeMap<(String, u32), Arc<Vec<PosedHitRegion>>>>,
+    poses: RefCell<BTreeMap<(String, u32, u16), Arc<EvaluatedPose>>>,
+    regions: RefCell<BTreeMap<(String, u32, u16), Arc<Vec<PosedHitRegion>>>>,
     #[cfg(test)]
     evals: std::cell::Cell<usize>,
+}
+
+const FULL_SUBTICK: u16 = 1000;
+
+fn subtick_key(subtick: Option<f32>) -> Result<(f32, u16)> {
+    match subtick {
+        None => Ok((1.0, FULL_SUBTICK)),
+        Some(s) if s.is_finite() && (0.0..=1.0).contains(&s) => {
+            let q = (s * 1000.0).round() as u16;
+            Ok((q as f32 / 1000.0, q))
+        }
+        Some(_) => Err("subtick fraction must be a finite number in 0..1".into()),
+    }
 }
 
 impl PoseCache {
@@ -520,13 +533,16 @@ impl Catalog {
         actor_id: &str,
         model: &ActorModel,
         poses: &BTreeMap<String, Presentation>,
+        previous: Option<&BTreeMap<String, Presentation>>,
         tick: u32,
+        subtick: (f32, u16),
         cache: &PoseCache,
     ) -> Result<Arc<EvaluatedPose>> {
+        let (alpha, key) = subtick;
         if let Some(hit) = cache
             .poses
             .borrow()
-            .get(&(actor_id.to_owned(), tick))
+            .get(&(actor_id.to_owned(), tick, key))
             .cloned()
         {
             return Ok(hit);
@@ -535,14 +551,23 @@ impl Catalog {
             .anchor
             .controller
             .as_ref()
-            .and_then(|id| poses.get(id));
+            .and_then(|id| poses.get(id).map(|cur| (id.as_str(), cur)));
         let driven = source.is_some();
+        let blended = source.and_then(|(id, cur)| {
+            (alpha < 1.0).then(|| {
+                let prev = previous.and_then(|m| m.get(id)).unwrap_or(cur);
+                cur.sample(prev, alpha)
+            })
+        });
         let fallback = Presentation {
             visible: model.anchor.visible,
-            seconds: tick as f32 / crate::HZ as f32,
+            seconds: (tick as f32 - (1.0 - alpha)).max(0.0) / crate::HZ as f32,
             ..Default::default()
         };
-        let state = source.unwrap_or(&fallback);
+        let state = blended
+            .as_ref()
+            .or_else(|| source.map(|(_, cur)| cur))
+            .unwrap_or(&fallback);
         let parent = if driven {
             placement::driven(state, model.anchor.relative)
         } else {
@@ -592,7 +617,7 @@ impl Catalog {
         cache
             .poses
             .borrow_mut()
-            .insert((actor_id.to_owned(), tick), evaluated.clone());
+            .insert((actor_id.to_owned(), tick, key), evaluated.clone());
         Ok(evaluated)
     }
 
@@ -621,7 +646,7 @@ impl Catalog {
         let Some(node_idx) = model.asset.rig.node_index(bone_name) else {
             return Ok(None);
         };
-        let evaluated = Self::eval_actor(actor_id, model, poses, tick, cache)?;
+        let evaluated = Self::eval_actor(actor_id, model, poses, None, tick, (1.0, FULL_SUBTICK), cache)?;
         let world = *evaluated
             .world
             .get(node_idx)
@@ -645,19 +670,24 @@ impl Catalog {
         }))
     }
 
-    /// Evaluate and cache all world-space hit regions for one linked actor at `tick`.
-    pub(crate) fn actor_hit_regions(
+    /// Evaluate and cache all world-space hit regions for one linked actor at `tick`
+    /// (and optional intra-tick `subtick` fraction).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn actor_hit_regions_at(
         &self,
         physics: &Physics,
         poses: &BTreeMap<String, Presentation>,
+        previous: Option<&BTreeMap<String, Presentation>>,
         tick: u32,
+        subtick: (f32, u16),
         cache: &PoseCache,
         link: &hit_region::Link,
     ) -> Result<Option<Arc<Vec<PosedHitRegion>>>> {
+        let (alpha, key) = subtick;
         if let Some(hit) = cache
             .regions
             .borrow()
-            .get(&(link.actor.clone(), tick))
+            .get(&(link.actor.clone(), tick, key))
             .cloned()
         {
             return Ok(Some(hit));
@@ -671,7 +701,7 @@ impl Catalog {
         let mut out = Vec::with_capacity(link.regions.len());
         match source {
             HitRegionSource::Rig { actor, nodes } => {
-                let evaluated = Self::eval_actor(&link.actor, actor, poses, tick, cache)?;
+                let evaluated = Self::eval_actor(&link.actor, actor, poses, previous, tick, subtick, cache)?;
                 for (region, &node_idx) in link.regions.iter().zip(nodes) {
                     let world = *evaluated
                         .world
@@ -696,8 +726,17 @@ impl Catalog {
                 }
             }
             HitRegionSource::Root { anchor } => {
-                let state = anchor.controller.as_ref().and_then(|id| poses.get(id));
-                let parent = match state {
+                let state = anchor.controller.as_ref().and_then(|id| {
+                    poses.get(id).map(|cur| {
+                        if alpha < 1.0 {
+                            let prev = previous.and_then(|m| m.get(id)).unwrap_or(cur);
+                            std::borrow::Cow::Owned(cur.sample(prev, alpha))
+                        } else {
+                            std::borrow::Cow::Borrowed(cur)
+                        }
+                    })
+                });
+                let parent = match state.as_deref() {
                     Some(p) => placement::driven(p, anchor.relative),
                     None => anchor.fallback,
                 };
@@ -724,17 +763,31 @@ impl Catalog {
         cache
             .regions
             .borrow_mut()
-            .insert((link.actor.clone(), tick), shared.clone());
+            .insert((link.actor.clone(), tick, key), shared.clone());
         Ok(Some(shared))
     }
 
-    /// Collect posed hit regions for every active (visible, enabled, non-ignored,
-    /// mask-matching) linked actor for a physical query.
-    pub(crate) fn active_hit_regions(
+    pub(crate) fn actor_hit_regions(
         &self,
         physics: &Physics,
         poses: &BTreeMap<String, Presentation>,
         tick: u32,
+        cache: &PoseCache,
+        link: &hit_region::Link,
+    ) -> Result<Option<Arc<Vec<PosedHitRegion>>>> {
+        self.actor_hit_regions_at(physics, poses, None, tick, (1.0, FULL_SUBTICK), cache, link)
+    }
+
+    /// Collect posed hit regions for every active (visible, enabled, non-ignored,
+    /// mask-matching) linked actor for a physical query.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn active_hit_regions(
+        &self,
+        physics: &Physics,
+        poses: &BTreeMap<String, Presentation>,
+        previous: Option<&BTreeMap<String, Presentation>>,
+        tick: u32,
+        subtick: (f32, u16),
         cache: &PoseCache,
         filter: &QueryFilter,
     ) -> Result<Vec<ActorRegions>> {
@@ -766,7 +819,9 @@ impl Catalog {
             {
                 continue;
             }
-            if let Some(regions) = self.actor_hit_regions(physics, poses, tick, cache, link)? {
+            if let Some(regions) =
+                self.actor_hit_regions_at(physics, poses, previous, tick, subtick, cache, link)?
+            {
                 active.push(ActorRegions {
                     actor: link.actor.clone(),
                     replace_body: link.replace_body,
@@ -932,6 +987,7 @@ pub(crate) fn query_hit_regions(
 }
 
 /// Shared entry point for ray/sweep/overlap physics queries with optional animated hit regions.
+#[cfg(test)]
 pub(crate) fn query_physics(
     stage: &Stage,
     physics: &Physics,
@@ -941,11 +997,45 @@ pub(crate) fn query_physics(
     pose_cache: &PoseCache,
     query: &PhysicsQuery,
 ) -> Result<Vec<Hit>> {
+    query_physics_at(stage, physics, poses, None, tick, frame_cache, pose_cache, query)
+}
+
+/// Shared entry point for ray/sweep/overlap physics queries with optional animated
+/// hit regions and deterministic intra-tick (`filter.subtick`) pose interpolation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_physics_at(
+    stage: &Stage,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    previous: Option<&BTreeMap<String, Presentation>>,
+    tick: u32,
+    frame_cache: &FrameQueries,
+    pose_cache: &PoseCache,
+    query: &PhysicsQuery,
+) -> Result<Vec<Hit>> {
     let filter = query.filter();
+    let subtick = subtick_key(filter.subtick)?;
+    let use_subtick = subtick.1 < FULL_SUBTICK && previous.is_some();
     if !filter.hit_regions || physics.config().hit_regions.is_empty() {
-        return frame_cache.cast(physics, &stage.terrain, query);
+        return if let (true, Some(prev)) = (use_subtick, previous) {
+            physics.query_subtick(&stage.terrain, query, f64::from(subtick.0), prev, None)
+        } else {
+            frame_cache.cast(physics, &stage.terrain, query)
+        };
     }
     let catalog = stage.animated_models.as_ref().map_err(Clone::clone)?;
-    let active = catalog.active_hit_regions(physics, poses, tick, pose_cache, filter)?;
-    frame_cache.cast_with_hit_regions(physics, &stage.terrain, query, &active)
+    let active = catalog.active_hit_regions(
+        physics,
+        poses,
+        previous,
+        tick,
+        subtick,
+        pose_cache,
+        filter,
+    )?;
+    if let (true, Some(prev)) = (use_subtick, previous) {
+        physics.query_subtick(&stage.terrain, query, f64::from(subtick.0), prev, Some(&active))
+    } else {
+        frame_cache.cast_with_hit_regions(physics, &stage.terrain, query, &active)
+    }
 }

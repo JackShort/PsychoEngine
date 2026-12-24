@@ -191,7 +191,8 @@ function clonePose(pose){
   return {
     at:[Number(pose?.at?.[0])||0,Number(pose?.at?.[1])||0,Number(pose?.at?.[2])||0],
     rotation:Array.isArray(pose?.rotation)&&pose.rotation.length===4?[...pose.rotation]:[0,0,0,1],
-    vel:Array.isArray(pose?.vel)&&pose.vel.length===3?[...pose.vel]:[0,0,0]
+    vel:Array.isArray(pose?.vel)&&pose.vel.length===3?[...pose.vel]:[0,0,0],
+    grounded:typeof pose?.grounded==='boolean'?pose.grounded:undefined
   }
 }
 function defaultKinematicStep(pose,input,dt,cfg){
@@ -205,17 +206,97 @@ function defaultKinematicStep(pose,input,dt,cfg){
   v[0]=ix*cfg.moveSpeed*speedMult
   v[2]=iz*cfg.strafeSpeed*speedMult
   const jump=Number(input?.jump??0)
-  const onGround=p[1]<=cfg.groundY+1e-4
+  const onGround=pose.grounded??(p[1]<=cfg.groundY+1e-4)
   if(jump>0&&onGround&&v[1]<=0)v[1]=cfg.jumpSpeed
   if(!onGround||v[1]>0)v[1]+=cfg.gravity*dt
   p[0]+=v[0]*dt
   p[1]+=v[1]*dt
   p[2]+=v[2]*dt
-  if(p[1]<cfg.groundY){
+  let grounded=false
+  if(p[1]<=cfg.groundY){
     p[1]=cfg.groundY
     v[1]=0
+    grounded=true
   }
-  return {at:p,rotation:rot,vel:v}
+  return {at:p,rotation:rot,vel:v,grounded}
+}
+function resolveCollider(options){
+  if(typeof options?.collider==='function')return options.collider
+  if(typeof options?.collider?.predictMove==='function'){
+    return req=>options.collider.predictMove(req)
+  }
+  const game=options?.game
+  if(game&&typeof game.predictMove==='function'){
+    return req=>{
+      const raw=game.predictMove(JSON.stringify(req))
+      return typeof raw==='string'?JSON.parse(raw):raw
+    }
+  }
+  if(game&&typeof game.predict_move==='function'){
+    return req=>{
+      const raw=game.predict_move(JSON.stringify(req))
+      return typeof raw==='string'?JSON.parse(raw):raw
+    }
+  }
+  return null
+}
+function collisionKinematicStep(pose,input,dt,cfg){
+  const p=[pose.at[0],pose.at[1],pose.at[2]]
+  const v=[pose.vel[0],pose.vel[1],pose.vel[2]]
+  const rot=[...pose.rotation]
+  const ix=clampAxis(input?.moveX??input?.x??0)
+  const iz=clampAxis(input?.moveZ??input?.z??input?.moveY??0)
+  const sprint=Math.max(0,clampAxis(input?.sprint??input?.boost??0))
+  const speedMult=1+0.5*sprint
+  v[0]=ix*cfg.moveSpeed*speedMult
+  v[2]=iz*cfg.strafeSpeed*speedMult
+  const jump=Number(input?.jump??0)
+  const onGround=pose.grounded??(p[1]<=cfg.groundY+1e-4)
+  if(jump>0&&onGround&&v[1]<=0){
+    v[1]=cfg.jumpSpeed
+  }else if(!onGround||v[1]>0){
+    v[1]+=cfg.gravity*dt
+  }else{
+    // Small downward probe velocity keeps grounded contact across slopes/stairs.
+    v[1]=Math.min(v[1],-0.05)
+  }
+  const disp=[v[0]*dt,v[1]*dt,v[2]*dt]
+  const req={
+    translation:p,
+    rotation:rot,
+    displacement:disp,
+    staticOnly:cfg.staticOnly,
+    ...(cfg.entityId&&{entityId:cfg.entityId}),
+    ...(Number.isFinite(cfg.radius)&&{radius:cfg.radius}),
+    ...(Number.isFinite(cfg.halfHeight)&&{halfHeight:cfg.halfHeight}),
+    ...(Number.isFinite(cfg.stepHeight)&&{stepHeight:cfg.stepHeight}),
+    ...(Number.isFinite(cfg.snapDistance)&&{snapDistance:cfg.snapDistance}),
+    ...(Number.isFinite(cfg.maxSlopeDegrees)&&{maxSlopeDegrees:cfg.maxSlopeDegrees}),
+  }
+  const moved=cfg.collider(req)
+  if(!moved||!Array.isArray(moved.translation)||moved.translation.length!==3){
+    return defaultKinematicStep(pose,input,dt,cfg)
+  }
+  const nextP=[
+    Number(moved.translation[0])||0,
+    Number(moved.translation[1])||0,
+    Number(moved.translation[2])||0,
+  ]
+  const grounded=Boolean(moved.grounded)
+  if(grounded&&v[1]<0)v[1]=0
+  if(moved.blocked&&Array.isArray(moved.hits)){
+    for(const h of moved.hits){
+      const n=h?.normal
+      if(!Array.isArray(n)||n.length!==3)continue
+      const dot=v[0]*n[0]+v[1]*n[1]+v[2]*n[2]
+      if(dot<0){
+        v[0]-=dot*n[0]
+        v[1]-=dot*n[1]
+        v[2]-=dot*n[2]
+      }
+    }
+  }
+  return {at:nextP,rotation:rot,vel:v,grounded}
 }
 // Client-side prediction & server reconciliation engine for `mode: "projected"`.
 // Maintains a bounded ring buffer of unacknowledged inputs, advances local visual
@@ -231,10 +312,12 @@ export class ProjectedPredictor{
   #reconciliations=0
   #mispredictions=0
   #maxErrorM=0
+  #collisionSteps=0
   #initialized=false
   constructor(options={}){
     const tickRate=Number.isFinite(options.tickRate)&&options.tickRate>0?options.tickRate:60
     const halfLifeMs=Number.isFinite(options.smoothingHalfLifeMs)&&options.smoothingHalfLifeMs>0?options.smoothingHalfLifeMs:60
+    const collider=options.collision===false?null:resolveCollider(options)
     this.#cfg={
       maxPending:Number.isSafeInteger(options.maxPending)&&options.maxPending>0?Math.min(options.maxPending,1024):128,
       tickRate,
@@ -248,7 +331,14 @@ export class ProjectedPredictor{
       snapThreshold:Number.isFinite(options.snapThreshold)&&options.snapThreshold>0?options.snapThreshold:2.5,
       smoothingRate:Number.isFinite(options.smoothingRate)&&options.smoothingRate>0?options.smoothingRate:(Math.LN2/(halfLifeMs/1000)),
       entityId:typeof options.entityId==='string'?options.entityId:null,
-      stepFn:typeof options.stepFn==='function'?options.stepFn:null
+      stepFn:typeof options.stepFn==='function'?options.stepFn:null,
+      collider,
+      staticOnly:options.staticOnly!==false,
+      radius:Number.isFinite(options.radius)?options.radius:undefined,
+      halfHeight:Number.isFinite(options.halfHeight)?options.halfHeight:undefined,
+      stepHeight:Number.isFinite(options.stepHeight)?options.stepHeight:undefined,
+      snapDistance:Number.isFinite(options.snapDistance)?options.snapDistance:undefined,
+      maxSlopeDegrees:Number.isFinite(options.maxSlopeDegrees)?options.maxSlopeDegrees:undefined,
     }
   }
   get entityId(){return this.#cfg.entityId}
@@ -261,9 +351,16 @@ export class ProjectedPredictor{
     return this.#ring.filter(e=>e.seq>=minSeq).map(e=>({seq:e.seq,tick:e.tick,dt:e.dt,input:structuredClone(e.input)}))
   }
   #step(pose,input,dt){
-    return this.#cfg.stepFn
-      ?clonePose(this.#cfg.stepFn(clonePose(pose),input,dt,this.#cfg))
-      :defaultKinematicStep(pose,input,dt,this.#cfg)
+    if(this.#cfg.stepFn)return clonePose(this.#cfg.stepFn(clonePose(pose),input,dt,this.#cfg))
+    if(this.#cfg.collider){
+      try{
+        this.#collisionSteps++
+        return clonePose(collisionKinematicStep(pose,input,dt,this.#cfg))
+      }catch{
+        return defaultKinematicStep(pose,input,dt,this.#cfg)
+      }
+    }
+    return defaultKinematicStep(pose,input,dt,this.#cfg)
   }
   reset(pose,ackSeq=0,{preserveVisualOffset=false}={}){
     const prevVis=this.#initialized?this.visualPose():null
@@ -384,6 +481,8 @@ export class ProjectedPredictor{
       lastAckSeq:this.#lastAckSeq,
       reconciliations:this.#reconciliations,
       mispredictions:this.#mispredictions,
+      collisionSteps:this.#collisionSteps,
+      collisionEnabled:Boolean(this.#cfg.collider),
       maxErrorM:Math.round(this.#maxErrorM*10000)/10000,
       smoothingOffsetM:Math.round(Math.hypot(this.#errorOffset[0],this.#errorOffset[1],this.#errorOffset[2])*10000)/10000
     }
@@ -1441,6 +1540,7 @@ export class NetworkPeer{
     peer.shard=initial.shard??null
     if(isProjected&&!peer.spectator){
       peer.#predictor=new ProjectedPredictor({
+        game:peer.game,
         ...(options?.prediction||{}),
         entityId:options?.prediction?.entityId??peer.slot?.entities?.[0]??null
       })

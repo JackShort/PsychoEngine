@@ -162,6 +162,32 @@ export function readInputSources(frame,space,sources,{offset,prevHands,activeSel
   }
   return result
 }
+// Extract a strict presentation-only XR hand late-latch payload (`xrHands`)
+// from the current WebXR frame's `inputs` snapshot. Only fresh rigid poses
+// (`grip`, `aim`, `wrist`) cross to the renderer, never mutating simulation state.
+export function buildXrHandsPreview(inputs,actors){
+  if(!inputs||typeof inputs!=='object')return undefined
+  const cleanPose=p=>{
+    if(!p||!Array.isArray(p.position)||p.position.length!==3||!Array.isArray(p.orientation)||p.orientation.length!==4)return null
+    const pos=p.position.map(Number),ori=p.orientation.map(Number)
+    if(!pos.every(Number.isFinite)||!ori.every(Number.isFinite))return null
+    return {position:pos,orientation:ori}
+  }
+  const cleanHand=h=>{
+    if(!h||typeof h!=='object')return null
+    const grip=cleanPose(h.grip)
+    const aim=cleanPose(h.aim)
+    const wrist=cleanPose(h.hand?.wrist??h.wrist)
+    if(!grip&&!aim&&!wrist)return null
+    return {...(grip&&{grip}),...(aim&&{aim}),...(wrist&&{wrist})}
+  }
+  const left=cleanHand(inputs.left)
+  const right=cleanHand(inputs.right)
+  if(!left&&!right)return undefined
+  const out={...(left&&{left}),...(right&&{right})}
+  if(Array.isArray(actors)&&actors.length)out.actors=actors
+  return out
+}
 // Deliver a rumble cue to matching WebXR controller haptic actuators.
 export function pulseSources(sources,{hand,strong=0,weak=0,ticks=1}={}){
   const duration=Math.round(Math.min(300,Math.max(1,Number(ticks)||1))*1000/60)

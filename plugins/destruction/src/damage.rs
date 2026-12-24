@@ -367,6 +367,7 @@ pub fn shifted(
                 terrain: false,
                 limit,
                 hit_regions: false,
+                subtick: None,
             },
         };
         let hits = physics.query(terrain, &query).map_err(|_| RANGE)?;

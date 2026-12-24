@@ -1465,6 +1465,7 @@ struct Planner {
     viewmodel_opaque: Batch,
     viewmodel_transparent: Batch,
     viewmodel_sight: ViewmodelSight,
+    viewmodel_preview: Option<Mat4>,
     has_viewmodels: bool,
     /// Local shadow map casters (or fallback shadow list in unit tests).
     shadow: Batch,
@@ -1784,6 +1785,7 @@ impl Planner {
             viewmodel_opaque: Batch::default(),
             viewmodel_transparent: Batch::default(),
             viewmodel_sight: ViewmodelSight::Inherit,
+            viewmodel_preview: None,
             has_viewmodels,
             shadow: Batch { reach: Some(vec![]), ..Default::default() },
             sun_frustums: None,
@@ -1977,7 +1979,7 @@ impl Planner {
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
         let shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
-        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, skipped, &mut lookup);
+        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
                 continue;
@@ -2002,7 +2004,8 @@ impl Planner {
                 continue;
             }
             // What rested in the last frame as well is drawn as it was then.
-            let look = if advancing { None } else { rest::Look::new(root, &state, parent, driven) };
+            let vm_pivoted = self.viewmodel_preview.is_some() && root.parts.iter().any(|p| p.viewmodel);
+            let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, &state, parent, driven) };
             let rests = look.is_some() && root.look == look;
             root.look = look;
             let simulated = has_any_pres_sim && self.pres_sim.moves_root(root_index);
@@ -2041,7 +2044,11 @@ impl Planner {
                 }
                 let cut = reset;
                 let reset = reset || !part.drawn;
-                let world = parent * part.local;
+                let world = if part.viewmodel {
+                    self.viewmodel_preview.map_or(parent * part.local, |m| m * (parent * part.local))
+                } else {
+                    parent * part.local
+                };
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
                 let made = self.ready.made(root_index, part_index);
@@ -3802,6 +3809,7 @@ pub struct Visuals {
     page_models: BTreeMap<u32, u32>,
     device: Device,
     planner: Box<Planner>,
+    presentation_preview: crate::presentation_preview::PresentationPreview,
     /// Blocks of packed vertices, which the vertex shaders read as storage.
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
@@ -4067,6 +4075,7 @@ impl Visuals {
             largest_page,
             device: d.clone(),
             planner,
+            presentation_preview: Default::default(),
             vertices,
             indices,
             instances,
@@ -4257,13 +4266,15 @@ impl Visuals {
         custom: Option<&mut crate::materials::CustomMaterials>,
     ) {
         let frame = &mut self.planner;
+        let preview = &self.presentation_preview;
+        frame.viewmodel_preview = preview.viewmodel_mat;
         self.bytes += frame.pres_sim.fit_fine(&self.device, &self.deltas, frame.sim_offline);
         let seconds = (state.tick as f32 - (1. - alpha)).max(0.) / world::HZ as f32;
         let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
         frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| {
-            state.presentation(id, alpha)
+            preview.lookup(state, id, alpha)
         });
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
             q.write_buffer(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
@@ -4613,6 +4624,11 @@ impl Visuals {
         let out = f(&mut self.planner.pres_sim)?;
         let reallocated = self.repack_deltas_for_dynamic_sim(q)?;
         Ok((out, reallocated))
+    }
+    /// Set presentation-only pose previews (viewmodel look pivot and XR hand
+    /// late-latching) for the next `update`. Never touches `world::State`.
+    pub(crate) fn set_presentation_preview(&mut self, preview: crate::presentation_preview::PresentationPreview) {
+        self.presentation_preview = preview;
     }
     /// Configure the active first-person viewmodel frustums for the next `update`.
     /// Passing an empty slice hides viewmodels across all views.

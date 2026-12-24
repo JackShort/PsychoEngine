@@ -628,3 +628,95 @@ console.log('network-prediction-sharding.test.mjs: all assertions passed')
   assert.deepEqual({...sz}, {width: 3840, height: 2160, resolveWidth: 3840, resolveHeight: 2160, scale: 1})
 }
 console.log('PASS lifted datagram fragments/reassembly, network-render extent/scenes, and session uncapped sizing/FPS')
+
+// ---------------------------------------------------------------------------
+// 7. Collision-aware ProjectedPredictor (static wall slide, stairs, ceiling,
+//    and automatic Game.predictMove wiring in NetworkPeer)
+// ---------------------------------------------------------------------------
+{
+  // Mock static-world controller collider: wall at x = 1.0, stair at z <= -1.0 (height 0.25), ceiling at y = 1.5.
+  const mockWorld = {
+    calls: 0,
+    predictMove(reqJson) {
+      this.calls++
+      const req = typeof reqJson === 'string' ? JSON.parse(reqJson) : reqJson
+      const [x, y, z] = req.translation
+      const [dx, dy, dz] = req.displacement
+      let nx = x + dx
+      let ny = y + dy
+      let nz = z + dz
+      let blocked = false
+      let stepped = false
+      const hits = []
+      if (nx > 1.0) {
+        nx = 1.0
+        blocked = true
+        hits.push({id: 'wall', normal: [-1, 0, 0]})
+      }
+      if (ny > 1.5) {
+        ny = 1.5
+        blocked = true
+        hits.push({id: 'ceiling', normal: [0, -1, 0]})
+      }
+      const floorY = nz <= -1.0 ? 0.25 : 0.0
+      let grounded = false
+      if (ny <= floorY + 1e-4) {
+        if (floorY > y + 1e-4 && floorY - y <= (req.stepHeight ?? 0.3)) stepped = true
+        ny = floorY
+        grounded = true
+      }
+      return JSON.stringify({
+        translation: [nx, ny, nz],
+        displacement: [nx - x, ny - y, nz - z],
+        grounded,
+        support: grounded ? (nz <= -1.0 ? 'stair' : 'floor') : null,
+        normal: [0, 1, 0],
+        stepped,
+        blocked,
+        hits,
+      })
+    },
+  }
+
+  const pred = new ProjectedPredictor({
+    game: mockWorld,
+    entityId: 'hero',
+    moveSpeed: 6.0,
+    jumpSpeed: 6.5,
+    tickRate: 60,
+    epsilon: 0.01,
+  })
+  assert.equal(pred.telemetry.collisionEnabled, true)
+  pred.reset({at: [0.95, 0, 0], vel: [0, 0, 0], grounded: true}, 0)
+
+  // Move diagonally into wall at x = 1.0 and toward stair at -Z: must block X at 1.0 while sliding along Z!
+  const v1 = pred.recordInput(1, 1, {moveX: 1.0, moveZ: -1.0})
+  assert.ok(Math.abs(v1.at[0] - 1.0) < 1e-6, `blocked at wall x=1.0, got ${v1.at[0]}`)
+  assert.ok(Math.abs(v1.at[2] - (-0.1)) < 1e-6, `slid along -Z, got ${v1.at[2]}`)
+  assert.equal(pred.telemetry.collisionSteps, 1)
+
+  // Server confirms the exact wall-blocked pose -> zero misprediction (no rubber-banding!).
+  const rec = pred.reconcile({at: [1.0, 0, -0.1], vel: [0, 0, -6.0], grounded: true}, 1)
+  assert.equal(rec.mispredicted, false)
+  assert.equal(pred.telemetry.mispredictions, 0)
+
+  // Step onto raised stair at z = -1.0 -> elevation steps up to y = 0.25 and stays grounded.
+  pred.reset({at: [0, 0, -0.95], vel: [0, 0, 0], grounded: true}, 10)
+  const vStair = pred.recordInput(11, 11, {moveZ: -1.0})
+  assert.ok(Math.abs(vStair.at[1] - 0.25) < 1e-6, `stepped onto stair y=0.25, got ${vStair.at[1]}`)
+  assert.equal(pred.predictedPose.grounded, true)
+
+  // Jump into ceiling at y = 1.5 cancels upward velocity.
+  pred.reset({at: [0, 1.48, 0], vel: [0, 0, 0], grounded: true}, 20)
+  pred.recordInput(21, 21, {jump: 1})
+  assert.ok(Math.abs(pred.predictedPose.at[1] - 1.5) < 1e-6)
+  assert.ok(pred.predictedPose.vel[1] <= 0, `ceiling must cancel upward vel, got ${pred.predictedPose.vel[1]}`)
+
+  // Opt-out (`collision: false`) falls back cleanly to flat defaultKinematicStep.
+  const flatPred = new ProjectedPredictor({game: mockWorld, collision: false, moveSpeed: 6.0, tickRate: 60})
+  assert.equal(flatPred.telemetry.collisionEnabled, false)
+  flatPred.reset({at: [0.95, 0, 0]}, 0)
+  const vFlat = flatPred.recordInput(1, 1, {moveX: 1.0})
+  assert.ok(Math.abs(vFlat.at[0] - 1.05) < 1e-6, 'collision:false must not block at wall')
+}
+console.log('PASS collision-aware ProjectedPredictor (wall slide, stair step-up, ceiling cancel, fallback)')

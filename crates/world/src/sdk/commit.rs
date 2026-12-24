@@ -480,7 +480,7 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
             }
             _=>{
                 let q:PhysicsQuery=value(query)?;
-                let hits=crate::physics::animated::query_physics(self.stage,&self.game.physics,&self.game.poses,self.tick.saturating_sub(1),&self.cache,&self.poses,&q)?;
+                let hits=crate::physics::animated::query_physics_at(self.stage,&self.game.physics,&self.game.poses,Some(&self.game.previous),self.tick.saturating_sub(1),&self.cache,&self.poses,&q)?;
                 self.visits+=hits.len();
                 json!(hits)
             }

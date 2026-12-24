@@ -152,6 +152,7 @@ fn sample_suspension(
         terrain: true,
         limit: 8,
         hit_regions: false,
+        subtick: None,
     };
     let query = if sweep {
         PhysicsQuery::Sweep {

@@ -404,6 +404,7 @@ fn scene_contact(
         terrain: false,
         limit: 1,
         hit_regions: false,
+        subtick: None,
     };
     let query = if sweep {
         PhysicsQuery::Sweep {

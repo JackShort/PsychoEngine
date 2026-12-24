@@ -339,6 +339,7 @@ pub struct Platform {
     pub output: Output,
     prefs: Value,
     previous: f64,
+    last_tick_time_ms: Option<f64>,
     cut: bool,
     caption: String,
     caption_until: f64,
@@ -540,6 +541,7 @@ impl Platform {
             output,
             prefs,
             previous: 0.,
+            last_tick_time_ms: None,
             cut: true,
             caption: String::new(),
             caption_until: 0.,
@@ -1337,7 +1339,10 @@ impl Platform {
             return;
         }
         if bound {
+            let phase = self.last_tick_time_ms.map(|t0| ((self.now() - t0) / (1000. / 60.)).clamp(0., 0.999));
+            self.input.set_subtick(phase);
             self.input.key_with(code, true, held);
+            self.input.set_subtick(None);
             self.trace();
             return;
         }
@@ -1402,7 +1407,12 @@ impl Platform {
         if device == "mouse" && self.cursor.locked {
             // Never route the frozen screen position into the UI under it.
             if matches!(kind, "pointerdown" | "pointerup") && self.in_game() {
+                if kind == "pointerdown" {
+                    let phase = self.last_tick_time_ms.map(|t0| ((self.now() - t0) / (1000. / 60.)).clamp(0., 0.999));
+                    self.input.set_subtick(phase);
+                }
                 self.input.button_with(button, None, kind == "pointerdown", held);
+                self.input.set_subtick(None);
                 self.trace();
             }
             return;
@@ -1833,6 +1843,7 @@ impl Platform {
             stop_at_tick: (self.phase == "replay").then_some(self.replay_until),
             input: playing.then(|| sent.values.clone()),
             pulse: sent.pulse.clone(),
+            look_preview: (playing && self.cursor.locked).then(|| self.input.controls.look_preview).flatten(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
             shading: self.resolution.shading(),
@@ -1928,6 +1939,11 @@ impl Platform {
                 self.started = true;
                 self.mixer.preload();
             }
+        }
+        if sent.phase == "playing" {
+            self.last_tick_time_ms = Some(time - alpha * (1000. / 60.));
+        } else {
+            self.last_tick_time_ms = None;
         }
         self.frame_metrics = json!({"ms":sent.ms,"time":time});
         let mut presented = json!({"frame":frame,"sequence":self.sequence,"tick":tick,"alpha":alpha});

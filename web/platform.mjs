@@ -6,7 +6,7 @@ import {Saves,States,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
-import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
+import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
 const loadingText=startup.textContent
@@ -39,7 +39,7 @@ let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,fra
 let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,states,progress,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
-let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
+let audio,axes=[],previous=0,lastTickTimeMs=null,cut=true,caption='',captionUntil=0
 let speed=1,nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
@@ -63,6 +63,7 @@ let bindingState={mode:'default'},focused=true
 let stereo=null,stereoWait=null,xr={supported:false,active:false}
 let xrDiegeticConfig={mode:'auto',distance:1.5,width:1.5,curvatureRadius:2.0,segments:8,depth:'always',twoSided:true,follow:'anchor'}
 let xrDiegeticAnchor=null
+let xrHandActors=[]
 let xrComfort={snapTurn:false,snapAngleDeg:30,snapDeadzone:0.65,snapCooldownMs:250}
 let xrPendingGesture=null,xrClearPending=false
 const xrTriggerNodes=new Set()
@@ -544,7 +545,8 @@ function command(c,list){
        else{
          if(d.diegetic&&typeof d.diegetic==='object'){Object.assign(xrDiegeticConfig,d.diegetic);xrDiegeticAnchor=null}
          if(d.comfort&&typeof d.comfort==='object')Object.assign(xrComfort,d.comfort)
-         if(d.diegetic||d.comfort){if(!d.enter&&stereo)break}
+         if(Array.isArray(d.hands))xrHandActors=d.hands
+         if(d.diegetic||d.comfort||Array.isArray(d.hands)){if(!d.enter&&stereo)break}
          if(feedback.focus)xrTriggerNodes.add(feedback.focus)
          if(!stereo&&!xr.starting){
            enterXR(d).catch(err=>{
@@ -618,7 +620,10 @@ function actions(){
      }
      // Modified bindings can observe the press. Keep system shortcuts
      // available and do not route unrelated ones into menus or gameplay.
+     const subtick=inGame()&&!e.repeat&&lastTickTimeMs!==null?Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))):undefined
+     if(subtick!==undefined)rules?.setSubtick?.(subtick)
      const bound=inGame()&&input.keyDown(e)
+     if(subtick!==undefined)rules?.setSubtick?.(undefined)
      const popup=e.altKey&&!e.metaKey&&!e.ctrlKey&&!feedback.editing&&(e.code==='ArrowDown'||e.code==='ArrowUp')
      if(systemKey(e)&&!popup&&!/^(Control|Alt|Meta|Shift)(Left|Right)$/.test(e.code))return
      if(e.code==='Escape'&&cursor.locked){
@@ -673,8 +678,12 @@ function actions(){
   })
   for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
     if(!cursor.locked||!inGame())return
-    if(name==='mousedown')sound()
+    if(name==='mousedown'){
+      sound()
+      if(lastTickTimeMs!==null)rules?.setSubtick?.(Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))))
+    }
     input.button(e.button,undefined,name==='mousedown',input.modifiers(e))
+    if(name==='mousedown')rules?.setSubtick?.(undefined)
   })
   let press={t:-1e9,x:0,y:0,button:-1,count:0}
   function point(e){
@@ -922,6 +931,8 @@ function receive({data:d}){
         }
       }
       if(playable)document.body.dataset.phase=frame.phase
+      if(frame.phase==='playing')lastTickTimeMs=frame.time-d.alpha*(1000/60)
+      else lastTickTimeMs=null
       sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
@@ -978,11 +989,15 @@ function step(time,eyes){
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
+ const lookPreview=phase==='playing'&&cursor.locked&&controls?.lookPreview?controls.lookPreview:undefined
+ const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
     interface:uiPacket,
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),
+    ...(lookPreview&&{lookPreview}),
+    ...(xrHands&&{xrHands}),
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false;reportDisplay=false
  return sequence
@@ -1007,6 +1022,7 @@ export async function enterXR(options={}){
  if(stereo||xr.starting)return xr
  if(options.diegetic&&typeof options.diegetic==='object')Object.assign(xrDiegeticConfig,options.diegetic)
  if(options.comfort&&typeof options.comfort==='object')Object.assign(xrComfort,options.comfort)
+ if(Array.isArray(options.hands))xrHandActors=options.hands
  const session=new Stereo({
    render:(eyes,size,time,meta)=>{
      const sent=step(time,{eyes,size,meta})
@@ -1017,7 +1033,7 @@ export async function enterXR(options={}){
    },
    onEnd:()=>{
      stereo=null;cut=true;previous=0
-     xrDiegeticAnchor=null;xrClearPending=true
+     xrDiegeticAnchor=null;xrHandActors=[];xrClearPending=true
      haptics.attachXR(null)
      xrInput.detach(input)
      stereoWait?.resolve(null);stereoWait=null
@@ -1040,6 +1056,7 @@ export async function enterXR(options={}){
 }
 export async function exitXR(){xrPendingGesture=null;await stereo?.stop()}
 export function recenterXR(){return stereo?.recenter()??null}
+export function setXRHands(actors){xrHandActors=Array.isArray(actors)?actors:[]}
 export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0

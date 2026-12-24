@@ -674,6 +674,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_render_targets:BTreeMap<String,RenderTargetState>,
     pub controls:BTreeMap<String,i16>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub seat_controls:BTreeMap<u8,BTreeMap<String,i16>>,
+    /// Per-tick quantized sub-tick action offsets (`0..=1000`, representing `[0.0, 1.0]`).
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub subtick:BTreeMap<String,u16>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
     pub poses:crate::Shared<Presentation>,
@@ -1057,7 +1059,7 @@ impl Arcade{
         let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),subtick:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,last_cuts:Default::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1277,7 +1279,7 @@ impl Arcade{
     pub fn query_physics(&self,stage:&Stage,tick:u32,query:&PhysicsQuery)->Result<Vec<physics::Hit>>{
         let frame_cache=physics::FrameQueries::default();
         let pose_cache=physics::animated::PoseCache::default();
-        physics::animated::query_physics(stage,&self.physics,&self.poses,tick,&frame_cache,&pose_cache,query)
+        physics::animated::query_physics_at(stage,&self.physics,&self.poses,Some(&self.previous),tick,&frame_cache,&pose_cache,query)
     }
     /// Sample a single bound rig bone or socket in current world space.
     pub fn query_bone(&self,stage:&Stage,tick:u32,actor:&str,bone:&str)->Result<Option<physics::hit_region::BoneTransform>>{
@@ -1354,6 +1356,7 @@ impl Arcade{
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":[],"hits":null,"state":null,"input":held,"pressed":pressed,"released":released});
         if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
+        if !self.subtick.is_empty(){frame["subtick"]=crate::network_view::subtick_json(&self.subtick)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
         frame["state"]=self.state.clone();
@@ -1948,6 +1951,7 @@ impl State{
         let tick=self.tick+1;
         let held=game.controls.clone();
         let prev_xr=game.xr;
+        game.subtick.clear();
         let mut step=Step::default();
         let mut fired_triggers=Vec::new();
         for cmd in commands{
@@ -1959,6 +1963,9 @@ impl State{
                 if !params_only{
                     game.controls=parsed.flat;
                     if parsed.version==crate::network_view::INPUT_RECORD_V2{game.seat_controls=parsed.by_seat;}
+                }
+                if !parsed.subtick.is_empty(){
+                    game.subtick.extend(parsed.subtick);
                 }
                 if let Some(xr_val)=cmd.input.get("xr"){game.xr=xr::parse_opt(xr_val)?;}
                 if let Some(map)=cmd.input.get("params").and_then(Value::as_object){
@@ -2139,7 +2146,7 @@ impl State{
                 }
             }else{
                 let query:PhysicsQuery=serde_json::from_value(query).map_err(|e|format!("queries.{key}: {e}"))?;
-                let list=physics::animated::query_physics(stage,&game.physics,&game.poses,pose_tick,&cache,&pose_cache,&query)
+                let list=physics::animated::query_physics_at(stage,&game.physics,&game.poses,Some(&game.previous),pose_tick,&cache,&pose_cache,&query)
                     .map_err(|e|format!("queries.{key}: {e}"))?;
                 results+=list.len();json!(list)
             };

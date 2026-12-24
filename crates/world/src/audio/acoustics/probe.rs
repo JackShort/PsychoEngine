@@ -267,6 +267,7 @@ impl<'a> Tracer<'a> {
                 layer: self.config.layer,
                 mask: self.config.mask,
                 hit_regions: false,
+                subtick: None,
             },
         };
         let index = self.index.get_or_insert_with(|| self.physics.query_index());

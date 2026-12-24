@@ -52,6 +52,20 @@ impl LookDelta {
         }
         self.sent = Some((self.pending, remainder));
     }
+    /// Normalized uncommitted displacement `[-1, 1]` currently waiting for a
+    /// simulation tick, for presentation-only camera look preview.
+    pub fn preview(&self) -> [f64; 2] {
+        if self.pending == [0., 0.] {
+            return [0., 0.];
+        }
+        let mut out = [0.; 2];
+        for i in 0..2 {
+            let total = self.pending[i] + self.remainder[i];
+            let whole = if self.pending[i] == 0. { 0. } else { total.round() };
+            out[i] = clamp(whole / 1000.);
+        }
+        out
+    }
     /// Retire the whole sample even if its pulse saturated, so a fast flick
     /// cannot trail or replay.
     pub fn commit(&mut self) {

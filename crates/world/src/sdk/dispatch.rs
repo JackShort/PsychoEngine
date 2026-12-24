@@ -232,7 +232,7 @@ impl<'a> Turn<'a>{
         let mut shared=Vec::with_capacity(12);
         shared.extend(view("sceneGraph"));
         shared.extend(["tick","seat","seed","dt","input","pressed","released","weather"].map(|name|(name,&self.frozen[name])));
-        shared.extend(["soundParameters","soundCursors","joints"].into_iter().filter_map(view));
+        shared.extend(["soundParameters","soundCursors","joints","subtick"].into_iter().filter_map(view));
         let plugins=self.frozen.get("nativePlugins").and_then(Value::as_object).into_iter().flatten()
             .filter(|(k,_)|spec.plugins.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
         let free=spec.spawn.iter().map(|pool|(pool.as_str(),self.free.get(pool).map_or(&[][..],Vec::as_slice))).collect();

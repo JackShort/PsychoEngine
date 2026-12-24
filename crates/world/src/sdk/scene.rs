@@ -457,10 +457,11 @@ impl Scene {
             _ => {
                 let q: PhysicsQuery =
                     crate::parse_json_value(request).map_err(|e| format!("scene query: {e}"))?;
-                let hits = crate::physics::animated::query_physics(
+                let hits = crate::physics::animated::query_physics_at(
                     stage,
                     &self.physics,
                     &self.poses,
+                    Some(&self.previous),
                     pose_tick,
                     &self.reservation.cache,
                     &self.reservation.poses,

@@ -47,6 +47,15 @@ pub fn round3(v: f64) -> f64 {
     if r.is_finite() && r != 0. { r } else { 0. }
 }
 
+/// Presentation-only look preview configuration resolved from `controls.lookPreview`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LookPreviewConfig {
+    pub yaw_rad: f64,
+    pub pitch_rad: f64,
+    pub max_pitch_deg: f64,
+    pub viewmodel: bool,
+}
+
 /// The game's checked controls, as `Game::bindings` resolves them.
 #[derive(Clone, Debug)]
 pub struct Controls {
@@ -55,6 +64,7 @@ pub struct Controls {
     pub movement: bool,
     pub look: bool,
     pub look_delta: bool,
+    pub look_preview: Option<LookPreviewConfig>,
     pub move_deadzone: f64,
     pub look_deadzone: f64,
     pub trigger: f64,
@@ -70,12 +80,33 @@ impl Controls {
     pub fn read(mapping: &Value) -> Self {
         let number = |name: &str, default: f64| mapping[name].as_f64().unwrap_or(default);
         let bindings = Binding::list(mapping);
+        let look_delta = mapping["lookDelta"] == true;
+        let look_preview = if look_delta {
+            match mapping.get("lookPreview") {
+                Some(Value::Bool(true)) => Some(LookPreviewConfig {
+                    yaw_rad: 1.0,
+                    pitch_rad: 1.0,
+                    max_pitch_deg: 89.0,
+                    viewmodel: true,
+                }),
+                Some(Value::Object(obj)) => Some(LookPreviewConfig {
+                    yaw_rad: obj.get("yawRad").and_then(Value::as_f64).unwrap_or(1.0).clamp(0., 10.),
+                    pitch_rad: obj.get("pitchRad").and_then(Value::as_f64).unwrap_or(1.0).clamp(0., 10.),
+                    max_pitch_deg: obj.get("maxPitchDeg").and_then(Value::as_f64).unwrap_or(89.0).clamp(1., 89.9),
+                    viewmodel: obj.get("viewmodel").and_then(Value::as_bool).unwrap_or(true),
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         Self {
             keys: keys::KeyMap::new(&bindings),
             bindings,
             movement: mapping["move"] == true,
             look: mapping["look"] == true,
-            look_delta: mapping["lookDelta"] == true,
+            look_delta,
+            look_preview,
             move_deadzone: number("moveDeadzone", 0.17),
             look_deadzone: number("lookDeadzone", 0.17),
             trigger: number("trigger", 0.5).clamp(0., 1.),
@@ -198,6 +229,11 @@ impl PlayerInput {
     pub fn levels(&mut self) -> &mut Levels {
         &mut self.levels
     }
+    /// Record the intra-tick fraction (`[0.0, 1.0]`) for subsequent discrete
+    /// action presses, or `None` to leave them unstamped.
+    pub fn set_subtick(&mut self, fraction: Option<f64>) {
+        self.queue.set_subtick(fraction);
+    }
     /// Input for the next frame. Transitions, records and displacements repeat
     /// in every sample until a tick commits them.
     pub fn sample(&mut self, now: Moment) -> Sample {
@@ -208,6 +244,12 @@ impl PlayerInput {
         }
         let values = if now.menu || !now.focused { Map::new() } else { self.queue.sample(levels, self.order) };
         let mut pulse = self.menu.offer().filter(|_| now.playing).cloned();
+        if now.playing && !now.menu && now.focused {
+            let subtick = self.queue.sample_subtick();
+            if !subtick.is_empty() {
+                pulse.get_or_insert_with(Map::new).insert("subtick".into(), Value::Object(subtick));
+            }
+        }
         if now.captured {
             self.look_delta.sample(&mut pulse);
         } else {
@@ -220,6 +262,15 @@ impl PlayerInput {
         }
         self.pulsed = pulse.is_some();
         Sample { values, pulse }
+    }
+    /// Presentation-only uncommitted look displacement `[lookDX, lookDY]` when
+    /// `controls.lookPreview` is enabled and the pointer is captured.
+    pub fn look_preview_delta(&self, captured: bool) -> [f64; 2] {
+        if captured && self.controls.look_preview.is_some() {
+            self.look_delta.preview()
+        } else {
+            [0., 0.]
+        }
     }
     /// A tick used the last sample, whether or not its frame is shown.
     pub fn commit(&mut self) {
