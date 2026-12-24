@@ -613,6 +613,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
             for key in ["version","shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
+            desktop::check_place(&mut out);
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
         })

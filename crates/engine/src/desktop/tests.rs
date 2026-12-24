@@ -365,3 +365,16 @@ fn local_player_discovery_honors_override_and_fallback_order() {
         override_file
     );
 }
+
+#[test]
+fn an_export_says_when_windows_will_not_start_it() {
+    let warnings = |target: &str, length: usize, before: Value| {
+        let mut export = json!({"target": target, "executable": "ü".repeat(length), "warnings": before});
+        check_place(&mut export);
+        export["warnings"].as_array().map_or(0, Vec::len)
+    };
+    assert_eq!(warnings("windows-x64", 259, Value::Null), 0);
+    assert_eq!(warnings("windows-x64", 260, Value::Null), 1);
+    assert_eq!(warnings("windows-x64", 260, json!(["another"])), 2);
+    assert_eq!(warnings("linux-x64", 300, Value::Null), 0);
+}

@@ -300,6 +300,7 @@ def paths(folder, exe, work, engine, project, env):
     made = json.loads(proc.stdout)
     count = sum(1 for _ in deep_files(Path(made["path"])))
     assert len(made["executable"]) > 260 and count > 5, made
+    assert any("Windows starts none" in w for w in made["warnings"]), made["warnings"]
     report["exported"] = len(made["executable"])
     # The fixture removes its folder without the longer form.
     shutil.rmtree(far(work))
