@@ -2,7 +2,7 @@
 // layout, typography, animation, semantic actions and all visible game UI.
 import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
-import {Saves,States} from './storage.mjs'
+import {Saves,States,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
@@ -849,7 +849,8 @@ function receive({data:d}){
       try{
         const status=saves.commit(d.id,d)
         states.keep(d.id,status,d.state)
-        if(d.id==='local'){slotAvailable=true;lastSaved=d.tick;persistence=status}
+        persistence=told(persistence,d.id,status)
+        if(d.id==='local'){slotAvailable=true;lastSaved=d.tick}
       }catch(e){persistence={...persistence,error:e.message}}
       break
    }

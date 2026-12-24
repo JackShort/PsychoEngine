@@ -57,6 +57,14 @@ export class States {
     return state instanceof Uint8Array?state:null
   }
 }
+// What the game reads in `u.game.persistence` after a save. Without room the store holds a save
+// in memory, and that must not look as if it had been written, whatever its slot.
+export function told(persistence,slot,status){
+  const error=status.mode==='persistent'?{}:{error:status.reason}
+  if(slot==='local')return {...status,...error}
+  const {error:earlier,...rest}=persistence
+  return {...rest,...error}
+}
 // One written generation of a slot.
 const mark=(simulation,slot,item)=>simulation+'.'+item.generation+'.'+slot
 export class Saves {

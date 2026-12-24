@@ -185,6 +185,14 @@ The answer has to come with the first frame that shows the request, so call it f
 
 A `save` sent before the end is always written first. That holds for each way to close, also when both commands come from one press.
 
+### A save that could not be written
+
+A `save` can fail, for example without room on the disk. The player then holds it in memory: it can still be loaded, but is lost when the game ends. `u.game.persistence.error` gives the reason, whatever the slot, until a later save is written. Show it, so nobody relies on that save:
+
+```jsx
+{u.game.persistence?.error && <text role="alert">{u.game.persistence.error}</text>}
+```
+
 ### After an error
 
 When an error ended the last game, `u.game.hasSave` is true in the menu and `command("load")` goes on where the game stopped, so an ordinary **Continue** entry needs no change. That holds if there is no save, or if the last save belongs to the same run. If it belongs to another run, Continue still loads that save. `u.game.recovery` tells more: its `tick`, and in `continues` which of the two it is. A menu can offer the other run itself:

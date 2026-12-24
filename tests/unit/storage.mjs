@@ -1,5 +1,5 @@
 import {strict as check} from 'node:assert'
-import {Saves,States} from '../../web/storage.mjs'
+import {Saves,States,told} from '../../web/storage.mjs'
 
 class Disk {
   entries=new Map()
@@ -80,6 +80,23 @@ check.throws(()=>reload().commit('invalid/slot',sample(27)))
   check.deepEqual(old.others().at(-1),{slot:'local',reason:'damaged'})
   check.deepEqual(next.others()[1],{slot:'local',reason:'damaged'})
   check.deepEqual(denied.others(),[])
+}
+// A save that only this tab holds says so, whatever its slot.
+{
+  const disk=new Disk(),saves=new Saves('g','b','binaryA',()=>disk)
+  const save=(before,slot,tick)=>told(before,slot,saves.commit(slot,sample(tick)))
+  const first=save({mode:'none'},'local',4)
+  check.deepEqual(first,{mode:'persistent',slot:'local',tick:4,generation:1,index:0})
+  check.deepEqual(save(first,'camp.2',5),first)
+  disk.setItem=()=>{throw Error('quota')}
+  const reason='Save available in this tab only'
+  const failed=save(first,'camp.2',6)
+  check.deepEqual(failed,{...first,error:reason})
+  check.equal(saves.open('camp.2').tick,6)
+  check.deepEqual(save(first,'local',7),{mode:'memory',slot:'local',tick:7,reason,error:reason})
+  // The next one that is written takes the error away.
+  delete disk.setItem
+  check.deepEqual(save(failed,'camp.2',8),first)
 }
 // The state of a save lies beside its own generation, and its loss costs only the replay.
 {
