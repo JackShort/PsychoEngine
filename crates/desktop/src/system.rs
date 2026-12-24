@@ -99,18 +99,15 @@ pub fn listen(window: &winit::window::Window) {
         System::Power::RegisterSuspendResumeNotification,
         UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_WNDPROC, SetWindowLongPtrW},
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
-        return;
-    };
+    let Some(window) = handle(window) else { return };
     let ours = received as unsafe extern "system" fn(_, _, _, _) -> _;
     // SAFETY: The window lives and belongs to this thread. No message comes between the two lines, because
     // only this thread would receive it.
     unsafe {
-        let theirs = SetWindowLongPtrW(handle.hwnd.get() as _, GWLP_WNDPROC, ours as *const () as isize);
+        let theirs = SetWindowLongPtrW(window, GWLP_WNDPROC, ours as *const () as isize);
         WINIT.store(theirs, Ordering::SeqCst);
         // It ends with the window.
-        RegisterSuspendResumeNotification(handle.hwnd.get() as _, DEVICE_NOTIFY_WINDOW_HANDLE);
+        RegisterSuspendResumeNotification(window, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 }
 #[cfg(windows)]

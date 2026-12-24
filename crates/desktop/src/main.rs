@@ -20,6 +20,7 @@ mod input;
 mod instance;
 mod levels;
 mod pacing;
+mod placement;
 mod platform;
 mod preview_worker;
 mod relief;
@@ -42,7 +43,6 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
@@ -59,9 +59,11 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --graphics-memory N  Size the memory pools as if the card had N MiB.
   --output MODE        auto (default), sdr or hdr. auto presents HDR where
                        the display has it. A --script run defaults to sdr.
-  --size WxH           Window size in logical pixels. Default 1280x720.
+  --size WxH           Open a window of this size in logical pixels, whatever the
+                       last run left or the game prefers. Default 1280x720.
   --window-mode MODE   windowed, borderless or fullscreen. Restores the last
-                       settled selection when omitted. F11 or Alt+Enter toggles.
+                       settled selection or else the game's own when omitted.
+                       F11 or Alt+Enter toggles.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --script FILE        Play scripted input, captures and inspections, then exit.
@@ -79,7 +81,7 @@ struct Cli {
     graphics_memory: Option<u32>,
     output: Option<String>,
     window_mode: Option<String>,
-    size: (f64, f64),
+    size: Option<[f64; 2]>,
     audio: audio::Mode,
     script: Option<PathBuf>,
     route: Option<PathBuf>,
@@ -88,7 +90,7 @@ struct Cli {
     preview_worker: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -114,8 +116,8 @@ fn arguments() -> Res<Option<Cli>> {
             }
             "--size" => {
                 let text = value()?;
-                let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
-                cli.size = size.filter(|(w, h)| (64. ..=8192.).contains(w) && (48. ..=8192.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?;
+                let size = text.split_once('x').and_then(|(w, h)| Some([w.parse::<f64>().ok()?, h.parse::<f64>().ok()?]));
+                cli.size = Some(size.filter(|[w, h]| (64. ..=8192.).contains(w) && (48. ..=8192.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?);
             }
             "--audio" => {
                 cli.audio = match value()?.as_str() {
@@ -192,6 +194,7 @@ struct Live {
     /// Where the icon came from: `game` or `default`.
     icon: &'static str,
     window: Arc<Window>,
+    place: placement::Placement,
     shell: Box<Platform>,
     /// A scripted run has none. It brings its own.
     pads: Option<controllers::Controllers>,
@@ -284,6 +287,7 @@ impl Host {
             if let Some(pads) = &mut live.pads {
                 pads.still();
             }
+            live.place.keep(&live.window, &live.shell.display);
             finish_shell(&mut live.shell);
         }
         // Another copy may start now.
@@ -309,7 +313,8 @@ impl Host {
         let bundle = Bundle::open(&folder)?;
         let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         // Scripted runs without a folder of their own keep nothing and may run side by side.
-        if self.script.is_none() || self.cli.data.is_some() {
+        let remember = self.script.is_none() || self.cli.data.is_some();
+        if remember {
             match instance::claim(&data)? {
                 instance::Claim::First(only) => self.only = only,
                 instance::Claim::Shown => {
@@ -318,7 +323,8 @@ impl Host {
                 }
             }
         }
-        let mut attributes = Window::default_attributes().with_title("Loading").with_inner_size(LogicalSize::new(self.cli.size.0, self.cli.size.1));
+        let place = placement::Placement::new((remember && self.cli.size.is_none()).then(|| storage::Store::new(&data)));
+        let mut attributes = place.attributes(event_loop, Window::default_attributes().with_title("Loading"), self.cli.size.unwrap_or([1280., 720.]));
         if self.script.is_some() {
             // Automated runs own their input, never the desktop's focus or
             // stacking order. The same ordinary window can be covered or moved.
@@ -336,6 +342,7 @@ impl Host {
             graphics_memory: self.cli.graphics_memory,
             output: self.cli.output.clone(),
             window_mode: self.cli.window_mode.clone(),
+            sized: self.cli.size.is_some(),
             scripted: self.cli.script.is_some(),
             icon: icon.image(),
         };
@@ -344,7 +351,7 @@ impl Host {
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Some(Live { icon: icon.source, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) }))
+        Ok(Some(Live { icon: icon.source, place, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) }))
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -589,6 +596,9 @@ impl ApplicationHandler for Host {
         // A scripted run owns its input. The desktop it happens to run on
         // must not pause it or move its pointer.
         let scripted = self.script.is_some();
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+            live.place.moved();
+        }
         match event {
             WindowEvent::KeyboardInput { .. }
             | WindowEvent::ModifiersChanged(_)
@@ -774,6 +784,7 @@ impl ApplicationHandler for Host {
                 }
                 live.shell.slept();
             }
+            live.place.update(&live.window, &live.shell.display);
             system::watched(live.shell.watched());
             // Nobody watches a scripted run. It counts, for tests, and leaves the display alone.
             if live.shell.touches() && self.script.is_none() {

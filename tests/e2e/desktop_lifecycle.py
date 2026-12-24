@@ -1,10 +1,11 @@
 """How an exported game closes, and what it does when the computer sleeps, a controller drops out, an error
-ended it or it is started twice.
+ended it or it is started twice. Then where its window opens.
 
 It quits by its own command, asks before the window closes, and writes the saves that were asked for
 before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
 nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
-dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second names the parts to run.
+dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second,placed names
+the parts to run.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
@@ -60,7 +61,7 @@ class Game:
     def __init__(self, exe, folder):
         self.exe, self.folder, self.data, self.runs = exe, folder, folder/"data", 0
 
-    def run(self, steps, plan=(), keep=False, code=0):
+    def run(self, steps, plan=(), keep=False, code=0, size=("--size", "320x180")):
         """Play a script, and on Windows send messages meanwhile. Returns its folder, the answers and the seconds after the last file.
         The runs share a folder for the compiled shaders. What the player keeps in it goes first, unless `keep` is set."""
         self.runs += 1
@@ -69,7 +70,7 @@ class Game:
         if not keep:
             shutil.rmtree(self.data/"storage", ignore_errors=True)
         (work/"script.json").write_text(json.dumps(steps))
-        command = [self.exe, "--size", "320x180", "--profile", "mobile", "--audio", "null", "--data", self.data, "--script", work/"script.json"]
+        command = [self.exe, *size, "--profile", "mobile", "--audio", "null", "--data", self.data, "--script", work/"script.json"]
         if WINDOWS:
             plan = [dict(step, until=str(work/step["until"])) for step in plan]
             got = win32.apart("driven", 600, json.dumps(plan), *command, timeout=630)
@@ -197,6 +198,46 @@ def second(game):
     return round(seconds, 1)
 
 
+def placed(game):
+    """The project asks for a borderless window. The player chooses another mode, size and place, and finds them again."""
+    kept = game.data/"storage/game.renderer.window.json"
+    mode = game.data/"storage/game.renderer.windowMode.json"
+    begin = {"wait": {"node": "begin"}, "within": 400}
+    display = lambda work, name: json.loads((work/name).read_text())["display"]
+    where = lambda d: (d["window"]["position"], d["window"]["size"])
+    first = [begin, {"wait": {"windowMode": "borderless"}}, {"inspect": "first.json"}]
+    work, _, _ = game.run([*first, {"exit": True}], size=())
+    # Nobody chose that, so another version of the game may ask for something else.
+    assert display(work, "first.json")["windowMode"] == "borderless" and not mode.exists()
+    work, _, _ = game.run([*first, platform("windowMode", mode="windowed"), {"wait": {"windowMode": "windowed"}}, {"wait": {"ms": 500}}, {"inspect": "windowed.json"},
+                           {"wait": {"ms": 2000}}, {"inspect": "moved.json"}, {"exit": True}],
+                          [dict(until="windowed.json", place=[140, 90, 700, 500])] if WINDOWS else [], size=())
+    left = display(work, "moved.json")
+    if WINDOWS:
+        assert left["window"]["position"] == [140, 90], left
+    again = [begin, {"inspect": "again.json"}, {"exit": True}]
+    work, _, _ = game.run(again, keep=True, size=())
+    found = display(work, "again.json")
+    assert found["windowMode"] == "windowed" and where(found) == where(left), (left, found)
+    # The monitor is gone. The window keeps its size and opens on another one.
+    def unplugged(**change):
+        kept.write_text(json.dumps(dict(json.loads(kept.read_text()), monitor="gone", at=[90000, 90000], **change)))
+        work, _, _ = game.run(again, keep=True, size=())
+        return where(display(work, "again.json"))
+    gone = unplugged()
+    assert gone[1] == where(left)[1] and max(map(abs, gone[0])) < 20000, gone
+    # It was a far larger one. The window is cut to what is there, and not again at the next start.
+    huge = unplugged(size=[9000, 7000])
+    work, _, _ = game.run(again, keep=True, size=())
+    assert where(display(work, "again.json")) == huge, (huge, display(work, "again.json"))
+    if WINDOWS:
+        left_edge, top, right, bottom = win32.free()
+        (x, y), (width, height) = huge
+        title = 30*found["window"]["scaleFactor"]
+        assert left_edge <= x and top <= y and x+width <= right+16 and y+title+height <= bottom, (huge, win32.free())
+    return dict(left=where(left), found=where(found), gone=gone, huge=huge)
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     backend = os.environ.get("LIFECYCLE_BACKEND")
@@ -208,11 +249,13 @@ if __name__ == "__main__":
         p.env["ENGINE_NATIVE_PLAYER"] = str(PLAYER)
         project = bell_yard(p.temp/"bell-yard")
         (project/"ui/game.jsx").write_text(UI)
+        # Runs that name a size open a window all the same.
+        (project/"ui/config.json").write_text(json.dumps(dict(version=1, presentation=dict(window=dict(mode="borderless")))))
         proc = subprocess.run([str(p.binary), "export", str(project), "--target", "native", "--output", "dist/native"], capture_output=True, text=True, encoding="utf-8", env=p.env, timeout=600)
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
         only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
-        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second) if only == [""] or check.__name__ in only}
+        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second, placed) if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))

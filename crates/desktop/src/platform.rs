@@ -233,6 +233,8 @@ pub struct Options {
     /// `--output`: auto, sdr or hdr.
     pub output: Option<String>,
     pub window_mode: Option<String>,
+    /// `--size` was given, for a window whatever the game prefers.
+    pub sized: bool,
     /// A `--script` run, whose captures must not depend on the display.
     pub scripted: bool,
     /// The game's icon as width, height and RGBA.
@@ -417,6 +419,7 @@ impl Platform {
             }
         }
         let cameras: Map<String, Value> = world.cameras.into_iter().collect();
+        let window_mode = presentation["window"]["mode"].as_str().map(String::from);
         let menu_camera = presentation["openingCamera"].as_str().and_then(|id| cameras.get(id)).or_else(|| cameras.values().next()).cloned();
         let base_camera = presentation["camera"].as_str().and_then(|id| cameras.get(id)).cloned();
         let saves = Saves::new(&game_id, &build, &world.simulation, store.clone());
@@ -442,7 +445,7 @@ impl Platform {
         input.bind(&controls);
         Ok(Self {
             runtime,
-            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), remember),
+            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), window_mode.as_deref().filter(|_| !options.sized), remember),
             closing: Closing::default(),
             screen: Screen::new(std::time::Instant::now()),
             store,
@@ -970,7 +973,7 @@ impl Platform {
         }
     }
     fn entered(&mut self, id: &str) {
-        self.played |= id != "menu";
+        self.played |= !matches!(id, "menu" | "replay");
         self.resumed = None;
         self.sent_controls.clear();
         self.action_trace.clear();
@@ -1899,6 +1902,7 @@ mod tests {
             graphics_memory: None,
             output: None,
             window_mode: None,
+            sized: false,
             scripted,
             icon: Default::default(),
         };

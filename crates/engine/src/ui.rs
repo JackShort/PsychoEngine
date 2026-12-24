@@ -95,6 +95,25 @@ fn startup_requires_a_bounded_wait() {
     }
 }
 
+/// How the desktop player opens a game before its player has chosen.
+fn validate_window(options: &Value) -> Result<()> {
+    ensure!(
+        options.as_object().is_some_and(|o| o.len() == 1)
+            && options["mode"].as_str().is_some_and(|mode| matches!(mode, "windowed" | "borderless" | "fullscreen")),
+        "presentation.window needs a mode: windowed, borderless or fullscreen"
+    );
+    Ok(())
+}
+#[test]
+fn window_mode_is_one_of_three() {
+    for mode in ["windowed", "borderless", "fullscreen"] {
+        assert!(validate_window(&json!({"mode":mode})).is_ok());
+    }
+    for invalid in [json!("fullscreen"), json!({}), json!({"mode":"exclusive"}), json!({"mode":true}), json!({"mode":"windowed","size":1})] {
+        assert!(validate_window(&invalid).is_err(), "{invalid}");
+    }
+}
+
 pub fn validate(p: &Project) -> Result<Value> {
     let (config, sheet, code) = convert(compiler::compile(&p.ui))?;
     convert(interface::controls::resolve(
@@ -112,12 +131,15 @@ pub fn validate(p: &Project) -> Result<Value> {
         ensure!(
             settings.keys().all(|k| matches!(
                 k.as_str(),
-                "openingCamera" | "camera" | "audio" | "controls" | "workload" | "startup"
+                "openingCamera" | "camera" | "audio" | "controls" | "workload" | "startup" | "window"
             )) && config.presentation.to_string().len() < 262_144,
-            "presentation accepts openingCamera, camera, audio, controls, workload, startup and up to 256 KiB"
+            "presentation accepts openingCamera, camera, audio, controls, workload, startup, window and up to 256 KiB"
         );
         if let Some(options) = settings.get("startup") {
             validate_startup(options)?;
+        }
+        if let Some(options) = settings.get("window") {
+            validate_window(options)?;
         }
         for name in ["openingCamera", "camera"] {
             if let Some(value) = settings.get(name) {

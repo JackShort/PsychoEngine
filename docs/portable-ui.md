@@ -204,6 +204,12 @@ if (e.action === "next-mode" && d?.windowModes?.length > 1 && !d.windowPending) 
 }
 ```
 
+A game opens in a window unless `presentation` in `ui/config.json` asks for another mode. That is only for the first start. What the player chooses counts from then on. Where a display has no exclusive full screen, `fullscreen` means `borderless`. Browsers ignore it.
+
+```json
+{ "version": 1, "presentation": { "window": { "mode": "borderless" } } }
+```
+
 The [desktop player](native-player.md#moving-the-window-and-switching-modes) remembers successful changes per game. Browsers offer only windowed and fullscreen when the page has permission. Issue the command from a click, tap or key press. A delayed command can lose user activation. Escape or a browser control can exit fullscreen, and reloading the page starts windowed.
 
 ### Scene resolution, render scale and anti-aliasing
