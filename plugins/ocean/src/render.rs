@@ -1881,7 +1881,8 @@ impl RenderPluginInstance for OceanRenderInstance {
         let grid = [o.coast[0] - x, o.coast[1] - z].map(|v| (v * 2.0) as i32);
         let went_on = [0, 1].map(|i| grid[i].saturating_sub(sp.stepped.0[i]));
         let jumped = went_on.iter().any(|by| by.unsigned_abs() > COAST_SCROLL);
-        let reset = frame.reset || rewind || !sp.history_ready || spray_resized || jumped;
+        // The shore, the foam and the spray go on through a camera cut.
+        let reset = frame.restart || rewind || !sp.history_ready || spray_resized || jumped;
         let delta_ticks = if reset {
             1
         } else if let Some(prev) = self.last_tick {
