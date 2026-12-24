@@ -3075,7 +3075,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
         custom_mat: [0, 0, cm2, 0],
     };
-    let ibuf = upload(&d, "inst", B::STORAGE, &[inst]);
+    let ibuf = upload(&d, "inst", B::STORAGE | B::COPY_DST, &[inst]);
 
     let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
     let bind_color = group(
@@ -3229,6 +3229,14 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let green_rm = render_with_decals(&dec_zero, 15);
     assert!(green_base[0] < 0.05 && green_base[1] > 0.95 && green_base[2] < 0.05, "0 static + 1 runtime green decal failed: {green_base:?}");
     assert!((green_rm[0] - 0.2).abs() < 0.02, "runtime decal roughness override failed: {green_rm:?}");
+
+    // The same floor drawn as a piece that takes no decals keeps its own white and its own roughness.
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&Object { custom_mat: [0, 0, cm2 | NO_DECALS, 0], ..inst }));
+    let bare_base = render_with_decals(&dec_zero, 7);
+    let bare_rm = render_with_decals(&dec_zero, 15);
+    q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
+    assert!(bare_base[0] > 0.9 && bare_base[1] > 0.9 && bare_base[2] > 0.9, "receivesDecals:false was painted: {bare_base:?}");
+    assert!((bare_rm[0] - 0.9).abs() < 0.02, "receivesDecals:false lost its roughness: {bare_rm:?}");
 
     // Scenario B: 256 static decals far away + runtime decal at global index 300 (> 256!) painting blue + roughness 0.35.
     let far_static: Vec<Value> = (0..256)
