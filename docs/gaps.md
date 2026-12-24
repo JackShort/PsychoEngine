@@ -216,6 +216,7 @@ What a solution needs, read from the code and not tried:
 
 ## Shipping a desktop game
 
+- **New lines for macOS and Linux that nobody has compiled.** *Look at this first on a Mac.* They were written on a Windows PC, which only has the targets for Windows and the browser. A mistake there stops the build of the player. `touch` for macOS in `crates/desktop/src/awake.rs` keeps the display on through a function of IOKit that it declares itself. `Sleep` in `crates/desktop/src/system.rs` notices sleep from two clocks. `front` in the same file and `crates/desktop/src/instance.rs` bring the first copy to the front. `free` in `crates/desktop/src/placement.rs` is short. *Check only:* `cargo test -p desktop`, then `python3 tests/e2e/desktop_lifecycle.py`.
 - **Native faults on Linux** leave no report of the engine's own. A panic and an error that ends the game do. What else is kept depends on the distribution. `crates/desktop/src/crash/signal.rs` does it for macOS and could be extended. Release builds for Linux have no frame pointers, so the calls need the unwinder instead. *Small to medium, needs a Linux computer.*
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
