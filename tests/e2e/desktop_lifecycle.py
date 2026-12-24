@@ -131,7 +131,8 @@ def saves(game):
     slots = {}
     for file in (game.data/"storage").glob("*.save-v1.*"):
         packet = json.loads(file.read_text())
-        if "record" in packet:
+        # Two marks beside them hold only the number of a save.
+        if isinstance(packet, dict) and "record" in packet:
             slot = file.name.removesuffix(".json").rsplit(".", 1)[1]
             slots[slot] = max(slots.get(slot, 0), packet["tick"])
     return slots
