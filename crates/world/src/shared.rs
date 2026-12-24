@@ -1,4 +1,4 @@
-//! Maps by actor that a tick shares with the state it came from.
+//! Parts of a state that a tick shares with the state it came from.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, btree_map};
 use std::ops::{Deref, DerefMut};
@@ -10,6 +10,12 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Shared<V>(Arc<BTreeMap<String, V>>);
 
+impl<V> Shared<V> {
+    /// Whether nobody has written to either since one was cloned from the other.
+    pub fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 impl<V> Default for Shared<V> {
     fn default() -> Self {
         Self(Arc::default())
@@ -68,6 +74,52 @@ impl<V: Serialize> Serialize for Shared<V> {
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Shared<V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         BTreeMap::deserialize(d).map(Self::from)
+    }
+}
+
+/// Any other value that is copied on the first write after a clone, see [`Shared`].
+#[derive(Clone, Debug, Default)]
+pub struct Lent<T>(Arc<T>);
+
+impl<T: Clone> Lent<T> {
+    /// Whether nobody has written to either since one was cloned from the other.
+    pub fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// The value itself, copied if another clone still has it.
+    pub fn into_inner(self) -> T {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+impl<T> Deref for Lent<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl<T> From<T> for Lent<T> {
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+impl<T: PartialEq> PartialEq for Lent<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+impl<T: Serialize> Serialize for Lent<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lent<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(Self::from)
     }
 }
 

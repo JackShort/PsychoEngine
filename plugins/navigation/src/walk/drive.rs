@@ -91,8 +91,8 @@ struct Spending {
 pub(super) struct Agent {
     goal: Goal,
     track: Track,
-    route: Option<Ticket>,
-    search: Option<Search>,
+    route: Option<Lent<Ticket>>,
+    search: Option<Lent<Search>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board_offset: Option<Point>,
     last: Point,
@@ -300,7 +300,7 @@ impl Agent {
                 None => Search::new(v, at, self.goal.to)?,
             };
             match begun {
-                Ok(s) => self.search = Some(s),
+                Ok(s) => self.search = Some(s.into()),
                 Err(reason) => {
                     self.fail(reason);
                     return Ok(false);
@@ -324,7 +324,13 @@ impl Agent {
             (Some(limit), Some(s)) => limit.saturating_sub(s.spent),
             _ => usize::MAX,
         };
-        let result = search.advance(v, &self.goal.profile, to, budget.min(left), MAX_SEARCH)?;
+        let budget = budget.min(left);
+        // One that waits for its turn stays shared with the state before.
+        let result = if budget == 0 && search.waits(v) {
+            Outcome::Pending
+        } else {
+            search.advance(v, &self.goal.profile, to, budget, MAX_SEARCH)?
+        };
         let spent = search.expansions - prior;
         if let Some(s) = &mut self.spending {
             // Only an answer closes the count. A search that a change in the
@@ -342,7 +348,7 @@ impl Agent {
             Outcome::Ready(route, _) => {
                 self.track.index = Self::first_waypoint(v, at, &route)?;
                 self.track.points = route.cells.len();
-                self.route = Some(route);
+                self.route = Some(route.into());
                 self.search = None;
             }
             Outcome::Failed(reason) => {
@@ -923,7 +929,7 @@ impl Agents {
         let a = self.followers.get(id)?;
         let mut v = a.report();
         v["ticket"] = json!(a.route);
-        v["visited"] = json!(a.search.as_ref().map(Search::len));
+        v["visited"] = json!(a.search.as_ref().map(|s| s.len()));
         v["blockers"] = json!(a.search.as_ref().map(|s| &s.blockers));
         Some(v)
     }
@@ -956,7 +962,7 @@ impl Agents {
     pub fn summary(&self) -> Value {
         let mut out = json!({"tick":self.tick,"spent":self.spent,"queries":self.queries,
             "followers":self.followers.iter().map(|(id,a)|json!({"id":id,"status":a.track.status,
-                "target":a.goal.to,"index":a.track.index,"visited":a.search.as_ref().map(Search::len)})).collect::<Vec<_>>()});
+                "target":a.goal.to,"index":a.track.index,"visited":a.search.as_ref().map(|s| s.len())})).collect::<Vec<_>>()});
         if !self.patch.is_empty() {
             out["rebake"] = self.patch.summary()
         }

@@ -163,7 +163,7 @@ impl Physics {
                 state.events.push(contact);
             }
         }
-        for manifold in &old.0.contact_impulses {
+        for manifold in old.0.contact_impulses.iter() {
             if pair(&manifold.a, &manifold.b) || pair(&manifold.b, &manifold.a) {
                 let mut manifold = manifold.clone();
                 if manifold.b == GROUND_ID {

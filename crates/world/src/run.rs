@@ -5,6 +5,7 @@ mod kept;
 mod parked;
 mod tape;
 mod seen;
+#[cfg(test)]mod sharing_tests;
 pub use kept::Kept;
 pub use parked::Parked;
 pub use tape::Tape;

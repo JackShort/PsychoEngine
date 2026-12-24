@@ -1,7 +1,7 @@
 //! A fixed-rate rigid-body world. Authoring data uses metres, kg, seconds,
 //! world-space vectors and XYZW quaternions. Public inputs are checked before
 //! mutation. Stepping stages the entire tick and publishes only on success.
-use crate::{Result, Terrain, valid_id};
+use crate::{Lent, Result, Shared, Terrain, valid_id};
 use glam::{DQuat as Q, DVec3 as V, dvec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1031,20 +1031,20 @@ struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
-    config: PhysicsConfig,
+    config: Lent<PhysicsConfig>,
     #[serde(default, rename = "waterTick", skip_serializing_if = "Option::is_none")]
     water_tick: Option<u32>,
-    bodies: BTreeMap<String, Entry>,
+    bodies: Shared<Entry>,
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
-    cell_owners: BTreeMap<String,String>,
+    cell_owners: Shared<String>,
     /// Bodies that came off an entity, see `pieces`.
     #[serde(default, rename = "pieceOwners", skip_serializing_if = "BTreeMap::is_empty")]
-    piece_owners: BTreeMap<String,String>,
+    piece_owners: Shared<String>,
     /// Monotonic revision per entity bumped when `replace_own` / `return_own` mutates its collider
     /// shape in place (used by navigation runtime rebaking to detect broken walls and rubble).
     #[serde(default, rename = "shapeVersions", skip_serializing_if = "BTreeMap::is_empty")]
     shape_versions: BTreeMap<String, u64>,
-    events: Vec<ContactEvent>,
+    events: Lent<Vec<ContactEvent>>,
     /// Joints broken during the most recent physics tick, in joint index order.
     #[serde(default, rename = "brokenJoints", skip_serializing_if = "Vec::is_empty")]
     broken_joints: Vec<JointBreakEvent>,
@@ -1052,12 +1052,12 @@ struct Snapshot {
     /// vector, in joint order. It seeds the next tick's first solve, so a
     /// restored checkpoint continues exactly like the uninterrupted run.
     #[serde(default, rename = "jointImpulses", skip_serializing_if = "Vec::is_empty")]
-    joint_impulses: Vec<[f32; 6]>,
+    joint_impulses: Lent<Vec<[f32; 6]>>,
     /// Per-point contact warm-start manifolds in canonical `(a, b)` order.
     /// Seeds the next tick's first solve across ticks and restored checkpoints.
     /// Omitted when empty so existing serialized snapshots remain byte-identical.
     #[serde(default, rename = "contactImpulses", skip_serializing_if = "Vec::is_empty")]
-    contact_impulses: Vec<CachedManifold>,
+    contact_impulses: Lent<Vec<CachedManifold>>,
     // Only a paused experiment can consume a callback batch without
     // replacing it with another solver step. Omit this in ordinary saves.
     #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
@@ -1104,7 +1104,7 @@ impl Snapshot {
     }
     #[allow(dead_code)]
     fn set_contact_impulses(&mut self, manifolds: Vec<CachedManifold>) {
-        self.contact_impulses = manifolds;
+        self.contact_impulses = manifolds.into();
     }
 }
 
@@ -1122,7 +1122,7 @@ impl Physics {
     pub fn new(mut config: PhysicsConfig) -> Result<Self> {
         config.validate()?;
         checkpoint::config(&mut config);
-        Ok(Self(Snapshot { config, ..Default::default() }.into()))
+        Ok(Self(Snapshot { config: config.into(), ..Default::default() }.into()))
     }
     /// Construct a physics world with an explicit project-configured body cap.
     pub fn with_body_limit(mut config: PhysicsConfig, max_bodies: usize) -> Result<Self> {
@@ -1132,7 +1132,7 @@ impl Physics {
         config.validate()?;
         checkpoint::config(&mut config);
         let state = Snapshot {
-            config,
+            config: config.into(),
             body_limit: (max_bodies < crate::budgets::UNLIMITED_COUNT).then_some(max_bodies),
             ..Default::default()
         };
@@ -1155,6 +1155,13 @@ impl Physics {
     }
     pub fn max_bodies(&self) -> usize {
         self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)
+    }
+    /// Whether bodies, contacts and events are still those of the state this one came from.
+    #[cfg(test)]
+    pub(crate) fn shares(&self, o: &Self) -> bool {
+        self.0.bodies.shares(&o.0.bodies)
+            && self.0.events.shares(&o.0.events)
+            && self.0.contact_impulses.shares(&o.0.contact_impulses)
     }
     pub fn is_empty(&self) -> bool {
         self.0.bodies.is_empty()

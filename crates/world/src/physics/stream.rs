@@ -57,10 +57,10 @@ impl Physics {
                 }
             }
         }
-        for c in &mut self.0.events {
+        for c in self.0.events.iter_mut() {
             add(&mut c.point, delta)
         }
-        for m in &mut self.0.contact_impulses {
+        for m in self.0.contact_impulses.iter_mut() {
             if m.b == GROUND_ID {
                 for p in &mut m.points {
                     add(&mut p.local_b, delta);

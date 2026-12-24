@@ -227,13 +227,13 @@ impl TryFrom<Snapshot> for Physics {
                 }
             }
         }
-        for j in &mut data.joint_impulses {
+        for j in data.joint_impulses.iter_mut() {
             *j = j.map(zero);
         }
-        for m in &mut data.contact_impulses {
+        for m in data.contact_impulses.iter_mut() {
             contact_manifold(m);
         }
-        for e in &mut data.events {
+        for e in data.events.iter_mut() {
             e.normal = e.normal.map(zero);
             e.point = e.point.map(zero);
             e.impulse = zero(e.impulse);
@@ -420,7 +420,7 @@ impl Physics {
             }
         }
         let mut prev_impulse = None;
-        for m in &self.0.contact_impulses {
+        for m in self.0.contact_impulses.iter() {
             if let Some(plane) = self.0.config.plane {
                 if m.b == GROUND_ID {
                     return Err("planar checkpoint contains a terrain contact impulse".into());

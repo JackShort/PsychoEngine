@@ -2019,7 +2019,7 @@ pub(super) fn step(
                 .iter()
                 .map(|&k| world.contact_impulses[k as usize].clone())
                 .collect(),
-            None => world.contact_impulses.clone(),
+            None => world.contact_impulses.to_vec(),
         };
         let mut res = Ok(());
         for substep in 0..config.substeps {
@@ -2152,11 +2152,11 @@ pub(super) fn step(
     });
     let previous = match shared {
         Some(part) => part.take_events(&mut world.events),
-        None => std::mem::take(&mut world.events),
+        None => std::mem::take(&mut world.events).into_inner(),
     };
     let events = seen.events(&bodies, terrain, config, previous, notes.as_mut());
     let prev_manifolds = match shared {
-        Some(part) => part.take_manifolds(&mut world.contact_impulses),
+        Some(part) => part.take_manifolds(&mut world.contact_impulses).into(),
         None => std::mem::take(&mut world.contact_impulses),
     };
     let m_notes = (watch.is_some() || shared.is_some()).then(|| {
@@ -2264,8 +2264,8 @@ pub(super) fn step(
         world.broad.invalidate();
     } else {
         world.bodies.values_mut().for_each(publish);
-        world.events = events;
-        world.contact_impulses = contact_impulses;
+        world.events = events.into();
+        world.contact_impulses = contact_impulses.into();
         if world.config.joints.is_empty() {
             world.joint_impulses.clear();
         } else {

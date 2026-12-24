@@ -509,6 +509,10 @@ impl Search {
             Ok(Outcome::Pending)
         }
     }
+    /// Whether an advance without budget would leave it as it is.
+    pub fn waits(&self, v: &View<'_>) -> bool {
+        (self.end as usize) < v.layer.spans.len() && !self.open.is_empty()
+    }
     pub fn len(&self) -> usize {
         self.labels.len()
     }

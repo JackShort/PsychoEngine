@@ -174,9 +174,11 @@ fn a_crowd_does_the_same_on_any_number_of_threads_and_after_a_save() {
                 let mut r = Run::new(&p, &code, 345, 0).unwrap();
                 r.advance(12).unwrap();
                 let (middle, saved) = (r.state.digest(), r.saved().unwrap());
+                let then = r.state.clone();
                 r.advance(12).unwrap();
                 let end = r.state.digest();
                 assert_ne!(middle, end);
+                assert_eq!(then.digest(), middle, "{kind}: a later tick wrote into a state before it");
                 // Back and forth.
                 r.seek(5).unwrap();
                 r.seek(12).unwrap();
