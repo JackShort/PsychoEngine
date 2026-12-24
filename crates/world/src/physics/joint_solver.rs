@@ -60,6 +60,7 @@ pub(super) struct JointState {
 
 impl JointState {
     /// Construct tick state from a serialized `[f32; 6]` snapshot impulse entry.
+    #[allow(dead_code)]
     pub fn new(pair: LocalPair, joint_index: u32, stored: [f32; 6]) -> Self {
         let [x, y, z, u, v, w] = stored;
         Self {
@@ -83,6 +84,7 @@ impl JointState {
     }
 
     /// Pack `[push, twist]` back into the `[f32; 6]` snapshot representation.
+    #[allow(dead_code)]
     pub fn to_stored(&self) -> [f32; 6] {
         let [x, y, z] = arr(self.impulses[0]);
         let [u, v, w] = arr(self.impulses[1]);
@@ -401,6 +403,7 @@ impl JointWorkspace {
 
     /// Run one Gauss–Seidel solve pass (`use_bias = true` before position
     /// integration, `use_bias = false` for post-position velocity relaxation).
+    #[allow(dead_code)]
     pub fn solve(&mut self, bodies: &mut [SolverBody], inv_h: f64, use_bias: bool) {
         solve_rows(&mut self.rows, bodies, inv_h, use_bias);
     }
@@ -813,6 +816,7 @@ pub(super) fn warm_start_rows(rows: &[JointRow], bodies: &mut [SolverBody]) {
 ///   performing bias-free velocity relaxation (`bias = 0, mass_scale = 1,
 ///   impulse_scale = 0`) for `Rigid` rows, engaged `Limit` rows, and speculative
 ///   `Limit` rows that engaged (`impulse != 0.0`). Skips `Motor` and `Spring` rows.
+#[allow(dead_code)]
 pub(super) fn solve_rows(
     rows: &mut [JointRow],
     bodies: &mut [SolverBody],

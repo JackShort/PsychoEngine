@@ -474,11 +474,14 @@ fn propagate_wake(
 
 /// Wake sleeping dynamic bodies under gravity that have neither a resting
 /// contact support nor an anchored joint chain holding them up.
+/// When `queried` is `Some(mask)`, only bodies with `mask[i] == true` are tested
+/// (non-queried quiescent bodies already have verified resting support).
 fn wake_unsupported_sleepers(
     scene: &Scene,
     bodies: &mut [Rigid],
     has_resting_support: &[bool],
     parent: &mut Vec<usize>,
+    queried: Option<&[bool]>,
 ) {
     if scene.gravity == V::ZERO {
         return;
@@ -508,6 +511,11 @@ fn wake_unsupported_sleepers(
         Some((0..n).map(|i| anchored[root(parent, i)]).collect::<Vec<_>>())
     };
     for (i, r) in bodies.iter_mut().enumerate() {
+        if let Some(q) = queried
+            && !q[i]
+        {
+            continue;
+        }
         if r.enabled
             && r.dynamic()
             && r.sleeping
@@ -894,8 +902,8 @@ fn merge_observations(
 }
 
 /// Shared read/write view of a parallel `step_tick` pass.
-struct TickPass<'s, 'a> {
-    scene: &'s Scene<'s>,
+struct TickPass<'s, 'sc, 'a> {
+    scene: &'s Scene<'sc>,
     bodies: SyncMutPtr<Rigid<'a>>,
     impulses: SyncMutPtr<[V; 2]>,
     touch_results: SyncMutPtr<Option<(Pair, Contact, f64)>>,
@@ -911,7 +919,7 @@ struct TickPass<'s, 'a> {
     shared: Mutex<Shared>,
 }
 
-impl<'a> TickPass<'_, 'a> {
+impl<'a> TickPass<'_, '_, 'a> {
     fn body(&self, i: usize) -> &Rigid<'a> {
         // SAFETY: Dynamic bodies are partitioned across islands; non-dynamic bodies are read-only.
         unsafe { &*self.bodies.add(i) }
@@ -2312,15 +2320,528 @@ fn solve_large_island(
     Ok(())
 }
 
+/// Result of one [`step_tick`] execution.
+pub(super) struct StepTickOutcome {
+    pub(super) manifolds: Vec<CachedManifold>,
+    /// When `Some(mask)`, partial awake-only mode ran and ONLY bodies with
+    /// `mask[i] == true` were queried/evaluated; all other sleeping dynamic
+    /// bodies remained quiescent with their events/manifolds/poses preserved.
+    pub(super) queried: Option<Vec<bool>>,
+    /// `true` iff ZERO dynamic bodies were awake after wake propagation.
+    pub(super) all_dormant: bool,
+}
+
+/// Partition enabled mobile bodies into initially queried (`true`) and
+/// quiescent sleeping (`false`) for the partial awake-only fast-path.
+/// Returns `None` when full broadphase should run instead.
+#[allow(clippy::too_many_arguments)]
+fn build_partial_queried(
+    scene: &Scene,
+    bodies: &[Rigid],
+    prev_events: &[ContactEvent],
+    entries: &[&Entry],
+    joint_impulses_len: usize,
+    just_settled: &[usize],
+    check_rows: &mut Vec<JointRow>,
+) -> Option<Vec<bool>> {
+    let n = bodies.len();
+    let end = n - 1;
+    let mut queried = vec![false; n];
+
+    // Any body that just transitioned `awake -> sleeping` on the previous tick
+    // must complete one verified dormant tick at its snapped pose before
+    // becoming quiescent (critical for contact-free or jointed sleepers).
+    for &idx in just_settled {
+        if idx < end && bodies[idx].enabled && bodies[idx].body.kind != BodyKind::Static {
+            queried[idx] = true;
+        }
+    }
+
+    // Any body referenced by an unsettled event (Begin, End, or nonzero impulse)
+    // must be queried so phases and resting impulses update identically.
+    for ev in prev_events {
+        if ev.phase == ContactPhase::Stay && ev.impulse == 0.0 {
+            continue;
+        }
+        let mut marked_mobile = false;
+        for id in [&ev.a, &ev.b] {
+            if id == GROUND_ID {
+                continue;
+            }
+            if let Ok(idx) = bodies[..end].binary_search_by(|r| r.id.cmp(id.as_str()))
+                && bodies[idx].enabled
+                && bodies[idx].body.kind != BodyKind::Static
+            {
+                queried[idx] = true;
+                marked_mobile = true;
+            }
+        }
+        if ev.phase != ContactPhase::End && !marked_mobile {
+            return None;
+        }
+    }
+
+    let mut quiescent_count = 0usize;
+    for (i, r) in bodies[..end].iter().enumerate() {
+        if !r.enabled || r.body.kind == BodyKind::Static {
+            queried[i] = false;
+            continue;
+        }
+        if r.body.kind == BodyKind::Kinematic {
+            queried[i] = true;
+            continue;
+        }
+        let e = entries[i];
+        let is_quiescent = !queried[i]
+            && r.sleeping
+            && e.quiet >= SLEEP_TICKS
+            && r.body.can_sleep
+            && r.force == V::ZERO
+            && r.torque == V::ZERO
+            && r.v == V::ZERO
+            && r.w == V::ZERO
+            && r.frame.is_none()
+            && e.pose.movement.is_none()
+            && e.pose.wheels.is_empty()
+            && e.frame_motion.is_none()
+            && !r.body.sensor;
+        if is_quiescent {
+            quiescent_count += 1;
+        } else {
+            queried[i] = true;
+        }
+    }
+    if quiescent_count < 16 || quiescent_count * 4 < scene.mobile.len() {
+        return None;
+    }
+
+    if !scene.links.is_empty() {
+        if joint_impulses_len != scene.links.len() {
+            for link in &scene.links {
+                for k in [link.pair.0, link.pair.1] {
+                    if bodies[k].enabled && bodies[k].body.kind != BodyKind::Static {
+                        queried[k] = true;
+                    }
+                }
+            }
+        } else {
+            // Check whether any dormant joint connecting a currently unqueried
+            // sleeping dynamic body wakes on this tick (e.g. active motor/spring
+            // or violation above JOINT_REST).
+            for link in &scene.links {
+                let (i, j) = link.pair;
+                if !bodies[i].enabled || !bodies[j].enabled {
+                    continue;
+                }
+                let unqueried_sleeper = (bodies[i].dynamic() && bodies[i].sleeping && !queried[i])
+                    || (bodies[j].dynamic() && bodies[j].sleeping && !queried[j]);
+                if !unqueried_sleeper {
+                    continue;
+                }
+                let sa = bodies[i].to_solver_body(i);
+                let sb = bodies[j].to_solver_body(j);
+                if joint_solver::wakes_dormant(link.joint, &sa, &sb, scene.h, scene.tick_dt, check_rows)
+                {
+                    if bodies[i].body.kind != BodyKind::Static {
+                        queried[i] = true;
+                    }
+                    if bodies[j].body.kind != BodyKind::Static {
+                        queried[j] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate `queried` across joint components and upward along cached
+    // `pose.support` chains so no queried body ever crosses into an unqueried
+    // jointed group or leaves a supported sleeper unchecked.
+    let mut queried_ids: Vec<&str> = Vec::new();
+    loop {
+        let mut changed = false;
+        for link in &scene.links {
+            let (i, j) = link.pair;
+            let ei = bodies[i].enabled;
+            let ej = bodies[j].enabled;
+            if !ei || !ej {
+                if ei && bodies[i].body.kind != BodyKind::Static && !queried[i] {
+                    queried[i] = true;
+                    changed = true;
+                }
+                if ej && bodies[j].body.kind != BodyKind::Static && !queried[j] {
+                    queried[j] = true;
+                    changed = true;
+                }
+                continue;
+            }
+            if queried[i] && !queried[j] && bodies[j].body.kind != BodyKind::Static {
+                queried[j] = true;
+                changed = true;
+            } else if queried[j] && !queried[i] && bodies[i].body.kind != BodyKind::Static {
+                queried[i] = true;
+                changed = true;
+            }
+        }
+        queried_ids.clear();
+        queried_ids.extend((0..end).filter(|&i| queried[i]).map(|i| bodies[i].id));
+        if !queried_ids.is_empty() {
+            for i in 0..end {
+                if queried[i] || !bodies[i].enabled || !bodies[i].dynamic() {
+                    continue;
+                }
+                if let Some(sup) = entries[i].pose.support.as_deref()
+                    && sup != GROUND_ID
+                    && queried_ids.binary_search(&sup).is_ok()
+                {
+                    queried[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let remaining_quiescent = (0..end)
+        .filter(|&i| bodies[i].enabled && bodies[i].dynamic() && !queried[i])
+        .count();
+    if remaining_quiescent < 16 || remaining_quiescent * 4 < scene.mobile.len() {
+        return None;
+    }
+    Some(queried)
+}
+
+/// Iteratively query `BroadPhaseCache` for `queried` bodies and expand the
+/// queried set whenever an awake/moving body wakes (or pushes upward on /
+/// outweighs) a sleeping body, keeping `bodies` completely immutable so
+/// `patch_tick` sees the exact start-of-tick `sleeping` state as full `step_tick`.
+#[allow(clippy::too_many_arguments)]
+fn expand_partial_patches(
+    scene: &Scene,
+    bodies: &[Rigid],
+    cached_manifolds: &[CachedManifold],
+    entries: &[&Entry],
+    spec: f64,
+    queried: &mut [bool],
+    memory: &mut Memory,
+) -> Result<()> {
+    let n = bodies.len();
+    let end = n - 1;
+    let Memory {
+        patches, scratch, ..
+    } = memory;
+    let Scratch { fresh, .. } = scratch;
+    patches.clear();
+
+    let mut frontier: Vec<usize> = (0..end).filter(|&i| queried[i]).collect();
+    let mut woke: Vec<bool> = (0..n)
+        .map(|i| bodies[i].enabled && bodies[i].dynamic() && !bodies[i].sleeping)
+        .collect();
+    let mut known_pairs: Vec<Pair> = Vec::new();
+    let mut iterations = 0usize;
+
+    let wake_speed_sq = 0.20 * 0.20;
+    let wake_closing = 0.08;
+    let wakes_sleeper = |awake: &Rigid, sleeper: &Rigid, c: Contact, n_to_sleeper: V| -> bool {
+        let touching = c.gap <= MARGIN;
+        let va = awake.v + awake.w.cross(c.p - awake.p);
+        let closing = va.dot(n_to_sleeper);
+        let will_hit = touching || (closing > 0.0 && closing * scene.tick_dt >= c.gap - MARGIN);
+        if !will_hit {
+            return false;
+        }
+        let fast = awake.v.length_squared() > wake_speed_sq
+            || awake.w.length_squared() * awake.reach().powi(2) > wake_speed_sq
+            || closing > wake_closing;
+        if fast {
+            return true;
+        }
+        if !touching {
+            return false;
+        }
+        let supports_sleeper = n_to_sleeper.dot(sleeper.up) > 0.05;
+        let much_heavier = awake.mass_inv < 0.5 * sleeper.mass_inv;
+        let framed = awake.frame.is_some() || sleeper.frame.is_some();
+        supports_sleeper || much_heavier || framed
+    };
+
+    while !frontier.is_empty() {
+        let raw_pairs = scene.query_awake_frontier(
+            bodies,
+            &frontier,
+            spec,
+            iterations == 0,
+            patches.len(),
+        )?;
+
+        let prev_len = patches.len();
+        fresh.clear();
+        if iterations == 0 {
+            patches.reserve(raw_pairs.len());
+            for pair @ (i, j) in raw_pairs {
+                let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
+                fresh.push(patches.len());
+                patches.push(Witnessed {
+                    pair,
+                    poses,
+                    patch: Patch::default(),
+                });
+            }
+        } else {
+            if known_pairs.is_empty() {
+                known_pairs.extend(patches.iter().map(|w| w.pair));
+                known_pairs.sort_unstable();
+            }
+            let prev_known = known_pairs.len();
+            for pair @ (i, j) in raw_pairs {
+                if known_pairs[..prev_known].binary_search(&pair).is_ok() {
+                    continue;
+                }
+                if patches.len() >= MAX_CANDIDATES {
+                    return Err("Physics broad-phase pair budget exceeded".into());
+                }
+                known_pairs.push(pair);
+                let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
+                fresh.push(patches.len());
+                patches.push(Witnessed {
+                    pair,
+                    poses,
+                    patch: Patch::default(),
+                });
+            }
+            if known_pairs.len() > prev_known {
+                known_pairs.sort_unstable();
+            }
+        }
+
+        if !fresh.is_empty() {
+            scene.examine_tick(bodies, patches, fresh);
+        }
+
+        // Read-only wake check over new patches (`collect_touches` + kinematic approach).
+        for w in &patches[prev_len..] {
+            let (i, j) = w.pair;
+            let (a, b) = (&bodies[i], &bodies[j]);
+            if a.body.sensor || b.body.sensor || (!a.dynamic() && !b.dynamic()) {
+                continue;
+            }
+            let Some(c) = w.patch.deepest() else {
+                continue;
+            };
+            // `collect_touches` wake rules.
+            if c.gap <= MARGIN {
+                if b.body.kind == BodyKind::Kinematic
+                    && (b.v != V::ZERO || b.w != V::ZERO)
+                    && a.frame != Some(j)
+                    && a.dynamic()
+                    && a.sleeping
+                {
+                    woke[i] = true;
+                }
+                if a.body.kind == BodyKind::Kinematic
+                    && (a.v != V::ZERO || a.w != V::ZERO)
+                    && b.frame != Some(i)
+                    && b.dynamic()
+                    && b.sleeping
+                {
+                    woke[j] = true;
+                }
+                if c.gap < -MARGIN
+                    && (a.sleeping || b.sleeping)
+                    && find_cached(cached_manifolds, a.id, b.id) == u32::MAX
+                {
+                    if a.dynamic() && a.sleeping {
+                        woke[i] = true;
+                    }
+                    if b.dynamic() && b.sleeping {
+                        woke[j] = true;
+                    }
+                }
+            }
+            // `propagate_wake` moving non-frame kinematic approach check.
+            if a.dynamic() && !b.dynamic() && a.sleeping && a.frame != Some(j) {
+                if b.v != V::ZERO || b.w != V::ZERO {
+                    let vb = b.v + b.w.cross(c.p - b.p);
+                    if c.gap <= MARGIN || vb.dot(c.n) * scene.tick_dt >= c.gap - MARGIN {
+                        woke[i] = true;
+                    }
+                }
+            } else if b.dynamic() && !a.dynamic() && b.sleeping && b.frame != Some(i) {
+                if a.v != V::ZERO || a.w != V::ZERO {
+                    let va = a.v + a.w.cross(c.p - a.p);
+                    if c.gap <= MARGIN || va.dot(-c.n) * scene.tick_dt >= c.gap - MARGIN {
+                        woke[j] = true;
+                    }
+                }
+            }
+        }
+
+        // Fixed-point `woke` propagation across joints and all collected patches.
+        loop {
+            let mut changed = false;
+            for link in &scene.links {
+                let (i, j) = link.pair;
+                if !bodies[i].enabled
+                    || !bodies[j].enabled
+                    || !bodies[i].dynamic()
+                    || !bodies[j].dynamic()
+                {
+                    continue;
+                }
+                if woke[i] && !woke[j] {
+                    woke[j] = true;
+                    changed = true;
+                } else if woke[j] && !woke[i] {
+                    woke[i] = true;
+                    changed = true;
+                }
+            }
+            for w in patches.iter() {
+                let (i, j) = w.pair;
+                let (a, b) = (&bodies[i], &bodies[j]);
+                if a.body.sensor || b.body.sensor || !a.dynamic() || !b.dynamic() {
+                    continue;
+                }
+                if woke[i] == woke[j] {
+                    continue;
+                }
+                let Some(c) = w.patch.deepest() else {
+                    continue;
+                };
+                if woke[i] && !woke[j] {
+                    if wakes_sleeper(a, b, c, -c.n) {
+                        woke[j] = true;
+                        changed = true;
+                    }
+                } else if woke[j] && !woke[i] && wakes_sleeper(b, a, c, c.n) {
+                    woke[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Support / `quiet_islands` safety: ONLY when an awake or moving
+        // queried body touches a non-queried sleeping dynamic from underneath
+        // (`n · up > 0.05`) or outweighs it (`> 2x`), pull the sleeper into
+        // `queried` (without waking it) so its support tie-break and quiet
+        // propagation match full `step_tick` bit-for-bit. Never cascade from
+        // a sleeping `expand_only` body.
+        let mut expand_only: Vec<usize> = Vec::new();
+        for w in patches.iter() {
+            let (i, j) = w.pair;
+            let (a, b) = (&bodies[i], &bodies[j]);
+            if a.body.sensor || b.body.sensor || (!a.dynamic() && !b.dynamic()) {
+                continue;
+            }
+            if w.patch.contacts().is_empty() {
+                continue;
+            }
+            let a_active = woke[i] || !a.sleeping || a.v != V::ZERO || a.w != V::ZERO;
+            let b_active = woke[j] || !b.sleeping || b.v != V::ZERO || b.w != V::ZERO;
+            if queried[i] && a_active && !queried[j] && b.enabled && b.dynamic() && b.sleeping {
+                let heavier = a.dynamic() && a.mass_inv < 0.5 * b.mass_inv;
+                if heavier || w.patch.contacts().iter().any(|p| (-p.n).dot(b.up) > 0.05) {
+                    expand_only.push(j);
+                }
+            }
+            if queried[j] && b_active && !queried[i] && a.enabled && a.dynamic() && a.sleeping {
+                let heavier = b.dynamic() && b.mass_inv < 0.5 * a.mass_inv;
+                if heavier || w.patch.contacts().iter().any(|p| p.n.dot(a.up) > 0.05) {
+                    expand_only.push(i);
+                }
+            }
+        }
+
+        let mut next_frontier = Vec::new();
+        for i in 0..end {
+            if woke[i] && !queried[i] {
+                queried[i] = true;
+                next_frontier.push(i);
+            }
+        }
+        for idx in expand_only {
+            if !queried[idx] {
+                queried[idx] = true;
+                next_frontier.push(idx);
+            }
+        }
+
+        // Propagate newly added frontier bodies across joints and upward along
+        // `pose.support` so multi-box stacks expand in minimal BVH passes.
+        if !next_frontier.is_empty() {
+            loop {
+                let mut changed = false;
+                for link in &scene.links {
+                    let (i, j) = link.pair;
+                    if !bodies[i].enabled || !bodies[j].enabled {
+                        continue;
+                    }
+                    if queried[i] && !queried[j] && bodies[j].body.kind != BodyKind::Static {
+                        queried[j] = true;
+                        next_frontier.push(j);
+                        changed = true;
+                    } else if queried[j] && !queried[i] && bodies[i].body.kind != BodyKind::Static {
+                        queried[i] = true;
+                        next_frontier.push(i);
+                        changed = true;
+                    }
+                }
+                let new_ids: Vec<&str> = {
+                    let mut ids: Vec<&str> =
+                        next_frontier.iter().map(|&i| bodies[i].id).collect();
+                    ids.sort_unstable();
+                    ids
+                };
+                for i in 0..end {
+                    if queried[i] || !bodies[i].enabled || !bodies[i].dynamic() {
+                        continue;
+                    }
+                    if let Some(sup) = entries[i].pose.support.as_deref()
+                        && sup != GROUND_ID
+                        && new_ids.binary_search(&sup).is_ok()
+                    {
+                        queried[i] = true;
+                        next_frontier.push(i);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            next_frontier.sort_unstable();
+            next_frontier.dedup();
+        }
+
+        frontier = next_frontier;
+        iterations += 1;
+    }
+
+    if iterations > 1 {
+        patches.sort_unstable_by_key(|w| w.pair);
+    }
+    Ok(())
+}
+
 /// Fast once-per-tick Box3D Soft Step pipeline for 3D non-CCD worlds.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn step_tick(
     scene: &Scene,
     bodies: &mut [Rigid],
     seen: &mut Observations,
     memory: &mut Memory,
     cached_manifolds: &[CachedManifold],
+    prev_events: &[ContactEvent],
+    entries: &[&Entry],
+    joint_impulses_len: usize,
+    just_settled: &[usize],
+    can_partial: bool,
     frame_traj: &FrameTraj,
-) -> Result<Vec<CachedManifold>> {
+) -> Result<StepTickOutcome> {
     for r in bodies.iter_mut() {
         r.support = None;
         r.supported_up = false;
@@ -2330,8 +2851,33 @@ pub(super) fn step_tick(
     } else {
         MARGIN
     };
-    let candidates = scene.candidates(bodies, BroadMode::TickSwept(spec))?;
-    {
+
+    let mut partial_queried = if can_partial {
+        build_partial_queried(
+            scene,
+            bodies,
+            prev_events,
+            entries,
+            joint_impulses_len,
+            just_settled,
+            &mut memory.scratch.check_rows,
+        )
+    } else {
+        None
+    };
+
+    if let Some(queried) = partial_queried.as_mut() {
+        expand_partial_patches(
+            scene,
+            bodies,
+            cached_manifolds,
+            entries,
+            spec,
+            queried,
+            memory,
+        )?;
+    } else {
+        let candidates = scene.candidates(bodies, BroadMode::TickSwept(spec))?;
         let Memory {
             patches, scratch, ..
         } = memory;
@@ -2363,6 +2909,7 @@ pub(super) fn step_tick(
         bodies,
         &memory.scratch.has_resting_support,
         &mut memory.scratch.parent,
+        partial_queried.as_deref(),
     );
     propagate_wake(
         scene,
@@ -2371,6 +2918,18 @@ pub(super) fn step_tick(
         &memory.scratch.touches,
         &mut memory.scratch.check_rows,
     );
+    if let Some(ref mut queried) = partial_queried {
+        for (i, r) in bodies[..bodies.len() - 1].iter().enumerate() {
+            if r.enabled && r.dynamic() && !r.sleeping && !queried[i] {
+                debug_assert!(
+                    false,
+                    "unqueried quiescent body {} woke unexpectedly in partial step_tick",
+                    r.id
+                );
+                queried[i] = true;
+            }
+        }
+    }
     build_islands(scene, bodies, memory, usize::from(scene.config.substeps), true);
     classify_dormant_islands(
         scene,
@@ -2379,6 +2938,11 @@ pub(super) fn step_tick(
         cached_manifolds,
         Some(frame_traj),
     )?;
+
+    let all_dormant = memory.scratch.islands.iter().all(|isl| isl.dormant)
+        && bodies[..bodies.len() - 1]
+            .iter()
+            .all(|r| !r.enabled || !r.dynamic() || r.sleeping);
 
     let touch_count = memory.scratch.touches.len();
     memory.scratch.touch_results.clear();
@@ -2596,7 +3160,11 @@ pub(super) fn step_tick(
         out.push(m);
     }
     out.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
-    Ok(out)
+    Ok(StepTickOutcome {
+        manifolds: out,
+        queried: partial_queried,
+        all_dormant,
+    })
 }
 
 /// Per-substep Soft Step solve (used when `ccd: true`, `WaterField`, planar
@@ -2657,6 +3225,7 @@ pub(super) fn step_substep(
         bodies,
         &memory.scratch.has_resting_support,
         &mut memory.scratch.parent,
+        None,
     );
     propagate_wake(
         scene,

@@ -945,7 +945,6 @@ fn quality_phase1_sphere_pit_settles() {
 }
 
 #[test]
-#[ignore = "Phase 4 target: mesh internal-edge ghost-contact filtering"]
 fn quality_phase4_stitched_mesh_slide_has_no_ghost_snag() {
     let m = measure_stitched_mesh_slide(180);
     let last_tile_start = f64::from((MESH_TILE_COUNT - 1) as f32 * MESH_TILE_LEN);
@@ -1558,4 +1557,672 @@ fn large_single_island_graph_coloring_is_bit_exact_across_threads() {
         "sphere_pit(256): uninterrupted vs periodic JSON checkpoint diverged at tick {}",
         first_diff.unwrap_or(0) + 1
     );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Derived Two-Tree BVH & Awake-Only / Sleeping Fast-Path Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn awake_fast_path_wakes_sleeping_stack_cleanly_and_matches_restore() {
+    let terrain = Terrain::default();
+
+    // First find the exact settle tick for a 6-box tower.
+    let settle_tick = {
+        let mut probe = tall_tower(6);
+        let mut found = 0u32;
+        for tick in 1..=300u32 {
+            probe.step_at(&terrain, 0.0, tick).unwrap();
+            if (0..6).all(|i| probe.pose(&format!("box_{i:02}")).unwrap().sleeping) {
+                found = tick;
+                break;
+            }
+        }
+        assert!(found > 0, "6-box tower failed to sleep within 300 ticks");
+        found
+    };
+
+    // Exercise 30 pure sleeping ticks (hitting the zero-awake fast-path), then
+    // launch a dynamic sphere directly into the top box and run 90 more ticks.
+    let launch_tick = settle_tick + 30;
+    let total_ticks = launch_tick + 90;
+
+    let run = |threads: usize, checkpoint_ticks: &[u32]| -> (Vec<String>, bool) {
+        with_threads(threads, || {
+            let mut w = tall_tower(6);
+            let mut digests = Vec::with_capacity(total_ticks as usize);
+            let mut all_woke = false;
+
+            for tick in 1..=total_ticks {
+                if tick == launch_tick {
+                    // Strike near the base of the 6-box tower so the impact
+                    // propagates upward through the entire sleeping stack.
+                    put(
+                        &mut w,
+                        "striker",
+                        Body {
+                            shape: sphere(0.3),
+                            mass: 5.0,
+                            velocity: [12.0, 0.0, 0.0],
+                            friction: 0.4,
+                            restitution: 0.2,
+                            ..Default::default()
+                        },
+                        [-1.0, 0.55, 0.0],
+                    );
+                    w.validate().unwrap();
+                }
+
+                w.step_at(&terrain, 0.0, tick).unwrap_or_else(|e| {
+                    panic!("awake_fast_path (threads={threads}) tick {tick}: {e}")
+                });
+                assert_finite_poses(&w, &format!("awake_fast_path tick {tick}"));
+
+                if tick >= settle_tick && tick < launch_tick {
+                    for i in 0..6usize {
+                        assert!(
+                            w.pose(&format!("box_{i:02}")).unwrap().sleeping,
+                            "box_{i:02} woke prematurely during sleeping ticks at tick {tick}"
+                        );
+                    }
+                }
+                if tick >= launch_tick {
+                    if (0..6).all(|i| !w.pose(&format!("box_{i:02}")).unwrap().sleeping) {
+                        all_woke = true;
+                    }
+                    // Verify no box tunneled below the flat ground plane.
+                    for i in 0..6usize {
+                        let p = w.pose(&format!("box_{i:02}")).unwrap();
+                        assert!(
+                            p.translation[1] >= 0.15,
+                            "box_{i:02} tunneled into terrain at tick {tick}: {p:?}"
+                        );
+                    }
+                }
+
+                digests.push(crate::fingerprint(&w));
+                if checkpoint_ticks.contains(&tick) {
+                    let json = serde_json::to_string(&w).unwrap();
+                    let restored: Physics = serde_json::from_str(&json).unwrap();
+                    assert_eq!(restored, w, "PartialEq mismatch after restore at tick {tick}");
+                    assert_eq!(
+                        crate::fingerprint(&restored),
+                        *digests.last().unwrap(),
+                        "digest changed immediately after restore at tick {tick}"
+                    );
+                    w = restored;
+                }
+            }
+
+            (digests, all_woke)
+        })
+    };
+
+    let (reference, all_woke) = run(1, &[]);
+    assert!(
+        all_woke,
+        "launching striker into sleeping 6-box tower did not wake the stack"
+    );
+
+    for threads in [2usize, 4, 8] {
+        let (parallel, woke_p) = run(threads, &[]);
+        assert!(woke_p);
+        let first_diff = reference.iter().zip(&parallel).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "awake_fast_path: 1 vs {threads} threads diverged at tick {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+
+    // Save/restore right before sleeping, mid-sleep (during zero-awake fast-path),
+    // right before launch, on impact tick, and post-impact.
+    let ckpts = [
+        settle_tick.saturating_sub(2),
+        settle_tick,
+        settle_tick + 5,
+        settle_tick + 15,
+        launch_tick - 1,
+        launch_tick,
+        launch_tick + 1,
+        launch_tick + 5,
+        launch_tick + 30,
+    ];
+    let (checkpointed, woke_c) = run(1, &ckpts);
+    assert!(woke_c);
+    let first_diff = reference.iter().zip(&checkpointed).position(|(a, b)| a != b);
+    assert_eq!(
+        first_diff,
+        None,
+        "awake_fast_path: uninterrupted vs JSON checkpoint diverged at tick {}",
+        first_diff.unwrap_or(0) + 1
+    );
+}
+
+fn twenty_sleeping_stacks() -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for s in 0..20usize {
+        let x = (s % 5) as f32 * 2.5;
+        let z = (s / 5) as f32 * 2.5;
+        for level in 0..4usize {
+            let b = Body {
+                shape: cube(0.25, 0.25, 0.25),
+                friction: 0.6,
+                restitution: 0.0,
+                ..Default::default()
+            };
+            let y = 0.255 + level as f32 * 0.51;
+            put(&mut w, &format!("st{s:02}_b{level}"), b, [x, y, z]);
+        }
+    }
+    w.validate().unwrap();
+    w
+}
+
+#[test]
+fn partial_awake_world_with_many_sleeping_stacks_is_deterministic() {
+    let terrain = Terrain::default();
+    let mut base = twenty_sleeping_stacks();
+    let mut settle_tick = 0u32;
+    for tick in 1..=240u32 {
+        base.step_at(&terrain, 0.0, tick).unwrap();
+        settle_tick = tick;
+        if (0..20).all(|s| {
+            (0..4).all(|l| base.pose(&format!("st{s:02}_b{l}")).unwrap().sleeping)
+        }) {
+            break;
+        }
+    }
+    assert!(
+        (0..20).all(|s| (0..4).all(|l| base.pose(&format!("st{s:02}_b{l}")).unwrap().sleeping)),
+        "20 four-box stacks failed to sleep within 240 ticks"
+    );
+    // Run 5 extra sleeping ticks so all events reach Stay + 0 impulse.
+    for _ in 0..5 {
+        settle_tick += 1;
+        base.step_at(&terrain, 0.0, settle_tick).unwrap();
+    }
+
+    // Target stack #10 sits at (0.0, *, 5.0). Drop a heavy box onto it while
+    // the other 19 stacks (76 boxes) stay completely asleep.
+    let target_x = (10 % 5) as f32 * 2.5;
+    let target_z = (10 / 5) as f32 * 2.5;
+    let extra_ticks = 90u32;
+
+    let run = |threads: usize, checkpoint_stride: Option<u32>| -> Vec<String> {
+        with_threads(threads, || {
+            let mut w = base.clone();
+            put(
+                &mut w,
+                "drop_box",
+                Body {
+                    shape: cube(0.25, 0.25, 0.25),
+                    mass: 4.0,
+                    friction: 0.6,
+                    restitution: 0.1,
+                    ..Default::default()
+                },
+                [target_x + 0.08, 3.5, target_z],
+            );
+            w.validate().unwrap();
+
+            let mut digests = Vec::with_capacity(extra_ticks as usize);
+            let mut target_woke = false;
+            for step in 1..=extra_ticks {
+                let tick = settle_tick + step;
+                w.step_at(&terrain, 0.0, tick).unwrap_or_else(|e| {
+                    panic!("partial_awake (threads={threads}) step {step}: {e}")
+                });
+                assert_finite_poses(&w, &format!("partial_awake step {step}"));
+
+                // Every untouched stack must stay 100% asleep on every tick.
+                for s in 0..20usize {
+                    if s == 10 {
+                        if (0..4).any(|l| !w.pose(&format!("st10_b{l}")).unwrap().sleeping) {
+                            target_woke = true;
+                        }
+                        continue;
+                    }
+                    for l in 0..4usize {
+                        let id = format!("st{s:02}_b{l}");
+                        let p = w.pose(&id).unwrap();
+                        assert!(
+                            p.sleeping,
+                            "untouched stack box {id} woke at step {step}: {p:?}"
+                        );
+                    }
+                }
+
+                digests.push(crate::fingerprint(&w));
+                if checkpoint_stride.is_some_and(|stride| step % stride == 0) {
+                    let json = serde_json::to_string(&w).unwrap();
+                    let restored: Physics = serde_json::from_str(&json).unwrap();
+                    assert_eq!(restored, w);
+                    assert_eq!(crate::fingerprint(&restored), *digests.last().unwrap());
+                    w = restored;
+                }
+            }
+            assert!(
+                target_woke,
+                "stack #10 never woke when drop_box fell onto it"
+            );
+            digests
+        })
+    };
+
+    let reference = run(1, None);
+    for threads in [2usize, 4, 8] {
+        let parallel = run(threads, None);
+        let first_diff = reference.iter().zip(&parallel).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "partial_awake: 1 vs {threads} threads diverged at step {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+
+    for stride in [1u32, 10, 25] {
+        let ckpt = run(1, Some(stride));
+        let first_diff = reference.iter().zip(&ckpt).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "partial_awake: uninterrupted vs checkpoint(every={stride}) diverged at step {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+}
+
+#[test]
+fn sleeping_body_wakes_when_static_floor_disabled_or_removed() {
+    let terrain = void();
+    let build_settled = || -> (Physics, u32) {
+        let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+        put(
+            &mut w,
+            "floor",
+            solid(cube(4.0, 0.25, 4.0)),
+            [0.0, -0.25, 0.0],
+        );
+        put(
+            &mut w,
+            "box",
+            Body {
+                shape: cube(0.25, 0.25, 0.25),
+                terrain: false,
+                ..Default::default()
+            },
+            [0.0, 0.252, 0.0],
+        );
+        w.validate().unwrap();
+        let mut t = 0u32;
+        for tick in 1..=200u32 {
+            w.step_at(&terrain, 0.0, tick).unwrap();
+            t = tick;
+            if w.pose("box").unwrap().sleeping {
+                break;
+            }
+        }
+        assert!(w.pose("box").unwrap().sleeping, "box did not sleep on static floor");
+        // Step 15 more ticks to enter the zero-awake fast-path.
+        for _ in 0..15 {
+            t += 1;
+            w.step_at(&terrain, 0.0, t).unwrap();
+            assert!(w.pose("box").unwrap().sleeping);
+        }
+        (w, t)
+    };
+
+    // 1. Disabling the static floor must wake the sleeping box on the very next tick
+    //    and match a JSON restore performed right after `Enabled(false)`.
+    {
+        let (mut live, mut t) = build_settled();
+        live.apply("floor", BodyAction::Enabled(false)).unwrap();
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: Physics = serde_json::from_str(&json).unwrap();
+        for _ in 0..20 {
+            t += 1;
+            live.step_at(&terrain, 0.0, t).unwrap();
+            restored.step_at(&terrain, 0.0, t).unwrap();
+            assert_eq!(crate::fingerprint(&live), crate::fingerprint(&restored));
+        }
+        let p = live.pose("box").unwrap();
+        assert!(!p.sleeping, "box stayed asleep after static floor disabled");
+        assert!(
+            p.translation[1] < 0.0,
+            "box did not fall after static floor disabled: {p:?}"
+        );
+    }
+
+    // 2. Removing the static floor via `remove` must wake the sleeping box immediately.
+    {
+        let (mut live, mut t) = build_settled();
+        live.remove("floor").unwrap();
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: Physics = serde_json::from_str(&json).unwrap();
+        for _ in 0..20 {
+            t += 1;
+            live.step_at(&terrain, 0.0, t).unwrap();
+            restored.step_at(&terrain, 0.0, t).unwrap();
+            assert_eq!(crate::fingerprint(&live), crate::fingerprint(&restored));
+        }
+        let p = live.pose("box").unwrap();
+        assert!(!p.sleeping, "box stayed asleep after static floor removed");
+        assert!(
+            p.translation[1] < 0.0,
+            "box did not fall after static floor removed: {p:?}"
+        );
+    }
+
+    // 3. Teleporting the static floor away must wake the sleeping box immediately.
+    {
+        let (mut live, mut t) = build_settled();
+        live.apply(
+            "floor",
+            BodyAction::Teleport {
+                translation: [0.0, -20.0, 0.0],
+                rotation: IDENTITY,
+            },
+        )
+        .unwrap();
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: Physics = serde_json::from_str(&json).unwrap();
+        for _ in 0..20 {
+            t += 1;
+            live.step_at(&terrain, 0.0, t).unwrap();
+            restored.step_at(&terrain, 0.0, t).unwrap();
+            assert_eq!(crate::fingerprint(&live), crate::fingerprint(&restored));
+        }
+        let p = live.pose("box").unwrap();
+        assert!(!p.sleeping, "box stayed asleep after static floor teleported");
+        assert!(
+            p.translation[1] < 0.0,
+            "box did not fall after static floor teleported: {p:?}"
+        );
+    }
+
+    // 4. Applying Force to a sleeping box on the zero-awake fast-path wakes it immediately.
+    {
+        let (mut live, mut t) = build_settled();
+        live.apply("box", BodyAction::Force([100.0, 0.0, 0.0])).unwrap();
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: Physics = serde_json::from_str(&json).unwrap();
+        t += 1;
+        live.step_at(&terrain, 0.0, t).unwrap();
+        restored.step_at(&terrain, 0.0, t).unwrap();
+        assert_eq!(crate::fingerprint(&live), crate::fingerprint(&restored));
+        let p = live.pose("box").unwrap();
+        assert!(!p.sleeping && p.velocity[0] > 0.5, "Force did not wake sleeper: {p:?}");
+    }
+
+    // 5. Retuning a sleeping jointed motor wakes the mechanism immediately and matches restore.
+    {
+        let mut w = Physics::new(PhysicsConfig {
+            gravity: [0.0, 0.0, 0.0],
+            joints: vec![Joint {
+                id: Some("hinge".into()),
+                a: "arm".into(),
+                b: "post".into(),
+                anchor_a: [-0.5, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.0],
+                kind: JointKind::Hinge {
+                    axis_a: [0.0, 0.0, 1.0],
+                    axis_b: [0.0, 0.0, 1.0],
+                    motor_speed: 0.0,
+                    max_torque: 0.0,
+                    limits: None,
+                    spring: None,
+                },
+                contacts: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        put(&mut w, "post", solid(sphere(0.1)), [0.0, 2.0, 0.0]);
+        put(
+            &mut w,
+            "arm",
+            Body {
+                shape: cube(0.5, 0.1, 0.1),
+                terrain: false,
+                ..Default::default()
+            },
+            [0.5, 2.0, 0.0],
+        );
+        w.validate().unwrap();
+        let mut t = 0u32;
+        for tick in 1..=100u32 {
+            w.step_at(&terrain, 0.0, tick).unwrap();
+            t = tick;
+            if w.pose("arm").unwrap().sleeping {
+                break;
+            }
+        }
+        assert!(w.pose("arm").unwrap().sleeping, "jointed arm failed to sleep");
+        for _ in 0..15 {
+            t += 1;
+            w.step_at(&terrain, 0.0, t).unwrap();
+            assert!(w.pose("arm").unwrap().sleeping);
+        }
+        w.retune(
+            0,
+            JointKind::Hinge {
+                axis_a: [0.0, 0.0, 1.0],
+                axis_b: [0.0, 0.0, 1.0],
+                motor_speed: 4.0,
+                max_torque: 50.0,
+                limits: None,
+                spring: None,
+            },
+        )
+        .unwrap();
+        let json = serde_json::to_string(&w).unwrap();
+        let mut restored: Physics = serde_json::from_str(&json).unwrap();
+        for _ in 0..10 {
+            t += 1;
+            w.step_at(&terrain, 0.0, t).unwrap();
+            restored.step_at(&terrain, 0.0, t).unwrap();
+            assert_eq!(crate::fingerprint(&w), crate::fingerprint(&restored));
+        }
+        let p = w.pose("arm").unwrap();
+        assert!(
+            !p.sleeping && p.angular_velocity[2].abs() > 1.0,
+            "retuning sleeping hinge motor did not wake arm: {p:?}"
+        );
+    }
+}
+
+#[test]
+fn sleeping_large_box_world_fast_path_timing_and_determinism() {
+    let terrain = Terrain::default();
+    let count = if cfg!(debug_assertions) { 256usize } else { 8192usize };
+    let side = (count as f32 / 4.0).sqrt().ceil() as usize;
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for i in 0..count {
+        let column = i / 4;
+        let level = (i % 4) as f32;
+        let x = (column % side) as f32 * 1.1;
+        let z = (column / side) as f32 * 1.1;
+        put(
+            &mut w,
+            &format!("b{i:05}"),
+            Body {
+                shape: cube(0.25, 0.25, 0.25),
+                ..Default::default()
+            },
+            [x, 0.26 + level * 0.52, z],
+        );
+    }
+    w.validate().unwrap();
+
+    // Settle all stacks until 100% asleep.
+    let mut tick = 0u32;
+    for t in 1..=180u32 {
+        w.step_at(&terrain, 0.0, t).unwrap();
+        tick = t;
+        if w.body_counts().2 == count {
+            break;
+        }
+    }
+    assert_eq!(
+        w.body_counts().2,
+        count,
+        "{count} boxes did not all settle to sleep within 180 ticks"
+    );
+    // Step 3 warm-up ticks so all events reach Stay + 0 impulse and verify fixed-point.
+    for _ in 0..3 {
+        tick += 1;
+        w.step_at(&terrain, 0.0, tick).unwrap();
+    }
+
+    // Time 60 sleeping ticks (zero-awake fast-path) and verify checkpoint parity.
+    let json = serde_json::to_string(&w).unwrap();
+    let mut restored: Physics = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, w);
+
+    let start = std::time::Instant::now();
+    for _ in 0..60 {
+        tick += 1;
+        w.step_at(&terrain, 0.0, tick).unwrap();
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let per_tick_ms = elapsed_ms / 60.0;
+
+    // Step restored world 60 ticks too (tick 1 runs full verification, ticks 2..60 fast-path).
+    let mut rtick = tick - 60;
+    for _ in 0..60 {
+        rtick += 1;
+        restored.step_at(&terrain, 0.0, rtick).unwrap();
+    }
+    assert_eq!(
+        crate::fingerprint(&w),
+        crate::fingerprint(&restored),
+        "sleeping {count}-box fast-path diverged from JSON-restored world"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        per_tick_ms < 0.5,
+        "8,192 sleeping boxes exceeded 0.5 ms/tick target: {per_tick_ms:.4} ms/tick"
+    );
+    let _ = per_tick_ms;
+}
+
+#[test]
+fn partial_awake_sprung_joint_mechanisms_match_checkpoint_bit_for_bit() {
+    // 25 independent 3-body machines: 25 motorized sliders (always awake) +
+    // 25 sprung doors hinged to static bases in midair (zero contacts, fall
+    // asleep while sliders remain active, exercising partial awake-only mode
+    // on contact-free jointed sleepers!).
+    let terrain = Terrain::default();
+    let build = || -> Physics {
+        let count = 25usize;
+        let mut joints = Vec::with_capacity(count * 2);
+        for u in 0..count {
+            let id = |p: &str| format!("m{u:02}_{p}");
+            joints.push(Joint {
+                id: None,
+                a: id("slide"),
+                b: id("base"),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0, 0.3, 0.0],
+                kind: JointKind::Slider {
+                    axis_b: [1.0, 0.0, 0.0],
+                    rotation: IDENTITY,
+                    limits: Some([-0.4, 0.4]),
+                    motor_speed: if u % 2 == 0 { 0.8 } else { -0.8 },
+                    max_force: 30.0,
+                    spring: None,
+                },
+                contacts: false,
+            });
+            joints.push(Joint {
+                id: None,
+                a: id("door"),
+                b: id("base"),
+                anchor_a: [-0.2, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.3],
+                kind: JointKind::Hinge {
+                    axis_a: [0.0, 1.0, 0.0],
+                    axis_b: [0.0, 1.0, 0.0],
+                    motor_speed: 0.0,
+                    max_torque: 0.0,
+                    limits: Some([-1.0, 1.0]),
+                    spring: Some(Spring {
+                        stiffness: 4.0,
+                        damping: 0.4,
+                        rest: 0.5,
+                        max_force: 0.0,
+                    }),
+                },
+                contacts: false,
+            });
+        }
+        let mut w = Physics::new(PhysicsConfig {
+            joints,
+            ..Default::default()
+        })
+        .unwrap();
+        for u in 0..count {
+            let x = (u % 5) as f32 * 1.6;
+            let z = (u / 5) as f32 * 1.6;
+            let y = 1.6;
+            let id = |p: &str| format!("m{u:02}_{p}");
+            put(&mut w, &id("base"), solid(cube(0.1, 0.1, 0.1)), [x, y, z]);
+            put(&mut w, &id("slide"), Body { shape: sphere(0.1), ..Default::default() }, [x, y + 0.3, z]);
+            put(
+                &mut w,
+                &id("door"),
+                Body {
+                    shape: cube(0.2, 0.25, 0.02),
+                    angular_velocity: [0.0, 3.0, 0.0],
+                    ..Default::default()
+                },
+                [x + 0.2, y, z + 0.3],
+            );
+        }
+        w.validate().unwrap();
+        w
+    };
+
+    let ticks = 180u32;
+    let run = |threads: usize, checkpoint_every: Option<u32>| -> (Vec<String>, usize) {
+        with_threads(threads, || {
+            let mut w = build();
+            let mut digests = Vec::with_capacity(ticks as usize);
+            let mut max_asleep = 0usize;
+            for tick in 1..=ticks {
+                w.step_at(&terrain, 0.0, tick).unwrap();
+                max_asleep = max_asleep.max(w.body_counts().2);
+                digests.push(crate::fingerprint(&w));
+                if checkpoint_every.is_some_and(|s| tick % s == 0) {
+                    let json = serde_json::to_string(&w).unwrap();
+                    let restored: Physics = serde_json::from_str(&json).unwrap();
+                    assert_eq!(restored, w);
+                    w = restored;
+                }
+            }
+            (digests, max_asleep)
+        })
+    };
+
+    let (reference, asleep) = run(1, None);
+    assert!(
+        asleep >= 20,
+        "expected >= 20 sprung doors to fall asleep while sliders run, got {asleep}"
+    );
+    let (parallel, _) = run(4, None);
+    assert_eq!(reference, parallel, "1T vs 4T diverged on sprung mechanisms");
+
+    for stride in [1u32, 7, 20] {
+        let (ckpt, _) = run(1, Some(stride));
+        let first_diff = reference.iter().zip(&ckpt).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "sprung mechanisms: live vs checkpoint(every={stride}) diverged at tick {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
 }

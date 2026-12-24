@@ -969,6 +969,14 @@ struct Snapshot {
     /// Omitted when unconstrained (`UNLIMITED_COUNT`) to preserve v1 checkpoint byte parity.
     #[serde(default, rename = "bodyLimit", skip_serializing_if = "Option::is_none")]
     body_limit: Option<usize>,
+    /// Derived non-serialized two-tree BVH broadphase cache. Ignored by serde
+    /// and `PartialEq`, and reset to empty on `Clone`.
+    #[serde(skip)]
+    broad: broad_tree::DerivedBroadPhase,
+    /// Derived non-serialized sleeping & broadphase synchronization metadata.
+    /// Ignored by serde and `PartialEq`, and reset to empty on `Clone`.
+    #[serde(skip)]
+    step_cache: solver::StepCache,
 }
 
 impl Snapshot {
@@ -1139,6 +1147,8 @@ impl Physics {
         pose.enabled = old.enabled;
         pose.velocity = if stop { [0.; 3] } else { old.velocity };
         pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
+        self.0.broad.invalidate();
+        self.0.step_cache.invalidate_all();
         Ok(())
     }
     pub fn events(&self) -> &[ContactEvent] {
@@ -1216,6 +1226,8 @@ impl Physics {
                 frame_motion: None,
             },
         );
+        self.0.broad.invalidate();
+        self.0.step_cache.invalidate_all();
         Ok(())
     }
     fn check_links(&self) -> Result<()> {
@@ -1274,15 +1286,34 @@ impl Physics {
         } else {
             None
         };
+        let is_enabled_action = matches!(action, BodyAction::Enabled(_));
+        let is_teleport_or_rot = matches!(
+            action,
+            BodyAction::Teleport { .. } | BodyAction::Rotation(_)
+        );
         let entry = self
             .0
             .bodies
             .get_mut(id)
             .ok_or_else(|| format!("Unknown body {id}"))?;
+        let is_static = entry.body.kind == BodyKind::Static;
         let was_frame = entry.pose.frame.clone();
         motion::apply(entry, action, self.0.config.plane)?;
         if entry.pose.frame != was_frame {
             entry.frame_motion = seed_motion;
+        }
+        if is_enabled_action {
+            self.0.broad.invalidate();
+            self.0.step_cache.invalidate_all();
+        } else if is_teleport_or_rot {
+            if is_static {
+                self.0.broad.mark_static_dirty();
+                self.0.step_cache.on_static_mutated();
+            } else {
+                self.0.step_cache.on_mobile_teleported();
+            }
+        } else {
+            self.0.step_cache.clear_sleep();
         }
         Ok(())
     }
@@ -1318,6 +1349,13 @@ impl Physics {
         tick: u32,
         water: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<()> {
+        if tick > 0
+            && water_y.is_finite()
+            && !self.is_empty()
+            && solver::try_fast_sleep_step(&mut self.0, terrain, tick, water)?
+        {
+            return Ok(());
+        }
         self.check_links()?;
         if tick == 0 {
             return Err("Physics step must end at a positive tick".into());
@@ -1444,6 +1482,7 @@ impl Physics {
             entry.quiet = 0;
             entry.pose.sleeping = false;
         }
+        self.0.step_cache.clear_sleep();
         Ok(())
     }
     pub(crate) fn step_locked(
@@ -1491,6 +1530,8 @@ impl Physics {
         for (key, entry) in keep {
             scratch.0.bodies.insert(key, entry);
         }
+        scratch.0.broad.invalidate();
+        scratch.0.step_cache.invalidate_all();
         *self = scratch;
         Ok(())
     }
