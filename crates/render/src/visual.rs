@@ -4397,7 +4397,7 @@ impl Visuals {
         audit: bool,
         limit: usize,
     ) {
-        self.update(q, catalog, state, sight, alpha, reset, audit, limit, None);
+        self.update(q, catalog, state, None, sight, alpha, reset, audit, limit, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4406,6 +4406,7 @@ impl Visuals {
         q: &Queue,
         catalog: &Catalog,
         state: &world::State,
+        terrain: Option<&world::Terrain>,
         sight: Sight<'_>,
         alpha: f32,
         reset: bool,
@@ -4435,12 +4436,15 @@ impl Visuals {
         }
         if frame.pres_sim.active_draws() > 0 {
             let dt = if frame.sim_reset { 0.0 } else { frame.sim_dt };
+            let roots = &frame.roots;
+            let owners = |i: usize| roots.get(i).map_or([None; 2], |r| [Some(&*r.id), r.controller.as_deref()]);
             frame.pres_sim.prepare_and_upload(
                 q,
                 &self.deltas,
                 frame.wind,
                 dt,
                 frame.sim_offline,
+                &crate::gpu_sim::Surroundings { state, alpha, terrain, owners: &owners },
             );
         }
     }

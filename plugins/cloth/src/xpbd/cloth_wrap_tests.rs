@@ -206,7 +206,7 @@ impl Stage {
     fn frame(&mut self, d: &Device, q: &Queue, key: SimPieceKey, root: Mat4, offline: bool) -> [Vec<(Vec3, Vec3)>; 2] {
         self.sim.begin_frame();
         let desc = self.sim.submit_piece(key, root, false, false, true).unwrap();
-        self.sim.prepare_and_upload(q, &self.deltas, 0., 1. / 60., offline);
+        self.sim.prepare_and_upload(q, &self.deltas, 0., 1. / 60., offline, &super::surroundings::nothing());
         let mut enc = d.create_command_encoder(&Default::default());
         self.sim.encode(&mut enc);
         q.submit([enc.finish()]);
@@ -364,7 +364,7 @@ fn one_pass_solves_like_a_submit_for_every_step() {
         for key in keys {
             sim.submit_piece(key, Mat4::IDENTITY, false, false, true).unwrap();
         }
-        sim.prepare_and_upload(&q, &deltas, 0., 1. / 60., false);
+        sim.prepare_and_upload(&q, &deltas, 0., 1. / 60., false, &super::surroundings::nothing());
         let mut enc = d.create_command_encoder(&Default::default());
         sim.encode(&mut enc);
         q.submit([enc.finish()]);

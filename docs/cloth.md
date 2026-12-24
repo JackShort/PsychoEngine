@@ -217,10 +217,20 @@ All live cloth and hair of a scene share 256 MiB, or what one buffer of the grap
 | `drag`, `lift` | 0.45, 0.12 | Air forces across and along the face, 0–8 and 0–4. They act on what moves against the wind, so a cape also trails behind a runner in still air. The default is close to real air: a hanging sheet leans 42° in a wind of 2 m/s and 63° in 4 m/s. |
 | `damping` | 1.8 | Loss of speed per second, 0–20. |
 | `stretchCompliance`, `shearCompliance`, `bendCompliance` | 0.00001, 0.00008, 0.0025 | Zero is rigid. |
-| `friction`, `thickness` | 0.35, 0.004 | Against colliders, 0–1 and 0–0.25 metres. |
+| `friction`, `thickness` | 0.35, 0.004 | Against colliders and the world, 0–1 and 0–0.25 metres. |
 | `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. |
 | `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
 | `colliders` | none | Up to 64 `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
+
+Cloth also meets the world without any setting: it rests on boxes, slides down slopes and is pushed by what moves. It meets **the bodies of the physics world and the ground, not what is drawn**. A chair that is only a model lets a cape through. Give it a [body](physics.md), static and with a simple shape. Then:
+
+- Spheres, capsules, boxes, cylinders, cones and convex solids count as they are, and a compound by its parts. A body of triangles counts as ground: cloth lies on top of it and passes through its walls and undersides. Make a wall that cloth should hang against from boxes.
+- Each cloth meets the 16 bodies or parts nearest to its pins, and only what it can reach from there. Sensors, bodies in a flat game (`plane`) and a body that surrounds the pins don't count.
+- The body of the cloth's own actor doesn't count either, because a cape hangs inside the capsule of its wearer. Use `colliders` for the wearer's shape.
+- Only the points of the coarse mesh touch. Something thinner than its triangles, like a spike, pokes through. More `coarseTriangles` help.
+- The ground below a cloth is a grid of 24 by 24 heights, so a step or a kerb gets a slope about an eighth of the cloth's length wide.
+
+Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the processor and 0.06 ms on an RTX 4090 Laptop GPU. A scene without cloth looks nothing up. Hair meets only its own `colliders`.
 
 `{"liveCloth":{"wind":[0,0,-6],"colliders":[{"a":[0,1.4,0],"b":[0,0.9,0],"radius":0.18}]}}` is a cape in a head wind that rests on a torso.
 

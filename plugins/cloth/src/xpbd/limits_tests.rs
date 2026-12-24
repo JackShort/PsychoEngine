@@ -10,7 +10,7 @@ fn key(root_index: usize) -> SimPieceKey {
     SimPieceKey { root_index, part_index: 0, piece_index: 0, high_lod: false }
 }
 /// A hanging panel of `n` by `n` quads at the end of the stream.
-fn panel(stream: &mut Stream, n: u32) -> Piece {
+pub(super) fn panel(stream: &mut Stream, n: u32) -> Piece {
     let (first, base) = (stream.indices.len(), stream.vertices.len() as u32);
     for y in 0..=n {
         for x in 0..=n {
@@ -117,59 +117,94 @@ fn crews_keep_their_buffers_and_workgroups_within_the_card() {
     assert_eq!(crew_sizes(&[[1, 1, 1], [1, 300, 1], [1, 1, 1]], 100, 9), [1, 1, 1]);
 }
 
+/// A level of capes that hang at `places`, through the renderer.
+struct Level {
+    visuals: ::render::visual::Visuals,
+    catalog: Catalog,
+    state: world::State,
+}
+impl Level {
+    fn new(d: &Device, q: &Queue, quads: u32, settings: Value, places: &[Vec3]) -> Self {
+        crate::register_render();
+        let mut stream = Stream::default();
+        let cape = panel(&mut stream, quads);
+        let mut manifest = art::scene::Manifest::default();
+        manifest.pages.push(art::scene::Page {
+            visual_vertices: stream.vertices.len() as u32,
+            visual_indices: stream.indices.len() as u32,
+            ..Default::default()
+        });
+        manifest.visuals.models.push(Model { source: "cape".into(), pieces: vec![cape], ..Default::default() });
+        manifest.visuals.slots = vec![0; places.len()];
+        let mut project = world::fixtures::example();
+        project.game.play = Some(world::Play::default());
+        project.kits.clear();
+        project.game.requirements.clear();
+        project.assets.insert("cape".into(), asset(json!({"liveCloth": settings})));
+        let mut entities = vec![json!({"id": "camera", "name": "Camera", "components": {"Transform": {"translation": [0, 0, 6]}, "Camera": {"target": [0, 0, 0], "fov": 60}}})];
+        entities.extend(places.iter().enumerate().map(|(i, at)| json!({"id": format!("cape-{i}"), "name": "Cape",
+            "components": {"Transform": {"translation": at.to_array()}, "Visual": {"kind": "model", "asset": "cape"}}})));
+        project.scene = serde_json::from_value(json!({"schema": 1, "scene": project.game.scene, "entities": entities})).unwrap();
+        let tier = ::render::tier::Tier::Standard.resolve(&project, 8192);
+        let visuals = ::render::visual::Visuals::new(d, q, &project, &manifest, stream, 0, &tier, None).unwrap().expect("a level with visuals");
+        let state = world::State::start(&project, &world::Navigation::cook(&project), 1, 0).unwrap();
+        Self { visuals, catalog: manifest.visuals, state }
+    }
+    fn run(&mut self, d: &Device, q: &Queue, ticks: u32, wind: f32) {
+        let view = super::tests::test_sight(Vec3::ZERO);
+        let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
+        for tick in 0..ticks {
+            self.state.tick = tick;
+            self.visuals.set_wind(wind, tick as f32 / 60.);
+            self.visuals.set_presentation_sim(if tick == 0 { 0. } else { 1. / 60. }, false, tick == 0);
+            self.visuals.update_scene(q, &self.catalog, &self.state, sight, 1., tick == 0, false, 64);
+            let mut enc = d.create_command_encoder(&Default::default());
+            self.visuals.encode_presentation_sim(&mut enc);
+            q.submit([enc.finish()]);
+        }
+    }
+    /// How far a cape has moved from its rest at most.
+    fn moved(&self, d: &Device, q: &Queue, cape: usize) -> f32 {
+        let (at, bytes) = self.visuals.presentation_sim_bank_range(key(cape)).expect("a cape that moves");
+        let all: Vec<f32> = super::tests::read_buf(d, q, &self.visuals.deltas, self.visuals.deltas.size() as usize / 4);
+        all[at as usize / 4..][..bytes as usize / 4].chunks_exact(8).map(|v| Vec3::from_slice(v).length()).fold(0., f32::max)
+    }
+}
+
 /// More capes than the card can hold. The level used to end its setup with an error here.
 #[test]
 fn a_level_with_too_much_cloth_opens_and_runs() {
-    crate::register_render();
     let limit = MIB as u64;
     let limits = w::Limits { max_storage_buffer_binding_size: limit, ..Default::default() };
     let Some((d, q)) = gpu_within(limits) else { return };
-    let mut stream = Stream::default();
-    let cape = panel(&mut stream, 32);
-    let mut manifest = art::scene::Manifest::default();
-    manifest.pages.push(art::scene::Page {
-        visual_vertices: stream.vertices.len() as u32,
-        visual_indices: stream.indices.len() as u32,
-        ..Default::default()
-    });
-    manifest.visuals.models.push(Model { source: "cape".into(), pieces: vec![cape], ..Default::default() });
     const CAPES: usize = 20;
-    manifest.visuals.slots = vec![0; CAPES];
-    let mut project = world::fixtures::example();
-    project.game.play = Some(world::Play::default());
-    project.kits.clear();
-    project.game.requirements.clear();
-    project.assets.insert("cape".into(), asset(json!({"liveCloth": {"wind": [0, 0, -6]}})));
-    let mut entities = vec![json!({"id": "camera", "name": "Camera", "components": {"Transform": {"translation": [0, 0, 6]}, "Camera": {"target": [0, 0, 0], "fov": 60}}})];
-    entities.extend((0..CAPES).map(|i| json!({"id": format!("cape-{i}"), "name": "Cape",
-        "components": {"Transform": {"translation": [(i % 5) as f32 * 0.3 - 0.6, 0.5, (i / 5) as f32 * -0.5]}, "Visual": {"kind": "model", "asset": "cape"}}})));
-    project.scene = serde_json::from_value(json!({"schema": 1, "scene": project.game.scene, "entities": entities})).unwrap();
-
-    let tier = ::render::tier::Tier::Standard.resolve(&project, 8192);
-    let mut visuals = ::render::visual::Visuals::new(&d, &q, &project, &manifest, stream, 0, &tier, None).unwrap().expect("a level with visuals");
-    assert!(visuals.deltas.size() <= limit);
-    let nav = world::Navigation::cook(&project);
-    let mut state = world::State::start(&project, &nav, 1, 0).unwrap();
-    let view = super::tests::test_sight(Vec3::ZERO);
-    let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
-    for tick in 0..12 {
-        state.tick = tick;
-        visuals.set_wind(2., tick as f32 / 60.);
-        visuals.set_presentation_sim(if tick == 0 { 0. } else { 1. / 60. }, false, tick == 0);
-        visuals.update_scene(&q, &manifest.visuals, &state, sight, 1., tick == 0, false, 64);
-        let mut enc = d.create_command_encoder(&Default::default());
-        visuals.encode_presentation_sim(&mut enc);
-        q.submit([enc.finish()]);
-    }
-    let report = visuals.presentation_sim_report();
+    let places: Vec<Vec3> = (0..CAPES).map(|i| vec3((i % 5) as f32 * 0.3 - 0.6, 0.5, (i / 5) as f32 * -0.5)).collect();
+    let mut level = Level::new(&d, &q, 32, json!({"wind": [0, 0, -6]}), &places);
+    assert!(level.visuals.deltas.size() <= limit);
+    level.run(&d, &q, 12, 2.);
+    let report = level.visuals.presentation_sim_report();
     let still = &report["stiff"][0];
     assert_eq!((&still["model"], &still["what"], &still["why"]), (&json!("cape"), &json!("cloth"), &json!("memory")));
     let (still, moving) = (still["pieces"].as_u64().unwrap(), report["activeCloth"].as_u64().unwrap());
     assert!(still > 0 && moving > 4, "{report}");
     assert_eq!(still + moving, CAPES as u64);
     // The last one that found room hangs in the wind.
-    let (at, bytes) = visuals.presentation_sim_bank_range(key(moving as usize - 1)).expect("the first capes keep their room");
-    let all: Vec<f32> = super::tests::read_buf(&d, &q, &visuals.deltas, visuals.deltas.size() as usize / 4);
-    let far = all[at as usize / 4..][..bytes as usize / 4].chunks_exact(8).map(|v| Vec3::from_slice(v).length()).fold(0., f32::max);
+    let far = level.moved(&d, &q, moving as usize - 1);
     assert!(far > 0.005 && far < 1., "{far}");
+}
+
+/// The same ball in the same place: once it is the body of the cape's own actor.
+#[test]
+fn a_cape_in_a_level_meets_every_body_but_its_own() {
+    let Some((d, q)) = gpu_within(w::Limits::default()) else { return };
+    let places = [vec3(-0.8, 0.5, 0.), vec3(0.8, 0.5, 0.)];
+    let mut level = Level::new(&d, &q, 12, json!({}), &places);
+    let ball = world::Body { kind: world::BodyKind::Kinematic, shape: world::Shape::Sphere { radius: 0.2 }, ..Default::default() };
+    for (id, place) in ["cape-0", "ball"].iter().zip(places) {
+        let at = place + vec3(0., -0.5, 0.15);
+        level.state.play.as_mut().unwrap().physics.insert(id, &ball, at.to_array(), [0., 0., 0., 1.]).unwrap();
+    }
+    level.run(&d, &q, 30, 0.);
+    let [own, other] = [0, 1].map(|i| level.moved(&d, &q, i));
+    assert!(own < 0.03 && other > 0.05, "{own} {other}");
 }

@@ -108,6 +108,17 @@ pub trait SimPrograms: w::WasmNotSendSync + 'static {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// The level around the cloths, at the moment that is drawn.
+pub struct Surroundings<'a> {
+    pub state: &'a world::State,
+    /// How far the picture is from the tick before to this one.
+    pub alpha: f32,
+    /// Without it, only bodies are around.
+    pub terrain: Option<&'a world::Terrain>,
+    /// The entity of a drawn root and the one that moves it.
+    pub owners: &'a dyn Fn(usize) -> [Option<&'a str>; 2],
+}
+
 /// Live presentation-only cloth & hair-strand groom simulation instance owned by `pe-cloth`.
 pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn is_empty(&self) -> bool;
@@ -167,6 +178,7 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
         weather_wind: f32,
         dt: f32,
         offline: bool,
+        around: &Surroundings<'_>,
     );
     fn has_pending_gpu(&self) -> bool;
     fn encode(&self, encoder: &mut CommandEncoder);
@@ -414,9 +426,10 @@ impl PresentationSim {
         weather_wind: f32,
         dt: f32,
         offline: bool,
+        around: &Surroundings<'_>,
     ) {
         if let Some(s) = &mut self.inner {
-            s.prepare_and_upload(q, deltas, weather_wind, dt, offline);
+            s.prepare_and_upload(q, deltas, weather_wind, dt, offline, around);
         }
     }
 

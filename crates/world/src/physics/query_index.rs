@@ -245,6 +245,21 @@ impl QueryIndex<'_> {
     pub fn most_hits(&self) -> usize {
         self.physics.most_hits()
     }
+    /// The enabled bodies whose bounds touch the box from `min` to `max`, in no fixed order.
+    pub fn within(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+        filter: &QueryFilter,
+        mut visit: impl FnMut(&str, &Body, &Pose),
+    ) {
+        let region = Bounds { min: vec(min), max: vec(max) };
+        self.visit(region, &mut |id, e| {
+            if filter.admits(id, &e.body) {
+                visit(id, &e.body, &e.pose);
+            }
+        })
+    }
     pub fn vertical_faces(
         &self,
         x: f32,
@@ -275,11 +290,7 @@ impl QueryIndex<'_> {
         }
         .grow(CAST_EPS);
         self.visit(bounds, &mut |id, e| {
-            if e.body.layer & filter.mask == 0
-                || e.body.mask & filter.layer == 0
-                || (!filter.sensors && e.body.sensor)
-                || filter.ignore.as_deref() == Some(id)
-            {
+            if !filter.admits(id, &e.body) {
                 return;
             }
             Collider::from_entry(e).vertical(bounds, |p, n| visit(id, arr(p), arr(n)))

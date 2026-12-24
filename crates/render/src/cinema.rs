@@ -319,7 +319,8 @@ impl Renderer {
             v.set_wind(weather.x, camera.seconds);
             v.set_presentation_sim(dt, true, false);
             let budget = crate::lighting::dynamic_proxy_budget(r.world.manifest.proxies.len(), camera.boxes.len());
-            v.update(&self.queue, &r.world.manifest.visuals, state, sight, camera.alpha, true, false, budget, None);
+            let ground = game.run.nav.stage.as_ref().map_or_else(|| game.project.game.terrain(), |s| &s.terrain);
+            v.update(&self.queue, &r.world.manifest.visuals, state, Some(ground), sight, camera.alpha, true, false, budget, None);
         }
         if r.fx.has_stateful() {
             if r.fx.collides() {

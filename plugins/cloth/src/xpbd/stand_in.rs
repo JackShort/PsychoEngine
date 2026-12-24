@@ -4,7 +4,7 @@
 //! corners follow here, each held by the pinned points it hangs from. They
 //! feel the same wind, weight and colliders. A plate through them stands in
 //! for the cloth.
-use super::cloth_wind;
+use super::{cloth_wind, surroundings::Around};
 use ::render::gpu_sim::SheetBox;
 use art::cloth::{ClothCollider, ClothParams};
 use art::*;
@@ -95,7 +95,7 @@ impl StandIn {
         }
     }
 
-    pub fn step(&mut self, root: Mat4, params: &ClothParams, colliders: &[ClothCollider], time: f32, dt: f32) {
+    pub fn step(&mut self, root: Mat4, params: &ClothParams, colliders: &[ClothCollider], around: &Around, time: f32, dt: f32) {
         if dt <= 0. {
             return;
         }
@@ -121,6 +121,8 @@ impl StandIn {
                 for collider in colliders {
                     to = collider.push_out(to, params.thickness).map_or(to, |hit| hit.0);
                 }
+                let step = 1. / STEPS as f32;
+                to = around.meet(to, c.at, (STEPS - s) as f32 * step, step, params.thickness, |_| ());
                 c.speed = ((to - c.at) / dt).clamp_length_max(40.);
                 c.at = to;
             }

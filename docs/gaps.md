@@ -180,9 +180,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 *Owner: Claude (Windows), in progress. Medium to large. About [`liveCloth` and `liveGroom`](cloth.md), which only the picture shows. All of this comes from reading the code on 24 December. Nothing has been run yet.*
 
-- **Cloth and hair pass through everything but their own model's colliders.** `XpbdClothSim` and `sim_xpbd.wgsl` know spheres and capsules that an author wrote into the settings. A cape falls through the ground, a chair or a box. Usual today are spheres, capsules, boxes and convex solids from the physics of the scene, with friction (Bridson and others 2002 for contact and friction).
-  - **Plan.** Take the solid bodies of the physics world near each cloth, and the ground, at the moment that is drawn, and hand the same list to the compute shader and to the solver on the processor that stills and films use, so both show the same. Spheres, capsules and boxes first, then convex solids. A mesh or a compound counts by its parts.
-  - *Check:* a cape over a box, a chair and a slope comes to rest on them, moves with a box that moves, and is the same in a still and in play for the same seed. A scene without cloth allocates and computes nothing.
 - **Limbs don't push cloth.** The colliders follow one bone, the one that moves most of the piece (`detect_dominant_bone`), so a leg walks through a cape and an arm through a sleeve. *Plan:* capsules for each bone, from the character's [hit regions](hit-regions.md) where it has them and fitted to the skin otherwise, moved over the frame as today's colliders are.
 - **Not planned here:** cloth that meets itself or another garment. Nothing does that today.
 

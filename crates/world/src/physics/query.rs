@@ -61,6 +61,14 @@ pub struct QueryFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtick: Option<f32>,
 }
+impl QueryFilter {
+    pub(super) fn admits(&self, id: &str, body: &Body) -> bool {
+        body.layer & self.mask != 0
+            && body.mask & self.layer != 0
+            && (self.sensors || !body.sensor)
+            && self.ignore.as_deref() != Some(id)
+    }
+}
 impl Default for QueryFilter {
     fn default() -> Self {
         Self {

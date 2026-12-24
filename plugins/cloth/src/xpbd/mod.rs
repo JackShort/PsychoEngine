@@ -6,11 +6,12 @@
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
 pub mod cloth_wrap;
 mod stand_in;
+mod surroundings;
 use cloth_wrap::When;
 use ::render::gpu;
 pub use ::render::gpu_sim::{
     FilmMotion, Held, HeldSimHandle, MAX_SIM_DT, PartDiscovery, PieceStreamDesc,
-    PresentationSimHandle, PresentationSimHost, SheetBox, SimPieceKey, SimPrograms,
+    PresentationSimHandle, PresentationSimHost, SheetBox, SimPieceKey, SimPrograms, Surroundings,
 };
 use art::cloth::{
     ClothCollider, ClothParams, ClothTopology, ConstraintBatch, DihedralBendConstraint,
@@ -215,6 +216,8 @@ pub struct XpbdClothSim {
     pub colliders: Vec<ClothCollider>,
     /// Where `colliders` were a frame ago. Missing ones have not moved.
     colliders_before: Vec<ClothCollider>,
+    /// The bodies and the ground near it.
+    around: surroundings::Around,
     pub params: ClothParams,
     pub tears: Vec<TearEvent>,
     pub time: f32,
@@ -240,6 +243,7 @@ impl XpbdClothSim {
             bend_batches: topology.bend_batches,
             colliders: Vec::new(),
             colliders_before: Vec::new(),
+            around: Default::default(),
             params,
             tears: Vec::new(),
             time: 0.0,
@@ -307,6 +311,7 @@ impl XpbdClothSim {
         HeldCloth {
             points: [&self.positions, &self.prev_positions, &self.velocities].map(|v| v.clone()),
             colliders: self.colliders.clone(),
+            around: self.around.clone(),
             time: self.time,
             torn,
         }
@@ -321,6 +326,7 @@ impl XpbdClothSim {
         for c in self.colliders.iter_mut().chain(&mut self.colliders_before) {
             *c = c.transform(to);
         }
+        self.around.shift(by);
     }
 
     fn resume(&mut self, held: &HeldCloth) {
@@ -330,6 +336,7 @@ impl XpbdClothSim {
         self.prev_positions.clone_from(prev);
         self.velocities.clone_from(velocities);
         self.colliders.clone_from(&held.colliders);
+        self.around.clone_from(&held.around);
         self.time = held.time;
         self.recompute_normals();
     }
@@ -530,22 +537,32 @@ impl XpbdClothSim {
                 if self.inv_masses[i] <= 0.0 {
                     continue;
                 }
+                let start = self.prev_positions[i];
                 let mut pos = self.positions[i];
-                let mut prev = self.prev_positions[i];
+                let mut prev = start;
+                // `carried` is how far the surface has moved along with the point.
+                let rub = |pos: Vec3, prev: Vec3, normal: Vec3, depth: f32, carried: Vec3| {
+                    let disp = pos - prev;
+                    let disp_n = normal * disp.dot(normal);
+                    let along = carried - normal * carried.dot(normal);
+                    let disp_t = disp - disp_n - along;
+                    let t_len = disp_t.length();
+                    let damp_t = if t_len > 1e-6 {
+                        (1.0 - (friction * (0.5 + depth / t_len.max(1e-4))).min(1.0)).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    pos - (disp_n + along + disp_t * damp_t)
+                };
                 for &col in &colliders {
                     if let Some((pushed, normal, depth)) = col.push_out(pos, thickness) {
                         pos = pushed;
-                        let disp = pos - prev;
-                        let disp_n = normal * disp.dot(normal);
-                        let disp_t = disp - disp_n;
-                        let t_len = disp_t.length();
-                        let damp_t = if t_len > 1e-6 {
-                            (1.0 - (friction * (0.5 + depth / t_len.max(1e-4))).min(1.0)).max(0.0)
-                        } else {
-                            0.0
-                        };
-                        prev = pos - (disp_n + disp_t * damp_t);
+                        prev = rub(pos, prev, normal, depth, Vec3::ZERO);
                     }
+                }
+                if !self.around.is_empty() {
+                    let step = 1.0 / substeps as f32;
+                    pos = self.around.meet(pos, start, back, step, thickness, |m| prev = rub(m.pos, prev, m.normal, m.depth, m.carried));
                 }
                 self.positions[i] = pos;
                 self.prev_positions[i] = prev;
@@ -1736,7 +1753,7 @@ impl GpuXpbdRunner {
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
         let max_param_slots = Self::cloth_slots(sim, cloth_substeps(&sim.params, MAX_SIM_DT));
-        let bufs = self.upload_cloth_sized(d, sim, max_param_slots, 1);
+        let bufs = self.upload_cloth_sized(d, sim, max_param_slots, sim.colliders.len() + surroundings::WORLD_ROWS);
         self.wire_cloth(d, sim, bufs, deltas)
     }
 
@@ -1767,7 +1784,7 @@ impl GpuXpbdRunner {
             fans.extend(own_fans.iter().enumerate().map(|(i, v)| v + if i <= sim.positions.len() { fan } else { first }));
             let table = fans.len() as u32;
             let collider_first = collider_total as u32;
-            let collider_cap = sim.colliders.len().max(1);
+            let collider_cap = sim.colliders.len() + surroundings::WORLD_ROWS;
             collider_total += collider_cap;
             fans.extend([sim.distance_batches.len() as u32, sim.bend_batches.len() as u32]);
             fans.extend([first, fan, collider_first]);
@@ -1988,9 +2005,11 @@ impl GpuXpbdRunner {
         };
         q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
 
-        let cols: Vec<ColliderGpu> = (0..sim.colliders.len().min(att.bufs.collider_capacity as usize))
+        let mut cols: Vec<ColliderGpu> = (0..sim.colliders.len())
             .map(|i| ColliderGpu::new(sim.colliders[i], sim.collider_before(i)))
             .collect();
+        sim.around.rows(&mut cols);
+        debug_assert!(cols.len() <= att.bufs.collider_capacity as usize);
         if !cols.is_empty() {
             let collider_first = att.seat.map_or(0, |s| s.collider_first as usize);
             let at = collider_first * size_of::<ColliderGpu>();
@@ -2378,6 +2397,8 @@ struct ClothEntry {
     stand_in: stand_in::StandIn,
     base_wind: Vec3,
     local_colliders: Vec<ClothCollider>,
+    reach: surroundings::Reach,
+    root_index: usize,
     coarse: cloth_wrap::Surface,
     fine: Option<cloth_wrap::Surface>,
     travel: f32,
@@ -3107,6 +3128,7 @@ struct HeldCloth {
     /// Positions, previous positions and velocities.
     points: [Vec<Vec3>; 3],
     colliders: Vec<ClothCollider>,
+    around: surroundings::Around,
     time: f32,
     torn: Option<Box<Torn>>,
 }
@@ -3416,6 +3438,8 @@ impl PresentationSim {
         self.cloth.push(ClothEntry {
             model,
             stand_in: stand_in::StandIn::new(&ext.sim.rest_positions, &ext.sim.triangles, &ext.sim.inv_masses),
+            reach: surroundings::Reach::new(&ext.sim.rest_positions, &ext.sim.inv_masses),
+            root_index: key.root_index,
             sim: ext.sim,
             base_wind,
             local_colliders,
@@ -4143,11 +4167,13 @@ impl PresentationSim {
         weather_wind: f32,
         dt: f32,
         offline: bool,
+        around: &Surroundings<'_>,
     ) {
         let shift = std::mem::take(&mut self.shift);
         if self.active_draws == 0 {
             return;
         }
+        let gather = surroundings::Gather::new(around);
         let dt = dt.clamp(0.0, MAX_SIM_DT);
         let scene_wind = SCENE_WIND_DIR * (weather_wind * 4.0);
         let runner = self.runner.as_deref();
@@ -4173,10 +4199,12 @@ impl PresentationSim {
             if use_gpu {
                 let r = runner.unwrap();
                 let att = entry.gpu.as_mut().unwrap();
+                let near = gather.around(entry.root_index, entry.pending_root, entry.reach, &entry.sim.around);
+                entry.sim.around.follow(near, entry.pending_reset);
                 if entry.pending_reset {
                     entry.stand_in.reset(entry.pending_root);
                 } else {
-                    entry.stand_in.step(entry.pending_root, &entry.sim.params, &world_cols, entry.sim.time, dt);
+                    entry.stand_in.step(entry.pending_root, &entry.sim.params, &world_cols, &entry.sim.around, entry.sim.time, dt);
                 }
                 entry.sim.set_colliders(world_cols, entry.pending_reset);
                 let prep = r.prepare_live_cloth(
@@ -4207,6 +4235,8 @@ impl PresentationSim {
                     entry.sim.shift(origin - from);
                 }
                 entry.sim.set_colliders(world_cols, entry.pending_reset);
+                let near = gather.around(entry.root_index, entry.pending_root, entry.reach, &entry.sim.around);
+                entry.sim.around.follow(near, entry.pending_reset);
                 if entry.pending_reset {
                     if let Some(film) = film {
                         entry.sim.mend(None);
@@ -4554,8 +4584,9 @@ impl PresentationSimHandle for PresentationSim {
         weather_wind: f32,
         dt: f32,
         offline: bool,
+        around: &Surroundings<'_>,
     ) {
-        PresentationSim::prepare_and_upload(self, queue, deltas, weather_wind, dt, offline);
+        PresentationSim::prepare_and_upload(self, queue, deltas, weather_wind, dt, offline, around);
     }
 
     fn has_pending_gpu(&self) -> bool {
@@ -4634,6 +4665,8 @@ impl PresentationSimHost for ClothPresentationSimHost {
 mod cloth_wrap_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod limits_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod surroundings_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
@@ -4809,7 +4842,7 @@ pub(crate) mod tests {
             stand_in.reset(root);
             let mut settled = None;
             for frame in 0..420 {
-                stand_in.step(root, &sim.params, &[], sim.time, 1.0 / 60.0);
+                stand_in.step(root, &sim.params, &[], &sim.around, sim.time, 1.0 / 60.0);
                 sim.step(1.0 / 60.0);
                 let now = stand_in.shown(root);
                 let off = now.moved(&stand_in.of(root, &sim.positions));
@@ -6439,7 +6472,7 @@ pub(crate) mod tests {
         assert_eq!(hair_att.bufs.strand_count, 128);
         assert_eq!(hair_att.bufs.collider_capacity, 16);
         let cloth_att = sim.cloth[0].gpu.as_ref().unwrap();
-        assert_eq!(cloth_att.bufs.collider_capacity, 16);
+        assert_eq!(cloth_att.bufs.collider_capacity as usize, 16 + surroundings::WORLD_ROWS);
 
         let head = Mat4::from_translation(vec3(0.0, 1.65, 0.0));
         let cloth_root = Mat4::from_translation(vec3(1.0, 1.5, 0.0));
@@ -6448,7 +6481,7 @@ pub(crate) mod tests {
             sim.begin_frame();
             sim.submit_piece(hair_key, head, reset, reset, true).unwrap();
             sim.submit_piece(cloth_key, cloth_root, reset, reset, true).unwrap();
-            sim.prepare_and_upload(&q, &deltas, 0.5, 1.0 / 60.0, false);
+            sim.prepare_and_upload(&q, &deltas, 0.5, 1.0 / 60.0, false, &surroundings::nothing());
             let mut enc = d.create_command_encoder(&Default::default());
             sim.encode(&mut enc);
             q.submit([enc.finish()]);

@@ -2377,7 +2377,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
       if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
-      r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
+      let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
+      r.world.update(&self.queue,sight,posed_state,ground,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
       r.custom_materials.upload(&self.queue);
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
