@@ -44,16 +44,21 @@ pub(super) fn wearer<'a>(project: &'a world::Project, id: &str) -> Option<&'a st
 
 /// The limbs of a model, from the vertices that each bone of `pieces` moves most.
 pub(super) fn fit<'a>(vertices: &[ModelVertex], indices: &[u32], pieces: impl Iterator<Item = &'a Piece>) -> Vec<Shape> {
-    let mut skins: BTreeMap<(usize, usize), Vec<Vec3>> = BTreeMap::new();
+    let mut skins: BTreeMap<(usize, usize), Vec<(Vec3, f32)>> = BTreeMap::new();
     for piece in pieces {
         let Some(skin) = piece.skin else { continue };
         let first = piece.first as usize;
-        let mut used = indices.get(first..first + piece.count as usize).unwrap_or(&[]).to_vec();
-        used.sort_unstable();
-        used.dedup();
-        for v in used.iter().filter_map(|&i| vertices.get(i as usize)) {
+        // A simplified mesh has more vertices on one side of a limb than on the other. So each
+        // counts as much as the skin around it.
+        let mut used: BTreeMap<u32, f32> = BTreeMap::new();
+        for t in indices.get(first..first + piece.count as usize).unwrap_or(&[]).as_chunks::<3>().0 {
+            let [Some(a), Some(b), Some(c)] = t.map(|i| vertices.get(i as usize).map(|v| Vec3::from_array(v.pos))) else { continue };
+            let area = (b - a).cross(c - a).length();
+            t.iter().for_each(|&i| *used.entry(i).or_default() += area);
+        }
+        for (v, area) in used.iter().map(|(&i, &area)| (&vertices[i as usize], area)) {
             if let Some(k) = (0..v.weights.len()).find(|&k| v.weights[k] >= 128) {
-                skins.entry((skin, usize::from(v.joints[k]))).or_default().push(Vec3::from_array(v.pos));
+                skins.entry((skin, usize::from(v.joints[k]))).or_default().push((Vec3::from_array(v.pos), area));
             }
         }
     }
@@ -71,28 +76,37 @@ pub(super) fn keep_largest(limbs: &mut Vec<Limb>) {
     limbs.truncate(MAX_LIMBS);
 }
 
-/// Along the direction in which the points reach furthest.
-fn capsule(points: &[Vec3]) -> Option<ClothCollider> {
-    if points.len() < FEW {
+/// Along the direction in which the points reach furthest. Each comes with its share of the skin.
+fn capsule(points: &[(Vec3, f32)]) -> Option<ClothCollider> {
+    let all = points.iter().map(|(_, area)| area).sum::<f32>();
+    if points.len() < FEW || all <= 0. {
         return None;
     }
-    let mid = points.iter().sum::<Vec3>() / points.len() as f32;
-    let spread = points.iter().map(|p| *p - mid).fold(Mat3::ZERO, |m, d| m + Mat3::from_cols(d * d.x, d * d.y, d * d.z));
+    let mid = points.iter().map(|&(p, area)| p * area).sum::<Vec3>() / all;
+    let spread = points.iter().fold(Mat3::ZERO, |m, &(p, area)| {
+        let d = p - mid;
+        m + Mat3::from_cols(d * d.x, d * d.y, d * d.z) * (area / all)
+    });
     let columns = [spread.x_axis, spread.y_axis, spread.z_axis];
     let mut axis = columns.into_iter().max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?.try_normalize()?;
     for _ in 0..32 {
         axis = (spread * axis).try_normalize()?;
     }
-    let sorted = |mut v: Vec<f32>| {
-        v.sort_by(f32::total_cmp);
-        v
+    // The value that `share` of the skin stays below.
+    let at = |of: &dyn Fn(Vec3) -> f32, share: f32| {
+        let mut v: Vec<_> = points.iter().map(|&(p, area)| (of(p - mid), area)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut below = 0.;
+        let found = v.iter().find(|(_, area)| {
+            below += area;
+            below >= all * share
+        });
+        found.or(v.last()).map_or(0., |v| v.0)
     };
-    let along = sorted(points.iter().map(|p| (*p - mid).dot(axis)).collect());
-    let off = sorted(points.iter().map(|p| (*p - mid).reject_from_normalized(axis).length()).collect());
+    let along = |d: Vec3| d.dot(axis);
     // The middle keeps a thumb or a heel from making the limb wide.
-    let at = |v: &[f32], share: f32| v[((v.len() - 1) as f32 * share) as usize];
     let (from, to) = (at(&along, 0.02), at(&along, 0.98));
-    let radius = at(&off, 0.5).min((to - from) * 0.5);
+    let radius = at(&|d| d.reject_from_normalized(axis).length(), 0.5).min((to - from) * 0.5);
     (radius > 1e-3).then(|| ClothCollider::Capsule { a: mid + axis * (from + radius), b: mid + axis * (to - radius), radius })
 }
 
@@ -139,6 +153,28 @@ mod tests {
         let mut limbs: Vec<_> = shapes.iter().rev().map(|&shape| Limb { root: 0, part: 0, shape }).collect();
         keep_largest(&mut limbs);
         assert_eq!(limbs.iter().map(|l| l.shape.joint).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    /// As simplifying leaves it: a quarter of the way round has most of the vertices.
+    #[test]
+    fn an_uneven_mesh_does_not_push_a_limb_aside() {
+        let mut stream = art::visual::Stream::default();
+        const TURNS: [f32; 9] = [0., 0.03, 0.06, 0.09, 0.12, 0.15, 0.2, 0.45, 0.7];
+        const ROWS: [f32; 5] = [0., 0.02, 0.05, 0.3, 0.8];
+        for y in ROWS {
+            for turn in TURNS {
+                let out = Quat::from_rotation_y(turn * std::f32::consts::TAU) * Vec3::X * 0.075;
+                stream.vertices.push(ModelVertex::new(vec3(0.1, y, 0.) + out, out, Vec2::ZERO));
+            }
+        }
+        let n = TURNS.len() as u32;
+        for i in 0..n * (ROWS.len() as u32 - 1) {
+            let (p, q) = (i, i / n * n + (i + 1) % n);
+            stream.indices.extend([p, p + n, q, q, p + n, q + n]);
+        }
+        let piece = Piece { count: stream.indices.len() as u32, skin: Some(0), ..Default::default() };
+        let (a, b, radius) = fit(&stream.vertices, &stream.indices, [&piece].into_iter())[0].capsule.endpoints_radius();
+        assert!([a, b].iter().all(|p| vec2(p.x, p.z).distance(vec2(0.1, 0.)) < 0.01), "{a} {b} {radius}");
     }
 
     #[test]

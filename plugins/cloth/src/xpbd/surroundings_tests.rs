@@ -434,3 +434,59 @@ fn what_a_falling_wall_costs() {
     let most = |r: std::ops::Range<usize>| best[r].iter().copied().fold(0., f64::max);
     println!("whole wall {:.4} ms, it breaks {:.4}, falls {:.4} at most, gone {:.4}", most(1..10), best[10], most(11..70), most(71..90));
 }
+
+/// A cape of `n` by `n` quads that hangs from `top` at `z`.
+fn cape([width, length]: [f32; 2], top: f32, z: f32, n: u32, params: ClothParams) -> XpbdClothSim {
+    let at = |x: u32, y: u32| vec3((x as f32 / n as f32 - 0.5) * width, top - length * y as f32 / n as f32, z);
+    let positions: Vec<Vec3> = (0..=n).flat_map(|y| (0..=n).map(move |x| at(x, y))).collect();
+    let quads = (0..n).flat_map(|y| (0..n).map(move |x| y * (n + 1) + x));
+    let triangles = quads.flat_map(|a| [[a, a + n + 1, a + 1], [a + 1, a + n + 1, a + n + 2]]).collect();
+    let pinned: Vec<bool> = (0..positions.len()).map(|i| i <= n as usize).collect();
+    XpbdClothSim::new(art::cloth::ClothTopology::from_mesh(positions, triangles, &pinned, &params), params)
+}
+
+/// The torso and the legs of a walker whose hips are at 0.9 m, a second per two steps.
+fn stride(seconds: f32) -> Vec<ClothCollider> {
+    let turn = 0.65 * (seconds * std::f32::consts::TAU).sin();
+    let leg = |x: f32, turn: f32| {
+        let down = Quat::from_rotation_x(turn) * Vec3::NEG_Y;
+        let hip = vec3(x, 0.9, 0.);
+        ClothCollider::Capsule { a: hip + down * 0.074, b: hip + down * 0.776, radius: 0.074 }
+    };
+    vec![ClothCollider::Capsule { a: vec3(0., 0.98, 0.), b: vec3(0., 1.42, 0.), radius: 0.13 }, leg(-0.11, turn), leg(0.11, -turn)]
+}
+
+/// How deep a cloth lies in a capsule at most, between its points as well. A leg that is through
+/// has the cloth at its middle.
+fn sunk(sim: &XpbdClothSim, c: &ClothCollider) -> f32 {
+    const STEPS: usize = 5;
+    let deep = |t: &[u32; 3]| {
+        let [p, q, r] = t.map(|i| sim.positions[i as usize]);
+        let at = (0..=STEPS).flat_map(|i| (0..=STEPS - i).map(move |j| [i, j].map(|k| k as f32 / STEPS as f32)));
+        let depth = |at: Vec3| {
+            let (middle, radius) = c.closest_spine_point(at);
+            radius - middle.distance(at)
+        };
+        at.map(|[u, v]| depth(p + (q - p) * u + (r - p) * v)).fold(0., f32::max)
+    };
+    sim.triangles.iter().map(deep).fold(0., f32::max)
+}
+
+#[test]
+fn legs_do_not_walk_through_a_cape() {
+    // The second wind blows the cape against the legs and to the side.
+    for wind in [Vec3::ZERO, vec3(3.7, 0., 1.4)] {
+        let mut sim = cape([0.6, 1.25], 1.45, -0.19, 22, ClothParams { wind, ..Default::default() });
+        let mut back = 0f32;
+        for tick in 0..=120 {
+            sim.set_colliders(stride(tick as f32 / 60.), tick == 0);
+            if tick > 0 {
+                sim.step(FRAME);
+            }
+            let deep = sim.colliders.iter().map(|c| sunk(&sim, c)).fold(0., f32::max);
+            assert!(deep < 0.005, "wind {wind}, tick {tick}: {deep}");
+            back = sim.positions.iter().map(|p| p.z).fold(back, f32::min);
+        }
+        assert!(back < -0.5, "wind {wind}: the legs pushed the cape no further than {back}");
+    }
+}

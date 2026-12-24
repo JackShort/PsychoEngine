@@ -228,7 +228,7 @@ Cloth also meets the world without any setting: it rests on boxes, slides down s
 - Spheres, capsules, boxes, cylinders, cones and convex solids count as they are, and a compound by its parts. A body of triangles counts as ground: cloth lies on top of it and passes through its walls and undersides. Make a wall that cloth should hang against from boxes.
 - Each cloth meets the 16 bodies or parts nearest to its pins, and only what it can reach from there. Sensors, bodies in a flat game (`plane`) and a body that surrounds the pins don't count.
 - The body of the cloth's own actor doesn't count either, because a cape hangs inside the capsule of its wearer. The limbs of the wearer push it instead.
-- Only the points of the coarse mesh touch. Something thinner than its triangles, like a spike, pokes through. More `coarseTriangles` help.
+- Only the points of the coarse mesh touch. Something thinner than its triangles, like a spike, pokes through, and so does the sharp edge of a box that a cloth is bent over, by up to half the length of a triangle's side. More `coarseTriangles` help.
 - Cloth doesn't meet itself or other cloth.
 - The ground below a cloth is a grid of 24 by 24 heights, so a step or a kerb gets a slope about an eighth of the cloth's length wide.
 
