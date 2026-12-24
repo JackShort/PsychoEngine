@@ -52,16 +52,16 @@ impl Cook<'_> {
             let slot = if let Some(&slot) = self.known.get(&key) {
                 slot
             } else {
-                let mut data = if let Some(name) = &v.asset {
-                    if let Some(asset) = self.models.remove(name) {
-                        asset
-                    } else if let Some(mesh) = self.prototypes.get(name) {
-                        prototype(name, mesh)?
-                    } else {
-                        return Err(format!("missing cooked Visual asset {name}"));
-                    }
+                let mut data = if let Some(asset) = v.asset.as_ref().and_then(|name| self.models.remove(name)) {
+                    asset
                 } else {
-                    shape::build(v)?
+                    let mut data = match &v.asset {
+                        Some(name) => prototype(name, self.prototypes.get(name).ok_or_else(|| format!("missing cooked Visual asset {name}"))?)?,
+                        None => shape::build(v)?,
+                    };
+                    // As the models above: more than one group may hold it.
+                    pack::snap([&mut data.stream.vertices[..], &mut data.detail.vertices[..]]);
+                    data
                 };
                 let native = self.project.budgets().target != world::BudgetTarget::Web;
                 let rig_id = match v.asset.as_ref().and_then(|name| self.rigs.remove(name)) {

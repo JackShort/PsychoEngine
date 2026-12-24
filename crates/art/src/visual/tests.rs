@@ -37,6 +37,26 @@ fn visual_page_counts_are_independent_of_authoring_presets() {
 }
 
 #[test]
+fn a_shape_of_many_groups_stays_closed() {
+    let mut p = world::fixtures::example();
+    p.scene.entities.truncate(1);
+    p.scene.entities[0].components.visual = Some(visual(json!({"kind": "sphere", "segments": 96, "size": [2, 2, 2]})));
+    let (mut catalog, mut stream) = (Catalog::default(), Stream::default());
+    compile(&p, &BTreeMap::new(), BTreeMap::new(), &mut catalog, &mut stream).unwrap();
+    let words = pack::vertices(&stream.vertices);
+    let card: Vec<_> = pack::heads(&words).flat_map(|h| (0..h.count).map(move |k| h.vertex(k).pos.map(|v| (v + 0.).to_bits()))).collect();
+    assert!(pack::heads(&words).count() > 1);
+    let mut edges = BTreeMap::<_, i32>::new();
+    for t in stream.indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (a, b) = (card[a as usize], card[b as usize]);
+            *edges.entry((a.min(b), a.max(b))).or_default() += i32::from(a < b) - i32::from(b < a);
+        }
+    }
+    assert_eq!(edges.values().filter(|n| **n != 0).count(), 0, "of {} edges", edges.len());
+}
+
+#[test]
 fn morph_pose_layer_masks_crossfades_overrides_and_reverse_seeks() {
     let mut rig = Rig::default();
     rig.nodes = vec![
