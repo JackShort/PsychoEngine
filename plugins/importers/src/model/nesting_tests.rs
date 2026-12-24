@@ -52,6 +52,11 @@ fn gltf_chain(depth: usize) -> Vec<u8> {
     let (mut doc, data) = animated_panel(false);
     doc["nodes"] = (0..depth).map(|i| if i + 1 < depth { json!({"children":[i + 1]}) } else { json!({"mesh":0}) }).collect();
     doc["scenes"] = json!([{"nodes":[0]}]);
+    // The reader of static models takes no strips. The first triangle is enough.
+    let part = &mut doc["meshes"][0]["primitives"][0];
+    part["mode"] = json!(4);
+    let indices = part["indices"].as_u64().unwrap() as usize;
+    doc["accessors"][indices]["count"] = json!(3);
     let doc = doc.as_object_mut().unwrap();
     doc.remove("skins");
     doc.remove("animations");
@@ -118,8 +123,8 @@ fn cases() -> Vec<Case> {
         ("gltf values nobody reads", "a.glb", gltf_extras(1_000_000), Ok(())),
         ("gltf material values", "a.glb", gltf_material(120), Ok(())),
         ("gltf material values far past the limit", "a.glb", gltf_material(1_000_000), Err("Material extras are not JSON")),
-        ("usd prims at the limit", "a.usda", usd_prims(62), Ok(())),
-        ("usd prims past it", "a.usda", usd_prims(70), Err("more than 64 deep")),
+        ("usd prims at the limit", "a.usda", usd_prims(254), Ok(())),
+        ("usd prims past it", "a.usda", usd_prims(260), Err("more than 256 deep")),
         ("usd prims far past it", "a.usda", usd_prims(100_000), Err("nested more than 256 deep")),
         ("usd values", "a.usda", usd_values(200), Ok(())),
         ("usd values far past the limit", "a.usda", usd_values(100_000), Err("nested more than 256 deep")),
@@ -141,13 +146,16 @@ fn nested_models_are_read_or_refused_on_any_stack() {
 }
 #[test]
 fn nested_files_of_the_other_readers_are_read_or_refused_on_any_stack() {
-    let (groups, nodes, prop) = (abc_groups(100_000), gltf_chain(4096), fbx_chain(97));
+    let (groups, nodes, prop) = (abc_groups(100_000), gltf_chain(4096), fbx_chain(513));
+    let (deepest_nodes, deepest_prop) = (gltf_chain(256), fbx_chain(512));
     let (blocks, records) = (fbx_blocks(1_000_000), fbx_records(1_000_000));
     on_each_stack(|| {
         // Groups past the limit of 64 are left out.
         assert_eq!(super::super::strands::inspect_alembic("a.abc", &groups).object_count, 65);
         let refused = crate::model::parse(&nodes, &json!({})).err().unwrap();
         assert!(format!("{refused:#}").contains("too-deep glTF node"), "{refused:#}");
+        assert!(!crate::model::parse(&deepest_nodes, &json!({})).unwrap().indices.is_empty());
+        assert_eq!(crate::fbx::inspect(&deepest_prop).unwrap()["meshes"][0]["name"], "box");
         for bytes in [&prop, &blocks, &records] {
             assert!(format!("{:#}", crate::fbx::inspect(bytes).unwrap_err()).contains("FBX load failed"));
         }

@@ -1357,17 +1357,21 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
 /// builds the model has long functions, with up to 70 KiB in a single call
 /// where nothing is optimized.
 const STACK: usize = 32 << 20;
-
-fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
+/// Read a file with that room.
+pub(crate) fn with_room<T: Send>(read: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("model import".into())
             .stack_size(STACK)
-            .spawn_scoped(scope, || convert_here(file, bytes, settings, max_file_bytes))
+            .spawn_scoped(scope, read)
             .context("the model importer could not start")?
             .join()
             .map_err(|_| anyhow::anyhow!("the model importer stopped unexpectedly"))?
     })
+}
+
+fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
+    with_room(|| convert_here(file, bytes, settings, max_file_bytes))
 }
 fn convert_here(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
     surfaces::texture_edge(settings)?;

@@ -4,7 +4,8 @@
  use glam::{Mat4,Vec3,vec3};
  use ufbx as f;
  fn limits()->f::AllocatorOpts{f::AllocatorOpts{memory_limit:2usize.saturating_mul(1024*1024*1024),allocation_limit:16_000_000,..Default::default()}}
- pub fn load(bytes:&[u8])->Result<f::SceneRoot>{
+ pub fn load(bytes:&[u8])->Result<f::SceneRoot>{crate::model::pipeline::with_room(||load_here(bytes))}
+ fn load_here(bytes:&[u8])->Result<f::SceneRoot>{
     let opts=f::LoadOpts{
         target_axes:f::axes_right_handed_y_up(),target_unit_meters:1.,ignore_embedded:true,load_external_files:false,
         ignore_missing_external_files:true,generate_missing_normals:true,normalize_normals:true,clean_skin_weights:true,

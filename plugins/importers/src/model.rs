@@ -130,7 +130,8 @@ impl Context3d{
         Ok(())
     }
 }
-pub fn parse(bytes:&[u8],settings:&Value)->Result<Mesh>{
+pub fn parse(bytes:&[u8],settings:&Value)->Result<Mesh>{pipeline::with_room(||parse_here(bytes,settings))}
+fn parse_here(bytes:&[u8],settings:&Value)->Result<Mesh>{
     pipeline::check_gltf(bytes)?;
     let model=Gltf::from_slice(bytes)?;
     let (document,mut ctx)=unpack(model)?;
