@@ -2773,6 +2773,7 @@ fn see_through(v:Varying)->Veiled{
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
+   on_glass=coating(v.props.w).family==2u;
    let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
    // How far a programmable surface shifts the scene behind it, in metres
    // to the right and up in the view.
