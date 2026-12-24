@@ -2,13 +2,13 @@ use super::*;
 use crate::rig::View;
 use world::Presentation;
 
-fn project(entities: Value) -> Project {
+pub(super) fn project(entities: Value) -> Project {
     let mut p = world::fixtures::example();
     p.game.terrain = Some(world::Terrain::default());
     p.scene.entities = serde_json::from_value(entities).unwrap();
     p
 }
-fn camera() -> View {
+pub(super) fn camera() -> View {
     View {
         eye: vec3(0., 0., 10.),
         clip: Mat4::from_scale(Vec3::splat(0.05)),
@@ -16,7 +16,7 @@ fn camera() -> View {
         compact: false,
     }
 }
-fn triangle(manifest: &mut Manifest, stream: &mut Stream, name: &str) {
+pub(super) fn triangle(manifest: &mut Manifest, stream: &mut Stream, name: &str) {
     let first = stream.indices.len();
     for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
         stream.indices.push(stream.vertices.len() as u32);
@@ -1393,7 +1393,7 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
 }
 
 /// All that a frame hands on, to compare two planners.
-fn handed_on(plan: &Planner) -> String {
+pub(super) fn handed_on(plan: &Planner) -> String {
     let batch = |b: &Batch| b.draws.iter().map(|d| (d.indices.clone(), d.instances.clone())).collect::<Vec<_>>();
     let keys: Vec<_> = plan.shadow_keys.iter().flatten().map(|k| (k.center, k.radius, k.stamp)).collect();
     format!(

@@ -291,6 +291,7 @@ impl Planner {
                 self.cells.beyond.insert((content.cell, tree.0));
             }
         }
+        self.ready.find(&self.roots, catalog);
         self.cells.key = Some(key);
         self.cells.unsettled = true;
         self.cells.origin = live.origin;

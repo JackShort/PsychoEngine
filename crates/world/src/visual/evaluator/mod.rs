@@ -17,7 +17,7 @@ mod shared;
 pub use expressions::*;
 pub use motion::*;
 pub use packed::{Keys, Tracks};
-pub use shared::{ClipSamples,ClipTime};
+pub use shared::{ClipSamples,ClipTime,Source};
 
 // Use the workspace's portable glam/libm path for authoritative native
 // and Wasm poses. Platform acos implementations can disagree by an ULP.

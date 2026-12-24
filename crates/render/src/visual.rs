@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path = "visual_rest.rs"]
 mod rest;
+#[path = "visual_ready.rs"]
+mod ready;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
 #[path="visual_rows.rs"]
@@ -1288,6 +1290,7 @@ struct Planner {
     /// How far the origin of a streamed world has moved since the level opened.
     origin: Vec3,
     roots: Vec<Root>,
+    ready: ready::Ready,
     models: Vec<SourceModel>,
     keys: Tracks,
     opaque: Batch,
@@ -1564,6 +1567,8 @@ impl Planner {
         morphs.capacity += pres_sim.header_rows();
         let descriptor_limit = morphs.capacity;
         pres_sim.reserve_banks(&mut morphs.capacity)?;
+        let mut ready = ready::Ready::default();
+        ready.find(&roots, catalog);
         Ok(Self {
             jobs,
             custom_cuts: vec![],
@@ -1572,6 +1577,7 @@ impl Planner {
             frame: None,
             origin: Vec3::ZERO,
             roots,
+            ready,
             models,
             keys: stream.take_tracks(),
             opaque: Batch::default(),
@@ -1744,29 +1750,22 @@ impl Planner {
         // Between the pictures of a film only the simulation runs. It needs
         // the actors that wear cloth and hair, and whatever sparks can hit.
         let advancing = self.pres_sim.advancing();
+        let skipped = {
+            let (sim, all) = (&self.pres_sim, !advancing || self.sim_obstacles);
+            move |root: usize| !all && !sim.moves_root(root)
+        };
+        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
                 continue;
             }
-            let mut driven = false;
-            let pose = root.controller.as_deref().and_then(&mut lookup);
-            let parent = if let Some(v) = &pose {
-                driven = true;
-                placement::driven(v,root.relative)
-            } else {
-                root.fallback
-            };
-            root.last_parent = parent;
-            let state = pose.unwrap_or_else(|| world::Presentation {
-                visible: root.visible,
-                seconds,
-                ..Default::default()
-            });
-            let direct = root.controller.as_deref() == Some(root.id.as_str());
+            let stand = self.ready.stand(root_index).unwrap_or_else(|| root.stand(seconds, &mut lookup));
+            root.last_parent = stand.parent;
+            let absent = root.absent(&stand);
+            let ready::Stand { state, parent, driven } = stand;
+            let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
-            // An actor that left its cell is where its pose says, or nowhere.
-            let lost = root.home.is_some() && root.movable && !driven;
-            if lost || !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
+            if absent {
                 self.stats.hidden += 1;
                 root.look = None;
                 // All of this holds until it shows again, once the traced
@@ -1810,7 +1809,7 @@ impl Planner {
             let mut contacts = vec![];
             let mut pelvis_drop = 0f32;
             for (part_index, part) in root.parts.iter_mut().enumerate() {
-                if part.finish.color[3] <= 0. {
+                if !part.shows() {
                     continue;
                 }
                 let model = &catalog.models[part.slot];
@@ -1832,23 +1831,28 @@ impl Planner {
                 let world = parent * part.local;
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
-                std::mem::swap(&mut part.pose.joints, &mut part.previous_joints);
-                std::mem::swap(&mut part.pose.morphs, &mut part.previous_morphs);
+                let made = self.ready.made(root_index, part_index);
+                if made.is_none() {
+                    part.turn_pose();
+                }
                 let mut clock=None;
                 if !model.rig.is_empty() {
-                    let controls = Playback {
-                        model: world,
-                        animation,
-                        clip: selected,
-                        seconds: state.seconds,
-                        speed: part.speed,
-                        looping,
-                    };
-                    let layers = joints.map(|(history, alpha)| {
-                        use world::plugin::entity_key as key;
-                        history.blend(key(&root.id), part.part_key, key(&model.source), alpha)
-                    }).unwrap_or_default();
-                    let (stats,key,reused)=gpu.samples.clips.sample(&model.rig,&self.keys,controls,&mut part.pose,layers);
+                    let ready::Made { stats, clock: key, reused } = made.unwrap_or_else(|| {
+                        let controls = Playback {
+                            model: world,
+                            animation,
+                            clip: selected,
+                            seconds: state.seconds,
+                            speed: part.speed,
+                            looping,
+                        };
+                        let layers = ready::Names::new(joints, &root.id, part.part_key, model).blend(joints);
+                        let (stats, clock, reused) = gpu.samples.clips.sample(&model.rig, &self.keys, controls, &mut part.pose, layers);
+                        if !reused {
+                            self.ready.weight += ready::weight(&model.rig, animation);
+                        }
+                        ready::Made { stats, clock, reused }
+                    });
                     clock=key;
                     self.stats.reused+=usize::from(reused);
                     self.stats.sampled+=usize::from(!reused);

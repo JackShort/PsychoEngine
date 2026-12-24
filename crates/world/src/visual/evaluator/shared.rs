@@ -70,6 +70,22 @@ impl Pose {
     }
 }
 
+/// Where an actor's pose comes from. See [`ClipSamples::plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Its own evaluation, which nobody else can use.
+    Own,
+    /// Its own evaluation, kept in this row for others.
+    Keep(ClipTime, usize),
+    /// The row that an earlier actor left.
+    Read(ClipTime, usize),
+}
+impl Source {
+    pub fn evaluates(self) -> bool {
+        !matches!(self, Self::Read(..))
+    }
+}
+
 /// A small reusable table owned by a single immutable model. Reset it before
 /// every pass, including a repeated tick reached through seek or replay.
 /// Distinct clocks above the allowance use the ordinary direct evaluator.
@@ -105,34 +121,56 @@ impl ClipSamples {
         out: &mut Pose,
         layers: Blend<'_>,
     ) -> (PoseStats, Option<ClipTime>, bool) {
-        let keys = keys.into();
-        if self.limit > 0
-            && let Some(key) = ClipTime::resolve(rig, &sample, layers)
-        {
-            if let Some(row) = self.rows[..self.used].iter().find(|v| v.key == key) {
-                out.copy_sample(&row.pose);
-                return (PoseStats::default(), Some(key), true);
+        let source = self.plan(rig, &sample, layers);
+        let stats = if source.evaluates() {
+            rig.controlled_staged(keys, sample, out, layers)
+        } else {
+            PoseStats::default()
+        };
+        let (key, reused) = self.settle(source, out);
+        (stats, key, reused)
+    }
+
+    /// The first half of [`Self::sample`], without the work: where the pose
+    /// comes from. Plan all actors first, evaluate them in any order and on any
+    /// thread, then `settle` them in the order of the plans. That does what
+    /// `sample` does for one after the other.
+    pub fn plan(&mut self, rig: &Rig, sample: &Playback<'_>, layers: Blend<'_>) -> Source {
+        if self.limit == 0 {
+            return Source::Own;
+        }
+        let Some(key) = ClipTime::resolve(rig, sample, layers) else {
+            return Source::Own;
+        };
+        if let Some(row) = self.rows[..self.used].iter().position(|v| v.key == key) {
+            return Source::Read(key, row);
+        }
+        if self.used == self.limit {
+            return Source::Own;
+        }
+        let row = self.used;
+        match self.rows.get_mut(row) {
+            Some(entry) => entry.key = key,
+            None => self.rows.push(Entry { key, pose: Pose::default() }),
+        }
+        self.used += 1;
+        Source::Keep(key, row)
+    }
+
+    /// Leave a pose for the actors that read it, or read one. Returns the
+    /// clock that two equal palettes share, and whether the pose was reused.
+    pub fn settle(&mut self, source: Source, out: &mut Pose) -> (Option<ClipTime>, bool) {
+        match source {
+            Source::Own => (None, false),
+            Source::Keep(key, row) => {
+                self.rows[row].pose.copy_sample(out);
+                (Some(key), false)
             }
-            if self.used < self.limit {
-                let stats = rig.controlled_staged(keys, sample, out, layers);
-                if self.used == self.rows.len() {
-                    self.rows.push(Entry {
-                        key,
-                        pose: Pose::default(),
-                    });
-                }
-                let row = &mut self.rows[self.used];
-                row.key = key;
-                row.pose.copy_sample(out);
-                self.used += 1;
-                return (stats, Some(key), false);
+            Source::Read(key, row) => {
+                out.copy_sample(&self.rows[row].pose);
+                (Some(key), true)
             }
         }
-        (
-            rig.controlled_staged(keys, sample, out, layers),
-            None,
-            false,
-        )
     }
 
     /// Deterministic batch version of [`Self::sample`].
@@ -181,46 +219,12 @@ impl ClipSamples {
                 .collect();
         }
 
-        #[derive(Clone, Copy)]
-        enum Plan {
-            Hit(usize, ClipTime),
-            Populate(usize, ClipTime),
-            Direct,
-        }
-
-        // Phase 1: Assign cache slots in exact canonical index order.
-        let mut planned_keys: Vec<ClipTime> = self.rows[..self.used].iter().map(|r| r.key).collect();
-        let mut plans = Vec::with_capacity(len);
-        let mut eval_indices = Vec::with_capacity(len);
-        for i in 0..len {
-            let plan = if self.limit > 0
-                && let Some(key) = ClipTime::resolve(rig, &playbacks[i], layers[i])
-            {
-                if let Some(row_idx) = planned_keys.iter().position(|&k| k == key) {
-                    Plan::Hit(row_idx, key)
-                } else if planned_keys.len() < self.limit {
-                    let row_idx = planned_keys.len();
-                    planned_keys.push(key);
-                    eval_indices.push(i);
-                    Plan::Populate(row_idx, key)
-                } else {
-                    eval_indices.push(i);
-                    Plan::Direct
-                }
-            } else {
-                eval_indices.push(i);
-                Plan::Direct
-            };
-            plans.push(plan);
-        }
-
-        // Phase 2: Evaluate all non-reused poses in parallel into disjoint slots.
-        let mut eval_poses: Vec<Pose> = eval_indices.iter().map(|_| Pose::default()).collect();
-        // Swap caller-owned buffers in so inertialization caches and scratch allocations persist.
-        for (&actor_idx, temp) in eval_indices.iter().zip(eval_poses.iter_mut()) {
-            std::mem::swap(&mut out[actor_idx], temp);
-        }
-        let eval_items: Vec<(Playback<'_>, Blend<'_>)> = eval_indices
+        let plans: Vec<Source> =
+            playbacks.iter().zip(layers).map(|(p, &blend)| self.plan(rig, p, blend)).collect();
+        let own: Vec<usize> = (0..len).filter(|&i| plans[i].evaluates()).collect();
+        // The poses of the caller move over, so that their buffers persist.
+        let mut poses: Vec<Pose> = own.iter().map(|&i| std::mem::take(&mut out[i])).collect();
+        let items: Vec<(Playback<'_>, Blend<'_>)> = own
             .iter()
             .map(|&i| {
                 let p = &playbacks[i];
@@ -237,45 +241,21 @@ impl ClipSamples {
                 )
             })
             .collect();
-        let eval_stats = rig.evaluate_batch_staged(keys, &eval_items, &mut eval_poses);
-        let mut actor_stats = vec![PoseStats::default(); len];
-        for ((&actor_idx, temp), stat) in eval_indices
-            .iter()
-            .zip(eval_poses.into_iter())
-            .zip(eval_stats)
-        {
-            out[actor_idx] = temp;
-            actor_stats[actor_idx] = stat;
+        let evaluated = rig.evaluate_batch_staged(keys, &items, &mut poses);
+        let mut stats = vec![PoseStats::default(); len];
+        for ((&i, pose), stat) in own.iter().zip(poses).zip(evaluated) {
+            out[i] = pose;
+            stats[i] = stat;
         }
-
-        // Phase 3: Commit newly populated cache entries & fill reused outputs in canonical order.
-        let mut results = Vec::with_capacity(len);
-        for (i, plan) in plans.into_iter().enumerate() {
-            match plan {
-                Plan::Populate(row_idx, key) => {
-                    debug_assert_eq!(row_idx, self.used);
-                    if self.used == self.rows.len() {
-                        self.rows.push(Entry {
-                            key,
-                            pose: Pose::default(),
-                        });
-                    }
-                    let row = &mut self.rows[self.used];
-                    row.key = key;
-                    row.pose.copy_sample(&out[i]);
-                    self.used += 1;
-                    results.push((actor_stats[i], Some(key), false));
-                }
-                Plan::Hit(row_idx, key) => {
-                    out[i].copy_sample(&self.rows[row_idx].pose);
-                    results.push((PoseStats::default(), Some(key), true));
-                }
-                Plan::Direct => {
-                    results.push((actor_stats[i], None, false));
-                }
-            }
-        }
-        results
+        plans
+            .into_iter()
+            .zip(stats)
+            .zip(out)
+            .map(|((source, stats), pose)| {
+                let (key, reused) = self.settle(source, pose);
+                (stats, key, reused)
+            })
+            .collect()
     }
 }
 

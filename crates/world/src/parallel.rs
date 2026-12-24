@@ -13,7 +13,7 @@ use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 
 /// Upper bound on worker threads used by intra-tick world parallelism.
 pub const MAX_THREADS: usize = 16;
@@ -292,6 +292,22 @@ mod pool {
         where
             F: Fn(usize) + Sync,
         {
+            self.run(total_threads, true, f)
+        }
+
+        /// As [`Self::run_scoped`], but while another thread uses the pool the
+        /// caller does all the work itself instead of waiting for its turn.
+        pub(super) fn run_or_alone<F>(&self, total_threads: usize, f: &F)
+        where
+            F: Fn(usize) + Sync,
+        {
+            self.run(total_threads, false, f)
+        }
+
+        fn run<F>(&self, total_threads: usize, wait: bool, f: &F)
+        where
+            F: Fn(usize) + Sync,
+        {
             if total_threads <= 1 || IN_PARALLEL_SCOPE.with(Cell::get) {
                 f(0);
                 return;
@@ -305,7 +321,19 @@ mod pool {
             let prev_scope = IN_PARALLEL_SCOPE.with(|flag| flag.replace(true));
             let _scope_guard = ScopeGuard(prev_scope);
 
-            let mut state = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            let turn = if wait {
+                Some(self.dispatch.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                match self.dispatch.try_lock() {
+                    Ok(state) => Some(state),
+                    Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                }
+            };
+            let Some(mut state) = turn else {
+                f(0);
+                return;
+            };
             let desired_pool = (total_threads - 1).min(MAX_THREADS - 1);
             self.ensure_workers(&mut state.0, desired_pool);
             let pool_workers = state.0.min(desired_pool);
@@ -530,6 +558,37 @@ mod pool {
             assert_eq!(ran.load(Ordering::SeqCst), 1 + WORKERS);
         }
 
+        /// While one thread holds the pool, another that must not wait is done
+        /// before the first has finished.
+        #[test]
+        fn a_caller_that_must_not_wait_works_alone_beside_a_taken_pool() {
+            let pool = Pool::new();
+            let (taken, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            let ran = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    pool.run_scoped(WORKERS + 1, &|id| {
+                        if id == 0 {
+                            taken.store(true, Ordering::SeqCst);
+                            until(|| done.load(Ordering::SeqCst));
+                        }
+                    });
+                });
+                until(|| taken.load(Ordering::SeqCst));
+                pool.run_or_alone(WORKERS + 1, &|id| {
+                    assert_eq!(id, 0);
+                    ran.fetch_add(1, Ordering::SeqCst);
+                });
+                assert_eq!(ran.load(Ordering::SeqCst), 1);
+                done.store(true, Ordering::SeqCst);
+            });
+            // With the pool free again the workers help.
+            pool.run_or_alone(WORKERS + 1, &|_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                until(|| ran.load(Ordering::SeqCst) == 2 + WORKERS);
+            });
+        }
+
         fn message(result: std::thread::Result<()>) -> String {
             *result.expect_err("the pass must panic").downcast::<String>().unwrap()
         }
@@ -679,6 +738,24 @@ where
     T: Send,
     F: Fn(usize, &mut T) + Sync,
 {
+    claim_each(slice, threshold, true, f);
+}
+
+/// As [`par_for_each_mut_dynamic`], for a caller that must not wait for the
+/// work of another thread: while the pool is taken it does everything itself.
+pub fn par_for_each_mut_or_alone<T, F>(slice: &mut [T], threshold: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync,
+{
+    claim_each(slice, threshold, false, f);
+}
+
+fn claim_each<T, F>(slice: &mut [T], threshold: usize, wait: bool, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync,
+{
     let len = slice.len();
     if len == 0 {
         return;
@@ -697,10 +774,14 @@ where
             let item = unsafe { &mut *base.add(idx) };
             f(idx, item);
         };
-        pool::global().run_scoped(workers, &task);
+        if wait {
+            pool::global().run_scoped(workers, &task);
+        } else {
+            pool::global().run_or_alone(workers, &task);
+        }
         return;
     }
-    let _ = workers;
+    let _ = (workers, wait);
     for (idx, item) in slice.iter_mut().enumerate() {
         f(idx, item);
     }
