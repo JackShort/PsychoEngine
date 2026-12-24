@@ -3493,7 +3493,8 @@ pub struct Visuals {
     largest_page: [u32; 2],
     /// Advice on each model's clusters, for the report.
     advice: Value,
-    /// The model of each page of the hierarchy.
+    /// The nodes of each page of the hierarchy, and its model.
+    page_nodes: art::refinement::Contents,
     page_models: BTreeMap<u32, u32>,
     device: Device,
     planner: Box<Planner>,
@@ -3747,6 +3748,7 @@ impl Visuals {
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&pack::card_indices(&pack::starts(&stream.groups), &stream.indices, 0)));
         Ok(Some(Self {
             advice: crate::refinement::advice(&manifest.visuals),
+            page_nodes: art::refinement::Contents::new(&manifest.visuals.hierarchy),
             page_models: manifest.visuals.hierarchy.iter().flat_map(|g| g.nodes.iter().map(|n| (n.geometry[0], g.slot))).filter(|p| p.0 != 0).collect(),
             cuts,
             traced,
@@ -3786,7 +3788,7 @@ impl Visuals {
         mut stream: Stream,
     ) -> Result<bool, String> {
         if let Some(cuts)=self.cuts.as_mut().filter(|c|c.pages.contains(&id)){
-            art::refinement::verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
+            self.page_nodes.verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
             stream.pack_page();
             let words=pack::page_words(stream.triangles.len());
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;

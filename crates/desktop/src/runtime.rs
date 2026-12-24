@@ -1803,21 +1803,33 @@ fn remember(list: &mut Vec<SwapCheckpoint>, swap: SwapCheckpoint) {
     }
     list.push(swap);
 }
-struct Item {
-    /// A page id, or `-1 - slot` for a material layer.
+/// What a loader thread made of a file.
+enum Ready {
+    Page(Box<render::ReadyPage>),
+    Packet(Vec<u8>),
+}
+struct Packed {
+    /// `-1 - slot` for a material layer.
     id: i64,
     edge: u32,
     packet: Packet,
     offset: u32,
     background: bool,
 }
+enum Item {
+    Page(u32, Box<render::ReadyPage>),
+    Packed(Packed),
+}
 impl Item {
-    fn page(&self) -> bool {
-        !self.background && self.id >= 0
+    fn packed(&self) -> Option<&Packed> {
+        match self {
+            Self::Page(..) => None,
+            Self::Packed(p) => Some(p),
+        }
     }
     /// Whether its upload is only a copy: nothing is left to decode or encode.
     fn copy(&self) -> bool {
-        self.page() || encoded(&self.packet)
+        self.packed().is_none_or(|p| encoded(&p.packet))
     }
 }
 
@@ -1916,8 +1928,8 @@ pub struct Runtime {
     paging: usize,
     /// Edges of the material maps among the active reads.
     reading: Vec<(u32, u32)>,
-    tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
-    rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
+    tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Ready>)>,
+    rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Ready>)>,
     events: Vec<Event>,
     origin: Instant,
     /// Marked by the window host too. Outlives a replaced renderer.
@@ -2737,7 +2749,7 @@ impl Runtime {
             .map(|r| r.material_demand())
             .unwrap_or_default();
         let reading_extra = self.reading.iter().any(|r| r.1 > 512);
-        let staged = self.complete.iter().filter(|i| i.id < 0 && i.edge <= 512).map(|i| (-1 - i.id) as u32);
+        let staged = self.complete.iter().filter_map(Item::packed).filter(|i| i.id < 0 && i.edge <= 512).map(|i| (-1 - i.id) as u32);
         let bases: Vec<u32> = self.reading.iter().filter(|r| r.1 <= 512).map(|r| r.0).chain(staged).collect();
         Self::pick(&self.requests, &coverage, allow_extra, reading_extra, &bases).map(|i| self.requests.remove(i))
     }
@@ -2801,7 +2813,7 @@ impl Runtime {
     fn start_early(&mut self) {
         self.follow_goals();
         loop {
-            let staged = self.complete.iter().map(|i| i.edge);
+            let staged = self.complete.iter().filter_map(Item::packed).map(|i| i.edge);
             let edges: Vec<u32> = self.reading.iter().map(|r| r.1).chain(staged).collect();
             let Some(index) = Startup::start(&self.requests, self.active, &edges) else {
                 return;
@@ -2849,17 +2861,21 @@ impl Runtime {
         let generation = self.generation;
         let job = self.bundle.job(&name);
         let format = self.block_format();
+        let page = match (&kind, &self.view) {
+            (Loaded::Page(id), Some(View::Spatial(r))) => Some(r.page_reader(*id)),
+            _ => None,
+        };
         std::thread::spawn(move || {
             let result = job.and_then(|(reader, name, pin)| {
                 let bytes = reader.read(&name, &pin)?;
-                // Decompress textures, build mips and encode blocks off the
-                // presentation thread.
+                // Check and decode geometry, decompress textures, build mips
+                // and encode blocks off the presentation thread.
                 match kind {
                     Loaded::Material { edge, file, .. } => {
-                        render::prepare_tile(&bytes, format, (edge < file).then_some(edge))
+                        render::prepare_tile(&bytes, format, (edge < file).then_some(edge)).map(Ready::Packet)
                     }
-                    Loaded::Background => render::prepare_background(&bytes),
-                    Loaded::Page(_) => Ok(bytes),
+                    Loaded::Background => render::prepare_background(&bytes).map(Ready::Packet),
+                    Loaded::Page(_) => Ok(Ready::Page(Box::new(page.ok_or("No renderer for geometry")??.read(&bytes)?))),
                     Loaded::Virtual { .. } => unreachable!("virtual pages use load_virtual"),
                 }
             });
@@ -2888,7 +2904,7 @@ impl Runtime {
         };
         if let Some(bytes) = cached {
             std::thread::spawn(move || {
-                let result = render::prepare_virtual_page(&bytes, mask, format);
+                let result = render::prepare_virtual_page(&bytes, mask, format).map(Ready::Packet);
                 let _ = tx.send((generation, kind, None, result));
             });
             return;
@@ -2903,7 +2919,7 @@ impl Runtime {
                 }
                 Err(e) => (None, Err(e)),
             };
-            let _ = tx.send((generation, kind, raw, result));
+            let _ = tx.send((generation, kind, raw, result.map(Ready::Packet)));
         });
     }
     fn collect(&mut self) {
@@ -2917,6 +2933,10 @@ impl Runtime {
             } = kind
             {
                 let store_raw = (!from_cache).then_some(raw).flatten();
+                let result = result.map(|ready| match ready {
+                    Ready::Packet(packet) => packet,
+                    Ready::Page(_) => unreachable!("virtual pages load packets"),
+                });
                 if let Some(err) = self
                     .virtual_pages
                     .finish_job(vgen, slot, name, cache_key, store_raw, result)
@@ -2942,24 +2962,19 @@ impl Runtime {
             }
             match (kind, result) {
                 (Loaded::Virtual { .. }, _) => unreachable!(),
-                (Loaded::Page(id), Ok(bytes)) => self.complete.push_back(Item {
-                    id: id as i64,
-                    edge: 0,
-                    packet: Packet::new(bytes),
-                    offset: 0,
-                    background: false,
-                }),
+                (Loaded::Page(id), Ok(Ready::Page(page))) => self.complete.push_back(Item::Page(id, page)),
+                (Loaded::Page(_), Ok(_)) | (_, Ok(Ready::Page(_))) => unreachable!("only pages load geometry"),
                 (Loaded::Page(id), Err(e)) => {
                     self.failed.insert(id as i64);
                     self.notice("Detail unavailable. Keeping distant scenery.", e);
                 }
-                (Loaded::Material { slot, edge, .. }, Ok(bytes)) => self.complete.push_back(Item {
+                (Loaded::Material { slot, edge, .. }, Ok(Ready::Packet(bytes))) => self.complete.push_back(Item::Packed(Packed {
                     id: -(slot as i64) - 1,
                     edge,
                     packet: Packet::new(bytes),
                     offset: 0,
                     background: false,
-                }),
+                })),
                 (Loaded::Material { slot, edge, extra, .. }, Err(e)) => {
                     if extra {
                         self.detail_jobs.remove(&slot);
@@ -2977,13 +2992,13 @@ impl Runtime {
                         e,
                     );
                 }
-                (Loaded::Background, Ok(bytes)) => self.complete.push_back(Item {
+                (Loaded::Background, Ok(Ready::Packet(bytes))) => self.complete.push_back(Item::Packed(Packed {
                     id: 0,
                     edge: 0,
                     packet: Packet::new(bytes),
                     offset: 0,
                     background: true,
-                }),
+                })),
                 (Loaded::Background, Err(e)) => {
                     self.notice("Extra sky detail unavailable. Keeping the base sky.", e)
                 }
@@ -2996,14 +3011,20 @@ impl Runtime {
         let Some(View::Spatial(r)) = &mut self.view else {
             return false;
         };
-        let Some(mut item) = self.complete.pop_front() else {
-            return false;
+        let mut item = match self.complete.pop_front() {
+            None => return false,
+            Some(Item::Packed(item)) => item,
+            Some(Item::Page(id, page)) => {
+                if let Err(e) = r.install_page(*page) {
+                    self.failed.insert(id as i64);
+                    self.notice("Detail unavailable. Keeping distant scenery.", e);
+                }
+                return true;
+            }
         };
         let p = &item.packet;
         let applied = if item.background {
             r.background_slice(p, item.offset)
-        } else if item.id >= 0 {
-            r.page(item.id as u32, p).map(|_| 0)
         } else if item.edge > 512 && prepared(p) {
             // Keep one prepared packet and yield to ready mesh pages
             // between bounded whole-row uploads.
@@ -3023,11 +3044,11 @@ impl Runtime {
             Ok(offset) => {
                 item.offset = offset;
                 // The renderer takes one map's rows at a time.
-                let sliced = |i: &Item| !i.background && i.id < 0 && i.edge > 512;
-                if sliced(&item) && self.complete.iter().any(sliced) {
-                    self.complete.push_front(item);
+                let sliced = |i: &Packed| !i.background && i.edge > 512;
+                if sliced(&item) && self.complete.iter().filter_map(Item::packed).any(sliced) {
+                    self.complete.push_front(Item::Packed(item));
                 } else {
-                    self.complete.push_back(item);
+                    self.complete.push_back(Item::Packed(item));
                 }
             }
             Err(e) if item.background => {
@@ -3035,7 +3056,7 @@ impl Runtime {
             }
             Err(e) => {
                 self.failed.insert(item.id);
-                if item.id < 0 && let Some(startup) = &mut self.startup {
+                if let Some(startup) = &mut self.startup {
                     startup.unavailable((-1 - item.id) as u32, item.edge);
                 }
                 self.notice("Detail unavailable. Keeping distant scenery.", e);
@@ -3070,7 +3091,7 @@ impl Runtime {
         // is a quarter of that, so only the reads are bounded.
         let blocks = self.block_format() != 0;
         let reads = if blocks { PLAY_READS } else { 2 };
-        let staged = self.complete.iter().filter(|i| !i.page()).count();
+        let staged = self.complete.iter().filter_map(Item::packed).count();
         while !self.requests.is_empty() && self.active < reads && staged < reads {
             let allow_extra = if blocks {
                 // Two at a time, and the third read stays free for base maps.
@@ -3102,7 +3123,7 @@ impl Runtime {
                 self.held.remove(&id);
             }
         }
-        let mut pages = self.paging + self.complete.iter().filter(|i| i.page()).count();
+        let mut pages = self.paging + self.complete.iter().filter(|i| i.packed().is_none()).count();
         if pages >= PLAY_PAGES {
             return;
         }

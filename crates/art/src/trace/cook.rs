@@ -327,6 +327,11 @@ pub fn scenery(g: &Geometry, budget: usize) -> Scenery {
 /// triangles of large models when the drawn ones do not fit. Placements are
 /// visited in the order the cooker gave them slots.
 pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked {
+    cook_with(project, catalog, base, &crate::work::Bare)
+}
+/// Like [`cook`], with coarser triangles from the shelf where it has them.
+#[cfg_attr(not(feature = "cook"), allow(unused_variables))]
+pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shelf: &dyn crate::work::Shelf) -> Cooked {
     // A program that blends with what lies behind it is never traced.
     fn sheer(project: &Project, v: &Visual) -> bool {
         v.materials.is_empty()
@@ -382,7 +387,7 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked
     }
     #[cfg(feature = "cook")]
     {
-        cooked.coarse = coarse::fit(catalog, &mut base.visuals, &found, MODEL_ROWS);
+        cooked.coarse = coarse::fit(catalog, &mut base.visuals, &found, MODEL_ROWS, shelf);
     }
     for Found { slot, imported, pieces, .. } in found {
         let mut triangles = model_triangles(&catalog.models[slot as usize], &base.visuals, &pieces, imported, cooked.coarse(slot as usize));

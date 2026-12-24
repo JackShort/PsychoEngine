@@ -6,7 +6,8 @@
 //! triangles that only rays see.
 use super::{Coarse, Found, INSTANCE_ROWS, MODEL_TRIANGLES, closed, corners, piece_indices, rigid_piece};
 use crate::trace::Bounds;
-use crate::visual::{Catalog, Stream};
+use crate::visual::{Catalog, Model, Stream};
+use crate::work::{Reader, Shelf, Writer, spread};
 use meshopt::{SimplifyOptions as Options, VertexDataAdapter};
 use std::collections::BTreeMap;
 
@@ -34,6 +35,8 @@ struct Large {
     /// The furthest that this model may stray, in metres.
     limit: f32,
     triangles: usize,
+    /// Names what the coarser versions are made from.
+    source: String,
 }
 /// A model's triangles for rays, per piece. A piece without any is traced
 /// as it is drawn.
@@ -43,17 +46,59 @@ struct Version {
     error: f32,
     runs: Vec<Vec<u32>>,
 }
+impl Version {
+    fn write(&self, model: &Model) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.number(self.triangles as u64);
+        w.floats(&[self.error]);
+        w.number(self.runs.len() as u64);
+        self.runs.iter().for_each(|run| w.run(&relative(run, model.vertex_base)));
+        w.0
+    }
+    fn read(bytes: &[u8], model: &Model) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let (triangles, [error]) = (usize::try_from(r.number()?).ok()?, r.floats()?);
+        let runs = (0..r.count()?)
+            .map(|_| Some(r.run(model.vertex_count as usize)?.into_iter().map(|i| i + model.vertex_base).collect()))
+            .collect::<Option<Vec<_>>>()?;
+        (r.0.is_empty() && (runs.is_empty() || runs.len() == model.pieces.len())).then_some(Self { triangles, error, runs })
+    }
+}
+fn relative(run: &[u32], base: u32) -> Vec<u32> {
+    run.iter().map(|i| i - base).collect()
+}
 impl Large {
     /// More than any scene has room for past the limit of one tree.
     fn rows(&self, triangles: usize) -> usize {
         if triangles > MODEL_TRIANGLES { 1 << 40 } else { self.trees * rows(triangles) }
     }
+    fn source(&self, catalog: &Catalog, stream: &Stream) -> String {
+        static CODE: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| world::digest(concat!(include_str!("coarse.rs"), include_str!("../../../Cargo.toml")).as_bytes()));
+        let model = &catalog.models[self.slot];
+        let vertices = &stream.vertices[model.vertex_base as usize..][..model.vertex_count as usize];
+        let points: Vec<_> = vertices.iter().map(|v| v.pos).collect();
+        let runs: Vec<_> = (0..model.pieces.len())
+            .filter(|&k| self.pieces[k])
+            .filter_map(|k| Some((k, world::digest(bytemuck::cast_slice(&relative(piece_indices(model, k, stream, None)?.0, model.vertex_base))))))
+            .collect();
+        format!("coarse {} {} {runs:?}", *CODE, world::digest(bytemuck::cast_slice(&points)))
+    }
     /// The model within `bound` metres, or as drawn where that saves little.
-    fn within(&self, bound: f32, catalog: &Catalog, stream: &Stream) -> Version {
-        let drawn = Version { triangles: self.triangles, ..Default::default() };
+    fn within(&self, bound: f32, catalog: &Catalog, stream: &Stream, shelf: &dyn Shelf) -> Version {
         if self.triangles < LEAST {
-            return drawn;
+            return Version { triangles: self.triangles, ..Default::default() };
         }
+        let model = &catalog.models[self.slot];
+        let key = world::digest(format!("{} {} {}", self.source, bound.min(self.limit).to_bits(), self.scale.to_bits()).as_bytes());
+        if let Some(ready) = shelf.find(&key).and_then(|b| Version::read(&b, model)) {
+            return ready;
+        }
+        let made = self.simplify(bound, catalog, stream);
+        shelf.keep(&key, &made.write(model));
+        made
+    }
+    fn simplify(&self, bound: f32, catalog: &Catalog, stream: &Stream) -> Version {
         let model = &catalog.models[self.slot];
         let mut out = Version { runs: vec![vec![]; model.pieces.len()], ..Default::default() };
         for (k, run) in out.runs.iter_mut().enumerate().filter(|(k, _)| self.pieces[*k]) {
@@ -65,7 +110,7 @@ impl Large {
                 *run = r;
             }
         }
-        if out.triangles + out.triangles / 16 < self.triangles { out } else { drawn }
+        if out.triangles + out.triangles / 16 < self.triangles { out } else { Version { triangles: self.triangles, ..Default::default() } }
     }
 }
 
@@ -91,35 +136,11 @@ fn simplify(indices: &[u32], stream: &Stream, error: f32) -> Option<(Vec<u32>, f
     (!out.is_empty() && out.len() < indices.len() && lost.is_finite()).then(|| (out.into_iter().map(|i| original[i as usize]).collect(), lost))
 }
 
-/// `make` for every model, on all processors. The largest take the longest,
-/// so each thread takes the next one that is free.
-fn spread<T: Default + Send>(models: &[Large], make: impl Fn(&Large) -> T + Sync) -> Vec<T> {
-    let mut order: Vec<usize> = (0..models.len()).collect();
-    order.sort_by_key(|&k| std::cmp::Reverse(models[k].triangles));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(models.len());
-    let mut out: Vec<T> = std::iter::repeat_with(T::default).take(models.len()).collect();
-    std::thread::scope(|scope| {
-        let work = || {
-            let mut made = vec![];
-            while let Some(&k) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                made.push((k, make(&models[k])));
-            }
-            made
-        };
-        let running: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        for (k, made) in running.into_iter().flat_map(|t| t.join().expect("a simplifying thread")) {
-            out[k] = made;
-        }
-    });
-    out
-}
-
 /// Coarser triangles for the models when they do not fit `budget` rows as
 /// drawn. All of them get the smallest bound with which they fit together.
 /// The room left over then goes to finer versions, smallest models first.
 /// The triangles are added to the stream.
-pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budget: usize) -> Vec<Coarse> {
+pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budget: usize, shelf: &dyn Shelf) -> Vec<Coarse> {
     let mut models: BTreeMap<u32, Large> = BTreeMap::new();
     let mut placements = 0;
     for f in found {
@@ -132,6 +153,7 @@ pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budge
             scale: 0.,
             limit: 0.,
             triangles: 0,
+            source: String::new(),
         });
         m.trees += f.looks;
         m.scale = m.scale.max(f.scale);
@@ -146,8 +168,12 @@ pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budge
     if models.iter().map(|m| m.rows(m.triangles)).sum::<usize>() <= spare {
         return vec![];
     }
+    let sources = spread(&models, |m| m.triangles, |m| m.source(catalog, stream));
+    for (m, source) in models.iter_mut().zip(sources) {
+        m.source = source;
+    }
     let all = |bound: f32| -> (usize, Vec<Version>) {
-        let versions = spread(&models, |m| m.within(bound, catalog, stream));
+        let versions = spread(&models, |m| m.triangles, |m| m.within(bound, catalog, stream, shelf));
         (models.iter().zip(&versions).map(|(m, v)| m.rows(v.triangles)).sum(), versions)
     };
     // The coarsest versions serve when nothing fits: the player takes models
@@ -175,7 +201,7 @@ pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budge
             continue;
         }
         for &bound in BOUNDS[..high].iter().rev() {
-            let finer = m.within(bound, catalog, stream);
+            let finer = m.within(bound, catalog, stream, shelf);
             let more = m.rows(finer.triangles).saturating_sub(m.rows(versions[k].triangles));
             if more > room {
                 break;
@@ -209,6 +235,7 @@ pub(super) fn fit(catalog: &Catalog, stream: &mut Stream, found: &[Found], budge
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::{Bare, Drawer};
     use crate::visual::{Model, ModelVertex, Piece};
     use crate::{Vec3, vec2, vec3};
 
@@ -219,7 +246,7 @@ mod tests {
         // A rolling ground of two pieces that share a border, a small slab, and
         // a sheet with more triangles than one tree takes.
         for (name, cells, size, starts) in [("ground", 96u32, 96f32, vec![0f32, 96.]), ("slab", 20, 2., vec![0.]), ("giant", 520, 520., vec![0.])] {
-            let mut model = Model { source: name.into(), ..Default::default() };
+            let mut model = Model { source: name.into(), vertex_base: stream.vertices.len() as u32, ..Default::default() };
             for start in starts {
                 let (base, first) = (stream.vertices.len() as u32, stream.indices.len());
                 for z in 0..=cells {
@@ -237,18 +264,29 @@ mod tests {
                 }
                 model.pieces.push(Piece::measure(&stream, first).unwrap());
             }
+            model.vertex_count = stream.vertices.len() as u32 - model.vertex_base;
             catalog.models.push(model);
         }
         let found: Vec<Found> = (0..2).map(|slot| Found { slot, imported: true, pieces: vec![true; catalog.models[slot as usize].pieces.len()], placements: 1, looks: 1, scale: 1. }).collect();
         let drawn = stream.indices.clone();
-        assert!(fit(&catalog, &mut stream, &found, 1 << 20).is_empty() && stream.traced.is_empty());
+        assert!(fit(&catalog, &mut stream, &found, 1 << 20, &Bare).is_empty() && stream.traced.is_empty());
         let giant = Found { slot: 2, imported: true, pieces: vec![true], placements: 1, looks: 1, scale: 1. };
-        assert!(fit(&catalog, &mut stream, &[giant], 1 << 22)[0].pieces[0][1] as usize / 3 <= MODEL_TRIANGLES);
+        assert!(fit(&catalog, &mut stream, &[giant], 1 << 22, &Bare)[0].pieces[0][1] as usize / 3 <= MODEL_TRIANGLES);
         stream.traced.clear();
 
         let budget = 20_000;
-        let coarse = fit(&catalog, &mut stream, &found, budget);
+        let coarse = fit(&catalog, &mut stream, &found, budget, &Bare);
         assert_eq!(stream.indices, drawn, "what is drawn stays");
+        // The next cook takes the same from the shelf.
+        let (drawer, first) = (Drawer::default(), (serde_json::to_string(&coarse).unwrap(), stream.traced.clone()));
+        for reused in [false, true] {
+            stream.traced.clear();
+            let coarse = fit(&catalog, &mut stream, &found, budget, &drawer);
+            assert!((serde_json::to_string(&coarse).unwrap(), stream.traced.clone()) == first);
+            // Two bounds past a model's own limit are one, so the first takes some too.
+            let (made, taken) = drawer.count();
+            assert!((made == 0) == reused && taken > 0, "{made} made, {taken} taken");
+        }
         let triangles = |slot: usize, coarse: Option<&Coarse>| -> usize {
             (0..catalog.models[slot].pieces.len()).map(|k| piece_indices(&catalog.models[slot], k, &stream, coarse).unwrap().0.len() / 3).sum()
         };

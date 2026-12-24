@@ -1944,7 +1944,6 @@ mod tests {
 
     #[test]
     fn a_sealed_mixed_stream_bank_plays_graphs_one_shots_and_cursors() {
-        use sha2::{Digest, Sha256};
         use std::{
             fs,
             time::{Duration, Instant, SystemTime},
@@ -1975,7 +1974,7 @@ mod tests {
         for (id, bytes) in [("long", &ima), ("short", &lossless)] {
             let name = format!("audio/{id}.wav");
             fs::write(dir.join(&name), bytes).unwrap();
-            manifest["files"][name] = json!({"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))});
+            manifest["files"][name] = json!({"bytes":bytes.len(),"sha256":crate::bundle::hex(bytes)});
         }
         fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let library = Library::new(&Bundle::open(&dir).unwrap());

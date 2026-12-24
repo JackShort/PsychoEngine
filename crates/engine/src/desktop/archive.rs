@@ -195,7 +195,7 @@ fn blocks(mut from: impl Read, mut each: impl FnMut(&[u8]) -> Result<()>) -> Res
         bytes += n as u64;
         each(&block[..n])?;
         if n < block.len() {
-            return Ok((bytes, format!("{:x}", sha.finalize())));
+            return Ok((bytes, crate::pack::hex(&sha.finalize())));
         }
     }
 }

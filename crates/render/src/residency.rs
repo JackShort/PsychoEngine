@@ -372,17 +372,18 @@ impl Residency{
         let bytes=self.bytes(v,i);
         // Plan the evictions on a copy first. A refusal must leave every
         // resident page in place.
-        let order=self.candidates(demand);
+        let mut order=None;
         let mut trial=(self.vertices.clone(),self.indices.clone(),self.used);
         let (mut take,mut extra)=(0,0);
         let scattered=loop{
-            let spare=order.get(take);
-            if trial.2+bytes<=self.limit&&let (Some(a),Some(b))=(trial.0.opening(v),trial.1.opening(i)){
-                // Room enough, though maybe scattered. Sliding a few pages
-                // together opens a run. Where many would have to slide, more
-                // pages that no view needs leave instead, up to a point.
-                let near=a.cost<=v.saturating_mul(SPREAD)&&b.cost<=i.saturating_mul(SPREAD);
-                if near||spare.is_none()||extra>=bytes*SPREAD as usize{break a.cost>0||b.cost>0}
+            let room=if trial.2+bytes<=self.limit{trial.0.opening(v).zip(trial.1.opening(i))}else{None};
+            // Room enough, though maybe scattered. Sliding a few pages
+            // together opens a run. Where many would have to slide, more
+            // pages that no view needs leave instead, up to a point.
+            if let Some((a,b))=&room&&a.cost<=v.saturating_mul(SPREAD)&&b.cost<=i.saturating_mul(SPREAD){break a.cost>0||b.cost>0}
+            let spare=order.get_or_insert_with(||self.candidates(demand)).get(take);
+            if let Some((a,b))=room{
+                if spare.is_none()||extra>=bytes*SPREAD as usize{break a.cost>0||b.cost>0}
                 extra+=self.entries[spare.unwrap()].bytes;
             }
             let Some(victim)=spare else{self.deferred+=1;return None};
@@ -392,7 +393,7 @@ impl Residency{
             trial.2-=e.bytes;
             take+=1;
         };
-        let evicted=order[..take].to_vec();
+        let evicted=order.map_or(vec![],|mut o|{o.truncate(take);o});
         for &p in &evicted{self.remove(p)}
         let moves=if scattered{self.gather(v,i)}else{vec![]};
         let (a,b)=self.place(v,i).expect("planned allocation");

@@ -115,6 +115,41 @@ mod cooker{
     source
  }
 
+ /// The next cook takes what it can from the shelf, writes the same files as
+ /// one without it, and makes only the model that changed.
+ #[test]
+ fn a_cook_makes_only_the_model_that_changed(){
+    let mut p=scene();
+    p.assets.insert("other".into(),p.assets["panels"].clone());
+    let mut e=p.scene.entities[0].clone();
+    e.id="other".into();
+    e.components.visual.as_mut().unwrap().asset=Some("other".into());
+    p.scene.entities.push(e);
+    let other=|height:f32|{
+        let mut m=grid();
+        m.stream.vertices.iter_mut().for_each(|v|v.pos[2]*=height);
+        m.model.pieces[0]=Piece::measure(&m.stream,0).unwrap();
+        m
+    };
+    let make=|height:f32,shelf:&dyn crate::work::Shelf|{
+        let models=BTreeMap::from([("panels".to_owned(),grid()),("other".to_owned(),other(height))]);
+        let made=crate::props::cook_with_surfaces(&p,&BTreeMap::new(),models,None,shelf).unwrap();
+        assert_eq!(made.index.visuals.hierarchy.len(),2);
+        (serde_json::to_vec(&made.index).unwrap(),made.pages)
+    };
+    let drawer=crate::work::Drawer::default();
+    let fresh=[2.,3.].map(|height|make(height,&crate::work::Bare));
+    assert!(fresh[0]!=fresh[1]);
+    for (height,counts) in [(2.,(2,0)),(2.,(0,2)),(3.,(1,1)),(2.,(0,2))]{
+        assert!(make(height,&drawer)==fresh[usize::from(height==3.)],"{height}");
+        assert_eq!(drawer.count(),counts,"{height}");
+    }
+    // A damaged part is made again.
+    drawer.0.lock().unwrap().0.values_mut().for_each(|part|part.truncate(part.len()/2));
+    assert!(make(2.,&drawer)==fresh[0]);
+    assert_eq!(drawer.count().0,2);
+ }
+
  #[test]
  fn skinned_nodes_bound_every_joint_and_keep_weights_where_the_dominant_joint_changes(){
     let source=skinned();
@@ -594,6 +629,13 @@ mod cooker{
         let (page,mut bytes)=geometry.encode(id,"cluster",id);
         let data=Geometry::decode(&page,&bytes).unwrap().visuals;
         verify(&roundtrip.visuals.hierarchy,id,&data.vertices,&data.indices).unwrap();
+        // Checking a page by itself says the same, and other pages' vertices fail both ways.
+        let contents=Contents::new(&roundtrip.visuals.hierarchy);
+        contents.verify(&roundtrip.visuals.hierarchy,id,&data.vertices,&data.indices).unwrap();
+        let moved=data.vertices.iter().map(|v|{let mut v=*v;v.pos[1]+=1e3;v}).collect::<Vec<_>>();
+        assert!(verify(&roundtrip.visuals.hierarchy,id,&moved,&data.indices).is_err());
+        assert!(contents.verify(&roundtrip.visuals.hierarchy,id,&moved,&data.indices).is_err());
+        contents.verify(&roundtrip.visuals.hierarchy,u32::MAX,&moved,&data.indices).unwrap();
         *bytes.last_mut().unwrap()^=1;
         assert!(Geometry::decode(&page,&bytes).is_err());
     }
@@ -656,7 +698,7 @@ mod cooker{
     p.scene.entities.truncate(2);
     p.scene.entities[0].components.driver=None;
     p.scene.entities[0].components.visual.as_mut().unwrap().clip=Some("wave".into());
-    assert_eq!(super::super::pages::Models::new(&p,&BTreeMap::new()).cook_reason("panels"),Some("clustered"));
+    assert_eq!(super::super::pages::Models::new(&p,&BTreeMap::new(),&crate::work::Bare).cook_reason("panels"),Some("clustered"));
     p.scene.entities[0].components.visual.as_mut().unwrap().clip=None;
     p.scene.entities[1].components.visual.as_mut().unwrap().opacity=0.5;
     assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
@@ -692,7 +734,7 @@ mod cooker{
     let asset_settings = web_project.assets["panels"].settings.clone();
     // Near the portable 1056 page ID ceiling: web/portable refuses clustering with
     // "page budget", while desktop-native continues past 1056 into NATIVE_MAX_PAGE_ID.
-    let mut web_models = Models::new(&web_project, &BTreeMap::from([("panels".into(), grid())]));
+    let mut web_models = Models::new(&web_project, &BTreeMap::from([("panels".into(), grid())]), &crate::work::Bare);
     let mut web_data = grid();
     let mut web_groups = vec![];
     let mut web_pages = BTreeMap::new();
@@ -702,7 +744,7 @@ mod cooker{
     assert_eq!(web_reason, "page budget");
     assert!(web_pages.is_empty());
 
-    let mut native_models = Models::new(&native_project, &BTreeMap::from([("panels".into(), grid())]));
+    let mut native_models = Models::new(&native_project, &BTreeMap::from([("panels".into(), grid())]), &crate::work::Bare);
     let mut native_data = grid();
     let mut native_groups = vec![];
     let mut native_pages = BTreeMap::new();

@@ -1792,10 +1792,13 @@ impl Renderer{
    }
    pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{
       self.steady.world.install(&self.queue,id,data).map_err(err)?;
+      self.page_ready(id);
+      Ok(())
+   }
+   fn page_ready(&mut self,id:u32){
       // A page of clusters shows in the next cut, which the sun's casters
       // follow at their own pace. Lamps cast from what is always resident.
       if !self.steady.world.clusters(id){self.steady.local.plan.clear();self.steady.distant.invalidate();}
-      Ok(())
    }
    /// Select the display resolve for the next draw, independently of render
    /// scale and the temporal setting on individual render-to-texture cameras.

@@ -46,7 +46,7 @@ pub(in super::super) struct Remainder<'a, T> {
     pub low: &'a [u32],
     pub detail: &'a [u32],
     pub owners: &'a [usize],
-    pub packed: &'a BTreeMap<u32, u32>,
+    pub packed: &'a crate::refinement::Places,
 }
 impl<T: Point> Remainder<'_, T> {
     pub(in super::super) fn supplement(
@@ -164,7 +164,7 @@ mod tests {
         if repeated {
             votes.vote(&[0], 128, 2).unwrap()
         }
-        Selection::new(votes, &POINTS, faces, &BTreeMap::new())
+        Selection::new(votes, &POINTS, faces, &Default::default())
     }
 
     #[test]
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn extra_faces_share_winding_vertex_and_branch_limits() {
         let selected = choices(&DETAIL, 2, false);
-        let packed = (0..7).map(|v| (v, v)).collect::<BTreeMap<_, _>>();
+        let packed = (0..7).map(|v| (v, v)).collect();
         let test = |mut work, mut bytes, mut branches: [usize; 2], held: Vec<u32>| {
             let mut extra = [held, Vec::new()];
             Remainder {

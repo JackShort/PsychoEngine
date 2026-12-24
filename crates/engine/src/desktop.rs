@@ -316,7 +316,7 @@ fn source_digest(root: &Path) -> Result<Option<String>> {
     for (name, path) in files {
         state.update(format!("{name}\0{}\n", pack::sha(&fs::read(path)?)));
     }
-    Ok(Some(format!("{:x}", state.finalize())))
+    Ok(Some(pack::hex(&state.finalize())))
 }
 /// Write the verified program under its game's name.
 pub fn write_program(path: &Path, bytes: &[u8]) -> Result<()> {

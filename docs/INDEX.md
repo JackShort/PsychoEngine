@@ -136,6 +136,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [binding-budget.md](binding-budget.md) | WebGPU resource binding slot layout and limits across shader stages. |
 | [clustered-geometry.md](clustered-geometry.md) | Meshlet cluster hierarchies and streaming residency for dense static geometry (`clustered: true`). |
 | [quality-notices.md](quality-notices.md) | What the engine says when memory, triangles, lamps or another limit makes the picture worse than asked, and where it says it. |
+| [incremental-cooks.md](incremental-cooks.md) | What a preview or build keeps from the last one, so that only changed models are prepared again. |
 | [packed-geometry.md](packed-geometry.md) | How the vertices and triangles of models are packed for the graphics card, what stays exact and what it saves. |
 | [foliage.md](foliage.md) | Masked foliage prototypes, screen coverage accounting, and delayed detail page handling. |
 | [near-support.md](near-support.md) | Extra near-support geometry (`models.refinement`) to preserve close-up outlines while detail streams. |

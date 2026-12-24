@@ -28,7 +28,7 @@ fn copy(input: impl Read, mut out: impl Write, size: u64) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     ensure!(count == size, "expected {size} bytes, received {count}");
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::pack::hex(&hasher.finalize()))
 }
 
 fn obtain(item: &Asset, to: &Path) -> Result<()> {
@@ -111,7 +111,7 @@ fn tree(rows: &Entries) -> String {
         sha.update(label.as_bytes());
         sha.update(b"\n");
     }
-    format!("{:x}", sha.finalize())
+    crate::pack::hex(&sha.finalize())
 }
 fn unpack(item: &Asset, archive: &Path, root: &Path, node: bool) -> Result<()> {
     let input = BufReader::new(File::open(archive)?);
@@ -142,7 +142,7 @@ fn unpack(item: &Asset, archive: &Path, root: &Path, node: bool) -> Result<()> {
                 safe(&target)?;
                 rows.insert(
                     name.clone(),
-                    format!("l{:x}", Sha256::digest(target.as_bytes())),
+                    format!("l{}", crate::pack::sha(target.as_bytes())),
                 );
                 links.push((name, target));
             } else {
@@ -205,8 +205,8 @@ fn inspect(root: &Path, dir: &Path, entries: &mut Entries) -> Result<()> {
         } else if kind.is_symlink() {
             let target = fs::read_link(&path)?;
             format!(
-                "l{:x}",
-                Sha256::digest(target.to_str().context("invalid link")?.as_bytes())
+                "l{}",
+                crate::pack::sha(target.to_str().context("invalid link")?.as_bytes())
             )
         } else {
             bail!("unexpected browser cache entry {}", path.display())

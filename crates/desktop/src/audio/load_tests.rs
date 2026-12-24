@@ -76,7 +76,6 @@ impl Busy {
     }
     /// Before anything is loaded.
     fn idle(name: &str) -> Self {
-        use sha2::{Digest, Sha256};
         let dir = std::env::temp_dir().join(format!("pe-audio-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("audio")).unwrap();
         let mut manifest = json!({"schema":1,"build":"busy","files":{}});
@@ -84,7 +83,7 @@ impl Busy {
             let bytes = cook(rate, &song(rate, frames, channels)).0;
             let file = format!("audio/{id}.wav");
             std::fs::write(dir.join(&file), &bytes).unwrap();
-            manifest["files"][file] = json!({"bytes":bytes.len(),"sha256":format!("{:x}", Sha256::digest(&bytes))});
+            manifest["files"][file] = json!({"bytes":bytes.len(),"sha256":crate::bundle::hex(&bytes)});
         }
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let library = Library::new(&Bundle::open(&dir).unwrap());
@@ -220,7 +219,7 @@ fn what_a_busy_scene_costs() {
     println!("inspect {inspect:?}, pause {:?}", start.elapsed());
     let start = Instant::now();
     busy.mixer.scene("playing", busy.tick);
-    println!("resume {:?}, samples {:x}", start.elapsed(), hash.finalize());
+    println!("resume {:?}, samples {:02x?}", start.elapsed(), hash.finalize());
 }
 
 /// The same scene as a film mixes it.
@@ -240,7 +239,7 @@ fn what_a_film_hears_of_a_busy_scene() {
         hash.update(bytemuck::cast_slice(&out));
     }
     let summary = busy.mixer.offline_summary();
-    println!("film samples {:x}, cues {}, late {}", hash.finalize(), summary["cues"], summary["late"]);
+    println!("film samples {:02x?}, cues {}, late {}", hash.finalize(), summary["cues"], summary["late"]);
 }
 
 /// Opens the default device for a second, and plays silence.

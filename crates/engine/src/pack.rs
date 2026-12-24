@@ -96,7 +96,8 @@ fn runtime_uses_installation_not_build_paths() {
     }
     assert_eq!(install_root(Path::new("elsewhere/engine")),None);
 }
-pub fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+pub fn sha(bytes:&[u8])->String{hex(&Sha256::digest(bytes))}
+pub(crate) fn hex(digest:&[u8])->String{digest.iter().map(|b|format!("{b:02x}")).collect()}
 pub fn mime(name:&str)->&'static str{
     match name.rsplit('.').next().unwrap_or(""){
       "html"=>"text/html; charset=utf-8","js"|"mjs"=>"text/javascript; charset=utf-8","json"=>"application/json",
@@ -368,7 +369,9 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
 
    let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
-   for (name,data) in &files{hash.update(name.as_bytes());hash.update(blake3::hash(data).as_bytes());}
+   let list:Vec<_>=files.iter().collect();
+   let digests=each(&list,|(_,data)|Ok(blake3::hash(data)))?;
+   for ((name,_),digest) in list.iter().zip(digests){hash.update(name.as_bytes());hash.update(digest.as_bytes());}
    let id=hash.finalize().to_hex().as_str()[..20].to_string();
    let folder=format!("app-{id}");
    fs::create_dir_all(dest)?;
@@ -381,8 +384,9 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
+   let adopted=reuse.adopt(dest,&folder,&list,startup)?;
    // Files that an earlier build could lend go one by one, as they share a folder.
-   let (lent,fresh):(Vec<_>,Vec<_>)=files.iter().partition(|(_,data)|reuse.could_lend(data));
+   let (lent,fresh):(Vec<_>,Vec<_>)=files.iter().filter(|(name,_)|!adopted.contains_key(*name)).partition(|(_,data)|reuse.could_lend(data));
    let made=each(&fresh,|(name,data)|{
       let relative=format!("{folder}/{name}");
       emit_with_options(dest,&relative,data,startup(name),options)
@@ -391,6 +395,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    for (name,data) in lent{
       items.push((name,reuse.emit(dest,name,&format!("{folder}/{name}"),data,startup(name))?));
    }
+   items.extend(files.keys().filter_map(|name|Some((name,adopted.get(name)?.clone()))));
    for (name,item) in items{
       if item["brotli"]["only"]==1{compressed_only_files+=1;}
       let bytes=item["transfer"].as_u64().unwrap_or(0);

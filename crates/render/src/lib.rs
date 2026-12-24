@@ -58,6 +58,8 @@ mod residency;
 pub mod visual;
 mod surfaces;
 mod stream;
+#[cfg(not(target_arch="wasm32"))]
+pub use stream::{PageReader,ReadyPage};
 mod levels;
 mod camera_arm;
 #[doc(hidden)]

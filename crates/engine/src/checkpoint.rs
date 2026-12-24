@@ -5,7 +5,7 @@
 //! digest of its name and contents. One that is damaged, cut off or copied over another
 //! counts as missing.
 use crate::store;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -60,7 +60,7 @@ fn seal(path: &Path, body: &[u8]) -> blake3::Hash {
 }
 /// Other processes read here, so a file appears complete or not at all. It is not
 /// flushed: one that a power failure cuts off fails its digest.
-fn put(path: &Path, body: &[u8]) -> Result<()> {
+pub(crate) fn put(path: &Path, body: &[u8]) -> Result<()> {
     let part = path.with_extension(format!("{}.part", std::process::id()));
     let done = fs::write(&part, [seal(path, body).as_bytes(), body].concat())
         .and_then(|()| fs::rename(&part, path));
@@ -69,22 +69,26 @@ fn put(path: &Path, body: &[u8]) -> Result<()> {
     }
     Ok(done?)
 }
+/// What `put` wrote there, if the file is whole.
+pub(crate) fn get(path: &Path) -> Option<Vec<u8>> {
+    let mut data = fs::read(path).ok()?;
+    let (digest, body) = data.split_at_checked(DIGEST)?;
+    if seal(path, body).as_bytes() != digest {
+        return None;
+    }
+    data.drain(..DIGEST);
+    Some(data)
+}
 /// Take the state out of a file and leave the ledger.
 pub fn strip(path: &Path) -> Result<()> {
-    let data = fs::read(path)?;
-    let (digest, body) = data.split_at_checked(DIGEST).context("short file")?;
-    ensure!(seal(path, body).as_bytes() == digest, "damaged file");
+    let body = get(path).context("damaged file")?;
     let (size, _) = body.split_first_chunk::<4>().context("short file")?;
     put(path, body.get(..4 + u32::from_le_bytes(*size) as usize).context("short file")?)
 }
 impl<L: DeserializeOwned> Mark<L> {
     pub fn read(path: &Path) -> Option<Self> {
-        let data = fs::read(path).ok()?;
-        let (digest, body) = data.split_at_checked(DIGEST)?;
-        if seal(path, body).as_bytes() != digest {
-            return None;
-        }
-        let (size, body) = body.split_first_chunk::<4>()?;
+        let data = get(path)?;
+        let (size, body) = data.split_first_chunk::<4>()?;
         let (ledger, state) = body.split_at_checked(u32::from_le_bytes(*size) as usize)?;
         Some(Self { ledger: serde_json::from_slice(&unpack(ledger).ok()?).ok()?, state: State(state.into()) })
     }

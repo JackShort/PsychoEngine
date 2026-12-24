@@ -9,18 +9,33 @@ struct Cook<'a> {
     project: &'a Project,
     clusters: crate::refinement::Models,
     models: BTreeMap<String, Imported>,
-    /// Mesh and rig of each model as its file has them.
-    ids: BTreeMap<String, (String, String)>,
     prototypes: &'a BTreeMap<String, Mesh>,
     catalog: &'a mut Catalog,
     base: &'a mut Stream,
     details: BTreeMap<u32, Stream>,
+    /// The rig of every imported model, which has its identity and boxes.
+    rigs: BTreeMap<String, Result<String, String>>,
     known: BTreeMap<String, u32>,
     vertices: usize,
     indices: usize,
     max_clustered_vertices: usize,
     max_clustered_indices: usize,
     deltas: usize,
+}
+/// Check a model and give it its identity, which excludes atlas slots and
+/// boxes, and boxes if it takes any. Returns the identity of its rig.
+fn identify(data: &mut Imported, (mesh_id, rig_id): (String, String), native: bool, boxes: bool) -> Result<String, String> {
+    data.model.validate_for(&data.stream, native)?;
+    data.model.validate_detail_for(&data.detail, native)?;
+    data.model.mesh_id = mesh_id;
+    for (i, p) in data.model.pieces.iter_mut().enumerate().filter(|_| boxes) {
+        let (g, range) = match &data.model.detail {
+            Some(detail) => (&data.detail, detail.ranges[i]),
+            None => (&data.stream, [p.first, p.count]),
+        };
+        p.boxes = proxy::build(p, g, range);
+    }
+    Ok(rig_id)
 }
 impl Cook<'_> {
     fn part(&mut self, v: &Visual) -> Result<(), String> {
@@ -41,27 +56,17 @@ impl Cook<'_> {
                     shape::build(v)?
                 };
                 let native = self.project.budgets().target != world::BudgetTarget::Web;
-                data.model.validate_for(&data.stream, native)?;
-                data.model.validate_detail_for(&data.detail, native)?;
-                // Identity excludes atlas slots and proxy boxes. Compute it
-                // before optional hierarchy construction changes the mesh.
-                let known = v.asset.as_ref().and_then(|name| self.ids.remove(name));
-                let (mesh_id, rig_id) = known.unwrap_or_else(|| data.mesh_ids());
-                data.model.mesh_id = mesh_id;
+                let rig_id = match v.asset.as_ref().and_then(|name| self.rigs.remove(name)) {
+                    Some(ready) => ready?,
+                    None => {
+                        let ids = data.mesh_ids();
+                        identify(&mut data, ids, native, matches!(v.kind.as_str(), "model" | "mesh" | "torus" | "tube"))?
+                    }
+                };
                 if let Some(asset) = v.asset.as_ref().and_then(|name| self.project.assets.get(name)) {
                     let fault = |e| format!("model {}: {e}", v.asset.as_deref().unwrap_or_default());
                     if !data.adopt_pin(asset, &rig_id).map_err(fault)? {
                         clips::Precision::read(&asset.settings).and_then(|p| data.pack_clips(&p)).map_err(fault)?;
-                    }
-                }
-                if matches!(v.kind.as_str(), "model" | "mesh" | "torus" | "tube") {
-                    for (i, p) in data.model.pieces.iter_mut().enumerate() {
-                        let (g, range) = if let Some(detail) = &data.model.detail {
-                            (&data.detail, detail.ranges[i])
-                        } else {
-                            (&data.stream, [p.first, p.count])
-                        };
-                        p.boxes = proxy::build(p, g, range);
                     }
                 }
                 if let Some(name) = &v.asset {
@@ -181,24 +186,39 @@ impl Cook<'_> {
 pub fn compile(
     project: &Project,
     prototypes: &BTreeMap<String, Mesh>,
-    mut models: BTreeMap<String, Imported>,
+    models: BTreeMap<String, Imported>,
     catalog: &mut Catalog,
     base: &mut Stream,
 ) -> Result<BTreeMap<u32, Stream>, String> {
-    // A pin names the model file, so its identity comes before the vertices move.
-    let ids = models.iter().map(|(name, m)| (name.clone(), m.mesh_ids())).collect();
-    for m in models.values_mut() {
-        pack::snap([&mut m.stream.vertices[..], &mut m.detail.vertices[..]]);
-    }
+    compile_with(project, prototypes, models, catalog, base, &crate::work::Bare)
+}
+/// Like [`compile`], with the forests of models from the shelf where it has them.
+pub fn compile_with(
+    project: &Project,
+    prototypes: &BTreeMap<String, Mesh>,
+    mut models: BTreeMap<String, Imported>,
+    catalog: &mut Catalog,
+    base: &mut Stream,
+    shelf: &dyn crate::work::Shelf,
+) -> Result<BTreeMap<u32, Stream>, String> {
+    let native = project.budgets().target != world::BudgetTarget::Web;
+    let rigs = std::sync::Mutex::new(BTreeMap::new());
+    crate::work::each(models.iter_mut().collect::<Vec<_>>().into_iter(), |(name, data)| {
+        // A pin names the model file, so its identity comes before the vertices move.
+        let ids = data.mesh_ids();
+        pack::snap([&mut data.stream.vertices[..], &mut data.detail.vertices[..]]);
+        let rig = identify(data, ids, native, true);
+        rigs.lock().expect("identities").insert(name.clone(), rig);
+    });
     let mut c = Cook {
         project,
-        clusters: crate::refinement::Models::new(project, &models),
+        clusters: crate::refinement::Models::new(project, &models, shelf),
         models,
-        ids,
         prototypes,
         catalog,
         base,
         details: BTreeMap::new(),
+        rigs: rigs.into_inner().expect("identities"),
         known: BTreeMap::new(),
         vertices: 0,
         indices: 0,
@@ -213,7 +233,6 @@ pub fn compile(
                 .map_err(|err| format!("{} Visual: {err}", e.id))?;
         }
     }
-    let native = project.budgets().target != world::BudgetTarget::Web;
     c.base.validate_for(native)?;
     c.catalog.validate_for(c.base, native)?;
     let geom = project.budgets().geometry;

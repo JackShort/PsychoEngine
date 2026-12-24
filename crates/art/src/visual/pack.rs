@@ -193,24 +193,33 @@ impl<'a> Head<'a> {
             && exponent.iter().all(|e| (-126..=127).contains(e));
         right.then(|| Self { data: &words[..blocks * BLOCK], first: h[0], count, blocks, position: step(exponent[0]), uv: step(exponent[1]), low, wide, bits })
     }
-    pub fn vertex(&self, k: usize) -> ModelVertex {
-        let mut at = HEAD * 32 + k * self.bits;
-        let r: Row = std::array::from_fn(|c| {
-            if self.wide[c] == 0 {
-                return self.low[c];
+    /// Append its vertices. Channel by channel, since most take no bits.
+    pub fn unpack(&self, out: &mut Vec<ModelVertex>) {
+        let mut rows = [self.low; GROUP];
+        let rows = &mut rows[..self.count];
+        let mut start = HEAD * 32;
+        for (c, wide) in self.wide.iter().enumerate().filter(|(_, wide)| **wide > 0) {
+            let mask = ((1u64 << wide) - 1) as u32;
+            let mut at = start;
+            for r in rows.iter_mut() {
+                let pair = u64::from(self.data[at / 32]) | u64::from(self.data.get(at / 32 + 1).copied().unwrap_or(0)) << 32;
+                r[c] = self.low[c].wrapping_add(((pair >> (at % 32)) as u32 & mask) as i32);
+                at += self.bits;
             }
-            let pair = u64::from(self.data[at / 32]) | u64::from(self.data.get(at / 32 + 1).copied().unwrap_or(0)) << 32;
-            let v = (pair >> (at % 32)) as u32 & ((1u64 << self.wide[c]) - 1) as u32;
-            at += self.wide[c] as usize;
-            self.low[c].wrapping_add(v as i32)
-        });
+            start += *wide as usize;
+        }
+        out.extend(rows.iter().map(|r| self.vertex(r)));
+    }
+    fn vertex(&self, r: &Row) -> ModelVertex {
+        static WAYS: std::sync::LazyLock<Vec<(f32, f32)>> =
+            std::sync::LazyLock::new(|| (0..=TURNS).map(|t| (t as f32 / TURNS as f32 * std::f32::consts::TAU).sin_cos()).collect());
         let four = |k: usize| [r[k], r[k + 1], r[k + 2], r[k + 3]];
         let normal = four(NORMAL).map(|v| (v - 128) as i8);
         let tangent = if r[TANGENT] == 0 {
             [0; 4]
         } else {
             let [a, b] = across(normal);
-            let (sin, cos) = (((r[TANGENT] - 1) >> 1) as f32 / TURNS as f32 * std::f32::consts::TAU).sin_cos();
+            let (sin, cos) = WAYS[((r[TANGENT] - 1) >> 1) as usize & 511];
             let t = (a * cos + b * sin) * 127.;
             [t.x.round() as i8, t.y.round() as i8, t.z.round() as i8, if (r[TANGENT] - 1) & 1 != 0 { -127 } else { 127 }]
         };
@@ -372,17 +381,23 @@ mod tests {
         assert_eq!((a.normal, a.color, a.joints, a.weights, a.tangent[3].signum()), (b.normal, b.color, b.joints, b.weights, b.tangent[3].signum()));
     }
 
+    fn whole(words: &[u32]) -> Vec<ModelVertex> {
+        let mut out = vec![];
+        heads(words).for_each(|h| h.unpack(&mut out));
+        out
+    }
+
     #[test]
     fn a_vertex_comes_back_as_it_went_in() {
         let all = cloud(2_500);
         let words = vertices(&all);
         assert!(words.len() % BLOCK == 0 && words.len() / BLOCK <= most_blocks(all.len()));
-        let back: Vec<_> = heads(&words).flat_map(|h| (0..h.count).map(|k| h.vertex(k)).collect::<Vec<_>>()).collect();
+        let back = whole(&words);
         assert_eq!(back.len(), all.len());
         all.iter().zip(&back).for_each(|(a, b)| same(a, b));
         assert_eq!(heads(&words).map(|h| h.first).collect::<Vec<_>>(), [0, 1024, 2048]);
         // What came out of the format goes through it unchanged.
-        let again: Vec<_> = heads(&vertices(&back)).flat_map(|h| (0..h.count).map(|k| h.vertex(k)).collect::<Vec<_>>()).collect();
+        let again = whole(&vertices(&back));
         assert!(back.iter().zip(&again).all(|(a, b)| a.pos == b.pos && a.uv == b.uv && a.color == b.color));
     }
 
@@ -392,9 +407,7 @@ mod tests {
         snap([&mut all[..]]);
         // Small groups far from the largest coordinate pick a finer grid.
         for part in all.chunks(7) {
-            let words = vertices(part);
-            let h = Head::read(&words).unwrap();
-            assert!(part.iter().enumerate().all(|(k, v)| h.vertex(k).pos == v.pos));
+            assert!(part.iter().zip(whole(&vertices(part))).all(|(v, back)| back.pos == v.pos));
         }
     }
 
@@ -463,8 +476,7 @@ mod tests {
             .collect::<Vec<_>>();
         let words = vertices(&source);
         assert_eq!((words.len(), words[4] >> 16), (BLOCK, 32));
-        let head = Head::read(&words).unwrap();
-        assert!((0..48).all(|k| bytemuck::bytes_of(&head.vertex(k)) == bytemuck::bytes_of(&source[k])));
+        assert!(bytemuck::cast_slice::<_, u8>(&whole(&words)) == bytemuck::cast_slice::<_, u8>(&source));
     }
     #[test]
     fn damaged_groups_are_refused() {

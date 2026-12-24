@@ -18,12 +18,13 @@ pub fn cook(project:&Project,meshes:&BTreeMap<String,Mesh>)->Result<Package,Stri
  cook_with_models(project,meshes,BTreeMap::new())
 }
 pub fn cook_with_models(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<String,crate::visual::Imported>)->Result<Package,String>{
- cook_with_surfaces(project,meshes,models,None)
+ cook_with_surfaces(project,meshes,models,None,&crate::work::Bare)
 }
 /// With a validated local surface reader, derive card UVs from packaged opacity.
 /// Geometry-only callers keep their existing mapping and do no file I/O.
+/// What takes long and depends on one model alone goes to the shelf.
 pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<String,crate::visual::Imported>,
- source:Option<&dyn Fn(&world::Asset)->Result<Vec<u8>,String>>)->Result<Package,String>{
+ source:Option<&dyn Fn(&world::Asset)->Result<Vec<u8>,String>>,shelf:&dyn crate::work::Shelf)->Result<Package,String>{
  let mut index=Manifest{version:1,..Default::default()};
  let mut base=Geometry::default();
  let mut details:BTreeMap<u32,Geometry>=BTreeMap::new();
@@ -244,20 +245,19 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=scenery_vertices.saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
- let mut model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
- index.traced=crate::trace::cook(project,&index.visuals,&mut base);
+ let mut model_pages=crate::visual::compile_with(project,meshes,models,&mut index.visuals,&mut base.visuals,shelf)?;
+ index.traced=crate::trace::cook_with(project,&index.visuals,&mut base,shelf);
  let clustered=index.visuals.hierarchy.iter().flat_map(|g|&g.nodes).map(|n|n.geometry[0]).collect::<std::collections::BTreeSet<_>>();
- base.visuals.pack();
- for(id,page)in &mut model_pages{if clustered.contains(id){page.pack_page()}else{page.pack()}}
+ let packing=std::iter::once((None,&mut base.visuals)).chain(model_pages.iter_mut().map(|(id,page)|(Some(id),page))).collect::<Vec<_>>();
+ crate::work::each(packing.into_iter(),|(id,page)|if id.is_some_and(|id|clustered.contains(id)){page.pack_page()}else{page.pack()});
  let mut pages=vec![];
  let names=["foundation","arcade","village","copse-north","copse-south","camp","imports","canopy","outcrops"];
  for (id,g) in [(0,base)].into_iter().chain(details){
     let (page,bytes)=g.encode(id,names[id as usize],id);
     index.pages.push(page);pages.push(bytes);
  }
- for(id,visuals)in model_pages{
-    let geometry=Geometry{visuals,..Default::default()};
-    let (page,bytes)=geometry.encode(id,&format!("models-{id}"),id);
+ let model_pages=model_pages.into_iter().map(|(id,visuals)|(id,Geometry{visuals,..Default::default()})).collect::<Vec<_>>();
+ for(page,bytes)in crate::work::spread(&model_pages,|(_,g)|g.size(),|(id,g)|g.encode(*id,&format!("models-{id}"),*id)){
     index.pages.push(page);pages.push(bytes);
  }
  Ok(Package{index,pages})

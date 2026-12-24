@@ -3,19 +3,20 @@ use super::*;
 use crate::{
     Mesh,
     visual::{Imported, ModelVertex, Stream},
+    work::{self, Shelf},
 };
 use world::visual::Form;
 use world::{Project, Visual};
 
 struct Packed<V> {
-    map: BTreeMap<u32, u32>,
+    map: Places,
     vertices: Vec<V>,
     indices: Vec<u32>,
 }
 impl<V: Copy> Packed<V> {
     fn new() -> Self {
         Self {
-            map: BTreeMap::new(),
+            map: Places::default(),
             vertices: vec![],
             indices: vec![],
         }
@@ -146,11 +147,7 @@ pub(crate) struct Models {
 }
 impl Models {
     fn source_triangles(data: &Imported) -> usize {
-        if data.model.detail.is_some() {
-            data.detail.indices.len() / 3
-        } else {
-            data.stream.indices.len() / 3
-        }
+        Self::source(data).indices.len() / 3
     }
     fn model_transparent(model: &crate::visual::Model) -> bool {
         model.pieces.iter().any(|p| {
@@ -162,7 +159,7 @@ impl Models {
     fn model_deformed(model: &crate::visual::Model) -> bool {
         !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some())
     }
-    pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
+    pub fn new(p: &Project, models: &BTreeMap<String, Imported>, shelf: &dyn Shelf) -> Self {
         fn visit(p: &Project, v: &Visual, moving: bool, opaque: bool, form: Option<Form>, out: &mut BTreeMap<String, Use>) {
             let opaque = opaque && v.opacity >= 0.9999;
             let form = v.form.or(form);
@@ -248,30 +245,38 @@ impl Models {
             max_indices,
             dense_triangles,
         };
-        out.draft_all(p, models);
+        out.draft_all(p, models, shelf);
         out
     }
 
-    /// The triangles and coarse target that one piece's forest starts from.
-    fn piece_source(data: &Imported, i: usize) -> (&[ModelVertex], &[u32], usize) {
+    /// The geometry that forests start from.
+    fn source(data: &Imported) -> &Stream {
+        if data.model.detail.is_some() { &data.detail } else { &data.stream }
+    }
+    /// The coarse target, the first index and their number, and the settings
+    /// of one piece's forest.
+    fn piece_recipe(data: &Imported, i: usize, settings: Settings) -> (usize, [u32; 2], Settings) {
         let (piece, detail) = (&data.model.pieces[i], &data.model.detail);
-        let source = if detail.is_some() { &data.detail } else { &data.stream };
-        let [first, count] = detail.as_ref().map_or([piece.first, piece.count], |d| d.ranges[i]);
-        let input = &source.indices[first as usize..(first + count) as usize];
-        let coarse = if detail.is_some() { piece.count as usize / 3 } else { input.len() / 30 };
-        (&source.vertices, input, coarse)
+        let range = detail.as_ref().map_or([piece.first, piece.count], |d| d.ranges[i]);
+        let coarse = if detail.is_some() { piece.count / 3 } else { range[1] / 30 };
+        (coarse as usize, range, Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings })
+    }
+    /// The triangles that one piece's forest starts from.
+    fn piece_source(data: &Imported, i: usize) -> (&[ModelVertex], &[u32]) {
+        let (source, (_, [first, count], _)) = (Self::source(data), Self::piece_recipe(data, i, Settings::default()));
+        (&source.vertices, &source.indices[first as usize..(first + count) as usize])
     }
     fn draft(data: &Imported, i: usize, settings: Settings) -> Option<Draft> {
-        let (vertices, input, coarse) = Self::piece_source(data, i);
-        let piece = &data.model.pieces[i];
-        let settings = Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings };
+        let (vertices, input) = Self::piece_source(data, i);
+        let (coarse, _, settings) = Self::piece_recipe(data, i, settings);
         builder::build(vertices, input, coarse, settings, 0, i as u32)
     }
     /// Building a forest takes nearly all the time of a cook and depends on
-    /// its own piece alone. Pages and budgets depend on the order, so `cook`
-    /// still assigns them one model after another.
-    fn draft_all(&mut self, p: &world::Project, models: &BTreeMap<String, Imported>) {
-        let mut jobs = vec![];
+    /// its own piece alone, so a model that did not change gets its forests
+    /// from the shelf. Pages and budgets depend on the order, so `cook` still
+    /// assigns them one model after another.
+    fn draft_all(&mut self, p: &world::Project, models: &BTreeMap<String, Imported>, shelf: &dyn Shelf) {
+        let mut wanted = vec![];
         for name in &self.clustered_candidates {
             let (Some(data), Some(asset)) = (models.get(name), p.assets.get(name)) else { continue };
             let Ok(Some(settings)) = Settings::resolve(&asset.settings) else { continue };
@@ -280,27 +285,27 @@ impl Models {
             {
                 continue;
             }
-            self.drafts.insert(name.clone(), data.model.pieces.iter().map(|_| None).collect());
-            jobs.extend((0..data.model.pieces.len()).map(|i| (name, data, i, settings)));
+            wanted.push((name, data, settings));
         }
-        // Largest first, so that no thread starts on one when the rest are done.
-        jobs.sort_by_key(|&(_, data, i, _)| std::cmp::Reverse(Self::piece_source(data, i).1.len()));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
-        let built = std::thread::scope(|scope| {
-            let work = || {
-                let mut out = vec![];
-                while let Some(&(name, data, i, settings)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    out.push((name.clone(), i, Self::draft(data, i, settings)));
-                }
-                out
-            };
-            let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-            threads.into_iter().flat_map(|t| t.join().expect("a cluster builder thread panicked")).collect::<Vec<_>>()
+        let found = work::spread(&wanted, |(_, data, _)| Self::source_triangles(data), |&(_, data, settings)| {
+            let key = drafts::key(data, (0..data.model.pieces.len()).map(|i| Self::piece_recipe(data, i, settings)));
+            let ready = shelf.find(&key).and_then(|b| drafts::read(&b, data.model.pieces.len(), Self::source(data).vertices.len()));
+            (key, ready)
         });
-        for (name, i, draft) in built {
-            self.drafts.get_mut(&name).unwrap()[i] = draft;
+        let (mut jobs, mut missing) = (vec![], BTreeMap::new());
+        for (&(name, data, settings), (key, ready)) in wanted.iter().zip(found) {
+            if ready.is_none() {
+                jobs.extend((0..data.model.pieces.len()).map(|i| (name, data, i, settings)));
+                missing.insert(name, key);
+            }
+            self.drafts.insert(name.clone(), ready.unwrap_or_default());
         }
+        let built = work::spread(&jobs, |&(_, data, i, _)| Self::piece_source(data, i).1.len(), |&(_, data, i, settings)| Self::draft(data, i, settings));
+        for (&(name, ..), draft) in jobs.iter().zip(built) {
+            self.drafts.get_mut(name).unwrap().push(draft);
+        }
+        let drafts = &self.drafts;
+        work::each(missing.into_iter().collect::<Vec<_>>().into_iter(), |(name, key)| shelf.keep(&key, &drafts::write(&drafts[name])));
     }
 
     /// The placement verdict alone, before any mesh is examined.
@@ -388,11 +393,7 @@ impl Models {
         {
             return Ok("below cluster threshold");
         }
-        let source = if model.detail.is_some() {
-            &data.detail
-        } else {
-            &data.stream
-        };
+        let source = Self::source(data);
         let mut foundation = Packed::new();
         let mut ranges = vec![];
         let mut staged = Vec::<Packed<ModelVertex>>::new();

@@ -214,7 +214,7 @@ pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Lo
     let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
     let mut cooked=art::props::cook_with_surfaces(p,&meshes,visuals.models,
-        Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string()))).map_err(anyhow::Error::msg)?;
+        Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string())),&crate::shelf::Parts::of(root)).map_err(anyhow::Error::msg)?;
     if let Some(looks)=looks{
         let keys=looks.visuals.iter().map(|v|v.geometry_key()).collect::<Vec<_>>();
         cooked.index.visuals.bind_cells(&keys,&looks.places).map_err(anyhow::Error::msg)?;

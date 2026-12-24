@@ -303,10 +303,16 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
     let mut contributors = Vec::new();
     let mut deltas = 0usize;
     let mut keys = 0;
-    for (name, a) in exported(p) {
+    let exported = exported(p).collect::<Vec<_>>();
+    let open = |&(name, a): &(&String, &world::Asset)| {
         let bytes = assets::bytes(root, a)?;
-        let data = Package::for_asset(a, &bytes)
-            .map_err(|e| anyhow::anyhow!("Visual asset {name:?} could not be prepared. {e:#}"))?;
+        Package::for_asset(a, &bytes).map_err(|e| anyhow::anyhow!("Visual asset {name:?} could not be prepared. {e:#}"))
+    };
+    // Every package brings its own copies of the maps it shares, so only a
+    // few are open at once.
+    let opened = exported.chunks(32).flat_map(|some| art::work::spread(some, |(_, a)| a.bytes as usize, open));
+    for (&(name, _), data) in exported.iter().zip(opened) {
+        let data = data?;
         let mut remap = Vec::new();
         for (layer, raw) in data.maps.into_iter().enumerate() {
             let key = world::digest(&raw);

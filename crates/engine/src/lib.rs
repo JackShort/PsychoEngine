@@ -10,6 +10,7 @@ pub mod desktop;
 pub mod collection;
 pub mod change;
 pub mod checkpoint;
+mod shelf;
 pub mod error;
 pub mod source;
 pub mod store;

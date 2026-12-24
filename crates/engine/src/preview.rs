@@ -22,6 +22,8 @@ use std::{
 mod frame;
 mod stage;
 pub use stage::prune_dir;
+#[cfg(target_os = "macos")]
+pub(crate) use stage::clone_folder;
 mod trial;
 
 /// The key under which a preview keeps the cooked files of `p`.

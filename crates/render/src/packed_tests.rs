@@ -70,8 +70,10 @@ fn compare(offset: usize) {
     let read = pool::tests::read(&d, &q, &told).into_iter().map(f32::from_bits).collect::<Vec<_>>();
     let mut rows = read.chunks_exact(28);
     for h in &heads {
-        for k in 0..h.count {
-            let (v, r) = (h.vertex(k), rows.next().unwrap());
+        let mut vertices = vec![];
+        h.unpack(&mut vertices);
+        for (k, v) in vertices.iter().enumerate() {
+            let r = rows.next().unwrap();
             assert_eq!((&r[..3], r[3]), (&v.pos[..], (h.first + k as u32) as f32), "vertex {k}");
             assert_eq!(&r[16..18], &v.uv);
             assert_eq!(&r[12..16], &v.joints.map(f32::from));

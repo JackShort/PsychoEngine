@@ -361,7 +361,7 @@ impl Support {
         &mut self,
         vertices: &[T],
         low: &[u32],
-        packed: &BTreeMap<u32, u32>,
+        packed: &crate::refinement::Places,
         details: &[u32],
         assignments: &[usize],
         allowances: &mut [usize],
@@ -426,7 +426,7 @@ impl Support {
         vertices: &[T],
         indices: &[Vec<u32>],
         group: &Group,
-        packed: &BTreeMap<u32, u32>,
+        packed: &crate::refinement::Places,
         contour: bool,
     ) -> Option<Vec<Vec<u32>>> {
         let roots = group.roots as usize;
@@ -713,7 +713,7 @@ mod tests {
             ..Group::default()
         };
         let cook = |b: &mut Support, option: bool| {
-            b.forest(&high.verts, &rows, &group, &BTreeMap::new(), option)
+            b.forest(&high.verts, &rows, &group, &Default::default(), option)
         };
         let mut ordinary = Support::default();
         assert!(cook(&mut ordinary, false).is_none());
@@ -848,7 +848,7 @@ mod tests {
             ..Group::default()
         };
         let output = Support::default()
-            .forest(&high.verts, &rows, &group, &BTreeMap::new(), false)
+            .forest(&high.verts, &rows, &group, &Default::default(), false)
             .unwrap();
         assert!(output[0].is_empty());
         assert!(!output[1].is_empty());
@@ -927,7 +927,7 @@ mod tests {
             ..Group::default()
         };
         let out = Support::default()
-            .forest(&high.verts, &rows, &g, &BTreeMap::new(), false)
+            .forest(&high.verts, &rows, &g, &Default::default(), false)
             .unwrap();
         assert_eq!(out.len(), 1);
         assert!(out[0].len() + first <= g.capacity());

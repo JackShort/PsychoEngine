@@ -9,6 +9,8 @@ mod tests;
 #[cfg(feature = "cook")]
 mod builder;
 #[cfg(feature = "cook")]
+mod drafts;
+#[cfg(feature = "cook")]
 mod pages;
 #[cfg(feature = "cook")]
 pub(crate) mod foliage;
@@ -18,6 +20,29 @@ mod support;
 pub(crate) use support::Support;
 #[cfg(feature = "cook")]
 pub(crate) use pages::{Budget, Models, prototype};
+
+/// Where a page holds the vertices of a model. Only looked up, never walked.
+#[cfg(feature = "cook")]
+type Places = std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<Scatter>>;
+/// Spreads vertex numbers, which need no protection from chosen keys.
+#[cfg(feature = "cook")]
+#[derive(Default)]
+struct Scatter(u64);
+#[cfg(feature = "cook")]
+impl std::hash::Hasher for Scatter {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(4) {
+            self.write_u32(part.iter().rev().fold(0, |a, &b| a << 8 | u32::from(b)));
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(23) ^ u64::from(v)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 ^= self.0 >> 32;
+    }
+}
 
 /// Nodes of every placed copy in one domain. The packer folds its
 /// workgroups into rows, so this is bounded by the 64-byte records within
@@ -576,23 +601,47 @@ pub fn verify<V: Point>(
     vertices: &[V],
     indices: &[u32],
 ) -> Result<(), String> {
-    for group in groups {
-      for (i,node) in group.nodes.iter().enumerate().filter(|(_,n)|n.geometry[0]==page) {
-       let [_,start,size]=node.geometry;
-       for [start,size] in std::iter::once([start,size]).chain(group.support.get(i).copied()) {
+    groups
+        .iter()
+        .flat_map(|g| g.nodes.iter().enumerate().filter(|(_, n)| n.geometry[0] == page).map(move |(i, _)| (g, i)))
+        .try_for_each(|(g, i)| enclosed(g, i, vertices, indices))
+}
+/// Whether a node's triangles lie within the bounds it declares.
+fn enclosed<V: Point>(group: &Group, i: usize, vertices: &[V], indices: &[u32]) -> Result<(), String> {
+    let node = &group.nodes[i];
+    let [_, start, size] = node.geometry;
+    for [start, size] in std::iter::once([start, size]).chain(group.support.get(i).copied()) {
         let first = start as usize;
         let values = indices
             .get(first..first.checked_add(size as usize).ok_or("cluster range overflow")?)
             .ok_or("cluster index extent")?;
-        if values.iter().any(|&i| {
-            vertices
-                .get(i as usize)
-                .is_none_or(|v| !node.contains(v.position()))
-        }) {
+        if values.iter().any(|&i| vertices.get(i as usize).is_none_or(|v| !node.contains(v.position()))) {
             return Err("cluster triangles outside declared bounds".into());
         }
-       }
-      }
     }
     Ok(())
+}
+/// The nodes of every page. A scene can have tens of thousands of pages, and
+/// each one that arrives is checked, so that must not walk all groups.
+#[derive(Default)]
+pub struct Contents(Vec<[u32; 3]>);
+impl Contents {
+    pub fn new(groups: &[Group]) -> Self {
+        let mut rows: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, group)| group.nodes.iter().enumerate().map(move |(n, node)| [node.geometry[0], g as u32, n as u32]))
+            .filter(|row| row[0] != 0)
+            .collect();
+        rows.sort_unstable();
+        Self(rows)
+    }
+    fn page(&self, page: u32) -> &[[u32; 3]] {
+        let start = self.0.partition_point(|row| row[0] < page);
+        &self.0[start..start + self.0[start..].partition_point(|row| row[0] == page)]
+    }
+    /// [`verify`] for the groups that this was made from.
+    pub fn verify<V: Point>(&self, groups: &[Group], page: u32, vertices: &[V], indices: &[u32]) -> Result<(), String> {
+        self.page(page).iter().try_for_each(|&[_, g, n]| enclosed(&groups[g as usize], n as usize, vertices, indices))
+    }
 }

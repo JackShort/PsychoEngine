@@ -127,7 +127,7 @@ impl Selection {
         votes: Votes,
         vertices: &[T],
         detail: &[u32],
-        packed: &BTreeMap<u32, u32>,
+        packed: &crate::refinement::Places,
     ) -> Self {
         let count = detail.len() / 3;
         let mut current = vec![0u64; count];
@@ -233,7 +233,7 @@ impl Selection {
         detail: &[u32],
         assignments: &[usize],
         allowed: &[usize],
-        packed: &BTreeMap<u32, u32>,
+        packed: &crate::refinement::Places,
         limits: Limits<'_>,
     ) {
         // One ordinary exact interior vote has weight 128. Prefer
@@ -567,7 +567,7 @@ pub(super) fn sample<T: Point>(
     vertices: &[T],
     base: &[u32],
     detail: &[u32],
-    packed: &BTreeMap<u32, u32>,
+    packed: &crate::refinement::Places,
     budget: &mut usize,
     checks: Option<&mut usize>,
 ) -> Option<(Selection, bool)> {
@@ -651,7 +651,7 @@ mod tests {
             votes.record(&[0, 1], 8).unwrap();
             votes.record(&[2], 5).unwrap();
             // Give the first face a tie advantage through vertex reuse.
-            Selection::new(votes, &vertices, &triangles, &BTreeMap::from([(1, 0)]))
+            Selection::new(votes, &vertices, &triangles, &[(1, 0)].into_iter().collect())
         };
         let mut selected = choose();
         assert_eq!(selected.next(), Some(0));
@@ -668,7 +668,7 @@ mod tests {
     fn incomplete_views_and_oversized_inputs_cannot_create_candidates() {
         let p = [Vertex(Vec3::ZERO), Vertex(Vec3::X), Vertex(Vec3::Y)];
         let mut budget = 1;
-        let cache = BTreeMap::new();
+        let cache = Default::default();
         assert!(
             sample(
                 &p,
@@ -726,7 +726,7 @@ mod tests {
         let faces = [0, 1, 2, 3, 4, 5, 6, 7, 8];
         let stride = std::mem::size_of::<Vertex>();
         let trial = |assign: [usize; 3],
-                     packed: BTreeMap<u32, u32>,
+                     packed: crate::refinement::Places,
                      mut room: [usize; 3],
                      mut bytes: usize| {
             let mut visits = 10_000;
@@ -763,7 +763,7 @@ mod tests {
             (s, bytes, room)
         };
 
-        let (mut s, bytes, room) = trial([0, 0, 2], BTreeMap::new(), [0; 3], 0);
+        let (mut s, bytes, room) = trial([0, 0, 2], Default::default(), [0; 3], 0);
         assert_eq!((bytes, room), (0, [0; 3]));
         assert_eq!(s.active, [false, true, true]);
         assert_eq!(s.current, [0, 28 * 65536, 30 * 65536]);
@@ -776,7 +776,7 @@ mod tests {
             &faces,
             &[0, 0, 2],
             &[0, 1, 2],
-            &BTreeMap::new(),
+            &Default::default(),
             Limits {
                 indices: &mut spare,
                 bytes: &mut available,
@@ -790,9 +790,9 @@ mod tests {
         s.change(0, true);
         assert_eq!(s.current, [18 * 65536, 10 * 65536, 11 * 65536]);
 
-        let (s, _, _) = trial([0, 1, 2], BTreeMap::new(), [0; 3], 0);
+        let (s, _, _) = trial([0, 1, 2], Default::default(), [0; 3], 0);
         assert_eq!(s.active, [true, false, true]);
-        let packed = BTreeMap::from([(0, 0), (1, 1), (2, 2)]);
+        let packed: crate::refinement::Places = [(0, 0), (1, 1), (2, 2)].into_iter().collect();
         let (s, _, _) = trial([0, 1, 2], packed.clone(), [0, 3, 0], 3 * stride - 1);
         assert_eq!(s.active, [true, false, true]);
         let (s, bytes, room) = trial([0, 1, 2], packed, [0, 3, 0], 3 * stride);

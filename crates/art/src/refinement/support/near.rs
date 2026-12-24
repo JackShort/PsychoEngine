@@ -4,7 +4,7 @@
 //! on both sides cannot cause this omission. A line open on just one
 //! side can cause one if the eye fits on the obstructed side before the
 //! first blocker. All distances are fractions of the largest mesh extent.
-use super::{BTreeMap, BTreeSet, Point, Support, Vec3, key};
+use super::{BTreeSet, Point, Support, Vec3, key};
 use std::f32::consts::TAU;
 const SAMPLES: usize = 24;
 use std::cmp::Ordering;
@@ -222,7 +222,7 @@ fn probe<T: Point>(
 pub(super) struct Survey<'a, T> {
     pub vertices: &'a [T],
     pub low: &'a [u32],
-    pub packed: &'a BTreeMap<u32, u32>,
+    pub packed: &'a crate::refinement::Places,
     pub details: &'a [u32],
     pub assignments: &'a [usize],
 }

@@ -87,15 +87,17 @@ async fn model_vertices(r: &Renderer, vertices: &Buffer, indices: &Buffer, range
     for (span, group) in spans.iter().zip(groups) {
         let head = pack::Head::read(&data[at..]).ok_or("damaged vertex group on the graphics card")?;
         at += span.len() * pack::BLOCK;
-        heads.insert(group, head);
+        let mut vertices = vec![];
+        head.unpack(&mut vertices);
+        heads.insert(group, (head.first, vertices));
     }
     lists
         .into_iter()
         .map(|ids| {
             ids.into_iter()
                 .map(|id| {
-                    let (head, k) = (&heads[&(id >> pack::LOCAL_BITS)], id & (pack::GROUP as u32 - 1));
-                    ((k as usize) < head.count).then(|| (head.first + k, head.vertex(k as usize))).ok_or_else(|| "damaged model index".to_owned())
+                    let ((first, vertices), k) = (&heads[&(id >> pack::LOCAL_BITS)], id & (pack::GROUP as u32 - 1));
+                    vertices.get(k as usize).map(|v| (first + k, *v)).ok_or_else(|| "damaged model index".to_owned())
                 })
                 .collect()
         })

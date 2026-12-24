@@ -182,7 +182,7 @@ pub struct Manifest{
  /// the player builds them at load.
  #[serde(default,skip_serializing_if="crate::trace::Cooked::is_empty")]pub traced:crate::trace::Cooked,
 }
-#[derive(Debug,Serialize,Deserialize,Default)]
+#[derive(Clone,Debug,Serialize,Deserialize,Default)]
 #[serde(rename_all="camelCase")]
 pub struct Page{
     pub id:u32,pub name:String,pub digest:String,pub vertex_count:u32,pub index_count:u32,

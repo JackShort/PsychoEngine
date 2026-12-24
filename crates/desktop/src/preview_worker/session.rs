@@ -15,10 +15,10 @@ use render::{Game, Image8, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -1792,33 +1792,57 @@ pub(super) fn upload_mesh_pages(
         .filter_map(|m| m["detail"]["page"].as_u64())
         .map(|id| id as u32)
         .collect();
-    let mut full = false;
-    for p in scenery_val["pages"].as_array().into_iter().flatten() {
+    let page = |p: &Value| {
+        let id = p["id"].as_u64()? as u32;
+        let key = format!("{prefix}scenery/{}.mesh", p["name"].as_str()?);
+        (id != 0 && !loaded_pages.contains(&id) && !held.contains(&id) && store.has(&key)).then_some((id, key))
+    };
+    let wanted: Vec<_> = scenery_val["pages"].as_array().into_iter().flatten().filter_map(page).collect();
+    let (mut full, mut rest) = (false, wanted.as_slice());
+    while !rest.is_empty() {
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
-        let Some(id) = p["id"].as_u64().map(|v| v as u32) else {
-            continue;
-        };
-        if id == 0 || loaded_pages.contains(&id) || held.contains(&id) {
-            continue;
-        }
-        let Some(name) = p["name"].as_str() else {
-            continue;
-        };
-        let key = format!("{prefix}scenery/{name}.mesh");
-        if !store.has(&key) {
-            continue;
-        }
         // The pool is full. Views ask for the rest as they need it.
-        if full && !whole.contains(&id) {
-            continue;
+        let use_for = |p: &&(u32, String)| !full || whole.contains(&p.0);
+        let (now, later) = rest.split_at(rest.len().min(READ_AHEAD));
+        for (id, ready) in read_pages(renderer, store, now.iter().filter(use_for)) {
+            if !full || whole.contains(&id) {
+                full |= !install_page(renderer, id, ready?, loaded_pages)?;
+                progress.step_tick();
+            }
         }
-        let bytes = store.read(&key)?;
-        full |= !install_page(renderer, id, &bytes, loaded_pages)?;
-        progress.step_tick();
+        rest = later;
     }
     Ok(())
+}
+
+/// Pages that are decoded before the first of them is uploaded.
+const READ_AHEAD: usize = 64;
+/// Read, check and decode pages on several threads. They come in the order asked for.
+fn read_pages<'a>(
+    renderer: &Renderer,
+    store: &BuildStore,
+    pages: impl Iterator<Item = &'a (u32, String)>,
+) -> Vec<(u32, Res<render::ReadyPage>)> {
+    let jobs: Vec<_> = pages.map(|(id, key)| (*id, key, renderer.page_reader(*id))).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = vec![];
+        while let Some((id, key, reader)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let ready = reader.as_ref().map_err(String::clone).and_then(|r| r.read(&store.read(key)?));
+            done.push((*id, ready));
+        }
+        done
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    let mut done: HashMap<_, _> = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+        let mut done = work();
+        others.into_iter().for_each(|t| done.extend(t.join().expect("a page reader stopped")));
+        done.into_iter().collect()
+    });
+    jobs.iter().filter_map(|(id, ..)| done.remove_entry(id)).collect()
 }
 
 /// Whether the scene has mesh pages that its pool doesn't hold.
@@ -1827,8 +1851,8 @@ fn more_pages(scenery: &Value, loaded_pages: &HashSet<u32>) -> bool {
 }
 
 /// Give the renderer a page. False when its pool had no room for it.
-fn install_page(renderer: &mut Renderer, id: u32, bytes: &[u8], loaded_pages: &mut HashSet<u32>) -> Res<bool> {
-    renderer.page(id, bytes)?;
+fn install_page(renderer: &mut Renderer, id: u32, page: render::ReadyPage, loaded_pages: &mut HashSet<u32>) -> Res<bool> {
+    renderer.install_page(page)?;
     loaded_pages.insert(id);
     // Pages that made room for this one, or this one itself.
     for gone in renderer.released() {
@@ -1848,18 +1872,20 @@ fn serve_pages(
     for id in renderer.released() {
         loaded_pages.remove(&id);
     }
+    let wanted: Vec<_> = renderer
+        .requests()
+        .into_iter()
+        .filter(|id| !loaded_pages.contains(id))
+        .filter_map(|id| Some((id, page_file(scenery, prefix, id).filter(|key| store.has(key))?)))
+        .collect();
     let mut served = 0;
-    for id in renderer.requests() {
-        if loaded_pages.contains(&id) {
-            continue;
+    for pages in wanted.chunks(READ_AHEAD) {
+        for (id, ready) in read_pages(renderer, store, pages.iter()) {
+            if !install_page(renderer, id, ready?, loaded_pages)? {
+                return Ok(served);
+            }
+            served += 1;
         }
-        let Some(key) = page_file(scenery, prefix, id).filter(|key| store.has(key)) else {
-            continue;
-        };
-        if !install_page(renderer, id, &store.read(&key)?, loaded_pages)? {
-            break;
-        }
-        served += 1;
     }
     Ok(served)
 }

@@ -192,6 +192,17 @@ fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Op
 }
 
 impl Renderer {
+    /// What checks and decodes this page's file, on any thread.
+    pub fn page_reader(&self, id: u32) -> Result<crate::PageReader, String> {
+        self.steady.world.reader(id)
+    }
+    /// Take a page that its [`Self::page_reader`] read.
+    pub fn install_page(&mut self, page: crate::ReadyPage) -> Result<(), String> {
+        let id = page.id();
+        self.steady.world.install_ready(&self.queue, page)?;
+        self.page_ready(id);
+        Ok(())
+    }
     /// Let scripted playback draw and capture while the window is covered.
     /// Disabled by default. A successful draw then includes offscreen frames.
     pub fn set_render_when_occluded(&mut self, enabled: bool) {

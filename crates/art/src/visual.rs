@@ -36,7 +36,7 @@ mod soles;
 #[cfg(feature = "cook")]
 pub use soles::{SoleProbe, SoleSurface};
 #[cfg(feature = "cook")]
-pub use cook::compile;
+pub use cook::{compile, compile_with};
 
 pub const MAX_PARTS: usize = 65_536;
 /// Expanded placed part / model count ceiling for desktop-native builds
@@ -164,7 +164,7 @@ impl Stream {
     fn unpack(&mut self) {
         self.vertices.clear();
         for h in pack::heads(&self.groups) {
-            self.vertices.extend((0..h.count).map(|k| h.vertex(k)));
+            h.unpack(&mut self.vertices);
         }
     }
     pub fn blocks(&self) -> usize {

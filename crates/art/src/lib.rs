@@ -14,6 +14,7 @@ pub mod trace;
 pub mod landscape;
 pub mod cover;
 pub mod cloth;
+pub mod work;
 #[cfg(feature="cook")]
 pub mod props;
 
@@ -43,3 +44,4 @@ pub fn shade(color:u32,mul:f32)->u32{
 }
 
 pub mod material;
+

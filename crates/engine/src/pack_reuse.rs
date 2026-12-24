@@ -4,7 +4,9 @@
 use super::{
     Context, Path, PathBuf, Result, Value, WIRE_FORMAT, ensure, fs, json, local, mime, sha,
 };
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReuseMode {
@@ -51,6 +53,31 @@ impl Reuse {
             data.len() >= if p.mode == ReuseMode::DevImmutable { 4_096 } else { 32_768 }
         })
     }
+    /// The earlier build's entry for this file, if it holds the same.
+    fn entry(&self, key: &str, data: &[u8], startup: bool) -> Option<&Value> {
+        if !self.could_lend(data) {
+            return None;
+        }
+        let m = &self.previous.as_ref()?.manifest;
+        let item = &m["files"][key];
+        (m["wire"] == WIRE_FORMAT
+            && item["startup"] == startup
+            && item["brotli"].get("only").is_none()
+            && item["type"] == mime(key)
+            && item["bytes"] == data.len() as u64
+            && m["build"].as_str().is_some_and(|id| item["path"] == format!("app-{id}/{key}"))
+            && item["sha256"] == sha(data))
+        .then_some(item)
+    }
+    fn count(&mut self, input: usize, output: u64, linked: bool) {
+        self.input_bytes += input as u64;
+        self.output_bytes += output;
+        self.hits += 1;
+        if linked {
+            self.linked_files += 1;
+            self.linked_bytes += output;
+        }
+    }
     pub fn emit(
         &mut self,
         dest: &Path,
@@ -59,44 +86,103 @@ impl Reuse {
         data: &[u8],
         startup: bool,
     ) -> Result<Value> {
-        if self.could_lend(data) {
-            if let Some(p) = &self.previous {
-                let m = &p.manifest;
-                let item = &m["files"][key];
-                if m["wire"] == WIRE_FORMAT
-                    && item["startup"] == startup
-                    && item["brotli"].get("only").is_none()
-                    && item["type"] == mime(name)
-                    && item["bytes"] == data.len() as u64
-                    && item["sha256"] == sha(data)
-                    && m["build"]
-                        .as_str()
-                        .is_some_and(|id| item["path"] == format!("app-{id}/{key}"))
-                {
-                    let res = match p.mode {
-                        ReuseMode::DevImmutable => link_item(&p.root, dest, name, item),
-                        ReuseMode::Isolated => copy_item(&p.root, dest, name, item).map(|b| (b, false)),
-                    };
-                    match res {
-                        Ok((bytes, linked)) => {
-                            self.input_bytes += data.len() as u64;
-                            self.output_bytes += bytes;
-                            self.hits += 1;
-                            if linked {
-                                self.linked_files += 1;
-                                self.linked_bytes += bytes;
-                            }
-                            let mut info = item.clone();
-                            info["path"] = json!(name);
-                            return Ok(info);
-                        }
-                        Err(_) => self.misses += 1,
-                    }
+        if let (Some(p), Some(item)) = (&self.previous, self.entry(key, data, startup)) {
+            let res = match p.mode {
+                ReuseMode::DevImmutable => link_item(&p.root, dest, name, item),
+                ReuseMode::Isolated => copy_item(&p.root, dest, name, item).map(|b| (b, false)),
+            };
+            let mut info = item.clone();
+            match res {
+                Ok((bytes, linked)) => {
+                    self.count(data.len(), bytes, linked);
+                    info["path"] = json!(name);
+                    return Ok(info);
                 }
+                Err(_) => self.misses += 1,
             }
         }
         super::emit(dest, name, data, startup)
     }
+    /// Take what is the same from an immutable build by cloning its whole
+    /// folder. A large scene has tens of thousands of files, and macOS takes
+    /// longer to link one of them than to clone them all. Returns the entries
+    /// of the files that `dest` now has. The rest goes through [`Self::emit`].
+    #[cfg(target_os = "macos")]
+    pub fn adopt(&mut self, dest: &Path, folder: &str, files: &[(&String, &Vec<u8>)], startup: impl Fn(&str) -> bool + Sync) -> Result<BTreeMap<String, Value>> {
+        let Some(p) = self.previous.as_ref().filter(|p| p.mode == ReuseMode::DevImmutable && files.len() >= MANY) else {
+            return Ok(BTreeMap::new());
+        };
+        let same = super::each(files, |(key, data)| Ok(self.entry(key, data, startup(key)).cloned()))?;
+        let mut lent: BTreeMap<_, _> = files.iter().zip(same).filter_map(|((key, data), item)| Some((key.to_string(), (data.len(), item?)))).collect();
+        let old = local(&p.root, &format!("app-{}", p.manifest["build"].as_str().context("missing build id")?))?;
+        let new = local(dest, folder)?;
+        if lent.len() < MANY || new.exists() || !super::super::preview::clone_folder(&old, &new)? {
+            return Ok(BTreeMap::new());
+        }
+        // Keep the lent files alone, and those only if their copies are all here.
+        let mut sizes = BTreeMap::new();
+        for (key, (_, item)) in &lent {
+            for (suffix, bytes) in encodings(item) {
+                sizes.insert(format!("{key}{suffix}"), bytes.as_u64().context("missing size")?);
+            }
+        }
+        let mut wrong = sizes.keys().cloned().collect::<BTreeSet<_>>();
+        sweep(&new, "", &mut |name, bytes| {
+            let right = sizes.get(name) == Some(&bytes);
+            if right {
+                wrong.remove(name);
+            }
+            right
+        })?;
+        for name in wrong {
+            let key = [".gz", ".br"].iter().find_map(|s| name.strip_suffix(s)).filter(|k| lent.contains_key(*k)).unwrap_or(&name);
+            if let Some((_, item)) = lent.remove(key) {
+                self.misses += 1;
+                for (suffix, _) in encodings(&item) {
+                    let _ = fs::remove_file(new.join(format!("{key}{suffix}")));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (key, (input, mut item)) in lent {
+            self.count(input, encodings(&item).iter().filter_map(|e| e.1.as_u64()).sum(), true);
+            item["path"] = json!(format!("{folder}/{key}"));
+            out.insert(key, item);
+        }
+        Ok(out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn adopt(&mut self, _: &Path, _: &str, _: &[(&String, &Vec<u8>)], _: impl Fn(&str) -> bool + Sync) -> Result<BTreeMap<String, Value>> {
+        Ok(BTreeMap::new())
+    }
+}
+
+/// Files from which on a folder is cloned whole.
+#[cfg(target_os = "macos")]
+const MANY: usize = 64;
+/// Remove the files of a folder that `keep` refuses by name and size, and what is then empty.
+#[cfg(target_os = "macos")]
+fn sweep(folder: &Path, prefix: &str, keep: &mut impl FnMut(&str, u64) -> bool) -> Result<()> {
+    for item in fs::read_dir(folder)? {
+        let item = item?;
+        let name = format!("{prefix}{}", item.file_name().to_str().context("invalid file name")?);
+        let info = item.metadata()?;
+        if info.is_dir() {
+            sweep(&item.path(), &format!("{name}/"), keep)?;
+            let _ = fs::remove_dir(item.path());
+        } else if !info.is_file() || !keep(&name, info.len()) {
+            fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
+}
+/// The copies of a file in a build, and their sizes.
+fn encodings(item: &Value) -> Vec<(&'static str, &Value)> {
+    let mut list = vec![("", &item["bytes"]), (".gz", &item["transfer"])];
+    if let Some(br) = item.get("brotli") {
+        list.push((".br", &br["bytes"]));
+    }
+    list
 }
 
 /// Fast internal dev-build reuse: hardlink immutable sealed payloads (raw + .gz + .br)
@@ -104,20 +190,13 @@ impl Reuse {
 /// hardlinking is unavailable across filesystems. Never used for standalone exports.
 fn link_item(root: &Path, dest: &Path, name: &str, item: &Value) -> Result<(u64, bool)> {
     let old = item["path"].as_str().context("missing asset path")?;
-    let mut encodings = vec![
-        ("", &item["bytes"]),
-        (".gz", &item["transfer"]),
-    ];
-    if let Some(br) = item.get("brotli") {
-        encodings.push((".br", &br["bytes"]));
-    }
     let tmp = local(dest, ".reusing")?;
     fs::create_dir(&tmp)?;
     let scratch = super::Staging(tmp);
     let mut bytes = 0u64;
     let mut all_linked = true;
     let mut pending = Vec::new();
-    for (suffix, len) in encodings {
+    for (suffix, len) in encodings(item) {
         let src = local(root, &format!("{old}{suffix}"))?;
         let target = local(dest, &format!("{name}{suffix}"))?;
         let file = scratch.0.join(format!("link{suffix}"));
@@ -287,6 +366,51 @@ mod tests {
         assert_eq!(rebuilt["sha256"], item["sha256"]);
         assert_eq!(reuse.misses, 1);
         assert_eq!(fs::read(dst2.0.join(&next))?, data);
+        Ok(())
+    }
+
+    /// What `adopt` leaves out goes through `emit`, so the folder is whole afterwards.
+    #[test]
+    fn a_folder_of_many_files_lends_only_what_is_the_same() -> Result<()> {
+        let (src, dst) = (scratch()?, scratch()?);
+        let data = |k: usize| (0..9_000).map(|i| ((i * 29 + i / 17 + k) % 101) as u8).collect::<Vec<_>>();
+        let mut files: BTreeMap<_, _> = (0..90).map(|k| (format!("scenery/{k}.mesh"), data(k))).collect();
+        files.insert("small.txt".into(), b"small".to_vec());
+        let mut items = serde_json::Map::new();
+        for (key, bytes) in files.iter().chain([(&"scenery/old.mesh".into(), &data(7)), (&"gone/x.mesh".into(), &data(8))]) {
+            items.insert(key.clone(), super::super::emit(&src.0, &format!("app-prev/{key}"), bytes, false)?);
+        }
+        fs::remove_file(src.0.join("app-prev/scenery/3.mesh.gz"))?;
+        fs::write(src.0.join("app-prev/scenery/4.mesh"), b"cut short")?;
+        files.insert("scenery/5.mesh".into(), data(1000));
+        let mut reuse = Reuse {
+            previous: Some(Previous { root: src.0.clone(), manifest: json!({"wire":WIRE_FORMAT,"build":"prev","files":items}), mode: ReuseMode::DevImmutable }),
+            ..Default::default()
+        };
+        let adopted = reuse.adopt(&dst.0, "app-next", &files.iter().collect::<Vec<_>>(), |_| false)?;
+        if cfg!(target_os = "macos") {
+            assert_eq!((adopted.len(), reuse.linked_files, reuse.misses), (87, 87, 2));
+            let mut left = 0;
+            for (key, bytes) in &files {
+                let there = ["", ".gz"].map(|s| dst.0.join(format!("app-next/{key}{s}")).exists());
+                assert_eq!(there, [adopted.contains_key(key); 2], "{key}");
+                left += usize::from(there[0]);
+                if there[0] {
+                    assert_eq!(&fs::read(dst.0.join(format!("app-next/{key}")))?, bytes);
+                }
+            }
+            assert_eq!(fs::read_dir(dst.0.join("app-next/scenery"))?.count(), left * 2);
+            assert!(!dst.0.join("app-next/gone").exists());
+        }
+        for (key, bytes) in &files {
+            let name = format!("app-next/{key}");
+            let item = match adopted.get(key) {
+                Some(item) => item.clone(),
+                None => reuse.emit(&dst.0, key, &name, bytes, false)?,
+            };
+            assert_eq!(item, super::super::emit(&scratch()?.0, &name, bytes, false)?);
+            assert_eq!(&fs::read(dst.0.join(name))?, bytes);
+        }
         Ok(())
     }
 }

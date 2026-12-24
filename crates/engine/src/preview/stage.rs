@@ -15,6 +15,8 @@ use world::Project;
 
 const MAX_STAGES: usize = 16;
 const MAX_CACHE_ENTRIES: usize = 16;
+/// Bytes that the cooks of a project may take on disk. The stages share their blocks.
+const MOST_BYTES: u64 = 8 << 30;
 const COOK_INDEX: &str = ".cook-files.json";
 const UI_META: &str = ".ui-meta.json";
 
@@ -129,17 +131,16 @@ fn unique_temp(parent: &Path, prefix: &str) -> Result<TempDir> {
 
 fn install_dir(mut tmp: TempDir, dest: &Path, marker: &str) -> Result<()> {
     let src = std::mem::take(&mut tmp.0);
-    match fs::rename(&src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) if dest.join(marker).is_file() => {
-            let _ = fs::remove_dir_all(&src);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&src);
-            Err(e.into())
-        }
+    let whole = dest.join(marker);
+    // Folders arrive whole, so one without its marker is damaged.
+    if dest.is_dir() && !whole.is_file() {
+        let _ = fs::remove_dir_all(dest);
     }
+    let done = fs::rename(&src, dest);
+    if done.is_err() {
+        let _ = fs::remove_dir_all(&src);
+    }
+    if whole.is_file() { Ok(()) } else { Ok(done?) }
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
@@ -149,6 +150,41 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
     if fs::hard_link(src, dst).is_err() {
         fs::copy(src, dst)?;
     }
+    Ok(())
+}
+
+/// Make `to` a copy of a folder that shares its blocks. False when the disk
+/// can't, and then `to` doesn't exist.
+#[cfg(target_os = "macos")]
+pub fn clone_folder(from: &Path, to: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let cloned = unsafe { libc::clonefile(name(from)?.as_ptr(), name(to)?.as_ptr(), 0) } == 0;
+    if !cloned {
+        // One that stopped halfway leaves a part.
+        let _ = fs::remove_dir_all(to);
+    }
+    Ok(cloned)
+}
+
+/// Put a cook's files into an empty folder. A large scene has tens of
+/// thousands, and each link takes a quarter of a millisecond on macOS, which
+/// can clone a whole folder at once instead.
+fn link_all(from: &Path, files: &BTreeMap<String, CachedFile>, to: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        fs::remove_dir(to)?;
+        if clone_folder(from, to)? {
+            fs::remove_file(to.join(COOK_INDEX))?;
+            return Ok(());
+        }
+        fs::create_dir(to)?;
+    }
+    for folder in files.keys().filter_map(|rel| Path::new(rel).parent()).collect::<std::collections::BTreeSet<_>>() {
+        fs::create_dir_all(to.join(folder))?;
+    }
+    let files = files.keys().collect::<Vec<_>>();
+    pack::each(&files, |rel| link_or_copy(&from.join(rel), &to.join(rel)))?;
     Ok(())
 }
 
@@ -493,7 +529,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
     // Raise the number whenever the cooker writes something else for the same
     // project, or previews keep the old files.
     let cook_key_full = world::fingerprint(&(
-        "pe-preview-cook-v3",
+        "pe-preview-cook-v4",
         crate::VERSION,
         planar,
         &fixed_scenery,
@@ -629,14 +665,9 @@ fn verify_cook_cache(cook_dir: &Path) -> Result<Option<BTreeMap<String, CachedFi
         Err(_) => return Ok(None),
     };
     for (rel, meta) in &files {
-        let path = match project::local(cook_dir, rel) {
-            Ok(p) => p,
-            Err(_) => return Ok(None),
-        };
-        let Ok(stat) = fs::metadata(&path) else {
-            return Ok(None);
-        };
-        if !stat.is_file() || stat.len() != meta.bytes {
+        let plain = Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let whole = |m: fs::Metadata| m.is_file() && m.len() == meta.bytes;
+        if !plain || !fs::symlink_metadata(cook_dir.join(rel)).is_ok_and(whole) {
             return Ok(None);
         }
     }
@@ -778,14 +809,24 @@ fn entry_mtime(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+/// Bytes of a file, or of all files in a folder.
+fn weight(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path).map_or(0, |items| items.flatten().map(|item| weight(&item.path())).sum())
+}
+
 /// Remove the oldest entries of a cache folder until at most `max_keep` are left, and until
-/// its files fit in `max_bytes`. Of files with one time, the last by name go first.
+/// they fit in `max_bytes`. Of entries with one time, the last by name go first.
 pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str]) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
-    let mut protected = 0usize;
+    let (mut protected, mut total) = (0usize, 0);
+    let size = |path: &Path| if max_bytes == u64::MAX { 0 } else { weight(path) };
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
@@ -794,20 +835,21 @@ pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str
         }
         if keep_names.contains(&name.as_str()) {
             protected += 1;
+            total += size(&item.path());
             continue;
         }
         let path = item.path();
-        let bytes = item.metadata().map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-        entries.push((entry_mtime(&path), name, path, bytes));
+        entries.push((entry_mtime(&path), name, path));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let keep_other = max_keep.saturating_sub(protected);
     let mut removed = Vec::new();
-    let mut total = 0;
-    for (i, (_, name, path, bytes)) in entries.into_iter().enumerate() {
-        total += bytes;
+    for (i, (_, name, path)) in entries.into_iter().enumerate() {
         if i < keep_other && total <= max_bytes {
-            continue;
+            total = total.saturating_add(size(&path));
+            if total <= max_bytes {
+                continue;
+            }
         }
         let ok = if path.is_dir() {
             fs::remove_dir_all(&path).is_ok()
@@ -973,10 +1015,8 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     let tmp_stage = unique_temp(&stages_root, "stage")?;
     let mut manifest_files = BTreeMap::<String, Value>::new();
 
+    link_all(&cook_dir, &cook_files, &tmp_stage.0)?;
     for (rel, meta) in &cook_files {
-        let src = project::local(&cook_dir, rel)?;
-        let dst = tmp_stage.0.join(rel);
-        link_or_copy(&src, &dst)?;
         manifest_files.insert(
             rel.clone(),
             json!({
@@ -1083,14 +1123,14 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     };
     record_state(db, s, rev, &prepared)?;
 
-    // Prune stale stage & cache directories (keeping latest 16 each).
+    // Keep the latest of each that fit.
     let cook_cache_name = format!("cook-{}", prepared.hashes.cook_key);
     let mut keep_cache = vec![cook_cache_name.as_str(), audio_cache_name.as_str()];
     if let Some((_, _, ref ui_cache_name)) = ui_cached {
         keep_cache.push(ui_cache_name.as_str());
     }
-    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, u64::MAX, &keep_cache);
-    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, u64::MAX, &[stage_id.as_str()]) {
+    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, MOST_BYTES, &keep_cache);
+    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, MOST_BYTES, &[stage_id.as_str()]) {
         for old in pruned {
             let _ = db
                 .sql
@@ -1137,6 +1177,12 @@ mod tests {
         assert_eq!(prune_dir(&temp.0, 4, 39, &[])?, ["a"]);
         assert_eq!(prune_dir(&temp.0, 4, 20, &[])?, ["d"]);
         assert_eq!(prune_dir(&temp.0, 1, 20, &[])?, ["c"]);
+        // A folder weighs what is in it, and one that has to stay counts too.
+        fs::create_dir_all(temp.0.join("cook/deep"))?;
+        fs::write(temp.0.join("cook/deep/file"), [0; 25])?;
+        assert!(prune_dir(&temp.0, 4, 35, &["cook"])?.is_empty());
+        assert_eq!(prune_dir(&temp.0, 4, 34, &["cook"])?, ["b"]);
+        assert_eq!(prune_dir(&temp.0, 4, 24, &[])?, ["cook"]);
         Ok(())
     }
 

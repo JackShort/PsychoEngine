@@ -26,9 +26,8 @@ pub fn state_build(build: &str) -> String {
     static PROGRAM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let program = PROGRAM.get_or_init(|| {
         use sha2::Digest;
-        let mut hash = sha2::Sha256::new();
-        std::io::copy(&mut fs::File::open(std::env::current_exe().ok()?).ok()?, &mut hash).ok()?;
-        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        let program = fs::read(std::env::current_exe().ok()?).ok()?;
+        Some(sha2::Sha256::digest(program).iter().map(|b| format!("{b:02x}")).collect())
     });
     // Without a program to read, no other run may take the state.
     let own = || format!("process {}", std::process::id());

@@ -49,6 +49,22 @@ pub struct Resources{
  pub vertex_count:usize,pub index_count:usize,bytes:usize,pub pending:usize,pub max_extent:f32,
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
+/// Checks and decodes the file of one page, on any thread.
+#[cfg(not(target_arch="wasm32"))]
+pub struct PageReader{page:art::scene::Page,native:bool}
+#[cfg(not(target_arch="wasm32"))]
+impl PageReader{
+ pub fn read(&self,file:&[u8])->Result<ReadyPage,String>{
+    Ok(ReadyPage{id:self.page.id,digest:self.page.digest.clone(),data:Geometry::decode_for(&self.page,file,self.native)?})
+ }
+}
+/// A decoded page. Only its upload is left for the renderer.
+#[cfg(not(target_arch="wasm32"))]
+pub struct ReadyPage{id:u32,digest:String,data:Geometry}
+#[cfg(not(target_arch="wasm32"))]
+impl ReadyPage{
+ pub(crate) fn id(&self)->u32{self.id}
+}
 impl Resources{
  pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
     let compact=budgets.tier.compact();
@@ -126,10 +142,23 @@ impl Resources{
     let visuals=self.visuals.as_ref().map_or(&empty,|v|&v.traced);
     crate::traced::assemble(&[&self.scenery_trace,visuals],base)
  }
+ fn page(&self,id:u32)->Result<&art::scene::Page,String>{
+    self.manifest.pages.binary_search_by_key(&id,|p|p.id).map(|i|&self.manifest.pages[i]).map_err(|_|"unknown page".into())
+ }
+ #[cfg(not(target_arch="wasm32"))]
+ pub fn reader(&self,id:u32)->Result<PageReader,String>{Ok(PageReader{page:self.page(id)?.clone(),native:self.native})}
+ #[cfg(not(target_arch="wasm32"))]
+ pub fn install_ready(&mut self,q:&w::Queue,ready:ReadyPage)->Result<(),String>{
+    if self.page(ready.id)?.digest!=ready.digest{return Err(format!("geometry page {} is from another build",ready.id))}
+    self.place(q,ready.id,ready.data)
+ }
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
-    let page=self.manifest.pages.binary_search_by_key(&id,|p|p.id).map(|i|&self.manifest.pages[i]).map_err(|_|"unknown page")?;
-    let mut data=Geometry::decode_for(page,blob,self.native)?;
+    let data=Geometry::decode_for(self.page(id)?,blob,self.native)?;
+    self.place(q,id,data)
+ }
+ fn place(&mut self,q:&w::Queue,id:u32,mut data:Geometry)->Result<(),String>{
+    if self.resident.contains(&id){return Ok(())}
     if id>=32{
         let installed=self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;
         self.release();
