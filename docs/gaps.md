@@ -205,18 +205,19 @@ What a solution needs, read from the code and not tried:
 
 ### Speed of rigid bodies
 
-- **Chains, nets and piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: keeping each joint's inverted matrix for a substep, and solving groups without loops directly.* An island now ends its passes over joints once they change little. On a Windows laptop at 2.8 GHz with other builds running, `7d2f91e9` against `e448c704` and this state, in ms a tick:
+- **Nets and large piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: keeping each joint's inverted matrix for a substep.* An island ends its passes over joints once they change little, and joints without loops are solved exactly if that takes more than three passes. On a Windows laptop with other builds running, `7d2f91e9` against `6a98ebee` (early end only) and this state, in ms a tick. Compare within a row only:
 
   | Scene | 1 thread: old, before, now | 16 threads: old, before, now |
   | --- | --- | --- |
-  | 17 ragdoll bodies | 0.23, 0.65, 0.25 | 0.22, 0.65, 0.25 |
-  | 516 ragdoll bodies | 15.2, 35.8, 17.9 | 4.1, 13.3, 9.8 |
-  | 2,052 ragdoll bodies | 58.8, 133, 88.1 | 12.6, 59.0, 52.5 |
-  | 1,000 machine bodies | 6.7, 17.3, 4.2 | 2.7, 2.8, 1.5 |
-  | 1,088 chain bodies | 5.1, 15.4, 16.2 | 2.2, 3.1, 3.4 |
-  | net of 2,964 ropes | 5.8, 29.9, 26.1 | 6.3, 18.6, 16.1 |
+  | 17 ragdoll bodies | 0.32, 0.37, 0.33 | 0.35, 0.37, 0.31 |
+  | 516 ragdoll bodies | 17.0, 20.0, 16.7 | 4.4, 10.0, 6.3 |
+  | 2,052 ragdoll bodies | 60.3, 107, 80.2 | 11.9, 54.3, 46.3 |
+  | 1,000 machine bodies | 11.4, 6.4, 6.8 | 4.3, 2.2, 2.2 |
+  | 1,088 chain bodies | 5.5, 17.2, 6.8 | 2.8, 3.9, 2.6 |
+  | net of 2,964 ropes | 7.7, 31.5, 39.3 | 8.5, 18.5, 16.8 |
 
-  - **Cause.** A load travels one joint at a time, so chains and nets take all 16 passes before their bodies move and 12 after, each in both directions. The old solver made 16 sweeps a tick, this one makes up to 224.
+  The net and the machines run as before. Over 13 more rounds the net took 15.3 and 15.4 ms, and the machines 4.8 both times.
+  - **Cause.** A load travels one joint at a time, so nets take all 16 passes before their bodies move and 12 after, each in both directions. The old solver made 16 sweeps a tick, this one makes up to 224.
   - **Fewer passes are no way out.** With at most 8 before the bodies move, all tests of joints and ragdolls passed, but in a chain with a heavy end 22 of 119 breaks came in another tick or not at all, with up to 50 % more or less force. *Medium.*
 - **Nets of joints can still gain energy.** *Owner: Claude (Windows).* Joints without loops are now solved exactly (`joint_tree.rs`), which keeps heavy chains and a heavy wheel on a light body at rest. A few loops leave a few joints to the passes: two strands that hold one load of 100 kg stay at rest, and so do a heavy wheel on two sliders and one on the ground. Where more than a quarter of the joints close loops, as in a net, only the passes work, as before. Set down at rest with the default of 4 `iterations`, a net of 4 by 4 balls of 1 kg (radius 0.05 m, 0.3 m apart) reaches 71 m/s within 600 ticks, and one of 5 by 5 with 20 kg at its lower edge leaves the bounds. The exact solve of the trees in them between the passes only made the first slower (17 m/s) and took twice the time. With 32 iterations the first stays at rest, and with 100 passes before and after the bodies move all nets that were tried do, up to 5 by 5 with 100 kg.
   - **To do.** Use the exact solve as the guess of a conjugate gradient step instead of taking turns with the passes. Such a step never adds energy to what is left, and needs far fewer rounds than passes do. Small loops could also be factored whole, which costs more the wider a net is. *Medium.*
