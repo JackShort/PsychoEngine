@@ -160,7 +160,7 @@ Besides the events of devices, a `value` event sets a slider or a whole field at
 
 `u.game.quit.supported` says whether the game can close itself. It is true in the desktop player and false on a page, where a menu leaves the entry out. `command("quit")` then ends the game. A page that is asked anyway only notes an error.
 
-The window's close button and Alt+F4 set `u.game.quit.requested`. A game that does nothing about it closes at once. To ask first, say `hold` while the question is on screen:
+The window's close button, Alt+F4 and, on a Mac, Command+Q and Quit in the Dock set `u.game.quit.requested`. A game that does nothing about it closes at once. To ask first, say `hold` while the question is on screen:
 
 ```jsx
 function handle(e){
@@ -181,7 +181,7 @@ function view(u){
 }
 ```
 
-The answer has to come with the first frame that shows the request, so call it from `view`. A second request closes the window whatever the game says, and so does one while the window is minimized or the game loads. Nobody is asked when the player signs out or shuts the computer down, nor on Command+Q. The game keeps running behind the question unless the interface also sends `command("pause")`.
+The answer has to come with the first frame that shows the request, so call it from `view`. A second request closes the window whatever the game says, and so does one while the window is minimized or the game loads. Nobody is asked when the player signs out or shuts the computer down. The game keeps running behind the question unless the interface also sends `command("pause")`.
 
 A `save` sent before the end is always written first. That holds for each way to close, also when both commands come from one press.
 

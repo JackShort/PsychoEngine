@@ -1,6 +1,6 @@
 //! Closing a game: who is asked, how long that may take, and that saves are written first.
 //!
-//! The window's close button and Alt+F4 ask the game through `u.game.quit.requested`. Its
+//! The window's close button, Alt+F4 and Command+Q ask the game through `u.game.quit.requested`. Its
 //! interface can keep the window with `command("quit",{hold:true})`, to show a question for example. An
 //! interface that does not say so in the frame that first shows the request lets the game close. So does a
 //! second request. The game's own `command("quit")` and the end of the session are not asked about.

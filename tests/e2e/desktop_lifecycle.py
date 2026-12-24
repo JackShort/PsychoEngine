@@ -7,6 +7,10 @@ nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECY
 dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second,placed names
 the parts to run.
 
+On a Mac it also closes by Command+Q, by Quit in the Dock and when the player signs out. Another program
+needs the user's consent to send those, so a small library in the game sends them to the game itself.
+Nothing reaches the program in front or the session.
+
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -22,9 +26,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
 from engine_fixture import bell_yard, fixture
 from desktop_player import PLAYER
 WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
 if WINDOWS:
     import win32
 
+# Reads what to send from QUIT_PLAN: a file to wait for and the way to quit, one of each a line.
+QUITTER = r"""
+#import <Cocoa/Cocoa.h>
+static void quit(NSString *how) {
+  if ([how isEqual:@"key"]) {
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
+      timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil characters:@"q" charactersIgnoringModifiers:@"q"
+      isARepeat:NO keyCode:12] atStart:NO];
+    return;
+  }
+  NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass eventID:kAEQuitApplication
+    targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+  if ([how isEqual:@"session"])
+    [event setAttributeDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:kAEReallyLogOut] forKeyword:kAEQuitReason];
+  [event sendEventWithOptions:NSAppleEventSendNoReply timeout:1 error:nil];
+}
+__attribute__((constructor)) static void start(void) {
+  NSMutableArray *plan = [[NSProcessInfo.processInfo.environment[@"QUIT_PLAN"] componentsSeparatedByString:@"\n"] mutableCopy];
+  [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+    if (plan.count < 2) return [timer invalidate];
+    if (![NSFileManager.defaultManager fileExistsAtPath:plan[0]]) return;
+    NSString *how = plan[1];
+    [plan removeObjectsInRange:NSMakeRange(0, 2)];
+    quit(how);
+  }];
+}
+"""
 # A menu with an entry to quit, and a question before the window closes.
 UI = """function view(u){
   const quit=u.game.quit
@@ -62,7 +94,7 @@ class Game:
         self.exe, self.folder, self.data, self.runs = exe, folder, folder/"data", 0
 
     def run(self, steps, plan=(), keep=False, code=0, size=("--size", "320x180")):
-        """Play a script, and on Windows send messages meanwhile. Returns its folder, the answers and the seconds after the last file.
+        """Play a script, and on Windows and a Mac send messages meanwhile. Returns its folder, the answers and the seconds after the last file.
         The runs share a folder for the compiled shaders. What the player keeps in it goes first, unless `keep` is set."""
         self.runs += 1
         work = self.folder/f"run-{self.runs}"
@@ -75,11 +107,23 @@ class Game:
             plan = [dict(step, until=str(work/step["until"])) for step in plan]
             got = win32.apart("driven", 600, json.dumps(plan), *command, timeout=630)
         else:
-            got = dict(answers=[], code=subprocess.run(list(map(str, command)), timeout=300).returncode)
+            env = dict(os.environ)
+            quits = [f"{work/step['until']}\n{step['quit']}" for step in plan if "quit" in step]
+            if quits:
+                env.update(DYLD_INSERT_LIBRARIES=str(self.quitter()), QUIT_PLAN="\n".join(quits))
+            got = dict(answers=[], code=subprocess.run(list(map(str, command)), env=env, timeout=300).returncode)
         why = self.data/"last-error.txt"
         assert got["code"] == code, (steps, got, why.read_text() if why.exists() else "")
         files = [f.stat().st_mtime for f in work.glob("*.json")]
         return work, got["answers"], time.time()-max(files)
+
+    def quitter(self):
+        library = self.folder/"quitter.dylib"
+        if not library.exists():
+            source = self.folder/"quitter.m"
+            source.write_text(QUITTER)
+            subprocess.run(["cc", "-dynamiclib", "-fobjc-arc", "-framework", "Cocoa", str(source), "-o", str(library)], check=True)
+        return library
 
 
 def saves(game):
@@ -124,6 +168,23 @@ def closing(game):
         _, answers, out["session"] = game.run([*PLAY, {"inspect": "at.json"}, {"wait": {"ms": 1000}}, {"inspect": "later.json"}, STAY], [
             dict(until="at.json", ask=[[query, 0, 0], [end, 0, 0]]), dict(until="later.json", ask=[[query, 0, 0], [end, 1, 0]])])
         assert answers == [1, 0, 1, 0], answers
+    if MAC:
+        # In the menu Command+Q closes at once.
+        _, _, out["key"] = game.run([{"wait": {"node": "exit"}}, {"inspect": "at.json"}, STAY], [dict(until="at.json", quit="key")])
+        # In play it asks like the window's button, and so does the Dock. A second request closes.
+        asked = [*PLAY, {"inspect": "at.json"}, {"wait": {"node": "stay"}}, {"inspect": "asked.json"}, STAY]
+        for way in ("key", "dock"):
+            work, _, out[way+" twice"] = game.run(asked, [dict(until="at.json", quit=way), dict(until="asked.json", quit=way)])
+            assert (work/"asked.json").exists(), way
+        # The question stays until it is answered, and the answer is followed.
+        work, _, out["key saved"] = game.run([
+            *PLAY, {"inspect": "at.json"}, {"wait": {"node": "save"}}, {"wait": {"ms": 1500}}, {"record": "asked.json"}, {"press": "save"}, STAY],
+            [dict(until="at.json", quit="key")])
+        assert 0 <= saves(game)["local"]-json.loads((work/"asked.json").read_text())["tick"] < 60, saves(game)
+        # Signing out does not ask, and keeps what was saved before.
+        work, _, out["session"] = game.run([*PLAY, {"record": "at.json"}, platform("save", slot="last"), {"inspect": "saved.json"}, {"wait": {"node": "stay"}}, {"inspect": "asked.json"}, STAY],
+            [dict(until="saved.json", quit="session")])
+        assert not (work/"asked.json").exists() and saves(game) == {"last": json.loads((work/"at.json").read_text())["tick"]}, saves(game)
     # Also where the driver still compiles shaders behind the menu.
     assert max(out.values()) < 15, out
     return {k: round(v, 1) for k, v in out.items()}

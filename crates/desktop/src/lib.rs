@@ -763,13 +763,16 @@ impl ApplicationHandler for Host {
             live.shell.runtime.times.woke(Instant::now());
         }
     }
-    /// The last event. On macOS it is the only one before Command+Q or a sign-out ends the program.
+    /// The last event. On macOS it is the only one before a sign-out ends the program.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.finish();
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.closed {
             return;
+        }
+        if let Some(live) = self.live.as_mut().filter(|_| system::quit()) {
+            live.shell.close_requested(true);
         }
         if self.live.as_ref().is_some_and(|live| live.shell.closes()) {
             return self.close(event_loop);
