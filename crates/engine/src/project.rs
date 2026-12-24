@@ -32,13 +32,29 @@ pub fn cooked<T:DeserializeOwned>(root:&Path,name:&str)->Result<T>{
 }
 pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     let path=path.as_ref();
-    if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
-    static TEMP_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-    let tmp=path.with_extension(format!("tmp.{}.{}.{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),TEMP_ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+    let tmp=beside(path)?;
     let mut f=fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
     use std::io::Write;
     f.write_all(data.as_ref())?;f.sync_all()?;drop(f);fs::rename(tmp,path)?;
     Ok(())
+}
+/// An unused name in the folder of `path`, which is made if it doesn't exist.
+fn beside(path:&Path)->Result<PathBuf>{
+    if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
+    static TEMP_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    Ok(path.with_extension(format!("tmp.{}.{}.{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),TEMP_ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed))))
+}
+/// Like `atomic`, for bytes that the file `from` already holds. APFS, Btrfs and
+/// XFS let the copy share its blocks, so it takes no room until one of the two
+/// changes. False when that didn't work out, and then nothing is written.
+pub(crate) fn twin(from:&Path,path:&Path,data:&[u8])->Result<bool>{
+    let tmp=beside(path)?;
+    let copied=fs::copy(from,&tmp).is_ok_and(|n|n==data.len() as u64)
+        &&fs::read(&tmp).is_ok_and(|b|b==data)
+        &&fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok()
+        &&fs::rename(&tmp,path).is_ok();
+    if !copied{let _=fs::remove_file(&tmp);}
+    Ok(copied)
 }
 /// Write the generated files of a folder that is still being made, see `put`.
 /// `atomic` waits for the drive once per file, which took minutes for a level

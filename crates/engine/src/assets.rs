@@ -217,6 +217,12 @@ fn store(blob:&Path,data:&[u8])->Result<()>{
     else{project::atomic(blob,data)?}
     Ok(())
 }
+/// `store` for the bytes of a file in the project. A large project would
+/// otherwise take twice its size, once in `assets/` and once in `.engine/`.
+fn share(from:&Path,to:&Path,data:&[u8])->Result<()>{
+    if !to.exists()&&project::twin(from,to,data)?{return Ok(())}
+    store(to,data)
+}
 fn blob(root:&Path,hash:&str)->Result<std::path::PathBuf>{project::local(root,&format!(".engine/blobs/{}",id(hash)?))}
 pub(crate) fn path(root:&Path,asset:&Asset)->Result<std::path::PathBuf>{
     let private=blob(root,&asset.digest)?;
@@ -239,11 +245,11 @@ pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
 }
 pub fn checkout(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for(k,v)in &p.assets{store(&project::local(root,&v.source)?,&named(root,k,v)?)?}Ok(())
+    for(k,v)in &p.assets{share(&path(root,v)?,&project::local(root,&v.source)?,&named(root,k,v)?)?}Ok(())
 }
 pub fn archive(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for(k,v)in &p.assets{store(&blob(root,&v.digest)?,&named(root,k,v)?)?}Ok(())
+    for(k,v)in &p.assets{share(&path(root,v)?,&blob(root,&v.digest)?,&named(root,k,v)?)?}Ok(())
 }
 fn named(root:&Path,key:&str,asset:&Asset)->Result<Vec<u8>>{bytes(root,asset).with_context(||format!("asset {key}"))}
 fn color(c:Vec3)->u32{
@@ -464,6 +470,64 @@ mod profile_tests {
         // A prefab no stamp places is not part of the sealed world.
         p.game.play.as_mut().unwrap().levels.as_mut().unwrap().cells.as_mut().unwrap().stream.as_mut().unwrap().stamps.clear();
         assert!(users(&p, "beam").is_empty());
+    }
+
+    /// Where the disk keeps the first block of a file.
+    #[cfg(target_os = "macos")]
+    fn first_block(path: &Path) -> i64 {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(path).unwrap();
+        let mut at = libc::log2phys { l2p_flags: 0, l2p_contigbytes: 4096, l2p_devoffset: 0 };
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut at) }, 0);
+        at.l2p_devoffset
+    }
+
+    #[test]
+    fn a_project_and_its_store_share_the_blocks_of_an_asset() {
+        let root = std::env::temp_dir().join(format!("psychoengine-shared-blocks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = (0..200_000u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let hash = digest(&data);
+        let asset = world::Asset {
+            source: source_name(&hash, "png"),
+            digest: hash.clone(),
+            format: "png".into(),
+            license: "CC0".into(),
+            author: "test".into(),
+            distribute: true,
+            bytes: data.len(),
+            settings: json!({}),
+        };
+        let source = root.join(&asset.source);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, &data).unwrap();
+        let mut p = world::fixtures::example();
+        p.assets.insert("hero".into(), asset);
+
+        archive(&root, &p).unwrap();
+        let kept = blob(&root, &hash).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), data);
+        #[cfg(target_os = "macos")]
+        assert_eq!(first_block(&source), first_block(&kept));
+
+        // And back again.
+        fs::remove_file(&source).unwrap();
+        checkout(&root, &p).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), data);
+        #[cfg(target_os = "macos")]
+        assert_eq!(first_block(&source), first_block(&kept));
+
+        // They are still two files. Damage to one leaves the other whole.
+        fs::write(&source, b"scribble").unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), data);
+        assert!(checkout(&root, &p).unwrap_err().to_string().contains("immutable source differs"));
+
+        // A file that holds something else is no source of a copy.
+        let other = root.join("other");
+        assert!(!project::twin(&source, &other, &data).unwrap());
+        assert!(!other.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "no part is left behind");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
