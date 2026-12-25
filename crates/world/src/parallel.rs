@@ -33,6 +33,8 @@ thread_local! {
     /// a pool worker thread or the calling thread), preventing re-entrant
     /// dispatch-lock deadlocks and nested oversubscription.
     static IN_PARALLEL_SCOPE: Cell<bool> = const { Cell::new(false) };
+    /// True on the thread of [`aside`].
+    static BESIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Set the process-wide thread count for intra-tick world parallelism.
@@ -426,8 +428,8 @@ mod pool {
     }
 
     pub(super) fn global() -> &'static Pool {
-        static POOL: OnceLock<Pool> = OnceLock::new();
-        POOL.get_or_init(Pool::new)
+        static POOLS: [OnceLock<Pool>; 2] = [const { OnceLock::new() }; 2];
+        POOLS[usize::from(BESIDE.with(Cell::get))].get_or_init(Pool::new)
     }
 
     #[cfg(test)]
@@ -749,6 +751,40 @@ pub fn discard<T: Send + 'static>(value: T) {
     }
 }
 
+/// Whether `aside` has a thread to run something on.
+pub const ASIDE: bool = cfg!(not(target_arch = "wasm32"));
+
+/// Run `work` beside the caller, after what was given here before, on a thread that lives as long
+/// as the program. Its passes have workers of their own, so neither waits for the other. False
+/// when there is no such thread.
+pub fn aside(work: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        drop(work);
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::{Sender, channel};
+        type Work = Box<dyn FnOnce() + Send>;
+        static QUEUE: OnceLock<Option<Sender<Work>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (queue, all) = channel::<Work>();
+            let run = move || {
+                BESIDE.with(|flag| flag.set(true));
+                for work in all {
+                    // Whoever waits for the result sees that it never comes.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                }
+            };
+            // As much stack as the main thread has.
+            let thread = std::thread::Builder::new().name("pe-world-aside".into()).stack_size(8 << 20);
+            thread.spawn(run).ok().map(|_| queue)
+        });
+        queue.as_ref().is_some_and(|queue| queue.send(Box::new(work)).is_ok())
+    }
+}
+
 /// Claim elements of `slice` dynamically one at a time across workers.
 ///
 /// Ideal for coarse, uneven work items (such as physics islands sorted by
@@ -1065,6 +1101,59 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_aside_and_a_pass_here_do_not_wait_for_each_other() {
+        use std::sync::mpsc::channel;
+        let ((started, began), (finish, end), (send, sum)) = (channel(), channel::<()>(), channel());
+        let end = std::sync::Mutex::new(end);
+        assert!(aside(move || {
+            let all = with_threads(4, || {
+                par_map_indexed(&[1u32, 2, 3, 4], 1, |i, v| {
+                    if i == 0 {
+                        started.send(()).unwrap();
+                        end.lock().unwrap().recv().unwrap();
+                    }
+                    v * 2
+                })
+            });
+            send.send(all.iter().sum::<u32>()).unwrap();
+        }));
+        began.recv().unwrap();
+        // The pass aside is in the middle, and this one has all its workers.
+        let threads = with_threads(4, || {
+            let here = std::sync::Barrier::new(4);
+            par_map_indexed(&[(); 4], 1, |_, ()| {
+                here.wait();
+                std::thread::current().id()
+            })
+        });
+        assert_eq!(threads.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        finish.send(()).unwrap();
+        assert_eq!(sum.recv().unwrap(), 20);
+        // Work that panics ends alone.
+        let (send, more) = channel::<()>();
+        assert!(aside(move || {
+            let _held = send;
+            panic!("on purpose");
+        }));
+        assert!(more.recv().is_err());
+        let (send, more) = channel();
+        assert!(aside(move || send.send(7).unwrap()));
+        assert_eq!(more.recv(), Ok(7));
+    }
+    #[test]
+    fn what_is_discarded_is_dropped_in_the_end() {
+        let one = std::sync::Arc::new(());
+        for _ in 0..64 {
+            discard(vec![one.clone(); 100]);
+        }
+        let start = std::time::Instant::now();
+        while std::sync::Arc::strong_count(&one) > 1 {
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn primitives_match_across_thread_counts_and_preserve_canonical_order() {

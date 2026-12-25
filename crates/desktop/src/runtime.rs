@@ -5,6 +5,7 @@
 use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
+use crate::play::{Passed, Play};
 use render::{CameraController, Connecting, Game, Opening, Packet, PlanarRenderer, Renderer, Screen};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1886,7 +1887,7 @@ pub struct Runtime {
     pub bundle: Bundle,
     window: Arc<Window>,
     pub source: Value,
-    pub game: Game,
+    pub game: Play,
     pub view: Option<View>,
     /// The device that opens beside the window's thread, before `opening`.
     connecting: Option<Device>,
@@ -1913,8 +1914,9 @@ pub struct Runtime {
     brand: render::Brand,
     scripted: bool,
     // Simulation pacing.
-    carry: f64,
     last_committed_look: [f64; 2],
+    /// The turn of the view that ticks have taken which are not committed yet.
+    begun_look: [f64; 2],
     control_key: Option<String>,
     cut_tick: i64,
     view_cut_tick: i64,
@@ -2083,11 +2085,11 @@ impl Runtime {
             brand: render::Brand { icon, name: source["game"]["name"].as_str().unwrap_or_default().into() },
             scripted: !source["game"]["play"].is_null(),
             source,
-            game,
+            game: Play::new(game),
             view: None,
             connecting: None,
             opening: None,
-            carry: 0.,
+            begun_look: [0., 0.],
             last_committed_look: [0., 0.],
             control_key: None,
             cut_tick: -1,
@@ -3295,7 +3297,7 @@ impl Runtime {
     }
     fn changed(&mut self) {
         self.arm_active = false;
-        self.carry = 0.;
+        self.game.carry = 0.;
         self.last_committed_look = [0., 0.];
         self.must_refresh = true;
         self.control_key = None;
@@ -3353,20 +3355,20 @@ impl Runtime {
             match result {
                 Ok(Tick::Held) => {
                     self.level_held = true;
-                    self.carry = 0.;
+                    self.game.carry = 0.;
         self.last_committed_look = [0., 0.];
                     break;
                 }
                 Ok(Tick::Loaded(bundle)) => {
                     self.level_held = false;
                     self.publish_level(bundle);
-                    self.carry = 0.;
+                    self.game.carry = 0.;
         self.last_committed_look = [0., 0.];
                     break;
                 }
                 Ok(Tick::Advanced) => {
                     self.level_held = false;
-                    self.carry -= 1.;
+                    self.game.carry -= 1.;
                 }
                 Err(e) => {
                     outcome = Err(e);
@@ -3532,45 +3534,50 @@ impl Runtime {
             ]
         });
         let tick_before = self.game.tick();
+        let mut passed = Passed::default();
         if rate != 0. && !self.game.ended() {
-            self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
-            let max_steps = (30. * rate.max(1.)).min(240.) as u32;
-            let limit = args
-                .stop_at_tick
-                .map_or(max_steps, |t| t.saturating_sub(self.game.tick()));
-            let steps = max_steps.min(self.carry.floor() as u32).min(limit);
-            if steps != 0 && self.levels.is_some() {
-                self.step_levels(&args, steps)?;
-            } else if steps != 0 {
-                let mut consumed = 0;
-                if let (true, Some(input)) = (self.scripted, &args.input) {
-                    if let Some(pulse) = &args.pulse {
-                        Self::apply_controls(&mut self.game, &mut self.control_key, input, Some(pulse))?;
-                        self.game.advance_profiled(1)?;
-                        consumed = 1;
-                    }
-                    if steps > consumed && !self.game.ended() {
-                        Self::apply_controls(&mut self.game, &mut self.control_key, input, None)?;
-                    }
+            let elapsed = clamp(args.elapsed, 0., 0.24) * 60. * rate;
+            if self.levels.is_some() {
+                self.game.carry += elapsed;
+                let max_steps = (30. * rate.max(1.)).min(240.) as u32;
+                let limit = args.stop_at_tick.map_or(max_steps, |t| t.saturating_sub(self.game.tick()));
+                let steps = max_steps.min(self.game.carry.floor() as u32).min(limit);
+                if steps != 0 {
+                    self.step_levels(&args, steps)?;
+                    passed.here = self.game.tick().saturating_sub(tick_before);
                 }
-                if steps > consumed && !self.game.ended() {
-                    self.game.advance_profiled(steps - consumed)?;
-                }
-                self.carry -= steps as f64;
+            } else {
+                let key = &mut self.control_key;
+                passed = self.game.pass(elapsed, args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
+                    let (true, Some(input)) = (self.scripted, &args.input) else { return Ok(()) };
+                    if first && let Some(pulse) = &args.pulse {
+                        return Self::apply_controls(game, key, input, Some(pulse));
+                    }
+                    Self::apply_controls(game, key, input, None)
+                })?;
             }
         }
-        let advanced = self.game.tick().saturating_sub(tick_before);
+        // The turn that the state on screen has, and what goes on top of it.
+        let taken = passed.here > 0;
+        self.last_committed_look = match passed.beside + passed.here {
+            0 => self.last_committed_look,
+            1 if taken => pulse_look,
+            1 => self.begun_look,
+            _ => [0., 0.],
+        };
+        if passed.beside + passed.here > 0 {
+            self.begun_look = [0., 0.];
+        }
+        if passed.begun && !taken {
+            self.begun_look = pulse_look;
+        }
         let uncommitted_look = if args.menu || rate == 0. || self.game.ended() {
             self.last_committed_look = [0., 0.];
             [0., 0.]
-        } else if advanced == 1 {
-            self.last_committed_look = pulse_look;
-            [0., 0.]
-        } else if advanced >= 2 {
-            self.last_committed_look = [0., 0.];
-            [0., 0.]
+        } else if passed.begun || taken {
+            self.begun_look
         } else {
-            pulse_look
+            [0, 1].map(|i| self.begun_look[i] + pulse_look[i])
         };
         // A scripted inspection can follow a video preference immediately.
         // Publish the actual renderer state with the first changed frame,
@@ -3579,7 +3586,7 @@ impl Runtime {
         self.resize(size);
         let tick = self.game.tick();
         let ended = self.game.ended();
-        let alpha = if rate != 0. && !self.level_held && !ended { self.carry.min(1.) } else { 1. };
+        let alpha = if rate != 0. && !self.level_held && !ended { self.game.carry.clamp(0., 1.) } else { 1. };
         let chosen = args.camera.as_ref().is_some_and(|c| !c.is_null());
         // Cameras that were cut in a tick since the last picture and that no picture has shown.
         let missed = parse(&self.game.missed_cuts(self.shown_tick as i32));
@@ -3602,7 +3609,7 @@ impl Runtime {
         let seconds = if args.menu {
             args.time
         } else {
-            tick as f64 / 60. + if rate != 0. { self.carry / 60. } else { 0. }
+            tick as f64 / 60. + if rate != 0. { self.game.carry / 60. } else { 0. }
         };
         opts.insert("seconds".into(), json!(seconds));
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
@@ -3812,7 +3819,7 @@ impl Runtime {
             let result = levels.navigate(&self.game, self.view.as_mut(), mutate, before_commit, now, &mut self.events);
             self.levels = Some(levels);
             let (next, bundle) = result?;
-            self.game = next;
+            self.game.replace(next);
             self.publish_level(bundle);
         } else if let Some(before_commit) = before_commit {
             let mut next = self.game.navigation_copy()?;
@@ -3820,7 +3827,7 @@ impl Runtime {
             if let Some(view) = &mut self.view {
                 before_commit(view)?;
             }
-            self.game = next;
+            self.game.replace(next);
         } else {
             mutate(&mut self.game)?;
         }

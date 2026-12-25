@@ -1133,7 +1133,9 @@ impl Platform {
     }
     /// Pass on what the game wants stored, and give it a newer document if there is one.
     fn keep_progress(&mut self, now: bool) {
-        let write = self.runtime.game.take_progress().and_then(|text| serde_json::from_str(&text).ok());
+        // Taking it needs the game, and that would wait for the next tick.
+        let waits = self.runtime.game.keeps_progress();
+        let write = waits.then(|| self.runtime.game.take_progress()).flatten().and_then(|text| serde_json::from_str(&text).ok());
         let mut newer = match write {
             Some(write) => self.progress.take(write),
             None => self.progress.tick(),
@@ -1796,6 +1798,9 @@ impl Platform {
         self.output.pump();
         // Another level or a saved game needs the renderer that is on its way.
         if !self.runtime.reopening() {
+            if !self.ops.is_empty() {
+                self.runtime.game.settle();
+            }
             for op in std::mem::take(&mut self.ops) {
                 self.run(op);
             }
@@ -1803,7 +1808,7 @@ impl Platform {
         self.saved();
         self.read_aloud();
         if self.ready && self.hidden {
-            let before = self.runtime.game.tick();
+            let before = self.runtime.game.begun();
             let compact = self.runtime.compact;
             if let Err(reason) = self.runtime.load_unseen() {
                 self.recover(reason, before)?;
@@ -1887,7 +1892,7 @@ impl Platform {
             target_ms: 1000. / if active { self.cadence.selected } else { 30. },
         };
         let size = Size { ..self.view.size };
-        let before = self.runtime.game.tick();
+        let before = self.runtime.game.begun();
         let compact = self.runtime.compact;
         let mixer = &mut self.mixer;
         let out = match self.runtime.frame(size, args, &mut |event| hear(mixer, event)) {
@@ -1902,7 +1907,7 @@ impl Platform {
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
         // The tick has used its input either way.
-        if playing && self.runtime.game.tick() > before {
+        if playing && self.runtime.game.begun() > before {
             let signature = Value::Object(sent.values.clone()).to_string();
             if sent.pulse.is_some() || signature != self.sent_controls {
                 let shown = out.as_ref().map(|o| o.frame);
@@ -1927,7 +1932,7 @@ impl Platform {
         sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
         self.cursor.release();
         // The lost frame's tick may have committed and delivered its records.
-        if self.runtime.game.tick() > before {
+        if self.runtime.game.begun() > before {
             self.input.menu.clear();
         }
         self.reset_input();

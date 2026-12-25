@@ -177,6 +177,13 @@ impl Rules{
         let crew=Crew::of(code)?;
         Ok(Self{machine:Some(Machine::start(&crew.module)?),crew,missing:None,invocations:0,evaluated:0})
     }
+    pub(crate) fn crew(&self)->Arc<Crew>{self.crew.clone()}
+    /// The rules of `crew` with the VM of this thread, or a new one. `keep` leaves it for the next.
+    pub(crate) fn of_thread(crew:Arc<Crew>)->Self{
+        let machine=crew.take().or_else(||Machine::start(&crew.module).ok());
+        Self{machine,crew,missing:None,invocations:0,evaluated:0}
+    }
+    pub(crate) fn keep(mut self){if let Some(machine)=self.machine.take(){self.crew.keep(machine)}}
     fn vm(&mut self)->Result<&mut LiveSession>{
         self.machine.as_mut().map(|m|&mut m.vm).ok_or("invalidated gameplay VM, restore a committed checkpoint".into())
     }

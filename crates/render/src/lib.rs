@@ -174,6 +174,21 @@ pub struct Game{
     sequence:Option<world::sequence::SequencePlayer>,
 }
 impl Game{
+    /// Begin the next ticks beside this thread. See `world::Run::begin_ahead`.
+    pub fn begin_ahead(&mut self,ticks:u32)->Option<world::Ahead>{
+        self.run.observe(Some(timestamp));
+        let ahead=self.run.begin_ahead(ticks);
+        if ahead.is_none(){self.run.observe(None)}
+        ahead
+    }
+    /// Commit the next of them. False when none is left.
+    pub fn take_ahead(&mut self,ahead:&mut world::Ahead)->JsResult<bool>{
+        if !self.run.take_ahead(ahead).map_err(err)?{return Ok(false)}
+        self.measured();self.run.observe(None);self.sync_level()?;Ok(true)
+    }
+    pub fn keeps_progress(&self)->bool{self.run.keeps_progress()}
+}
+impl Game{
     #[allow(dead_code)]
     pub(crate) fn gpu_params(&self,extra:Option<&std::collections::BTreeMap<String,Value>>)->[[f32;4];world::params::GPU_PARAM_SLOTS*2]{
         let seq_params=self.sequence.as_ref().and_then(world::sequence::SequencePlayer::active_params);
@@ -385,13 +400,16 @@ impl Game{
             if self.ended(){break}
             let result=self.run.step();
             if let Err(reason)=result{self.run.observe(None);return Err(err(reason))}
-            if self.monitoring&&self.spans.len()<8*384{
-                self.spans.push(self.tick()as f64);
-                self.spans.extend_from_slice(&self.run.timing_boundaries());
-            }
-            if self.metrics.len()<7*384{self.metrics.extend_from_slice(&self.run.timing());}
+            self.measured();
         }
         self.run.observe(None);self.sync_level()?;Ok(self.tick())
+    }
+    fn measured(&mut self){
+        if self.monitoring&&self.spans.len()<8*384{
+            self.spans.push(self.tick()as f64);
+            self.spans.extend_from_slice(&self.run.timing_boundaries());
+        }
+        if self.metrics.len()<7*384{self.metrics.extend_from_slice(&self.run.timing());}
     }
     pub fn instrument(&mut self,enabled:bool){self.monitoring=enabled;self.run.instrument(enabled)}
     pub fn tick_spans(&mut self)->Vec<f64>{std::mem::take(&mut self.spans)}

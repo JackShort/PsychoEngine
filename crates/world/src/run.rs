@@ -1,4 +1,5 @@
 use crate::*;
+mod ahead;
 mod reload;
 mod numbers;
 mod kept;
@@ -6,6 +7,7 @@ mod parked;
 mod tape;
 mod seen;
 #[cfg(test)]mod sharing_tests;
+pub use ahead::Ahead;
 pub use kept::Kept;
 pub use parked::Parked;
 pub use tape::Tape;
@@ -295,30 +297,38 @@ impl Run{
     let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
     });
-    let step=match self.step_level(next){
-        Ok(step)=>step, Err(e)=>{
-            self.rules.invalidate();
-            let inputs=self.inputs.get(&next).map_or_else(String::new,|rows|{
-                let ids=rows.iter().take(8).map(|v|v.id.as_str()).collect::<Vec<_>>().join(",");
-                format!(" [input {ids}, {} total]",rows.len())
-            });
-            let message=format!("gameplay tick {next} stopped before commit: {e}{inputs}");
-            self.paused_error=Some(message.clone());return Err(message)
-        }
-    };
+    let result=self.step_level(next);
+    let step=self.stepped(next,result)?;
+    if next%SNAP_INTERVAL==0{self.state.invariant()?;}
+    self.publish(next,step)?;
+    self.temp.measure(6);
+    if let Some((start,loading))=observation{
+        self.temp.profile.finish_tick(&self.state,start,loading,self.temp.elapsed);
+    }
+    Ok(())
+ }
+ /// A tick that failed stops the run where it is.
+ fn stepped<T>(&mut self,next:u32,result:Result<T>)->Result<T>{
+    result.map_err(|e|{
+        self.rules.invalidate();
+        let inputs=self.inputs.get(&next).map_or_else(String::new,|rows|{
+            let ids=rows.iter().take(8).map(|v|v.id.as_str()).collect::<Vec<_>>().join(",");
+            format!(" [input {ids}, {} total]",rows.len())
+        });
+        let message=format!("gameplay tick {next} stopped before commit: {e}{inputs}");
+        self.paused_error=Some(message.clone());message
+    })
+ }
+ /// Everything of a tick but its state, which is in place.
+ fn publish(&mut self,next:u32,step:Step)->Result<()>{
     self.events.extend(step.events);self.receipts.extend(step.receipts);
     self.keep_progress(next,next>self.horizon,step.progress);
     self.horizon=self.horizon.max(next);self.write_inputs();
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
     if next%SNAP_INTERVAL==0{
-       self.state.invariant()?;
        self.cache.push_back(Snapshot{state:self.state.clone(),event_count:self.events.len(),receipt_count:self.receipts.len()});
-       if self.cache.len()>SNAP_CAP{self.cache.pop_front();}
-    }
-    self.temp.measure(6);
-    if let Some((start,loading))=observation{
-        self.temp.profile.finish_tick(&self.state,start,loading,self.temp.elapsed);
+       if self.cache.len()>SNAP_CAP{crate::parallel::discard(self.cache.pop_front());}
     }
     Ok(())
  }

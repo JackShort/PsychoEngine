@@ -23,6 +23,7 @@ mod levels;
 mod notices;
 mod pacing;
 mod placement;
+mod play;
 mod platform;
 mod preview_worker;
 mod progress;

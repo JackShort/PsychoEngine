@@ -3,9 +3,9 @@
 use super::*;
 use crate::physics::Physics;
 
-const FAILS: u32 = 151;
+pub(super) const FAILS: u32 = 151;
 /// Boxes that come to rest, a paddle that always moves, and a ball thrown at the boxes at times.
-fn game(fails: bool) -> (Project, Vec<u8>) {
+pub(super) fn game(fails: bool) -> (Project, Vec<u8>) {
     let body = |id: &str, at: [f32; 3], body: Value| {
         let mut c = json!({"Transform":{"translation":at},"Body":body});
         if body["kind"] != "static" {

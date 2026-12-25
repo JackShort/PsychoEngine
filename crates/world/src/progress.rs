@@ -135,6 +135,10 @@ impl Run {
             (self.exchange.returned, self.exchange.waiting) = (Some((tick, sections)), true);
         }
     }
+    /// Whether `take_progress` has something.
+    pub fn keeps_progress(&self) -> bool {
+        self.exchange.waiting
+    }
     /// What the game returned since the last call, for the host to store: `{tick, read,
     /// sections}`. `read` is the serial of the document that the game knew, or 0. Only live
     /// ticks count, never a replay, a seek or a restore.
