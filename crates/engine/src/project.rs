@@ -245,13 +245,16 @@ pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,
 pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
     cook_for(p,&std::env::current_dir()?,dir)
 }
+/// The pages of geometry that a cook leaves in memory for its caller, by the path of
+/// the file that each would be. A large scene has tens of thousands.
+pub(crate) type Pages=std::sync::Mutex<BTreeMap<PathBuf,Vec<u8>>>;
 /// `level` names the scene among the levels of its project.
-pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path)->Result<()>{
-    cook_scope_with(p,level,None,root,dir)
+pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
+    cook_scope_with(p,level,None,root,dir,kept)
 }
 /// `looks` names the last entities of `p`, one bare part each. They bring in
 /// what streamed cells draw and are no placements of their own.
-pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
+pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
     let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
@@ -275,8 +278,13 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
         cooked.index.labels.retain(|&tag,_|tag<2000+placed as u32);
     }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
-    let pages=cooked.index.pages.iter().zip(&cooked.pages)
+    let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
         .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+    if let Some(kept)=kept{
+        // The index of a world with cells asks for the size of the first one, the foundation.
+        let rest=pages.split_off(pages.len().min(1));
+        kept.lock().expect("pages of a cook").extend(rest);
+    }
     fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
@@ -354,10 +362,13 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     Ok(c)
 }
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
+    cook_keeping(p,root,dir,None)
+}
+pub(crate) fn cook_keeping(p:&Project,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<Value>{
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
     crate::assets::check_sources(root,p)?;
-    crate::levels::cook(p,root,dir)?;
+    crate::levels::cook(p,root,dir,kept)?;
     let c=strip_world(p,root)?;
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
     atomic(dir.join("orders.psbc"),&bytes)?;

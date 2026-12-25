@@ -4,7 +4,7 @@ use std::{borrow::Cow,path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Wr
 use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
 use flate2::{Compression,write::GzEncoder};
-use super::{desktop::{Os,Player},project::{atomic,local,cook_for,put,settle}};
+use super::{desktop::{Os,Player},project::{atomic,local,cook_keeping,put,settle}};
 use world::{Project,Release};
 
 #[path="pack_reuse.rs"]
@@ -369,8 +369,14 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let folder=cook_folder::CookFolder::new(&std::env::temp_dir())?;
    let temp=folder.path();
-   let scene=cook_for(p,project_dir,temp)?;
-   crate::levels::collect(p,temp,&mut files)?;
+   let kept=super::project::Pages::default();
+   let scene=cook_keeping(p,project_dir,temp,Some(&kept))?;
+   let mut kept=kept.into_inner().expect("pages of a cook");
+   let mut take=|name:&str|->Result<Vec<u8>>{
+       if let Some(page)=kept.remove(&temp.join(name)){return Ok(page)}
+       Ok(fs::read(local(temp,name)?)?)
+   };
+   crate::levels::collect(p,temp,&mut files,&mut take)?;
    for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(temp,name)?)?);}
    if world::levels::stream::cooked::budget(p)>0{
        // Key the cache to the same stripped world the player will deserialize.
@@ -411,7 +417,8 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
    for page in &index.pages{
       let name=format!("scenery/{}.mesh",page.name);
-      files.insert(name.clone(),fs::read(local(temp,&name)?)?);
+      let page=take(&name)?;
+      files.insert(name,page);
    }
 
    let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());if options.originals{hash.update(b"originals");}hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());

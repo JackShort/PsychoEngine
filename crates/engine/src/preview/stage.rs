@@ -694,7 +694,7 @@ fn ensure_cook_cache(
         let _ = fs::remove_dir_all(&cook_dir);
     }
     let tmp = unique_temp(cache_root, "cook")?;
-    crate::levels::cook(p, root, &tmp.0)?;
+    crate::levels::cook(p, root, &tmp.0, None)?;
     let mut files = BTreeMap::new();
     walk_files(&tmp.0, &tmp.0, &mut files)?;
     project::atomic(tmp.0.join(COOK_INDEX), serde_json::to_vec(&files)?)?;

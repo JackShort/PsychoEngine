@@ -138,8 +138,8 @@ fn dressed(w: &Arc<World>, c: &levels::Config) -> Result<(Project, stream::Looks
 
 /// Cook the shell, every catalogue page, per-page manifests, and either inline
 /// cell packages or per-page cell bundles (for worlds above `PAGED_MANIFEST_THRESHOLD`).
-pub(super) fn cook(p: &Project, c: &levels::Config, root: &Path, dir: &Path) -> Result<()> {
-    cook_with_threshold(p, c, root, dir, PAGED_MANIFEST_THRESHOLD)
+pub(super) fn cook(p: &Project, c: &levels::Config, root: &Path, dir: &Path, kept: Option<&project::Pages>) -> Result<()> {
+    cook_with_threshold(p, c, root, dir, PAGED_MANIFEST_THRESHOLD, kept)
 }
 pub(super) fn cook_with_threshold(
     p: &Project,
@@ -147,6 +147,7 @@ pub(super) fn cook_with_threshold(
     root: &Path,
     dir: &Path,
     threshold: u64,
+    kept: Option<&project::Pages>,
 ) -> Result<()> {
     let w = open(p)?;
     let paged = is_paged(&w, threshold);
@@ -154,7 +155,7 @@ pub(super) fn cook_with_threshold(
     if let Some(e) = shell.scene.entities.iter().find(|e| e.components.prop.is_some()) {
         bail!("{}: every cell shares this Prop, but a Prop is part of the level's fixed mesh and would jump when the frame origin moves. Give the entity a Visual instead", e.id)
     }
-    project::cook_scope_with(&shell, None, Some(&looks), root, dir).context("cook streamed shell")?;
+    project::cook_scope_with(&shell, None, Some(&looks), root, dir, kept).context("cook streamed shell")?;
     fs::create_dir_all(dir.join("stream/pages"))?;
     fs::create_dir_all(dir.join("stream/manifests"))?;
     if paged {
@@ -661,7 +662,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&out).unwrap();
 
-        cook(&p, c, &root, &out).unwrap();
+        cook(&p, c, &root, &out, None).unwrap();
         let listed = files(&p).unwrap();
         assert!(listed.iter().any(|k| k.starts_with("stream/pages/")));
         assert!(listed.iter().any(|k| k.starts_with("stream/manifests/")));
@@ -715,7 +716,7 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
 
         let threshold = 64;
-        cook_with_threshold(&p, c, &root, &out, threshold).unwrap();
+        cook_with_threshold(&p, c, &root, &out, threshold, None).unwrap();
         let listed = files_with_threshold(&p, threshold).unwrap();
         assert!(
             !listed.iter().any(|k| k.starts_with("stream/cells/")),
@@ -742,7 +743,7 @@ mod tests {
         // A shared Prop could not follow the frame origin.
         let mut fixed = p.clone();
         fixed.scene.entities.iter_mut().find(|e| e.id == "hero").unwrap().components.prop = Some(world::Prop::default());
-        let err = cook_with_threshold(&fixed, levels::config(&fixed).unwrap(), &root, &out, threshold).unwrap_err().to_string();
+        let err = cook_with_threshold(&fixed, levels::config(&fixed).unwrap(), &root, &out, threshold, None).unwrap_err().to_string();
         assert!(err.contains("hero: every cell shares this Prop"), "{err}");
 
         // Tampering with a bundled cell fails bundle & cell verification.
