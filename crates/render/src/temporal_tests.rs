@@ -134,6 +134,74 @@ impl Bench {
     /// The same with a step of its own for each frame.
     fn sweep(&self, scale: f32, frames: u32, step: impl Fn(u32) -> Vec2, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
         let out = vec2(OUT[0] as f32, OUT[1] as f32);
+        let (near, far) = (0.07, 490.);
+        let proj = crate::lens::perspective_reverse_z(0.7, out.x / out.y, near, far);
+        let spread = vec2(0.35f32.tan() * out.x / out.y, 0.35f32.tan());
+        let flip = vec2(0.5, -0.5);
+        let scene = &scene;
+        self.resolve(scale, frames, |n, jitter, last| {
+            let pan = step(n);
+            let clip = Mat4::from_translation(jitter.extend(0.)) * proj;
+            let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(Mat4::IDENTITY, proj, jitter, Vec3::ZERO, near, far);
+            let before = if n == 0 { clip } else { last.clip };
+            let frame = Frame {
+                clip,
+                previous: Mat4::from_translation((pan / out / flip * -1.).extend(0.)) * before,
+                inv_clip,
+                camera_dir: camera_dir.extend(0.),
+                clip_planes: vec4(near, far, near.recip(), far.recip()),
+                ..Default::default()
+            };
+            let shift = (jitter - vec2(last.lens.y, last.lens.z)) * flip;
+            (frame, move |uv: Vec2| {
+                let (c, depth, own) = scene((uv - jitter * flip) * out, n);
+                let ndc = (uv - jitter * flip - 0.5) * vec2(2., -2.);
+                // What a turn moves across the picture stays as far away.
+                let distance = if pan == Vec2::ZERO { depth * (ndc * spread).extend(1.).length() } else { depth };
+                (c, distance, shift + (own + pan) / out, 0.)
+            })
+        }, keep)
+    }
+    /// Resolve `frames` pictures of a still place that the camera travels through,
+    /// from `eye` and with a field of view of `fov`. `place` gives the colour and
+    /// the distance along a ray, or no distance for sky.
+    fn travel(&self, scale: f32, fov: f32, frames: u32, eye: impl Fn(u32) -> Vec3, place: impl Fn(Vec3, Vec3) -> (Vec3, Option<f32>), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+        let (near, far) = (0.07, 490.);
+        let proj = crate::lens::perspective_reverse_z(fov, OUT[0] as f32 / OUT[1] as f32, near, far);
+        let place = &place;
+        self.resolve(scale, frames, |n, jitter, last| {
+            let eye = eye(n);
+            let view = Mat4::from_translation(-eye);
+            let clip = Mat4::from_translation(jitter.extend(0.)) * proj * view;
+            let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(view, proj, jitter, eye, near, far);
+            let previous = if n == 0 { clip } else { last.clip };
+            let frame = Frame {
+                clip,
+                previous,
+                inv_clip,
+                camera_dir: camera_dir.extend(0.),
+                clip_planes: vec4(near, far, near.recip(), far.recip()),
+                eye: eye.extend(0.),
+                prev_eye: if n == 0 { eye.extend(0.) } else { last.eye },
+                ..Default::default()
+            };
+            (frame, move |uv: Vec2| {
+                let ndc = (uv - 0.5) * vec2(2., -2.);
+                let ray = camera_dir + inv_clip.x_axis.truncate() * ndc.x + inv_clip.y_axis.truncate() * ndc.y;
+                let dir = ray.normalize();
+                let (c, distance) = place(eye, dir);
+                // As `sky` in main.wgsl and `compose` write what lies behind everything.
+                let at = previous * (eye + dir * distance.unwrap_or(480.)).extend(1.);
+                let was = vec2(at.x, at.y) / at.w * vec2(0.5, -0.5) + 0.5;
+                (c, distance.unwrap_or(far * ray.length()), uv - was, if distance.is_none() { 0.236 } else { 0. })
+            })
+        }, keep)
+    }
+    /// Resolve `frames` pictures. `shoot` gets the number of a frame, its jitter and
+    /// the frame before. It returns the camera and what is seen at a place in the
+    /// picture: colour, distance, motion since the last frame and how reactive it is.
+    fn resolve<S: Fn(Vec2) -> (Vec3, f32, Vec2, f32)>(&self, scale: f32, frames: u32, shoot: impl Fn(u32, Vec2, &Frame) -> (Frame, S), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+        let out = vec2(OUT[0] as f32, OUT[1] as f32);
         let size = [(out.x * scale).round() as u32, (out.y * scale).round() as u32];
         let input = vec2(size[0] as f32, size[1] as f32);
         let source = |name| Image::with_usage(&self.d, name, size[0], size[1], HDR, w::TextureUsages::COPY_DST);
@@ -149,51 +217,35 @@ impl Bench {
                 gpu::buf(15, &self.exposure),
             ])
         });
-        let (near, far) = (0.07, 490.);
-        let proj = crate::lens::perspective_reverse_z(0.7, out.x / out.y, near, far);
-        let spread = vec2(0.35f32.tan() * out.x / out.y, 0.35f32.tan());
         let phases = tsr_jitter_phases(scale);
-        let mut last = (Vec2::ZERO, Mat4::IDENTITY);
+        let mut last = Frame::default();
         let mut kept = vec![];
         for n in 0..frames {
-            let pan = step(n);
             let jitter = halton(n % phases + 1) * 2. / input;
-            let clip = Mat4::from_translation(jitter.extend(0.)) * proj;
-            let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(Mat4::IDENTITY, proj, jitter, Vec3::ZERO, near, far);
             if n == 0 {
-                last = (jitter, clip);
+                last.lens = vec4(100., jitter.x, jitter.y, scale);
             }
-            let flip = vec2(0.5, -0.5);
+            let (camera, seen) = shoot(n, jitter, &last);
             let mut pixels = Vec::with_capacity((size[0] * size[1]) as usize);
             let mut vectors = Vec::with_capacity(pixels.capacity());
             for y in 0..size[1] {
                 for x in 0..size[0] {
-                    let uv = (vec2(x as f32, y as f32) + 0.5) / input - jitter * flip;
-                    let (c, depth, own) = scene(uv * out, n);
-                    let ndc = (uv - 0.5) * vec2(2., -2.);
-                    // What a turn moves across the picture stays as far away.
-                    let distance = if pan == Vec2::ZERO { depth * (ndc * spread).extend(1.).length() } else { depth };
+                    let (c, distance, mv, reactive) = seen((vec2(x as f32, y as f32) + 0.5) / input);
                     pixels.push([c.x, c.y, c.z, distance]);
-                    let mv = (jitter - last.0) * flip + (own + pan) / out;
-                    vectors.push([mv.x, mv.y, 0., 0.]);
+                    vectors.push([mv.x, mv.y, reactive, 0.]);
                 }
             }
             let frame = Frame {
-                clip,
-                previous: Mat4::from_translation((pan / out / flip * -1.).extend(0.)) * last.1,
-                inv_clip,
-                camera_dir: camera_dir.extend(0.),
-                clip_planes: vec4(near, far, near.recip(), far.recip()),
                 screen: vec4(input.x, input.y, out.x, out.y),
                 lens: vec4(100., jitter.x, jitter.y, scale),
                 counts: [0, 0, 0, n],
                 settings: [0, u32::from(n == 0), 0, 0],
-                aux: vec4(0., 0., last.0.x, last.0.y),
+                aux: vec4(0., 0., last.lens.y, last.lens.z),
                 grade: vec4(0., self.gain, 0., 0.),
                 motion_ctrl: vec4(0., 0., 0., if n < phases { 1. / (n + 1) as f32 } else { 0. }),
-                ..Default::default()
+                ..camera
             };
-            last = (jitter, clip);
+            last = frame;
             self.q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&frame));
             self.write(&color, &pixels);
             self.write(&motion, &vectors);
@@ -593,5 +645,115 @@ fn thin_things_keep_their_shape_while_the_camera_slides() {
         }
         let rms = (sum / count).sqrt() * 255.;
         assert!(rms < limit, "a slide of {speed} pixels leaves an error of {rms:.2}");
+    }
+}
+
+/// A pillar before sky and grass: its front is light, and its side dark.
+fn gate(eye: Vec3, dir: Vec3) -> (Vec3, Option<f32>) {
+    let t = (-4. - eye.z) / dir.z;
+    let p = eye + dir * t;
+    let across = p.x + 0.02 * p.y;
+    if (-0.6..0.).contains(&across) {
+        return (if across < -0.25 { vec3(0.36, 0.31, 0.24) } else { vec3(0.022, 0.03, 0.028) }, Some(t));
+    }
+    if dir.y < -0.004 {
+        let t = -eye.y / dir.y;
+        let p = eye + dir * t;
+        let blades = 0.6 * noise(vec2(p.x, p.z) * 1.3 + 500.) + 0.4 * noise(vec2(p.x, p.z) * 5. + 500.);
+        return (vec3(0.1, 0.14, 0.06) * (0.6 + 0.8 * blades), Some(t));
+    }
+    (vec3(0.17, 0.25, 0.36).lerp(vec3(0.3, 0.33, 0.35), (1. - dir.y * 5.).clamp(0., 1.)), None)
+}
+
+#[test]
+fn sky_behind_a_pillar_keeps_none_of_its_colour() {
+    let Some(bench) = Bench::new() else { return };
+    let fov = 0.35;
+    // Metres that one output pixel covers at the pillar.
+    let metre = 4. * 2. * (fov * 0.5f32).tan() / OUT[1] as f32;
+    // The camera walks past at 3 metres a second. The edge of a pillar five metres
+    // away then moves by about 0.6 output pixels a frame at 144 frames a second, by
+    // 1.2 at 60 and by 2.5 at 30. The filter took that edge for a detail that lasts,
+    // and 110 to 350 pixels of the sky kept its colour, by up to 21 of 255.
+    for (scale, speed) in [
+        (1., 0.6f32), (1., 1.2), (0.88, 0.6), (0.88, 1.2), (0.88, 2.5), (0.66, 0.6), (0.66, 2.5),
+        (0.5, 0.6), (0.5, 1.2), (0.5, 2.5), (0.5, 5.),
+    ] {
+        let steps = ((110. / speed).ceil() as u32).min(90);
+        let (warm, end) = (24, 24 + steps);
+        // The pillar's dark side starts 70 pixels right of the middle.
+        let eye = |n: u32| vec3((speed * n.saturating_sub(warm).min(steps) as f32 - 70.) * metre, 1.2, 0.);
+        let frame = bench.travel(scale, fov, end + 1, eye, gate, |n| n == end).remove(0);
+        let fresh = mean(&bench.travel(scale, fov, 64, |_| eye(end), gate, |n| n >= 32));
+        // From 3 pixels beside the pillar on, as its edge is smoothed.
+        let side = |p: Vec2| p.x - 120. + (eye(end).x + 0.02 * (eye(end).y + (48. - p.y) * metre)) / metre;
+        let (mut sky, mut grass, mut most) = (0, 0, 0f32);
+        for (i, p) in pixels().filter(|&(_, p)| (3. ..70.).contains(&side(p)) && (p.y - 48.).abs() > 2.) {
+            let off = (frame[i] - fresh[i]).abs() * 255.;
+            if p.y < 48. {
+                sky += usize::from(off > 4.);
+                most = most.max(off);
+            } else {
+                grass += usize::from(off > 8.);
+            }
+        }
+        eprintln!("scale {scale}: {speed} pixels a frame leave {sky} specks in the sky, by up to {most:.0} of 255, and {grass} on the grass");
+        assert!(sky == 0, "scale {scale}: {speed} pixels a frame leave {sky} specks in the sky, by up to {most:.0} of 255");
+        assert!(grass <= 15, "scale {scale}: {speed} pixels a frame leave {grass} specks on the grass");
+    }
+}
+
+/// Thin upright bars before the sky, and before a hill below it.
+fn fence(eye: Vec3, dir: Vec3) -> (Vec3, Option<f32>) {
+    let t = (-4. - eye.z) / dir.z;
+    let p = eye + dir * t;
+    // A bar 1.1 output pixels wide every 6.5.
+    if (p.x + 0.04 * p.y + 100.).rem_euclid(0.096) < 0.016 {
+        return (vec3(0.022, 0.03, 0.028), Some(t));
+    }
+    if dir.y < 0. {
+        let t = (-9. - eye.z) / dir.z;
+        let p = eye + dir * t;
+        return (vec3(0.16, 0.2, 0.1) * (0.6 + 0.8 * noise(vec2(p.x, p.y) * 9. + 500.)), Some(t));
+    }
+    (vec3(0.17, 0.25, 0.36).lerp(vec3(0.3, 0.33, 0.35), (1. - dir.y * 5.).clamp(0., 1.)), None)
+}
+
+#[test]
+fn a_fence_before_the_sky_keeps_its_bars_while_the_camera_slides() {
+    let Some(bench) = Bench::new() else { return };
+    let fov = 0.35;
+    let metre = 4. * 2. * (fov * 0.5f32).tan() / OUT[1] as f32;
+    let spread = vec2((fov * 0.5f32).tan() * OUT[0] as f32 / OUT[1] as f32, (fov * 0.5f32).tan());
+    // A bar slides past the sky as the pillar above does, and still has to stay.
+    // Before the filter told the two apart, a slide of 0.3 pixels at full scale left
+    // an error of 16.4 and 11.5, and one of 0.1 at 66 percent left 20.4 and 15.5.
+    for (scale, limits) in [
+        (1., [(0f32, 5.6, 3.8), (0.1, 13.4, 9.), (0.3, 15.3, 10.9), (1.1, 16.1, 10.8), (3.1, 12.7, 11.)]),
+        (0.66, [(0., 22., 16.5), (0.1, 16.4, 15.9), (0.3, 18.4, 13.), (1.1, 20.1, 14.4), (3.1, 19.4, 14.7)]),
+        (0.5, [(0., 23.4, 17.6), (0.1, 22.9, 17.5), (0.3, 20.7, 15.4), (1.1, 22.4, 16.7), (3.1, 21.4, 17.2)]),
+    ] {
+        for (speed, before_sky, before_hill) in limits {
+            let end = 100;
+            let eye = |n: u32| vec3(speed * n as f32 * metre, 1.2, 0.);
+            let frames = bench.travel(scale, fov, end, eye, fence, |n| n >= end - 6);
+            let (mut sums, mut count) = ([0f32; 2], 0f32);
+            for (frame, n) in frames.iter().zip(end - 6..) {
+                for (i, p) in pixels().filter(|(_, p)| p.x > 20. && p.x < 220. && (6. ..90.).contains(&p.y) && p.x as u32 % 2 == 0) {
+                    let mean = (0..16).map(|k| {
+                        let o = p + (vec2((k % 4) as f32, (k / 4) as f32) + 0.5) / 4. - 0.5;
+                        let ndc = (o / vec2(OUT[0] as f32, OUT[1] as f32) - 0.5) * vec2(2., -2.);
+                        let c = fence(eye(n), (ndc * spread).extend(-1.).normalize()).0;
+                        let y = c.dot(vec3(0.2126, 0.7152, 0.0722));
+                        y / (1. + y)
+                    }).sum::<f32>() / 16.;
+                    sums[usize::from(p.y > 48.)] += (frame[i] - mean.sqrt()).powi(2);
+                    count += 0.5;
+                }
+            }
+            let [sky, hill] = sums.map(|s| (s / count).sqrt() * 255.);
+            eprintln!("scale {scale}: at {speed} pixels a frame the bars are off by {sky:.2} of 255 before the sky and by {hill:.2} before the hill");
+            assert!(sky <= before_sky && hill <= before_hill, "scale {scale}: at {speed} pixels a frame the bars are off by {sky:.2} of 255 before the sky and by {hill:.2} before the hill");
+        }
     }
 }

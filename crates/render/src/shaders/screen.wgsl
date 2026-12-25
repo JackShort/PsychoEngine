@@ -945,9 +945,10 @@ fn slip(at:vec2f,d:f32,old:vec2f)->f32{
 }
 // The lowest bits of the half-float depth in the history hold what the last
 // frames told of a pixel. LEFT: its colour cannot stand for a still detail, as
-// something moving by itself was there, or all it held was replaced. LEARNING and
-// LASTING tell a fine detail that stays, such as a grille, from the rim of
-// something that passes: it had contrast at one check, or at two in a row.
+// something moving by itself was there, two things slid past each other there, or
+// all it held was replaced. LEARNING and LASTING tell a fine detail that stays,
+// such as a grille, from the rim of something that passes: it had contrast at one
+// check, or at two in a row.
 // From FRESH on they count the frames in a colour that started anew: 1, 2, about 4
 // and about 8. The depth is off by .4% at most, less than the smallest difference
 // the tests below act on.
@@ -1411,7 +1412,12 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
-    var next=select(0u,LEFT,moves||replaced);
+    // A camera that travels moves the outline of a near thing across what lies
+    // behind it. The sky stands still meanwhile, and an outline taken for a detail
+    // that lasts would stay on it as lines. The motion on both sides tells them
+    // apart. It has fewer digits the faster it is.
+    let slides=mismatch>.05+.003*screen_motion;
+    var next=select(0u,LEFT,moves||replaced||slides);
     // History that the clamp or the light has just changed is young again. It must not
     // be held as a detail, which is how thin shadows left specks.
     let cut=abs(clipped_y-hist_y)/step_seen;
@@ -1442,7 +1448,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             if learnt&&(check||solid){kept=LASTING;}
             else if !learnt&&(!young||state>FRESH)&&(check||(solid&&(young||since==1u))){kept=LEARNING;}
         }
-        next=select(select(next,kept,kept>=LEARNING),FRESH,relit);
+        next=select(select(next,kept,kept>=LEARNING&&!slides),FRESH,relit);
     }
     // The outline of what is held is no detail of the world behind it.
     if vm_has_both&&next<FRESH{next=LEFT;}
