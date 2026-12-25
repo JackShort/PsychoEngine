@@ -59,9 +59,13 @@ pub mod merge;
 #[cfg(feature = "author")]
 pub mod mesh;
 #[cfg(feature = "author")]
+mod outline;
+#[cfg(feature = "author")]
 mod own;
 #[cfg(feature = "author")]
 mod parts;
+#[cfg(feature = "author")]
+mod photo;
 #[cfg(feature = "author")]
 mod pictures;
 #[cfg(feature = "author")]
@@ -121,4 +125,4 @@ mod weight_tests;
 #[cfg(feature = "author")]
 use kitchen::*;
 #[cfg(feature = "author")]
-pub use {author::register_all, bake::bake, build::build, export::export, inspect::inspect, levels::{compare, levels}, parts::parts, raw::mesh as mesh_from_lists};
+pub use {author::register_all, bake::bake, build::build, export::export, inspect::inspect, levels::{compare, levels}, parts::parts, photo::camera, raw::mesh as mesh_from_lists};

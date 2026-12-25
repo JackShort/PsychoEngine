@@ -1,6 +1,7 @@
 //! Where the picture is taken from. Standard views are orthographic, so
 //! proportions can be read off them. The others use a long lens.
 use super::Lens;
+use crate::kernel::photo;
 use glam::{DMat3, DVec2, DVec3};
 
 /// Focal length in picture heights. About 24 degrees from top to bottom.
@@ -48,10 +49,11 @@ impl Lens {
                 let back = (DVec3::from(from) - DVec3::from(to)).normalize_or(DVec3::NEG_Z);
                 [libm::atan2(back.x, -back.z), libm::asin(back.y.clamp(-1., 1.))].map(f64::to_degrees)
             }
+            Self::Camera(c) => Self::Stand { from: c.eye.to_array(), to: c.target.to_array() }.angles(),
         }
     }
     pub fn perspective(&self) -> bool {
-        matches!(self, Self::Hero | Self::Orbit { .. } | Self::Stand { .. })
+        matches!(self, Self::Hero | Self::Orbit { .. } | Self::Stand { .. } | Self::Camera(_))
     }
     pub fn name(&self) -> String {
         match self {
@@ -64,6 +66,7 @@ impl Lens {
             Self::Bottom => "bottom".into(),
             Self::Orbit { azimuth, elevation } => format!("orbit {azimuth:.0} {elevation:.0}"),
             Self::Stand { from: [x, y, z], .. } => format!("from {x:.1} {y:.1} {z:.1}"),
+            Self::Camera(c) => format!("camera {:.1}\u{b0}", c.fov),
         }
     }
 }
@@ -129,6 +132,26 @@ impl Camera {
         camera.eye = right * ((side[0] - side[1]) * 0.5) + up * ((side[2] - side[3]) * 0.5) + back * z;
         camera.near = (z - hi.z) * 0.2;
         camera
+    }
+    /// One that is known in full, for a picture of this size.
+    pub fn known(c: &photo::Camera, size: DVec2) -> Self {
+        let [right, up, forward] = c.axes();
+        let scale = size.y * 0.5 / libm::tan(c.fov.to_radians() * 0.5);
+        let near = (c.eye.distance(c.target) * 0.01).min(0.02);
+        Self { right, up, back: -forward, eye: c.eye, perspective: true, scale, middle: size * 0.5, near }
+    }
+    /// The same direction and lens, with `metres` across a picture that is
+    /// `width` pixels wide, at the distance of `at`, which is in the middle.
+    pub fn across(mut self, at: DVec3, metres: f64, width: f64) -> Self {
+        if self.perspective {
+            let far = self.scale * metres / width;
+            self.eye = at + self.back * far;
+            self.near = far * 0.1;
+        } else {
+            self.scale = width / metres;
+            self.eye = self.right * at.dot(self.right) + self.up * at.dot(self.up) + self.back * self.eye.dot(self.back);
+        }
+        self
     }
     pub fn depth(&self, p: DVec3) -> f64 {
         (self.eye - p).dot(self.back)

@@ -11,9 +11,10 @@
 - `only: ["leg"]` draws a few parts and saves nothing. `dryRun: true` does everything but save. `strict: true` refuses to save a model with problems.
 - `views: ["front", {"azimuth": 30, "elevation": 10, "focus": ["hinge"], "pose": {"door": 90}, "section": {"axis": "x", "at": 0}, "wireframe": true}]`, `poses: [{"door": 90}]`, `views: []` for none.
 - `look: "game"` draws the views with the game's own renderer, in the light of a new project. See `model workflow` for when.
-- Look closely: `"focus": {"at": "muzzle", "size": 0.1}` shows 0.1 m around a socket, a part or a surface, in any pose. `at` may be `[x, y, z]`, as findings give it. Without `view` it looks from the side the place faces.
+- Look closely: `"focus": {"at": "muzzle", "size": 0.1}` shows a picture 0.1 m wide around a socket, a part or a surface, in any pose. `at` may be `[x, y, z]`, as findings give it. Without `view` it looks from the side the place faces.
+- Look from any place: `{"eye": [0.6, 1.1, -1.8], "target": [0, 0.4, 0], "fov": 35, "aspect": 1.5}`, with `roll` in degrees to tilt it. `aspect`, or `size: [1200, 800]` in pixels, also shapes the usual views. All looks take the same camera.
 - A rig bends the same way: `"pose": {"forearm_right": [0, 0, 90]}` turns a bone about x, y and z, and `"focus": ["forearm_right"]` looks at it closely. `{"forearm_right": {"reach": [0.1, 1.3, -0.3], "pole": [1, -1, 0]}}` puts the wrist there. `{"view": "front", "clip": "wave", "time": 0.5}` draws a clip. Bend elbows, knees, shoulders and hips far before you call a character done.
-- `reference: {"path": "assets/photo.png", "view": "front"}` lays both outlines over each other and scores them.
+- `reference: {"path": "assets/photo.png", "view": "front"}` lays both outlines over each other and scores them. A photograph is better compared through its own camera, `{"path": …, "camera": {…}}`: see `model workflow`.
 - `restore: {"part": "seat", "revision": "r_…"}` brings one part back and leaves the rest alone.
 - `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
@@ -54,7 +55,7 @@ Colliders, textures and shapes are kept while one session stays open. Work throu
 
 1. **Study the thing.** Look at a reference if there is one. Write down real sizes in metres as constants at the top: overall size, thickness, gaps, radii. Decide what moves, and about which axis.
 2. **Block out.** The two to five biggest shapes, no detail. Build it.
-3. **Check the outline.** Compare `front` and `right` with the reference. Fix proportion now. It never gets cheaper.
+3. **Check the outline.** Compare `front` and `right` with a drawing, or see the model through the photograph's own camera. Fix proportion now. It never gets cheaper.
 4. **Secondary shapes.** Rails, panels, handles, openings, feet.
 5. **Bevel** every edge that light would catch, wider on big shapes.
 6. **Small detail.** Bolts, seams, buttons, where the eye goes. Repeat with `row`, `ring` and `grid`. A `row` runs on from its first piece, but `at` centres the whole of it.
@@ -62,6 +63,15 @@ Colliders, textures and shapes are kept while one session stays open. Work throu
 8. **Fix what the checks report.** Then look closely, at one part at a time and at each place where parts meet, with `focus`.
 
 Look at the pictures after every build and say what is wrong with them before you change anything. Change one part at a time. If two rounds of fixes do not help a part, delete its code and build that part a different way: another outline, another method. If a change made things worse, `restore` the part.
+
+**From a photograph.** Find its camera once, before you settle the sizes, and compare through it after every change:
+
+1. `model.camera {path, points: [{pixel: [300, 560], at: [-0.3, 0, -0.2]}, …]}`. Read pixels off the photograph, from its top left corner, for places whose position you know or have decided: six or more, spread over the picture and in depth. If you looked at a smaller copy, give its `size`. A round rim is worth many points: `circles: [{center: [0, 0.4, 0], axis: "y", radius: 0.25, on: [[x, y], …]}]` with ten points along it, also when half of it is hidden. A place that is not known may hold `null`, as in `[0, null, 0]`, and is found. With `id`, `at` can name a socket, a part or a surface.
+2. Read the answer. `off` is how many pixels a point is off. One that is much worse than the others is misread, or your size there is wrong. `settled: false` says `why` and what would help: points in one plane seen straight on do not tell a wide lens from a long one, so give `fov` or a point at another depth. In the picture the crosses are yours and the rings the camera's.
+3. `reference: {path, camera}` with the `camera` as returned. The sheet has the photograph, the model, both half and half and both outlines, all at the photograph's frame, so a photograph that shows only a part works too. `worst` names the pixels where the outlines are furthest apart, in metres, and whether the model has too much or too little there. Without an even background there is no score, and the picture half and half still shows it.
+4. The same camera is a view, `views: [{…camera}]`, for `look: "game"` too.
+
+One photograph says nothing of what it does not show, and a wrong depth can hide behind a camera that moved. Check a size that you know at the end.
 
 **Two looks.** The quick pictures come with every build and are for shape: they mark findings and draw sections and wireframes, and only resemble the game's materials. `look: "game"` on `model.inspect` or `model.build` draws the views as players will see them: the stored asset in the game's renderer, in the light of a new project on plain grey ground, with nothing added to yours. Use it to choose materials and once before you hand a model over. It takes seconds and longer the first time, so not for every small step. `game` in the answer names the renderer and the time, or says what is missing. For the light of your own scene, `place` the model and use `render.capture`.
 

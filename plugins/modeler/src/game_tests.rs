@@ -373,3 +373,64 @@ fn the_traced_look_draws_the_same_views_and_says_what_it_did() {
     assert!(built["look"] == "traced" && built["traced"]["samples"] == 16 && built["previews"].as_array().unwrap().len() == 1, "{built}");
     lab.call("render.close", json!({})).unwrap();
 }
+
+/// One camera for all renderers: the outline of the model is at the same
+/// place in the quick picture, the game's and the traced one.
+#[test]
+fn one_camera_gives_one_outline_in_every_look() {
+    const THING: &str = "const m = material(\"dye\", \"paint\", { color: \"#d8d0c0\" })
+part(\"mug\", tube({ radius: 0.14, wall: 0.02, height: 0.3 }).at([0, 0.15, 0]), { material: m })
+part(\"arm\", box(0.3, 0.04, 0.05).at([0.28, 0.22, -0.04]), { material: m })";
+    if !player() {
+        return;
+    }
+    let lab = Lab::new();
+    lab.build(json!({"id":"mug","source":THING,"quality":"draft","views":[]})).unwrap();
+    let size = [420, 280];
+    // Around it, tilted, from below, and one in which it leaves the frame.
+    let views = json!([
+        {"eye":[0.5, 0.6, -0.9],"target":[0.08, 0.14, 0],"fov":32,"size":size},
+        {"eye":[-0.7, 0.35, 0.5],"target":[0.08, 0.14, 0],"fov":40,"roll":17,"size":size},
+        {"eye":[0.3, -0.3, -0.7],"target":[0.08, 0.14, 0],"fov":45,"roll":-6,"size":size},
+        {"eye":[0.35, 0.4, -0.45],"target":[0.2, 0.25, 0],"fov":25,"size":size}
+    ]);
+    let masks: Vec<Vec<super::outline::Mask>> = ["quick", "game", "traced"]
+        .iter()
+        .map(|look| {
+            let mut a = json!({"id":"mug","look":look,"views":views,"passes":["geomNormals"]});
+            if *look == "traced" {
+                a["trace"] = json!({"samples":16,"denoise":false});
+            }
+            let out = lab.call("model.inspect", a).unwrap();
+            // Without its renderer the quick one would be compared with itself.
+            assert!(*look == "quick" || out["look"] == *look, "{out}");
+            let p = keep(&sheet(&out), &format!("one-camera-{look}"));
+            println!("{look}: {:?}", p.dimensions());
+            // Two pixels lie between the pictures of a sheet.
+            let columns = (p.width() + 2) / (size[0] + 2);
+            (0..4)
+                .map(|i| {
+                    let (x0, y0) = (i % columns * (size[0] + 2), i / columns * (size[1] + 2));
+                    let ground = p.get_pixel(x0 + size[0] - 3, y0 + size[1] - 3).0;
+                    // The label, the scale and the axes of the quick picture are
+                    // no part of it.
+                    super::outline::Mask::new(size[0] as usize, size[1] as usize, |x, y| {
+                        let written = y < 24 || y > 250 && x < 130 || x > 370 && !(50..230).contains(&y);
+                        !written && p.get_pixel(x0 + x as u32, y0 + y as u32).0.iter().zip(ground).any(|(a, b)| a.abs_diff(b) > 40)
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    for other in 1..3 {
+        for i in 0..4 {
+            let (a, b) = (masks[0][i].edge(), masks[other][i].edge());
+            assert!(a.len() > 300 && b.len() > 300, "{other} {i}: {} {}", a.len(), b.len());
+            let far = super::outline::distances(&a, &b).into_iter().chain(super::outline::distances(&b, &a)).collect::<Vec<_>>();
+            let mean = far.iter().sum::<f64>() / far.len() as f64;
+            let worst = far.iter().copied().fold(0., |m: f64, d| if d <= m { m } else { d });
+            println!("look {other}, view {i}: {mean:.3} on average, {worst:.2} at worst");
+            assert!(mean < 0.5 && worst <= 1.5, "look {other}, view {i}: {mean} {worst}");
+        }
+    }
+}

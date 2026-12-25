@@ -5,7 +5,7 @@ use crate::kernel::{
     solid::Bounds,
 };
 use glam::{DAffine3, DVec3};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a close-up looks at.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +40,11 @@ impl Place {
 
 /// The smallest close-up. Beyond it, rounding shows.
 const LEAST: f64 = 1e-3;
+
+/// Where a socket, a part or a surface of the model at rest is.
+pub fn place(model: &Model, name: &str) -> Result<DVec3> {
+    find(model, &model.world(&BTreeMap::new()), &Close { at: At::Named(name.into()), size: None }).map(|p| p.at)
+}
 
 pub(super) fn find(model: &Model, world: &[DAffine3], close: &Close) -> Result<Place> {
     if close.size.is_some_and(|s| !s.is_finite() || s < LEAST) {

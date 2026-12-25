@@ -29,6 +29,7 @@ pub mod levels;
 pub mod mesh;
 pub mod model;
 pub mod organic;
+pub mod photo;
 pub mod place;
 pub mod preview;
 pub mod profile;

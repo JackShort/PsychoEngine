@@ -30,10 +30,14 @@ pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     if has(&baked) || phrase.contains("normal map") || phrase.contains("high poly") || phrase.contains("ambient occlusion map") {
         return &["model.bake", "model.levels", "model baking"];
     }
+    let photo = ["photo", "photograph", "resection", "camera pose", "matchmove"];
+    if has(&photo) && (has(&craft) || has(&["model", "camera", "match", "reference"])) || phrase.contains("camera pose") {
+        return &["model.camera", "model.inspect", "model.build", "model workflow"];
+    }
     let make = ["make", "create", "build", "design", "generate"];
     let thing = ["model", "models", "asset", "shape", "chair", "table", "door", "weapon", "tool", "machine"];
     if phrase.starts_with("model ") || has(&craft) || has(&make) && has(&thing) {
-        &["model.build", "model.inspect", "model.parts", "model.export", "model.levels", "model.bake", "model.compare", "model", "recipe"]
+        &["model.build", "model.inspect", "model.camera", "model.parts", "model.export", "model.levels", "model.bake", "model.compare", "model", "recipe"]
     } else {
         &[]
     }
@@ -131,16 +135,25 @@ pub fn schema(op: &str, root: &mut Value) {
         }
     };
     say("id", "Asset ID of the model.");
-    say("views", "Names (hero, front, back, left, right, top, bottom) or {view | azimuth, elevation, focus:[parts or bones] or {at:[x,y,z] or a surface or socket, size}, pose:{part:value, bone:[x,y,z]}, clip and time in seconds, section:{axis,at}, wireframe, label}. [] draws nothing.");
+    say("views", "Names (hero, front, back, left, right, top, bottom) or {view | azimuth, elevation | eye:[x,y,z], target:[x,y,z], fov, roll, aspect or size:[w,h], focus:[parts or bones] or {at:[x,y,z] or a surface or socket, size}, pose:{part:value, bone:[x,y,z]}, clip and time in seconds, section:{axis,at}, wireframe, label}. [] draws nothing.");
     say("poses", "Joint values to draw, in degrees or metres: [{door:90}]. A bone takes degrees about x, y and z: [{arm_right:[0,0,60]}], or a place to aim, look or reach at: [{forearm_right:{reach:[x,y,z], pole:[x,y,z]}}].");
-    say("reference", "{path | artifact, view, pose}: lay a picture's outline over the same view.");
+    say("reference", "{path | artifact, view | camera, pose}: lay a picture's outline over the same view. With the camera that model.camera found, the photograph itself lies over the model, and only what its frame shows is scored.");
     say("place", "{as, at:[x,y,z], turn, clip, fixed, drive}: scene entities with colliders and working joints, or a character capsule for a model with bones. drive:true makes a car the player can drive, with keys and a camera. Settings such as {bounce:5, top:4} do too (guide \"model driving\").");
     say("look", "game: the pictures come from the game's own renderer, as players will see the model. quick, the default: a fast preview that also draws sections, wireframes and marks. traced: light followed exactly through the same stage, for glass, bounced light and final pictures. It takes from seconds to minutes.");
     say("passes", "What to draw of each view instead of the picture, in one sheet: beauty, geomNormals, normals, tangents, bitangents, tangentSign, uv, uvChecker, backfaces, position, albedo, roughness, metallic, ao or matcap. With look game or traced also depth, ids, direct, indirect, emission and more, or \"all\". Guide \"model passes\" finds one by the problem.");
     say("pass", "One of passes.");
     say("trace", "Settings of the traced pictures. Without them 256 samples and denoise, and 30 seconds a picture at most unless it runs in the background. The answer's traced.notTraced names what was left out.");
     say("background", "Draw the traced pictures as a job: job.wait and job.status show how far they are and return them, job.cancel stops them. model.inspect and model.compare need a requestKey for it.");
-    if op == "model.parts" {
+    if op == "model.camera" {
+        say("path", "The photograph, a PNG, JPEG or WebP inside the project. With it the answer has a picture of what was given and what was found.");
+        say("artifact", "The photograph as an evidence ID, in place of path.");
+        say("size", "[width, height] of the picture in which you counted the pixels, if that was not the photograph at its own size.");
+        say("points", "[{pixel:[x,y], at:[x,y,z] or a socket, part or surface, name?}]: pixels from the top left corner and the place on the thing in metres, Y up, front at -Z. null in at stands for a number to be found. Six or more, spread in depth.");
+        say("circles", "[{center:[x,y,z] or a name, axis:\"y\", radius, on:[[x,y], …]}]: a rim and points along its image, five or more. The part that is hidden may be missing. Leave radius out to have it found.");
+        say("lengths", "[{between:[name, name], length}]: metres between two of the points, for places that are not known.");
+        say("fov", "Degrees from the top of the picture to the bottom, if known.");
+        say("id", "The model whose sockets, parts and surfaces the names mean.");
+    } else if op == "model.parts" {
         say("query", "Words to look for, such as \"door handle\".");
         say("library", "Only this library.");
         say("entry", "One entry in full, such as \"stock.hinge\".");
@@ -217,6 +230,14 @@ pub fn example(op: &str, request: &mut Value) {
         request["entry"] = json!("stock.hinge");
         return;
     }
+    if op == "model.camera" {
+        request["size"] = json!([1024, 768]);
+        request["points"] = json!([
+            {"pixel":[765, 547],"at":[-0.3, 0, -0.2]}, {"pixel":[386, 683],"at":[0.3, 0, -0.2]}, {"pixel":[263, 535],"at":[0.3, 0, 0.2]},
+            {"pixel":[796, 213],"at":[-0.3, 0.5, -0.2]}, {"pixel":[369, 307],"at":[0.3, 0.5, -0.2]}, {"pixel":[616, 137],"at":[-0.3, 0.5, 0.2]}
+        ]);
+        return;
+    }
     if op == "model.export" {
         (request["id"], request["path"]) = (json!("stool"), json!("dist/models/stool.glb"));
         return;
@@ -259,6 +280,16 @@ mod tests {
         let doc = crate::kernel::recipe::run(a["source"].as_str().unwrap(), &Default::default()).unwrap();
         let (model, _) = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap();
         assert_eq!(model.parts.len(), 2);
+    }
+    #[test]
+    fn the_example_photograph_has_a_camera() {
+        use crate::kernel::photo::{Problem, Spot, solve};
+        let mut a = json!({});
+        example("model.camera", &mut a);
+        let get = |v: &Value| serde_json::from_value::<Vec<f64>>(v.clone()).unwrap();
+        let spots = a["points"].as_array().unwrap().iter().map(|p| Spot { pixel: glam::DVec2::from_slice(&get(&p["pixel"])), at: get(&p["at"]).try_into().map(|a: [f64; 3]| a.map(Some)).unwrap() }).collect();
+        let s = solve(&Problem { size: glam::DVec2::from_slice(&get(&a["size"])), spots, ..Problem::default() }).unwrap();
+        assert!(s.open.is_none() && s.mean < 0.6, "{s:?}");
     }
     /// The steps of the topic, one after another, make one animal.
     #[test]

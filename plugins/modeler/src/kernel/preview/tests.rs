@@ -6,7 +6,7 @@ use crate::kernel::{
     model::{Bone, Clip, Joint, Key, Model, Skeleton, Target, Track},
     organic::skin,
 };
-use glam::{DAffine3, DQuat, DVec3};
+use glam::{DAffine3, DQuat, DVec2, DVec3};
 
 /// Write a picture where a person can look at it, when `LOOK` names a folder.
 fn look(name: &str, p: &Picture) {
@@ -749,7 +749,8 @@ fn a_closeup_shows_a_small_place_wherever_the_pose_has_put_it() {
     let named = |n: &str| At::Named(n.into());
     let quarter = std::f64::consts::FRAC_PI_2;
     let straight = share(Lens::Left, At::Point([-0.52, 0.2, 0.1]), Some(0.04), 0.);
-    assert!((0.1..0.25).contains(&straight), "{straight}");
+    // It is 0.02 wide in a picture of exactly 0.04.
+    assert!((straight - 0.25).abs() < 0.01, "{straight}");
     // A quarter turn brings the left side to the back or the front.
     let turned = [Lens::Front, Lens::Back].map(|l| share(l, named("tip"), Some(0.04), quarter));
     assert!(turned.iter().any(|t| (t - straight).abs() < 0.02), "{turned:?}");
@@ -878,4 +879,38 @@ fn passes_show_turned_faces_cuts_and_no_neighbours() {
     let shown = (0..200).flat_map(|y| (202..402).map(move |x| (x, y))).filter(|&(x, y)| at(&p, x, y) == [255; 3]).count();
     let ball = (0..200).filter(|&x| at(&p, 202 + x, 100) == [255; 3]).count() as f64;
     assert!((shown as f64 / (ball * ball * 0.785) - 1.).abs() < 0.08, "{shown} {ball}");
+}
+
+/// A view through a known camera shows every place where that camera has it,
+/// in the quick picture and in what the other renderers are told.
+#[test]
+fn a_known_camera_puts_everything_where_it_sees_it() {
+    use crate::kernel::photo::Camera;
+    let size = [300, 200];
+    let spots = [DVec3::new(-0.4, 0.1, -0.3), DVec3::new(0.5, 0.9, 0.2), DVec3::new(0.1, 0.3, 0.6)];
+    for camera in [
+        Camera { eye: DVec3::new(0.8, 1.4, -2.5), target: DVec3::new(0.1, 0.4, 0.), fov: 45., roll: 20. },
+        // From within what the usual views keep away from, and from below.
+        Camera { eye: DVec3::new(-1.5, -0.4, -1.), target: DVec3::new(0., 0.5, 0.1), fov: 70., roll: -8. },
+    ] {
+        let plain = |_| material("pink", "#ff00c8", 0., 0.8);
+        for (i, at) in spots.into_iter().enumerate() {
+            // The others are there and widen what a usual view would show.
+            let mut m = model(spots.iter().enumerate().map(|(k, p)| part(["a", "b", "c"][k], crate::kernel::check::fixtures::block([0.05; 3], [0.; 3]), *p)).collect());
+            m.materials = vec![plain(0), material("grey", "#888888", 0., 0.8)];
+            (0..3).for_each(|k| m.parts[k].material = Some(u32::from(k != i)));
+            let shot = Shot { lens: Lens::Camera(camera), ..Shot::default() };
+            let p = sheet(&m, std::slice::from_ref(&shot), size, &[]).unwrap();
+            look("known-camera", &p);
+            let hits: Vec<DVec2> = p.rgba.chunks_exact(4).enumerate().filter(|(_, c)| magenta([c[0], c[1], c[2]].map(i32::from))).map(|(k, _)| DVec2::new((k % 300) as f64 + 0.5, (k / 300) as f64 + 0.5)).collect();
+            let middle = hits.iter().sum::<DVec2>() / hits.len() as f64;
+            let want = camera.see(at, DVec2::new(300., 200.)).unwrap().0;
+            assert!(!hits.is_empty() && middle.distance(want) < 1., "{at} is at {middle}, not {want}");
+            let plan = plan(&m, &[shot], size).unwrap();
+            let eye = &plan.eyes[0];
+            let back = Camera { eye: eye.eye, target: eye.target, fov: eye.fov, roll: eye.roll.to_degrees() };
+            assert!(back.see(at, DVec2::new(300., 200.)).unwrap().0.distance(want) < 1e-6, "{back:?}");
+            assert_eq!(eye.under(), camera.eye.y < 0.);
+        }
+    }
 }

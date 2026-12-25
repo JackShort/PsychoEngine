@@ -244,8 +244,9 @@ pub struct Marks {
 }
 impl Marks {
     /// `wants` says for each material which measures it needs, one bit each.
+    /// `known` has the lists that are there already, one place for each measure.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(model: &Model, plan: &Plan, t: &Texels, forms: &[Option<Form>], shade: &Sky, world: &[Vec3], quality: Quality, wants: &[u32]) -> Self {
+    pub fn new(model: &Model, plan: &Plan, t: &Texels, forms: &[Option<Form>], shade: &Sky, world: &[Vec3], quality: Quality, wants: &[u32], mut known: Vec<Option<Vec<u16>>>) -> Self {
         let floor = model.bounds().map_or(0., |b| b.min.y) as f32;
         let all: Vec<u32> = (0..t.size * t.size)
             .into_par_iter()
@@ -274,7 +275,7 @@ impl Marks {
             (0..16).map(|k| at((k % 4) as f32 * 0.25 - 0.375, (k / 4) as f32 * 0.25 - 0.375)).sum::<f32>() / 16.
         };
         let band = |d: f32| (2. * (1. - d)).clamp(0., 1.);
-        let lists = plan.measures.iter().enumerate().map(|(k, m)| match m {
+        let make = |(k, m): (usize, &Measure)| match m {
             Measure::Edges { width } | Measure::Corners { width } => {
                 let side = usize::from(matches!(m, Measure::Corners { .. }));
                 let lines: Vec<Option<Edges>> = forms.iter().map(|f| f.as_ref().map(|f| f.lines(*width))).collect();
@@ -309,20 +310,22 @@ impl Marks {
                 let off = libm::acosf(f.smooth(t.at[i]).dot(*way).clamp(-1., 1.));
                 super::noise::smooth(angle + 0.13, angle - 0.13, off)
             }),
-        });
+        };
+        let lists = plan.measures.iter().enumerate().map(|(k, m)| known.get_mut(k).and_then(Option::take).unwrap_or_else(|| make((k, m))));
         Self { lists: lists.collect() }
     }
-    pub fn remember(&self) -> Vec<u8> {
+    pub fn of(lists: Vec<Vec<u16>>) -> Self {
+        Self { lists }
+    }
+    /// One measure at every texel.
+    pub fn remember(&self, k: usize) -> Vec<u8> {
         let mut p = Pack::default();
-        p.count(self.lists.len());
-        self.lists.iter().for_each(|l| _ = p.list(l));
+        p.runs(&self.lists[k]);
         p.0
     }
-    /// None unless every list has one entry for each of `texels`.
-    pub fn recall(bytes: &[u8], texels: usize) -> Option<Self> {
-        let mut u = Unpack(bytes);
-        let lists = (0..u.count()?).map(|_| u.list().filter(|l| l.len() == texels)).collect::<Option<_>>()?;
-        Some(Self { lists })
+    /// None unless the list has one entry for each of `texels`.
+    pub fn recall(bytes: &[u8], texels: usize) -> Option<Vec<u16>> {
+        Unpack(bytes).runs(texels)
     }
     pub fn at(&self, i: usize, out: &mut [f32; ROOM]) {
         self.lists.iter().zip(out).for_each(|(l, o)| *o = f32::from(l[i]) / 65535.);

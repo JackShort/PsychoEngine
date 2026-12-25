@@ -117,7 +117,8 @@ pub struct Subject<'a> {
 pub fn draw(db: &Db, s: &Session, of: &mut Subject, shots: &[Shot], look: &Look, watch: Watch, out: &mut Value) -> Result<Picture> {
     let clock = Instant::now();
     let count = pictures::count(shots, &look.passes).map_err(explain)?;
-    let plan = plan(&of.made.model, shots, [pictures::edge(count); 2]).map_err(explain)?;
+    let tile = pictures::tile(shots, count).map_err(explain)?;
+    let plan = plan(&of.made.model, shots, tile).map_err(explain)?;
     let mut stopped = false;
     let mut heard = |progress: &Value| watch(progress).inspect_err(|_| stopped = true);
     let found = photograph(db, s, of, &plan, look, &mut heard);

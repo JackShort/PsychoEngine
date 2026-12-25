@@ -7,7 +7,7 @@ use engine::{
     store::{Db, Session},
 };
 use anyhow::{Context, Result, ensure};
-use glam::DQuat;
+use glam::{DQuat, DVec3};
 use crate::kernel::{
     Fault,
     check::Finding,
@@ -15,7 +15,8 @@ use crate::kernel::{
     finish::Quality,
     model::Model,
     organic::skin::goal,
-    preview::{self, At, Close, Lens, Picture, Shot},
+    photo::{Camera, LENS},
+    preview::{self, At, Close, Format, Lens, Picture, Shot},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Cursor};
@@ -116,6 +117,30 @@ pub fn plane(value: &Value) -> Fallible<([f64; 3], [f64; 3])> {
     point.zip(normal).ok_or_else(|| bad("section", want))
 }
 
+/// What says where a camera stands.
+pub const CAMERA: &[&str] = &["eye", "target", "fov", "roll"];
+/// `{eye, target, fov, roll}`, as `model.camera` gives it.
+pub fn camera(value: &Value) -> Fallible<Camera> {
+    let want = "{\"eye\": [0, 1.2, -3], \"target\": [0, 0.5, 0], \"fov\": 35}";
+    let place = |k: &str| serde_json::from_value::<[f64; 3]>(value[k].clone()).ok().map(DVec3::from).filter(|p| p.is_finite() && p.abs().max_element() < 1e5).ok_or_else(|| bad(k, want));
+    let number = |k: &str, or: Option<f64>| value.get(k).map_or(or, Value::as_f64).filter(|x| x.is_finite());
+    let (eye, target) = (place("eye")?, place("target")?);
+    if eye.distance(target) < 1e-4 {
+        return Err(bad("target", "a place in front of the eye, not the eye itself"));
+    }
+    let fov = number("fov", Some(35.)).filter(|f| (LENS[0]..=LENS[1]).contains(f)).ok_or_else(|| bad("fov", "5 to 155, in degrees from the top of the picture to the bottom"))?;
+    let roll = number("roll", Some(0.)).filter(|r| r.abs() <= 360.).ok_or_else(|| bad("roll", "degrees, where a positive number turns the picture clockwise"))?;
+    Ok(Camera { eye, target, fov, roll })
+}
+/// Width over height, or both in pixels.
+fn format(object: &Value) -> Fallible<Option<Format>> {
+    let aspect = object.get("aspect").map(|v| v.as_f64().filter(|a| (0.2..=5.).contains(a)).ok_or_else(|| bad("aspect", "width over height, 0.2 to 5, such as 1.5"))).transpose()?;
+    let pixels = object.get("size").map(|v| {
+        serde_json::from_value::<[u32; 2]>(v.clone()).ok().filter(|s| s.iter().all(|x| (64..=2048).contains(x))).ok_or_else(|| bad("size", "[width, height] of the picture, 64 to 2048 pixels each, such as [1024, 768]. How many metres a close view shows is `focus: {at, size}`"))
+    }).transpose()?;
+    Ok(pixels.map(Format::Pixels).or(aspect.map(Format::Aspect)))
+}
+
 /// `{at: [x, y, z] or a name, size}` looks at one place.
 fn close(value: &Value) -> Fallible<Close> {
     const FIELDS: &[&str] = &["at", "size"];
@@ -137,7 +162,7 @@ fn shot(model: &Model, value: &Value) -> Fallible<Shot> {
         Value::Object(_) => value.clone(),
         _ => return Err(bad("view", "a name such as \"front\" or an object such as {\"view\":\"front\"}")),
     };
-    const FIELDS: &[&str] = &["view", "azimuth", "elevation", "focus", "pose", "clip", "time", "section", "wireframe", "label"];
+    const FIELDS: &[&str] = &["view", "azimuth", "elevation", "eye", "target", "fov", "roll", "aspect", "size", "focus", "pose", "clip", "time", "section", "wireframe", "label"];
     if let Some(k) = object.as_object().unwrap().keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(unknown("view_field", k, FIELDS));
     }
@@ -145,7 +170,18 @@ fn shot(model: &Model, value: &Value) -> Fallible<Shot> {
     let number = |k: &str| object.get(k).map(|v| v.as_f64().ok_or_else(|| bad(k, "a number of degrees"))).transpose();
     let (azimuth, elevation) = (number("azimuth")?, number("elevation")?);
     let mut label = object.opt("view").unwrap_or("hero").to_owned();
-    if azimuth.is_some() || elevation.is_some() {
+    out.format = format(&object)?;
+    if CAMERA.iter().any(|k| object.get(*k).is_some()) {
+        if let Some(k) = ["view", "azimuth", "elevation"].into_iter().find(|k| object.get(*k).is_some()) {
+            return Err(Fault::new("bad_view", format!("`{k}` and `eye` both say where the camera stands.")).fix(format!("Leave `{k}` out.")));
+        }
+        if object.get("focus").is_some_and(Value::is_object) {
+            return Err(Fault::new("bad_view", "`focus: {at, size}` and `eye` both say where the camera stands.").fix("Leave `focus` out, or give it instead of `eye` and `target`."));
+        }
+        let known = camera(&object)?;
+        out.lens = Lens::Camera(known);
+        label = format!("camera, {}°", metres((known.fov * 10.).round() / 10.));
+    } else if azimuth.is_some() || elevation.is_some() {
         let (azimuth, elevation) = (azimuth.unwrap_or(0.), elevation.unwrap_or(15.));
         out.lens = Lens::Orbit { azimuth, elevation };
         label = format!("{}° / {}°", metres(azimuth), metres(elevation));
@@ -158,6 +194,9 @@ fn shot(model: &Model, value: &Value) -> Fallible<Shot> {
             At::Named(name) => format!(", {name}"),
             At::Point(p) => format!(", near {}", p.map(metres).join(" ")),
         };
+        if let Some(size) = near.size {
+            label += &format!(", {} m wide", metres(size));
+        }
         out.close = Some(near);
     } else if let Some(v) = object.get("focus") {
         let list = if v.is_string() { json!([v]) } else { v.clone() };
@@ -242,6 +281,31 @@ pub fn edge(tiles: usize) -> u32 {
         _ => 320,
     }
 }
+/// The size of each picture on the sheet. One sheet has one.
+pub fn tile(shots: &[Shot], count: usize) -> Fallible<[u32; 2]> {
+    let edge = edge(count);
+    let mut all = shots.iter().filter_map(|s| s.format);
+    let Some(first) = all.next() else { return Ok([edge; 2]) };
+    let ratio = |f: Format| match f {
+        Format::Aspect(a) => a,
+        Format::Pixels([w, h]) => f64::from(w) / f64::from(h),
+    };
+    if all.any(|f| f != first && ((ratio(f) / ratio(first) - 1.).abs() > 0.002 || matches!((f, first), (Format::Pixels(_), Format::Pixels(_))))) {
+        return Err(Fault::new("mixed_sizes", "The pictures of one sheet have one size, and these views ask for several.").fix("Give all views the same `size` or `aspect`, or ask in two requests."));
+    }
+    let given = shots.iter().find_map(|s| match s.format { Some(Format::Pixels(p)) => Some(p), _ => None });
+    if let Some([w, h]) = given {
+        const MOST: u64 = 24 << 20;
+        let all = u64::from(w) * u64::from(h) * count as u64;
+        if all > MOST {
+            return Err(Fault::new("too_many_pictures", format!("{count} pictures of {w} by {h} pixels are {} megapixels. One sheet holds {}.", all >> 20, MOST >> 20)).fix("Ask for fewer views or smaller ones."));
+        }
+        return Ok([w, h]);
+    }
+    // The same area as a square one, in even numbers.
+    let wide = f64::from(edge) * ratio(first).sqrt();
+    Ok([wide, wide / ratio(first)].map(|x| ((x / 2.).round() as u32 * 2).max(64)))
+}
 /// Whether the quick preview draws this pass itself.
 pub fn quick(pass: &str) -> bool {
     pass == "beauty" || layers::SURFACE.contains(&pass)
@@ -262,7 +326,7 @@ pub fn legend(passes: &[String]) -> Value {
 }
 /// The quick pictures of a model as it is, or these passes of them.
 pub fn draw(model: &Model, shots: &[Shot], marks: &[Finding], passes: &[String]) -> Fallible<Picture> {
-    let tile = [edge(count(shots, passes)?); 2];
+    let tile = tile(shots, count(shots, passes)?)?;
     if passes.is_empty() { preview::sheet(model, shots, tile, marks) } else { preview::passes(model, shots, tile, marks, passes, &layers::colours) }
 }
 /// The same of a stored model, with textures. Passes show those of the asset,

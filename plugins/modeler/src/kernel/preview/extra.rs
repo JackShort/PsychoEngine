@@ -16,7 +16,7 @@ use crate::kernel::{
     fault::{Fault, Result},
     model::Model,
 };
-use glam::DQuat;
+use glam::{DQuat, DVec2};
 use std::{collections::BTreeMap, f64::consts::TAU};
 
 /// Hero, front, right and top in one sheet. Front and top line up, because the
@@ -257,8 +257,47 @@ pub fn compare(picture: &Picture, reference: &Picture) -> Picture {
     let left = Picture { width: size[0], height: size[1], rgba: picture.rgba.clone() };
     grid(&[left, right], 2)
 }
+/// A place that was pointed at in a picture and where the camera has it.
+pub struct Mark {
+    pub label: String,
+    pub given: DVec2,
+    pub seen: Option<DVec2>,
+}
+/// The picture with every given place as an orange cross, and where the camera
+/// sees it as a blue ring. `curves` are drawn in blue too.
+pub fn marked(picture: &Picture, marks: &[Mark], curves: &[Vec<DVec2>]) -> Picture {
+    const GIVEN: [u8; 3] = [240, 110, 10];
+    const SEEN: [u8; 3] = [30, 100, 235];
+    let mut out = Picture { width: picture.width, height: picture.height, rgba: picture.rgba.clone() };
+    let s = overlay::letters([out.width, out.height]);
+    let unit = s as f32;
+    let at = |p: DVec2| p.as_vec2().to_array();
+    // Far outside of the picture there is nothing to draw.
+    let near = |p: &DVec2| p.is_finite() && p.abs().max_element() < 1e5;
+    for c in curves {
+        for w in c.windows(2).filter(|w| w.iter().all(near)) {
+            out.line(at(w[0]), at(w[1]), 0.6 * unit, SEEN, 0.85);
+        }
+    }
+    for m in marks {
+        let [x, y] = at(m.given);
+        if let Some(q) = m.seen.filter(near) {
+            out.line([x, y], at(q), 0.4 * unit, SEEN, 0.9);
+            out.ring(at(q), 5. * unit, 1.2 * unit, false, SEEN);
+        }
+        let r = 4. * unit;
+        out.line([x - r, y], [x + r, y], 0.5 * unit, GIVEN, 1.);
+        out.line([x, y - r], [x, y + r], 0.5 * unit, GIVEN, 1.);
+        if !m.label.is_empty() {
+            let wide = width(&m.label, s) + 6 * s;
+            let left = (x as i32 + 7 * s).min(out.width as i32 - wide).max(0);
+            out.plate(left, (y as i32 - 14 * s).max(0), s, &m.label);
+        }
+    }
+    out
+}
 /// Average what each new pixel covers, or blend between pixels when enlarging.
-fn resize(from: &Picture, width: u32, height: u32) -> Picture {
+pub fn resize(from: &Picture, width: u32, height: u32) -> Picture {
     // For each new row or column: the old ones it draws on, with weights.
     let taps = |new: u32, old: u32| -> Vec<Vec<(usize, f32)>> {
         let step = old as f32 / new as f32;

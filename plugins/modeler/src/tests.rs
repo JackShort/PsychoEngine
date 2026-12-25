@@ -473,6 +473,106 @@ fn a_reference_picture_scores_proportions() {
     }
 }
 
+/// A made-up photograph: the cupboard through a camera that nobody is told,
+/// before a pale wall, larger than the frame. What is found has to put the
+/// model over it, and a wrong size has to show.
+#[test]
+fn a_photograph_of_a_part_finds_its_camera_and_lies_over_the_model() {
+    use glam::{DVec2, DVec3};
+    use crate::kernel::{
+        photo::Camera,
+        preview::{Lens, Shot, silhouette},
+    };
+    let lab = Lab::new();
+    lab.build(json!({"id":"cupboard","source":CUPBOARD,"views":[]})).unwrap();
+    let doc = crate::kernel::recipe::run(CUPBOARD, &Default::default()).unwrap();
+    let model = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap().0;
+    let hidden = Camera { eye: DVec3::new(0.9, 1.15, -1.5), target: DVec3::new(0.12, 0.5, 0.), fov: 30., roll: 3. };
+    let size = [900, 600];
+    let black = silhouette(&model, &Shot { lens: Lens::Camera(hidden), ..Shot::default() }, size).unwrap();
+    let photo = image::RgbaImage::from_fn(size[0], size[1], |x, y| {
+        let wall = (236 - x / 60 - y / 40) as u8;
+        image::Rgba(if black.rgba[((y * size[0] + x) * 4) as usize] < 128 { [110, 74, 40, 255] } else { [wall, wall, wall - 4, 255] })
+    });
+    std::fs::create_dir_all(lab.root.join("game/assets")).unwrap();
+    photo.save(lab.root.join("game/assets/photo.png")).unwrap();
+    let record = lab.call("model.inspect", json!({"id":"cupboard"})).unwrap();
+    println!("{record}");
+
+    // The corners of the box around it, by their places and one by its name.
+    let (lo, hi) = model.bounds().map(|b| (b.min, b.max)).unwrap();
+    let see = |p: DVec3| hidden.see(p, DVec2::new(900., 600.)).unwrap().0.round().to_array();
+    let points: Vec<Value> = (0..8).map(|i| DVec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })).map(|p| json!({"pixel":see(p),"at":p.to_array()})).collect();
+    let mut points = json!(points);
+    let named = crate::kernel::preview::place(&model, "body").unwrap();
+    points.as_array_mut().unwrap().push(json!({"pixel":see(named),"at":"body"}));
+    let ask = json!({"path":"assets/photo.png","id":"cupboard","points":points});
+    let out = lab.call("model.camera", ask.clone()).unwrap();
+    println!("{out}");
+    assert!(out["settled"] == true && out["off"].as_f64().unwrap() < 0.6 && out["points"][8]["name"] == "body", "{out}");
+    let eye: Vec<f64> = serde_json::from_value(out["camera"]["eye"].clone()).unwrap();
+    assert!(DVec3::from_slice(&eye).distance(hidden.eye) < 0.02, "{out}");
+    assert_eq!(out["previews"].as_array().unwrap().len(), 1);
+    // Pixels of a copy at half the size give the same.
+    let mut half = ask.clone();
+    half["size"] = json!([450, 300]);
+    half["points"].as_array_mut().unwrap().iter_mut().for_each(|p| p["pixel"] = json!([p["pixel"][0].as_f64().unwrap() / 2., p["pixel"][1].as_f64().unwrap() / 2.]));
+    let small = lab.call("model.camera", half).unwrap();
+    assert!((small["camera"]["fov"].as_f64().unwrap() - 30.).abs() < 0.5, "{small}");
+    let mut wrong = ask;
+    wrong["size"] = json!([600, 600]);
+    assert!(format!("{:?}", lab.call("model.camera", wrong).unwrap_err()).contains("bad_photo"));
+
+    let reference = json!({"path":"assets/photo.png","camera":out["camera"]});
+    let seen = lab.call("model.inspect", json!({"id":"cupboard","reference":reference})).unwrap();
+    let r = &seen["reference"];
+    println!("{r}");
+    assert!(r["overlap"].as_f64().unwrap() > 0.985 && r["outline"]["off"].as_f64().unwrap() < 1.5, "{r}");
+    // The same camera is a view, at the shape of the photograph.
+    let view = lab.call("model.inspect", json!({"id":"cupboard","views":[out["camera"]]})).unwrap();
+    let sheet = image::open(view["previews"][0].as_str().unwrap()).unwrap();
+    assert!((f64::from(sheet.width()) / f64::from(sheet.height()) - 1.5).abs() < 0.01);
+    // Turned around, it no longer fits, and the answer says where.
+    let mut off = reference.clone();
+    off["camera"]["target"][1] = json!(0.6);
+    let r = lab.call("model.inspect", json!({"id":"cupboard","reference":off})).unwrap()["reference"].clone();
+    assert!(r["overlap"].as_f64().unwrap() < 0.95 && !r["worst"].as_array().unwrap().is_empty(), "{r}");
+
+    // A busy picture is no error when the camera is known.
+    let noise = image::RgbaImage::from_fn(900, 600, |x, y| image::Rgba([(x / 7 * 97 % 256) as u8, (y / 5 * 57 % 256) as u8, ((x / 9 + y / 11) * 31 % 256) as u8, 255]));
+    noise.save(lab.root.join("game/assets/noise.png")).unwrap();
+    let mut busy = reference;
+    busy["path"] = json!("assets/noise.png");
+    let r = lab.call("model.inspect", json!({"id":"cupboard","reference":busy})).unwrap()["reference"].clone();
+    assert!(r.get("overlap").is_none() && r["hints"][0].as_str().unwrap().contains("half and half"), "{r}");
+}
+
+#[test]
+fn views_that_contradict_themselves_say_so() {
+    let lab = Lab::new();
+    lab.build(json!({"id":"cupboard","source":CUPBOARD,"views":[]})).unwrap();
+    let eye = json!({"eye":[0, 1, -3],"target":[0, 0.4, 0]});
+    let with = |k: &str, v: Value| {
+        let mut e = eye.clone();
+        e[k] = v;
+        e
+    };
+    let ask = |views: Value| lab.call("model.inspect", json!({"id":"cupboard","views":views}));
+    assert!(ask(json!([eye])).is_ok());
+    for (views, code) in [
+        (json!([with("view", json!("front"))]), "bad_view"),
+        (json!([with("focus", json!({"at":[0, 0, 0]}))]), "bad_view"),
+        (json!([with("fov", json!(180))]), "fov"),
+        (json!([with("target", json!([0, 1, -3]))]), "target"),
+        (json!([with("eye", json!([0, null, 1]))]), "eye"),
+        (json!([with("aspect", json!(2)), {"view":"front","aspect":1}]), "mixed_sizes"),
+        (json!([{"view":"front","size":0.2}]), "focus: {at, size}"),
+    ] {
+        let e = format!("{:?}", ask(views.clone()).map(|v| panic!("{views}: {v}")).unwrap_err());
+        assert!(e.contains(code), "{views}: {e}");
+    }
+}
+
 #[test]
 fn an_exported_game_does_not_carry_the_recipe() {
     let lab = Lab::new();
@@ -1020,7 +1120,7 @@ fn a_view_can_look_closely_at_a_named_place_or_a_point() {
     lab.build(json!({"id":"tank","source":source,"views":[],"quality":"draft"})).unwrap();
     let look = |focus: Value| lab.call("model.inspect", json!({"id":"tank","views":[{"view":"front","focus":focus}]}));
     let label = |focus: Value| look(focus).unwrap()["views"][0].as_str().unwrap().to_owned();
-    assert!(label(json!({"at":"tap","size":0.1})).ends_with(", tap"));
+    assert!(label(json!({"at":"tap","size":0.1})).ends_with(", tap, 0.1 m wide"));
     assert!(label(json!({"at":[0, 0.5, -0.5]})).contains("near"));
     assert_eq!(code(&look(json!({"at":"tub"})).unwrap_err()), "unknown_place");
     assert_eq!(code(&look(json!({"at":"tap","sise":0.1})).unwrap_err()), "unknown_focus_field");

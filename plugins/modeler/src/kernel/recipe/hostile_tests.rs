@@ -3,16 +3,21 @@
 //! soon.
 use super::*;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use psychoscript::thread_clock::ThreadClock;
+use std::{sync::LazyLock, time::Duration};
 
-/// The code of the fault, or `built`.
+/// The code of the fault, or `built`. One thread does all of it and its own
+/// time counts, so other work on the computer changes nothing.
 fn outcome(source: &str) -> (String, String) {
-    let clock = Instant::now();
-    let made = program(source, &Map::new()).and_then(|r| crate::kernel::eval::evaluate(&r.doc, &mut Default::default()));
+    static ALONE: LazyLock<rayon::ThreadPool> = LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+    let (made, used) = ALONE.install(|| {
+        let from = ThreadClock::current_now().unwrap();
+        let made = program(source, &Map::new()).and_then(|r| crate::kernel::eval::evaluate(&r.doc, &mut Default::default()));
+        (made, ThreadClock::current_now().unwrap() - from)
+    });
     let head: String = source.chars().take(80).collect();
-    // Each takes a few seconds at most. Beside hundreds of other tests on a busy
-    // computer it can wait for most of a minute.
-    assert!(clock.elapsed() < Duration::from_secs(240), "{head} took {:?}", clock.elapsed());
+    // The slowest takes about 10 seconds without optimisation.
+    assert!(used < Duration::from_secs(60), "{head} took {used:?}");
     match made {
         Ok(_) => ("built".into(), String::new()),
         Err(e) => {
@@ -55,7 +60,7 @@ fn whole_numbers_of_any_size_are_answered() {
         "box(1, 1, 1, { round: 0.1, segments: N })", "cylinder({ radius: 1, height: 1, segments: N })", "sphere({ radius: 1, segments: N })",
         "torus({ radius: 1, tube: 0.2, segments: N })", "extrude(ngon(N, 1), 1)", "extrude(star(N, 1, 0.5), 1)", "extrude(gear({ teeth: N, radius: 1, depth: 0.05 }), 1)",
         "extrude(circle({ radius: 1, segments: N }), 1)", "mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], [[0, N, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]])",
-        "rock(1, 1, 1, { seed: N, faces: 3, triangles: 200 })", "rock(1, 1, 1, { faces: N, triangles: 200 })", "rock(1, 1, 1, { faces: 3, triangles: N })",
+        "rock(1, 1, 1, { seed: N, faces: 3, triangles: 200 })", "rock(1, 1, 1, { faces: N, rough: 0, triangles: 200 })", "rock(1, 1, 1, { faces: 3, rough: 0, triangles: N })",
         "scatter([box(1, 1, 1)], [[0, 0, 0], [2, 0, 0]], { seed: N, turn: 30 })", "box(1, 1, 1).bevel(\"all\", 0.1, { segments: N })", "box(1, 1, 1).subdivide(N)",
         "box(1, 1, 1).subdivide(3).reduce(N)", "box(1, 1, 1).subdivide(3).displace(0.02, 0.3, { seed: N })", "box(1, 1, 1).subdivide(3).displace(0.02, 0.3, { detail: N })",
         "box(1, 1, 1).row(N, [2, 0, 0])", "box(1, 1, 1).move([4, 0, 0]).ring(N)", "box(1, 1, 1).grid([N, 1, 1], [2, 2, 2])", "box(1, 1, 1).grid([N, N, N], [2, 2, 2])",
@@ -81,7 +86,6 @@ fn a_long_wrong_parameter_is_answered() {
 /// A single call can go through millions of letters or items, and the
 /// interpreter counts it as one.
 fn stops(before: &str, call: &str, name: &str) {
-    use psychoscript::thread_clock::ThreadClock;
     let from = ThreadClock::current_now().unwrap();
     let fault = program(&format!("{before}\nfor (let i = 0; i < 1000000; i++) {{ {call} }}\npart(\"a\", box(1,1,1))"), &Map::new()).unwrap_err();
     let used = ThreadClock::current_now().unwrap() - from;

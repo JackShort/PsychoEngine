@@ -2,7 +2,7 @@
 //! to draw and from where, and puts the label and the ruler of the quick
 //! preview on what comes back, so both can be laid side by side.
 use super::{
-    Picture, Shot,
+    Lens, Picture, Shot,
     camera::{Camera, Frame},
     overlay, rows,
     scene::Stock,
@@ -43,6 +43,7 @@ pub struct Eye {
     pub(super) center: DVec3,
     label: String,
     depth: f64,
+    under: bool,
 }
 /// Everything the renderer needs for some shots.
 pub struct Plan {
@@ -82,7 +83,12 @@ pub fn plan(model: &Model, shots: &[Shot], tile: [u32; 2]) -> Result<Plan> {
         }
         let stand = known.unwrap_or(out.stands.len() - 1);
         if let Some((_, subject)) = subjects.iter().find(|(lead, _)| *lead == of[i]) {
-            out.eyes.push(Eye::new(subject, stand, shot, tile));
+            let mut eye = Eye::new(subject, stand, shot, tile);
+            // One that stands on the ground and looks up still sees the ground.
+            if matches!(shot.lens, Lens::Camera(_)) {
+                eye.under = eye.eye.y < out.stands[stand].bounds.min.y;
+            }
+            out.eyes.push(eye);
         }
     }
     Ok(out)
@@ -125,7 +131,7 @@ impl Stand {
 impl Eye {
     /// Below the subject, so that ground would hide it.
     pub fn under(&self) -> bool {
-        self.eye.y < self.target.y - 1e-3 * self.eye.distance(self.target)
+        self.under
     }
     pub(super) fn depth(&self) -> f64 {
         self.depth
@@ -138,13 +144,17 @@ impl Eye {
         let frame = Frame { min: DVec2::new(w * 0.05, row), max: DVec2::new(w * 0.95, h - row) };
         let lens = subject.lens(&shot.lens);
         let center = subject.scene.center;
-        let mut camera = if lens.perspective() {
+        let camera = if lens.perspective() {
             Camera::fit(&lens, &subject.points, h, frame)
         } else {
             Camera::through(&lens, &subject.points, h, frame, Some(LONG))
         };
+        let mut camera = subject.framed(&lens, tile, camera);
         let fov = 2. * libm::atan(h * 0.5 / camera.scale).to_degrees();
-        let depth = camera.depth(overlay::around(&subject.points).0.as_dvec3()).max(1e-3);
+        let depth = match &lens {
+            Lens::Camera(c) => c.eye.distance(c.target),
+            _ => camera.depth(overlay::around(&subject.points).0.as_dvec3()).max(1e-3),
+        };
         let label = subject.label(shot, &camera, tile, !lens.perspective());
         let dir = -camera.back;
         // The renderer's upright camera has -Z at the top when it looks
@@ -154,7 +164,9 @@ impl Eye {
         let roll = -libm::atan2(camera.up.dot(side), camera.up.dot(side.cross(dir)));
         // A ruler in the middle of a parallel view was exact.
         camera.perspective = true;
-        Self { stand, eye: center + camera.eye, target: center + camera.eye + dir * depth, fov, roll, camera, center, label, depth }
+        let (eye, target) = (center + camera.eye, center + camera.eye + dir * depth);
+        let under = eye.y < target.y - 1e-3 * depth;
+        Self { stand, eye, target, fov, roll, camera, center, label, depth, under }
     }
 }
 

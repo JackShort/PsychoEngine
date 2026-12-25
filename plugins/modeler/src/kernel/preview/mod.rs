@@ -26,12 +26,12 @@ mod values;
 #[cfg(test)]
 mod tests;
 
-pub use close::{At, Close};
+pub use close::{At, Close, place};
 pub use material::Look;
 pub use pair::{Figure, Heat, Skin, covered, pair, real_pair, worst_place};
 pub use real::{Eye, Plan, Stand, plan};
 pub use values::Colours;
-pub use extra::{By, closeup, compare, named, silhouette, strip, views};
+pub use extra::{By, Mark, closeup, compare, marked, named, resize, silhouette, strip, views};
 
 /// Whether a material mostly mirrors what is around it.
 pub fn metallic(m: &crate::kernel::doc::Material) -> bool {
@@ -54,6 +54,15 @@ pub enum Lens {
     Orbit { azimuth: f64, elevation: f64 },
     /// From one place toward another, as somebody who stands there sees it.
     Stand { from: [f64; 3], to: [f64; 3] },
+    /// A camera that is known in full, such as that of a photograph.
+    Camera(crate::kernel::photo::Camera),
+}
+/// The shape of a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    /// Width over height.
+    Aspect(f64),
+    Pixels([u32; 2]),
 }
 #[derive(Clone, Debug, Default)]
 pub struct Shot {
@@ -72,6 +81,8 @@ pub struct Shot {
     /// Remove everything on the side this plane's normal points to.
     pub section: Option<([f64; 3], [f64; 3])>,
     pub wireframe: bool,
+    /// The shape of the picture. None leaves it square.
+    pub format: Option<Format>,
     /// Short text drawn on the tile.
     pub label: String,
 }

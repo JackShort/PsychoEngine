@@ -174,6 +174,7 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         // pe-modeler
         "model.build",
         "model.inspect",
+        "model.camera",
         "model.parts",
         "model.export",
         // pe-fluid-studio

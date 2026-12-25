@@ -142,11 +142,12 @@ fn what_another_command_kept_gives_the_same_bytes() {
         assert!(made == bytes(&doc, &mut Cache::default(), &with(None)), "{source}");
         shelf.0.lock().unwrap().1
     };
-    assert_eq!(build(&source), [0, 2]);
-    assert_eq!(build(&source), [2, 0]);
-    assert_eq!(build(&source.replace("#2c5f8f", "#8f2c2c")), [2, 0], "a colour");
-    assert!(build(&source.replace("mm(14)", "mm(30)"))[1] > 0, "a mask");
-    assert_eq!(build(&source.replace("box(9, ", "box(8, ")), [0, 2], "a shape");
+    let [none, all] = build(&source);
+    assert!(none == 0 && all > 3, "{all}");
+    assert_eq!(build(&source), [all, 0]);
+    assert_eq!(build(&source.replace("#2c5f8f", "#8f2c2c")), [all, 0], "a colour");
+    assert_eq!(build(&source.replace("edges: { width: mm(14)", "edges: { width: mm(30)")), [all - 1, 1], "one mask leaves the others");
+    assert_eq!(build(&source.replace("box(9, ", "box(8, ")), [0, all], "a shape");
 }
 
 #[test]

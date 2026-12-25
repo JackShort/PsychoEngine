@@ -404,7 +404,7 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
         pictures::keep(db, s, &sheet.map_err(explain)?, json!({"model":id,"digest":record.digest}), &mut out)?;
     }
     if let Some(want) = a.get("reference") {
-        out["reference"] = reference::compare(db, s, &made.model, want, &mut out)?;
+        out["reference"] = reference::compare(db, s, &made.model, want, None, &mut out)?;
     }
     notices.extend(pictures::past(&made.model, a));
     if views {

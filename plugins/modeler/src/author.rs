@@ -14,7 +14,7 @@ use world::{Project, plugin::PluginId};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModelerPlugin;
 
-fn commands() -> [CommandDef; 8] {
+fn commands() -> [CommandDef; 9] {
     [
         CommandDef {
             name: "model.build",
@@ -40,6 +40,19 @@ fn commands() -> [CommandDef; 8] {
             handler: Arc::new(|ctx, args| {
                 let (db, s) = ctx.active_session()?;
                 super::inspect(db, s, args)
+            }),
+        },
+        CommandDef {
+            name: "model.camera",
+            domain: "model",
+            grant: "read",
+            effect: "read",
+            signature: "path? artifact? size?:array points?:array circles?:array lengths?:array fov?:number id? revision?",
+            result: "camera:object settled:boolean why? off:number points:array circles?:array lengths?:array mayBeOff:object rival?:object hints?:array thumbnails:array",
+            summary: "Find where a photograph was taken from: say which pixels show which places of the thing, and it returns the eye, the target, the lens and the tilt, how far each point is off, and whether that settles it. Give the camera to views to see the model from there, or to reference to lay the photograph over it.",
+            handler: Arc::new(|ctx, args| {
+                let (db, s) = ctx.active_session()?;
+                super::camera(db, s, args)
             }),
         },
         CommandDef {
@@ -132,7 +145,7 @@ impl AuthorPlugin for ModelerPlugin {
     }
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         commands().into_iter().try_for_each(|c| reg.register(c))?;
-        reg.with_pictures(&["model.build", "model.inspect", "model.parts", "model.compare", "model.bake"])
+        reg.with_pictures(&["model.build", "model.inspect", "model.camera", "model.parts", "model.compare", "model.bake"])
     }
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
         if name.starts_with("model.") {

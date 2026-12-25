@@ -17,6 +17,7 @@ use crate::kernel::{
     check::{Finding, Level},
     fault::{Fault, Result, nearest},
     model::Model,
+    photo,
 };
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
@@ -34,6 +35,8 @@ pub struct Subject {
     pub solid: Vec<bool>,
     /// What has to fit in the frame, relative to the scene's centre.
     pub points: Vec<DVec3>,
+    /// A close-up that says how many metres it shows, and around where.
+    wide: Option<(DVec3, f64)>,
     /// The way a close-up's surface faces.
     facing: Option<DVec3>,
 }
@@ -128,7 +131,10 @@ pub fn values(model: &Model, shots: &[Shot], size: [u32; 2], views: &[&str], col
             solid: subject.solid.clone(),
         };
         let (drawn, depth) = values::paint(&tile, views, colours);
-        let middle = camera.depth(overlay::around(&subject.points).0.as_dvec3());
+        let middle = match &shot.lens {
+            Lens::Camera(c) => c.eye.distance(c.target),
+            _ => camera.depth(overlay::around(&subject.points).0.as_dvec3()),
+        };
         let text = subject.label(shot, &camera, size, !camera.perspective);
         let label = |(rgba, view): (Vec<u8>, &&str)| {
             let mut out = Picture { width: size[0], height: size[1], rgba };
@@ -239,7 +245,8 @@ impl Subject {
                 fault.fix("Focus on a part that has a shape.")
             });
         }
-        Ok(Self { scene, solid, points, facing: place.and_then(|p| p.normal) })
+        let wide = place.as_ref().zip(shot.close.as_ref().and_then(|c| c.size)).map(|(p, size)| (p.at - scene.center, size));
+        Ok(Self { scene, solid, points, wide, facing: place.and_then(|p| p.normal) })
     }
 
     /// A hero view of a cut must face the cut, or it shows nothing new. One of a
@@ -248,6 +255,9 @@ impl Subject {
         if let Lens::Stand { from, to } = lens {
             let [from, to] = [from, to].map(|p| (DVec3::from(*p) - self.scene.center).to_array());
             return Lens::Stand { from, to };
+        }
+        if let Lens::Camera(c) = lens {
+            return Lens::Camera(photo::Camera { eye: c.eye - self.scene.center, target: c.target - self.scene.center, ..*c });
         }
         let normal = self.scene.plane.map(|p| p.1.as_dvec3()).or(self.facing);
         let (Lens::Hero, Some(normal)) = (lens, normal) else { return lens.clone() };
@@ -269,7 +279,18 @@ impl Subject {
         let [top, bottom] = overlay::margins(size);
         let side = w * 0.05;
         let frame = Frame { min: DVec2::new(side, top + h * 0.02), max: DVec2::new(w - side, h - bottom - h * 0.02) };
-        Camera::fit(&self.lens(&shot.lens), &self.points, h, frame)
+        let lens = self.lens(&shot.lens);
+        self.framed(&lens, size, Camera::fit(&lens, &self.points, h, frame))
+    }
+
+    /// What the request says about the frame goes before what fits.
+    pub fn framed(&self, lens: &Lens, size: [u32; 2], fit: Camera) -> Camera {
+        let [w, h] = size.map(f64::from);
+        match (lens, self.wide) {
+            (Lens::Camera(c), _) => Camera::known(c, DVec2::new(w, h)),
+            (Lens::Stand { .. }, _) | (_, None) => fit,
+            (_, Some((at, metres))) => fit.across(at, metres, w),
+        }
     }
 
     /// `sized` adds how wide and high the subject is, for a parallel view.
@@ -345,7 +366,10 @@ impl Stage {
         if style == Style::Silhouette {
             return Taken { picture: out, shown };
         }
-        let depth = camera.depth(self.middle.as_dvec3());
+        let depth = match &shot.lens {
+            Lens::Camera(c) => c.eye.distance(c.target),
+            _ => camera.depth(self.middle.as_dvec3()),
+        };
         let s = overlay::letters(size);
         overlay::scale_bar(&mut out, &camera, depth, false);
         let axes = overlay::axes(&mut out, &camera, &painted.depth);

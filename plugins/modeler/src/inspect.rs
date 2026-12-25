@@ -164,7 +164,13 @@ pub fn look(db: &Db, s: &Session, a: &Value, watch: game::Watch) -> Result<Value
             pictures::keep(db, s, &sheet, json!({"model":id,"digest":record.digest,"look":out["look"]}), &mut out)?;
         }
         if let Some(want) = a.get("reference") {
-            out["reference"] = reference::compare(db, s, &made.model, want, &mut out)?;
+            // The slow renderers draw it through the same camera.
+            let through = if real.is_some() { reference::through(db, &made.model, want)? } else { None };
+            let look = match (&real, through) {
+                (Some(look), Some(shot)) => Some(game::draw(db, s, &mut game::Subject { project: &p, id, record: &record, made: &mut made }, &[shot], look, watch, &mut out)?),
+                _ => None,
+            };
+            out["reference"] = reference::compare(db, s, &made.model, want, look, &mut out)?;
         }
     }
     if let Some(text) = pictures::past(&made.model, a) {

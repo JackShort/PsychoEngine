@@ -479,7 +479,7 @@ fn packed(settings: &Map<String, Value>, model: &Model, plan: &mut Plan) -> Resu
 
 impl Cache {
     #[allow(clippy::too_many_arguments)]
-    fn marks(&mut self, model: &Model, key: [u8; 32], ground: &Ground, plan: &Plan, recipes: &[Recipe], pick: Option<&Pick>, packed: bool, options: &Options) -> Option<Arc<Marks>> {
+    fn marks(&mut self, model: &Model, from: [u8; 32], ground: &Ground, plan: &Plan, recipes: &[Recipe], pick: Option<&Pick>, packed: bool, options: &Options) -> Option<Arc<Marks>> {
         if plan.measures.is_empty() {
             return None;
         }
@@ -488,20 +488,27 @@ impl Cache {
         let of = |r: &Recipe| r.layers.iter().flat_map(|l| l.on.iter().chain(&l.except)).fold(0, |a, t| a | 1 << t.measure);
         let wants: Vec<u32> = recipes.iter().map(|r| if every { all } else { of(r) }).collect();
         let mut h = Hasher::new_derive_key("modeler finish marks");
-        h.update(&key).update(format!("{plan:?} {wants:?}").as_bytes());
+        h.update(&from).update(format!("{plan:?} {wants:?}").as_bytes());
         let key = *h.finalize().as_bytes();
         let marks = match self.marks.iter().position(|m| m.0 == key) {
             Some(i) => self.marks.remove(i).1,
             None => {
+                // Each measure is kept by itself, so that large textures do not
+                // make one entry too large and a new mask leaves the others.
                 let store = self.store.as_deref();
-                let old = store.and_then(|s| s.get("marks", &key)).and_then(|b| Marks::recall(&b, ground.texels.face.len()));
-                Arc::new(old.unwrap_or_else(|| {
-                    let new = ground.marks(model, plan, &wants, options.quality);
-                    if let Some(s) = store {
-                        s.put("marks", &key, new.remember());
-                    }
-                    new
-                }))
+                let keys: Vec<[u8; 32]> = plan.measures.iter().enumerate().map(|(k, m)| {
+                    let mut h = Hasher::new_derive_key("modeler finish one mark");
+                    let who: Vec<bool> = wants.iter().map(|w| w & 1 << k != 0).collect();
+                    h.update(&from).update(format!("{m:?} {who:?}").as_bytes());
+                    *h.finalize().as_bytes()
+                }).collect();
+                let known: Vec<Option<Vec<u16>>> = keys.iter().map(|k| Marks::recall(&store?.get("marks", k)?, ground.texels.face.len())).collect();
+                let new: Vec<usize> = (0..keys.len()).filter(|&k| known[k].is_none()).collect();
+                let marks = if new.is_empty() { Marks::of(known.into_iter().flatten().collect()) } else { ground.marks(model, plan, &wants, options.quality, known) };
+                if let Some(s) = store {
+                    new.iter().for_each(|&k| s.put("marks", &keys[k], marks.remember(k)));
+                }
+                Arc::new(marks)
             }
         };
         self.marks.push((key, marks.clone()));
@@ -648,7 +655,7 @@ impl Shapes {
 
 fn remember(l: &Layout, sky: &[f32]) -> Vec<u8> {
     let mut p = Pack::default();
-    p.list(&[l.density, l.filled, l.area]).list(sky);
+    p.list(&[l.density, l.filled, l.area]).count(sky.len()).runs(bytemuck::cast_slice::<f32, u32>(sky));
     for i in 0..l.uvs.len() {
         p.list(&l.uvs[i]).count(l.twin[i]).count(l.charts[i].len());
         for c in &l.charts[i] {
@@ -662,7 +669,8 @@ fn recall(bytes: &[u8], parts: usize) -> Option<(Layout, Vec<f32>)> {
     let mut u = Unpack(bytes);
     let [density, filled, area] = u.list()?.try_into().ok()?;
     let mut l = Layout { density, filled, area, ..Layout::default() };
-    let sky = u.list()?;
+    let texels = u.count()?;
+    let sky = u.runs::<u32>(texels)?.into_iter().map(f32::from_bits).collect();
     for _ in 0..parts {
         l.uvs.push(u.list()?);
         l.twin.push(u.count()?);
@@ -718,10 +726,10 @@ impl Ground {
         Ok(Self { layout, forms, texels, sky, wide })
     }
 
-    fn marks(&self, model: &Model, plan: &Plan, wants: &[u32], quality: Quality) -> Marks {
+    fn marks(&self, model: &Model, plan: &Plan, wants: &[u32], quality: Quality, known: Vec<Option<Vec<u16>>>) -> Marks {
         let world: Vec<Vec3> = model.world(&BTreeMap::new()).iter().map(|m| m.translation.as_vec3()).collect();
         let shade = Sky::new(model, &world, &|m| clear(model, m));
-        Marks::new(model, plan, &self.texels, &self.forms, &shade, &world, quality, wants)
+        Marks::new(model, plan, &self.texels, &self.forms, &shade, &world, quality, wants, known)
     }
     fn material(&self, model: &Model, i: usize) -> Option<usize> {
         let f = self.texels.faces.get(self.texels.face[i] as usize)?;
