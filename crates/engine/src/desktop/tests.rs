@@ -262,6 +262,17 @@ fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {
         assert_ne!(info.windows(text.len()).any(|w| w == text), new);
     }
     assert_eq!(find(&again, 14, 1).unwrap(), group);
+    assert_eq!((&again[row..row + 8], &again[row + 40..row + 48]), (&b".oldrsrc"[..], &b".rsrc\0\0\0"[..]));
+    // Every program asks for the same heap. A manifest that the player brings stays as it is.
+    let manifest = find(&out, 24, 1).unwrap();
+    let heap = b">SegmentHeap<";
+    assert!(manifest.starts_with(b"<?xml") && manifest.windows(heap.len()).any(|w| w == heap));
+    assert_eq!(find(&again, 24, 1).unwrap(), manifest);
+    let mut other = out.clone();
+    let at = out.windows(heap.len()).position(|w| w == heap).unwrap();
+    other[at + 1..at + 8].copy_from_slice(b"Another");
+    let kept = find(&branded(&other, &Brand { name: "a", executable: "a.exe", version: "1", company: None, copyright: None, icon: &image }).unwrap(), 24, 1).unwrap();
+    assert!(kept.len() == manifest.len() && kept.windows(13).any(|w| w == b">AnotherHeap<"));
     assert_ne!(find(&again, 16, 1).unwrap(), info);
 }
 #[test]

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 const ICON: Id = Id::Number(3);
 const ICON_GROUP: Id = Id::Number(14);
 const VERSION_INFO: Id = Id::Number(16);
+const MANIFEST: Id = Id::Number(24);
 const ENGLISH: u32 = 0x409;
 const RESOURCES: usize = 2;
 const CERTIFICATES: usize = 4;
@@ -63,6 +64,9 @@ pub fn branded(player: &[u8], brand: &Brand) -> Result<Vec<u8>> {
     tree.insert(ICON, images.into_iter().enumerate().map(|(i, data)| (Id::Number(i as u32 + 1), leaf(data))).collect());
     tree.insert(ICON_GROUP, BTreeMap::from([(Id::Number(1), leaf(group))]));
     tree.insert(VERSION_INFO, BTreeMap::from([(Id::Number(1), leaf(version(brand)))]));
+    // Microsoft's linker already put it in. A player that a Mac built has none.
+    let manifest = || BTreeMap::from([(Id::Number(1), leaf(include_bytes!("../../../desktop/player.manifest").to_vec()))]);
+    tree.entry(MANIFEST).or_insert_with(manifest);
     header.append(player, &tree)
 }
 /// Whether a program carries a signature. Not whether Windows trusts it.
@@ -200,6 +204,10 @@ impl Header {
         put(self.optional + 64, 0);
         put(self.optional + 112 + 8 * RESOURCES, address);
         put(self.optional + 116 + 8 * RESOURCES, body.len() as u32);
+        // The section that this one takes the place of keeps its contents under another name.
+        for at in (self.table..row).step_by(40).filter(|at| &data[*at..at + 8] == b".rsrc\0\0\0") {
+            out[at..at + 8].copy_from_slice(b".oldrsrc");
+        }
         out[row..row + 5].copy_from_slice(b".rsrc");
         let count = self.optional - 18;
         out[count..count + 2].copy_from_slice(&(self.sections as u16 + 1).to_le_bytes());

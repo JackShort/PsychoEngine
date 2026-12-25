@@ -336,6 +336,10 @@ fn auto_detects_enabled_project_plugins_and_excludes_disabled() {
     let args = ["build", "--custom", project_dir.to_str().unwrap(), "--target", "desktop", "--output"];
     let res = run_pe_ok(&tmp.0, &[&args[..], &[out_dir.to_str().unwrap(), "--force"]].concat());
     assert_eq!(res["firstPartyPlugins"], json!(["atmosphere", "ocean", "ui", "vfx"]));
+    // The program links as the player does.
+    for file in ["build.rs", "player.manifest"] {
+        assert_eq!(fs::read(out_dir.join(file)).unwrap(), fs::read(engine_root().join("crates/desktop").join(file)).unwrap());
+    }
 }
 
 #[test]

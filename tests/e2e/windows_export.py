@@ -109,10 +109,15 @@ def check_program(path, name):
     stack, = struct.unpack_from("<Q", raw, program.optional + 72)
     assert stack >= 8 << 20, stack
     # Nothing the player runs has changed.
-    for section in player.sections:
-        assert program.body(section) == player.body(section), section
-    assert set(program.sections) - set(player.sections) == {".rsrc"}
+    # The export copies the player's resources to a section of its own and renames the old one.
+    named = {name: ".oldrsrc" if name == ".rsrc" else name for name in player.sections}
+    for old, new in named.items():
+        assert program.body(new) == player.body(old), old
+    assert set(program.sections) - set(named.values()) == {".rsrc"}
     resources = program.resources()
+    # The heap that many threads share faster. Without its manifest Windows takes the older one.
+    manifests = [v for k, v in resources.items() if k[0] == 24]
+    assert len(manifests) == 1 and b">SegmentHeap<" in manifests[0], manifests
     icons = {k[1]: v for k, v in resources.items() if k[0] == 3}
     group = resources[(14, 1, 0x409)]
     sides = []

@@ -77,5 +77,14 @@ fn main() {
         let msvc = std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc");
         let flag = if msvc { "/STACK:8388608" } else { "-Wl,--stack,8388608" };
         println!("cargo:rustc-link-arg-bins={flag}");
+        if msvc {
+            // The same heap as the player.
+            let desktop = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("desktop");
+            let manifest = desktop.join("player.manifest");
+            println!("cargo:rerun-if-changed={}", manifest.display());
+            for arg in ["/MANIFEST:EMBED", "/MANIFESTUAC:NO", &format!("/MANIFESTINPUT:{}", manifest.display())] {
+                println!("cargo:rustc-link-arg-bins={arg}");
+            }
+        }
     }
 }
