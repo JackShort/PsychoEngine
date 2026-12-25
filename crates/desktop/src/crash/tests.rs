@@ -52,6 +52,13 @@ fn child() {
             println!("{}", ended("the device was lost"));
             return;
         }
+        #[cfg(windows)]
+        "abort" | "invalid" | "twice" | "past" | "taken" => {
+            // As above.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            fault::give_up(&how);
+            return;
+        }
         // As a library does that finds an error.
         #[cfg(unix)]
         // SAFETY: the end of the program is what was asked for.
@@ -209,6 +216,30 @@ fn a_fault_with_the_heap_locked_still_leaves_the_text() {
     complete(&text);
     assert!(text.contains("access violation") && text.matches("+0x").count() > 5, "{text}");
     assert_eq!(exit.map(|c| c as u32), Some(0xc000_0005));
+}
+/// Windows ends the program past the filter for faults in all of these.
+#[cfg(windows)]
+#[test]
+fn a_program_that_gives_up_leaves_a_report() {
+    for (how, code, what, dumped) in [
+        ("abort", 0xc000_0409u32, "the program or a library gave up (code 0xc0000409) in ", true),
+        ("invalid", 0xc000_0409, "a library called the C runtime with an invalid argument (code 0xc0000409) in ", true),
+        ("twice", 0xc000_0374, "a damaged heap: ", false),
+        ("past", 0xc000_0374, "a damaged heap: ", false),
+        ("taken", 0xc000_0005, "access violation writing address 0x8 ", true),
+    ] {
+        let begun = std::time::Instant::now();
+        let (text, dump, exit, said) = fail(how);
+        complete(&text);
+        assert!(text.contains(&format!("What happened: {what}")) && text.matches("+0x").count() > 5, "{text}");
+        assert!(dump.is_some() == dumped && text.contains(if dumped { ".dmp, beside" } else { "none, because the heap is damaged" }), "{text}");
+        assert_eq!(exit.map(|c| c as u32), Some(code), "{said}");
+        assert!(said.contains(&format!("The game stopped because of an error: {}", &what[..14])) && said.contains(SAVED), "{how}: {said}");
+        assert!(begun.elapsed() < PATIENCE, "{how} took {:?}", begun.elapsed());
+        // Where the library called from, not the C runtime.
+        let first = text.lines().find(|l| l.starts_with("What happened")).unwrap();
+        assert!(!first.contains("ucrtbase"), "{first}");
+    }
 }
 /// Whoever pauses the threads that hold a lock must not wait for it.
 #[cfg(windows)]

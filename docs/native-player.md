@@ -363,7 +363,8 @@ Stack of the main thread, innermost call first
 | A panic in the engine or a plugin | Report | Report | Report |
 | An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack | Report without a stack |
 | A native fault: an access violation, a stack overflow, an exception in a driver | Report | Report and a memory dump, `.dmp` | Only what the system itself keeps |
-| A call to `abort`, mostly in a library that found an error | Report | Nothing | Only what the system itself keeps |
+| A call to `abort`, mostly in a library that found an error | Report | Report and a memory dump, if the library shares Windows' C runtime. Otherwise nothing | Only what the system itself keeps |
+| A damaged heap, once the system notices it | Report, as an `abort` | Report without a dump | Only what the system itself keeps |
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
@@ -394,7 +395,7 @@ Vulkan and Metal say only that the device is lost.
 
 **On macOS** the system goes on as usual after the report. It keeps its own crash log of all threads, which the Console app lists under Crash Reports, and shows its own message, which offers to send that log to Apple. A signal that another program sends with `kill` is reported like a fault.
 
-**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some faults end a program before it can react, and leave no report: a heap that Windows itself finds damaged, a call to `abort` in a library, and an allocation the system refuses. A fault while the heap is locked leaves the text but no dump.
+**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some ends come without a chance to react, and leave no report: a fast fail, which is also how a library with a C runtime of its own gives up, an allocation the system refuses, a destroyed stack pointer, and a program that is ended from outside or by a library. For these, Windows' own error reporting may start. Whether it sends anything is set in Windows. The report of a damaged heap names the place that noticed, which is often not the one that did the damage. A fault while the heap is locked leaves the text but no dump.
 
 ## Command line
 

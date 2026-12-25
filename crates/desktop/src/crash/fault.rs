@@ -7,6 +7,11 @@
 //! the heap may be locked or damaged. Then come the memory dump and the
 //! message box, which Windows' own functions make and which can hang on such a
 //! heap. The player ends after a while if they do.
+//!
+//! Windows ends a program past its filter for faults when the heap is damaged
+//! or a library gives up. `watch` has a handler for each of these. What still
+//! leaves no report is an end without any exception, and a fast fail, which no
+//! handler sees.
 use super::{FACTS, Name, PATIENCE, TAKEN, head, peek, tidy, told};
 use std::{
     fmt,
@@ -27,7 +32,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE},
     System::{
         Diagnostics::Debug::{
-            CONTEXT, EXCEPTION_POINTERS, FunctionTableStream, IncludeThreadCallback, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT, MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpFilterMemory, MiniDumpFilterModulePaths, MiniDumpWithUnloadedModules, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind,
+            AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, FunctionTableStream, IncludeThreadCallback, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT, MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpFilterMemory, MiniDumpFilterModulePaths, MiniDumpWithUnloadedModules, RtlCaptureContext, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind,
             SetUnhandledExceptionFilter,
         },
         Diagnostics::ProcessSnapshotting::{PSS_CAPTURE_THREAD_CONTEXT, PSS_CAPTURE_THREADS, PSS_CAPTURE_VA_CLONE, PssCaptureSnapshot, PssFreeSnapshot},
@@ -48,6 +53,13 @@ use windows_sys::core::BOOL;
 const REGISTERS: u32 = CONTEXT_ALL_AMD64;
 #[cfg(target_arch = "aarch64")]
 const REGISTERS: u32 = CONTEXT_ALL_ARM64;
+/// Windows gives this when it finds the heap damaged.
+const DAMAGED: u32 = 0xc000_0374;
+/// A program that gives up, and Windows' numbers for the two reasons that come
+/// here. Without the handlers it would end with the same.
+const GAVE_UP: u32 = 0xc000_0409;
+const ABORTED: usize = 7;
+const INVALID: usize = 5;
 /// The most frames of a stack.
 const FRAMES: usize = 100;
 
@@ -63,6 +75,7 @@ static STACK: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static PART: AtomicU32 = AtomicU32::new(0);
 const SHOWING: u32 = 3;
 /// Whether the text of the report is whole.
+static READY: AtomicBool = AtomicBool::new(false);
 static KEPT: AtomicBool = AtomicBool::new(false);
 /// Set by the thread that tells the player.
 static TOLD: AtomicBool = AtomicBool::new(false);
@@ -92,9 +105,76 @@ pub fn watch() {
         }
     });
     if watcher.is_ok() {
-        // SAFETY: the filter lives as long as the program.
-        unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+        // SAFETY: the handler lives as long as the program.
+        unsafe { AddVectoredExceptionHandler(1, Some(damaged)) };
+        READY.store(true, SeqCst);
+        again();
     }
+}
+/// Take the places back that a library may have taken for itself, such as a
+/// graphics driver or a program that draws over games.
+pub fn again() {
+    if READY.load(SeqCst) {
+        // SAFETY: the functions live as long as the program.
+        unsafe {
+            SetUnhandledExceptionFilter(Some(filter));
+            signal(SIGABRT, Some(aborted));
+            _set_invalid_parameter_handler(Some(invalid));
+        }
+    }
+}
+const SIGABRT: i32 = 22;
+type Invalid = unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+// Of the C runtime that this program shares with most libraries. One that
+// brings its own ends by a fast fail.
+unsafe extern "C" {
+    fn signal(which: i32, handler: Option<unsafe extern "C" fn(i32)>) -> isize;
+    fn _set_invalid_parameter_handler(handler: Option<Invalid>) -> Option<Invalid>;
+}
+/// Sees every exception first, also those that a library catches itself. So it
+/// does nothing but compare.
+unsafe extern "system" fn damaged(fault: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: Windows passes a valid record.
+    unsafe {
+        if (*(*fault).ExceptionRecord).ExceptionCode as u32 != DAMAGED {
+            return 0;
+        }
+        filter(fault)
+    }
+}
+unsafe extern "C" fn aborted(_: i32) {
+    // The runtime forgets a handler that it has called. Another thread that
+    // gives up must not end the program during the report.
+    // SAFETY: as in `again`.
+    unsafe { signal(SIGABRT, Some(aborted)) };
+    gave_up(ABORTED)
+}
+unsafe extern "C" fn invalid(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {
+    gave_up(INVALID)
+}
+/// Report a library that found an error, as if it were a fault at the place
+/// that called the C runtime.
+fn gave_up(why: usize) {
+    // SAFETY: plain data, and Windows fills in the registers of this thread.
+    // `filter` does not return.
+    unsafe {
+        let mut registers: Registers = zeroed();
+        RtlCaptureContext(&mut registers.0);
+        let mut calls = [null_mut(); 16];
+        let count = RtlCaptureStackBackTrace(2, calls.len() as u32, calls.as_mut_ptr(), null_mut());
+        let runtime = GetModuleHandleW(windows_sys::core::w!("ucrtbase.dll"));
+        let caller = calls[..count.into()].iter().find(|at| module(**at as usize) != runtime).copied().unwrap_or(null_mut());
+        let mut record = EXCEPTION_RECORD { ExceptionCode: GAVE_UP as i32, ExceptionAddress: caller, NumberParameters: 1, ..zeroed() };
+        record.ExceptionInformation[0] = why;
+        filter(&EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut registers.0 });
+    }
+}
+/// The module that an address belongs to. Takes no reference.
+fn module(at: usize) -> *mut core::ffi::c_void {
+    let mut module = null_mut();
+    // SAFETY: the flags make this look an address up.
+    unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, at as *const u16, &mut module) };
+    module
 }
 /// End the process without Windows' own error reporting, which may send a report.
 pub fn end(code: u32) -> ! {
@@ -132,6 +212,9 @@ unsafe extern "system" fn filter(fault: *const EXCEPTION_POINTERS) -> i32 {
         loop {
             let part = PART.load(SeqCst);
             if WaitForSingleObject(DONE.load(SeqCst), PATIENCE.as_millis() as u32) != WAIT_TIMEOUT {
+                if code == DAMAGED {
+                    tell(&*fault, KEPT.load(SeqCst).then(folder).as_deref());
+                }
                 end(code);
             }
             if part == PART.load(SeqCst) && part != SHOWING {
@@ -222,6 +305,15 @@ unsafe fn report(fault: &EXCEPTION_POINTERS, dump: Option<Writer>) {
         })()
         .is_ok();
         KEPT.store(kept, SeqCst);
+    }
+    if (unsafe { *fault.ExceptionRecord }).ExceptionCode as u32 == DAMAGED {
+        // All that follows needs the heap. The thread that failed may hold its
+        // lock, so it tells the player itself, if the heap still allows that.
+        if let Some(file) = &text {
+            let mut out = file;
+            let _ = write!(out, "\nMemory dump: none, because the heap is damaged.\n");
+        }
+        return;
     }
     PART.store(1, SeqCst);
     let made = dump.and_then(|dump| {
@@ -356,6 +448,9 @@ impl fmt::Display for What<'_> {
             0xc000_001d => f.write_str("illegal instruction")?,
             0xc000_0094 => f.write_str("division by zero")?,
             0xc000_0017 => f.write_str("out of memory")?,
+            DAMAGED => return write!(f, "a damaged heap: something wrote past its memory or freed it twice, maybe long before (code {code:#010x})"),
+            GAVE_UP if how == ABORTED => f.write_str("the program or a library gave up")?,
+            GAVE_UP if how == INVALID => f.write_str("a library called the C runtime with an invalid argument")?,
             0xe06d_7363 => f.write_str("an exception in a C++ library that nothing caught")?,
             _ => f.write_str("an exception that nothing caught")?,
         }
@@ -366,14 +461,12 @@ impl fmt::Display for What<'_> {
 struct Place(usize);
 impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (mut module, mut path) = (null_mut(), [0u16; 1024]);
-        // SAFETY: the flags make this look an address up and take no reference.
-        let length = unsafe {
-            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, self.0 as *const u16, &mut module) == 0 {
-                return write!(f, "no module, {:#x}", self.0);
-            }
-            GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize
-        };
+        let (module, mut path) = (module(self.0), [0u16; 1024]);
+        if module.is_null() {
+            return write!(f, "no module, {:#x}", self.0);
+        }
+        // SAFETY: the length is that of the buffer.
+        let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize };
         let path = &path[..length.min(path.len())];
         show_wide(f, path.rsplit(|c| *c == u16::from(b'\\')).next().unwrap_or(path))?;
         write!(f, "+{:#x}", self.0 - module as usize)
@@ -481,6 +574,41 @@ pub fn version() -> Option<[u32; 3]> {
 pub fn release_mouse() {
     // SAFETY: a plain call.
     unsafe { ClipCursor(null()) };
+}
+/// The ends that the handlers above catch, for the tests.
+#[cfg(test)]
+pub fn give_up(how: &str) {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree};
+    unsafe extern "C" {
+        fn abort() -> !;
+        fn _invalid_parameter_noinfo_noreturn() -> !;
+    }
+    // SAFETY: none, the end of the program is what was asked for.
+    unsafe {
+        match how {
+            "abort" => abort(),
+            "invalid" => _invalid_parameter_noinfo_noreturn(),
+            "twice" => {
+                let p = HeapAlloc(GetProcessHeap(), 0, 4000);
+                HeapFree(GetProcessHeap(), 0, p);
+                HeapFree(GetProcessHeap(), 0, p);
+            }
+            "past" => {
+                let all = [(); 64].map(|()| HeapAlloc(GetProcessHeap(), 0, 4000).cast::<u8>());
+                all.iter().for_each(|p| p.add(4000).write_bytes(0x41, 64));
+                all.iter().for_each(|p| _ = HeapFree(GetProcessHeap(), 0, p.cast()));
+                (0..1000).for_each(|_| _ = HeapAlloc(GetProcessHeap(), 0, 4000));
+            }
+            // As a library does that has a report of its own.
+            "taken" => {
+                SetUnhandledExceptionFilter(None);
+                signal(SIGABRT, None);
+                again();
+                (std::hint::black_box(8usize) as *mut u64).write_volatile(1);
+            }
+            _ => {}
+        }
+    }
 }
 #[cfg(test)]
 pub fn lock_heap() {

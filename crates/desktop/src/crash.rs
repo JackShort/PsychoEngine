@@ -166,12 +166,23 @@ fn line(text: &str) {
     }
     recent.push_back((render::timestamp(), text));
 }
+/// A graphics card is chosen, and with it the driver's libraries are there.
+fn card(text: &str) {
+    lock(&FACTS).card = text.into();
+    again();
+}
+/// A graphics device has opened. A driver, or a program that draws over games,
+/// may have put handlers of its own in the place of these.
+pub fn again() {
+    #[cfg(windows)]
+    fault::again();
+}
 /// Be ready for a crash from now on. Until the game is known, its program's name stands for it.
 pub fn open() {
     let exe = std::env::current_exe().unwrap_or_default();
     let stem = exe.file_stem().map_or("game".into(), |s| s.to_string_lossy().into_owned());
     set(&crate::storage::data_dir(&stem, None), None, &stem, "unknown, the crash came before it was read".into());
-    render::journal::keep(render::journal::Keep { line, card: |text| lock(&FACTS).card = text.into() });
+    render::journal::keep(render::journal::Keep { line, card });
     #[cfg(any(windows, target_os = "macos"))]
     fault::watch();
     let report = std::panic::take_hook();
