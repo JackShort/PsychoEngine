@@ -56,6 +56,11 @@ impl Casters {
     fn wants(c: &Cuts) -> usize {
         (2 * c.output + c.sizing.floors).min(c.sizing.whole).min(c.limits.1 as usize / 4).max(c.output)
     }
+    /// What the output gets: a little more, since cells of a large world come and go, but never
+    /// more than the `most` that a buffer of this device holds.
+    fn length(wants: usize, most: usize) -> usize {
+        wants.next_multiple_of(1 << 16).min(most)
+    }
     fn new(d: &Device, c: &Cuts) -> Self {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
         let like = |label, b: &Buffer, usage| empty(d, label, usage, b.size() as usize);
@@ -64,8 +69,7 @@ impl Casters {
             grants: like("caster output grants", &c.grants, kept),
             placements: like("caster transforms", &c.placements, B::STORAGE | B::COPY_DST),
             feedback: like("caster demand", &c.feedback, kept),
-            // A little more, since cells of a large world come and go.
-            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC, Self::wants(c).next_multiple_of(1 << 16) * 4),
+            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC, Self::length(Self::wants(c), c.limits.1 as usize / 4) * 4),
             valve: Valve::default(),
             made: 0,
             upload: vec![],
@@ -280,6 +284,15 @@ pub(super) fn ask(camera: &mut [u32], casters: &[u32], pages: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_output_stays_inside_the_limit_of_the_device() {
+        assert_eq!(Casters::length(70_000, 1 << 20), 2 << 16);
+        assert_eq!(Casters::length(1 << 16, 1 << 20), 1 << 16);
+        // A browser grants what the scene asks for, which is no round number.
+        let most = 540_063_232 / 4;
+        assert_eq!(Casters::length(most, most), most);
+        assert_eq!(Casters::length(most - 1, most), most);
+    }
     #[test]
     fn cascades_follow_the_camera_once_it_rests_and_seldom_before() {
         let mut p = Pace::default();
