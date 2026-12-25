@@ -171,6 +171,9 @@ fn depth_normal(uv:vec2f,p:vec3f)->vec3f{
 fn occlusion_arc(h:f32,g:f32)->f32{
    return .25*(-cos(2.*h-g)+cos(g)+2.*h*sin(g));
 }
+// Period of the occlusion pattern in texels: the tent of contact_filter is two
+// boxes of this width, one after the other.
+const OCCLUSION_TILE:u32=3u;
 // Horizon-based ambient occlusion in world units (Jimenez et al. 2016).
 // Every slice is a plane through the view vector. Both horizons start at
 // the tangent plane and only rise for depth samples inside the radius.
@@ -187,11 +190,25 @@ fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
    if reach<2.{return 1.;}
    let slices=u32(f.occlusion.z);let steps=u32(f.occlusion.w);
    let px=1./f.screen.xy;
-   // Interleaved gradient noise. The jitter offset, zero with a locked
-   // camera, moves the pattern so temporal resolve integrates more slices.
-   let frame=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
-   let phase=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+frame);
-   let stagger=.35+.65*fract(52.9829189*fract(dot(px_pos+vec2f(47.,17.),vec2f(.00583715,.06711056)))+frame*1.7);
+   // Nine pairs of a turn and a stride over 3x3 texels. contact_filter weighs
+   // a pattern of that period evenly everywhere. Noise without a period left
+   // soft blotches wherever thin layers such as hair lie over one another.
+   // Each row and each column holds a turn and a stride of every third (two
+   // Latin squares), so a narrow strand sees them all. The pattern stands
+   // still: turned from frame to frame, it made whole strands flicker.
+   let tile=vec2u(px_pos)%OCCLUSION_TILE;
+   let third=vec2u(tile.x+tile.y,tile.x+2u*tile.y)%OCCLUSION_TILE;
+   let nine=f32(OCCLUSION_TILE*OCCLUSION_TILE);
+   var phase=(f32(OCCLUSION_TILE*third.x+third.y)+.5)/nine;
+   var stride=(f32(OCCLUSION_TILE*third.y+third.x)+.5)/nine;
+   // Film traces every pixel and has no such filter: interleaved gradient
+   // noise, which turns with each sample of a frame.
+   if f.aux.x<0.{
+      let frame=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+      phase=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+frame);
+      stride=fract(52.9829189*fract(dot(px_pos+vec2f(47.,17.),vec2f(.00583715,.06711056)))+frame*1.7);
+   }
+   let stagger=.35+.65*stride;
    let limit=1./(radius*radius);
    var seen=0.;var open=0.;
    for(var i=0u;i<slices;i++){
@@ -313,7 +330,8 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    }
    textureStore(contact_out,vec2i(gid.xy),pack_contact(terms.x,terms.y,d));
 }
-// Slope-aware 5x5 tent over the traced texels. Each neighbour is compared
+// Slope-aware 5x5 tent over the traced texels. Its weights 1 2 3 2 1 cancel a
+// pattern that repeats every OCCLUSION_TILE texels. Each neighbour is compared
 // with the centre's own depth plane, so a wall seen at a grazing angle is
 // filtered as one surface while a silhouette still stops the kernel.
 @compute @workgroup_size(8,8)
