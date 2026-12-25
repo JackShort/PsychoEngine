@@ -102,6 +102,11 @@ fn only_a_matching_verified_player_is_packed() {
     if Target::host().os == Os::Macos {
         assert!(refused(None).contains("./scripts/native.sh --target windows-x64)"), "{}", refused(None));
     }
+    // One command that cmd, both PowerShells and Git Bash take as it is.
+    if Target::host().os == Os::Windows {
+        let script = root.join("scripts/native_player.py").display().to_string().replace('\\', "/");
+        assert_eq!(Target::host().build(root), format!("Build it with: python -X utf8 -B \"{script}\""));
+    }
     let linux = Target { os: Os::Linux, arm: !Target::host().arm };
     assert!(linux.build(root).contains(&format!("on a {linux} machine")));
 
@@ -178,7 +183,7 @@ fn a_changed_source_is_reported() {
     fs::create_dir_all(&native).unwrap();
     receipt(&native, &value);
     for player in [native.join("player"), native.join("authoring/player")] {
-        assert!(outdated_in(&dir.0, &player).unwrap().contains("native.sh"));
+        assert!(outdated_in(&dir.0, &player).unwrap().contains(" in a PsychoEngine "));
     }
     assert_eq!(outdated_in(&dir.0, &dir.0.join("target/release/player")), None);
     value["sourceSha256"] = json!(source_digest(&dir.0).unwrap().unwrap());
@@ -394,10 +399,10 @@ fn only_an_authoring_player_has_its_tools_and_no_game_ships_with_it() {
     assert!(find_in(&root.0, None, Some(WIN)).is_ok());
     let player = at.join(WIN.player());
     let refused = tracer_in(&root.0, Ok(player.clone())).unwrap_err().to_string();
-    assert!(refused.contains("has no path tracer") && refused.contains("native.sh"), "{refused}");
+    assert!(refused.contains("has no path tracer") && refused.contains("scripts/native"), "{refused}");
 
     let refused = tool_in(&root.0, Ok(player.clone()), "kiln").unwrap_err().to_string();
-    assert!(refused.contains("kiln runs in the authoring player") && refused.contains("native.sh"), "{refused}");
+    assert!(refused.contains("kiln runs in the authoring player") && refused.contains("scripts/native"), "{refused}");
 
     let plain = bytes.clone();
     bytes.extend_from_slice(b"// pe-authoring-only: kiln\nfn main() {}");

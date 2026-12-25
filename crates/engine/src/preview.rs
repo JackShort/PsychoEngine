@@ -328,6 +328,10 @@ fn hear(from: &mut impl BufRead, line: &mut Vec<u8>, patience: &Patience) -> io:
 }
 /// Begins what a worker says that it could not do.
 const FAILED: &str = "Preview failed: ";
+/// It ended before it answered, at the start or later.
+const GONE: &str = "Preview worker stopped (";
+const UNBORN: &str = "Native preview worker failed to start";
+const LATE: &str = "Preview worker startup timeout";
 /// Read progress lines up to the result. Returning early drops the socket,
 /// which tells the worker to stop. `lost` is set when the worker is gone.
 fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch) -> Result<Value> {
@@ -360,7 +364,7 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
             _ => {
                 *lost = true;
                 bail!(
-                    "Preview worker stopped ({}). Retry the same request.",
+                    "{GONE}{}). Retry the same request.",
                     place(&progress)
                 )
             }
@@ -392,7 +396,7 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
 fn older_player(e: anyhow::Error, backend: Backend) -> anyhow::Error {
     let said = e.to_string();
     if backend == Backend::Native && ["Unsupported game manifest", "invalid art header"].iter().any(|s| said.contains(s)) {
-        return e.context("this native player is older than the engine and cannot read its pages of geometry. Build one as new as the engine with ./scripts/native.sh, and check PSYCHOENGINE_PLAYER_BIN if it is set");
+        return e.context(format!("this native player is older than the engine and cannot read its pages of geometry. {}. Check PSYCHOENGINE_PLAYER_BIN too, if it is set", crate::desktop::rebuild()));
     }
     e
 }
@@ -407,6 +411,7 @@ fn send(
     use crate::browser::ipc;
     ensure_worker_tables(&db.sql)?;
     let backend_name = resolved.backend.as_str();
+    let explain = |e| explained(e, resolved.backend, || resolved.player_bin.as_deref().and_then(crate::desktop::outdated));
     // A cold browser download must not hold the studio write transaction.
     let mut command = match resolved.backend {
         Backend::Native => {
@@ -481,7 +486,8 @@ fn send(
             if child.try_wait()?.is_some() {
                 match resolved.backend {
                     Backend::Native => {
-                        bail!("Native preview worker failed to start. Check psychoengine-player --preview-worker")
+                        let player = resolved.player_bin.as_deref().unwrap_or(Path::new("psychoengine-player"));
+                        return Err(explain(anyhow::anyhow!("{UNBORN}. Check {} --preview-worker", player.display())));
                     }
                     Backend::Browser => {
                         bail!("Preview worker failed to start. Check Node and tools/preview.mjs")
@@ -491,7 +497,7 @@ fn send(
             if start.elapsed() > Duration::from_secs(6) {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("Preview worker startup timeout")
+                return Err(explain(anyhow::anyhow!(LATE)));
             }
             thread::sleep(Duration::from_millis(25));
         };
@@ -522,10 +528,19 @@ fn send(
             params![s.id, backend_name, key],
         )?;
     }
-    result.map_err(|e| match resolved.player_bin.as_deref().filter(|_| e.to_string().starts_with(FAILED)).and_then(crate::desktop::outdated) {
-        Some(note) => anyhow::anyhow!("{e} {note}"),
-        None => older_player(e, resolved.backend),
-    })
+    result.map_err(explain)
+}
+/// Whether the player itself may be the reason, and not the request or a slow machine.
+fn blames_player(said: &str) -> bool {
+    [FAILED, GONE, UNBORN, LATE].iter().any(|s| said.starts_with(s))
+}
+/// An error of a preview, with a note on the player that drew it if that is older than its source.
+fn explained(e: anyhow::Error, backend: Backend, outdated: impl FnOnce() -> Option<String>) -> anyhow::Error {
+    let note = if backend == Backend::Native && blames_player(&e.to_string()) { outdated() } else { None };
+    match note {
+        Some(note) => anyhow::anyhow!("{e}{} {note}", if e.to_string().ends_with(['.', '!', '?']) { "" } else { "." }),
+        None => older_player(e, backend),
+    }
 }
 
 /// A recording for the page. Its commands go as text, because `integrity` covers
@@ -1629,6 +1644,35 @@ mod tests {
         }
         assert_eq!(said(Backend::Native, "Preview failed: no camera"), "Preview failed: no camera");
         assert_eq!(said(Backend::Browser, "Preview failed: invalid art header"), "Preview failed: invalid art header");
+    }
+
+    #[test]
+    fn a_player_older_than_its_source_is_named_however_it_ends() {
+        let said = |backend, text: String, note: Option<&str>| format!("{:#}", explained(anyhow::anyhow!(text), backend, || note.map(str::to_owned)));
+        let note = Some("It was built before the player's source last changed.");
+        for text in [format!("{FAILED}no such field"), format!("{GONE}load). Retry the same request."), format!("{UNBORN}. Check it"), LATE.to_owned()] {
+            let told = said(Backend::Native, text.clone(), note);
+            assert!(told.starts_with(&text) && told.ends_with(". It was built before the player's source last changed."), "{told}");
+            assert_eq!(said(Backend::Native, text.clone(), None), text);
+            assert_eq!(said(Backend::Browser, text.clone(), note), text);
+        }
+        // A slow scene and a large answer say nothing about the player.
+        for text in ["Preview worker stopped responding (load). Retry the same request.", "Preview made no progress for 60 seconds (load)."] {
+            assert_eq!(said(Backend::Native, text.into(), note), text);
+        }
+    }
+
+    /// A player that ends at once, as one does whose arguments or files have changed.
+    #[test]
+    fn a_preview_whose_player_ends_at_the_start_says_which_player_that_was() -> Result<()> {
+        let tmp = TempProject::new("preview_unborn", &project::template("blank")?)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        let player = std::env::current_exe()?;
+        let resolved = ResolvedBackend { backend: Backend::Native, player_bin: Some(player.clone()), fallback: None };
+        let told = send(&db, &s, &resolved, json!({}), &mut |_| Ok(())).unwrap_err().to_string();
+        assert!(told.starts_with(UNBORN) && told.contains(&player.display().to_string()), "{told}");
+        Ok(())
     }
 
     #[test]

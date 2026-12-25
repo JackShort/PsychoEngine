@@ -92,7 +92,12 @@ impl Target {
             return format!("Build it with ./scripts/native.sh on a {self} machine at PsychoEngine {VERSION}, then copy its target/native folder to {}", folder.display());
         }
         if !root.join("scripts/native.sh").is_file() {
-            return format!("This installation has no player source. Run ./scripts/native.sh{flag} in a PsychoEngine {VERSION} checkout, then copy that player's folder to {}", folder.display());
+            let script = if host.os == Os::Windows { "python -X utf8 -B scripts/native_player.py" } else { "./scripts/native.sh" };
+            return format!("This installation has no player source. Run {script}{flag} in a PsychoEngine {VERSION} checkout, then copy that player's folder to {}", folder.display());
+        }
+        if host.os == Os::Windows {
+            // Neither cmd nor PowerShell finds a POSIX shell, and all of them find Python.
+            return format!("Build it with: python -X utf8 -B \"{}\"", root.join("scripts/native_player.py").display().to_string().replace('\\', "/"));
         }
         format!("Build it with: (cd '{}' && ./scripts/native.sh{flag})", root.display())
     }
@@ -391,6 +396,10 @@ fn may_distribute(sha256: &str) -> bool {
 /// and its source has changed since. It cannot run what a newer engine cooks.
 pub(crate) fn outdated(player: &Path) -> Option<String> {
     outdated_in(&pack::root(), player)
+}
+/// How to build this machine's player anew.
+pub(crate) fn rebuild() -> String {
+    Target::host().build(&pack::root())
 }
 fn outdated_in(root: &Path, player: &Path) -> Option<String> {
     let host = Target::host();
