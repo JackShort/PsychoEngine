@@ -216,7 +216,7 @@ The filter adds 0.1 s, and 2.4 s at 4K. In a film it runs for each moment of the
 | 2560 by 1440 | 64 | yes | 21 s | 0.9 GB |
 | 3840 by 2160 | 64 | yes | 47 s | 1.6 GB |
 
-The first picture of a project waits for its shader, which holds every material of the project. The system keeps compiled shaders, so later starts do not. The preview worker keeps them too while it stays open.
+The first picture of a project waits for its shader, which holds every material of the project. The system keeps compiled shaders, so later starts do not. The preview worker keeps them too while it stays open. On Windows with Direct3D 12 and an RTX 4090 Laptop GPU, the first start with a new material took 11 s for this and the next one 0.2 s.
 
 ## Checks
 

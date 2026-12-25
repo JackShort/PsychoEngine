@@ -50,6 +50,8 @@ const LIGHT: [&str; 3] = ["direct", "indirect", "emission"];
 /// Milliseconds of tracing between two waits. Everything else on the
 /// machine gets the GPU at least this often.
 const JOB_MS: f64 = 50.;
+/// No submission shall take longer. Windows resets a card after two seconds.
+const LONG_MS: f64 = 200.;
 /// Bits of `custom_mat.z`: the material cuts holes, and moves vertices.
 const CUTS: u32 = 2;
 const MOVES: u32 = 16;
@@ -355,7 +357,7 @@ struct Job {
     /// Samples finished over the whole picture, and rows of the next one.
     samples: u32,
     row: u32,
-    rows: u32,
+    pace: Pace,
     traced_ms: f64,
     noise: Option<f64>,
     measured: u32,
@@ -383,6 +385,65 @@ impl Job {
         pass.set_bind_group(1, &self.groups[1], &[]);
         if let Some(volumes) = &self.volumes {
             pass.set_bind_group(2, volumes, &[]);
+        }
+    }
+}
+/// What each strip of a picture costs. Rows of sky take next to nothing and
+/// rows of glass under many lamps take long, so the time of the rows above says
+/// nothing about those below: a driver resets the card when one submission
+/// runs for about two seconds. A strip that was not traced yet goes alone, and
+/// one that takes longer than LONG_MS is cut into more submissions each time.
+/// A piece lasts as long as its slowest path, so cutting shortens a strip's
+/// submissions but makes the whole strip slower. Most pictures need none.
+struct Pace {
+    rows: u32,
+    /// Milliseconds, by strip.
+    cost: Vec<Option<f64>>,
+    /// Submissions for each strip.
+    parts: Vec<u32>,
+}
+impl Pace {
+    fn new([width, height]: [u32; 2]) -> Self {
+        // Fewer pixels leave a large card idle while it waits for the slowest path.
+        let rows = 65_536u32.div_ceil(width.max(1)).next_multiple_of(8);
+        let strips = height.div_ceil(rows) as usize;
+        Self { rows, cost: vec![None; strips], parts: vec![1; strips] }
+    }
+    /// How many strips from `strip` on take at most `room` milliseconds, and
+    /// what they are expected to take. `None` for one that is not known.
+    fn next(&self, strip: usize, room: f64) -> (usize, Option<f64>) {
+        let mut sum = 0.;
+        for (n, cost) in self.cost[strip..].iter().enumerate() {
+            match cost {
+                Some(ms) if sum + ms <= room => sum += ms,
+                Some(ms) if n == 0 => return (1, Some(*ms)),
+                None if n == 0 => return (1, None),
+                _ => return (n, Some(sum)),
+            }
+        }
+        (self.cost.len() - strip, Some(sum))
+    }
+    /// How many submissions the strips from `strip` on are cut into. One that
+    /// was not traced yet starts with as many as the one above it.
+    fn pieces(&self, width: u32, strip: usize, cost: Option<f64>) -> u32 {
+        let like = if cost.is_none() { strip.saturating_sub(1) } else { strip };
+        self.parts[like].min(width.div_ceil(8).max(1))
+    }
+    /// The strips in `bands` took `ms` together.
+    fn learn(&mut self, bands: &[std::ops::Range<usize>], ms: f64) {
+        if let [band] = bands
+            && band.len() == 1
+        {
+            let had = self.pieces(u32::MAX, band.start, self.cost[band.start]);
+            self.parts[band.start] = had.saturating_mul((ms / f64::from(had) / LONG_MS).ceil().max(1.) as u32);
+        }
+        let known: f64 = bands.iter().flat_map(|b| &self.cost[b.clone()]).map(|c| c.unwrap_or(1.)).sum();
+        let mut seen = vec![false; self.cost.len()];
+        for i in bands.iter().flat_map(|b| b.clone()) {
+            // More than one sample of the picture may be among them.
+            if !std::mem::replace(&mut seen[i], true) {
+                self.cost[i] = Some((self.cost[i].unwrap_or(1.) * ms / known).max(1e-3));
+            }
         }
     }
 }
@@ -885,7 +946,7 @@ impl Renderer {
             size: [width, height],
             samples: 0,
             row: 0,
-            rows: 8,
+            pace: Pace::new([width, height]),
             traced_ms: 0.,
             noise: None,
             measured: 0,
@@ -962,23 +1023,37 @@ impl Renderer {
             // One submission is a band of rows of one sample, sized so that
             // a wait comes round about every JOB_MS.
             let tick = super::super::timestamp();
-            let mut bands = 0;
-            let mut spent = 0;
-            while spent < job.rows && job.done.is_none() {
-                let rows = (height - job.row).min(job.rows - spent).next_multiple_of(8);
-                job.run.size = [width, height, job.row, rows];
-                job.run.sample[0] = job.options.offset + job.samples;
-                self.queue.write_buffer(&job.uniform, 0, bytemuck::bytes_of(&job.run));
-                let mut e = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("path tracer"), timestamp_writes: None });
-                    pass.set_pipeline(kernels.trace(&self.device));
-                    job.bind(&mut pass);
-                    pass.dispatch_workgroups(width.div_ceil(8), rows.div_ceil(8), 1);
+            let mut bands = vec![];
+            let mut room = JOB_MS;
+            while bands.len() < 16 && job.done.is_none() {
+                let strip = (job.row / job.pace.rows) as usize;
+                let (strips, cost) = job.pace.next(strip, room);
+                let left = room - cost.unwrap_or(JOB_MS);
+                if left < 0. && !bands.is_empty() {
+                    break;
                 }
-                self.queue.submit([e.finish()]);
-                bands += 1;
-                spent += rows;
+                room = left;
+                bands.push(strip..strip + strips);
+                let rows = (height - job.row).min(strips as u32 * job.pace.rows).next_multiple_of(8);
+                let pieces = job.pace.pieces(width, strip, cost);
+                let groups = width.div_ceil(8);
+                let wide = groups.div_ceil(pieces);
+                job.run.sample[0] = job.options.offset + job.samples;
+                for first in (0..groups).step_by(wide as usize) {
+                    job.run.size = [width, height, job.row, rows | first << 16];
+                    self.queue.write_buffer(&job.uniform, 0, bytemuck::bytes_of(&job.run));
+                    let mut e = self.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("path tracer"), timestamp_writes: None });
+                        pass.set_pipeline(kernels.trace(&self.device));
+                        job.bind(&mut pass);
+                        pass.dispatch_workgroups(wide.min(groups - first), rows.div_ceil(8), 1);
+                    }
+                    self.queue.submit([e.finish()]);
+                    if pieces > 1 {
+                        self.copy_buffer(&job.mark).await?;
+                    }
+                }
                 job.row += rows;
                 if job.row >= height {
                     job.row = 0;
@@ -987,15 +1062,14 @@ impl Renderer {
                         job.done = Some(if job.late { "time" } else { "samples" });
                     }
                 }
-                if bands >= 16 {
+                if room <= 0. {
                     break;
                 }
             }
             self.copy_buffer(&job.mark).await?;
             let ms = (super::super::timestamp() - tick).max(0.1);
             job.traced_ms += ms;
-            let fit = f64::from(spent) * JOB_MS / ms;
-            job.rows = (fit.min(f64::from(job.rows) * 2.) as u32).clamp(8, height * 16).next_multiple_of(8);
+            job.pace.learn(&bands, ms);
             // Whole samples only: a limit never leaves half a picture behind.
             if job.done.is_none() && job.row == 0 {
                 if job.options.time_limit.is_some_and(|s| job.traced_ms >= s * 1000.) {
@@ -1036,22 +1110,24 @@ impl Renderer {
         let Some((clean, pipelines)) = job.clean.as_mut().zip(kernels.clean.borrow().clone()) else { return Ok(()) };
         let second = job.samples / 2;
         let counts = [(job.samples - second) as f32, second as f32, job.samples as f32, 0.];
-        let (mut row, mut rows, mut first) = (0, 8, true);
-        while row < height && !self.path.stop.get() {
+        // The second pass reads rows around its own, so the first is done with all before.
+        let (mut row, mut rows, mut step) = (0, 8, 0);
+        while !self.path.stop.get() {
             let tick = super::super::timestamp();
             self.queue.write_buffer(&clean.uniform, 0, bytemuck::cast_slice(&[width, height, row, rows]));
             self.queue.write_buffer(&clean.uniform, 16, bytemuck::cast_slice(&counts));
             let mut e = self.device.create_command_encoder(&Default::default());
-            let tall = if first { height } else { rows };
-            let step = usize::from(!first);
-            dispatch(&mut e, "path tracer noise filter", &pipelines[step], &clean.groups[step], width.div_ceil(8), tall.div_ceil(8), None);
+            dispatch(&mut e, "path tracer noise filter", &pipelines[step], &clean.groups[step], width.div_ceil(8), rows.div_ceil(8), None);
             self.queue.submit([e.finish()]);
             self.copy_buffer(&job.mark).await?;
-            if first {
-                first = false;
+            row += rows;
+            if row >= height {
+                if step == 1 {
+                    break;
+                }
+                (row, rows, step) = (0, 8, 1);
                 continue;
             }
-            row += rows;
             let ms = (super::super::timestamp() - tick).max(0.1);
             rows = ((f64::from(rows) * JOB_MS / ms).min(f64::from(rows) * 2.) as u32).clamp(8, height).next_multiple_of(8);
         }

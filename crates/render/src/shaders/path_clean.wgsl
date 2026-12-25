@@ -41,8 +41,9 @@ fn pc_air(at:vec2i)->f32{
 }
 @compute @workgroup_size(8,8)
 fn clean_ready(@builtin(global_invocation_id) gid:vec3u){
-    if any(gid.xy>=pc.size.xy){return;}
-    let at=vec2i(gid.xy);let i=pc_index(at);
+    let at=vec2i(i32(gid.x),i32(gid.y+pc.size.z));
+    if any(vec2u(at)>=pc.size.xy)||gid.y>=pc.size.w{return;}
+    let i=pc_index(at);
     let pixels=pc.size.x*pc.size.y;let n=pc.count.z;
     // The spread of the samples puts the error in the right pixels, and the
     // two halves say how large it is: well spread samples err less.

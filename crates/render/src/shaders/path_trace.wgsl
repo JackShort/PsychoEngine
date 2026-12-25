@@ -955,8 +955,8 @@ fn pt_path(origin:vec3f,direction:vec3f,near:f32)->PathSample{
 }
 @compute @workgroup_size(8,8)
 fn path_trace(@builtin(global_invocation_id) gid:vec3u){
-    let at=vec2u(gid.x,gid.y+pt.size.z);
-    if at.x>=pt.size.x||at.y>=pt.size.y||gid.y>=pt.size.w{return;}
+    let at=gid.xy+vec2u((pt.size.w>>16u)*8u,pt.size.z);
+    if at.x>=pt.size.x||at.y>=pt.size.y||gid.y>=(pt.size.w&0xffffu){return;}
     let i=at.y*pt.size.x+at.x;
     pt_seed=pt_hash(i^pt_hash(pt.sample.z));
     pt_stream=pt_hash(pt_seed^pt_hash(pt.sample.x*0x9e3779b9u+1u));
