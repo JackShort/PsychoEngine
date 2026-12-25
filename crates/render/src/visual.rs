@@ -715,6 +715,10 @@ fn resolve_piece_materials(
     Ok(out)
 }
 
+/// Up to this many metres from the eye the nodes of a model move in the
+/// traced scene in every frame.
+const TRACED_NODES_NEAR: f32 = 48.;
+
 struct Part {
     slot: usize,
     part_key: u32,
@@ -763,8 +767,16 @@ struct Part {
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
     traced: Vec<bool>,
-    /// Slot index in `Visuals::traced.instances` for dynamic TLAS refit.
-    traced_slot: Option<usize>,
+    /// The trees of those pieces, for dynamic TLAS refit.
+    trees: Vec<traced::TracedTree>,
+    /// Of each piece the two shared trees and the one of its node, as numbers
+    /// in `trees`. No such tree has the largest number.
+    cover: Vec<[u16; 3]>,
+    /// The nodes in shared trees, where these have them, and whether clips
+    /// move them.
+    rest_nodes: Vec<(usize, Mat4, bool)>,
+    /// Whether the model has nodes, which place its trees.
+    on_nodes: bool,
     /// Per-joint `(joint_index, traced_slot)` dynamic TLAS slots for `Form::Broken` parts so
     /// standing, falling, and resting building pieces cast real-time traced GI/reflections/shadows.
     broken_traced: Vec<(usize, usize)>,
@@ -813,10 +825,11 @@ impl Part {
         self.last_non_lod_stamp = 0;
         self.dynamic_ttl = 0;
         self.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
-        if let Some(slot) = self.traced_slot
-            && controlled
-        {
-            updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+        if controlled || self.on_nodes {
+            for tree in &mut self.trees {
+                tree.active = false;
+                updates.push(crate::traced::DynamicUpdate { slot: tree.slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+            }
         }
         if !self.broken_traced.is_empty() {
             self.broken_told = None;
@@ -1110,7 +1123,10 @@ impl Root {
                 step: 0,
                 tress: 0.,
                 traced: vec![],
-                traced_slot: None,
+                trees: vec![],
+                cover: vec![],
+                rest_nodes: vec![],
+                on_nodes: false,
                 broken_traced: vec![],
                 broken_told: None,
                 last_shadow_stamp: 0,
@@ -2592,40 +2608,81 @@ impl Planner {
                     part.tress = 0.;
                 }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
-                let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
+                let has_traced = !part.trees.is_empty() && broken.is_none() || (!part.broken_traced.is_empty() && broken.is_some());
                 let part_traced_active = has_traced
                     && state.opacity >= 0.9999
                     && world.is_finite()
-                    && world.determinant().abs() >= 1e-12
+                    && world.determinant().abs() >= 1e-12;
+                let broken_traced_active = part_traced_active
+                    && broken.is_some()
                     && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
-                part.told = part.told.filter(|t| rests && t.1 == part_traced_active);
-                if let Some(slot) = part.traced_slot
-                    && (root.controller.is_some() || root.breaks)
+                // Shared trees have their nodes at rest. As long as a node is
+                // away from there, each tree that holds it steps aside for
+                // others that are placed where their node is.
+                let shares = |kind, clips: bool| {
+                    part.trees.iter().any(|t| t.kind == kind && section_mask & t.sections == t.sections)
+                        && part.rest_nodes.iter().all(|&(node, rest, moved)| {
+                            moved && !clips || part.pose.world.get(node).is_some_and(|m| m.abs_diff_eq(rest, 1e-4))
+                        })
+                };
+                let whole = shares(traced::TreeKind::Whole, true);
+                let settled = whole || shares(traced::TreeKind::Still, false);
+                // An actor can rest while a clip moves its nodes.
+                let (mut still, mut same) = (rests, true);
+                for tree in &mut part.trees {
+                    // Pieces that share a tree are traced while all of them show.
+                    let active = part_traced_active
+                        && broken.is_none()
+                        && section_mask & tree.sections == tree.sections
+                        && match tree.kind {
+                            traced::TreeKind::Whole => whole,
+                            traced::TreeKind::Still => settled && !whole,
+                            traced::TreeKind::Own => !whole,
+                            traced::TreeKind::Spare => !settled,
+                        };
+                    same &= tree.active == active;
+                    still &= !active || !part.on_nodes || part.previous[tree.piece] == current[tree.piece].0;
+                    tree.active = active;
+                }
+                part.told = part.told.filter(|t| still && same && t.1 == part_traced_active);
+                // Nodes that move far away follow in every fourth frame. The
+                // rest pose that comes after is told as soon as it is due.
+                let waits = part.on_nodes
+                    && same
+                    && part.told.is_none()
+                    && bounds.center().distance(view.eye) - bounds.radius() > TRACED_NODES_NEAR
+                    && !(self.traced_sent + root_index as u64).is_multiple_of(4);
+                if !part.trees.is_empty()
+                    && !waits
+                    && (root.controller.is_some() || root.breaks || part.on_nodes)
                     && part.told.get_or_insert((self.traced_sent, part_traced_active)).0 >= self.traced_sent
                 {
-                    self.traced_updates.push(crate::traced::DynamicUpdate {
-                        slot,
-                        world,
-                        tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
-                        emission: part.emission * state.emission,
-                        active: part_traced_active,
-                    });
+                    let tint = traced::instance_tint(part, Vec3::from_array(state.tint));
+                    for tree in &part.trees {
+                        self.traced_updates.push(crate::traced::DynamicUpdate {
+                            slot: tree.slot,
+                            world: if part.on_nodes && !tree.kind.shared() { current[tree.piece].0 } else { world },
+                            tint,
+                            emission: part.emission * state.emission,
+                            active: tree.active,
+                        });
+                    }
                 }
                 if let Some(pieces) = broken
                     && !part.broken_traced.is_empty()
                 {
                     let unchanged = rests
                         && part.broken_told.is_some_and(|(sent, ver, act)| {
-                            sent < self.traced_sent && ver == pieces.version && act == part_traced_active
+                            sent < self.traced_sent && ver == pieces.version && act == broken_traced_active
                         });
                     if !unchanged {
-                        part.broken_told = Some((self.traced_sent, pieces.version, part_traced_active));
+                        part.broken_told = Some((self.traced_sent, pieces.version, broken_traced_active));
                         let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
                         let em = part.emission * state.emission;
                         for &(joint, slot) in &part.broken_traced {
                             let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
                             let pw = world * jm;
-                            let active = part_traced_active
+                            let active = broken_traced_active
                                 && jm != Mat4::ZERO
                                 && pw.is_finite()
                                 && pw.determinant().abs() >= 1e-12;
@@ -2642,7 +2699,7 @@ impl Planner {
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
                 if let Some(k) = &mut kept {
-                    k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, part_traced_active);
+                    k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, broken_traced_active || part.trees.iter().any(|t| t.active));
                 }
                 let in_view = |b: Bounds| visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04));
                 let in_shadow = |b: Bounds, reach: Bounds| {
@@ -2736,7 +2793,8 @@ impl Planner {
                             piece.boxes.len()
                         };
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
-                        let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
+                        let covered = part.traced.get(i).copied().unwrap_or(false)
+                            && (broken_traced_active || part.cover[i].iter().any(|&t| part.trees.get(usize::from(t)).is_some_and(|t| t.active)));
                         // Only rays that read boxes need those that follow the ground.
                         let traced_ground = covered && piece.material.vertex_layers.is_some();
                         // The rest size is stable over a clip. Switching the
@@ -3951,7 +4009,7 @@ impl Visuals {
                         }
                     }
                     if part.traced.iter().all(|&f| !f) {
-                        part.traced_slot = None;
+                        part.trees.clear();
                     }
                 }
             }
