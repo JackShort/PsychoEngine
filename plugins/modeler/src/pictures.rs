@@ -54,6 +54,10 @@ pub fn pose(model: &Model, value: &Value) -> Fallible<Pose> {
         return Err(Fault::new("bad_pose", "A pose maps part names to joint values.").fix("{\"door\": 90}"));
     };
     let bones: Vec<&str> = model.skeleton.iter().flat_map(|s| &s.bones).map(|b| b.name.as_str()).collect();
+    if let Some(p) = map.keys().find_map(|k| model.find(k)).map(|i| &model.parts[i]).filter(|p| p.reach.is_some()) {
+        let fix = p.parent.map_or("Pose the joints of its two ends.".into(), |up| format!("Pose the joints between `{}` and `{}`.", model.parts[up].name, p.reach.as_ref().map_or("", |r| &model.parts[r.to].name)));
+        return Err(Fault::new("bad_pose", format!("`{}` reaches between two parts and has no value of its own. It follows them.", p.name)).fix(fix));
+    }
     let mut known: Vec<&str> = model.parts.iter().filter(|p| p.joint.is_some()).map(|p| p.name.as_str()).collect();
     known.extend(&bones);
     let (mut out, mut bent) = (BTreeMap::new(), BTreeMap::new());

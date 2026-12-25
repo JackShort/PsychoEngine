@@ -7,6 +7,7 @@ use super::{
 use crate::kernel::{
     doc::JointKind,
     model::{Model, Part},
+    reach::{self, Paths},
     solid::Bounds,
 };
 use glam::{DAffine3, DVec3};
@@ -22,8 +23,12 @@ pub struct Item {
     pub bounds: Option<Bounds>,
     pub diagonal: f64,
     pub area: f64,
-    /// Parts with joints from the model's root down to this part.
+    /// Parts with joints from the model's root down to this part. One that
+    /// reaches moves with those of both its ends.
     pub joints: Vec<usize>,
+    paths: Paths,
+    /// Another piece of a part that stretches, which looks like the first.
+    pub again: bool,
 }
 
 pub struct Scene<'a> {
@@ -66,11 +71,10 @@ impl<'a> Scene<'a> {
             .collect();
         let world = model.world(&BTreeMap::new());
         let mut items: Vec<Item> = Vec::with_capacity(model.parts.len());
-        for (i, p) in model.parts.iter().enumerate() {
-            let mut joints = p.parent.map_or_else(Vec::new, |k| items[k].joints.clone());
-            if p.joint.is_some() {
-                joints.push(i);
-            }
+        for ((i, p), paths) in model.parts.iter().enumerate().zip(reach::paths(&model.parts)) {
+            let mut joints = paths.concat();
+            joints.sort_unstable();
+            joints.dedup();
             let bounds = p.solid.bounds().map(|b| moved(b, &world[i]));
             let (body, key) = built[first[i]].clone().unwrap_or_default();
             items.push(Item {
@@ -80,6 +84,8 @@ impl<'a> Scene<'a> {
                 diagonal: bounds.map_or(0., |b| b.size().length()),
                 area: p.solid.area(),
                 joints,
+                paths,
+                again: p.reach.as_ref().and_then(|r| r.run).is_some_and(|r| r.piece > 0),
             });
         }
         let bounds = items.iter().filter_map(|i| i.bounds).reduce(Bounds::union);
@@ -103,24 +109,40 @@ impl<'a> Scene<'a> {
     pub fn name(&self, i: usize) -> &'a str {
         &self.model.parts[i].name
     }
+    /// Parts with a shape. Of one that stretches only the first piece, since
+    /// the others slide over it.
     pub fn solid(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.shown().filter(|&i| !self.items[i].again)
+    }
+    /// The same with every piece.
+    pub fn shown(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         (0..self.items.len()).filter(|&i| !self.items[i].body.is_empty())
+    }
+    pub fn reaches(&self, i: usize) -> bool {
+        self.part(i).reach.is_some()
+    }
+    /// The part that says what holds for all pieces of one that stretches.
+    pub fn first(&self, i: usize) -> usize {
+        self.part(i).reach.as_ref().and_then(|r| r.run).map_or(i, |r| r.first)
+    }
+    /// Parts that lie in each other by design: pieces of one that stretches,
+    /// and the halves of a ram.
+    pub fn nested(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.first(a), self.first(b));
+        a == b || reach::halves(&self.model.parts, a, b)
     }
     /// Either part says that meeting the other is intended.
     pub fn intended(&self, a: usize, b: usize) -> bool {
         let lists = |a: usize, b: usize| self.part(a).touches.iter().any(|t| t == self.name(b));
-        lists(a, b) || lists(b, a)
+        lists(a, self.first(b)) || lists(b, self.first(a)) || self.nested(a, b)
     }
     /// Joints that change how the two parts sit relative to each other.
     pub fn between(&self, a: usize, b: usize) -> Vec<usize> {
-        let (a, b) = (&self.items[a].joints, &self.items[b].joints);
-        let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let mut out = [&a[same..], &b[same..]].concat();
-        out.sort_unstable();
-        out
+        reach::between(&self.items[a].paths, &self.items[b].paths)
     }
     pub fn rigid(&self, a: usize, b: usize) -> bool {
-        self.items[a].joints == self.items[b].joints
+        // One that reaches turns with the joints between its ends.
+        a == b || self.between(a, b).is_empty()
     }
     /// From `b`'s space to `a`'s.
     pub fn place(world: &[DAffine3], a: usize, b: usize) -> DAffine3 {

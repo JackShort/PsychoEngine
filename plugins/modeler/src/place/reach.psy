@@ -1,0 +1,101 @@
+// Moves the parts that reach between two others: rams, struts, rods, chains.
+// The binding on each model has its numbers and is written again with the model.
+// `links`: each part begins at `from`, a place on the body `near`, and faces
+// `at`, a place on `far`. It is a child of `near` and has no body of its own.
+// `bodies`: what they hang on. One with `on` is itself moved by a script.
+// A game may have hundreds of these, so the sums are written out.
+
+// Turns the vector x, y, z by the quaternion q.
+const spin = ([a, b, c, w], x, y, z) => {
+  const i = 2 * (b * z - c * y), j = 2 * (c * x - a * z), k = 2 * (a * y - b * x)
+  return [x + w * i + b * k - c * j, y + w * j + c * i - a * k, z + w * k + a * j - b * i]
+}
+const both = ([a, b, c, d], [x, y, z, w]) => [d * x + a * w + b * z - c * y, d * y - a * z + b * w + c * x, d * z + a * y - b * x + c * w, d * w - a * x - b * y - c * z]
+const unit = (a, b, c, d) => { const n = Math.sqrt(a * a + b * b + c * c + d * d); return [a / n, b / n, c / n, d / n] }
+const length = ([x, y, z]) => Math.sqrt(x * x + y * y + z * z)
+const same = (a, b, most) => a[0] - b[0] < most && b[0] - a[0] < most && a[1] - b[1] < most && b[1] - a[1] < most && a[2] - b[2] < most && b[2] - a[2] < most
+
+// The shortest turn from one way to another.
+function turn([a, b, c], [x, y, z]) {
+  const k = Math.sqrt((a * a + b * b + c * c) * (x * x + y * y + z * z)), w = k + a * x + b * y + c * z
+  if (w > k * 1e-12) return unit(b * z - c * y, c * x - a * z, a * y - b * x, w)
+  return Math.abs(a) < Math.abs(b) ? unit(0, c, -b, 0) : unit(-c, 0, a, 0)
+}
+// How far from the start a piece lies. The last piece in use slides over the
+// one before it, in whole steps of `pitch`.
+function lies(l, piece, far) {
+  const own = piece * (l.length ?? 0)
+  if (!own || own >= far - 1e-6) return 0
+  const last = far - l.length
+  if (own <= last) return own
+  return Math.min(own, Math.max(0, l.pitch ? Math.ceil((last - 1e-6) / l.pitch) * l.pitch : last))
+}
+
+const under = (f, l) => {
+  const [x, y, z] = l.translation, t = spin(f.r, x * f.s[0], y * f.s[1], z * f.s[2])
+  return { p: [f.p[0] + t[0], f.p[1] + t[1], f.p[2] + t[2]], r: both(f.r, l.rotation), s: l.scale ? [f.s[0] * l.scale[0], f.s[1] * l.scale[1], f.s[2] * l.scale[2]] : f.s }
+}
+// Where a body will be when this tick ends. Scripts run before physics.
+function ahead(c, t, b) {
+  const p = t.translation, r = t.rotation, s = t.scale
+  if (!b || b.sleeping) return { p, r, s }
+  const [vx, vy, vz] = b.velocity, [wx, wy, wz] = b.angularVelocity, h = c.dt, k = h / 2
+  if (!wx && !wy && !wz) return { p: [p[0] + vx * h, p[1] + vy * h, p[2] + vz * h], r, s }
+  const m = b.worldCenterOfMass ?? p, q = both([wx * k, wy * k, wz * k, 0], r)
+  const next = unit(r[0] + q[0], r[1] + q[1], r[2] + q[2], r[3] + q[3])
+  const arm = spin([-r[0], -r[1], -r[2], r[3]], p[0] - m[0], p[1] - m[1], p[2] - m[2]), o = spin(next, arm[0], arm[1], arm[2])
+  return { p: [m[0] + vx * h + o[0], m[1] + vy * h + o[1], m[2] + vz * h + o[2]], r: next, s }
+}
+
+// Whether anything moved. `s.ways` has for each link the way to its far end
+// that its pieces lie along now, and `s.rest` where the bodies were when
+// nothing moved.
+function follow(c) {
+  const s = c.state, all = {}, now = [], read = {}
+  for (const { id } of c.params.bodies) {
+    const t = read[id] = c.valid(id) ? c.read(id, "Transform") : null
+    now.push(t ? t.translation : [0, 0, 0], t ? t.rotation : [0, 0, 0, 0])
+  }
+  if (s.rest?.length && now.every((v, i) => same(v, s.rest[i], 1e-6))) return false
+  for (const { id, on } of c.params.bodies) {
+    const t = read[id]
+    all[id] = t && (on ? all[on] && under(all[on], t.local) : ahead(c, t, c.read(id, "Body")))
+  }
+  let moved = false
+  const ways = c.params.links.map((l, n) => {
+    // The scene has them where its joints stand, so nothing changes at first.
+    const near = all[l.near], far = all[l.far], old = s.ways?.[n] ?? l.way
+    if (!near || !far) return old
+    const f = far.s, e = near.s, r = near.r, p = near.p, from = l.from, at = l.at
+    const o = spin(far.r, at[0] * f[0], at[1] * f[1], at[2] * f[2])
+    const w = spin([-r[0], -r[1], -r[2], r[3]], o[0] + far.p[0] - p[0], o[1] + far.p[1] - p[1], o[2] + far.p[2] - p[2])
+    const way = [w[0] / e[0] - from[0], w[1] / e[1] - from[1], w[2] / e[2] - from[2]], long = length(way)
+    const still = same(way, old, 2e-5) || !(long > 1e-9), use = still ? old : way
+    if (still && !l.holds) return use
+    const rotation = turn(l.way, use), far0 = length(old), size = still ? far0 : long
+    const place = (k) => { const d = lies(l, k, size) / size; return [from[0] + use[0] * d, from[1] + use[1] * d, from[2] + use[2] * d] }
+    if (l.holds) all[l.pieces[0]] = under(near, { translation: from, rotation })
+    if (still) return use
+    moved = true
+    // Those that wait in the first one stay there.
+    const before = turn(l.way, old), parked = s.ways && same(before, rotation, 1e-12)
+    l.pieces.forEach((id, k) => {
+      if (parked && lies(l, k, far0) === lies(l, k, size) || !c.valid(id)) return
+      c.change(id, { translation: place(k), rotation })
+    })
+    return use
+  })
+  if (moved) s.ways = ways
+  s.rest = moved ? [] : now
+  return moved
+}
+
+// The binding watches the bodies, so this runs when one of them moves, and once
+// more after that, because the last move was a guess.
+function look(c) {
+  const s = c.state
+  if (s.tick === c.tick) return
+  s.tick = c.tick
+  if (follow(c)) c.schedule("look", 1)
+}
+return { onBatch: (_, all) => all.forEach(look), onTimer: look }

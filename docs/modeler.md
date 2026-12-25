@@ -179,6 +179,36 @@ A joint that gravity would move out of the modelled pose holds itself with frict
 
 A standing body collides as it looks: with its own mesh up to 4,000 triangles, and above that with a simpler one that stays within 2 cm. Parts with a `collider` use those shapes instead. They may overlap, and openings between them stay open. A moving body uses boxes, cylinders and hulls for each part, or what `collider` asks for. A part whose hull would fill a cab or a room is split into several. Bodies of one placement share a `group`, so they never push each other: the joints hold them, and limits stop them. Physics wants the pieces of one moving body apart and at most 16 of them, so what two pieces share is cut from one, and above 16 the pieces that fill the least space between them become one hull. When that closes open space, or a collider fills the inside of its part, `notices` names the parts, the size and what to change. Weight is volume times a density, taking parts as solid. The density comes from the project's own material if the part wears one, then from the preset, then from a word in the material's name: `material("hull", "steel")` weighs 7800 kg/m³, and so does `darkSteel`. Several materials on one part count by the area they cover. `paint` is only a coat, so the name decides, and what nothing tells about weighs 700 like wood. The answer has the `kilograms` of each body and in `weighs` what they come from, heaviest first. A recipe draws sheet metal as a thick solid, so for something hollow state the weight of the real thing: `part("door", shape, { mass: 32 })`. That is in kilograms at the size it was modelled, it goes before the density, and a scaled placement scales it by volume too. `weighs` then says `stated`. When 300 kg or more of thick metal in a loose body was taken as solid, `notices` asks once whether that is meant. A `Body.mass` set in the scene goes before both and stays when the model is placed again. Joints, springs and brakes are chosen for the weight. The check `tips_over`, which finds a model whose centre of mass is outside its base, weighs the parts the same way, before anything is placed.
 
+### Parts that reach between two others
+
+A ram, a gas strut, a steering rod or a lift chain hangs between two parts that move on their own joints. Such a part has `reach` instead of a joint: the place where it begins and the place that it faces.
+
+```js
+const post = part("post", box(0.2, 1, 0.2).on([0, 0, 0]).mark("pin", [0, 0.3, -0.1], "front"))
+const arm = part("arm", box(0.12, 0.12, 1.2).at([0, 0.9, -0.7]).mark("pin", [0, 0.84, -0.8], "bottom"), {
+  parent: post, joint: hinge({ axis: "x", at: [0, 0.9, -0.1], limits: [-10, 35] }), touches: ["post"],
+})
+const half = (r) => cylinder(r, 0.6).at([0, 0.33, 0]).add(cylinder(0.04, 0.06, { axis: "x" }))
+part("barrel", half(0.035), { reach: { from: post.at("pin"), to: arm.at("pin") } })
+part("rod", half(0.02), { reach: { from: arm.at("pin"), to: post.at("pin") } })
+```
+
+The shape is modelled upright from the origin. It turns the shortest way from how it rests, so it never rolls about its own length by more than that takes. With `stretch: true`, or the length after which its pattern repeats, it also covers a way that gets longer: as a row of up to 24 equal pieces that slide over each other in whole steps of the pattern. No piece is ever scaled, so chain links and textures keep their size.
+
+One piece of code says where such a part is, for the checks, the quick pictures, the game's look, `model.compare`, the clips and the placement. The checks go through every joint between the two places and tell where the halves of a ram come apart (`reach_apart`) or stick out behind (`reach_too_long`), and at which joint value. They also find what a ram runs into on its way.
+
+In a scene a part that reaches is an entity without a body, a child of the body it begins on. One behavior on the model's root, the script `reach`, moves all of them after the joints. It takes the speed of the two bodies into account, because scripts run before physics. It [watches](sdk.md#execution-contract) those bodies, so it runs only in ticks in which one of them moves. At rest only the entities remain: 150 diggers with six ram halves each took 3.7 ms a tick together, and 2.0 ms without the rams, on a busy laptop with 12 cores. In a game with the limits for the web each part that reaches counts as one of the 512 actors. It counts towards the weight of the body it begins on. The levels for far away treat it as a moving part of its own.
+
+A GLB file has no such links. An export has the motion sampled into the clips, to within 0.1 mm. Without a clip, or when another program turns the joints itself, these parts stay as they were modelled.
+
+What does not work:
+
+- A slack hose or cable. It would have to bend, and these pieces are stiff. [Spline models](https://people.eecs.berkeley.edu/~barsky/Papers/Theetten_2008_Computer-Aided-Design.pdf) and rods made of short segments do it with a solver and a skin for each hose, which is more than a placed model at rest should cost. A hose that runs over a wheel works, as two parts with `stretch`.
+- A joint on such a part, bones at one of its ends, and forces: a ram follows the arm and does not push it.
+- With a repeating pattern the far end runs past its place by up to one repeat.
+
+### Models with bones, and the scene around
+
 A model with bones stands as a character: one `kinematic` body with an upright capsule around its trunk, ready for [`moveAndSlide`](physics.md). The entity is the middle of the capsule, so `Transform` sits half the height above the ground and `Visual.translation` brings the feet back down. Arms stay outside the capsule. It plays `clip`, or the recipe's first clip when none is named. `clip:false` leaves it in the modelled pose. An explicit `fixed` treats it as any other object, for a flag or a rope. A model without bones or joints plays its clips the same way, on a body that stays where it is.
 
 ```json
@@ -242,7 +272,7 @@ With `maps`, and for a level without them that would be torn or hardly ever show
 - Glass with something behind most of it becomes part of the surface, and what is behind it is painted on. Glass that stands free, cutouts, hair, eyes, plants in the wind and materials of the project keep a small mesh of their own, named in `keeps`.
 - An imported model says only by its clips and skeleton what moves. Give `shell: false` if a scene hides or moves its parts one by one.
 
-Shapes decide the shell, so a build that only changes colours takes it from `.engine/models` and bakes the maps again.
+A shell takes about 6 to 11 seconds in a release build on a busy 12-core machine, for models from a shed to a cottage. Shapes decide it, so a build that only changes colours takes it from `.engine/models` and bakes the maps again, which takes about 3 seconds a level. `shell: true` saves the time of trying the other way.
 
 ## Baking
 

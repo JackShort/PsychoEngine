@@ -21,6 +21,7 @@ mod memo;
 pub mod motion;
 mod parts;
 mod pieces;
+mod reach;
 mod rest;
 mod rig;
 pub mod scene;
@@ -120,7 +121,7 @@ pub struct Report {
 
 /// Findings of one level in the order an agent should take them. A wrong size
 /// or a broken part explains much of what follows it.
-const ORDER: [&str; 32] = [
+const ORDER: [&str; 34] = [
     "model_empty",
     "part_empty",
     "part_open",
@@ -131,6 +132,8 @@ const ORDER: [&str; 32] = [
     "floating_part",
     "joint_collision",
     "joints_collide",
+    reach::APART,
+    reach::TOO_LONG,
     motion::NOT_TESTED,
     "clip_collision",
     "clip_past_limits",
@@ -167,6 +170,7 @@ pub fn check_with(model: &Model, doc: &Doc, cache: &mut Cache) -> Report {
     let mut findings = parts::findings(&scene, &stats);
     findings.extend(rest::findings(&scene, &contacts));
     findings.extend(motion::findings(&scene, &contacts));
+    findings.extend(reach::findings(&scene));
     findings.extend(whole::findings(&scene, &stats, &doc.budget, doc.is_held()));
     findings.extend(pieces::findings(model, doc));
     findings.extend(rig::findings(model));

@@ -505,7 +505,7 @@ impl Sky {
         let mut lists: Vec<Vec<[Vec3; 3]>> = vec![];
         for (i, p) in model.parts.iter().enumerate() {
             let g = match p.parent {
-                Some(up) if p.joint.is_none() => group[up],
+                Some(up) if p.joint.is_none() && p.reach.is_none() => group[up],
                 _ => {
                     lists.push(vec![]);
                     lists.len() - 1

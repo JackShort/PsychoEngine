@@ -74,7 +74,9 @@ fn tidy(x: f64) -> f64 {
 /// The mover first, then what it runs into.
 fn sides(scene: &Scene, d: &Drive, h: &Hit) -> [usize; 2] {
     let [a, b] = h.parts;
-    if scene.items[a].joints.contains(&d.joint) { [a, b] } else { [b, a] }
+    let has = |i: usize| scene.items[i].joints.contains(&d.joint);
+    let [a, b] = if has(a) && !(has(b) && scene.reaches(b)) { [a, b] } else { [b, a] };
+    [a, b].map(|i| scene.first(i))
 }
 fn intended(scene: &Scene, h: &Hit) -> bool {
     scene.intended(h.parts[0], h.parts[1])

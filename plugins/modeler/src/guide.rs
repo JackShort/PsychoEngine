@@ -9,7 +9,7 @@ const OWN: &str = include_str!("guide.md");
 /// What `guide` lists. The first is the way in. Each recipe in `EXAMPLES` is a
 /// topic too, as `model example rifle`.
 pub const TOPICS: &[&str] = &[
-    "model", "model api", "model workflow", "model shapes", "model edges", "model placing", "model joints", "model materials", "model shading", "model coats", "model checks",
+    "model", "model api", "model workflow", "model shapes", "model edges", "model placing", "model joints", "model reach", "model materials", "model shading", "model coats", "model checks",
     "model levels", "model baking", "model library", "model together",
     "model weapons", "model vehicles", "model driving", "model furniture", "model buildings", "model characters", "model creatures", "model examples",
 ];
@@ -82,6 +82,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model shading", own("shading")),
             ("model coats", own("coats")),
             ("model checks", own("checks")),
+            ("model reach", own("reach")),
             ("model levels", own("levels")),
             ("model baking", own("baking")),
             ("model library", own("library")),
@@ -99,7 +100,7 @@ fn topics() -> &'static BTreeMap<String, String> {
                 "model joints",
                 format!(
                     "{}\n\nLimits are measured from the pose you model in, and turn right-handed about the axis: about `y`, a positive angle turns the front (-Z) toward the left (-X). Draw both ends with `poses`. A ball's number leans it about x, from `-lean` to `lean`. To lean another way give a clip `rotate: [x, 0, z]`.\n\n`screw({{ axis: \"y\", at: neck.at(\"top\"), pitch: 0.004, limits: [0, 1800] }})` turns five times and climbs 20 mm. Its value is degrees, which may pass 360. Physics has no screw, so a placed one is a hinge and a slider with a small body between them, and the `script` that `model.build` returns links them every tick. Turn it with `turnScrews(f, state, {{ \"door_1.cap\": 3 }})`, in radians a second. That costs a body, a joint and a tick of delay, and pushing it along does not turn it.\n\nIn a clip, a part without a joint turns about the pivot of the nearest jointed part above it, or about [0, 0, 0], not about its own middle: x first, then y, then z, each about the model's axes. Give it a joint to turn it in place. A placed model with joints plays no clip, so a part that only a clip moves, such as a chain on a cap, stays where it is. Give it a joint or make it a child of what it goes with. The checks move every joint through its range and report what it hits.\n\n`model.build {{…, place: {{as: \"door_1\", at: [0, 0, 2]}}}}` adds it to the scene. Parts that cannot move against each other become one body. The base is static unless `fixed: false`. Joints are named `door_1.<part>`: read `f.joint(\"door_1.leaf\").angle` in radians, or `.travel` in metres (`f.joints[\"door_1.leaf\"]` in a project without `play.sdk`). Move a joint with its own motor or spring, returned from `step`: `joints: {{\"door_1.leaf\": {{motorSpeed: 1.5, maxTorque: 20}}}}` turns it, `{{motorSpeed: 0, maxTorque: 20}}` holds it still and `{{spring: {{stiffness: 12, damping: 1.6, rest: 1.2}}}}` brings it to an angle and keeps it there (add `maxTorque: 0` when the joint `holds`). A slider takes `maxForce` in place of `maxTorque`, and its `rest` is in metres. Pushing the body with `actors: {{\"door_1.leaf\": {{torque: [0, 5, 0]}}}}` is for blows and wind. For a motor or a spring that is there from the start, add `physics: {{motorSpeed: 1, maxTorque: 20}}` or `physics: {{spring: {{stiffness: 6, damping: 1.2}}}}` to the joint, in radians and newton metres. A joint that would sag under gravity, and a slider that nothing holds, rubs enough to stay put unless `physics` says otherwise, so a script must push harder than `holds`. A body weighs its volume times what its material does: the preset tells, or else a word in the material's name. `weighs` in the answer says which. Parts count as solid, so for sheet metal or something hollow say what the real thing weighs: `part(\"door\", shape, {{ mass: 32 }})`, in kilograms at the size you model it. A `Body.mass` set in the scene goes before both.\n\nPlace it again, with only `as`, after a rebuild that changes shapes or joints. What you set in the scene since stays, and a notice says where the recipe disagrees.",
-                    lines("model", &["part(name", "Joints:", "`at` is", "sockets", "`collider`", "clip("])
+                    lines("model", &["part(name", "Joints:", "`reach:", "`at` is", "sockets", "`collider`", "clip("])
                 ),
             ),
             ("model materials", join(
@@ -304,6 +305,16 @@ mod tests {
         assert_eq!(worn.len(), 4);
         let report = crate::kernel::check::check(&model, &doc);
         assert!(report.findings.iter().all(|f| f.code == "off_ground"), "{:#?}", report.findings);
+    }
+    #[test]
+    fn the_ram_of_the_guide_follows_its_arm() {
+        let source = section(OWN, "reach").unwrap().split("```js\n").nth(1).unwrap().split("```").next().unwrap();
+        let doc = crate::kernel::recipe::run(source, &Default::default()).unwrap();
+        let (model, _) = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap();
+        assert_eq!(model.parts.iter().filter(|p| p.reach.is_some()).count(), 2);
+        let report = crate::kernel::check::check(&model, &doc);
+        // Nothing holds the post, which a yard would.
+        assert!(report.findings.iter().all(|f| f.code == "tips_over"), "{:#?}", report.findings);
     }
     #[test]
     fn every_example_can_be_listed_and_read() {

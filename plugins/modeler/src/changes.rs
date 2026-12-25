@@ -25,6 +25,13 @@ pub fn joint(p: &Part) -> String {
     }
 }
 
+/// `boom to stick, in 4 pieces`.
+pub fn reach(p: &Part) -> Option<String> {
+    let r = p.reach.as_ref()?;
+    let pieces = r.pieces.map_or(String::new(), |[n, _]| format!(", stretches over {n} pieces"));
+    Some(format!("{} to {}{pieces}", p.parent.as_deref().unwrap_or_default(), r.to))
+}
+
 /// How the shape differs: which sizes, and by how much.
 fn reshaped(a: &Part, b: &Part) -> String {
     let mut out = vec![];
@@ -72,6 +79,11 @@ pub fn reasons(a: &Part, b: &Part) -> Vec<String> {
         out.push(if from == to { format!("{to} settings") } else { format!("joint {from} → {to}") });
     } else if a.joint.is_some() && far(a.origin, b.origin, 5e-5) {
         out.push("pivot moved".into());
+    }
+    if a.reach != b.reach {
+        let name = |p: &Part| p.reach.as_ref().map_or("nothing".into(), |r| format!("`{}`", r.to));
+        let (from, to) = (name(a), name(b));
+        out.push(if from == to { "the places it reaches between moved".into() } else { format!("reaches to {from} → {to}") });
     }
     if a.materials != b.materials {
         out.push(format!("material {} → {}", a.materials.join("+"), b.materials.join("+")));

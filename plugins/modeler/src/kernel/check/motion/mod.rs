@@ -23,7 +23,7 @@ use crate::kernel::model::Target;
 use drive::{Drive, Pose, Route};
 use glam::{DAffine3, DQuat, DVec3};
 use rayon::prelude::*;
-use std::{cell::Cell, collections::HashSet};
+use std::{cell::Cell, collections::{HashMap, HashSet}};
 use work::{BUDGET, Purse, Untested};
 
 pub use report::{NOT_TESTED, findings};
@@ -73,6 +73,8 @@ struct Ground<'a> {
     /// Name each drive, and all that places a part, by content.
     marks: Vec<[u8; 32]>,
     chains: Vec<[u8; 32]>,
+    /// For a part that reaches, the most that each drive moves it.
+    paces: HashMap<(usize, usize), f64>,
 }
 impl<'a> Ground<'a> {
     fn new(scene: &'a Scene, contacts: &'a Contacts, drives: &'a [Drive]) -> Self {
@@ -85,9 +87,16 @@ impl<'a> Ground<'a> {
         let mut chains: Vec<[u8; 32]> = vec![];
         for (i, p) in scene.model.parts.iter().enumerate() {
             let joint = p.joint.as_ref().map(|j| (j.kind, j.axis, j.limits));
-            chains.push(mark(p.parent.map_or(&[], |k| &chains[k]), &format!("{i} {:?} {joint:?}", p.origin)));
+            let mut own = mark(p.parent.map_or(&[], |k| &chains[k]), &format!("{i} {:?} {joint:?}", p.origin));
+            if let Some(r) = &p.reach {
+                own = mark(&[own, chains[r.to]].concat(), &format!("{r:?}"));
+            }
+            chains.push(own);
         }
-        Self { scene, contacts, drives, of, marks, chains }
+        // All pieces of one that stretches have the ends of the first.
+        let all: Vec<(usize, usize)> = scene.solid().filter(|&i| scene.reaches(i)).flat_map(|i| scene.items[i].joints.iter().flat_map(|&j| &of[j]).map(move |&d| (i, d))).collect();
+        let paces = all.into_par_iter().map(|(i, d)| ((i, d), drive::reaching(scene, &drives[d], i))).collect();
+        Self { scene, contacts, drives, of, marks, chains, paces }
     }
 }
 fn mark(above: &[u8], own: &str) -> [u8; 32] {
@@ -106,6 +115,9 @@ struct Pair<'a> {
     own: Vec<usize>,
     /// Joints whose axis runs through the pair. Parts may rub right there.
     hinges: Vec<(usize, DVec3, f64)>,
+    /// Where one part is fastened to the other: the part, the place in its
+    /// space and the room around it in which they may rub.
+    pins: Vec<(usize, DVec3, f64)>,
     route: Route,
     /// The work of one look at this pair, and of all so far.
     look: u64,
@@ -127,7 +139,32 @@ impl<'a> Pair<'a> {
         let route = Route::new(scene, a, b);
         let triangles = scene.items[a].body.triangles.len() + scene.items[b].body.triangles.len();
         let look = (1 + route.len() / 16 + triangles / DENSE) as u64;
-        Self { ground, scene, a, b, limit, joined, own, hinges, route, look, spent: Cell::new(0) }
+        let pins = [(a, b), (b, a)]
+            .into_iter()
+            .filter_map(|(i, on)| Some((scene.part(i), scene.part(i).reach.as_ref()?, on)))
+            .flat_map(|(p, r, on)| {
+                let way = r.way.normalize_or_zero();
+                let thick = p.solid.points.iter().map(|q| q.reject_from_normalized(way).length()).fold(0., f64::max);
+                [(p.parent == Some(on)).then_some((on, r.from, thick * 1.5)), (r.to == on).then_some((on, r.at, thick * 1.5 + r.run.map_or(0., |r| r.pitch)))].into_iter().flatten()
+            })
+            .collect();
+        Self { ground, scene, a, b, limit, joined, own, hinges, pins, route, look, spent: Cell::new(0) }
+    }
+    /// Metres that any point of one part can travel against the other for one
+    /// unit of a drive, while the joints in `free` move too.
+    fn pace(&self, d: usize, free: &[usize]) -> f64 {
+        let drive = &self.ground.drives[d];
+        let has = |i: usize| self.scene.items[i].joints.contains(&drive.joint);
+        if !self.scene.reaches(self.a) && !self.scene.reaches(self.b) {
+            return drive.speed(self.scene, if has(self.a) { self.a } else { self.b }, free);
+        }
+        let one = |i: usize| match self.ground.paces.get(&(self.scene.first(i), d)) {
+            // Another joint may bring the ends nearer to each other.
+            Some(pace) => pace * if free.len() > 1 { 2. } else { 1. },
+            None if has(i) => drive.speed(self.scene, i, free),
+            None => 0.,
+        };
+        one(self.a) + one(self.b)
     }
     /// Count one look.
     fn pay(&self) {
@@ -153,7 +190,8 @@ impl<'a> Pair<'a> {
                 (m.translation, m.transform_vector3(axis), hub)
             })
             .collect();
-        let hub = |p: DVec3| lines.iter().any(|&(at, axis, r)| (p - at).reject_from(axis).length() < r);
+        let pins: Vec<(DVec3, f64)> = self.pins.iter().map(|&(i, at, room)| ((back * pose.part(i)).transform_point3(at), room)).collect();
+        let hub = |p: DVec3| lines.iter().any(|&(at, axis, r)| (p - at).reject_from(axis).length() < r) || pins.iter().any(|&(at, room)| p.distance(at) < room);
         let ask = Ask {
             slack: self.limit * 0.5,
             enough: if full { f64::INFINITY } else { self.limit },
@@ -196,9 +234,7 @@ impl<'a> Pair<'a> {
         if total < 1e-9 {
             return None;
         }
-        let mover = if self.scene.items[self.a].joints.contains(&drive.joint) { self.a } else { self.b };
-        // Metres that any point can travel for one unit of the joint.
-        let speed = drive.speed(self.scene, mover, &[]).max(1e-9);
+        let speed = self.pace(d, &[]).max(1e-9);
         let thin = |i: usize| self.scene.items[i].bounds.map_or(0., |b| b.size().min_element());
         let stride = (thin(self.a).min(thin(self.b)) * 0.5).max(self.limit);
         // Light meshes can afford fine steps, which matter for thin rods.
@@ -250,6 +286,9 @@ impl<'a> Pair<'a> {
     /// `Some(false)`. None when the pair is not like this at all.
     fn telescopes(&self) -> Option<bool> {
         let &[d] = &self.own[..] else { return None };
+        if self.scene.reaches(self.a) || self.scene.reaches(self.b) {
+            return None;
+        }
         let drive = &self.ground.drives[d];
         let sunk = self.ground.contacts.depth(self.a, self.b) > self.scene.touch * 4.;
         if !drive.slide || !sunk || !self.scene.intended(self.a, self.b) {
@@ -330,10 +369,7 @@ impl<'a> Pair<'a> {
     fn cross(&self, drives: &[Drive], d: [usize; 2]) -> Option<Hit> {
         let pair = d.map(|i| &drives[i]);
         let all = d.map(|i| drives[i].joint);
-        let speed = pair.map(|p| {
-            let mover = if self.scene.items[self.a].joints.contains(&p.joint) { self.a } else { self.b };
-            p.speed(self.scene, mover, &all)
-        });
+        let speed = d.map(|i| self.pace(i, &all));
         let pose = |x: [f64; 2]| self.pose(&[(pair[0], x[0]), (pair[1], x[1])]);
         let mut open = vec![(pair.map(|p| p.range), 0u32)];
         let mut tries = 0;
@@ -469,9 +505,13 @@ fn nearest(ground: &Ground, solid: &[usize]) -> Vec<Near> {
         .flat_map_iter(|(k, &a)| {
             let drives = &drives;
             solid[k + 1..].iter().map(move |&b| {
-                // The last joint that carries both.
-                let shared = joints(a).iter().zip(joints(b)).take_while(|(x, y)| x == y).last();
-                let between = drives[a] + drives[b] - 2 * shared.map_or(0, |(&j, _)| drives[j]);
+                let between = if scene.reaches(a) || scene.reaches(b) {
+                    if scene.nested(a, b) { 0 } else { scene.between(a, b).iter().map(|&j| ground.of[j].len()).sum() }
+                } else {
+                    // The last joint that carries both.
+                    let shared = joints(a).iter().zip(joints(b)).take_while(|(x, y)| x == y).last();
+                    drives[a] + drives[b] - 2 * shared.map_or(0, |(&j, _)| drives[j])
+                };
                 let room = scene.items[a].bounds.zip(scene.items[b].bounds).map_or(0., |(p, q)| apart(p, q).max(0.));
                 (between as u32, room as f32, [a as u32, b as u32])
             })
@@ -485,7 +525,7 @@ fn nearest(ground: &Ground, solid: &[usize]) -> Vec<Near> {
 /// budget for.
 pub(super) fn find(scene: &Scene, contacts: &Contacts, drives: &[Drive], budget: u64) -> (Vec<Hit>, Untested) {
     let ground = Ground::new(scene, contacts, drives);
-    let solid: Vec<usize> = scene.solid().filter(|&i| scene.items[i].body.closed).collect();
+    let solid: Vec<usize> = scene.shown().filter(|&i| scene.items[i].body.closed).collect();
     let near = nearest(&ground, &solid);
     let pairs: Vec<[usize; 2]> = near.iter().filter(|n| n.0 > 0).map(|n| n.2.map(|i| i as usize)).collect();
     let own = |[a, b]: [usize; 2]| scene.between(a, b).into_iter().flat_map(|j| ground.of[j].iter().copied()).collect::<Vec<_>>();
@@ -604,7 +644,7 @@ fn clips(ground: &Ground, near: &[Near], mut known: HashSet<[usize; 2]>, purse: 
         let pairs: Vec<[usize; 2]> = close
             .iter()
             .map(|n| n.2.map(|i| i as usize))
-            .filter(|p| moves[p[0]] != moves[p[1]] && !known.contains(p))
+            .filter(|p| moves[p[0]] != moves[p[1]] && !known.contains(p) && !scene.nested(p[0], p[1]))
             .collect();
         if pairs.is_empty() {
             continue;

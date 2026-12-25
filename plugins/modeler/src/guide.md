@@ -1,6 +1,6 @@
 # Modelling guide
 
-`model.build` turns a recipe, a short JavaScript program, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a short JavaScript program, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name":"model.build","args":{"base":"r_…","id":"chair","source":"part(\"seat\", box(0.45, 0.04, 0.45).on([0, 0.43, 0]))","requestKey":"chair-1"}}
@@ -80,6 +80,31 @@ One photograph says nothing of what it does not show, and a wrong depth can hide
 **See the mesh, not the light.** `pass` or `passes` draws what the surface holds. `{"views": ["hero", "back"], "passes": ["beauty", "geomNormals", "uvChecker"]}` gives one sheet, a row for each view. `guide "model passes"` finds the right one by the problem.
 
 A model reads as real when parts have thickness, joints have gaps, and big calm areas sit beside small dense ones. Boxes with sharp edges in one flat colour do not.
+
+## reach
+
+A part that reaches begins at a place on one part and turns to face a place on another: the two halves of a ram, a gas strut, a steering rod, a lift chain, a hose. It has no joint of its own. Whatever moves its ends takes it along: a joint, a clip, a script or physics.
+
+```js
+const post = part("post", box(0.2, 1, 0.2).on([0, 0, 0]).mark("pin", [0, 0.3, -0.1], "front"))
+const arm = part("arm", box(0.12, 0.12, 1.2).at([0, 0.9, -0.7]).mark("pin", [0, 0.84, -0.8], "bottom"), {
+  parent: post, joint: hinge({ axis: "x", at: [0, 0.9, -0.1], limits: [-10, 35] }), touches: ["post"],
+})
+const eye = cylinder(0.04, 0.06, { axis: "x" })
+part("barrel", [eye, cylinder(0.035, 0.6).at([0, 0.33, 0])], { reach: { from: post.at("pin"), to: arm.at("pin") } })
+part("rod", [eye, cylinder(0.02, 0.6).at([0, 0.33, 0])], { reach: { from: arm.at("pin"), to: post.at("pin") } })
+```
+
+- **Model it upright, from the origin.** y = 0 goes to `from`, and up points at `to`. The front of the shape stays in front. The build puts it in its place, so `on`, `at` and `parent` are not needed. Afterwards `barrel.at("top")` is a place in the model, as with any part.
+- Both places are on other parts: `mark("pin", [x, y, z], "front")` on a shape names one, and `boom.at("pin")` finds it. The two parts must move against each other, or the build says `reach_still`.
+- **A ram is two parts** that reach for each other's end and slide into each other. Together they must cover the longest way, and neither may be longer than the shortest. The checks go through the range of all joints between the two places: `reach_apart` names the joint value and the gap, `reach_too_long` says that one comes out behind.
+- **`stretch: true` is for what gets longer**: a hose, a cable, a rubber boot. It is not pulled out, which would draw out its texture. It is laid in equal pieces that slide over each other, up to 24, named `hose`, `hose_2` and so on. Model one piece no longer than the shortest way between the places. The longer it is, the fewer it takes. A shape that is the same all along its length hides where they overlap.
+- **`stretch: 0.05` is for a pattern**: the metres after which it repeats, as the links of a chain or the teeth of a rack. Model a whole number of repeats, `link.row(12, [0, 0.05, 0])`. Pieces shift by whole links, so links keep their size and lie on each other. The far end then runs past `to` by up to one repeat. Let that vanish in an anchor or behind a wheel.
+- A chain or hose over a wheel is two parts, one on each side, both `from` the wheel.
+- Pose the ends to look at it: `poses: [{"arm": 35}]`. A name of a part that reaches is no pose, and no clip moves it.
+- In a scene each is a child of the body it begins on, and the script `reach` moves it after the joints. It weighs on that body, collides with nothing and holds nothing up: a ram looks as if it lifted the arm, and the joint does it. Drive the joint, with `motorSpeed` and `maxTorque`.
+- In a file of `model.export` the clips carry it along. Without a clip it stays as it was modelled.
+- It is straight. A slack hose that hangs or bends is not among this: draw it with `spline` as a part of one side, or let it run over a wheel.
 
 ## levels
 

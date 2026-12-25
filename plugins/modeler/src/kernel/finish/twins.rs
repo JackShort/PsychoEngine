@@ -119,6 +119,12 @@ impl<'a> Twins<'a> {
         Self { model, spots, shade, world, bounds, open: model.parts.iter().map(|_| OnceLock::new()).collect() }
     }
     pub fn alike(&self, i: usize, j: usize) -> bool {
+        // The pieces of a stretching part slide over each other, so they must
+        // look the same wherever they rest.
+        let run = |i: usize| self.model.parts[i].reach.as_ref().and_then(|r| r.run).map(|r| r.first);
+        if run(i).is_some() && run(i) == run(j) {
+            return true;
+        }
         same(&self.spots[i], &self.spots[j])
             && self.spots[i].cavities.iter().all(|w| self.company(i, j, f64::from(*w)))
             && self.shaded(i, j)

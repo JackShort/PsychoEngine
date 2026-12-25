@@ -11,6 +11,7 @@ use crate::kernel::{
     glb::{self, Severity},
     levels::{Want, reduce},
     mesh::Set,
+    model::{Target, Track},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -46,6 +47,8 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     }
     let model = &made.model;
     let clips = clips(&file)?;
+    let follows = |t: &Track| matches!(t.target, Target::Part(i) if model.parts[i].reach.is_some());
+    let clips_carry = model.clips.iter().any(|c| c.tracks.iter().any(follows));
     let missing: Vec<&str> = model.clips.iter().map(|c| c.name.as_str()).filter(|n| !clips.iter().any(|c| c == n)).collect();
     let nodes = json!({"parts":model.parts.len(),"sockets":model.parts.iter().map(|p| p.sockets.len()).sum::<usize>(),
         "joints":model.parts.iter().filter(|p| p.joint.is_some()).count(),
@@ -67,6 +70,11 @@ pub fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         let mut notices = vec![];
         if !missing.is_empty() {
             notices.push(format!("These clips move nothing, so the file does not have them: {}.", missing.join(", ")));
+        }
+        let reach: Vec<&str> = made.model.parts.iter().filter(|p| p.reach.as_ref().is_some_and(|r| r.run.is_none_or(|r| r.piece == 0))).map(|p| p.name.as_str()).collect();
+        if !reach.is_empty() {
+            let how = if clips_carry { "The clips have their motion, sampled. Other motion leaves them behind." } else { "The model has no clip that moves them, so they stand as they do at rest." };
+            notices.push(format!("A GLB file has no links between parts, and {} reach between two others. {how}", reach.join(", ")));
         }
         if let Some(text) = shared::plain(&made.model) {
             out["shared"] = json!(record.shared);

@@ -2,6 +2,7 @@
 //! the checks and the previews need. Angles are radians from here on.
 use crate::kernel::{
     doc::{self, ColliderKind, JointKind},
+    reach::{self, Reach},
     solid::{Bounds, Solid},
 };
 use glam::{DAffine3, DQuat, DVec3};
@@ -27,30 +28,30 @@ impl Model {
     /// Part-to-model transforms. `pose` maps part names to joint values in
     /// radians or metres. Missing parts stay at rest.
     pub fn world(&self, pose: &BTreeMap<String, f64>) -> Vec<DAffine3> {
-        let mut out: Vec<DAffine3> = Vec::with_capacity(self.parts.len());
-        for p in &self.parts {
+        reach::world(&self.parts, |_, p| {
             let rest = DAffine3::from_translation(p.origin);
-            let local = match (&p.joint, pose.get(&p.name)) {
+            match (&p.joint, pose.get(&p.name)) {
                 (Some(j), Some(&x)) => rest * j.motion(x),
                 _ => rest,
-            };
-            out.push(p.parent.map_or(local, |i| out[i] * local));
-        }
-        out
+            }
+        })
     }
     /// The body each part belongs to. A joint starts a new one, and every fixed
-    /// part without a parent stands on the same base.
+    /// part without a parent stands on the same base. In a model with joints a
+    /// part that reaches goes its own way too.
     pub fn bodies(&self) -> Vec<usize> {
         let (mut of, mut count, mut base) = (vec![], 0, None);
+        let jointed = self.parts.iter().any(|p| p.joint.is_some());
         for p in &self.parts {
             let join = match (&p.joint, p.parent) {
                 (Some(_), _) => None,
+                (None, Some(_)) if jointed && p.reach.is_some() => None,
                 (None, Some(parent)) => Some(of[parent]),
                 (None, None) => base,
             };
             of.push(join.unwrap_or(count));
             if join.is_none() {
-                if p.joint.is_none() {
+                if p.parent.is_none() && p.joint.is_none() {
                     base = Some(count);
                 }
                 count += 1;
@@ -84,6 +85,8 @@ pub struct Part {
     /// Index into the model's materials for surfaces that name none.
     pub material: Option<u32>,
     pub joint: Option<Joint>,
+    /// In place of a joint, for a part that stays between two others.
+    pub reach: Option<Reach>,
     pub sockets: Vec<Socket>,
     pub decals: Vec<Decal>,
     /// Loose pieces that lie on the solid. Colliders, weight and checks read

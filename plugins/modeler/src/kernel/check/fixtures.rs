@@ -89,6 +89,7 @@ pub fn part(name: &str, solid: Solid) -> Part {
         solid: Arc::new(solid),
         material: Some(0),
         joint: None,
+        reach: None,
         sockets: vec![],
         decals: vec![],
         pelts: vec![],

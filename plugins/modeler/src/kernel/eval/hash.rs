@@ -42,7 +42,7 @@ fn each_ref(op: &mut Op, f: &mut dyn FnMut(&mut Ref)) {
             tools.iter_mut().for_each(f);
         }
         Op::Blend { items, minus, .. } => items.iter_mut().chain(minus).for_each(f),
-        Op::Place { of, from, to, .. } => {
+        Op::Place { of, from, to, .. } | Op::Reach { of, from, to } => {
             f(of);
             from.of.iter_mut().chain(&mut to.of).for_each(f);
         }

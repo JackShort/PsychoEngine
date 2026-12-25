@@ -116,6 +116,8 @@ mod merge_tests;
 #[cfg(all(test, feature = "author"))]
 mod place_tests;
 #[cfg(all(test, feature = "author"))]
+mod reach_tests;
+#[cfg(all(test, feature = "author"))]
 mod record_tests;
 #[cfg(all(test, feature = "author"))]
 mod shared_tests;

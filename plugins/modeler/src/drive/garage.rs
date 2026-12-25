@@ -55,7 +55,7 @@ fn seal(text: &str) -> String {
     world::fingerprint(&text.trim())[..12].to_owned()
 }
 /// A script that says whether anyone has changed it since.
-fn marked(text: &str) -> String {
+pub fn marked(text: &str) -> String {
     format!("{MARK}[{}]\n{text}", seal(text))
 }
 /// Made here, and nobody has touched it.
@@ -64,7 +64,7 @@ pub fn pristine(text: &str) -> bool {
 }
 
 /// Set the parts of `to` that `from` has and leave the others.
-fn lay(to: &mut Value, from: &Value) {
+pub fn lay(to: &mut Value, from: &Value) {
     match (to, from) {
         (Value::Object(to), Value::Object(from)) => {
             for (k, v) in from {

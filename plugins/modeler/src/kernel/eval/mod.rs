@@ -11,6 +11,7 @@ mod cuts;
 mod hash;
 mod inherit;
 mod parts;
+mod reaches;
 mod rig;
 mod store;
 
@@ -56,12 +57,13 @@ pub fn evaluate(doc: &Doc, cache: &mut Cache) -> Result<(Model, Stats)> {
     let made = built.and_then(|built| {
         let mut skeleton = doc.rig.as_ref().map(|r| rig::skeleton(r, doc)).transpose()?;
         let mut parts = parts::resolve(doc, &shapes, cache)?;
-        let clips = clips::resolve(doc, &parts, skeleton.as_ref())?;
+        let mut clips = clips::resolve(doc, &parts, skeleton.as_ref())?;
         let nodes = plan.owner.iter().flatten().count();
         let stats = Stats { nodes, built, reused: nodes - built };
         if let (Some(r), Some(s)) = (&doc.rig, &mut skeleton) {
             rig::bind(r, s, &mut parts, cache);
         }
+        reaches::settle(doc, &mut parts, &mut clips, skeleton.as_ref())?;
         let mut model = Model { parts, materials: doc.materials.clone(), clips, skeleton, finish: None, eyes: None };
         crate::kernel::eye::check(&model)?;
         crate::kernel::eye::hold(&mut model);
@@ -191,7 +193,7 @@ fn line(doc: &Doc, node: Ref) -> Option<u32> {
 }
 /// Every node a part looks at, its own shape first.
 fn reads(p: &doc::Part) -> Vec<Ref> {
-    let anchors = p.sockets.iter().map(|s| &s.anchor).chain(p.decals.iter().map(|d| &d.anchor)).chain(p.joint.iter().map(|j| &j.pivot));
+    let anchors = p.sockets.iter().map(|s| &s.anchor).chain(p.decals.iter().map(|d| &d.anchor)).chain(p.joint.iter().map(|j| &j.pivot)).chain(p.reach.iter().flat_map(|r| [&r.from, &r.to]));
     let coats = p.coats.iter().flat_map(crate::kernel::coat::Coat::shapes);
     [p.node].into_iter().chain(coats).chain(p.colliders.iter().filter_map(|c| c.node)).chain(anchors.flat_map(Anchor::refs)).collect()
 }
@@ -222,7 +224,7 @@ impl Plan {
             for i in (0..doc.nodes.len()).rev() {
                 let Some(part) = part_of[i] else { continue };
                 let inputs = match &doc.nodes[i].op {
-                    Op::Place { of, .. } if !all => vec![*of],
+                    Op::Place { of, .. } | Op::Reach { of, .. } if !all => vec![*of],
                     op => op.inputs(),
                 };
                 for r in inputs {
@@ -395,6 +397,8 @@ fn unknown_part(doc: &Doc, name: &str, what: &str) -> Box<Fault> {
 
 #[cfg(test)]
 mod clip_tests;
+#[cfg(test)]
+pub(in crate::kernel) mod reach_tests;
 #[cfg(test)]
 mod cut_tests;
 #[cfg(test)]

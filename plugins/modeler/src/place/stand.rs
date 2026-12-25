@@ -72,6 +72,10 @@ pub fn clear(p: &Project, stale: &[String], notices: &mut Vec<String>) -> Vec<Va
         ops.push(json!({"op":"reparent","entity":e.id,"preserveWorld":true}));
         notices.push(format!("`{}` hung on `{}`, which the model no longer has. It stays where it is.", e.id, e.parent.as_deref().unwrap_or_default()));
     }
+    // Children first.
+    let deep = |id: &String| std::iter::successors(p.by_id(id), |e| e.parent.as_ref().and_then(|up| p.by_id(up))).take(64).count();
+    let mut stale: Vec<&String> = stale.iter().collect();
+    stale.sort_by_key(|id| std::cmp::Reverse(deep(id)));
     ops.extend(stale.iter().map(|id| json!({"op":"remove","entity":id})));
     ops
 }

@@ -100,6 +100,7 @@ pub fn part(name: &str, solid: Solid, origin: DVec3) -> Part {
         solid: Arc::new(solid),
         material: None,
         joint: None,
+        reach: None,
         sockets: vec![],
         decals: vec![],
         pelts: vec![],

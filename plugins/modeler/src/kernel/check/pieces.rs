@@ -23,7 +23,9 @@ pub fn findings(model: &Model, doc: &Doc) -> Option<Finding> {
     let moved = |t: Target| matches!(t, Target::Part(i) if lead(of[i]) != Some(i));
     let apart = model.skeleton.is_some() || model.clips.iter().flat_map(|c| &c.tracks).any(|t| moved(t.target));
     let mut used: BTreeMap<usize, BTreeSet<Option<u32>>> = BTreeMap::new();
-    for (i, p) in model.parts.iter().enumerate() {
+    // All further pieces of a part that stretches share those of the second.
+    let shared = |i: usize| model.parts[i].reach.as_ref().and_then(|r| r.run).is_some_and(|r| r.piece > 1);
+    for (i, p) in model.parts.iter().enumerate().filter(|(i, _)| !shared(*i)) {
         let all = used.entry(if apart { i } else { of[i] }).or_default();
         all.extend(p.solid.surfaces.iter().map(|s| s.material.or(p.material)));
     }
@@ -37,7 +39,7 @@ pub fn findings(model: &Model, doc: &Doc) -> Option<Finding> {
         let node = doc.parts.iter().find(|p| p.name == model.parts[i].name)?.node;
         doc.nodes.get(node as usize)?.line
     };
-    let fixed = |i: usize| model.parts[i].joint.is_none();
+    let fixed = |i: usize| model.parts[i].joint.is_none() && model.parts[i].reach.is_none();
     let mut lines: BTreeMap<Option<u32>, Vec<(usize, usize)>> = BTreeMap::new();
     for (&k, m) in used.iter().filter(|(k, _)| apart || !fixed(lead(**k))) {
         lines.entry(line(lead(k))).or_default().push((lead(k), m.len()));

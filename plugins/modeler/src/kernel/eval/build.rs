@@ -7,6 +7,7 @@ use crate::kernel::{
     fault::{Fault, Result},
     organic,
     place::{self, Frame, SIDES, Shape},
+    reach,
     shapes,
     solid::{Bounds, MAX_TRIANGLES, Solid},
 };
@@ -132,6 +133,18 @@ fn make(op: &Op, inputs: &[&Shape], remark: &mut Option<Remark>, read: &Option<c
             {
                 place::transform(&mut s, DAffine3::from_translation(to.normal * (gap - free)));
             }
+            s
+        }
+        Op::Reach { from, to, .. } => {
+            let mut rest = inputs[1..].iter();
+            let mut read = |a: &Anchor| place::frame(a, a.of.and_then(|_| rest.next().copied())).map(|f| f.point);
+            let (from, to) = (read(from)?, read(to)?);
+            let Some(turn) = reach::stand(to - from) else {
+                return Err(Fault::new("reach_nowhere", format!("The two places that it reaches between are one point, {:?}, so there is no way to turn it.", from.to_array().map(|x| (x * 1e4).round() / 1e4)))
+                    .fix("reach: { from: boom.at(\"pin\"), to: stick.at(\"pin\") }, with a distance between the two"));
+            };
+            let mut s = of();
+            place::transform(&mut s, DAffine3::from_rotation_translation(turn, from));
             s
         }
         Op::Mirror { axis, at, both, .. } => {

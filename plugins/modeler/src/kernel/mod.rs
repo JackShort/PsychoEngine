@@ -33,6 +33,7 @@ pub mod photo;
 pub mod place;
 pub mod preview;
 pub mod profile;
+pub mod reach;
 pub mod recipe;
 pub mod shade;
 pub mod shading;

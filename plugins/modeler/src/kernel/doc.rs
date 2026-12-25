@@ -258,6 +258,9 @@ pub enum Op {
     /// Move `of` the way the assembly `to` was moved since it was made. Its
     /// mark [`HOME`] remembers where it started.
     Follow { of: Ref, to: Ref },
+    /// Stand an upright shape between two places: its origin on `from`, and +Y
+    /// toward `to`. Its front stays in front as far as that allows.
+    Reach { of: Ref, from: Anchor, to: Anchor },
     /// Add a named anchor to a shape.
     Mark { of: Ref, name: String, point: Point3, normal: Point3 },
 }
@@ -278,7 +281,7 @@ impl Op {
             Self::Follow { of, to } => vec![*of, *to],
             Self::Cut { from, tools, .. } => [&[*from], tools.as_slice()].concat(),
             Self::Blend { items, minus, .. } => [items.as_slice(), minus].concat(),
-            Self::Place { of, from, to, .. } => {
+            Self::Place { of, from, to, .. } | Self::Reach { of, from, to } => {
                 [Some(*of), from.of, to.of].into_iter().flatten().collect()
             }
             Self::Slice { of, .. } | Self::Bevel { of, .. } | Self::Shell { of, .. } | Self::Bend { of, .. }
@@ -503,6 +506,10 @@ pub struct Part {
     pub material: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint: Option<Joint>,
+    /// Instead of a joint: the part stays between two places. Its `parent` has
+    /// the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Reach>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sockets: Vec<Socket>,
     /// Lettering, signs and small fittings drawn into the texture.
@@ -519,6 +526,21 @@ pub struct Part {
     /// Kilograms at the size it was modelled. None weighs it by its volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+}
+/// A part that turns to a place on another part wherever joints or a clip put
+/// that, such as half of a ram, or a chain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reach {
+    /// Where the part begins, on its parent.
+    pub from: Anchor,
+    pub to: Anchor,
+    /// The part that `to` is on.
+    pub on: String,
+    /// Metres after which its pattern repeats, for a part that ends at `to` at
+    /// any distance. 0 has no pattern. None only turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<f64>,
 }
 /// The kilograms that a part may state, as many as a body can have.
 pub const MASS: std::ops::RangeInclusive<f64> = 0.001..=1e6;
