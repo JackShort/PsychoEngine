@@ -35,6 +35,8 @@ pub struct World {
     homes: HashMap<String, Cell>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
+    /// The bodies of the cells nearby, see `bodies`.
+    bodies: Mutex<Map<Cell, Bodies>>,
     /// Shared derived data for every region of this world.
     pub(super) memo: Mutex<content::Memo>,
     pub(super) cooked: cooked::Catalog,
@@ -127,6 +129,7 @@ impl World {
             homes: HashMap::new(),
             stamped: stream.stamps.iter().map(|s| s.id.clone()).collect(),
             cache: Mutex::new(Map::new()),
+            bodies: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
             cooked: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -401,6 +404,24 @@ impl World {
         let held = self.cache.lock().unwrap().get(&c).cloned();
         held.map_or_else(|| Content::new(self, c).map(Arc::new), Ok)
     }
+    /// The bodies of a cell as physics takes them, each at the place of its entity in the content.
+    /// A mesh among them takes long to make. They never change, so every run and every visit shares
+    /// them. `None` stands for an entity without a body and for a body that physics refuses.
+    pub(super) fn bodies(&self, content: &Content) -> Bodies {
+        if let Some(made) = self.bodies.lock().unwrap().get(&content.cell) {
+            return made.clone();
+        }
+        let make = |e: &Entity| crate::physics::SharedBody::new(e.components.body.clone()?).ok();
+        let made = content.entities.iter().map(make).collect::<Bodies>();
+        self.bodies.lock().unwrap().entry(content.cell).or_insert(made).clone()
+    }
+    pub(super) fn has_bodies(&self, c: Cell) -> bool {
+        self.bodies.lock().unwrap().contains_key(&c)
+    }
+    /// Forget the bodies of cells further than `keep` from `around`. Those in use stay with their run.
+    pub(super) fn trim_bodies(&self, around: Cell, keep: u32) {
+        self.bodies.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
+    }
     pub fn cached(&self, c: Cell) -> bool {
         self.cache.lock().unwrap().contains_key(&c)
     }
@@ -408,6 +429,7 @@ impl World {
     pub fn trim(&self, around: Cell, keep: u32) {
         self.cache.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
         self.memo.lock().unwrap().trim(around, keep);
+        self.trim_bodies(around, keep);
         if keep == 0 {
             *self.ground_cache.lock().unwrap() = None;
             *self.region_cache.lock().unwrap() = None;
@@ -421,6 +443,8 @@ impl World {
         self.roots.get(&c).into_iter().flatten().map(|r| (r.tree.as_slice(), r.local))
     }
 }
+
+pub(super) type Bodies = Arc<[Option<crate::physics::SharedBody>]>;
 
 /// Everything a cell contributes, in cell-local metres.
 pub struct Content {

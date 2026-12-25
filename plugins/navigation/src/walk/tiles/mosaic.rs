@@ -395,10 +395,10 @@ impl Mosaic {
             }
         }
         let mut out = Self { side, width: grid.width, placed, table, squares, over };
-        for k in 0..out.placed.len() {
-            let near = out.near(k);
-            let cell = out.placed[k].cell;
-            let known = prev.and_then(|p| {
+        let near = (0..out.placed.len()).map(|k| out.near(k)).collect::<Vec<_>>();
+        let known = |k: usize| {
+            let (near, cell) = (&near[k], out.placed[k].cell);
+            prev.and_then(|p| {
                 let old = &p.placed[p.placed.binary_search_by_key(&cell, |v| v.cell).ok()?].rim;
                 let same = |(n, (c, piece)): (&u32, &([i32; 3], Arc<Piece>))| {
                     let now = &out.placed[*n as usize];
@@ -406,8 +406,16 @@ impl Mosaic {
                 };
                 (old.level == origin[1] && old.near.len() == near.len() && near.iter().zip(&old.near).all(same))
                     .then(|| old.clone())
-            });
-            let rim = known.unwrap_or_else(|| Arc::new(out.rim(k, &near, origin[1])));
+            })
+        };
+        let known = (0..out.placed.len()).map(known).collect::<Vec<_>>();
+        #[cfg(test)]
+        RIMS.set(RIMS.get() + known.iter().filter(|rim| rim.is_none()).count());
+        // Rims don't depend on each other.
+        let rims = world::parallel::par_map_indexed(&known, 2, |k, known| {
+            known.clone().unwrap_or_else(|| Arc::new(out.rim(k, &near[k], origin[1])))
+        });
+        for (k, (rim, near)) in rims.into_iter().zip(&near).enumerate() {
             let bases = near.iter().map(|&n| out.placed[n as usize].base).collect();
             let p = &mut out.placed[k];
             p.listed = rim.listed.clone();
@@ -440,8 +448,6 @@ impl Mosaic {
     /// Work out the steps of a cell that lead over its rim, those that its neighbours have into it
     /// without one back, and with them all that its masks leave out.
     fn rim(&self, k: usize, near: &[u32], level: i32) -> Rim {
-        #[cfg(test)]
-        RIMS.set(RIMS.get() + 1);
         let side = self.side as i32;
         let here = &self.placed[k];
         let near = near.iter().map(|&n| &self.placed[n as usize]).collect::<Vec<_>>();

@@ -23,7 +23,7 @@ impl World {
     // Baking one tile also visits its neighbours' static content. Those
     // neighbours still need their own walk data when the focus approaches.
     pub(super) fn needs_warm(&self, c: Cell) -> bool {
-        !self.cached(c) || config(self).is_some() && !self.memo.lock().unwrap().tiles.contains_key(&c)
+        !self.cached(c) || !self.has_bodies(c) || config(self).is_some() && !self.memo.lock().unwrap().tiles.contains_key(&c)
     }
     /// How many tiles this world baked itself.
     pub fn baked(&self) -> u64 {

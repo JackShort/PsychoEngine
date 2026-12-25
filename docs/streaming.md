@@ -56,7 +56,7 @@ Scripts see frame coordinates. Hold far destinations as a cell and local positio
 
 ## Determinism and loading
 
-Authoritative content comes only from `world.json`. A cell's content, its ground patch and its navigation tile are pure functions of the catalogue, derived on first use and cached. Natively, including in the desktop player, a worker thread warms the cells around the focus between ticks. A Wasm host warms them in `prepareLevel`. A tick whose cells are not warm derives them itself. A cold, delayed or trimmed cache changes wall time only. The test `delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged` drives a recorded route with a 40 ms delay per cell and a cache emptied every seven ticks, and compares every tick's digest with a warm run, a seek and a restored recording.
+Authoritative content comes only from `world.json`. A cell's content, its ground patch, its navigation tile and the bodies of its entities are pure functions of the catalogue, derived on first use and cached. The bodies are kept only for the cells nearby, since their meshes take much memory. Natively, including in the desktop player, a worker thread warms the cells around the focus between ticks. A Wasm host warms them in `prepareLevel`. A tick whose cells are not warm derives them itself. A cold, delayed or trimmed cache changes wall time only. The test `delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged` drives a recorded route with a 40 ms delay per cell and a cache emptied every seven ticks, and compares every tick's digest with a warm run, a seek and a restored recording.
 
 Visuals come from separate packages and may arrive late. They never touch the simulation.
 

@@ -24,7 +24,7 @@ pub(crate) mod animated;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
-use mesh::SharedBody;
+pub(crate) use mesh::SharedBody;
 pub(crate) use mesh::Ready;
 pub(crate) use mesh::text;
 mod motion;
@@ -1341,6 +1341,26 @@ impl Physics {
         translation: [f32; 3],
         rotation: [f32; 4],
     ) -> Result<()> {
+        self.place(id, body, translation, rotation, || SharedBody::new(body.clone()))
+    }
+    /// The same as `insert`, for a body that was made ahead of time.
+    pub(crate) fn insert_made(
+        &mut self,
+        id: &str,
+        body: &SharedBody,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    ) -> Result<()> {
+        self.place(id, body, translation, rotation, || Ok(body.clone()))
+    }
+    fn place(
+        &mut self,
+        id: &str,
+        body: &Body,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        made: impl FnOnce() -> Result<SharedBody>,
+    ) -> Result<()> {
         let limit = self.max_bodies();
         if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= limit {
             return Err(format!(
@@ -1366,7 +1386,7 @@ impl Physics {
         };
         let entry = Entry {
             pose,
-            body: SharedBody::new(body.clone())?,
+            body: made()?,
             force: [0.; 3],
             torque: [0.; 3],
             quiet: 0,

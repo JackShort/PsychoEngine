@@ -304,6 +304,7 @@ impl Arcade {
         &mut self,
         stage: &Stage,
         e: &crate::Entity,
+        made: Option<&crate::physics::SharedBody>,
         translation: [f32; 3],
         rotation: [f32; 4],
         scale: [f32; 3],
@@ -313,7 +314,10 @@ impl Arcade {
         let rotation = glam::Quat::from_array(rotation).normalize().to_array();
         let pooled = c.driver.as_ref().is_some_and(|d| d.pool.is_some());
         if let Some(b) = &c.body {
-            self.physics.insert(&e.id, b, translation, rotation)?;
+            match made {
+                Some(made) => self.physics.insert_made(&e.id, made, translation, rotation)?,
+                None => self.physics.insert(&e.id, b, translation, rotation)?,
+            }
             if pooled {
                 self.physics.apply(&e.id, crate::BodyAction::Enabled(false))?;
             }
@@ -357,6 +361,8 @@ impl Arcade {
         tick: u32,
     ) -> Result<usize> {
         let sg = stage.hierarchy.enabled;
+        let bodies = stage.level.as_ref().and_then(|c| c.stream.as_ref()).map(|r| r.world.bodies(content));
+        let made = |i: usize| bodies.as_ref()?[i].as_ref();
         let root = &content.entities[start];
         let r_q = glam::Quat::from_array(root_rot).normalize();
         let r_s = glam::Vec3::from_array(root.components.transform.scale);
@@ -366,6 +372,7 @@ impl Arcade {
             self.insert_actor_scaled(
                 stage,
                 root,
+                made(start),
                 root_at,
                 r_q.to_array(),
                 root.components.transform.scale,
@@ -376,7 +383,7 @@ impl Arcade {
         if end > start + 1 {
             let mut frames: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
             frames.insert(root.id.as_str(), (glam::Vec3::from_array(root_at), r_q, r_s));
-            for child in &content.entities[start + 1..end] {
+            for (i, child) in content.entities[..end].iter().enumerate().skip(start + 1) {
                 let (pt, pq, ps) = child
                     .parent
                     .as_deref()
@@ -408,7 +415,7 @@ impl Arcade {
                             },
                         );
                     }
-                    self.insert_actor_scaled(stage, child, wt.to_array(), wq.to_array(), ws.to_array(), tick)?;
+                    self.insert_actor_scaled(stage, child, made(i), wt.to_array(), wq.to_array(), ws.to_array(), tick)?;
                     count += 1;
                 }
             }

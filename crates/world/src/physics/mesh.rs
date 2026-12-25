@@ -11,7 +11,7 @@ mod tree;
 pub(super) use tree::{MeshTree, slab};
 
 #[derive(Clone, Debug)]
-pub(super) struct SharedBody(Arc<Definition>);
+pub(crate) struct SharedBody(Arc<Definition>);
 #[allow(dead_code)]
 pub(super) struct Identity(std::sync::Weak<Definition>);
 #[derive(Debug)]
@@ -112,14 +112,14 @@ impl SharedBody {
     /// Names this definition for as long as the name is held, without keeping
     /// its geometry. Definitions never change, so one name means one shape.
     #[allow(dead_code)]
-    pub fn identity(&self) -> Identity {
+    pub(super) fn identity(&self) -> Identity {
         Identity(Arc::downgrade(&self.0))
     }
     #[allow(dead_code)]
-    pub fn is(&self, known: &Identity) -> bool {
+    pub(super) fn is(&self, known: &Identity) -> bool {
         std::ptr::eq(Arc::as_ptr(&self.0), known.0.as_ptr())
     }
-    pub fn hull(&self) -> Option<&convex::Hull> {
+    pub(super) fn hull(&self) -> Option<&convex::Hull> {
         self.0.hull.as_deref()
     }
     pub fn moments(&self) -> V {
@@ -128,7 +128,7 @@ impl SharedBody {
     pub fn orientation(&self) -> Option<[f32; 4]> {
         self.0.orientation
     }
-    pub fn tree(&self) -> Option<&MeshTree> {
+    pub(super) fn tree(&self) -> Option<&MeshTree> {
         self.0.index.as_deref()
     }
 }

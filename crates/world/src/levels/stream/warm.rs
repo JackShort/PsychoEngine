@@ -39,7 +39,7 @@ impl World {
                     if pause > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
                     }
-                    if w.needs_warm(c) && w.content(c).is_ok() && w.tile(c).is_ok() {
+                    if w.needs_warm(c) && w.ready(c).is_ok() {
                         w.queue.lock().unwrap().derived += 1;
                     }
                 }
@@ -57,12 +57,15 @@ impl World {
             if self.needs_warm(c) {
                 // Count attempts even when static content was already present.
                 done += 1;
-                if self.content(c).is_ok() {
-                    let _ = self.tile(c);
-                }
+                let _ = self.ready(c);
             }
         }
         done
+    }
+    /// Derive all that a cell needs to come in.
+    fn ready(&self, c: Cell) -> Result<()> {
+        self.bodies(&*self.content(c)?);
+        self.tile(c).map(drop)
     }
     pub fn warming(&self) -> usize {
         self.queue.lock().unwrap().wanted.len()
@@ -89,5 +92,10 @@ pub fn prefetch(region: &Region, game: &crate::Arcade) {
     list.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     list.truncate(w.stream.budget.max_live as usize);
     w.trim(foci[0].cell, reach + w.stream.recenter() + 1);
+    // Their meshes take much memory, so only the cells that may come in next have them. The other
+    // foci can be further away.
+    if foci.len() == 1 {
+        w.trim_bodies(foci[0].cell, reach);
+    }
     w.warm(list.into_iter().map(|v| v.0).collect())
 }
