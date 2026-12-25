@@ -132,8 +132,8 @@ def main():
                 assert holes == 0 and sum(met) > .4 * len(met)
                 for a, b in zip(bands(drawn, met), bands(traced, met)):
                     print("  drawn", a and [round(v, 3) for v in a], "traced", b and [round(v, 3) for v in b])
-                    # Grass sends back so little blue that a hundredth more is a third of it.
-                    assert a is None or all(.7 < v / max(w, 1e-3) < 1.3 or abs(v - w) < .02 for v, w in zip(b, a)), (a, b)
+                    # Grass sends back so little blue that a few thousandths more are a tenth of it.
+                    assert a is None or all(.88 < v / max(w, 1e-3) < 1.12 or abs(v - w) < .008 for v, w in zip(b, a)), (a, b)
                 far = max(math.dist(p[:3], VIEWS[view]["eye"]) for p, m in zip(traced.rows["position"], met) if m)
                 print("  farthest", round(far), "m")
                 assert view == "near" or far > 500

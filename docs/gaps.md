@@ -46,7 +46,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 - **A tower 4 m wide loses its true tint on the ground within 8 m of it,** where the wide probe grid lights the ground. The error there went from 13 to 18 percent when small objects stopped tinting it. Figures that aren't traced, those with `Driver` or all of them with mesh tracing off, still tint the ground a little. *Small, low priority.*
 - **What streamed ground pays for its light.** It reads the probes at every pixel, as models do. At 1920 by 1080 on a busy M2 Max the forward pass takes 1.0 to 1.4 ms. Reading them at the corners from 40 to 80 m on was tried on 23 December 2026: it gains nothing where ground fills the picture and 0.2 to 0.3 ms from high cameras, and it lets light onto the floors of long halls. Nobody has measured a phone. *Small, low priority.*
-- **Streamed ground is a little darker than the path tracer shows it.** Measured on 24 December in `tests/e2e/path_tracer_world.py`, over nine bands of two pictures of open meadows: red lies up to 10 percent lower, green up to 8, and blue, of which grass has little, up to 25 percent, which is at most 0.016 of linear light. The cause isn't known. Light from the sky is the first thing to look at, because a similar amount, 0.01 to 0.02, is missing in all three colours.
 
 ### Smaller rendering items
 

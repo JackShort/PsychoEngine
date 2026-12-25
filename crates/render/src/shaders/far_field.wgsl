@@ -660,18 +660,19 @@ fn light(v: V, m: Matter) -> Pixel {
     let ndh = max(dot(n, H), 0.0);
     let hdv = max(dot(H, Vdir), 0.0);
 
-    // Calibrated PBR-like direct diffuse + GGX specular + bounce and sky light.
+    // Matte light and the highlight of the sun, then bounce and sky light.
     let f0 = mix(vec3f(0.04), albedo, metallic);
     let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - hdv, 5.0);
     let a = max(roughness * roughness, 0.006);
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let ndf = a2 / max(FAR_PI * denom * denom, 1e-4);
-    let vis = 0.25 / max(ndl * ndv + 0.12, 0.12);
+    // Shadowing and masking of the facets as in pt_ggx (path_trace.wgsl).
+    let vis = 0.5 / max(ndl * sqrt(a2 + (1.0 - a2) * ndv * ndv) + ndv * sqrt(a2 + (1.0 - a2) * ndl * ndl), 1e-4);
     let spec = min(fresnel * (ndf * vis), vec3f(4.0));
 
-    let direct_diff = albedo * (1.0 - metallic) * u.direct.rgb * (ndl * 0.32 * shadow);
-    let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
+    let direct_diff = albedo * (1.0 - metallic) * u.direct.rgb * (ndl / FAR_PI * shadow);
+    let direct_spec = spec * u.direct.rgb * (ndl * shadow);
     let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
 
     let around = far_around(Fill(v.red, v.green, v.blue, v.balance), v.p, n, n, Vdir, f0, roughness);
