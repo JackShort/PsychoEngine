@@ -11,6 +11,9 @@ part(\"door\", box(0.5, 0.6, 0.03).at([0, 0.3, -0.216]), { material: material(\"
 
 fn player() -> bool {
     let found = desktop::local().is_ok();
+    if found {
+        card_turn::take_all();
+    }
     if !found {
         println!("no native player, so nothing was drawn by the game's renderer");
     }

@@ -197,6 +197,8 @@ fn tidy(current: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn a_stopped_run_goes_after_a_day_and_one_under_way_stays() {
@@ -207,7 +209,12 @@ mod tests {
             fs::write(folder.join("00000.volume"), "frame").unwrap();
         }
         fs::write(current.join(RUN), "{}").unwrap();
-        fs::File::open(&stopped).unwrap().set_modified(SystemTime::now() - ABANDONED * 2).unwrap();
+        let mut open = fs::OpenOptions::new();
+        open.read(true);
+        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, here to write its attributes.
+        #[cfg(windows)]
+        open.custom_flags(0x0200_0000).access_mode(0x100);
+        open.open(&stopped).unwrap().set_modified(SystemTime::now() - ABANDONED * 2).unwrap();
         tidy(&current).unwrap();
         let left = [&current, &stopped, &under_way].map(|f| f.exists());
         fs::remove_dir_all(&kept).unwrap();

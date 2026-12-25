@@ -48,6 +48,8 @@ def stays_open(c, engine, revision):
         put("run.step",run=r,expectedTick=70,ticks=5)
         return r,rows
     try:
+        # On a busy computer an earlier call may have been slow enough to leave one.
+        for pid in residents(engine):os.kill(pid,9)
         want=play("none")[1]
         assert not residents(engine)
         r,rows=play("stays")

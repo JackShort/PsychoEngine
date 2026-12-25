@@ -350,6 +350,7 @@ mod tests {
         let read = |v: &Value| fs::read(v.as_str().unwrap()).unwrap();
         assert_eq!((read(&out["previews"][0]), read(&out["previews"][1])), (b"one".to_vec(), b"two".to_vec()));
         assert_eq!(out["paths"]["depth"], out["previews"][1]);
+        drop((db, service));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
