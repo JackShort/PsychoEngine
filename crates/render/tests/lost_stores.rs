@@ -3,13 +3,15 @@
 //! `shades[side]=umbra(..)`, one component of a vector chosen by an index, in
 //! a loop that ran once or twice depending on the surface: the translated
 //! shader was correct, and the value never arrived. Skin and hair stood in no
-//! shadow. The same store in a loop of a fixed length arrives, so an index
-//! that such a loop counts is let through. So is an array, and a buffer.
+//! shadow. A fixed length alone does not help: `v[min(k,1u)]=x` in a loop of
+//! six rounds got lost as well. Where the index was the counter itself of a
+//! loop up to a number, the value always arrived, so that is let through. So
+//! is an array, and a buffer.
 //!
 //! Instead write the component by name (`if far{v.y=x;}else{v.x=x;}`), take
 //! an array, or pick the vector: `v=select(v,vec3f(x),vec3u(0u,1u,2u)==vec3u(k))`.
 //!
-//! It reads the text of the `.wgsl` files, and none that Rust puts together.
+//! It reads the shaders in files of their own and those written inside Rust.
 use std::path::{Path, PathBuf};
 
 fn word(c: char) -> bool {
@@ -134,7 +136,7 @@ fn files(folder: &Path, out: &mut Vec<PathBuf>) {
             if !matches!(path.file_name().and_then(|n| n.to_str()), Some("target" | "node_modules")) {
                 files(&path, out);
             }
-        } else if path.extension().is_some_and(|e| e == "wgsl") {
+        } else if path.extension().is_some_and(|e| e == "wgsl" || e == "rs") && !path.ends_with(file!().rsplit(['/', '\\']).next().unwrap()) {
             out.push(path);
         }
     }
@@ -146,7 +148,8 @@ fn no_shader_stores_to_a_component_that_a_driver_loses() {
     let mut list = vec![];
     files(&root.join("crates"), &mut list);
     files(&root.join("plugins"), &mut list);
-    assert!(list.len() > 50, "only {} shaders found", list.len());
+    let shaders = list.iter().filter(|p| p.extension().is_some_and(|e| e == "wgsl")).count();
+    assert!(shaders > 50 && list.len() > 2 * shaders, "only {shaders} shaders among {} files found", list.len());
     let mut found = vec![];
     for path in list {
         let text = std::fs::read_to_string(&path).unwrap();
@@ -163,6 +166,7 @@ fn it_knows_the_store_that_got_lost() {
     for lost in [
         "var v=vec2f(1.);for(var k=0u;k<n;k++){v[k]=1.;}",
         "var v:vec3f;let k=n;v[k]+=1.;",
+        "var v=vec2f(1.);for(var k=0u;k<6u;k++){v[min(k,1u)]=1.;}",
         "var v=n*2.;v[n]=1.;",
         "var s:S;s.n[n]=1.;",
         "var a:array<vec4f,2>;for(var i=0u;i<2u;i++){a[i][n]=1.;}",
