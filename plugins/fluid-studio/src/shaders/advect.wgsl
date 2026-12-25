@@ -123,3 +123,22 @@ fn wind_or(i:u32)->vec3f{return select(from_[i].xyz,step.wind.xyz,i<512u);}
  }
  to[i]=out-calm(b,c);
 }
+// Marks that drift with the gas: how far it has come since they were laid, in
+// metres. Gas counts far more than the air it draws in, or fresh air would tear
+// the marks at the edge. `from_` and `there` hold the two sets.
+@group(0) @binding(9) var<storage,read_write> also:array<vec4f>;
+@group(0) @binding(10) var<storage,read> gas:array<vec4f>;
+@compute @workgroup_size(8,8,4) fn carry(id:Id){
+ let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);
+ if kinds[i]>=SOLID{to[i]=vec4f(0.);also[i]=vec4f(0.);return;}
+ let p=vec3f(c)+.5;let q=trace(b,p,own_speed(b,c),1.);
+ let k=corner(q-.5);var one=vec3f(0.);var two=vec3f(0.);var all_of=0.;
+ for(var n=0;n<8;n++){
+  let j=cell(b,k.base+offset(n));
+  if kinds[j]>=SOLID{continue;}
+  let g=gas[j];let w=weight(k.f,n)*(1e-4+g.x+g.z+g.w);
+  one+=w*from_[j].xyz;two+=w*there[j].xyz;all_of+=w;
+ }
+ let way=(p-q)*step.h;let all_=max(all_of,1e-9);
+ to[i]=vec4f(step.clear.y*(one/all_+way),0.);also[i]=vec4f(step.clear.z*(two/all_+way),0.);
+}

@@ -1,7 +1,7 @@
 //! The tool in the authoring player: starting it, hearing how far it is, and
 //! the folder where its runs are kept.
 use crate::{
-    doc::Doc,
+    doc::{Detail, Doc},
     order::{ORDER, Order, RUN, Run, Shot, TOOL, Word},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,8 +35,10 @@ pub struct Place {
 }
 pub fn place(db: &Db, doc: &Doc) -> Result<Place> {
     let (player, sha) = desktop::tool(TOOL)?;
-    // How it looks changes only the pictures.
-    let bare = Doc { look: Default::default(), ..doc.clone() };
+    // How it looks changes only the pictures. Of the detail, the simulation
+    // only has to know that there is any.
+    let detail = doc.detail.as_ref().map(|_| Detail { size: 0., depth: 0., rough: 0. });
+    let bare = Doc { look: Default::default(), detail, ..doc.clone() };
     let key = blake3::hash(format!("{sha}{}", serde_json::to_string(&bare)?).as_bytes()).to_hex()[..24].to_owned();
     Ok(Place { player, run: project::local(&db.root, &format!("{KEPT}/{key}"))? })
 }

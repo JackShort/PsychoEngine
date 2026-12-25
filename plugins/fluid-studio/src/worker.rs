@@ -4,7 +4,7 @@ use crate::{
     gpu::{
         Gpu,
         draw::{Lamps, Painter, Scene},
-        solver::{Solver, Stop, Take},
+        solver::{Stop, Take},
     },
     order::{self, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
     volume::Volume,
@@ -155,10 +155,10 @@ fn simulate(gpu: &Gpu, order: &Order, frames: &[u32], say: &mut dyn FnMut(&Word)
                     if frame <= 0 {
                         return Err(format!(
                             "the memory is full before the first picture: {bricks} bricks and room for {room}. Give fluid({{ memory: {} }}) in MiB, larger cells, or a shorter warm",
-                            Solver::memory(bricks).next_multiple_of(256)
+                            take.solver.memory(bricks).next_multiple_of(256)
                         ));
                     }
-                    run.limited = Some(Limited { frame: frame as u32, bricks, room, needs: Solver::memory(bricks) });
+                    run.limited = Some(Limited { frame: frame as u32, bricks, room, needs: take.solver.memory(bricks) });
                     break;
                 }
                 Err(Stop::Failed(reason)) => return Err(reason),

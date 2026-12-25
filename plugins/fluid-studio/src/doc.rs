@@ -33,6 +33,9 @@ pub struct Doc {
     pub colliders: Vec<Collider>,
     pub forces: Vec<Force>,
     pub repeat: Option<Repeat>,
+    /// Shape finer than the cells, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
     pub look: Look,
 }
 impl Default for Doc {
@@ -55,6 +58,7 @@ impl Default for Doc {
             colliders: vec![],
             forces: vec![],
             repeat: None,
+            detail: None,
             look: Look::default(),
         }
     }
@@ -275,6 +279,19 @@ pub struct Repeat {
     pub seconds: f32,
     /// Seconds before the end in which the gas is led back to the start.
     pub blend: f32,
+}
+/// Round bumps of many sizes on the skin of the gas, with creases between them.
+/// They are cut when a picture is drawn, so they can be finer than a cell. The
+/// simulation carries marks along, by which they drift with the gas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Detail {
+    /// Width of the largest bumps in metres.
+    pub size: f32,
+    /// How deep the creases go, as a share of the size.
+    pub depth: f32,
+    /// How much the finer bumps count beside the next larger ones.
+    pub rough: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

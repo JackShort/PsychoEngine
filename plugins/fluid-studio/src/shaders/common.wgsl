@@ -22,7 +22,7 @@ struct Step{
  shred:vec4f,
  // Where the two patterns of each noise lie in the tile.
  shifts:array<vec4f,4>,
- // Smoke that goes each second.
+ // Smoke that goes each second. y and z: 0 where the marks are laid anew.
  clear:vec4f,
 }
 struct Force{

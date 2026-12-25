@@ -85,6 +85,8 @@ Space is divided into bricks of 8 × 8 × 8 cells. Only bricks with gas in them,
 
 Each step moves the gas along the flow, there and back, to halve the error (Selle and others 2008). Fuel burns, heats the gas and makes it swell (after Feldman, O'Brien and Arikan 2003). Lift, whirls (Fedkiw, Stam and Jensen 2001) and the forces of the recipe act. Fourth differences take out waves of two cells, which the cells cannot carry. Without that they stand as combs in slow gas, the whirls feed on them, and within seconds they rub the edge of old smoke into haze. What drifting adds to the smoke or the heat, or takes from them, is measured in each step and corrected. A multigrid solver (after McAdams, Sifakis and Teran 2010) then finds the pressure on the sparse bricks. What it leaves over is measured in every step and reported as `divergence`.
 
+`detail` adds shape that the cells are too coarse for. The simulation carries two sets of marks with the gas, which say how far each bit has drifted since they were laid. A picture looks up a pattern of round bumps at the place where the gas came from, so the bumps move with it. Before the flow has pulled the pattern out of shape, a set is laid anew, and the two take turns so that this cannot be seen (after Neyret 2003). In a crease, a point shows the gas that lies further out. Detail therefore cuts into the smoke, and into the fire in it, and adds none. The bumps shade each other, and the sky reaches less far into the creases. The gas is made round over one cell first, or thick smoke would show the steps of the grid.
+
 The same recipe gives the same `digest` on the same machine. Another graphics card rounds differently.
 
 ## Where things are kept
@@ -99,6 +101,7 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 
 - **Time.** 60 to 90 ms for a million cells and a step. The campfire recipe with cells of 1.75 cm took two minutes for 4 s, the explosion with cells of 6 cm less than two for 2.5 s.
 - **Memory.** 100 to 150 MiB for a million cells. The largest run so far held 24,688 bricks, 12.6 million cells, in 1.9 GiB.
+- **Detail.** A blast of 36 m with cells of 25 cm took 16.1 s without and 17.5 s with it, and 12 % more room on the disk. Pictures take three to four times as long, a second each at 960 pixels.
 - **Pressure.** On average 0.005 1/s of swelling is left in a plume and 0.02 in an explosion. The worst step of the explosion recipe left 7 % of what it had to take out, others 1 to 3 %.
 - **Smoke and heat.** A puff that only drifts keeps its smoke and its heat to 0.02 % over 3 s.
 - **Films.** The three recipes baked to sheets of 2048 pixels take 1.8 to 3 MB of a download and 12 MB on the graphics card. A bake simulates the run a second time and took two and a half to eleven minutes. Baking again from the same run, to another name or size, took one.
@@ -111,9 +114,11 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - Sources and colliders are simple shapes. Models cannot be used yet.
 - Pictures approximate how light bounces inside smoke. The path tracer does not draw these volumes yet.
 - A baked film shows one side. There are no directions of movement between its pictures, so with few of them fast flames fade into one another instead of moving.
-- Up close, fast flames show faint stripes along the cells. Smaller cells hide them.
+- Up close, fast flames show faint stripes along the cells. Smaller cells or `detail` hide them.
+- Without `detail`, the sunny side of smoke that hides everything within a cell or two is a third too dark, or more. How much light arrives is known once for each cell there. With it, 6 to 11 % are missing.
+- `detail` needs smoke that is thick enough to hide what is behind it. On thin smoke it can hardly be seen.
 - `standard` and `high` runs of large scenes take minutes. Begin with `draft`.
 
 ## Tests
 
-`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.
+`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, thousands of bricks, the end of a loop against its beginning, marks that drift as far as the wind, bumps that stay on the gas, sunlight in smoke against the depth that theory gives it, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It builds a fire with `detail`, and once more with deeper creases, which must not simulate again. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, and looks for anything of the studio in an exported game.

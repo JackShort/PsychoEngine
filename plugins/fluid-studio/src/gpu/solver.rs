@@ -34,8 +34,18 @@ const NOTHING: [f32; 4] = [1e-3, 1., 1e-3, 1e-2];
 pub const MEMORY: u32 = 4096;
 /// Bytes of a brick in all buffers of the finest level.
 const BYTES: u64 = CELLS as u64 * (5 * 16 + 5 * 4) + 27 * 4 + 16 + 4 + 4 + 2 * 64;
-/// Coarse levels hold about a third as many bricks where bricks are thin.
-const PER_BRICK: u64 = BYTES + multigrid::COARSE / 3;
+/// The same for the marks of `detail`.
+const MARKS: u64 = CELLS as u64 * 4 * 16;
+/// Bytes that a brick needs in all. Coarse levels hold about a third as many
+/// bricks where bricks are thin.
+fn per_brick(marked: bool) -> u64 {
+    BYTES + multigrid::COARSE / 3 + if marked { MARKS } else { 0 }
+}
+/// How far gas is pulled out of shape before its marks are laid anew: the
+/// change of the speed over a metre, summed up over time.
+const LIFE: f32 = 2.5;
+/// Marks stay for so many seconds at least, or their pattern would flicker.
+const STAY: f32 = 0.12;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -104,6 +114,7 @@ struct State {
     places: Vec<[i32; 3]>,
     gas: Vec<[f16; 4]>,
     flow: Vec<[f16; 4]>,
+    marks: Vec<Vec<[f16; 4]>>,
 }
 
 struct Buffers {
@@ -115,6 +126,8 @@ struct Buffers {
     gas: [Buffer; 2],
     flow: [Buffer; 2],
     spare: Buffer,
+    /// Two sets of marks and their next state, if there is any `detail`.
+    marks: Vec<Buffer>,
     kinds: Buffer,
     swell: Buffer,
     pressure: Buffer,
@@ -123,7 +136,7 @@ struct Buffers {
     measures: Buffer,
 }
 impl Buffers {
-    fn new(gpu: &Gpu, room: usize, wind: Vec3) -> Self {
+    fn new(gpu: &Gpu, room: usize, wind: Vec3, marked: bool) -> Self {
         let wide = |name| gpu.buffer(name, (room * CELLS * 16) as u64);
         let thin = |name| gpu.buffer(name, (room * CELLS * 4) as u64);
         let small = |name, each: usize| gpu.buffer(name, (room * each) as u64);
@@ -136,6 +149,7 @@ impl Buffers {
             gas: [wide("gas"), wide("gas, next")],
             flow: [wide("flow"), wide("flow, next")],
             spare: wide("spare"),
+            marks: if marked { ["marks 1", "marks 2", "marks 1, next", "marks 2, next"].map(wide).to_vec() } else { vec![] },
             kinds: thin("kinds"),
             swell: thin("swell"),
             pressure: thin("pressure"),
@@ -163,6 +177,9 @@ struct Kernels {
     gas_back: Kernel,
     flow_there: Kernel,
     flow_back: Kernel,
+    carry: Kernel,
+    carried: Kernel,
+    unmarked: Kernel,
     measure: Kernel,
     pack: Kernel,
     lead: Kernel,
@@ -193,6 +210,15 @@ pub struct Solver<'a> {
     /// neither makes nor loses any.
     keep: [f32; 2],
     cycles: u32,
+    /// Where the two sets of marks are in their lives. The second is half a
+    /// life behind the first.
+    turn: f32,
+    /// Which marks the step at hand keeps.
+    stay: [f32; 2],
+    /// How the speed changes over a metre in the gas, on average.
+    pull: f32,
+    /// Lives of marks in a second, once a loop has settled for a number.
+    laps: Option<f32>,
     /// Bricks that a loop wants besides its own.
     guests: Vec<[i32; 3]>,
     pub tally: Tally,
@@ -219,6 +245,9 @@ impl<'a> Solver<'a> {
             gas_back: of("gas back", &[drift], "gas_back", "urrrrrrwr"),
             flow_there: of("flow there", &[drift], "flow_there", "urrrrrrwr"),
             flow_back: of("flow back", &[drift], "flow_back", "urrrrrrwr"),
+            carry: of("carry", &[drift], "carry", "urrrrrrwrwr"),
+            carried: of("carried", &[include_str!("../shaders/carried.wgsl")], "carried", "urrrrrrw"),
+            unmarked: of("unmarked", &[include_str!("../shaders/unmarked.wgsl")], "unmarked", "urrrww"),
             measure: of("measure", &[include_str!("../shaders/measure.wgsl")], "measure", "urrrrrrrrwr"),
             pack: of("pack", &[include_str!("../shaders/pack.wgsl")], "pack", "urrrrrrw"),
             lead: of("lead", &[include_str!("../shaders/lead.wgsl")], "lead_to", "urrrurw"),
@@ -227,7 +256,8 @@ impl<'a> Solver<'a> {
         let limits = gpu.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let memory = u64::from(doc.memory.unwrap_or(MEMORY)) << 20;
-        let limit = (memory / PER_BRICK).min(binding / (CELLS as u64 * 16)).max(8) as usize;
+        let marked = doc.detail.is_some();
+        let limit = (memory / per_brick(marked)).min(binding / (CELLS as u64 * 16)).max(8) as usize;
         let room = limit.min(1024);
         let wind = Vec3::from(doc.wind);
         Ok(Self {
@@ -236,7 +266,7 @@ impl<'a> Solver<'a> {
             kernels,
             grid: Grid::new(gpu),
             noise: gpu.filled("noise", &noise::tile(doc.seed)),
-            b: Buffers::new(gpu, room, wind),
+            b: Buffers::new(gpu, room, wind, marked),
             limit,
             // The ground is the side of a brick, so it cuts through no cell.
             origin: Vec3::new(0., doc.ground.unwrap_or(0.), 0.),
@@ -250,6 +280,10 @@ impl<'a> Solver<'a> {
             speed: 0.,
             keep: [1.; 2],
             cycles: 3,
+            turn: 0.,
+            stay: [1.; 2],
+            pull: 0.,
+            laps: None,
             guests: vec![],
             tally: Tally::default(),
         })
@@ -258,8 +292,8 @@ impl<'a> Solver<'a> {
         self.active.len()
     }
     /// MiB that so many bricks need.
-    pub fn memory(bricks: usize) -> u64 {
-        ((bricks + 2) as u64 * PER_BRICK).div_ceil(1 << 20)
+    pub fn memory(&self, bricks: usize) -> u64 {
+        ((bricks + 2) as u64 * per_brick(self.doc.detail.is_some())).div_ceil(1 << 20)
     }
     /// The gas in numbers, and where there is any that shows.
     pub fn moment(&self) -> Moment {
@@ -327,6 +361,7 @@ impl<'a> Solver<'a> {
     fn step(&mut self, dt: f32) -> Result<(), Stop> {
         let things = self.things(dt);
         self.lay_out(&things, dt)?;
+        self.age(dt);
         let count = self.active.len() as u32;
         self.tally.steps += 1;
         self.time += dt;
@@ -365,13 +400,42 @@ impl<'a> Solver<'a> {
         let mut w = gpu.work();
         run(&mut w, &k.gas_there, &[&b.flow[0], &b.gas[0], &b.gas[0], &b.spare, &b.kinds], count);
         run(&mut w, &k.gas_back, &[&b.flow[0], &b.gas[0], &b.spare, &b.gas[1], &b.kinds], count);
+        if let [one, two, next_one, next_two] = b.marks.as_slice() {
+            run(&mut w, &k.carry, &[&b.flow[0], one, two, next_one, &b.kinds, next_two, &b.gas[0]], count);
+        }
         run(&mut w, &k.flow_there, &[&b.flow[0], &b.flow[0], &b.flow[0], &b.spare, &b.kinds], count);
         run(&mut w, &k.flow_back, &[&b.flow[0], &b.flow[0], &b.spare, &b.flow[1], &b.kinds], count);
         run(&mut w, &k.measure, &[&b.kinds, &b.gas[1], &b.gas[0], &b.flow[0], &b.swell, &b.measures, &b.want], count);
         w.go();
         self.b.gas.swap(0, 1);
         self.b.flow.swap(0, 1);
+        // The next state is the state now.
+        let half = self.b.marks.len() / 2;
+        self.b.marks.rotate_left(half);
         self.read_measures(count)
+    }
+
+    /// Move the marks on in their lives. They grow old by how much the gas is
+    /// pulled out of shape. A loop has a whole number of lives.
+    fn age(&mut self, dt: f32) {
+        self.stay = [1.; 2];
+        if self.doc.detail.is_none() {
+            return;
+        }
+        if let Some(r) = &self.doc.repeat
+            && self.laps.is_none()
+            && self.time >= -self.doc.warm * 0.5
+        {
+            self.laps = Some((r.seconds * self.pull / LIFE).round().clamp(1., (r.seconds / STAY).max(1.)) / r.seconds);
+        }
+        let turn = self.turn + dt * self.laps.unwrap_or((self.pull / LIFE).min(1. / STAY));
+        if self.turn < 0.5 && turn >= 0.5 {
+            self.stay[1] = 0.;
+        }
+        if turn >= 1. {
+            self.stay[0] = 0.;
+        }
+        self.turn = turn.fract();
     }
 
     fn read_measures(&mut self, count: u32) -> Result<(), Stop> {
@@ -401,6 +465,9 @@ impl<'a> Solver<'a> {
         let kept = |after: f64, before: f64| if after > 1e-6 && before > 1e-6 { (before / after) as f32 } else { 1. };
         let (keep, warm) = (kept(after, before), kept(sum(&|m| m.warm[0]), sum(&|m| m.warm[1])));
         self.keep = [keep, warm].map(|k| k.clamp(0.8, 1.25));
+        let pull = (sum(&|m| m.warm[2]) / sum(&|m| m.warm[3]).max(1e-6)).sqrt() as f32;
+        // A loop counts its lives from what is usual.
+        self.pull = if self.doc.repeat.is_some() { self.pull + (pull - self.pull) * 0.05 } else { pull };
         let t = &mut self.tally;
         t.corrected = t.corrected.max((keep - 1.).abs());
         t.warmed = t.warmed.max((warm - 1.).abs());
@@ -415,7 +482,7 @@ impl<'a> Solver<'a> {
         t.bricks_most = t.bricks_most.max(self.active.len() as u32);
         t.cells_most = t.cells_most.max(self.active.len() as u64 * CELLS as u64);
         t.work += self.active.len() as f64 * CELLS as f64;
-        t.bytes = t.bytes.max(self.b.room as u64 * BYTES + self.grid.bytes());
+        t.bytes = t.bytes.max(self.b.room as u64 * (BYTES + if self.b.marks.is_empty() { 0 } else { MARKS }) + self.grid.bytes());
         Ok(())
     }
 
@@ -509,6 +576,9 @@ impl<'a> Solver<'a> {
             let mut w = self.gpu.work();
             let b = &self.b;
             w.bricks(&self.kernels.fresh, &[&set, &b.links, &b.places, &list, &b.gas[0], &b.flow[0], &b.pressure], fresh.len() as u32);
+            if let [one, two, ..] = b.marks.as_slice() {
+                w.bricks(&self.kernels.unmarked, &[&set, &b.links, &b.places, &list, one, two], fresh.len() as u32);
+            }
             w.go();
         }
         self.live = live;
@@ -517,9 +587,10 @@ impl<'a> Solver<'a> {
     /// A larger pool with the same gas in it.
     fn grow(&mut self, need: usize) {
         let room = (need * 3 / 2).max(self.b.room * 2).min(self.limit);
-        let old = std::mem::replace(&mut self.b, Buffers::new(self.gpu, room, Vec3::from(self.doc.wind)));
+        let old = std::mem::replace(&mut self.b, Buffers::new(self.gpu, room, Vec3::from(self.doc.wind), self.doc.detail.is_some()));
         let mut w = self.gpu.work();
-        for (from, to) in [(&old.gas[0], &self.b.gas[0]), (&old.flow[0], &self.b.flow[0]), (&old.pressure, &self.b.pressure)] {
+        let marks = old.marks.iter().zip(&self.b.marks).take(2);
+        for (from, to) in [(&old.gas[0], &self.b.gas[0]), (&old.flow[0], &self.b.flow[0]), (&old.pressure, &self.b.pressure)].into_iter().chain(marks) {
             w.encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size());
         }
         w.go();
@@ -547,7 +618,7 @@ impl<'a> Solver<'a> {
             stir,
             shred,
             shifts: [a[0], a[1], b[0], b[1]],
-            clear: [d.gas.clear, 0., 0., 0.],
+            clear: [d.gas.clear, self.stay[0], self.stay[1], 0.],
         }
     }
     /// Two places in the noise tile and the share of the second. In a loop the
@@ -667,11 +738,19 @@ impl<'a> Solver<'a> {
         let mut w = gpu.work();
         w.bricks(&self.kernels.whirl, &[&set, &b.links, &b.places, &b.active, &b.flow[0], &b.spare], self.active.len() as u32);
         w.bricks(&self.kernels.pack, &[&set, &b.links, &b.places, &slots, &b.gas[0], &b.flow[0], &b.spare, &packed], list.len() as u32);
+        let drifts = (list.len() * CELLS / 8 * 16) as u64;
+        let carried = gpu.buffer("carried", drifts);
+        if let [one, two, ..] = b.marks.as_slice() {
+            w.bricks(&self.kernels.carried, &[&set, &b.links, &b.places, &slots, &b.gas[0], one, two, &carried], list.len() as u32);
+            // Neither counts in the moment when its marks are laid.
+            out.turns = [(self.turn * std::f32::consts::PI).sin().powi(2), (self.turn * std::f32::consts::PI).cos().powi(2)];
+        }
         w.go();
-        let raw = gpu.fetch(&[(&packed, size)])?;
+        let raw = gpu.fetch(&[(&packed, size), (&carried, if b.marks.is_empty() { 0 } else { drifts })])?;
         let cells: &[[[f16; 4]; 2]] = bytemuck::try_cast_slice(&raw[0]).map_err(|e| e.to_string())?;
         out.gas = cells.iter().map(|c| c[0]).collect();
         out.motion = cells.iter().map(|c| c[1]).collect();
+        out.drift = bytemuck::pod_collect_to_vec(&raw[1]);
         out.bound();
         Ok(out)
     }
@@ -679,12 +758,13 @@ impl<'a> Solver<'a> {
     fn state(&self) -> Res<State> {
         let slots = self.active.iter().map(|a| a.1 as usize + 1).max().unwrap_or(0);
         let size = (slots * CELLS * 16) as u64;
-        let raw = self.gpu.fetch(&[(&self.b.gas[0], size), (&self.b.flow[0], size)])?;
+        let marks = self.b.marks.iter().take(2);
+        let raw = self.gpu.fetch(&[&self.b.gas[0], &self.b.flow[0]].into_iter().chain(marks).map(|b| (b, size)).collect::<Vec<_>>())?;
         let take = |raw: &[u8]| -> Vec<[f16; 4]> {
             let cells: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(raw);
             self.active.iter().flat_map(|(_, s)| cells[*s as usize * CELLS..][..CELLS].iter().map(|c| c.map(f16::from_f32)).collect::<Vec<_>>()).collect()
         };
-        Ok(State { places: self.active.iter().map(|a| a.0).collect(), gas: take(&raw[0]), flow: take(&raw[1]) })
+        Ok(State { places: self.active.iter().map(|a| a.0).collect(), gas: take(&raw[0]), flow: take(&raw[1]), marks: raw[2..].iter().map(|r| take(r)).collect() })
     }
     /// Bring the gas closer to a state, by a share of the way.
     fn lead(&mut self, goal: &State, share: f32) -> Result<(), Stop> {
@@ -693,18 +773,22 @@ impl<'a> Solver<'a> {
         let mut gas = vec![[0f32; 4]; slots * CELLS];
         let wind = Vec3::from(self.doc.wind).extend(0.).to_array();
         let mut flow = vec![wind; slots * CELLS];
+        let mut marks = vec![vec![[0f32; 4]; slots * CELLS]; goal.marks.len()];
         for (n, p) in goal.places.iter().enumerate() {
             if let Some(s) = self.slots.get(p) {
                 let to = *s as usize * CELLS;
                 for i in 0..CELLS {
                     gas[to + i] = goal.gas[n * CELLS + i].map(f16::to_f32);
                     flow[to + i] = goal.flow[n * CELLS + i].map(f16::to_f32);
+                    for (to_, from) in marks.iter_mut().zip(&goal.marks) {
+                        to_[to + i] = from[n * CELLS + i].map(f16::to_f32);
+                    }
                 }
             }
         }
         let share = gpu.uniform(&[share, 0f32, 0., 0.]);
         let set = gpu.uniform(&self.settings(0.));
-        for (goal, now) in [(gas, &b.gas[0]), (flow, &b.flow[0])] {
+        for (goal, now) in [(gas, &b.gas[0]), (flow, &b.flow[0])].into_iter().chain(marks.into_iter().zip(&b.marks)) {
             let goal = gpu.filled("goal", &goal);
             let mut w = gpu.work();
             w.bricks(&self.kernels.lead, &[&set, &b.links, &b.places, &b.active, &share, &goal, now], self.active.len() as u32);

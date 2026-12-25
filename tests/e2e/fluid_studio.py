@@ -34,7 +34,9 @@ ROUND = """fluid({ cell: 0.04, seconds: 1, warm: 1 })
 ground()
 source("fire", sphere(0.15).at(0, 0.15, 0), { fuel: 0.6, heat: 1300, smoke: 0.3 })
 repeat({ seconds: 1, blend: 0.4 })
+detail({ size: 0.2 })
 """
+SKIN = FIRE.replace("fuel: 0.6 }", "fuel: 0.6, deep: 0.5 }") + "detail({ size: 0.2, depth: p.deep })\n"
 # Words that only the simulator, its commands and its recipes have. The first two
 # are in the authoring player, so the search would find it.
 STUDIO = [b"the second simulation came out", b"the memory is full before the first picture", b"fluid.build", b"fluid.bake", b"fluid-studio", b"fluid_studio", b"warm: 1"]
@@ -123,6 +125,14 @@ def main():
         old = whole(c("fluid.inspect", id="fire", revision=first["revision"], channels=["temperature"]))
         assert old["digest"] == first["digest"], "an old revision shows its own fire"
         assert c("fluid.inspect", id="fire", what="recipe")["params"] == dict(fuel=1.2)
+
+        # Bumps finer than a cell. How deep they are is a matter of drawing.
+        skin = whole(c("fluid.build", base=head(), id="skin", source=SKIN, requestKey="skin"))
+        runs = {p.name for p in (folder / ".engine/fluid").iterdir()}
+        deep = whole(c("fluid.build", base=head(), id="skin", params=dict(deep=1.5), requestKey="deep"))
+        assert deep["digest"] == skin["digest"] and runs == {p.name for p in (folder / ".engine/fluid").iterdir()}, "deeper creases need no new simulation"
+        looks = [Path(p["previews"][0]).read_bytes() for p in (first, skin, deep)]
+        assert len(set(looks)) == 3, "the bumps cannot be seen"
 
         # A film that plays once may give its start more pictures.
         print(refused(lambda: c("fluid.bake", base=head(), id="fire", ease=.5, requestKey="slow"), "bad_ease"))

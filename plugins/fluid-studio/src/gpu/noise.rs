@@ -66,6 +66,42 @@ pub fn tile(seed: u32) -> Vec<[f32; 4]> {
     out
 }
 
+/// Cells along a side of the tile of bumps, and bumps along it.
+pub const FINE: usize = 128;
+pub const BUMPS: usize = 8;
+/// Their mean, which the shader knows too.
+#[cfg(test)]
+const MIDDLE: f32 = 0.7255;
+/// Round bumps with sharp creases between them, as the heads of a cauliflower
+/// have: 1 on top and 0 where three or four of them meet (after Worley 1996).
+pub fn bumps() -> Vec<f32> {
+    const N: i32 = BUMPS as i32;
+    let of = |c: [i32; 3]| {
+        let [x, y, z] = c.map(|c| c.rem_euclid(N) as u32);
+        let n = x + 8 * (y + 8 * z);
+        std::array::from_fn::<f32, 3, _>(|k| c[k] as f32 + (hash(hash(n + 1) ^ (k as u32 + 11)) as f32 / u32::MAX as f32))
+    };
+    let middles: Vec<[f32; 3]> = (0..(N + 2).pow(3)).map(|i| of([i % (N + 2) - 1, i / (N + 2) % (N + 2) - 1, i / (N + 2).pow(2) - 1])).collect();
+    let at = |i: usize| (i as f32 + 0.5) * BUMPS as f32 / FINE as f32;
+    let mut out = Vec::with_capacity(FINE.pow(3));
+    for z in 0..FINE {
+        for y in 0..FINE {
+            for x in 0..FINE {
+                let p = [at(x), at(y), at(z)];
+                let c = p.map(|p| p as i32);
+                let mut near = f32::MAX;
+                for n in 0..27 {
+                    let q = [c[0] + n % 3, c[1] + n / 3 % 3, c[2] + n / 9];
+                    let m = middles[(q[0] + (N + 2) * (q[1] + (N + 2) * q[2])) as usize];
+                    near = near.min((0..3).map(|k| (p[k] - m[k]).powi(2)).sum());
+                }
+                out.push((1. - near / 1.1).max(0.));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +122,15 @@ mod tests {
         assert!(most < 1e-4, "{most}");
         assert!(sum.iter().all(|s| s.abs() < 1.), "{sum:?}");
         assert_ne!(tile(3)[5], tile(4)[5]);
+    }
+    #[test]
+    fn bumps_go_on_over_the_side_of_their_tile() {
+        let t = bumps();
+        let at = |x: usize, y: usize, z: usize| t[x % FINE + FINE * (y % FINE + FINE * (z % FINE))];
+        let step = |x: usize| (0..FINE * FINE).map(|i| (at(x, i % FINE, i / FINE) - at(x + 1, i % FINE, i / FINE)).abs()).fold(0f32, f32::max);
+        assert!(step(FINE - 1) < 1.5 * step(FINE / 2), "{} {}", step(FINE - 1), step(FINE / 2));
+        let mean = t.iter().sum::<f32>() / t.len() as f32;
+        assert!((mean - MIDDLE).abs() < 1e-3, "{mean}");
+        assert!(t.iter().all(|v| (0. ..=1.).contains(v)));
     }
 }

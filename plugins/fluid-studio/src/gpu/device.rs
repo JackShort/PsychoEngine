@@ -14,7 +14,7 @@ pub struct Gpu {
 }
 
 /// Storage buffers that one of the kernels uses at once.
-const BUFFERS: u32 = 10;
+const BUFFERS: u32 = 12;
 
 impl Gpu {
     pub fn new((info, device, queue): (w::AdapterInfo, w::Device, w::Queue)) -> Res<Self> {

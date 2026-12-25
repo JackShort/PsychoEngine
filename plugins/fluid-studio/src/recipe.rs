@@ -33,7 +33,7 @@ pub fn run(source: &str, given: &Map<String, Value>) -> Result<Run> {
     if source.len() > MAX_SOURCE {
         return Err(Fault::new("recipe_too_long", format!("The recipe has {} bytes. It may have {MAX_SOURCE}.", source.len())));
     }
-    let names = "params, random, sphere, box, capsule, ring, cone, fluid, gas, burning, look, source, burst, collider, ground, wind, push, vortex, attract, drag, shock, turbulence, breakup, repeat";
+    let names = "params, random, sphere, box, capsule, ring, cone, fluid, gas, burning, look, source, burst, collider, ground, wind, push, vortex, attract, drag, shock, turbulence, breakup, detail, repeat";
     let before = format!("const __kit = (function (host) {{\n{PRELUDE}\nreturn {{ api, said }}\n}})(__host)\nconst {{ {names} }} = __kit.api\n;(function (__kit, __host) {{\n");
     let first = before.lines().count() as u32;
     let last = first + source.lines().count().max(1) as u32;
@@ -390,6 +390,13 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("speed", &mut n.speed, 0., 100.)?;
                 c.num("settle", &mut n.settle, 0., 1000.)?;
             }
+            "detail" => {
+                let mut d = Detail { size: 0., depth: 0.5, rough: 0.5 };
+                c.num("size", &mut d.size, 0.001, 1000.)?;
+                c.num("depth", &mut d.depth, 0., 2.)?;
+                c.num("rough", &mut d.rough, 0., 1.)?;
+                doc.detail = Some(d);
+            }
             "repeat" => {
                 let mut r = Repeat { seconds: 2., blend: 0. };
                 c.num("seconds", &mut r.seconds, 0.1, 60.)?;
@@ -422,6 +429,11 @@ fn read(said: &Value) -> Result<Doc> {
             }
         }
         c.end()?;
+    }
+    if let Some(d) = &mut doc.detail
+        && d.size == 0.
+    {
+        d.size = 10. * doc.cell;
     }
     if let Some(r) = &doc.repeat {
         if doc.turbulence.settle > 0. || doc.breakup.settle > 0. {
@@ -483,6 +495,14 @@ mod tests {
         assert_eq!(fault("while (true) {}").code, "too_slow");
         let f = run("source(\"a\", sphere(0.2), { smoke: 1 })", json!({"hight":1}).as_object().unwrap()).unwrap_err();
         assert_eq!(f.code, "unknown_param");
+    }
+    #[test]
+    fn detail_follows_the_cells_unless_it_has_a_size() {
+        let detail = |more: &str| run(&format!("fluid({{ cell: 0.125 }})\nsource(\"a\", sphere(1), {{ smoke: 1 }})\n{more}"), &Map::new()).unwrap().doc.detail;
+        assert_eq!(detail(""), None);
+        assert_eq!(detail("detail()"), Some(Detail { size: 1.25, depth: 0.5, rough: 0.5 }));
+        assert_eq!(detail("detail({ size: 0.5, depth: 1, rough: 0 })"), Some(Detail { size: 0.5, depth: 1., rough: 0. }));
+        assert_eq!(fault("source(\"a\", sphere(0.2), { smoke: 1 })\ndetail({ deep: 1 })").code, "unknown_option");
     }
     #[test]
     fn a_path_goes_through_its_keys() {

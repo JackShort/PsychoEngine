@@ -31,6 +31,12 @@ pub struct Volume {
     pub gas: Vec<[f16; 4]>,
     /// Metres per second at the middle of each cell, and the turning in 1/s.
     pub motion: Vec<[f16; 4]>,
+    /// For every 2 by 2 by 2 cells, how many metres its gas has drifted since
+    /// either set of marks was laid: two rows of x, y, z and nothing. Empty
+    /// without `detail`.
+    pub drift: Vec<[[f16; 4]; 2]>,
+    /// How much either set of marks counts. They take turns.
+    pub turns: [f32; 2],
 }
 
 /// The way from a brick position to its number.
@@ -90,6 +96,10 @@ struct Head {
     origin: [f32; 3],
     time: f32,
     bricks: usize,
+    #[serde(default)]
+    drifts: usize,
+    #[serde(default)]
+    turns: [f32; 2],
 }
 
 impl Volume {
@@ -173,8 +183,8 @@ impl Volume {
         }
         hash.finalize().to_hex()[..16].to_owned()
     }
-    fn parts(&self) -> [&[u8]; 4] {
-        [bytemuck::cast_slice(&self.places), bytemuck::cast_slice(&self.most), bytemuck::cast_slice(&self.gas), bytemuck::cast_slice(&self.motion)]
+    fn parts(&self) -> [&[u8]; 5] {
+        [bytemuck::cast_slice(&self.places), bytemuck::cast_slice(&self.most), bytemuck::cast_slice(&self.gas), bytemuck::cast_slice(&self.motion), bytemuck::cast_slice(&self.drift)]
     }
     pub fn bytes(&self) -> usize {
         self.parts().iter().map(|p| p.len()).sum()
@@ -182,7 +192,7 @@ impl Volume {
     /// A file with a short head in JSON and then the tables as they are in
     /// memory, lowest byte first.
     pub fn write(&self, to: &mut impl std::io::Write) -> std::io::Result<()> {
-        let head = serde_json::to_vec(&Head { cell: self.cell, origin: self.origin, time: self.time, bricks: self.places.len() })?;
+        let head = serde_json::to_vec(&Head { cell: self.cell, origin: self.origin, time: self.time, bricks: self.places.len(), drifts: self.drift.len(), turns: self.turns })?;
         to.write_all(MAGIC)?;
         to.write_all(&(head.len() as u32).to_le_bytes())?;
         to.write_all(&head)?;
@@ -207,6 +217,8 @@ impl Volume {
             most: take(&mut rest, n)?,
             gas: take(&mut rest, n.checked_mul(CELLS)?)?,
             motion: take(&mut rest, n * CELLS)?,
+            drift: take(&mut rest, head.drifts)?,
+            turns: head.turns,
         };
         rest.is_empty().then_some(out)
     }
@@ -219,6 +231,8 @@ mod tests {
         let mut v = Volume { cell: 0.1, origin: [0.; 3], time: 1.5, places: vec![[-1, 0, 0], [0, 0, 0], [5, 2, 0]], ..Volume::default() };
         v.gas = vec![[f16::ZERO; 4]; 3 * CELLS];
         v.motion = v.gas.clone();
+        v.drift = vec![[[f16::ONE; 4]; 2]; 3 * CELLS / 8];
+        v.turns = [0.25, 0.75];
         // The last cell in x of the first brick touches the second.
         v.gas[7][0] = f16::from_f32(3.);
         v.gas[CELLS + 100][1] = f16::from_f32(500.);

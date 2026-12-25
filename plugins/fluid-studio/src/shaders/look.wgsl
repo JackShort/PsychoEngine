@@ -19,6 +19,8 @@ struct View{
  lines:vec4f,     // metres between lines of the floor, height of the picture, round, lamps
  sky:vec4f,       // light from below; w: how much of it the ground throws back
  back:vec4f,      // how bright the sky is behind the stage; w: share of light that spreads as if it went on straight
+ detail:vec4f,    // width of the largest bumps in metres, how deep they go in cells, how much finer ones count
+ turns:vec4f,     // how much either set of marks counts
 }
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<storage,read> table:array<u32>;

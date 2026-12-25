@@ -42,6 +42,8 @@ struct View {
     lines: [f32; 4],
     sky: [f32; 4],
     back: [f32; 4],
+    detail: [f32; 4],
+    turns: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -144,7 +146,13 @@ pub struct Painter<'a> {
     gpu: &'a Gpu,
     sun_depth: Kernel,
     gather: Kernel,
+    even: Kernel,
+    fill: Kernel,
+    soften: Kernel,
+    bend: Kernel,
     draw: Kernel,
+    /// The tile of bumps, once a picture needs it.
+    bumps: std::cell::OnceCell<Buffer>,
     bodies: Vec<[f32; 4]>,
     body: Buffer,
 }
@@ -156,6 +164,7 @@ pub struct Scene {
     motion: Buffer,
     shade: Buffer,
     around: Buffer,
+    bent: Buffer,
     lamps: Buffer,
     things: Buffer,
     view: View,
@@ -168,13 +177,19 @@ impl<'a> Painter<'a> {
     pub fn new(gpu: &'a Gpu) -> Res<Self> {
         let (look, glow) = (include_str!("../shaders/look.wgsl"), include_str!("../shaders/glow.wgsl"));
         let light = [look, include_str!("../shaders/light.wgsl"), glow].concat();
-        let draw = [look, include_str!("../shaders/things.wgsl"), include_str!("../shaders/draw.wgsl"), glow].concat();
+        let draw = [look, include_str!("../shaders/things.wgsl"), include_str!("../shaders/draw.wgsl"), include_str!("../shaders/fine.wgsl"), glow].concat();
+        let skin = [look, include_str!("../shaders/skin.wgsl")].concat();
         let bodies = bodies();
         let out = Self {
             gpu,
             sun_depth: gpu.kernel("sun depth", &light, "sun_depth", "urrrrwrwr"),
             gather: gpu.kernel("gather", &light, "gather", "urrrrwrwr"),
-            draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrw"),
+            even: gpu.kernel("even", &[look, include_str!("../shaders/even.wgsl")].concat(), "even", "urrrrw"),
+            fill: gpu.kernel("fill", &skin, "fill", "urrrrrwrw"),
+            soften: gpu.kernel("soften", &skin, "soften", "urrrrrwrw"),
+            bend: gpu.kernel("bend", &skin, "bend", "urrrrrwrw"),
+            draw: gpu.kernel("draw", &draw, "draw", "urrrrrrrrrwrr"),
+            bumps: std::cell::OnceCell::new(),
             body: gpu.filled("black bodies", &bodies),
             bodies,
         };
@@ -218,6 +233,7 @@ impl<'a> Painter<'a> {
         // Lines at a round number of metres, about eight across the stage.
         let every = 10f32.powf((round / 2.).log10().floor());
         let every = [1., 2., 5., 10.].map(|m| m * every).into_iter().find(|m| *m >= round / 4.).unwrap_or(every);
+        let detail = doc.detail.as_ref().filter(|d| d.depth > 0. && !v.drift.is_empty());
         let view = View {
             eye: [0.; 4],
             right: [0.; 4],
@@ -238,19 +254,22 @@ impl<'a> Painter<'a> {
             // A sheet is lit by its scene, which has a ground of its own.
             sky: if lamps == Lamps::Stage { [1., 1., 1., 0.3] } else { [0., 0., 1., 0.25] },
             back: [at.back, at.back, at.back, 0.4],
+            detail: detail.map_or([0.; 4], |d| [d.size, d.size * d.depth / v.cell, d.rough, 0.]),
+            turns: [v.turns[0], v.turns[1], 0.25 * 0.56 / (soft(detail.map_or(0., |d| d.size * d.depth / v.cell)) as f32).sqrt(), 0.],
         };
         let top = |k: usize| v.most.iter().map(|m| m[k]).fold(0f32, f32::max);
         let still: [f16; 4] = [f16::ZERO; 4];
         let fast = v.motion.iter().map(|m| Vec3::new(m[0].to_f32(), m[1].to_f32(), m[2].to_f32()).length()).fold(0f32, f32::max);
         let turning = v.motion.iter().map(|m| m[3].to_f32()).fold(0f32, f32::max);
         let of = |name, cells: &[[f16; 4]]| if cells.is_empty() { gpu.filled(name, &[still; CELLS]) } else { gpu.filled(name, cells) };
-        let scene = Scene {
+        let mut scene = Scene {
             table: gpu.filled("table", &table),
             most: gpu.filled("most", &if v.most.is_empty() { vec![[0f32; 4]] } else { v.most.clone() }),
             gas: of("gas", &v.gas),
             motion: of("motion", &v.motion),
             shade: gpu.buffer("shade", (bricks * CELLS * 4) as u64),
             around: gpu.buffer("around", (bricks * 64 * 16) as u64),
+            bent: gpu.buffer("bent", if detail.is_some() { (bricks * 64 * 48) as u64 } else { 16 }),
             lamps: gpu.filled("lamps", &if fires.is_empty() { vec![Lamp::default()] } else { fires }),
             things: gpu.filled("things", &things(doc, v.time)),
             view,
@@ -263,6 +282,14 @@ impl<'a> Painter<'a> {
         let set = gpu.uniform(&scene.view);
         let list = gpu.filled("list", &list);
         let groups = [(bricks as u32).min(ROW), (bricks as u32).div_ceil(ROW)];
+        if detail.is_some() {
+            let rounder = gpu.buffer("gas, rounder", (bricks * CELLS * 8) as u64);
+            let mut w = gpu.work();
+            w.run(&self.even, &[&set, &scene.table, &scene.most, &scene.gas, &list, &rounder], [groups[0], groups[1], 2]);
+            w.go();
+            scene.gas = rounder;
+            self.bend(&scene, &list, &v.drift, groups);
+        }
         let nothing = gpu.buffer("around, before", (bricks * 64 * 16) as u64);
         let spare = gpu.buffer("around, next", 16);
         let mut w = gpu.work();
@@ -280,6 +307,24 @@ impl<'a> Painter<'a> {
             gpu.finish()?;
         }
         Ok(scene)
+    }
+
+    /// The way out of the gas, from how full it is around. That is made soft
+    /// first, over as many cells as the creases are deep, so that they reach
+    /// down to their bottom.
+    fn bend(&self, scene: &Scene, list: &Buffer, drift: &[[[f16; 4]; 2]], [x, y]: [u32; 2]) {
+        let gpu = self.gpu;
+        let set = gpu.uniform(&scene.view);
+        let half = |name| gpu.buffer(name, (drift.len() * 4) as u64);
+        let mut full = [half("full"), half("full, softer")];
+        let drift = gpu.filled("drift", drift);
+        let rounds = soft(scene.view.detail[1]);
+        let mut w = gpu.work();
+        for kernel in std::iter::once(&self.fill).chain(std::iter::repeat_n(&self.soften, rounds)).chain([&self.bend]) {
+            w.run(kernel, &[&set, &scene.table, &scene.most, &scene.gas, list, &full[0], &full[1], &drift, &scene.bent], [x, y, 1]);
+            full.swap(0, 1);
+        }
+        w.go();
     }
 
     /// The fire as a few lamps, for the light on the floor.
@@ -364,6 +409,8 @@ impl<'a> Painter<'a> {
         view.zenith[3] = scene.heat;
         view.lines[1] = height as f32;
         let image = gpu.buffer("image", u64::from(width) * u64::from(height) * 16);
+        let none = gpu.buffer("no bumps", 16);
+        let bumps = if view.detail[1] > 0. { self.bumps.get_or_init(|| gpu.filled("bumps", &super::noise::bumps())) } else { &none };
         let samples = if channel.film() { FILM_SAMPLES } else { SAMPLES };
         for sample in 0..samples {
             for row in (0..height).step_by(ROWS as usize) {
@@ -372,7 +419,7 @@ impl<'a> Painter<'a> {
                 let mut w = gpu.work();
                 w.run(
                     &self.draw,
-                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &self.body, &scene.lamps, &scene.things, &image],
+                    &[&set, &scene.table, &scene.most, &scene.gas, &scene.motion, &scene.shade, &scene.around, &self.body, &scene.lamps, &scene.things, &image, &scene.bent, bumps],
                     [width.div_ceil(8), ROWS.min(height - row).div_ceil(8), 1],
                 );
                 w.go();
@@ -398,6 +445,11 @@ impl<'a> Painter<'a> {
         let rgba = pixels.iter().flat_map(|p| [byte(p[0]), byte(p[1]), byte(p[2]), if whole { byte(p[3]) } else { 255 }]).collect();
         Ok(Picture { width, height, rgba, most: if channel == Channel::Beauty { 0. } else { most } })
     }
+}
+/// Rounds that make the fullness soft over creases so many cells deep. Each
+/// adds half a block to the square of its width.
+fn soft(deep: f32) -> usize {
+    ((deep * 0.5).powi(2).ceil() as usize).clamp(2, 24)
 }
 /// The light of a sheet's pixel by itself, without how much there is of it.
 fn apart([r, g, b, a]: [f32; 4]) -> [f32; 4] {
