@@ -21,6 +21,7 @@ mod planes;
 mod demand;
 #[path = "visual_samples.rs"]
 mod samples;
+pub(crate) use samples::Fold;
 #[path = "visual_morph.rs"]
 mod morph;
 #[path="visual_traced.rs"]

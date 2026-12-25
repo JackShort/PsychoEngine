@@ -306,14 +306,21 @@ impl Clusters {
                     };
                     for b in column(z - r, oz, grid)..=column(z + r, oz, grid) {
                         let along = Lap::new(b, side - 1, oz - half, cell, [z, r], finer.map(|([_, fz, _, fh], ..)| [fz, fh]));
-                        for (a, lap) in across.iter().enumerate().take(to + 1).skip(from) {
+                        // A row that the light reaches lies in one stretch around it.
+                        let out = |lap: &Lap| up.away + along.away + lap.away >= near;
+                        let row = &across[from..=to];
+                        let Some(start) = row.iter().position(|lap| !out(lap)) else { continue };
+                        let end = row.iter().rposition(|lap| !out(lap)).unwrap_or(start);
+                        let k = first + (sy * side + b) * side + from;
+                        if up.hidden && along.hidden {
                             // Points that a finer level holds never read this cell.
-                            if up.hidden && along.hidden && lap.hidden || up.away + along.away + lap.away >= near {
-                                continue;
+                            for a in (start..=end).filter(|&a| !row[a].hidden) {
+                                self.counts[k + a] += 1;
+                                self.pairs.push(((k + a) as u32, index as u16));
                             }
-                            let k = first + (sy * side + b) * side + a;
-                            self.counts[k] += 1;
-                            self.pairs.push((k as u32, index as u16));
+                        } else {
+                            self.counts[k + start..=k + end].iter_mut().for_each(|n| *n += 1);
+                            self.pairs.extend((k + start..=k + end).map(|k| (k as u32, index as u16)));
                         }
                     }
                 }

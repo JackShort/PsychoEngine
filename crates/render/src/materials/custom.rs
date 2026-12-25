@@ -125,7 +125,7 @@ struct ParamPacker {
     data: Vec<[f32; 4]>,
     /// Rows that the device can bind. Millions, even in a browser.
     limit: usize,
-    packed_cache: HashMap<Vec<[u32; 4]>, u32>,
+    packed_cache: HashMap<Vec<[u32; 4]>, u32, std::hash::BuildHasherDefault<crate::visual::Fold>>,
     overflow_count: u32,
 }
 
@@ -134,7 +134,7 @@ impl ParamPacker {
         Self {
             data: vec![[0.0; 4]; FIRST_SLOT as usize],
             limit,
-            packed_cache: HashMap::new(),
+            packed_cache: HashMap::default(),
             overflow_count: 0,
         }
     }
