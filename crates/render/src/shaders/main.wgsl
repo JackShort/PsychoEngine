@@ -838,7 +838,7 @@ fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
 // where the texels are too wide to measure a lock.
 const HAIR_STOP:f32=150.; // black hair lets 1/e of the light through 1/150 of a metre
 const HAIR_SPREAD:f32=.02; // metres to each side that a point's light comes from
-fn hair_sun(p:vec3f,n:vec3f,dye:vec3f,px:vec2f)->vec4f{
+fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     // The finest cascade that holds the point, like umbra().
     var i=SUN_DETAIL;var edge=1.;var next=f.cascade_pitch[0];
     if f.cascade.w>0u{edge=sun_edge(i,p);}
@@ -864,11 +864,11 @@ fn hair_sun(p:vec3f,n:vec3f,dye:vec3f,px:vec2f)->vec4f{
     // the rim of each layer of cards would draw an edge of its own.
     let count=select(4u,8u,f.settings.x==0u);
     let reach=max(HAIR_SPREAD,1.5*pitch)/(pitch*sun_side(i));
-    // The slope of the surface and the turn of the pattern, as in sun_soft.
+    // The slope of the surface without its relief and the turn of the pattern, as in sun_soft.
     let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
     let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
     let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
-    let cx=cross(ay,n);let cy=cross(n,ax);let det=dot(ax,cx);
+    let cx=cross(ay,plane);let cy=cross(plane,ax);let det=dot(ax,cx);
     var slope=vec2f(0.);
     if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
@@ -2147,7 +2147,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        var shades=vec2f(1.);
        var fade=vec4f(0.);
        if hair&&allow_light{
-           fade=hair_sun(p,shadow_n,base,s.pos_xy);
+           fade=hair_sun(p,shadow_n,gn,base,s.pos_xy);
            shades.x=dot(fade.xyz,vec3f(1./3.));
        }
        if allow_light&&fade.w<1.{

@@ -3767,6 +3767,53 @@ fn gpu_the_sun_casts_shadows_on_skin_and_hair() {
     }
 }
 
+/// The relief of a normal map bends the light on hair, but not the disk whose samples
+/// ask how much hair the sun has to pass. It once took a sixth of the light from hair
+/// that nothing shades.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_the_relief_on_hair_takes_no_sun_from_it() {
+    let [flat, rough] = [0f32, 1.].map(|relief| {
+        let bend = format!("normalize(vec3f({relief:?} * sin(p.uv.x * 300.0), {relief:?} * sin(p.uv.y * 260.0), 1.0))");
+        let hair = MaterialAsset {
+            shading: Some(serde_json::from_value(json!({"family": "hair", "weight": 0.8, "roughness": 0.5})).unwrap()),
+            surface: Some(format!("var o = oe_surface(p); o.base = vec3f(0.05); o.normal_tangent = {bend}; return o;")),
+            ..Default::default()
+        };
+        // The blocker hangs over the picture and its shadow reaches into it.
+        let (mut project, manifest_text, base, code) = headless_quad_fixture(
+            BTreeMap::from([("wall".to_string(), hair), ("plain".to_string(), MaterialAsset::default())]),
+            BTreeMap::new(),
+            &[("blocker", [-0.5, 0.5, 0.5, 0.9], 0.1, "plain"), ("wall", [-1., -1., 1., 1.], 0.0, "wall")],
+        );
+        project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut renderer =
+            crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+                .expect("open_headless hair");
+        for _ in 0..12 {
+            let view = json!({"eye":[0,0,1],"target":[0,0.4,0],"fov":30,"sun":[0,0.6,0.8],"strength":3,"jitter":false});
+            assert!(renderer.draw(&game, &view.to_string()).expect("draw"));
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["shadow"]}"#).unwrap();
+        // Half floats. None of them is negative or too small to matter.
+        let light = |p: &[u8]| {
+            let h = u16::from_le_bytes([p[0], p[1]]);
+            (1. + f32::from(h & 1023) / 1024.) * 2f32.powi(i32::from(h >> 10 & 31) - 15)
+        };
+        shown.buffers["shadow"].chunks_exact(8).map(light).collect::<Vec<_>>()
+    });
+    let lit = flat.iter().zip(&rough).filter(|(a, _)| **a > 0.999).map(|(_, b)| *b).collect::<Vec<_>>();
+    let least = lit.iter().copied().fold(1f32, f32::min);
+    let mean = lit.iter().sum::<f32>() / lit.len() as f32;
+    let shaded = flat.iter().filter(|v| **v < 0.5).count();
+    let off = (flat.iter().zip(&rough).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / flat.len() as f32).sqrt();
+    println!("{} pixels in the sun hold {mean} of the light, the darkest {least}; {shaded} lie in the shadow; all are off by {off}", lit.len());
+    assert!(lit.len() > 4000 && shaded > 1000, "{} pixels in the sun, {shaded} in the shadow", lit.len());
+    assert!(mean > 0.99, "relief takes sunlight from hair: {mean} is left");
+}
+
 /// A clustered model whose coarse root is a closed square and whose detail is
 /// two bars with a gap between them. Once the detail is on the card, light
 /// falls through the gap that the camera sees, also with the camera and the
