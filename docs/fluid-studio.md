@@ -20,7 +20,7 @@ Read `pe guide fluid` for the way to work and `pe guide "fluid api"` for every f
 
 ## What it needs
 
-The simulation runs in the authoring player, the one that also draws [path-traced pictures](path-tracer.md). `scripts/native.sh` builds it. It needs a graphics card with Metal, Vulkan or Direct3D 12, and no window. Only Metal has been tried so far.
+The simulation runs in the authoring player, the one that also draws [path-traced pictures](path-tracer.md). `scripts/native.sh` builds it. It needs a graphics card with Metal, Vulkan or Direct3D 12, and no window. On Windows its tests pass with Vulkan and with Direct3D 12, on one NVIDIA card. `fluid.build` has only been tried with Metal.
 
 ## Build
 

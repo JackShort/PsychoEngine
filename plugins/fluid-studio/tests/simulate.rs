@@ -21,7 +21,12 @@ fn card() -> Option<(&'static Gpu, MutexGuard<'static, ()>)> {
     static TURN: Mutex<()> = Mutex::new(());
     let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     card_turn::take();
-    let gpu = GPU.get_or_init(|| Gpu::open().map_err(|e| eprintln!("skipped, no graphics card: {e}")).ok()).as_ref()?;
+    let without = |why: String| {
+        let need = std::env::var("PSYCHOENGINE_TESTS_NEED_GPU").is_ok_and(|v| v == "1");
+        assert!(!need, "no graphics card for this test, and PSYCHOENGINE_TESTS_NEED_GPU=1 asks for one: {why}");
+        eprintln!("skipped, no graphics card: {why}");
+    };
+    let gpu = GPU.get_or_init(|| Gpu::open().map_err(without).ok()).as_ref()?;
     Some((gpu, turn))
 }
 fn doc(source: &str) -> pe_fluid_studio::doc::Doc {

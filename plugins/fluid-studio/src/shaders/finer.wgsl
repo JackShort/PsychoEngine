@@ -14,7 +14,9 @@
  var sum=0.;var all_of=0.;
  for(var k=0;k<8;k++){
   let s=vec3i(k&1,(k>>1u)&1,k>>2u);
-  let w=select(.75,.25,s.x==1)*select(.75,.25,s.y==1)*select(.75,.25,s.z==1);
+  // Three times `select(.75,.25,..)` made NVIDIA's Direct3D 12 driver refuse
+  // the program that DXC built, "not enough memory".
+  let e=.75-.5*vec3f(s);let w=e.x*e.y*e.z;
   let j=cell(up>>3u,base+s*to);
   if kinds[j]<SOLID{sum+=w*coarse[j];all_of+=w;}
  }
