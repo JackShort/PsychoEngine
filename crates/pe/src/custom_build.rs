@@ -1479,13 +1479,6 @@ fn render_cargo_toml(
     if target == BuildTarget::Web {
         out.push('\n');
         out.push_str(&web_profile(first_party));
-        // A game's own plugin runs in every tick as well.
-        for ext in third_party {
-            out.push_str(&format!(
-                "[profile.web.package.{}]\nopt-level = 2\n",
-                toml_string(&ext.package_name)
-            ));
-        }
     }
 
     out
@@ -2761,16 +2754,13 @@ mod tests {
         assert!(web_toml.contains("pe-ocean = {"));
         assert!(web_toml.contains("features = [\"render\"]"));
         assert!(web_toml.contains("[profile.web]"));
-        assert!(web_toml.contains("opt-level = \"z\""));
+        assert!(web_toml.contains("[profile.web]\ninherits = \"release\"\nopt-level = 3\n"));
         assert!(web_toml.contains("lto = true"));
         assert!(web_toml.contains("codegen-units = 1"));
         assert!(!web_toml.contains("engine = {"));
         assert!(!web_toml.contains("pe-vfx"));
         assert!(!web_toml.contains("pe-navigation"));
         assert!(!web_toml.contains("crates/interface"));
-        let navigation = *lookup_catalog("navigation").unwrap();
-        let web_nav_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[navigation], &[]);
-        assert!(web_nav_toml.contains("[profile.web.package.pe-navigation]\nopt-level = \"s\""));
 
         let ui = *lookup_catalog("ui").unwrap();
         let web_ui_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[ui], &[]);
