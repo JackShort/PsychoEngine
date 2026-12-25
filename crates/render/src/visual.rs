@@ -81,6 +81,9 @@ pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
 /// Bit of `Object.custom_mat[2]` that keeps projected decals off a piece.
 /// Match `NO_DECALS` in `main.wgsl` and `custom_gbuf.wgsl`.
 pub(crate) const NO_DECALS: u32 = 1 << 24;
+/// Bit of `Object.custom_mat[2]` that says one joint alone carries each
+/// triangle of a skinned piece. Match `ONE_JOINT` in `custom_gbuf.wgsl`.
+pub(crate) const ONE_JOINT: u32 = 1 << 25;
 /// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
 /// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
 /// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
@@ -3131,7 +3134,7 @@ impl Planner {
                         meta,
                         custom_mat[2],
                     );
-                    custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS };
+                    custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS } | if piece.one_joint { ONE_JOINT } else { 0 };
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(matrix),

@@ -817,6 +817,10 @@ pub struct Piece {
     pub node: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<usize>,
+    /// One joint alone carries each triangle, so no skin stretches between
+    /// joints. The cooker finds out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_joint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub morph: Option<MorphSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

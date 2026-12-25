@@ -4578,6 +4578,7 @@ impl Renderer{
     }
     #[cfg(test)]
     pub(crate) fn test_noting(&self)->bool{self.noting&&self.targets.notes.is_some()}
+    #[cfg(test)]
     pub(crate) fn test_read_custom_gbuf_pixel(&self, x: u32, y: u32) -> ([u32; 4], [u32; 4]) {
         let cg = self.targets.custom_gbuf.as_ref().expect("custom_gbuf allocated");
         let read_tex = |tex: &w::Texture| -> [u32; 4] {

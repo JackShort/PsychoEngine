@@ -223,6 +223,20 @@ impl Cook<'_> {
     }
 }
 
+/// Whether one joint alone carries every triangle of a piece, at all levels of
+/// detail.
+fn one_joint(data: &Imported, i: usize) -> bool {
+    let holds = |stream: &Stream, [first, count]: [u32; 2]| {
+        let of = |i: u32| stream.vertices.get(i as usize).filter(|v| v.weights[0] == 255).map(|v| v.joints[0]);
+        stream.indices.get(first as usize..(first + count) as usize).is_some_and(|ids| {
+            ids.chunks_exact(3).all(|t| of(t[0]).is_some_and(|j| of(t[1]) == Some(j) && of(t[2]) == Some(j)))
+        })
+    };
+    let piece = &data.model.pieces[i];
+    piece.skin.is_some()
+        && holds(&data.stream, [piece.first, piece.count])
+        && (0..=data.model.steps.len()).all(|step| holds(&data.detail, data.model.range(step as u8, i)))
+}
 pub fn compile(
     project: &Project,
     prototypes: &BTreeMap<String, Mesh>,
@@ -253,6 +267,9 @@ pub fn compile_lit(
         // A pin names the model file, so its identity comes before the vertices move.
         let ids = data.mesh_ids();
         pack::snap([&mut data.stream.vertices[..], &mut data.detail.vertices[..]]);
+        for i in 0..data.model.pieces.len() {
+            data.model.pieces[i].one_joint = one_joint(data, i);
+        }
         let rig = identify(data, ids, native, true);
         rigs.lock().expect("identities").insert(name.clone(), rig);
     });

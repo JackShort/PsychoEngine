@@ -75,6 +75,96 @@ fn note_add(v:ptr<function,Varying>,a:Varying,share:f32){
     (*v).local_n+=a.local_n*share;
 }
 
+// What the rasterizer would hand the fragment stage of a pixel, and of its two
+// neighbours in the block of two by two, on the plane of the same triangle.
+// `hx` and `hy` lead there on the screen.
+struct Seen{v:Varying,vx:Varying,vy:Varying}
+fn note_seen(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->Seen{
+    // Where the corners are comes first and alone. What they carry follows one
+    // corner at a time: three at once would not fit the registers.
+    let qa=visual_depth(object,k.x).pos;
+    let qb=visual_depth(object,k.y).pos;
+    let qc=visual_depth(object,k.z).pos;
+    let a=qa.xy-ndc*qa.w;let b=qb.xy-ndc*qb.w;let c=qc.xy-ndc*qc.w;
+    let s=note_shares(a,b,c);
+    let sx=note_shares(a-hx*qa.w,b-hx*qb.w,c-hx*qc.w);
+    let sy=note_shares(a-hy*qa.w,b-hy*qb.w,c-hy*qc.w);
+    var v:Varying;
+    visual_alike(&v,object);
+    v.pos=vec4f(at,textureLoad(noted_depth,vec2i(at),0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
+    var o=Seen(v,v,v);
+    for(var i=0u;i<3u;i++){
+        let corner=visual(object,k[i]);
+        note_add(&o.v,corner,s[i]);
+        note_add(&o.vx,corner,sx[i]);
+        note_add(&o.vy,corner,sy[i]);
+    }
+    return o;
+}
+fn note_move(v:ptr<function,Varying>,m:mat4x4f,old:mat4x4f,mirrored:bool){
+    let at=vec4f((*v).local_p,1.);
+    let along=(*v).tangent;
+    (*v).p=(m*at).xyz;
+    (*v).old=f.previous*(old*at);
+    (*v).tangent=vec4f((m*vec4f(along.xyz,0.)).xyz,select(along.w,-along.w,mirrored));
+}
+// The same for a `plain_model`. Its corners all move alike, so each is read
+// once as it lies in the model, and only their mean moves.
+fn note_seen_plain(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->Seen{
+    let instance=model_instances[object];
+    var place:array<vec3f,3>;var uvs:array<vec2f,3>;var bits:array<vec3u,3>;
+    var joint=0u;
+    for(var i=0u;i<3u;i++){
+        let w=model_vertex(k[i]);
+        place[i]=w.pos;uvs[i]=w.uv;
+        bits[i]=vec3u(pack4x8snorm(w.norm),pack4x8snorm(w.tangent),pack4x8unorm(w.color));
+        joint=w.joints.x;
+    }
+    var m=affine(instance.mx,instance.my,instance.mz);
+    var old=affine(instance.lx,instance.ly,instance.lz);
+    let joints=instance.refs.y&JOINT_MASK;
+    if joints!=0u{
+        m*=model_joints[joints-1u+joint].current;
+        old*=model_joints[joints-1u+joint].old;
+    }
+    let clip=f.clip*m;
+    let qa=clip*vec4f(place[0],1.);
+    let qb=clip*vec4f(place[1],1.);
+    let qc=clip*vec4f(place[2],1.);
+    let a=qa.xy-ndc*qa.w;let b=qb.xy-ndc*qb.w;let c=qc.xy-ndc*qc.w;
+    let s=note_shares(a,b,c);
+    let sx=note_shares(a-hx*qa.w,b-hx*qb.w,c-hx*qc.w);
+    let sy=note_shares(a-hy*qa.w,b-hy*qb.w,c-hy*qc.w);
+    var v:Varying;
+    visual_alike(&v,object);
+    v.pos=vec4f(at,textureLoad(noted_depth,vec2i(at),0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
+    var o=Seen(v,v,v);
+    // How normals turn, whichever way round the model is: `transform_normal`.
+    let across=cross(m[1].xyz,m[2].xyz);
+    let mirrored=dot(m[0].xyz,across)<0.;
+    let turn=mat3x3f(across,cross(m[2].xyz,m[0].xyz),cross(m[0].xyz,m[1].xyz))*select(1.,-1.,mirrored);
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    for(var i=0u;i<3u;i++){
+        var w:Varying;
+        let color=unpack4x8unorm(bits[i].z);
+        w.local_p=place[i];
+        w.local_n=unpack4x8snorm(bits[i].x).xyz;
+        w.tangent=unpack4x8snorm(bits[i].y);
+        w.n=normalize(turn*w.local_n+vec3f(1e-20));
+        w.uv=uvs[i]*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
+        w.blend_v=color.r;
+        w.albedo=instance.tint*vec4f(rgb(color.rgb),select(color.a,1.,mask));
+        w.vertex_mask=select(1.,color.a,mask);
+        note_add(&o.v,w,s[i]);
+        note_add(&o.vx,w,sx[i]);
+        note_add(&o.vy,w,sy[i]);
+    }
+    note_move(&o.v,m,old,mirrored);
+    note_move(&o.vx,m,old,mirrored);
+    note_move(&o.vy,m,old,mirrored);
+    return o;
+}
+
 struct NotedOut{
     @location(0) gbuf0:vec4u,
     @location(1) gbuf1:vec4u,
@@ -87,29 +177,13 @@ struct NotedOut{
     // show nothing at all.
     let object=max(note.x&NOTE_OBJECT,1u)-1u;
     let k=note_corners(object,note.y);
-    // Where the corners are comes first and alone. What they carry follows one
-    // corner at a time: three at once would not fit the registers.
-    let qa=visual_depth(object,k.x).pos;
-    let qb=visual_depth(object,k.y).pos;
-    let qc=visual_depth(object,k.z).pos;
     let ndc=vec2f(at.x/f.screen.x*2.-1.,1.-at.y/f.screen.y*2.);
-    let a=qa.xy-ndc*qa.w;let b=qb.xy-ndc*qb.w;let c=qc.xy-ndc*qc.w;
     // The other pixels of the block of two by two, on the plane of this triangle.
     note_side=vec2f(1.)-2.*vec2f(px&vec2i(1));
     let hx=vec2f(note_side.x*2./f.screen.x,0.);let hy=vec2f(0.,-note_side.y*2./f.screen.y);
-    let s=note_shares(a,b,c);
-    let sx=note_shares(a-hx*qa.w,b-hx*qb.w,c-hx*qc.w);
-    let sy=note_shares(a-hy*qa.w,b-hy*qb.w,c-hy*qc.w);
-    var v:Varying;
-    visual_alike(&v,object);
-    v.pos=vec4f(at.xy,textureLoad(noted_depth,px,0),1./dot(s,vec3f(qa.w,qb.w,qc.w)));
-    var vx=v;var vy=v;
-    for(var i=0u;i<3u;i++){
-        let corner=visual(object,k[i]);
-        note_add(&v,corner,s[i]);
-        note_add(&vx,corner,sx[i]);
-        note_add(&vy,corner,sy[i]);
-    }
+    var seen:Seen;
+    if PLAIN{seen=note_seen_plain(object,k,at.xy,ndc,hx,hy);}else{seen=note_seen(object,k,at.xy,ndc,hx,hy);}
+    let v=seen.v;let vx=seen.vx;let vy=seen.vy;
     let by=Slopes((vx.p-v.p)*note_side.x,(vy.p-v.p)*note_side.y,(vx.uv-v.uv)*note_side.x,(vy.uv-v.uv)*note_side.y,
         (vx.local_p-v.local_p)*note_side.x,(vy.local_p-v.local_p)*note_side.y);
     // The material runs for both neighbours up to where it speaks, which

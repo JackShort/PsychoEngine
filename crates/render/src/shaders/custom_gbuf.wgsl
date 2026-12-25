@@ -109,9 +109,9 @@ struct ModelInstance {
     uv_xform:vec4f,
     custom_mat:vec4u,
 }
-// Whether every model this program draws only stands or moves as a whole:
-// `plain_model` holds for it. notes.rs makes such a copy of the program that
-// fills the screen, which leaves out what bends a vertex.
+// Whether each triangle that this program draws only moves as a whole:
+// `plain_model` holds for its model. notes.rs makes such a copy of the program
+// that fills the screen, which leaves out what bends a vertex.
 const PLAIN:bool=false;
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
@@ -136,7 +136,7 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
-    if PLAIN||row==0u {return result;}
+    if row==0u {return result;}
     let head=(row-1u)*4u;
     let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
@@ -214,7 +214,7 @@ fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
     let joint_base=instance.refs.y&JOINT_MASK;
-    if PLAIN||joint_base==0u{return m;}
+    if joint_base==0u{return m;}
     let joint=v.joints+vec4u(joint_base-1u);
     let weights=v.weights;
     var skin=model_joint(joint.x,previous)*weights.x;
@@ -231,10 +231,13 @@ fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
     return normalize(normal*sign_det+vec3f(1e-20));
 }
 struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
-// Nothing streams, morphs or bends it, no wind moves it, it has no slab and no
-// strands, and its surface is the ordinary one.
+// Set in custom_mat.z of a skinned piece when one joint alone carries each of
+// its triangles, as with the parts of a building that breaks. Match visual.rs.
+const ONE_JOINT=33554432u;
+// Nothing streams or morphs it, neither joints, wind nor its material bend its
+// triangles, it has no slab and no strands, and its surface is the ordinary one.
 fn plain_model(instance:ModelInstance)->bool{
-    return (instance.refs.y&JOINT_MASK)==0u&&(instance.refs.w>>8u)==0u&&(instance.refs.z&0x1fc0700u)==0u&&instance.glow.w>=0.;
+    return ((instance.refs.y&JOINT_MASK)==0u||(instance.custom_mat.z&ONE_JOINT)!=0u)&&(instance.custom_mat.z&16u)==0u&&(instance.refs.w>>8u)==0u&&(instance.refs.z&0x1fc0700u)==0u&&instance.glow.w>=0.;
 }
 fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
@@ -404,7 +407,7 @@ fn visual_alike(o:ptr<function,Varying>,inst:u32){
     if coating(instance.refs.z).family==3u{
         o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
     }
-    if !PLAIN{/*OE_STREAM_VISUAL*/}
+    /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -416,7 +419,7 @@ fn visual_alike(o:ptr<function,Varying>,inst:u32){
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.vertex_mask=select(1.,v.color.a,mask);
-    if !PLAIN&&instance.glow.w<0.{
+    if instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);
