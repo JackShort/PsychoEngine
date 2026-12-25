@@ -3316,7 +3316,7 @@ impl Runtime {
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
         self.last_hud = self.game.tick() as i64;
-        let hud = parse(&self.game.hud());
+        let hud = self.game.hud_value();
         let mut events = match parse(&self.game.events(if all { 0 } else { self.events_index })) {
             Value::Array(list) => list,
             _ => vec![],

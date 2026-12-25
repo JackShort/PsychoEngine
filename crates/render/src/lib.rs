@@ -599,6 +599,10 @@ impl Game {
       data
   }
 }
+impl Game{
+    /// What `hud` says, for a caller that needs no text of it.
+    pub fn hud_value(&self)->serde_json::Value{self.run.hud()}
+}
 #[cfg(feature="verification")]
 pub mod verify_hooks {
     pub use crate::cascades::{
