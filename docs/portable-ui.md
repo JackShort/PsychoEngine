@@ -233,7 +233,7 @@ A save of the same build is there at once. Any other plays through first, on the
 
 The engine shows this in a small panel with a bar and a **Cancel** button, which Escape and the controller's back button press as well. Its text follows `viewport.locale` in English, German, Spanish, French, Italian, Dutch and Portuguese, and is English otherwise. The game's style sheet does not reach it, and no handler hears of it.
 
-To show it in the style of your game, read `u.game.opening`. While a view reads that, the engine's panel stays away. It is `null`, or a record with `kind` (`load` or `replay`), `slot`, and how far it is: `tick` of `ticks`. `command("cancelLoad")` turns back.
+To show it in the style of your game, read `u.game.opening`. While a view reads that, the engine's panel stays away. It is `null`, or a record with `kind` (`load` or `replay`), `slot`, and how far it is: `tick` of `ticks`. `command("cancelLoad")` turns back. A save that is there in the same moment wins, and the game goes on with it.
 
 ```jsx
 {u.game.opening && <dialog id="opening" onDismiss="cancelLoad">
@@ -245,6 +245,7 @@ To show it in the style of your game, read `u.game.opening`. While a view reads 
 if(e.action==="cancelLoad")command("cancelLoad")
 ```
 
+- A button that is pressed within 0.4 seconds after a save began to open does not turn back, on your own panel either. Whoever presses **Continue** twice does not mean the **Cancel** that came up in between. Escape and the controller's back button count at once.
 - A second `load` of the same save changes nothing. Another `load`, `replay`, `start`, `restart` or `menu` takes its place.
 - A `save` or `seek` that comes after a `load` is meant for the run that opens. It waits for it, and is dropped when the player turns back or the save does not fit.
 - A `load` opens the newest save that the player holds. One asked for just before may not be among them yet. `u.game.lastSaved` changes once it is.

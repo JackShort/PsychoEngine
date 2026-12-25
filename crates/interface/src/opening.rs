@@ -5,6 +5,8 @@ use world::caption::Caption;
 
 const PANEL: &str = "engine-opening";
 const CANCEL: &str = "engine-opening-cancel";
+/// Whoever presses Continue twice does not mean the Cancel button that came up in between.
+const SETTLE: f32 = 400.;
 /// By language: a save opens, a recording opens, and turning back.
 const TEXTS: [[&str; 4]; 7] = [
     ["en", "Opening your save", "Opening the replay", "Cancel"],
@@ -69,11 +71,23 @@ impl Surface {
         let [tick, ticks] = ["tick", "ticks"].map(|k| opening[k].as_u64().unwrap_or(0));
         Some(Opening { replay: opening["kind"] == "replay", percent: (tick * 100 / ticks.max(1)).min(100) })
     }
+    /// A save began to open at the time of a view, or none opens.
+    pub(crate) fn opens(&mut self, opens: bool, time: f32) {
+        self.opens_since = opens.then(|| self.opens_since.unwrap_or(time));
+    }
+    /// Whether these events can't mean to turn back, on the engine's panel or on the game's own:
+    /// something was pressed right after it came up. Escape and Back count at once.
+    pub(crate) fn slip(&self, events: &[Value], time: f32) -> bool {
+        self.opens_since.is_some_and(|since| time - since < SETTLE)
+            && events.iter().any(|e| e["kind"] == "press")
+            && !events.iter().any(|e| e["kind"] == "dismiss" || e["kind"] == "key")
+    }
     /// What happens on the panel is the engine's, and the game hears nothing of it.
     pub(crate) fn hear_panel(&mut self) {
         if self.shown_opening.is_none() {
             return;
         }
+        let slip = self.slip(&self.router.events, self.last_ms);
         let mut cancel = false;
         self.router.events.retain(|e| {
             let own = owns(e["id"].as_str().unwrap_or(""));
@@ -81,7 +95,7 @@ impl Surface {
             cancel |= own && e["action"] == CANCEL && e["detail"]["reason"] != "backdrop";
             !own
         });
-        if cancel && self.commands.len() < super::MAX_COMMANDS {
+        if cancel && !slip && self.commands.len() < super::MAX_COMMANDS {
             self.commands.push(json!({"kind":"platform","name":"cancelLoad","data":{}}));
         }
     }

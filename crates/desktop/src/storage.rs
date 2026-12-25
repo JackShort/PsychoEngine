@@ -485,6 +485,13 @@ impl Saves {
         let continues = self.open("local").is_none_or(|local| follows(&local, &item));
         Some(Recovery { item, continues })
     }
+    /// The game ends in order. `returned` says that it did so on the way to what an error left
+    /// behind, which the player has not seen then.
+    pub fn closed(&self, played: bool, returned: bool) {
+        if played && !returned {
+            self.recovery_seen();
+        }
+    }
     /// Offer it no longer. It stays in its slot.
     pub fn recovery_seen(&self) {
         if let Some(item) = self.open("recovery") {
@@ -680,6 +687,10 @@ mod tests {
             }
         };
         turn_back(&saves);
+        // The player had played something before, and closes the game on the way there.
+        saves.recovery_left(saves.recovery_taken().unwrap());
+        saves.closed(true, true);
+        assert!(saves.recovery().is_some());
         saves.recovery_taken();
         assert!(saves.recovery().is_some());
         turn_back(&saves);
@@ -690,6 +701,11 @@ mod tests {
         assert!(saves.recovery().is_none());
         saves.keep_recovery(&json!({"tick":3604,"record":record(3604)}), Some(4)).unwrap();
         assert_eq!(saves.recovery().unwrap().tick(), 3604);
+        // A game that closes in order has shown it, if anything was played.
+        saves.closed(false, false);
+        assert!(saves.recovery().is_some());
+        saves.closed(true, false);
+        assert!(saves.recovery().is_none());
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

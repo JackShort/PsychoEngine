@@ -1266,6 +1266,7 @@ async function handle(data) {
       return
     }
     case 'reset':
+      saveOpening.leave() // Or its run would take the place of the new one.
       try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
     case 'progress':

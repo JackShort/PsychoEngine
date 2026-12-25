@@ -217,6 +217,8 @@ pub struct Surface {
     names_opening: bool,
     /// The engine's own panel, which is the last of them.
     shown_opening: Option<opening::Opening>,
+    /// When the save that opens began to, in the time of the view.
+    opens_since: Option<f32>,
 }
 impl Surface {
     pub fn load(bytes: &[u8]) -> Result<Self> {
@@ -258,6 +260,7 @@ impl Surface {
             shown_overlays: 0,
             names_opening,
             shown_opening: None,
+            opens_since: None,
         })
     }
     pub fn revision(&self) -> u32 {
@@ -765,9 +768,12 @@ impl Surface {
                 return Err("UI state must be a record".into());
             }
         }
-        let Value::Array(commands) = reply.commands else {
+        let Value::Array(mut commands) = reply.commands else {
             return Err("expected a command array".into());
         };
+        if self.slip(&self.router.events, time) {
+            commands.retain(|c| c["kind"] != "platform" || c["name"] != "cancelLoad");
+        }
         if commands.len() + self.commands.len() > MAX_COMMANDS {
             return Err("too many UI actions".into());
         }
@@ -850,6 +856,7 @@ impl Surface {
         }
         self.shown_overlays = self.overlays.len() + usize::from(opening.is_some());
         self.shown_opening = opening;
+        self.opens(model_out.get("opening").is_some_and(Value::is_object), time);
         self.strings = strings;
         self.locale = Some(view.locale.clone());
         self.view = view;

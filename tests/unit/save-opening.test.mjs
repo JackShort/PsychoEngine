@@ -63,6 +63,48 @@ test('another save takes the place of the one that opens',async()=>{
   same(w.log,[['a',50,500],['b',50,60],['b','open',60]])
   assert.deepEqual(w.replays.map(r=>r.freed),[1,0])
 })
+test('a new game that comes while a save opens stays',async()=>{
+  const from=runtime.indexOf("case 'reset':"),to=runtime.indexOf("case 'progress':",from)
+  assert(from>=0&&to>from)
+  const w=worker(),sent=[]
+  const take=vm.runInNewContext(`(async(data,id)=>{switch('reset'){${runtime.slice(from,to)}}})`,{
+    saveOpening:w.opening,message:String,send:type=>sent.push(type),navigate:async go=>go({reset:seed=>w.log.push(['new game',seed])}),
+  })
+  await w.opening.start({name:'a',length:500})
+  await w.run(1)
+  await take({seed:7,seat:0},'menu')
+  await w.run()
+  same(w.log,[['a',50,500],['a',74,500],['new game',7]])
+  same(sent,['reset'])
+  assert.equal(w.replays[0].freed,1)
+})
+test('the arcade page tells the worker when it no longer waits for a save',()=>{
+  const arcade=source('arcade.mjs'),cut=(a,b)=>arcade.slice(arcade.indexOf(a),arcade.indexOf(b,arcade.indexOf(a)))
+  const page=(operation,mode)=>{
+    const posted=[],ctx={mode,run:0,sequence:0,game:{seed:3},operation,replay:null,time:1000,now:()=>ctx.time,
+      post:type=>posted.push(type),phase(next){ctx.mode=next},progress:{start(){}}}
+    const known=new Set(Object.keys(ctx))
+    // Whatever else these functions touch on the page does nothing here.
+    const nothing=new Proxy(function(){},{get:(_,k)=>k===Symbol.toPrimitive?()=>'':nothing,apply:()=>nothing,set:()=>true})
+    const scope=new Proxy(ctx,{has:(_,k)=>typeof k==='string',get:(_,k)=>k===Symbol.unscopables?undefined:known.has(k)||k in ctx?ctx[k]:k in globalThis?globalThis[k]:nothing})
+    const api=Function('scope',`with(scope){${cut('function menu(){','function gesture(').replace(/function menuShot[\s\S]*/,'')}
+${cut('let shown=0','function comeBack(')};var comeBack=()=>{};return {menu,turnBack,show(){shown=now()}}}`)(scope)
+    return {posted,ctx,...api}
+  }
+  const save={id:'open-1',item:{record:''},previous:'menu'}
+  const lost=page(save,'starting');lost.menu()
+  assert.deepEqual([lost.posted,lost.ctx.operation],[['leaveSave'],null])
+  const fresh=page({id:'open-1'},'starting');fresh.menu()
+  assert.deepEqual(fresh.posted,[],'a new game that starts is no save')
+  // A press right after the button came up is a second one on Continue. Escape comes without an event.
+  const press=page(save,'starting');press.show()
+  press.ctx.time+=100;press.turnBack({})
+  assert.deepEqual(press.posted,[])
+  press.ctx.time+=300;press.turnBack({})
+  assert.deepEqual(press.posted,['leaveSave'])
+  const escape=page(save,'starting');escape.show();escape.turnBack()
+  assert.deepEqual(escape.posted,['leaveSave'])
+})
 test('a save that does not fit says so once',async()=>{
   const w=worker({fails:70})
   await w.opening.start({name:'a',length:500,damaged:true})

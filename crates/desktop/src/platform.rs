@@ -1052,7 +1052,7 @@ impl Platform {
                 let item = self.saving.saves().openable(&slot);
                 self.restore(&slot, &slot, item, "replay", false, None);
             }
-            "cancelLoad" => self.turn_back(),
+            "cancelLoad" => drop(self.turn_back()),
             "exportRecording" => self.download(&slot),
             "importRecording" => {
                 self.import = Some(d["replay"] == true);
@@ -1188,12 +1188,13 @@ impl Platform {
     }
     /// Another run begins or the game ends, so nobody waits for the save that is opening. What was
     /// asked for after it was meant for the run that never came.
-    fn leave(&mut self) {
-        let Some(Waiting { load, .. }) = self.opening.take() else { return };
-        self.not_taken(load);
+    fn leave(&mut self) -> bool {
+        let Some(Waiting { load, .. }) = self.opening.take() else { return false };
+        self.not_taken(load)
     }
-    /// It was no try to take up what an error left behind.
-    fn not_taken(&mut self, load: Load) {
+    /// It was no try to take up what an error left behind. Returns whether this was about that.
+    fn not_taken(&mut self, load: Load) -> bool {
+        let recovery = load.recovery.is_some();
         if let Some(taken) = load.recovery {
             let saves = self.saving.saves();
             saves.recovery_left(taken);
@@ -1201,6 +1202,7 @@ impl Platform {
             drop(saves);
             self.recovery = recovery;
         }
+        recovery
     }
     /// Whether this save is on its way already.
     fn opens(&self, mode: &str, slot: &str) -> bool {
@@ -1208,16 +1210,19 @@ impl Platform {
         let load = asked.or(self.opening.as_ref().map(|waiting| &waiting.load));
         load.is_some_and(|load| load.mode == mode && !load.external && (load.asked == slot || load.slot == slot))
     }
-    /// The player does not want the save that is opening. The game goes on as it stood.
-    fn turn_back(&mut self) {
+    /// The player does not want the save that is opening. The game goes on as it stood. Returns
+    /// whether that was what an error left behind.
+    fn turn_back(&mut self) -> bool {
+        let mut recovery = false;
         // One that was asked for in this frame has not begun.
         for load in without_loads(&mut self.ops) {
-            self.not_taken(load);
+            recovery |= self.not_taken(load);
         }
-        self.leave();
+        recovery |= self.leave();
         self.reset_input();
         self.previous = 0.;
         self.cursor_sync();
+        recovery
     }
     /// Go on with the save that was opening, once it is there.
     fn opened(&mut self, wait: Duration) {
@@ -1629,7 +1634,7 @@ impl Platform {
     pub fn finish(&mut self) {
         self.cursor.release();
         self.input.hub.stop();
-        self.turn_back();
+        let returned = self.turn_back();
         let ops = std::mem::take(&mut self.ops);
         let kept = ops.iter().rposition(Op::stored).map_or(0, |last| last + 1);
         if kept > 0 {
@@ -1648,9 +1653,7 @@ impl Platform {
             drop(self.saving.saves());
         });
         if self.phase != "failure" {
-            if self.played {
-                self.saving.saves().recovery_seen();
-            }
+            self.saving.saves().closed(self.played, returned);
             if let Some(journal) = &mut self.journal {
                 journal.end(&self.saving);
             }

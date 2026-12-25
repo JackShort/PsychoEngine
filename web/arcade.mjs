@@ -118,6 +118,8 @@ function wait(heading){
 }
 function menu(){
   const rewind=['paused','replay','result'].includes(mode)
+  // After a lost graphics device its run would come up behind the menu.
+  if(operation?.item)post('leaveSave')
   replay=null;operation=null
   phase('menu')
   if(rewind){
@@ -369,8 +371,10 @@ function start(item,watch=false){
 }
 // The game goes on as it stood, unless the save was open before the worker heard of this.
 let left
-function turnBack(){
-  if(!operation?.item)return
+let shown=0
+function turnBack(e){
+  // A second press on Continue does not mean the button that came up in between. Escape does.
+  if(!operation?.item||e&&now()-shown<400)return
   post('leaveSave')
   left=operation;operation=null
   comeBack(left)
@@ -582,6 +586,7 @@ function bindPage(){
   }
   $('pause').onclick=pause
   $('turnBack').onclick=turnBack
+  $('turnBack').onkeydown=e=>{if(e.repeat&&e.key==='Enter')e.preventDefault()} // Held since Continue.
   $('home').onclick=$('leaveReplay').onclick=menu
   $('save').onclick=()=>post('save',{id:'manual'})
   $('audio').onclick=()=>{
@@ -751,7 +756,7 @@ function receive({data:d}){
     case 'progress':progress.take(d.write);break
     case 'opening':
       $('load').value=d.tick/d.ticks
-      if(operation&&$('turnBack').hidden){$('actions').hidden=$('turnBack').hidden=false;$('turnBack').focus()}
+      if(operation&&$('turnBack').hidden){$('actions').hidden=$('turnBack').hidden=false;shown=now();$('turnBack').focus()}
       break
     case 'restored':progress.start(true,(operation??left)?.item?.slot==='imported') // And on as after a reset.
     case 'reset':progress.begun();opened(d.id);break
