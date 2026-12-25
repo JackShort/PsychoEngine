@@ -454,7 +454,7 @@ impl Atlas {
     pub fn prepare(
         &mut self,
         d: &Device,
-        q: &Queue,
+        q: &dyn crate::post::Mail,
         f: &mut Frame,
         lights: &[Radiance],
         clusters: &crate::lighting::clusters::Clusters,
@@ -494,17 +494,17 @@ impl Atlas {
             }
             f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
-        q.write_buffer(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
+        q.write(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
         let faces_off = crate::lighting::clusters::WORDS + crate::decals::WORDS;
         let views_off = faces_off + crate::shadows::EXTRA_FACE_WORDS;
         f.shadow_book = [faces_off as u32, views_off as u32, self.plan.views as u32, 0];
         if self.plan.overflow_faces_used || self.had_overflow_faces {
-            q.write_buffer(cluster_words, (faces_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_faces));
+            q.write(cluster_words, (faces_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_faces));
             self.had_overflow_faces = self.plan.overflow_faces_used;
         }
         if self.plan.views > crate::shadows::UNIFORM_VIEWS {
             let extra_n = self.plan.views - crate::shadows::UNIFORM_VIEWS;
-            q.write_buffer(cluster_words, (views_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_views[..extra_n]));
+            q.write(cluster_words, (views_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_views[..extra_n]));
         }
         let mut written = vec![false; self.uniforms.len()];
         for face in self.plan.updates.iter().chain(&self.plan.compositions) {
@@ -514,14 +514,14 @@ impl Atlas {
             let mut data = *f;
             data.sun_near = face.clip;
             data.sun = (-face.axis).extend(0.);
-            q.write_buffer(&self.uniforms[face.slot], 0, bytemuck::bytes_of(&data));
+            q.write(&self.uniforms[face.slot], 0, bytemuck::bytes_of(&data));
         }
         if !self.plan.exports.is_empty() {
             let mut sources = [Vec4::ZERO; crate::shadows::LEGACY];
             for (layer, tile, _) in &self.plan.exports {
                 sources[*layer] = vec4(tile.x as f32, tile.y as f32, tile.size as f32 / self.legacy.width as f32, 0.);
             }
-            q.write_buffer(&self.legacy_sources, 0, bytemuck::cast_slice(&sources));
+            q.write(&self.legacy_sources, 0, bytemuck::cast_slice(&sources));
         }
     }
     /// Take up the edge the last frame's plan asked for, before this frame

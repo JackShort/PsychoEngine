@@ -122,7 +122,7 @@ pub(crate) fn observed(forward: &str, surface: bool) -> String {
 }
 
 #[cfg(test)]
-mod live_shader_tests {
+pub(crate) mod live_shader_tests {
     use super::*;
 
     fn validate_wgsl(name: &str, wgsl: &str) {
@@ -187,16 +187,16 @@ mod live_shader_tests {
     }
 
     #[derive(Default, Debug)]
-    struct BindingSummary {
-        sampled: usize,
-        samplers: usize,
-        storage: usize,
-        storage_textures: usize,
-        uniforms: usize,
-        slots: Vec<u32>,
+    pub(crate) struct BindingSummary {
+        pub sampled: usize,
+        pub samplers: usize,
+        pub storage: usize,
+        pub storage_textures: usize,
+        pub uniforms: usize,
+        pub slots: Vec<u32>,
     }
 
-    fn inspect_module(name: &str, wgsl: &str) -> std::collections::BTreeMap<String, BindingSummary> {
+    pub(crate) fn inspect_module(name: &str, wgsl: &str) -> std::collections::BTreeMap<String, BindingSummary> {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("{name} WGSL parse error:\n{}", e.emit_to_string(wgsl)));
         let info = naga::valid::Validator::new(
@@ -238,7 +238,7 @@ mod live_shader_tests {
         out
     }
 
-    fn link_detail_and_virtual(src: &str, detail: bool, tiles: bool, rtt: bool) -> String {
+    pub(crate) fn link_detail_and_virtual(src: &str, detail: bool, tiles: bool, rtt: bool) -> String {
         let mut s = src.to_owned();
         if detail {
             s = s
@@ -320,26 +320,6 @@ mod live_shader_tests {
         assert!(cr_rq.samplers <= 3, "custom_resolve+rays samplers > 3: {cr_rq:?}");
         assert!(cr_rq.uniforms <= 3, "custom_resolve+rays uniforms > 3: {cr_rq:?}");
         assert_eq!(cr_rq.storage_textures, 0);
-    }
-
-    /// The passes before `custom_resolve` get their bindings by a list, as each reads less.
-    #[test]
-    fn light_passes_read_what_their_lists_say() {
-        let plain = link_detail_and_virtual(include_str!("shaders/main.wgsl"), true, true, true);
-        let baked = crate::materials::link_baked(plain.clone());
-        for (name, source) in [("plain", link(&plain, true)), ("rays", link_ray_query(&plain)), ("baked", link(&baked, true)), ("baked rays", link_ray_query(&baked))] {
-            let entries = inspect_module(name, &source);
-            let resolve = &entries["custom_resolve:Fragment"].slots;
-            for (i, (pass, words)) in crate::custom_gbuf::LIGHT_PASSES.iter().enumerate() {
-                let reads = &entries[&format!("{pass}:Fragment")];
-                println!("{name} {pass}: {reads:?}");
-                assert!(reads.slots.iter().all(|slot| resolve.contains(slot)), "{pass} reads what custom_resolve does not");
-                let listed: Vec<_> = resolve.iter().copied().filter(|slot| crate::custom_gbuf::LIGHT_READS[i].contains(slot)).collect();
-                assert_eq!(reads.slots, listed, "{name} {pass}");
-                assert!(reads.storage <= 8 && reads.sampled <= 16);
-                assert_eq!(crate::custom_gbuf::light_formats(i).len(), (*words).max(1));
-            }
-        }
     }
 
     #[test]

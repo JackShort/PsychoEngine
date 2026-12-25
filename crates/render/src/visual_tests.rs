@@ -279,11 +279,12 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     // Clustered copies borrow rows. In a full room the nearest have them, whichever
     // cell came first, and the others draw their coarsest mesh.
     use crate::refinement::{Jobs, rows::{Ledger, Room}};
-    use art::refinement::{Group, Limits, Node};
+    // Copies take up whole blocks of nodes.
+    use art::refinement::{BLOCK, Group, Limits, Node};
     let slots = manifest.visuals.cells.values().map(|c| c.slot).collect::<std::collections::BTreeSet<_>>();
     let node = Node { min: [-1.; 3], max: [1.; 3], geometry: [0, 0, 3], children: [0; 2], error: 0. };
-    let groups = slots.iter().map(|&slot| Group { slot, roots: 1, nodes: vec![node; 100], ..Default::default() }).collect::<Vec<_>>();
-    for (nodes, all) in [(1 << 20, true), (1_500, false)] {
+    let groups = slots.iter().map(|&slot| Group { slot, roots: 1, nodes: vec![node; 2 * BLOCK], ..Default::default() }).collect::<Vec<_>>();
+    for (nodes, all) in [(1 << 20, true), (15 * 2 * BLOCK, false)] {
         for c in manifest.visuals.cells.values_mut() {
             c.places = 99;
         }
@@ -313,7 +314,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
             assert_eq!(planner.jobs.rows.len(), planner.cells.rows.len());
             if !all {
                 // One of two parts can hold the last of the fifteen.
-                assert!(rows.len() >= 14 && planner.cells.rows.held().whole == 15 * 300, "{}", rows.len());
+                assert!(rows.len() >= 14 && planner.cells.rows.held().whole == 15 * 6 * BLOCK, "{}", rows.len());
                 let far = with.iter().map(away).fold(0., f32::max);
                 assert!(without.iter().all(|r| away(r) >= far));
             }

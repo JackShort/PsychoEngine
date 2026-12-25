@@ -82,6 +82,8 @@ mod ui;
 pub mod particles;
 /// Presentation-only XPBD cloth & hair-strand groom simulation host contract.
 pub mod gpu_sim;
+mod reel;
+mod post;
 #[doc(hidden)]
 pub mod timing;
 #[doc(hidden)]

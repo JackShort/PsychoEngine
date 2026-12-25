@@ -286,4 +286,24 @@ mod tests {
         assert!(cost <= crate::render::opaque::SAMPLE_BYTES);
         assert!(crate::render::opaque::format_cost(&LAYER_FORMATS) <= crate::render::opaque::SAMPLE_BYTES);
     }
+
+    /// The passes before `custom_resolve` get their bindings by a list, as each reads less.
+    #[test]
+    fn light_passes_read_what_their_lists_say() {
+        use crate::gpu::shader_source::{link, link_ray_query, live_shader_tests::{inspect_module, link_detail_and_virtual}};
+        let plain = link_detail_and_virtual(include_str!("shaders/main.wgsl"), true, true, true);
+        let baked = crate::materials::link_baked(plain.clone());
+        for (name, source) in [("plain", link(&plain, true)), ("rays", link_ray_query(&plain)), ("baked", link(&baked, true)), ("baked rays", link_ray_query(&baked))] {
+            let entries = inspect_module(name, &source);
+            let resolve = &entries["custom_resolve:Fragment"].slots;
+            for (i, (pass, words)) in LIGHT_PASSES.iter().enumerate() {
+                let reads = &entries[&format!("{pass}:Fragment")];
+                assert!(reads.slots.iter().all(|slot| resolve.contains(slot)), "{pass} reads what custom_resolve does not");
+                let listed: Vec<_> = resolve.iter().copied().filter(|slot| LIGHT_READS[i].contains(slot)).collect();
+                assert_eq!(reads.slots, listed, "{name} {pass}");
+                assert!(reads.storage <= 8 && reads.sampled <= 16);
+                assert_eq!(light_formats(i).len(), (*words).max(1));
+            }
+        }
+    }
 }

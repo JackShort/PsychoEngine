@@ -1130,8 +1130,9 @@ impl Targets{
 
 #[wasm_bindgen]
 pub struct Renderer{
-   pub(crate) device:Device,pub(crate) queue:Queue,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
+   pub(crate) device:Device,pub(crate) queue:crate::post::Post,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
    presentation:presentation::Presentation,
+   reel:crate::reel::Reel,
    pub(crate) overlay:Option<Box<crate::ui::Overlay>>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
@@ -1810,6 +1811,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
+      let queue=crate::post::Post::new(&device,queue);
       Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,lead:Default::default(),plugin_lead:Default::default(),survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(any(test,feature="path-tracer"))]path:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
@@ -1818,7 +1820,7 @@ impl Plan{
          shadow_attribution:None,
          frozen_shadow_attribution:None,
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
-         presentation:Default::default(),
+         presentation:Default::default(),reel:Default::default(),
          anti_aliasing:Default::default(),
          cluster_error_scale:1.,
          #[cfg(not(target_arch="wasm32"))]noting:false,
@@ -2451,7 +2453,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
-      r.world.update(&self.queue,sight,posed_state,ground,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
+      // The interface needs nothing of the picture, so it runs beside the models.
+      let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&tex.is_some()&&self.ports.is_empty());
+      let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
+      world::parallel::beside(move||world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom)),||{
+          if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
+      });
       r.custom_materials.upload(&self.queue);
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
@@ -2557,7 +2564,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
-      r.transport.update(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
+      r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
@@ -2656,12 +2663,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          self.prepare_rtt_slots(&due_rtt,refractive,rtt_custom_gbuf);
       }
       let i=(self.frames%2)as usize;
-      let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
+      let mut commands=self.reel.begin(&self.device);
       let mut journal=Journal::default();
       if let Some(clock)=self.clock.as_ref().filter(|_|camera.debug==0){clock.begin(&mut commands);}
       let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
+      self.reel.turn(&self.device,&mut commands);
       if !due_rtt.is_empty(){
-         self.presentation.submit(&self.queue,commands.finish());
+         self.steady.transport.settle(&self.queue);
+         let lists=self.reel.end(commands);
+         self.presentation.submit(||self.queue.submit(lists));
          let base_frame=*self.frame;
          let posed=layered.as_ref().unwrap_or(&game.run.state);
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
@@ -2701,6 +2711,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }else{
           encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       }
+      self.steady.transport.settle(&self.queue);
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:*self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
@@ -2738,7 +2749,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          outcome?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
-      let submission=self.presentation.submit(&self.queue,commands.finish());
+      let lists=self.reel.end(commands);
+      let submission=self.presentation.submit(||self.queue.submit(lists));
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(tex.texture())}
       #[cfg(target_arch="wasm32")]
@@ -3797,6 +3809,7 @@ impl Renderer{
     if let Some(b)=behind{b.schedule(e);}
     let vis_active=!ids&&self.quality.has(quality::VIS_BUFFER)&&v.vis.is_some()
         &&geo.visuals.as_ref().is_some_and(|m|m.vis_supported&&m.cuts.is_some());
+    self.reel.turn(&self.device,e);
     if vis_active
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
@@ -3893,6 +3906,7 @@ impl Renderer{
         }
         }
     }
+    self.reel.turn(&self.device,e);
     // The coverage test has written every pixel's tile request by now.
     // Every view adds its own; the last one reads them back.
     // A film reads them after its `tilesOnly` draws instead.
@@ -3957,6 +3971,7 @@ impl Renderer{
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PostLinear,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
+        self.reel.turn(&self.device,e);
         // Offline samples stay in scene-linear HDR. Never apply the player
         // reconstruction filter, auto-upscaling or approximate lens blur.
         let Some(display)=display else{return encoded};

@@ -67,7 +67,8 @@ pub(crate) struct VisTargets {
     depth_bg: BindGroup,
     payload_bg: BindGroup,
     unpack_bg: BindGroup,
-    /// Arguments of the draw that shades what the rasterizer covered.
+    /// Arguments of the draw that shades what the rasterizer covered, and
+    /// after its four those of the dispatch that unpacks it.
     pub resolve_args: Buffer,
     pub resolve_bg: [BindGroup; 2],
 }
@@ -90,7 +91,7 @@ impl VisTargets {
         let payload = empty(d, "visbuffer payload u32", B::STORAGE | B::COPY_DST, pixels * 4);
         let resolve_args = d.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("visbuffer resolve arguments"),
-            contents: bytemuck::cast_slice(&[3u32, 0, 0, 0]),
+            contents: bytemuck::cast_slice(&[3u32, 0, 0, 0, 0, 0, 0]),
             usage: B::STORAGE | B::INDIRECT,
         });
         let gbuf0 = Self::rgba32uint_image(d, "visbuffer gbuf0", width, height);
@@ -160,6 +161,7 @@ impl VisTargets {
                 buf(5, &models.joints),
                 buf(6, depth),
                 buf(7, payload),
+                buf(16, resolve_args),
             ],
         );
         let unpack_bg = group(
@@ -176,7 +178,6 @@ impl VisTargets {
                 buf(7, payload),
                 tex(8, &gbuf0.view),
                 tex(9, &gbuf1.view),
-                buf(16, resolve_args),
             ],
         );
         (depth_bg, payload_bg, unpack_bg)
@@ -247,7 +248,7 @@ impl VisTargets {
             });
             pass.set_pipeline(&vis.unpack);
             pass.set_bind_group(0, &self.unpack_bg, &[]);
-            pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            pass.dispatch_workgroups_indirect(&self.resolve_args, 16);
         }
     }
 

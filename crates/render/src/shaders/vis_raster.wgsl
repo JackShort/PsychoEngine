@@ -59,7 +59,7 @@ struct ModelJoint {
 @group(0) @binding(8) var vis_gbuf0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(9) var vis_gbuf1: texture_storage_2d<rgba32uint, write>;
 // What `vis_resolve` is drawn with: no instance while no cluster came this way.
-@group(0) @binding(16) var<storage, read_write> vis_resolve_args: array<u32, 4>;
+@group(0) @binding(16) var<storage, read_write> vis_resolve_args: array<u32, 7>;
 
 // GPU skinned cluster bound update bindings (disjoint entry points).
 struct PatchNode {
@@ -263,6 +263,15 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
 @compute @workgroup_size(64)
 fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
+    // Where nothing was covered, neither the unpacking nor the draw that
+    // shades it visits a pixel.
+    if wg.x == 0u && lane == 0u {
+        let any = min(total, 1u);
+        vis_resolve_args[1] = any;
+        vis_resolve_args[4] = any * ((u32(f.screen.x) + 7u) / 8u);
+        vis_resolve_args[5] = any * ((u32(f.screen.y) + 7u) / 8u);
+        vis_resolve_args[6] = any;
+    }
     if wg.x >= total { return; }
     let dim = f.screen.xy;
     let dim_i = vec2i(dim);
@@ -308,9 +317,6 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= dim_u.x || id.y >= dim_u.y { return; }
     let pixel = vec2i(id.xy);
     let total = min(sw_queue.count, arrayLength(&sw_queue.items));
-    if all(id == vec3u(0u)) { vis_resolve_args[1] = min(total, 1u); }
-    // Nobody reads the pictures then.
-    if total == 0u { return; }
     let idx = id.y * dim_u.x + id.x;
     let z_bits = atomicLoad(&vis_depth[idx]);
     let payload = atomicLoad(&vis_payload[idx]);

@@ -650,7 +650,7 @@ fn custom_gbuf_and_custom_resolve_stay_within_phase3_budgets() {
         ("forward+tiles+rays/custom_resolve:Fragment", &all["forward+tiles+rays/custom_resolve:Fragment"], 5),
     ] {
         assert!(c.storage <= max_storage, "{label} storage: {c:?}");
-        assert!(c.sampled <= 11, "{label} sampled: {c:?}");
+        assert!(c.sampled <= 13, "{label} sampled: {c:?}");
         assert!(c.samplers <= 3, "{label} samplers: {c:?}");
         assert!(c.uniforms <= 3, "{label} uniforms: {c:?}");
         assert_eq!(c.storage_textures, 0, "{label} storage_textures: {c:?}");

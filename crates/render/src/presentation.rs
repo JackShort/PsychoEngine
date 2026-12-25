@@ -136,15 +136,14 @@ impl Presentation {
         }
     }
 
-    /// Submit one of the frame's own command buffers.
+    /// Submit some of the frame's own command buffers, and take the time.
     pub(super) fn submit(
         &mut self,
-        queue: &Queue,
-        commands: w::CommandBuffer,
+        submit: impl FnOnce() -> Option<w::SubmissionIndex>,
     ) -> Option<w::SubmissionIndex> {
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
-        let submission = queue.submit([commands]);
+        let submission = submit();
         #[cfg(not(target_arch = "wasm32"))]
         {
             *self.handoff.submit.get_or_insert(0.) += since(start);

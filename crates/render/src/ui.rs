@@ -70,6 +70,8 @@ pub struct Overlay {
     /// See `output::shader_white`: 0 encodes, else linear times this.
     srgb: f32,
     pub elapsed: f64,
+    /// What came of `ready`, and how long it took, until `record` asks.
+    ran: Option<(JsResult<()>, f64)>,
 }
 const DISPLAY_BYTES: usize = 32;
 fn max_quad_capacity(d: &w::Device) -> usize {
@@ -233,6 +235,7 @@ impl Overlay {
             result: String::new(),
             srgb: white,
             elapsed: 0.,
+            ran: None,
         }))
     }
     /// Whether this interface draws a planar world rather than over a scene.
@@ -605,6 +608,26 @@ impl Overlay {
         pass.set_bind_group(0, &set, &[]);
         pass.draw(0..6, 0..quad_count as u32);
     }
+    /// Run the interface for the picture that `record` draws next. It needs the game and the
+    /// camera and nothing of the picture, so this can come before or beside other work. What
+    /// went wrong comes from `record`.
+    pub(crate) fn ready(&mut self, game: &Game, projection: [f32; 16], alpha: f32) {
+        if !self.has_input {
+            return;
+        }
+        let start = crate::timestamp();
+        let world_diegetic = self
+            .diegetic
+            .as_ref()
+            .filter(|spec| spec.space == "world")
+            .cloned();
+        let done = self
+            .surface
+            .set_diegetic(world_diegetic)
+            .map_err(err)
+            .and_then(|_| self.prepare(game, projection, alpha));
+        self.ran = Some((done, crate::timestamp() - start));
+    }
     pub fn record(
         &mut self,
         game: &Game,
@@ -620,14 +643,12 @@ impl Overlay {
         if !self.has_input {
             return Ok(());
         }
+        if self.ran.is_none() {
+            self.ready(game, projection, alpha);
+        }
         let start = crate::timestamp();
-        let world_diegetic = self
-            .diegetic
-            .as_ref()
-            .filter(|spec| spec.space == "world")
-            .cloned();
-        self.surface.set_diegetic(world_diegetic).map_err(err)?;
-        self.prepare(game, projection, alpha)?;
+        let (done, took) = self.ran.take().unwrap_or((Ok(()), 0.));
+        done?;
         self.upload_patches(d, q)?;
         if !self.atlas.quads.is_empty() && !self.hidden {
             let logical = self.viewport.logical();
@@ -645,7 +666,7 @@ impl Overlay {
                 timestamp_writes,
             );
         }
-        self.elapsed = crate::timestamp() - start;
+        self.elapsed = took + crate::timestamp() - start;
         Ok(())
     }
     /// Render world-anchored (`world={[x,y,z]}`), world-surface (`surface={...}`),
@@ -1072,6 +1093,7 @@ mod stub {
         pub fn report(&self) -> Value {
             json!({"pass":"interface","disabled":true,"reason":DISABLED})
         }
+        pub(crate) fn ready(&mut self, _game: &Game, _projection: [f32; 16], _alpha: f32) {}
         #[allow(clippy::too_many_arguments)]
         pub fn record(
             &mut self,

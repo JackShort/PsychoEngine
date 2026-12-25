@@ -1,0 +1,44 @@
+//! The command lists of one picture. The graphics library only notes what is
+//! recorded, and turns the notes into commands of the graphics card when a
+//! list ends, which in a full scene takes longer than to record them. So a
+//! picture is recorded in several lists, and each is encoded on a spare thread
+//! while the next is being recorded. They are submitted together, in order.
+
+use wgpu as w;
+
+#[derive(Default)]
+pub(crate) struct Reel {
+    #[cfg(not(target_arch = "wasm32"))]
+    ended: Vec<world::parallel::Errand<w::CommandBuffer>>,
+}
+
+impl Reel {
+    /// The first list of a picture. Whatever a picture that failed left is gone.
+    pub fn begin(&mut self, d: &w::Device) -> w::CommandEncoder {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ended.clear();
+        d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("valley frame") })
+    }
+
+    /// End the list in `e` and go on with a new one. No pass may be open. The
+    /// browser encodes at once, so there it stays one list.
+    pub fn turn(&mut self, d: &w::Device, e: &mut w::CommandEncoder) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (d, e);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let next = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("picture, continued") });
+            let full = std::mem::replace(e, next);
+            self.ended.push(world::parallel::errand(move || full.finish()));
+        }
+    }
+
+    /// All lists of the picture in order, with `last`.
+    pub fn end(&mut self, last: w::CommandEncoder) -> Vec<w::CommandBuffer> {
+        let last = last.finish();
+        #[cfg(target_arch = "wasm32")]
+        return vec![last];
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ended.drain(..).map(|list| list.wait()).chain([last]).collect()
+    }
+}

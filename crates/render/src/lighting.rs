@@ -422,6 +422,14 @@ impl Chosen{
     fn keep(&mut self){self.before.clone_from(&self.place)}
 }
 /// The owners of boxes, which are the runs of the same tag.
+/// The tree of boxes and what it is made of, while a spare thread has them.
+struct Growing{
+    tree:BoxTree,nodes:Vec<BoxProxy>,statics:Vec<BoxProxy>,boxes:Vec<BoxProxy>,
+    /// The rows that changed.
+    written:Vec<std::ops::Range<usize>>,
+    /// How many rows there were, without and with those of the planes.
+    had:[usize;2],
+}
 fn owners(boxes:&[BoxProxy])->Vec<Model>{
     boxes.chunk_by(|a,b|a.min[3]==b.min[3]).map(|v|Model{key:v[0].min[3]as i32 as u32,boxes:v.len()as u32}).collect()
 }
@@ -519,7 +527,7 @@ pub struct Transport{
  /// Frames left of the extra rays around a lamp that went out.
  glow:u32,seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
- pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
+ pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,growing:Option<world::parallel::Errand<Growing>>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,baked_reflections:Option<w::TextureView>,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,dirty_probe_slots:Vec<u32>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
@@ -624,7 +632,7 @@ impl Transport{
        (pipeline,bind,by)
    };
    Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
-       nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
+       nodes:Vec::with_capacity(2048),tree:BoxTree::default(),growing:None,bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
  }
@@ -726,7 +734,7 @@ impl Transport{
     self.traced.dirty=true;
     true
  }
- pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
+ pub fn assign(&mut self,q:&dyn crate::post::Mail,lights:&[Radiance]){
     let lights=&lights[..lights.len().min(clusters::MAX_LAMPS)];
     // GPU extensions keep the fixed grid over the first 64 rows.
     self.coverage=tiles::Coverage::default();
@@ -734,19 +742,19 @@ impl Transport{
     for (i,l) in lights.iter().take(clusters::TILE_LAMPS).enumerate(){
        if l.color_watts[3]!=0.{self.coverage.insert_at(&mut cells,i,l.pos_radius,self.tile_origin)}
     }
-    q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
+    q.write(&self.tiles,0,bytemuck::cast_slice(&cells));
     let reach:Vec<[f32;4]>=lights.iter().map(|l|{let [x,y,z,r]=l.pos_radius;[x,y,z,if l.color_watts[3]!=0.{r}else{0.}]}).collect();
     let powers:Vec<f32>=lights.iter().map(clusters::light_power).collect();
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
     self.clusters.build_3d_weighted(self.layout,self.cluster_focus,y_slices,&reach,&powers);
-    q.write_buffer(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
+    q.write(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
     // authorized for this presentation, not a tail from an earlier frame.
     let prior=self.bright.len();
     self.bright.clear();
     self.bright.extend_from_slice(lights);
     if prior>lights.len(){self.bright.resize(prior,Radiance::default());}
-    if !self.bright.is_empty(){q.write_buffer(&self.lights,0,bytemuck::cast_slice(&self.bright))}
+    if !self.bright.is_empty(){q.write(&self.lights,0,bytemuck::cast_slice(&self.bright))}
     self.bright.truncate(lights.len());
  }
  /// Take over where the boxes are now, for what particles hit between two pictures. The light
@@ -769,7 +777,14 @@ impl Transport{
     true
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
+ pub fn update(&mut self,q:&dyn crate::post::Mail,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,planes:(usize,&[(usize,BoxProxy)]),traced:bool){
+    self.begin(q,f,focus,t,water_y,actors,extra,lights,invalidate,high_rays,planes,traced);
+    self.settle(q);
+ }
+ /// `update`, but for what `settle` does.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn begin(&mut self,q:&dyn crate::post::Mail,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
+    self.settle(q);
     let film=high_rays>0;
     let probes_at=focus;
     let again=std::mem::take(self.skipped.get_mut());
@@ -782,7 +797,7 @@ impl Transport{
     // Under another layer's ground, no probe sees what it saw.
     let invalidate=self.relief.settle(cells)||invalidate;
     for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref(),cells},film||f.counts[3]==0){
-        q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
+        q.write(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
     let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
@@ -831,11 +846,17 @@ impl Transport{
     f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
     // A box names its owner until the planes take that place.
     let models=owners(&dynamic);
-    let (previous_tree,previous_nodes)=(self.nodes.len(),self.nodes.len()+self.rigid.rows.len());
+    let had=[self.nodes.len(),self.nodes.len()+self.rigid.rows.len()];
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
     let moved=self.wake(f,t,lights,&raw,&dynamic,changed,relight);
-    let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len(),&models);
-    self.last=dynamic;
+    // As many rows as there will be: a tree has one less than twice its boxes.
+    let nodes=self.statics.len()+(2*dynamic.len()).saturating_sub(1);
+    let mut kept=Growing{tree:std::mem::take(&mut self.tree),nodes:std::mem::take(&mut self.nodes),statics:std::mem::take(&mut self.statics),boxes:dynamic,written:vec![],had};
+    let planes=self.rigid.rows.len();
+    self.growing=Some(world::parallel::errand(move||{
+        kept.written=kept.tree.follow(&mut kept.nodes,&kept.statics,renewed,&kept.boxes,planes,&models);
+        kept
+    }));
     self.chosen.keep();
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
     // Extra angular samples near bright sources reduce sparkle on colored bounce.
@@ -962,18 +983,25 @@ impl Transport{
         }
     }
     f.air_counts[1]=lights.iter().filter(|l|l.cone[1]>0.&&l.color_watts[3]>0.).count() as u32;
-    f.counts[1]=self.nodes.len()as u32;f.counts[2]=lights.len()as u32;
+    f.counts[1]=nodes as u32;f.counts[2]=lights.len()as u32;
+    if !self.field.list.is_empty(){q.write(&self.changes,0,bytemuck::cast_slice(&self.field.list))}
+ }
+ /// Take the tree of boxes that `begin` left to a spare thread, and send what changed in it. Nothing
+ /// but the shaders reads it, so it has time until the picture is submitted.
+ pub(crate) fn settle(&mut self,q:&dyn crate::post::Mail){
+    let Some(growing)=self.growing.take()else{return};
+    let Growing{tree,nodes,statics,boxes,mut written,had:[had_nodes,had_rows]}=growing.wait();
+    (self.tree,self.nodes,self.statics,self.last)=(tree,nodes,statics,boxes);
     let valid_nodes=self.nodes.len();
     self.nodes.extend_from_slice(&self.rigid.rows);
     debug_assert!(self.nodes.len()<=rigid::ROWS);
     // What is no longer in use becomes empty.
-    if previous_nodes>self.nodes.len() { self.nodes.resize(previous_nodes,BoxProxy::default()); }
-    if previous_tree!=valid_nodes||self.rigid.renewed(){written.push(valid_nodes..self.nodes.len())}
+    if had_rows>self.nodes.len(){self.nodes.resize(had_rows,BoxProxy::default());}
+    if had_nodes!=valid_nodes||self.rigid.renewed(){written.push(valid_nodes..self.nodes.len())}
     for rows in written.into_iter().filter(|r|!r.is_empty()){
-        q.write_buffer(&self.acceleration,rows.start as u64*48,bytemuck::cast_slice(&self.nodes[rows]));
+        q.write(&self.acceleration,rows.start as u64*48,bytemuck::cast_slice(&self.nodes[rows]));
     }
     self.nodes.truncate(valid_nodes);
-    if !self.field.list.is_empty(){q.write_buffer(&self.changes,0,bytemuck::cast_slice(&self.field.list))}
  }
  /// The grids' places for the shaders.
  fn place(&self,f:&mut Frame,focus:Vec3){

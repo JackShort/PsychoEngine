@@ -1124,6 +1124,7 @@ fn cut_runs(draws: &[CutDraw]) -> impl Iterator<Item = &[CutDraw]> {
     draws.chunk_by(|a, b| (a.master, a.masked) == (b.master, b.masked))
 }
 /// The same while its shadow maps are being gathered.
+#[derive(Clone, Copy)]
 struct CutCaster {
     master: u32,
     masked: bool,
@@ -3980,7 +3981,7 @@ impl Visuals {
     #[allow(clippy::too_many_arguments)]
     pub fn update_scene(
         &mut self,
-        q: &Queue,
+        q: &dyn crate::post::Mail,
         catalog: &Catalog,
         state: &world::State,
         sight: Sight<'_>,
@@ -3995,7 +3996,7 @@ impl Visuals {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
-        q: &Queue,
+        q: &dyn crate::post::Mail,
         catalog: &Catalog,
         state: &world::State,
         terrain: Option<&world::Terrain>,
@@ -4018,10 +4019,10 @@ impl Visuals {
             preview.lookup(state, id, alpha)
         });
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
-            q.write_buffer(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
+            q.write(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
         }
         if !frame.joints.is_empty() {
-            q.write_buffer(&self.joints, 0, bytemuck::cast_slice(&frame.joints));
+            q.write(&self.joints, 0, bytemuck::cast_slice(&frame.joints));
         }
         if !frame.morphs.rows.is_empty() {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
@@ -4051,7 +4052,7 @@ impl Visuals {
     /// `hide_tags[2..]` onto `hide_tags[0]` (already bound in `f.rtt.z`) for a
     /// single RTT camera pass, enabling unlimited hidden actors with zero extra
     /// GPU bindings or shader changes.
-    pub(crate) fn apply_rtt_hide_tags(&mut self, q: &Queue, hide_tags: &[u32]) -> Vec<(usize, u32)> {
+    pub(crate) fn apply_rtt_hide_tags(&mut self, q: &dyn crate::post::Mail, hide_tags: &[u32]) -> Vec<(usize, u32)> {
         if hide_tags.len() <= 2 {
             return Vec::new();
         }
@@ -4072,7 +4073,7 @@ impl Visuals {
                 let offset = idx as u64 * stride + meta_off;
                 if offset + 4 <= buf_len {
                     obj.meta[0] = patched;
-                    q.write_buffer(&self.instances, offset, bytemuck::bytes_of(&patched));
+                    q.write(&self.instances, offset, bytemuck::bytes_of(&patched));
                     saved.push((idx, orig));
                 }
             }
@@ -4080,7 +4081,7 @@ impl Visuals {
         saved
     }
     /// Restores `Object.meta[0]` words patched by [`Self::apply_rtt_hide_tags`].
-    pub(crate) fn restore_rtt_hide_tags(&mut self, q: &Queue, saved: Vec<(usize, u32)>) {
+    pub(crate) fn restore_rtt_hide_tags(&mut self, q: &dyn crate::post::Mail, saved: Vec<(usize, u32)>) {
         if saved.is_empty() {
             return;
         }
@@ -4090,7 +4091,7 @@ impl Visuals {
             if let Some(obj) = self.planner.instances.get_mut(idx) {
                 obj.meta[0] = orig;
                 let offset = idx as u64 * stride + meta_off;
-                q.write_buffer(&self.instances, offset, bytemuck::bytes_of(&orig));
+                q.write(&self.instances, offset, bytemuck::bytes_of(&orig));
             }
         }
     }
@@ -4207,7 +4208,7 @@ impl Visuals {
     /// Compile only active sun shadow batches and upload `instances` once.
     /// Returns true if the storage instance buffer was reallocated and steady
     /// bind groups must be refreshed.
-    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) -> bool {
+    pub fn commit_shadows(&mut self, q: &dyn crate::post::Mail, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) -> bool {
         self.planner.commit_shadow_batches(actions, lamps);
         if let Some(c) = &mut self.cuts {
             c.cast(&self.device, q, &self.planner.casts);
@@ -4225,7 +4226,7 @@ impl Visuals {
                 self.bytes += self.instances.size() as usize + self.instance_ids.size() as usize;
                 reallocated = true;
             }
-            q.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
+            q.write(&self.instances, 0, bytemuck::cast_slice(instances));
         }
         reallocated
     }
@@ -4239,7 +4240,7 @@ impl Visuals {
     /// once a frame, after `commit_shadows` and the placements of the cut. Returns whether notes
     /// can tell all of these objects apart.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn tell_starts(&mut self, q: &Queue) -> bool {
+    pub(crate) fn tell_starts(&mut self, q: &dyn crate::post::Mail) -> bool {
         let ranges = self.planner.opaque.custom_ranges[..self.planner.opaque.custom_gbuf_end].iter().filter(|r| Self::may_note(r));
         let count = self.planner.instances.len();
         if !crate::notes::fits(count, ranges.clone().map(|r| r.master)) {
@@ -4260,7 +4261,7 @@ impl Visuals {
             self.note_starts = Some(empty(&self.device, "where the triangles of objects start", B::STORAGE | B::COPY_DST, bytes as usize));
         }
         if let Some(b) = self.note_starts.as_ref().filter(|_| count > 0) {
-            q.write_buffer(b, 0, bytemuck::cast_slice(&starts));
+            q.write(b, 0, bytemuck::cast_slice(&starts));
         }
         true
     }

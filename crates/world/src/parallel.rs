@@ -785,6 +785,187 @@ pub fn aside(work: impl FnOnce() + Send + 'static) -> bool {
     }
 }
 
+/// One piece of work that a spare thread may do while its owner goes on. See [`errand`].
+pub struct Errand<T>(Kept<T>);
+
+#[cfg(target_arch = "wasm32")]
+type Kept<T> = T;
+#[cfg(not(target_arch = "wasm32"))]
+type Kept<T> = Arc<errands::Task<T>>;
+
+impl<T> Errand<T> {
+    /// What came of it. Work that no thread has taken up yet is done here, so to hand something
+    /// over never takes longer than to do it. A panic in the work goes on here.
+    pub fn wait(self) -> T {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.wait()
+        }
+    }
+}
+
+/// Give `work` to a spare thread and go on. Meant for a few larger pieces in a picture that need
+/// nothing from each other: the threads that share out one pass over many items are others. Done
+/// at once where there are no threads, or only one is wanted.
+pub fn errand<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Errand<T> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Errand(work())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let task = Arc::new(errands::Task::new(Box::new(work)));
+        if configured_threads() > 1 {
+            errands::send(task.clone());
+        }
+        Errand(task)
+    }
+}
+
+/// Run both, `work` on a spare thread if one is free. Returns when both are done, so they may
+/// borrow. A panic in either goes on in the caller.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn beside<A: Send, B>(work: impl FnOnce() -> A + Send, here: impl FnOnce() -> B) -> (A, B) {
+    if configured_threads() < 2 {
+        return (work(), here());
+    }
+    let mut result = None;
+    let borrowed: Box<dyn FnOnce() + Send + '_> = Box::new(|| result = Some(work()));
+    // SAFETY: `Joined` waits for the task or takes it back before this frame ends, also when
+    // `here` panics, so nothing that it borrows is gone while it runs.
+    let owned: Box<dyn FnOnce() + Send> = unsafe { std::mem::transmute(borrowed) };
+    struct Joined(Option<Arc<errands::Task<()>>>);
+    impl Drop for Joined {
+        fn drop(&mut self) {
+            if let Some(task) = self.0.take() {
+                task.settle();
+            }
+        }
+    }
+    let task = Arc::new(errands::Task::new(owned));
+    let mut joined = Joined(Some(task.clone()));
+    errands::send(task);
+    let there = here();
+    joined.0.take().unwrap().wait();
+    (result.unwrap(), there)
+}
+
+/// Both, one after the other: there are no threads.
+#[cfg(target_arch = "wasm32")]
+pub fn beside<A, B>(work: impl FnOnce() -> A, here: impl FnOnce() -> B) -> (A, B) {
+    (work(), here())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod errands {
+    use super::*;
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::mpsc::{Sender, channel};
+
+    enum State<T> {
+        Waiting(Box<dyn FnOnce() -> T + Send>),
+        Running,
+        Done(Result<T, Box<dyn Any + Send>>),
+        Gone,
+    }
+
+    pub struct Task<T> {
+        state: Mutex<State<T>>,
+        done: Condvar,
+    }
+
+    pub trait Run: Send + Sync {
+        fn run(&self);
+    }
+
+    impl<T> Task<T> {
+        pub fn new(work: Box<dyn FnOnce() -> T + Send>) -> Self {
+            Self { state: Mutex::new(State::Waiting(work)), done: Condvar::new() }
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Do the work unless somebody has begun with it.
+        fn begin(&self) {
+            let mut state = self.lock();
+            if !matches!(*state, State::Waiting(_)) {
+                return;
+            }
+            let State::Waiting(work) = std::mem::replace(&mut *state, State::Running) else { unreachable!() };
+            drop(state);
+            let result = catch_unwind(AssertUnwindSafe(work));
+            *self.lock() = State::Done(result);
+            self.done.notify_all();
+        }
+
+        fn take(&self) -> Option<Result<T, Box<dyn Any + Send>>> {
+            self.begin();
+            let mut state = self.lock();
+            while matches!(*state, State::Running) {
+                state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            match std::mem::replace(&mut *state, State::Gone) {
+                State::Done(result) => Some(result),
+                _ => None,
+            }
+        }
+
+        pub fn wait(&self) -> T {
+            match self.take().expect("an errand has one owner") {
+                Ok(value) => value,
+                Err(panic) => resume_unwind(panic),
+            }
+        }
+
+        /// Wait without its result, while another panic is on its way.
+        pub fn settle(&self) {
+            drop(self.take());
+        }
+    }
+
+    impl<T: Send> Run for Task<T> {
+        fn run(&self) {
+            self.begin();
+        }
+    }
+
+    /// As many as there are larger pieces at a time.
+    const THREADS: usize = 4;
+
+    pub fn send(task: Arc<dyn Run>) {
+        static QUEUE: OnceLock<Option<Sender<Arc<dyn Run>>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (queue, tasks) = channel::<Arc<dyn Run>>();
+            let tasks = Arc::new(Mutex::new(tasks));
+            let mut any = false;
+            for k in 0..THREADS.min(default_threads()) {
+                let tasks = tasks.clone();
+                let next = move || tasks.lock().ok()?.recv().ok();
+                let run = move || {
+                    while let Some(task) = next() {
+                        task.run();
+                    }
+                };
+                // As much stack as the main thread has.
+                let thread = std::thread::Builder::new().name(format!("pe-errand-{k}")).stack_size(8 << 20);
+                any |= thread.spawn(run).is_ok();
+            }
+            any.then_some(queue)
+        });
+        if let Some(queue) = queue {
+            // Its owner does what never arrives.
+            let _ = queue.send(task);
+        }
+    }
+}
+
 /// Claim elements of `slice` dynamically one at a time across workers.
 ///
 /// Ideal for coarse, uneven work items (such as physics islands sorted by
@@ -1101,6 +1282,65 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errands_run_beside_their_owner_or_are_done_by_it() {
+        use std::sync::mpsc::channel;
+        // One that somebody else begins: its owner only goes on after a word from it.
+        let (began, seen) = channel();
+        let task = errand(move || {
+            began.send(std::thread::current().id()).unwrap();
+            7
+        });
+        let there = seen.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert_ne!(there, std::thread::current().id());
+        assert_eq!(task.wait(), 7);
+        // One thread means none to spare.
+        with_threads(1, || {
+            let me = std::thread::current().id();
+            assert_eq!(errand(move || std::thread::current().id()).wait(), me);
+            let (a, b) = beside(|| std::thread::current().id(), || std::thread::current().id());
+            assert_eq!((a, b), (me, me));
+        });
+        // Far more than there are threads, waited for from the last to the first.
+        let many: Vec<_> = (0..200u64).map(|n| errand(move || n * n)).collect();
+        assert_eq!(many.into_iter().rev().map(Errand::wait).sum::<u64>(), (0..200u64).map(|n| n * n).sum::<u64>());
+    }
+
+    #[test]
+    fn beside_borrows_and_passes_panics_on() {
+        for _ in 0..200 {
+            let (mut left, mut right) = (vec![1u32; 64], vec![2u32; 64]);
+            let (a, b) = beside(
+                || {
+                    left.iter_mut().for_each(|v| *v += 1);
+                    left.iter().sum::<u32>()
+                },
+                || {
+                    right.iter_mut().for_each(|v| *v += 1);
+                    right.iter().sum::<u32>()
+                },
+            );
+            assert_eq!((a, b), (128, 192));
+            assert_eq!((left[63], right[63]), (2, 3));
+        }
+        let caught = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+        assert!(caught(&|| drop(beside(|| panic!("there"), || 1))));
+        // The other half ends before the panic leaves, as it borrows.
+        let whole = AtomicUsize::new(0);
+        assert!(caught(&|| {
+            beside(
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    whole.fetch_add(1, Ordering::SeqCst);
+                },
+                || panic!("here"),
+            );
+        }));
+        assert_eq!(whole.load(Ordering::SeqCst), 1);
+        assert!(caught(&|| errand(|| panic!("there")).wait()));
+        assert_eq!(errand(|| 3).wait(), 3);
+    }
 
     #[test]
     fn a_pass_aside_and_a_pass_here_do_not_wait_for_each_other() {

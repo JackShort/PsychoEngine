@@ -289,7 +289,7 @@ impl Resources{
         v.set_shadow_attribution(enabled);
     }
  }
- pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:[&[crate::shadows::Draw];2],wind:[bool;crate::cascades::CASCADES])->bool{
+ pub fn commit_shadows(&mut self,q:&dyn crate::post::Mail,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:[&[crate::shadows::Draw];2],wind:[bool;crate::cascades::CASCADES])->bool{
     self.instances.commit_shadows(q,actions,wind);
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions,lamps))
  }
@@ -357,7 +357,7 @@ impl Resources{
     ShadowAttribution::build(frame,tick,wind.contains(&true),actions,reasons,timings,subs,renderer_totals)
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,terrain:&world::Terrain,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
+ pub fn update(&mut self,q:&dyn crate::post::Mail,sight:Sight<'_>,state:&world::State,terrain:&world::Terrain,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
     self.rewind(q);
     self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;
