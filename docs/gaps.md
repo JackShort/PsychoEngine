@@ -262,14 +262,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 4. Whether a window behind another one still answers while Direct3D 12 opens after Vulkan. The last backend's loading screen draws on the window's thread there (`advance_opening` in `crates/desktop/src/runtime.rs`), and getting a Vulkan image can wait up to a second when nothing takes the frames, as with a display that is off. A window that was never shown, and one that is cloaked like those of another virtual desktop, get their frames taken: `opening_tests.rs` measured 57 and 46 ms at most. A minimised window draws nothing. Windows does not report a covered one, and `covered` in `main.rs` only knows macOS. To check, start a game with `PSYCHOENGINE_BACKEND_FAIL=vulkan` behind another window, and time the answers to `WM_NULL`. *Check only.*
 
 
-**Packed clips on a real character.** *Owner: Claude (Mac), in progress.* Clips are [packed](models.md#packed-clips) in the export and in memory. The project keeps exact keys, so its files do not get smaller. The encoder has only seen synthetic motion, because no model file with clips is on the Windows PC. The witch of `witchlight` has 78 joints, five clips and 1.06 MB of keys. On a machine with her model file, open `examples/witchlight` and measure without changing anything:
-
-```sh
-./pe plugin.animation.bind '{"session":"s_…","base":"REVISION","asset":"witch","dryRun":true,"requestKey":"witch-clips"}'
-```
-
-`details.animation` should show five packed clips, `bytes` near a sixth of `bytesBefore` and `error` of at most 0.0001. Then watch her hands on the staff in `cast_a_spell`, packed and with `clipPrecision:"exact"`. *Check only.*
-
 **Browsers.** Loading in a hidden tab was checked in Chromium and in WebKit, the engine of Safari, but not in Firefox.
 
 **Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
