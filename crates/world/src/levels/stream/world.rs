@@ -31,8 +31,8 @@ pub struct World {
     pub(super) shared: Vec<usize>,
     /// Shared roots that would have no pose, although their tree holds something that has a place.
     pub(super) scenery: Set<usize>,
-    /// Every tick looks up all actors that are present, among those of the whole world.
-    homes: HashMap<String, Home>,
+    /// Where each authored actor of the whole world belongs.
+    homes: HashMap<String, Cell>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
     /// Shared derived data for every region of this world.
@@ -56,12 +56,6 @@ pub struct World {
 const QUADS: usize = 32;
 /// The first corner and stratum of a quad, with its samples as `World::quad` gives them.
 type Quad = (([i64; 2], i32), [i16; 4]);
-/// Where an authored actor belongs.
-struct Home {
-    cell: Cell,
-    /// The root of a tree that can leave the cell.
-    roams: bool,
-}
 impl std::fmt::Debug for World {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("World")
@@ -182,12 +176,12 @@ impl World {
             let members = tree(i);
             let root_is_actor = actor(e) || (sg && members.len() > 1);
             if root_is_actor {
-                world.homes.insert(e.id.clone(), Home { cell, roams: mobile(&e.components) });
+                world.homes.insert(e.id.clone(), cell);
             }
             for &child_idx in &members[1..] {
                 let child = &entities[child_idx];
                 if sg || actor(child) {
-                    world.homes.insert(child.id.clone(), Home { cell, roams: false });
+                    world.homes.insert(child.id.clone(), cell);
                 }
             }
             world.roots.entry(cell).or_default().push(Root { tree: members, local });
@@ -291,25 +285,14 @@ impl World {
     }
     /// Authored or stamped home cell of a cell-owned actor.
     pub fn home(&self, id: &str) -> Option<Cell> {
-        self.homes.get(id).map(|h| h.cell).or_else(|| self.stamped_home(id))
+        self.homes.get(id).copied().or_else(|| self.stamped_home(id))
     }
     fn stamped_home(&self, id: &str) -> Option<Cell> {
-        // Reading the cell takes much longer than this look, and every tick asks for every actor.
+        // Reading the cell takes much longer than this look.
         if !self.stamped.contains(id.split('.').next()?) {
             return None;
         }
         stamp::home(id).filter(|&c| self.exists(c))
-    }
-    /// Those of `actors` that may have left their home cell, with that cell:
-    /// authored roots that can move, and everything from a stamp.
-    pub(super) fn roaming<'a, V>(&self, actors: &'a Map<String, V>) -> impl Iterator<Item = (&'a String, Cell, &'a V)> {
-        actors.iter().filter_map(|(id, v)| {
-            let cell = match self.homes.get(id) {
-                Some(h) => h.roams.then_some(h.cell),
-                None => self.stamped_home(id),
-            }?;
-            Some((id, cell, v))
-        })
     }
     /// Terrain source of a cell: a named scene's override or the base.
     pub fn source(&self, c: Cell) -> Option<(&str, &Terrain)> {
@@ -450,6 +433,8 @@ pub struct Content {
     pub trees: Vec<(usize, usize)>,
     /// Root IDs with a Driver, Body, extensions, or Scene Graph children.
     pub actors: Vec<String>,
+    /// Index of each root that can leave the cell.
+    pub(super) movers: Vec<usize>,
     /// A one-cell ground patch with a border, the same lattice as a region.
     pub ground: Terrain,
 }
@@ -495,8 +480,9 @@ impl Content {
                 (actor(root) || (sg && end > start + 1)).then(|| root.id.clone())
             })
             .collect();
+        let movers = trees.iter().map(|t| t.0).filter(|&i| mobile(&entities[i].components)).collect();
         let ground = w.ground(c, 1)?;
-        let out = Self { cell: c, name: w.name(c), entities, trees, actors, ground };
+        let out = Self { cell: c, name: w.name(c), entities, trees, actors, movers, ground };
         Ok(out)
     }
     pub fn root(&self, id: &str) -> Option<&Entity> {

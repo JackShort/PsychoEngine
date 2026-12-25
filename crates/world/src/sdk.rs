@@ -234,7 +234,7 @@ impl Plan{
                 if base.contains_key(id){continue}
                 let Some(e)=cast.find(id) else {continue};
                 let c=&e.components;
-                let (t,rotation,scale)=if hierarchy.enabled && let Some(pid)=hierarchy.parents.get(id){
+                let (t,rotation,scale)=if hierarchy.enabled && let Some(pid)=hierarchy.parent(id){
                     let local=crate::Transform{
                         translation:c.transform.translation,
                         rotation:glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
@@ -279,8 +279,8 @@ impl Plan{
                         let slash=tail.replace("--","/");
                         keys.entry(slash).or_insert_with(||cid.clone());
                     }
-                    if let Some(name)=hierarchy.names.get(&cid){
-                        keys.entry(name.clone()).or_insert_with(||cid.clone());
+                    if let Some(name)=hierarchy.name(&cid){
+                        keys.entry(name.to_string()).or_insert_with(||cid.clone());
                     }
                     sub.push(cid);
                 }
@@ -308,7 +308,7 @@ impl Plan{
         }
         game.telemetry.record_sdk_slots(stage.actors.len());
         let mut members=Map::new();let mut generations=Map::new();
-        for(id,d)in &stage.actors{
+        for(id,d)in stage.actors.iter(){
             if d.pool.is_some()||self.pool_root_of.contains_key(id){
                 generations.insert(id.clone(),0);
                 if let Some(pose)=game.poses.get_mut(id){pose.visible=false}

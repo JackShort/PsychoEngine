@@ -186,9 +186,9 @@ impl<'a> Turn<'a>{
         let sg=plan.config.uses_scene_graph();
         let mut all_visible=Vec::with_capacity(store.members.len());
         let mut marker_actors:Vec<&str>=Vec::new();
-        let mut drivers=crate::shared::Along::new(&stage.actors);
+        let mut driver_of=stage.actors.along();
         for(id,member)in &store.members{
-            let driver=drivers.get(id).ok_or_else(||format!("member {id} has no driver"))?;
+            let driver=driver_of(id).ok_or_else(||format!("member {id} has no driver"))?;
             if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
             all_visible.push(id.clone());
             if !member.bindings.is_empty()&&stage.timelines.has_actor(id){

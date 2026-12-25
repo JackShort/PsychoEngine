@@ -35,9 +35,41 @@ impl<K: Clone + Ord, V: Refill> Refill for BTreeMap<K, V> {
         }
     }
 }
-/// Copy a map over another one, if that has the same keys.
-pub(super) fn over<K: PartialEq, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
-    map.len() == from.len() && all(map.iter_mut().zip(from))
+/// Copy a map over another one, if that has nearly the same keys.
+pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
+    map.len() == from.len() && all(map.iter_mut().zip(from)) || same_keys(map, from) && all(map.iter_mut().zip(from))
+}
+/// Take out what `from` doesn't have and put in what it has besides, unless that is much. A map of
+/// thousands to which a few come in a tick would otherwise be made anew.
+fn same_keys<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
+    let most = from.len() / 4;
+    if map.len().abs_diff(from.len()) > most {
+        return false;
+    }
+    let (mut gone, mut new) = (vec![], vec![]);
+    let mut have = map.keys().peekable();
+    for (key, value) in from {
+        while let Some(old) = have.next_if(|k| *k < key) {
+            gone.push(old.clone());
+        }
+        if have.next_if(|k| *k == key).is_none() {
+            new.push((key, value));
+        }
+        if gone.len() + new.len() > most {
+            return false;
+        }
+    }
+    gone.extend(have.cloned());
+    if gone.len() + new.len() > most {
+        return false;
+    }
+    for key in gone {
+        map.remove(&key);
+    }
+    for (key, value) in new {
+        map.insert(key.clone(), value.clone());
+    }
+    true
 }
 fn all<'a, K: PartialEq + 'a, V: Refill + 'a>(
     mut pairs: impl Iterator<Item = ((&'a K, &'a mut V), (&'a K, &'a V))>,

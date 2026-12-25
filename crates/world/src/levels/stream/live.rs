@@ -500,17 +500,31 @@ impl Arcade {
         self.release_actors_batch(&static_release)?;
 
         // Residency: a cell-owned mobile actor (and its Scene Graph subtree) outside every live cell parks.
-        // Nearly all are in a live cell, as is their home, and change nothing.
-        let settled = |id: &str, home: Cell, at: [f32; 3]| {
-            live.contains(home)
-                && live.visitors.binary_search_by(|v| v.as_str().cmp(id)).is_err()
-                && Address::new(live.origin, at, size).is_ok_and(|a| live.contains(a.cell))
-        };
-        let movers = w
-            .roaming(&self.poses)
-            .filter(|(id, home, p)| !settled(id, *home, p.translation))
-            .map(|(id, home, p)| (id.clone(), home, p.translation, p.rotation))
-            .collect::<Vec<_>>();
+        // Each has its home among the cells that were live, or is a visitor. Nearly all are in a
+        // live cell, as is their home, and change nothing.
+        let mut movers = vec![];
+        for &home in &held {
+            let content = w.content(home)?;
+            let stays = live.contains(home);
+            for &i in &content.movers {
+                let id = &content.entities[i].id;
+                let Some(p) = self.poses.get(id) else { continue };
+                let settled = stays
+                    && live.visitors.binary_search(id).is_err()
+                    && Address::new(live.origin, p.translation, size).is_ok_and(|a| live.contains(a.cell));
+                if !settled {
+                    movers.push((id.clone(), home, p.translation, p.rotation))
+                }
+            }
+        }
+        for id in &live.visitors {
+            if let Some(home) = w.home(id).filter(|c| held.binary_search(c).is_err())
+                && let Some(p) = self.poses.get(id)
+            {
+                movers.push((id.clone(), home, p.translation, p.rotation))
+            }
+        }
+        movers.sort_by(|a, b| a.0.cmp(&b.0));
         let mut park_release = vec![];
         for (id, home, at, rotation) in movers {
             let content = w.content(home)?;

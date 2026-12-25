@@ -332,17 +332,14 @@ fn write_scene_graph_fields<'a>(
     let name = scene
         .stage
         .hierarchy
-        .names
-        .get(id)
-        .map(String::as_str)
+        .name(id)
         .unwrap_or(id);
     let name_v = cx.string(name);
     set(cx, obj, "name", name_v)?;
     let parent = scene
         .stage
         .hierarchy
-        .parents
-        .get(id)
+        .parent(id)
         .filter(|pid| scene.members.contains_key(*pid))
         .map(String::as_str);
     let parent_v = opt_str_val(cx, parent);
@@ -350,10 +347,7 @@ fn write_scene_graph_fields<'a>(
     let kids: Vec<String> = scene
         .stage
         .hierarchy
-        .children
-        .get(id)
-        .into_iter()
-        .flatten()
+        .children(id)
         .filter(|k| scene.members.contains_key(*k))
         .cloned()
         .collect();
@@ -501,7 +495,7 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
         return Ok(Val::undefined());
     };
     scene.stage.plan.as_ref().ok_or("missing SDK plan for world view")?;
-    let tags = scene.stage.actor_tags.get(id).map_or(&[][..], Vec::as_slice);
+    let tags = scene.stage.actors.tags(id);
     let layer = scene.physics.body(id).map_or(0, |b| b.layer);
 
     match &scope.mode {
@@ -1261,7 +1255,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         let id = &scene.world.visible[idx];
         scene.world.visits = before + idx as u32 + 1;
         if let Some(want_tag) = tag {
-            let tags = stage.actor_tags.get(id).map_or(&[][..], Vec::as_slice);
+            let tags = stage.actors.tags(id);
             if !tags.iter().any(|t| t == want_tag) {
                 continue;
             }
@@ -1557,8 +1551,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let Some(pid) = s
                     .stage
                     .hierarchy
-                    .parents
-                    .get(&id)
+                    .parent(&id)
                     .filter(|p| s.world.visible.contains(*p))
                 else {
                     return Ok(Val::null());
@@ -1578,10 +1571,8 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 if !s.world.visible.contains(&id) {
                     return Ok(cx.array(&[]));
                 }
-                let Some(kids) = s.stage.hierarchy.children.get(&id) else {
-                    return Ok(cx.array(&[]));
-                };
-                let out = cx.array_with_capacity(kids.len());
+                let kids = s.stage.hierarchy.children(&id);
+                let out = cx.array_with_capacity(kids.size_hint().0);
                 for k in kids {
                     if s.world.visible.contains(k)
                         && let Some(member) = s.members.get(k)
@@ -1609,8 +1600,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     let Some(pid) = s
                         .stage
                         .hierarchy
-                        .parents
-                        .get(&cur)
+                        .parent(&cur)
                         .filter(|p| s.world.visible.contains(*p))
                         .cloned()
                     else {
@@ -1655,22 +1645,21 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let below = |id: &str, depth: usize, next: &mut Vec<_>| {
                     if depth < max_depth
                         && s.world.visible.contains(id)
-                        && let Some(kids) = hierarchy.children.get(id)
                     {
-                        let seen = kids.iter().rev().filter(|k| s.world.visible.contains(*k));
+                        let seen = hierarchy.children(id).rev().filter(|k| s.world.visible.contains(*k));
                         next.extend(seen.map(|k| (k.as_str(), depth + 1)));
                     }
                 };
                 below(&root_id, 0, &mut next);
                 // Every entity is a child once, so more steps are a loop.
-                for _ in 0..hierarchy.parents.len() {
+                for _ in 0..hierarchy.depth_limit() {
                     let Some((k, depth)) = next.pop() else {
                         break;
                     };
                     let ok = match filter_tags.as_deref() {
                         None | Some([]) => true,
                         Some(want) => {
-                            let at = s.stage.actor_tags.get(k).map_or(&[][..], Vec::as_slice);
+                            let at = s.stage.actors.tags(k);
                             want.iter().any(|w| at.iter().any(|t| t == w))
                         }
                     };
@@ -1709,10 +1698,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 let mut level: Vec<&str> = s
                     .stage
                     .hierarchy
-                    .children
-                    .get(&root_id)
-                    .into_iter()
-                    .flatten()
+                    .children(&root_id)
                     .filter(|k| s.world.visible.contains(*k))
                     .map(String::as_str)
                     .filter(|k| seen.insert(*k))
@@ -1722,9 +1708,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                         let name = s
                             .stage
                             .hierarchy
-                            .names
-                            .get(k)
-                            .map(String::as_str)
+                            .name(k)
                             .unwrap_or(k);
                         if name == needle || k == exact_prefixed || k.ends_with(&suffix) {
                             let member = &s.members[k];
@@ -1732,7 +1716,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                         }
                     }
                     for &k in &level {
-                        let tags = s.stage.actor_tags.get(k).map_or(&[][..], Vec::as_slice);
+                        let tags = s.stage.actors.tags(k);
                         if tags.iter().any(|t| t == &needle) {
                             let member = &s.members[k];
                             return handle_val(cx, &member.handle);
@@ -1740,11 +1724,9 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     }
                     let mut next = Vec::new();
                     for &k in &level {
-                        if let Some(kids) = s.stage.hierarchy.children.get(k) {
-                            for c in kids {
-                                if s.world.visible.contains(c) && seen.insert(c.as_str()) {
-                                    next.push(c.as_str());
-                                }
+                        for c in s.stage.hierarchy.children(k) {
+                            if s.world.visible.contains(c) && seen.insert(c.as_str()) {
+                                next.push(c.as_str());
                             }
                         }
                     }

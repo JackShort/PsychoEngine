@@ -522,7 +522,7 @@ impl Scene {
                     physics: &self.physics,
                     terrain,
                     poses: &self.poses,
-                    tags: &stage.actor_tags,
+                    actors: &stage.actors,
                     plan: stage.npc.as_ref(),
                     storage: self.npc.as_ref(),
                     mesh,

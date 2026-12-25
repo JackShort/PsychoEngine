@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod actors;
 mod bends;
 mod cutscene;
 pub(crate) use cutscene::check_sequence;
@@ -16,6 +17,7 @@ mod rows;
 mod reply_tests;
 mod seats;
 pub mod xr;
+pub use actors::{Actors,SceneHierarchy};
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
 pub use cutscene::{Cutscene,MAX_BLEND,MAX_PLACES};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
@@ -232,107 +234,6 @@ impl Play {
         Ok(())
     }
 }
-#[derive(Clone,Debug,Default)]
-pub struct SceneHierarchy{
-    pub enabled:bool,
-    /// child_id -> parent_id
-    pub parents:BTreeMap<String,String>,
-    /// parent_id -> ordered direct child IDs in stable authored scene order
-    pub children:BTreeMap<String,Vec<String>>,
-    /// entity_id -> authored name
-    pub names:BTreeMap<String,String>,
-    /// Topological order (parents strictly before children) over stage actors
-    pub order:Vec<String>,
-    /// Actors with a model and neither a `Driver` nor a `Body`, and where they
-    /// were placed. A script may move one, but its model follows the nearest
-    /// ancestor that has either, or stays.
-    pub followers:BTreeMap<String,Transform>,
-}
-impl SceneHierarchy{
-    pub(crate) fn new(enabled:bool,cast:&Cast)->Self{
-        // Every map is made from a sorted list, which is much faster than one entry at a time.
-        let names=cast.sorted.iter().map(|(id,e)|(id.to_string(),e.name.clone())).collect();
-        let followers=cast.sorted.iter().filter(|(_,e)|{
-            let c=&e.components;
-            c.visual.is_some()&&c.driver.is_none()&&c.body.is_none()
-        }).map(|(id,e)|{
-            let mut at=e.components.transform.clone();
-            at.rotation=Quat::from_array(at.rotation).normalize().to_array();
-            (id.to_string(),at)
-        }).collect();
-        let above=|e:&Entity|e.parent.as_deref().filter(|pid|cast.has(pid)).map(str::to_string);
-        let parents:BTreeMap<_,_>=cast.sorted.iter().filter_map(|(id,e)|Some((id.to_string(),above(e)?))).collect();
-        let mut children=BTreeMap::<String,Vec<String>>::new();
-        let mut roots=Vec::new();
-        for e in &cast.actors{
-            match e.parent.as_ref().and_then(|_|parents.get(&e.id)){
-                Some(pid)=>children.entry(pid.clone()).or_default().push(e.id.clone()),
-                None=>roots.push(&e.id),
-            }
-        }
-        let mut order=Vec::with_capacity(cast.actors.len());
-        // Children wait in a list, since a scene sets no limit to the depth.
-        let mut next=vec![];
-        for id in roots{
-            next.push(id);
-            while let Some(id)=next.pop(){
-                order.push(id.clone());
-                if let Some(kids)=children.get(id){next.extend(kids.iter().rev())}
-            }
-        }
-        // Only parents in a loop are left.
-        if order.len()<cast.actors.len(){
-            let mut visited:std::collections::BTreeSet<String>=order.iter().cloned().collect();
-            for (_,e) in &cast.sorted{
-                next.push(&e.id);
-                while let Some(id)=next.pop(){
-                    if !visited.insert(id.clone()){continue}
-                    order.push(id.clone());
-                    if let Some(kids)=children.get(id){next.extend(kids.iter().rev())}
-                }
-            }
-        }
-        Self{enabled,parents,children,names,order,followers}
-    }
-    pub fn is_descendant_of(&self,id:&str,ancestor:&str)->bool{
-        let mut cur=id;
-        // Every step uses up a child, so more steps than children are a loop.
-        for _ in 0..self.parents.len(){
-            let Some(p)=self.parents.get(cur) else {return false};
-            if p==ancestor{return true}
-            cur=p;
-        }
-        false
-    }
-    pub fn ancestors(&self,id:&str)->Vec<String>{
-        let mut out=Vec::new();
-        let mut cur=id;
-        for _ in 0..self.parents.len(){
-            let Some(p)=self.parents.get(cur) else {break};
-            out.push(p.clone());
-            cur=p;
-        }
-        out
-    }
-    /// Every entity below `id` with its distance, each parent before its
-    /// children. Without `max_depth` this is the whole tree.
-    pub fn descendants(&self,id:&str,max_depth:Option<usize>)->Vec<(String,usize)>{
-        let limit=max_depth.unwrap_or(usize::MAX);
-        let mut out=Vec::new();
-        let mut next=Vec::new();
-        let below=|id:&str,depth:usize,next:&mut Vec<_>|{
-            if depth<limit&&let Some(kids)=self.children.get(id){next.extend(kids.iter().rev().map(|k|(k,depth+1)))}
-        };
-        below(id,0,&mut next);
-        while let Some((kid,depth))=next.pop(){
-            // Every entity is a child once, so more are a loop.
-            if out.len()==self.parents.len(){break}
-            out.push((kid.clone(),depth));
-            below(kid,depth,&mut next);
-        }
-        out
-    }
-}
 pub(crate) fn compose_world_pose(parent:&Presentation,local:&Transform)->([f32;3],[f32;4],[f32;3]){
     let pt=Vec3::from_array(parent.translation);
     let pq=Quat::from_array(parent.rotation).normalize();
@@ -371,7 +272,9 @@ pub(crate) struct Cast<'a>{
     pub actors:Vec<&'a Entity>,
     /// By ID.
     pub sorted:Vec<(&'a str,&'a Entity)>,
-    places:std::cell::OnceCell<std::collections::HashMap<&'a str,&'a Entity>>,
+    /// Where each of `actors` is in `sorted`.
+    places:Vec<u32>,
+    all:std::cell::OnceCell<std::collections::HashMap<&'a str,&'a Entity>>,
 }
 impl<'a> Cast<'a>{
     pub fn new(sg:bool,entities:&'a [Entity])->Self{
@@ -382,20 +285,19 @@ impl<'a> Cast<'a>{
             c.driver.is_some()||c.body.is_some()||!c.plugin_data.is_empty()
                 ||(sg&&(e.parent.is_some()||above.binary_search(&e.id.as_str()).is_ok()))
         }).collect();
-        let mut sorted:Vec<_>=actors.iter().map(|&e|(e.id.as_str(),e)).collect();
-        sorted.sort_by_key(|v|v.0);
-        Self{entities,actors,sorted,places:Default::default()}
-    }
-    fn stage(&self)->(BTreeMap<String,Driver>,BTreeMap<String,Vec<String>>){
-        let row=|(id,e):&(&str,&Entity)|(id.to_string(),e.components.driver.clone().unwrap_or_default());
-        (self.sorted.iter().map(row).collect(),self.sorted.iter().map(|(id,e)|(id.to_string(),e.tags.clone())).collect())
+        let mut by_id:Vec<_>=actors.iter().zip(0u32..).map(|(&e,i)|(e.id.as_str(),e,i)).collect();
+        by_id.sort_by_key(|v|v.0);
+        let mut places=vec![0;actors.len()];
+        for (place,v) in by_id.iter().enumerate(){places[v.2 as usize]=place as u32}
+        Self{entities,sorted:by_id.into_iter().map(|(id,e,_)|(id,e)).collect(),actors,places,all:Default::default()}
     }
     /// Whether an actor has this ID.
-    pub fn has(&self,id:&str)->bool{self.sorted.binary_search_by(|v|v.0.cmp(id)).is_ok()}
+    pub fn has(&self,id:&str)->bool{self.place(id).is_some()}
+    fn place(&self,id:&str)->Option<usize>{self.sorted.binary_search_by(|v|v.0.cmp(id)).ok()}
     /// Any entity of the scene. Unlike `Project::by_id` it also misses fast, as links to actors in
     /// cells that aren't live do.
     pub fn find(&self,id:&str)->Option<&'a Entity>{
-        self.places.get_or_init(||self.entities.iter().map(|e|(e.id.as_str(),e)).collect()).get(id).copied()
+        self.all.get_or_init(||self.entities.iter().map(|e|(e.id.as_str(),e)).collect()).get(id).copied()
     }
 }
 
@@ -513,9 +415,8 @@ pub struct Stage{
     /// How far the origin of a streamed world has moved since the level opened. Fog volumes and the
     /// heights of haze keep the frame that it opened in, `water_y` follows.
     pub frame_shift:[f32;3],
-    pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
+    pub terrain:Terrain,pub water_y:f32,pub actors:Actors,
     pub world_id:String,
-    pub actor_tags:BTreeMap<String,Vec<String>>,
     pub budgets:crate::ResolvedBudgets,
     pub emitters:Vec<EmitterSpec>,
     pub has_gpu:bool,
@@ -534,9 +435,9 @@ impl Stage{
     }
     pub fn from_project_with_plugins(p:&Project,native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
         let cast=Cast::new(p.uses_scene_graph(),&p.scene.entities);
-        let (actors,actor_tags)=cast.stage();
+        let actors=Actors::new(&cast,&Actors::default());
         let emitters=EmitterSpec::list(p.game.terrain(),&cast);
-        let hierarchy=SceneHierarchy::new(p.uses_scene_graph(),&cast);
+        let hierarchy=SceneHierarchy::new(p.uses_scene_graph(),&cast,&actors);
         let plan=p.game.play.as_ref().and_then(|v|v.sdk.clone()).map(|config|crate::sdk::Plan::new(p,config.into(),&hierarchy,&cast));
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.play.as_ref().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
@@ -554,7 +455,7 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect::<std::collections::BTreeSet<_>>();
         let mut bound=Default::default();
-        Self{sound_bank:sound_bank.into(),sequences:crate::cutscene::programs(p),audio:crate::audio::Sources::new(p).into(),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),grade:p.game.environment.grade.unwrap_or_default(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan,actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs:param_specs.into(),trigger_specs:trigger_specs.into(),terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs:material_param_specs.into(),material_surface_assets:material_surface_assets.into(),ragdoll_models:crate::physics::animated::prepare(p,p,&cast,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,&cast,bound)}
+        Self{sound_bank:sound_bank.into(),sequences:crate::cutscene::programs(p),audio:crate::audio::Sources::new(p).into(),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),grade:p.game.environment.grade.unwrap_or_default(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan,actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs:param_specs.into(),trigger_specs:trigger_specs.into(),terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs:material_param_specs.into(),material_surface_assets:material_surface_assets.into(),ragdoll_models:crate::physics::animated::prepare(p,p,&cast,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,p,&cast,bound)}
     }
     /// The stage of a streamed world after its live cells changed, before the origin moves. `frame`
     /// has the game and the scene of now, `source` the assets that both name. All that doesn't
@@ -570,12 +471,11 @@ impl Stage{
         let terrain = frame.game.terrain();
         let sg = frame.uses_scene_graph();
         let cast = Cast::new(sg, entities);
-        let (actors, actor_tags) = cast.stage();
-        let hierarchy = SceneHierarchy::new(sg, &cast);
+        let actors = Actors::new(&cast, &self.actors);
+        let hierarchy = SceneHierarchy::new(sg, &cast, &actors);
         let mut bound = self.animated_models.as_ref().map(|c| c.assets()).unwrap_or_default();
         Self {
             actors,
-            actor_tags,
             emitters: EmitterSpec::list(terrain, &cast),
             plan: self.plan.as_ref().map(|p| crate::sdk::Plan::new(frame, p.config.clone(), &hierarchy, &cast)),
             hierarchy,
@@ -981,11 +881,11 @@ impl Arcade{
         };
         if stage.hierarchy.enabled{
             let by_id:BTreeMap<&str,&Entity>=p.scene.entities.iter().map(|e|(e.id.as_str(),e)).collect();
-            for id in &stage.hierarchy.order{
+            for id in stage.hierarchy.order(){
                 let Some(e)=by_id.get(id.as_str())else{continue};
                 let Some(actor)=stage.actors.get(&e.id)else{continue};
                 let c=&e.components;
-                let (t,rotation,scale)=if let Some(pid)=stage.hierarchy.parents.get(&e.id){
+                let (t,rotation,scale)=if let Some(pid)=stage.hierarchy.parent(&e.id){
                     let local=Transform{
                         translation:c.transform.translation,
                         rotation:Quat::from_array(c.transform.rotation).normalize().to_array(),
@@ -1320,11 +1220,10 @@ impl Arcade{
     }
     /// What a script changed without an effect on the picture.
     pub fn notices(&self,stage:&Stage)->Vec<String>{
-        let h=&stage.hierarchy;
         let rest=Presentation::default();
-        h.followers.iter().filter_map(|(id,at)|{
+        stage.hierarchy.followers().filter_map(|(id,at,parented)|{
             let pose=self.poses.get(id)?;
-            let moved=if let Some(local)=self.locals.get(id){local!=at}else if h.parents.contains_key(id){false}else{
+            let moved=if let Some(local)=self.locals.get(id){local!=at}else if parented{false}else{
                 let [x,y,z]=at.translation;
                 (pose.translation,pose.rotation,pose.scale)!=([x,y+stage.terrain.height(x,z),z],at.rotation,at.scale)
             };
@@ -1355,7 +1254,7 @@ impl Arcade{
         let mut poses=crate::shared::Along::new(&self.poses);
         let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
         let mut bodies=self.physics.bodies().peekable();
-        for (key,spec) in &stage.actors{
+        for (key,spec) in stage.actors.iter(){
             if spec.receive==Some(false)||poses.get(key).is_none(){continue}
             if members.as_mut().is_some_and(|m|m.get(key).is_none()){continue}
             if spec.receive.is_none(){
@@ -1580,7 +1479,7 @@ impl Arcade{
     }
     fn apply_in_stage(&mut self,stage:&Stage,id:&str,mut c:Change,snapped:&mut std::collections::BTreeSet<String>)->Result<()>{
         if c.snap{snapped.insert(id.to_string());}
-        if !stage.hierarchy.enabled||!stage.hierarchy.parents.contains_key(id){
+        if !stage.hierarchy.enabled||stage.hierarchy.parent(id).is_none(){
             return self.apply(id,c);
         }
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
@@ -1624,8 +1523,7 @@ impl Arcade{
     pub(crate) fn propagate_transforms(&mut self,stage:&Stage,snapped:&std::collections::BTreeSet<String>)->Result<()>{
         if !stage.hierarchy.enabled{return Ok(())}
         let mut eff_snap=snapped.clone();
-        for id in &stage.hierarchy.order{
-            let Some(pid)=stage.hierarchy.parents.get(id)else{continue};
+        for (id,pid) in stage.hierarchy.links(){
             if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(id)){continue}
             if eff_snap.contains(pid){eff_snap.insert(id.clone());}
             let Some(parent_pose)=self.poses.get(pid).cloned()else{continue};
@@ -1670,8 +1568,7 @@ impl Arcade{
     }
     pub(crate) fn sync_hierarchy_after_physics(&mut self,stage:&Stage)->Result<()>{
         if !stage.hierarchy.enabled{return Ok(())}
-        for id in &stage.hierarchy.order{
-            let Some(pid)=stage.hierarchy.parents.get(id)else{continue};
+        for (id,pid) in stage.hierarchy.links(){
             if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(id)){continue}
             let Some(parent_pose)=self.poses.get(pid).cloned()else{continue};
             if self.physics.body(id).is_some_and(|b|b.kind==BodyKind::Dynamic){
@@ -2328,6 +2225,10 @@ mod tests{
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
  #[test]fn a_hierarchy_is_followed_to_its_end(){
+    let family=|entities:&[Entity]|{
+        let cast=Cast::new(true,entities);
+        SceneHierarchy::new(true,&cast,&Actors::new(&cast,&Actors::default()))
+    };
     for n in [40,4096]{
         let mut entities:Vec<Entity>=(0..n).map(|i|serde_json::from_value(json!({"id":format!("n{i}"),"name":"Link",
             "components":{"Transform":{"translation":[0.25,0,0]}}})).unwrap()).collect();
@@ -2339,7 +2240,7 @@ mod tests{
         let specs=EmitterSpec::list(&Terrain::default(),&Cast::new(false,&entities));
         assert_eq!(specs[0].mount_actor.as_deref(),Some("n0"));
         assert_eq!(specs[0].local.w_axis.x,(n-1)as f32*0.25);
-        let h=SceneHierarchy::new(true,&Cast::new(true,&entities));
+        let h=family(&entities);
         let end=format!("n{}",n-1);
         assert!(h.is_descendant_of(&end,"n0")&&!h.is_descendant_of("n0",&end));
         assert!(h.ancestors(&end).into_iter().eq((0..n-1).rev().map(|i|format!("n{i}"))));
@@ -2347,14 +2248,17 @@ mod tests{
         assert_eq!(h.descendants("n0",Some(35)).len(),35);
     }
     // Siblings keep their order, each before its own children.
-    let mut h=SceneHierarchy::default();
-    for (kid,parent) in [("a","r"),("b","r"),("a1","a"),("a2","a"),("b1","b")]{
-        h.parents.insert(kid.into(),parent.into());h.children.entry(parent.into()).or_default().push(kid.into());
-    }
+    let mut entities:Vec<Entity>=[("r",""),("b1","b"),("a","r"),("b","r"),("a1","a"),("a2","a")].into_iter().map(|(id,above)|{
+        let mut e:Entity=serde_json::from_value(json!({"id":id,"name":"Link","components":{}})).unwrap();
+        e.parent=Some(above.to_string()).filter(|v|!v.is_empty());
+        e
+    }).collect();
+    let h=family(&entities);
     let below:Vec<_>=h.descendants("r",None).into_iter().map(|(id,_)|id).collect();
     assert_eq!(below,["a","a1","a2","b","b1"]);
     // A loop ends.
-    h.parents.insert("r".into(),"b1".into());h.children.insert("b1".into(),vec!["r".into()]);
+    entities[0].parent=Some("b1".into());
+    let h=family(&entities);
     assert!(!h.is_descendant_of("a","x")&&h.ancestors("a").len()==6&&h.descendants("r",None).len()==6);
  }
  #[test]fn a_long_chain_of_parents_needs_no_more_stack_than_a_short_one(){
@@ -2368,8 +2272,8 @@ mod tests{
     // The main thread of a program on Windows has this much.
     std::thread::Builder::new().stack_size(1<<20).spawn(move||{
         let cast=Cast::new(true,&entities);
-        let order=SceneHierarchy::new(true,&cast).order;
-        assert!(order.iter().eq(entities.iter().map(|e|&e.id)));
+        let h=SceneHierarchy::new(true,&cast,&Actors::new(&cast,&Actors::default()));
+        assert!(h.order().eq(entities.iter().map(|e|&e.id)));
         let specs=EmitterSpec::list(&Terrain::default(),&cast);
         assert_eq!(specs[0].static_pos,[n as f32*0.25,n as f32*0.5,0.]);
     }).unwrap().join().unwrap();

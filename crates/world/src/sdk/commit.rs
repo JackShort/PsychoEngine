@@ -197,7 +197,7 @@ impl To{
                 for eid in entities{
                     let Some(member)=store.members.get(&eid)else{continue};
                     if !tags.is_empty(){
-                        let etags=stage.actor_tags.get(&eid).map(Vec::as_slice).unwrap_or(&[]);
+                        let etags=stage.actors.tags(&eid);
                         if !tags.iter().any(|t|etags.contains(t)){continue}
                     }
                     list.extend(member.bindings.iter().filter(|(_,b)|hears(b)).map(|(k,_)|format!("{eid}/{k}")));
@@ -258,7 +258,7 @@ impl<'a> Changeset<'a>{
         if !out.is_object(){return Err("world step must return an object".into())}
         if let Some(actors)=out.get("actors"){
             for (id,change) in actors.as_object().ok_or("actors must be a map")?{
-                if !store.members.contains_key(id)||stage.actors[id].pool.is_some(){return Err(format!("{id}: pooled actors require live handles"))}
+                if !store.members.contains_key(id)||stage.actors[id.as_str()].pool.is_some(){return Err(format!("{id}: pooled actors require live handles"))}
                 if !change.is_object(){return Err("actor intent must be an object".into())}
             }
         }else{out["actors"]=json!({});}
@@ -530,7 +530,7 @@ impl<'a> Changeset<'a>{
                     physics:&self.game.physics,
                     terrain:&self.stage.terrain,
                     poses:&self.game.poses,
-                    tags:&self.stage.actor_tags,
+                    actors:&self.stage.actors,
                     plan:self.stage.npc.as_ref(),
                     storage:self.game.npc.as_ref(),
                     mesh:self.game.walk_mesh(self.stage),

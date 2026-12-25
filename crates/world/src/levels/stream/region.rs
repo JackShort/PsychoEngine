@@ -21,8 +21,8 @@ pub struct Region {
 pub(super) struct CachedRegion {
     pub origin: Cell,
     pub span: u32,
-    /// Without actors and level. The level names its region and that the world, which would then
-    /// hold itself in memory.
+    /// Of all that is made of the entities only the actors are there, and there is no level. That
+    /// names its region and the region the world, which would then hold itself in memory.
     stage: crate::Stage,
     ground: crate::navigation::Ground,
     members: Members,
@@ -76,7 +76,9 @@ fn collect_entities(w: &World, live: &Live, last: Option<(Cell, Members, Vec<cra
     let skip = live.absent.iter().cloned().collect::<Set<_>>();
     let (origin, old, had) = last.unwrap_or_default();
     let mut had = had.into_iter();
-    let mut entities = Vec::with_capacity(had.len());
+    // An entity is large, so a list that has to grow costs as much as all the moves below.
+    let room = live.cells.iter().map(|r| Ok(w.content(r.cell)?.weight())).sum::<Result<usize>>()?;
+    let mut entities = Vec::with_capacity(w.shared.len() + room + 4 * live.visitors.len());
     entities.extend(had.by_ref().take(old.shared));
     if entities.is_empty() {
         entities.extend(w.shared.iter().map(|&i| {
@@ -270,10 +272,11 @@ impl Region {
     fn keep(&self, nav: &Navigation, members: Members, mut frame: Project) {
         let Some(stage) = nav.stage.as_deref() else { return };
         let entities = std::mem::take(&mut frame.scene.entities);
-        let stage = stage.follow_stream(&self.world.project, &frame, stage.walk.clone());
+        let mut kept = stage.follow_stream(&self.world.project, &frame, stage.walk.clone());
+        kept.actors = stage.actors.clone();
         frame.scene.entities = entities;
         *self.world.region_cache.lock().unwrap() =
-            Some(CachedRegion { origin: self.origin, span: self.span, stage, ground: nav.ground.clone(), members, frame });
+            Some(CachedRegion { origin: self.origin, span: self.span, stage: kept, ground: nav.ground.clone(), members, frame });
     }
 
     /// The last region of this world with what has changed since.

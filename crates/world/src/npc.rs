@@ -254,7 +254,8 @@ pub struct SpotsContext<'a> {
     pub physics: &'a Physics,
     pub terrain: &'a Terrain,
     pub poses: &'a Map<String, Presentation>,
-    pub tags: &'a Map<String, Vec<String>>,
+    /// For their tags.
+    pub actors: &'a crate::Actors,
     pub plan: Option<&'a Plan>,
     pub storage: Option<&'a Storage>,
     pub mesh: Option<&'a crate::navigation::walk::Mesh>,
@@ -481,7 +482,7 @@ impl Arcade {
             physics: &self.physics,
             terrain: &stage.terrain,
             poses: &self.poses,
-            tags: &stage.actor_tags,
+            actors: &stage.actors,
             plan: stage.npc.as_ref(),
             storage: self.npc.as_ref(),
             mesh: self.walk_mesh(stage),
