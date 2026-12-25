@@ -9,7 +9,7 @@
 //! those that came before and after it, so every list has the order of the
 //! actors, whoever rests, and does not depend on the number of threads.
 use super::*;
-use crate::{cascades::{CASCADES, Frustum}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster};
+use crate::{cascades::{CASCADES, Frustum, Gather}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster};
 use world::Presentation;
 
 /// Actors in a group. Enough for a thread to be worth its waking, and few enough
@@ -25,6 +25,8 @@ pub(super) struct Env<'a> {
     pub has_viewmodels: bool,
     pub aim: demand::Aim,
     pub sun: Option<[Frustum; CASCADES]>,
+    /// See `Planner::picture`.
+    pub picture: u32,
     pub lamps: Option<&'a Nearby>,
     pub focus: Vec3,
     pub pair: f32,
@@ -77,6 +79,8 @@ pub(super) struct Now<'a> {
     pub section_mask: u32,
     pub rigged: bool,
     pub dynamic: bool,
+    /// See `Part::moved`.
+    moved: u32,
     pub broken: bool,
     pub rests: bool,
     pub traced_active: bool,
@@ -90,8 +94,9 @@ impl Now<'_> {
     pub fn in_view(&self, b: Bounds) -> bool {
         self.visible && !self.shadow_only && self.sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04))
     }
-    /// Whether the shadow maps of lamps see a piece, and which cascades do.
-    pub fn in_shadow(&self, env: &Env, b: Bounds, reach: Bounds) -> (bool, [bool; CASCADES]) {
+    /// Whether the shadow maps of lamps see a piece, and which cascades gather it.
+    /// `still` is a piece that surely doesn't move.
+    pub fn in_shadow(&self, env: &Env, b: Bounds, reach: Bounds, still: bool) -> (bool, [bool; CASCADES]) {
         let (center, radius) = (b.center(), b.radius());
         let near = self.shadow
             && match env.lamps {
@@ -101,14 +106,16 @@ impl Now<'_> {
         let mut hits = [false; CASCADES];
         if let Some(frustums) = &env.sun {
             for (k, frustum) in frustums.iter().enumerate() {
-                hits[k] = self.cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, PAD);
+                let gathers = !still || frustum.gather == Gather::All || frustum.misses(self.moved);
+                hits[k] = self.cascades[k] && gathers && frustum.intersects_aabb(reach.lo, reach.hi, PAD);
             }
         }
         (near, hits)
     }
     /// A piece that was kept, unless nothing sees it.
     pub fn sent(&self, env: &Env, made: rest::Made, bounds: Bounds, reach: Bounds, matrix: Mat4) -> Option<rest::Sent> {
-        let (near, cascades) = if made.shade > 0. { self.in_shadow(env, bounds, reach) } else { Default::default() };
+        let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
+        let (near, cascades) = if made.shade > 0. { self.in_shadow(env, bounds, reach, still) } else { Default::default() };
         let hits = rest::Hits { visible: self.in_view(reach), near, cascades };
         (hits.any() || env.gathers).then_some(rest::Sent { made, hits, matrix, old: matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
@@ -774,6 +781,7 @@ impl Lists {
             section_mask,
             rigged,
             dynamic,
+            moved: part.moved,
             broken: broken.is_some(),
             rests,
             traced_active,
@@ -1054,8 +1062,7 @@ impl Lists {
                     || custom_masked_prog
                     || has_wpo;
                 // Differs between a cascade where plants sway and a calm one.
-                let attribution = |wind_moving: bool| {
-                    let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                let attribution = |piece_dynamic: bool, wind_moving: bool| {
                     use crate::shadow_attribution::{
                         BoundsAabb, CasterBucket, CasterLod, CasterReasons,
                     };
@@ -1119,9 +1126,13 @@ impl Lists {
                     if !hit {
                         continue;
                     }
-                    let calm = wind_moving && env.sun.is_some_and(|f| f[k].calm);
+                    let Some(frustum) = env.sun.map(|f| f[k]) else { continue };
+                    let calm = wind_moving && frustum.calm;
                     let wind_moving = wind_moving && !calm;
-                    let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                    let piece_dynamic = piece_non_wind_dynamic || wind_moving || frustum.misses(now.moved);
+                    if frustum.gather == Gather::Movers && !piece_dynamic {
+                        continue;
+                    }
                     if sun_stamps[calm as usize] == 0 {
                         let stamp = if calm {
                             if still_stamp == 0 {
@@ -1154,6 +1165,9 @@ impl Lists {
                         boxed: 0,
                     };
                     if piece_dynamic {
+                        if piece_non_wind_dynamic {
+                            part.moved = env.picture;
+                        }
                         if cut.is_none() {
                             self.sun_dynamic[k].push(item);
                         }
@@ -1162,11 +1176,11 @@ impl Lists {
                         if wind_moving {
                             self.sun.wind_hash[k] = self.sun.wind_hash[k].wrapping_add(spread(sun_stamp));
                         }
-                        if piece_non_wind_dynamic {
+                        if !wind_moving || piece_non_wind_dynamic {
                             self.sun.non_wind_dynamic_hash[k] = self.sun.non_wind_dynamic_hash[k].wrapping_add(spread(sun_stamp));
                         }
                         if env.attributes {
-                            let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(true, wind_moving);
                             self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                 cascade: k,
                                 source: crate::shadow_attribution::CasterSource::Visual,
@@ -1191,7 +1205,7 @@ impl Lists {
                         self.sun.static_places[k] = self.sun.static_places[k].wrapping_add(spread(compute_stamp(made.place, false) ^ id_mix));
                         self.sun.static_count[k] += 1;
                         if env.attributes {
-                            let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(false, wind_moving);
                             self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                 cascade: k,
                                 source: crate::shadow_attribution::CasterSource::Visual,

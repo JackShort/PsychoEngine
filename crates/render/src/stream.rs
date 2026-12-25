@@ -219,12 +219,14 @@ impl Resources{
     focus:Vec3,
     pair:f32,
     local_shadows:bool,
+    frame:u32,
  ) {
     self.instances.focus=focus;
     self.instances.pair=pair;
-    self.instances.set_sun_cascades(frustums,local_shadows);
+    // Props only stand and sway.
+    self.instances.set_sun_cascades(frustums.map(crate::cascades::Frustum::of_still),local_shadows);
     if let Some(v)=&mut self.visuals{
-        v.set_sun_cascades(frustums,focus,pair,local_shadows);
+        v.set_sun_cascades(frustums,focus,pair,local_shadows,frame);
     }
  }
  pub(crate) fn shadow_state(

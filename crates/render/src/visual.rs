@@ -749,6 +749,8 @@ struct Part {
     last_non_lod_stamp: u64,
     dynamic_ttl: u8,
     dynamic_reason: crate::shadow_attribution::CasterReasons,
+    /// The frame that last had a piece of it among the moving casters of the sun, or 0.
+    moved: u32,
     /// Whether the two stamps were taken since the actor came to rest.
     stamped: bool,
     rest: Option<Box<rest::Rest>>,
@@ -1091,6 +1093,7 @@ impl Root {
                 last_non_lod_stamp: 0,
                 dynamic_ttl: 0,
                 dynamic_reason: crate::shadow_attribution::CasterReasons::EMPTY,
+                moved: 0,
                 stamped: false,
                 rest: None,
                 held: None,
@@ -1614,6 +1617,8 @@ struct Planner {
     /// Frustum-culled per-cascade sun shadow batches, split into static and
     /// dynamic casters across all 5 sun cascades (near, far, dist0, dist1, detail).
     sun_frustums: Option<[crate::cascades::Frustum; crate::cascades::CASCADES]>,
+    /// The frame, counted from one, to tell when a caster last moved.
+    picture: u32,
     sun_static: [Batch; crate::cascades::CASCADES],
     sun_dynamic: [Batch; crate::cascades::CASCADES],
     /// Clustered casters of the sun, which draw a cut instead of a batch.
@@ -1956,6 +1961,7 @@ impl Planner {
             boxes: vec![],
             sorted_boxes: vec![],
             sun_frustums: None,
+            picture: 1,
             sun_static: Default::default(),
             sun_dynamic: Default::default(),
             cut_casters: vec![],
@@ -2186,6 +2192,7 @@ impl Planner {
             has_viewmodels: self.has_viewmodels,
             aim: demand::Aim::new(sight.first().clip),
             sun: self.sun_frustums,
+            picture: self.picture,
             lamps: self.lamp_reach.as_ref(),
             focus: self.focus,
             pair: self.pair,
@@ -2985,7 +2992,7 @@ impl Planner {
                         continue;
                     }
                     let hits = {
-                        let (near, cascades) = if casts { now.in_shadow(&env, b, reach) } else { Default::default() };
+                        let (near, cascades) = if casts { now.in_shadow(&env, b, reach, false) } else { Default::default() };
                         rest::Hits { visible: show && now.in_view(reach), near, cascades }
                     };
                     if row.is_none() && !hits.any() && !gathers {
@@ -4324,12 +4331,13 @@ impl Visuals {
     pub(crate) fn find_behind(&mut self, q: &Queue, allowed: bool) {
         self.behind.prepare(&self.device, q, &self.planner.opaque.draws, &self.planner.sorted_boxes, allowed);
     }
-    pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32, local_shadows: bool) {
+    pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32, local_shadows: bool, frame: u32) {
         // The mapped lamps can all be in the cells of a streamed world.
         if local_shadows != self.planner.shadow_keys.is_some() {
             self.planner.shadow_keys = local_shadows.then(Vec::new);
         }
         self.planner.sun_frustums = Some(frustums);
+        self.planner.picture = frame;
         self.planner.focus = focus;
         self.planner.pair = pair;
     }

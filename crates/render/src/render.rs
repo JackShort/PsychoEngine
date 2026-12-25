@@ -2440,9 +2440,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let alone=lenses.len()<2&&due_rtt.is_empty()&&!skip_maps;
       let from=alone.then(||crate::cascades::Eye::new(proj,self.config.height as f32,eye.distance(center)));
       let frustum_plan=r.distant.frustums(quality.cascades,from,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
+      // From one, so that what never moved is older than any depth.
+      let look=self.frames.wrapping_add(1).max(1);
       frustum_plan.bind(&mut f,shadows);
       let frustums=frustum_plan.frustums;
-      r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
+      r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0,look);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
       if self.steady.follow_baked_reflections(){
@@ -2608,7 +2610,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,stale,offline,skip_maps);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,stale,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind);
       if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
       #[cfg(not(target_arch="wasm32"))]

@@ -697,7 +697,9 @@ impl Cuts{
         if let Some(c)=&mut self.casters{c.unbind();}
     }
     /// The camera's error scale. See `Valve`.
-    pub fn scale(&self)->f32{self.valve.scale}
+    pub fn scale(&self)->f32{
+        self.valve.scale
+    }
     fn adapt(&mut self,pixels:f32){
         let s=self.readback.lock().unwrap();
         if pixels>=0.||s.latest.len()<FIELDS{return}
@@ -716,7 +718,7 @@ impl Cuts{
         self.frame+=1;
         self.pixels=pixels;
         self.adapt(pixels);
-        let uploaded_scale=(self.valve.scale*error_scale.max(1.)).min(64.);
+        let uploaded_scale=(self.scale()*error_scale.max(1.)).min(64.);
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
         self.upload.clear();

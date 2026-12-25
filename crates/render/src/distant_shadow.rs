@@ -5,7 +5,7 @@ use super::*;
 use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
-    DynamicKey, Eye, Frustum, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
+    DynamicKey, Eye, Frustum, Gather, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
 };
 use wgpu as w;
 
@@ -76,6 +76,8 @@ pub(super) struct Distant {
     pub clip: [Mat4; LAYERS],
     valid: [bool; LAYERS],
     held: [Held; DISTANT],
+    /// The frame that last gathered the still casters of each layer.
+    kept: [u32; DISTANT],
     near: Option<[Near; 3]>,
     /// Layers that require GPU work (render or static restore) this frame.
     pub due: [bool; LAYERS],
@@ -138,6 +140,7 @@ impl Distant {
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
             held: [Held { center: Vec3::ZERO, sun: Vec3::Y }; DISTANT],
+            kept: [0; DISTANT],
             near: None,
             due: [false; LAYERS],
             actions: [Action::Skip; CASCADES],
@@ -288,6 +291,8 @@ impl Distant {
                 out.suns[2 + layer] = view.sun;
                 out.widths[2 + layer] = width.to_bits();
                 out.cadence_due[2 + layer] = cadence_turn;
+            } else if self.caches[2 + layer].keeps_still() {
+                out.frustums[2 + layer] = Frustum::between(self.clip[layer], self.kept[layer]);
             }
         }
         out
@@ -304,6 +309,7 @@ impl Distant {
         budget: Budget,
         plan: Plan,
         fp: &FrustumPlan,
+        frame: u32,
         state: &ShadowState,
         cut_or_reset: bool,
         offline: bool,
@@ -351,6 +357,18 @@ impl Distant {
                 self.reasons[k].push(RefreshReason::CadenceHold);
                 continue;
             }
+            let dk = DynamicKey {
+                hash: state.dynamic_hashes[k],
+                count: state.dynamic_counts[k],
+            };
+            if frustums[k].gather == Gather::Movers {
+                let decision = trial[k].follow(dk, state.wind_hashes[k], state.non_wind_dynamic_hashes[k]);
+                want[k] = true;
+                self.actions[k] = decision.action;
+                self.reasons[k] = decision.reasons;
+                self.due[k - 2] = decision.action != Action::Skip;
+                continue;
+            }
             let sk = StaticKey::new(
                 frustums[k].clip,
                 fp.suns[k],
@@ -358,10 +376,6 @@ impl Distant {
                 state.static_hashes[k],
                 state.static_counts[k],
             );
-            let dk = DynamicKey {
-                hash: state.dynamic_hashes[k],
-                count: state.dynamic_counts[k],
-            };
             let force = fresh || (k >= 2 && !self.valid[k - 2]);
             let decision = trial[k].decide_explained(RefreshInput {
                 static_key: sk,
@@ -389,6 +403,7 @@ impl Distant {
                 self.clip[k - 2] = frustums[k].clip;
                 self.valid[k - 2] = true;
                 if k - 2 < DISTANT {
+                    self.kept[k - 2] = frame;
                     self.held[k - 2] = Held { center: Vec3::from_array(fp.centers[k].map(f32::from_bits)), sun: fp.suns[k] };
                 }
                 self.due[k - 2] = decision.action != Action::Skip;
@@ -406,6 +421,15 @@ impl Distant {
                 if let Some(layer) = self.static_cache[k].take() {
                     free[n] = Some(layer);
                     n += 1;
+                }
+                if frustums[k].gather == Gather::Movers {
+                    // The live depth stays as it is until the next turn.
+                    trial[k] = self.caches[k];
+                    trial[k].release_static();
+                    self.actions[k] = Action::Skip;
+                    self.due[k - 2] = false;
+                    self.reasons[k] = vec![RefreshReason::BudgetEvicted];
+                    continue;
                 }
                 trial[k].release_static();
                 if want[k] {

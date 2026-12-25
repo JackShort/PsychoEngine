@@ -1411,6 +1411,47 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 }
 
 #[test]
+fn between_two_turns_a_cascade_gathers_what_moves_and_what_rests_since() {
+    use crate::cascades::{Action, CASCADES, Frustum, matrix, reach};
+    let proj = project(json!([
+        {"id":"house","name":"House","components":{"Transform":{"translation":[6,0,0]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"ship","name":"Ship","components":{"Driver":{},"Transform":{},"Visual":{"kind":"model","asset":"box"}}}
+    ]));
+    let (mut m, mut g) = (Manifest::default(), Stream::default());
+    triangle(&mut m, &mut g, "box");
+    m.visuals.slots = vec![0, 0];
+    let mut plan = Planner::new(&proj, &m, &mut g).unwrap();
+    let clip = matrix(Vec3::ZERO, vec3(0.3, 0.9, 0.2).normalize(), 1024., 2048, reach(1024.));
+    let mut frame = |plan: &mut Planner, picture: u32, x: f32, kept: Option<u32>| {
+        let mut frustums = [Frustum::default(); CASCADES];
+        frustums[3] = kept.map_or(Frustum::from_clip(clip), |kept| Frustum::between(clip, kept));
+        plan.sun_frustums = Some(frustums);
+        plan.picture = picture;
+        plan.extract(&m.visuals, &camera(), picture as f32 / 60., picture == 1, false, 64, None, |id| {
+            (id == "ship").then(|| Presentation { translation: [x, 0., 0.], opacity: 1., ..Default::default() })
+        });
+        (plan.sun_static_count[3], plan.sun_dynamic_count[3])
+    };
+    // Its turn gathers all of them.
+    assert_eq!(frame(&mut plan, 1, 0., None), (2, 0));
+    assert_eq!(frame(&mut plan, 2, 1., None), (1, 1));
+    // Between two turns the house needs no look, and the ship counts where it is now.
+    assert_eq!(frame(&mut plan, 3, 2., Some(2)), (0, 1));
+    let there = plan.sun_dynamic_hash[3];
+    assert_eq!(frame(&mut plan, 4, 3., Some(2)), (0, 1));
+    assert_ne!(plan.sun_dynamic_hash[3], there);
+    // The ship lands. The kept depth is from before, so it stays among those that move, for as
+    // long as it takes, and moves over to the still ones in the next turn.
+    for picture in 5..40 {
+        assert_eq!(frame(&mut plan, picture, 3., Some(2)), (0, 1), "frame {picture}");
+    }
+    assert_eq!(frame(&mut plan, 40, 3., None), (2, 0));
+    assert_eq!(frame(&mut plan, 41, 3., Some(40)), (0, 0));
+    plan.commit_shadow_batches([Action::Skip; CASCADES], [&[]; 2]);
+    assert_eq!(plan.sun_drawn_parts[3], 0);
+}
+
+#[test]
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,

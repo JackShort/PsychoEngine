@@ -23,6 +23,15 @@ pub const NAMES: [&str; CASCADES] = ["near", "far", "distant0", "distant1", "det
 /// this over the profile's sun map side: 3.9 mm at 2048 texels.
 pub const DETAIL_WIDTH: f32 = 8.;
 
+/// Which casters a frame gathers for a cascade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gather {
+    #[default]
+    All,
+    /// Only what moves. The kept depth has the rest.
+    Movers,
+}
+
 /// Orthographic light-space frustum of one sun shadow cascade.
 /// Constructed from an affine `cascades::matrix` mapping world space into
 /// WebGPU clip space `[-1, 1] x [-1, 1] x [0, 1]`.
@@ -38,6 +47,9 @@ pub struct Frustum {
     /// sets it, because there they sway by less than a texel or little more,
     /// and its depth can then be kept.
     pub calm: bool,
+    pub gather: Gather,
+    /// The frame that gathered the still casters of the kept depth. It counts from one.
+    pub kept: u32,
 }
 impl Frustum {
     pub fn from_clip(clip: Mat4) -> Self {
@@ -53,7 +65,23 @@ impl Frustum {
             ),
             active: true,
             calm: false,
+            gather: Gather::All,
+            kept: 0,
         }
+    }
+    /// For the frames between two turns of a cascade.
+    pub fn between(clip: Mat4, kept: u32) -> Self {
+        Self { calm: true, gather: Gather::Movers, kept, ..Self::from_clip(clip) }
+    }
+    /// For casters that all rest.
+    pub fn of_still(mut self) -> Self {
+        self.active &= self.gather == Gather::All;
+        self
+    }
+    /// Whether a caster that last moved in this frame rests by now, but not
+    /// yet in the kept depth. It stays among those that move until it does.
+    pub fn misses(&self, moved: u32) -> bool {
+        self.gather == Gather::Movers && moved >= self.kept
     }
     /// Conservative world-space AABB test against `[-1, 1] x [-1, 1] x [0, 1]`.
     /// `pad` expands each half-extent in world metres (e.g. deformation travel).
@@ -332,6 +360,21 @@ impl CascadeCache {
         Action::Full
     }
 
+    /// Whether the kept depth is that of the still casters in the live layer.
+    pub fn keeps_still(&self) -> bool {
+        self.has_static_texture && self.cached_static.is_some() && self.cached_static == self.live_static
+    }
+    /// Between two turns of a layer that `keeps_still`: draw what moves where
+    /// it is now. In the depth of its last turn it would stand in its own
+    /// shadow as soon as it had moved by more than the lookup's bias.
+    pub fn follow(&mut self, moving: DynamicKey, wind_hash: u64, non_wind_hash: u64) -> Decision {
+        if self.live_dynamic.replace(moving) == Some(moving) {
+            return Decision { action: Action::Skip, reasons: vec![RefreshReason::Unchanged] };
+        }
+        (self.live_wind_hash, self.live_non_wind_hash) = (wind_hash, non_wind_hash);
+        Decision { action: Action::ComposeOverStatic, reasons: vec![RefreshReason::DynamicCastersChanged] }
+    }
+
     /// Decide the cascade action and attribute every observed reason for a
     /// refresh. If a refresh occurred without any tracked cause changing,
     /// explicitly reports `[RefreshReason::Unknown]`.
@@ -534,7 +577,8 @@ impl Near {
 pub struct Plan {
     /// Distant cascades in use, after the near and far pair.
     pub distant: usize,
-    /// Frames between refreshes of each distant cascade.
+    /// Frames between two looks at the still casters of each distant cascade.
+    /// Those that move are drawn in every frame once the others are kept.
     pub interval: [u32; DISTANT],
     /// Blocker search and filter taps of the soft filter, or zero.
     pub taps: [u32; 2],
@@ -829,6 +873,25 @@ mod tests {
         // Inactive frustum rejects everything.
         assert!(!Frustum::default().intersects_aabb(vec3(-1., 19., -1.), vec3(1., 21., 1.), 0.02));
         assert!(!Frustum::default().intersects_sphere(vec3(0., 20., 0.), 100.));
+    }
+    #[test]
+    fn a_layer_follows_what_moves_between_two_turns() {
+        let still = StaticKey { scene_gen: 1, hash: 7, count: 3, ..Default::default() };
+        let moving = |hash| DynamicKey { hash, count: 1 };
+        let mut cache = CascadeCache::default();
+        assert!(!cache.keeps_still());
+        assert_eq!(cache.decide(still, moving(1), false, true, true), Action::Full);
+        // Nothing to lay the movers over yet.
+        assert!(!cache.keeps_still());
+        assert_eq!(cache.decide(still, moving(2), false, true, true), Action::BuildStaticAndCompose);
+        assert!(cache.keeps_still());
+        assert_eq!(cache.follow(moving(3), 0, 3).action, Action::ComposeOverStatic);
+        assert_eq!(cache.follow(moving(3), 0, 3).action, Action::Skip);
+        // The next turn finds the layer as the last of these frames left it.
+        assert_eq!(cache.decide(still, moving(3), false, true, true), Action::Skip);
+        assert_eq!(cache.follow(moving(4), 0, 4).reasons, [RefreshReason::DynamicCastersChanged]);
+        cache.release_static();
+        assert!(!cache.keeps_still());
     }
     #[test]
     fn cascade_cache_skips_unchanged_and_splits_static_from_dynamic() {
