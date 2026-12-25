@@ -174,7 +174,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lent<T> {
 
 /// Looks up ascending keys by walking along a sorted map. For most of the keys
 /// of a large map that takes far fewer string comparisons than a search each.
-pub(crate) struct Along<'a, V> {
+pub struct Along<'a, V> {
     rest: std::iter::Peekable<btree_map::Iter<'a, String, V>>,
 }
 impl<'a, V> Along<'a, V> {

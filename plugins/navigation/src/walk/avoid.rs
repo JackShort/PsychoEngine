@@ -79,8 +79,7 @@ impl<'a> Mover<'a> {
     /// A capsule or sphere that moves under some other owner: a player, a
     /// crowd member or a dynamic prop. Boxes and decks stay with the planner.
     pub fn other(mesh: &Mesh, id: &'a str, body: &world::Body, pose: &world::physics::Pose) -> Option<Self> {
-        if !pose.enabled || body.sensor || body.kind == BodyKind::Static || mesh.fixed.contains_key(id)
-        {
+        if !pose.enabled || body.sensor || body.kind == BodyKind::Static {
             return None;
         }
         let (radius, half) = match body.shape {
@@ -91,6 +90,9 @@ impl<'a> Mover<'a> {
             Shape::Sphere { radius } => (radius, radius),
             _ => return None,
         };
+        if mesh.fixed.contains_key(id) {
+            return None;
+        }
         let moved = pose
             .movement
             .as_ref()

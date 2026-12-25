@@ -626,6 +626,17 @@ fn a_step_reads_joints_by_name_from_the_first_tick() {
     assert_eq!(state(&r),json!({"first":0,"angle":0,"same":true,"names":["door.hinge"]}));
     r.advance(120).unwrap();
     assert!((state(&r)["angle"].as_f64().unwrap()-1.5).abs()<0.002,"{}",state(&r));
+
+    // A script that says it reads none is not handed any, and can still tune them.
+    p.scripts.insert(p.game.rules.clone(),r#"return {step(f){
+        return {state:{names:Object.keys(f.joints),one:f.joint("door.hinge")},joints:{"door.hinge":{motorSpeed:2,maxTorque:5}}}
+    }}"#.into());
+    p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().actor_view=serde_json::from_value(json!({"joints":false})).unwrap();
+    let mut r=run(&p);
+    r.advance(120).unwrap();
+    assert_eq!(state(&r),json!({"names":[],"one":null}));
+    let angle=r.state.play.as_ref().unwrap().physics.named_joints()["door.hinge"].angle.unwrap();
+    assert!((angle-1.5).abs()<0.002,"{angle}");
 }
 
 #[test]

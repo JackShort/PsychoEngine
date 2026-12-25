@@ -4,6 +4,7 @@
 use super::*;
 use bake::Layer;
 use graph::Edge;
+use world::shared::Along;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -86,11 +87,12 @@ impl<'a> Shared<'a> {
             mesh.config.blockers.iter().any(|b| b == id)
                 || mesh.config.links.iter().any(|l| l.body.as_deref() == Some(id))
         };
-        let include = |id: &str, b: &world::Body, _: &world::physics::Pose| {
+        let mut fixed = Along::new(&mesh.fixed);
+        let mut include = |id: &str, b: &world::Body| {
             let baked_static = if mesh.tiled.is_some() {
                 b.kind == BodyKind::Static && !is_live_static(id)
             } else {
-                mesh.fixed.contains_key(id)
+                fixed.get(id).is_some()
             };
             !baked_static
                 && Some(id) != actor
@@ -101,7 +103,7 @@ impl<'a> Shared<'a> {
         };
         let (mut moved, mut marks) = (vec![], vec![]);
         for (id, body, p) in physics.bodies() {
-            if include(id, body, p) && p.enabled {
+            if include(id, body) && p.enabled {
                 moved.push(id.to_string());
                 marks.push(Mark::new(id, p.translation, p.rotation));
             }
@@ -222,10 +224,12 @@ impl<'a> View<'a> {
         &self.shared.moved
     }
     pub(super) fn validate_static(mesh: &Mesh, physics: &Physics) -> Result<()> {
+        let mut bodies = physics.bodies().peekable();
         for (id, (p, q)) in mesh.fixed.iter() {
-            if physics
-                .pose(id)
-                .is_none_or(|v| !v.enabled || v.translation != *p || v.rotation != *q)
+            while bodies.next_if(|(key, ..)| *key < id.as_str()).is_some() {}
+            if bodies
+                .next_if(|(key, ..)| *key == id.as_str())
+                .is_none_or(|(_, _, v)| !v.enabled || v.translation != *p || v.rotation != *q)
             {
                 return Err(format!(
                     "static navigation input {id} changed. Declare it in navigation.blockers or use a kinematic body"
@@ -280,10 +284,8 @@ impl<'a> View<'a> {
     fn whole(&self) -> &QueryIndex<'a> {
         self.shared.whole.get_or_init(|| {
             let live = &self.shared.moved;
-            self.physics.query_index_where(|id, b, _| {
-                b.kind == BodyKind::Static && !b.sensor
-                    || live.binary_search_by(|x| x.as_str().cmp(id)).is_ok()
-            })
+            self.physics
+                .query_index_with(|id, _, _| live.binary_search_by(|x| x.as_str().cmp(id)).is_ok())
         })
     }
     /// Whether the body gets from `a` to `b` on a straight line, over joined floor all the way. A

@@ -17,11 +17,14 @@ pub enum ViewMode {
     Handles,
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Projection {
     pub fields: Set<String>,
     pub components: Set<String>,
+    /// Whether the script gets the readings of the named joints. Every ragdoll brings 15.
+    #[serde(skip_serializing_if = "bool::clone")]
+    pub joints: bool,
     /// None selects the entire ordinary receiving set. An explicit [] selects no IDs.
     #[serde(
         default,
@@ -29,6 +32,12 @@ pub struct Projection {
         skip_serializing_if = "Option::is_none"
     )]
     pub ids: Option<Set<String>>,
+}
+
+impl Default for Projection {
+    fn default() -> Self {
+        Self { fields: Set::new(), components: Set::new(), joints: true, ids: None }
+    }
 }
 
 fn actor_ids<'de, D: serde::Deserializer<'de>>(
@@ -73,6 +82,11 @@ impl ActorView {
             }
         }
         Ok(())
+    }
+
+    /// Whether the world script gets `f.joints`.
+    pub(crate) fn joints(&self) -> bool {
+        !matches!(self, Self::Fields(spec) if !spec.joints)
     }
 
     /// For a script without the SDK, whose actors have no components.

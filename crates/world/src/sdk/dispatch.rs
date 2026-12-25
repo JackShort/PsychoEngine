@@ -224,6 +224,7 @@ impl<'a> Turn<'a>{
             let mut shared=self.frozen.as_object().into_iter().flatten().map(|(k,v)|(k.as_str(),v)).collect::<Vec<_>>();
             // It stands in the row. The last field takes its place, so scripts see the order they always have.
             if let Some(at)=shared.iter().position(|(k,_)|*k=="state"){shared.swap_remove(at);}
+            if self.plan.config.actor_view.as_ref().is_some_and(|v|!v.joints()){shared.retain(|(k,_)|*k!="joints");}
             return Ok(Frame{module:None,shared,plugins:Default::default(),mode,rows})
         }
         let spec=&self.plan.config.behaviors[module];

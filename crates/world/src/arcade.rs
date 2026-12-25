@@ -1347,7 +1347,12 @@ impl Arcade{
         frame["hits"]=self.hits.clone();
         frame["state"]=self.state.clone();
         frame["actors"]=json!({});
-        let joints=self.physics.named_joints();
+        // Behaviors read joints too, whatever the world script leaves out.
+        let wanted=match &stage.plan{
+            Some(plan)=>!plan.config.behaviors.is_empty()||plan.config.actor_view.as_ref().is_none_or(|v|v.joints()),
+            None=>stage.actor_view.as_ref().is_none_or(|v|v.joints()),
+        };
+        let joints=if wanted{self.physics.named_joints()}else{Default::default()};
         if !joints.is_empty(){frame["joints"]=json!(joints)}
         let broken=self.physics.broken_joints();
         if !broken.is_empty(){frame["jointBreaks"]=json!(broken)}

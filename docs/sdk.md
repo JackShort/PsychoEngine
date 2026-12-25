@@ -57,6 +57,8 @@ The optional `ids` list intersects the normal receiving set with up to 512 disti
 
 The world script sees the selected IDs in `f.actors` and `f.query`. For omitted actors, `f.valid` returns false and `f.ref` and `f.read` reject an unknown actor. Return `{actors:{companion:{translation:[1,2,3]}}}` to move a known actor without reading it. Scene queries and installed extension calls by known ID retain their usual scope and validation. With no other behaviors, the engine skips the excluded actor snapshots entirely.
 
+Add `"joints":false` when the script never reads `f.joints`. The engine then neither measures the named joints for it nor hands them over. `f.joints` is empty and `f.joint(id)` returns null. Every ragdoll in a scene has 15 of them, awake or not, so this adds up in a battle with many soldiers. Behaviors still get theirs.
+
 A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
 
 Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity`, `materials`, `sectionMask` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
@@ -65,7 +67,7 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 
 ### Without the SDK
 
-A game without `game.play.sdk` sets the same view as `game.play.actorView`. The values, the names of the fields and `ids` are the ones above. `components` must stay empty, because these actors have none, and a project cannot set both places.
+A game without `game.play.sdk` sets the same view as `game.play.actorView`. The values, the names of the fields, `ids` and `joints` are the ones above. `components` must stay empty, because these actors have none, and a project cannot set both places.
 
 ```json
 {"play": {"actorView": {"fields": ["translation"]}}}

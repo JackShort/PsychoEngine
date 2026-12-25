@@ -202,9 +202,15 @@ pub struct QueryIndex<'a> {
 }
 impl Physics {
     pub fn query_index(&self) -> QueryIndex<'_> {
+        self.query_index_with(|_, _, _| true)
+    }
+    /// Every fixed body, and of the others what `include` picks. The tree over the fixed ones is
+    /// kept from tick to tick, so this costs far less in a town than `query_index_where`. The
+    /// filter of a query still leaves out sensors and other layers.
+    pub fn query_index_with(&self, include: impl Fn(&str, &Body, &Pose) -> bool) -> QueryIndex<'_> {
         QueryIndex {
             fixed: Some(self.0.fixed.get(self)),
-            ..self.query_index_where(|_, body, _| body.kind != BodyKind::Static)
+            ..self.query_index_where(|id, body, pose| body.kind != BodyKind::Static && include(id, body, pose))
         }
     }
     /// Build a narrow immutable query set, e.g. just the mobile blockers

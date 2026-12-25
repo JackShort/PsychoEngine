@@ -599,13 +599,15 @@ impl Agents {
             return Ok(());
         }
         let mut moved = Vec::<Moved<'_>>::new();
+        let mut bodies = physics.bodies().peekable();
         for (id, baked) in base.fixed.iter() {
+            while bodies.next_if(|(key, ..)| *key < id.as_str()).is_some() {}
             let applied = self.patch.fixed.get(id).copied().unwrap_or(Some(*baked));
             let applied_ver = self.patch.shape_versions.get(id).copied().unwrap_or(0);
-            let now = physics
-                .pose(id)
-                .filter(|p| p.enabled)
-                .map(|p| (p.translation, p.rotation));
+            let now = bodies
+                .next_if(|(key, ..)| *key == id.as_str())
+                .filter(|(_, _, p)| p.enabled)
+                .map(|(_, _, p)| (p.translation, p.rotation));
             let now_ver = physics.shape_version(id);
             if now != applied || now_ver != applied_ver {
                 // A wall that lost a stone in its place changed only there.
