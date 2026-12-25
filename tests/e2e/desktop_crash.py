@@ -56,7 +56,8 @@ def check(text, kind, name, build):
     calls = re.findall(r"^ +\d+  (\S+)\+0x[0-9a-f]+", text, re.M)
     assert len(calls) > 3 and PROGRAM in calls, text
     named = crash_symbols.explain(text, SYMBOLS)
-    assert "crash::Trial::run" in named, named
+    # The calls end at a hundred, which an overflow has filled with one function.
+    assert ("deeper" if kind == "overflow" else "crash::Trial::run") in named, named
     return named
 
 
@@ -115,7 +116,7 @@ def window(exe, folder, name, build, backend, kind):
         return dict(box=shown, text=check(text, "fault", name, build))
     if kind == "abort":
         # The second process wrote this after the end, and has gone.
-        what = "the program or a library gave up at once, or the system had no more memory for it (code 0xc0000409)"
+        what = "the game stopped itself at once, because it found its memory damaged, got no more of it, or a library gave up (code 0xc0000409)"
         assert [said["code"]] == [0xC0000409] and "The game stopped because of an error: "+what in shown and f"What happened: {what}\n" in text, (said, text)
         assert "--crash-test: Abort" in text and "Stack: none." in text and len(reports(data)) == 1, text
         assert not said["left"], "the second process stayed"
