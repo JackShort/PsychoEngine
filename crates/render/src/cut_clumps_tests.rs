@@ -146,6 +146,8 @@ impl Rig {
             let style = Style { master: 1, deferred: true, ..Default::default() };
             jobs.submit_cluster(k, k, *m, style, u32::from(skinned), false, false);
         }
+        // As the picture before this one.
+        self.cuts.by_clumps(true);
         self.cuts.prepare(&self.q, &jobs, -1., false, 1.);
         self.cuts.keep_first(&self.d, &self.q, true);
         let mut frame = crate::lighting::Frame {

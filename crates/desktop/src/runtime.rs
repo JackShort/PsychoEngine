@@ -3590,7 +3590,7 @@ impl Runtime {
                 }
             } else {
                 let key = &mut self.control_key;
-                passed = self.game.pass(elapsed, args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
+                passed = self.game.pass(elapsed, clamp(args.elapsed, 0., 0.24) * 1000., args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
                     let (true, Some(input)) = (self.scripted, &args.input) else { return Ok(()) };
                     if first && let Some(pulse) = &args.pulse {
                         return Self::apply_controls(game, key, input, Some(pulse));

@@ -191,6 +191,8 @@ impl Game{
         if ahead.is_none(){self.run.observe(None)}
         ahead
     }
+    /// When the parts of the last tick began, in milliseconds, and when it ended.
+    pub fn last_tick(&self)->[f64;7]{self.run.timing_boundaries()}
     /// Commit the next of them. False when none is left.
     pub fn take_ahead(&mut self,ahead:&mut world::Ahead)->JsResult<bool>{
         if !self.run.take_ahead(ahead).map_err(err)?{return Ok(false)}

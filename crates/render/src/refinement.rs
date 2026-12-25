@@ -741,7 +741,10 @@ impl Cuts{
     /// are drawn, first by `draw` and after the second run by `draw_late`.
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
     pub fn by_clumps(&self,on:bool){
-        if let Some(c)=&self.clumps{c.live.set(on&&c.room>0);}
+        if let Some(c)=&self.clumps{
+            c.live.set(on&&c.room>0);
+            c.habit.set(on);
+        }
     }
     /// The indices and draws that the last run wrote.
     pub fn latest(&self)->(&Buffer,&Buffer){
@@ -783,7 +786,8 @@ impl Cuts{
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
         self.upload.clear();
-        let clumps=self.clumps.as_ref().is_some_and(|c|c.room>0);
+        // A picture that draws whole levels needs them unpacked, so it has to say so.
+        let clumps=self.clumps.as_ref().is_some_and(|c|c.room>0&&c.habit.get());
         debug_assert_eq!(self.elements.len(),jobs.rows.len());
         for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
             entry.instance=job.instance;

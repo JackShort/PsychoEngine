@@ -1,6 +1,5 @@
 //! Whatever comes, goes or moves, the maps show what one drawn afresh would.
 use super::*;
-use art::*;
 use crate::gpu::{z_attach_shadow, z_load};
 use w::util::DeviceExt;
 

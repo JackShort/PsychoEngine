@@ -181,6 +181,8 @@ pub(super) struct Clumps {
     whole: bool,
     /// Whether the run being encoded takes part.
     pub live: std::cell::Cell<bool>,
+    /// Whether the last picture drew what is noted by clumps.
+    pub habit: std::cell::Cell<bool>,
 }
 impl Clumps {
     /// `heads` has the first level of each level's group, `pages` the entries
@@ -218,6 +220,7 @@ impl Clumps {
             share: Share::default(),
             whole: false,
             live: Default::default(),
+            habit: Default::default(),
         }
     }
     pub fn bytes(&self) -> usize {
