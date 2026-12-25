@@ -315,6 +315,7 @@ impl Cuts {
         }
         self.nodes_end = ledger.end();
         self.sizing = ledger.held();
+        self.limit(self.limited);
     }
     /// Copy a portion of the nodes to a larger table. True once all are there.
     fn copy_nodes(&self, d: &Device, q: &Queue, next: &NodeTables, done: &mut usize) -> bool {

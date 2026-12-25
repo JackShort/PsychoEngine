@@ -387,6 +387,39 @@ pub(crate) mod cooker{
  }
 
  #[test]
+ fn a_seam_holds_where_the_texture_is_laid_out_once_and_goes_where_it_repeats(){
+    // Rows of finely divided flat panels that meet, a chart each. They lie
+    // side by side in the texture or all on the same tile.
+    let wall=|tiled:bool|{
+        let mut mesh=Stream::default();
+        let (n,panels)=(8u32,16u32);
+        for j in 0..panels*panels{
+            let (x,y,first)=(j%panels,j/panels,mesh.vertices.len() as u32);
+            for k in 0..=n{
+                for i in 0..=n{
+                    let (u,v)=(i as f32/n as f32,k as f32/n as f32);
+                    let at=Vec2::new(u,v)*0.9+if tiled{Vec2::ZERO}else{Vec2::new(x as f32,y as f32)};
+                    mesh.vertices.push(ModelVertex::new(Vec3::new(x as f32+u,y as f32+v,0.),Vec3::Z,at));
+                }
+            }
+            for k in 0..n{
+                for i in 0..n{
+                    let a=first+k*(n+1)+i;
+                    mesh.indices.extend([a,a+1,a+n+2,a+n+2,a+n+1,a]);
+                }
+            }
+        }
+        let tree=builder::build(&mesh.vertices,&mesh.indices,64,Settings::default(),0,0).unwrap();
+        for ids in &tree.apex{assert_eq!(boundary(&mesh,&ids.0),boundary(&mesh,&mesh.indices),"the rim holds");}
+        tree.apex.last().unwrap().0.len()/3
+    };
+    let (once,tiled)=(wall(false),wall(true));
+    assert!(once>=2*16*16,"{once} triangles for 256 charts");
+    // The rim alone takes some 510.
+    assert!(tiled*5<once*3,"{tiled} triangles on a tile and {once} apart");
+ }
+
+ #[test]
  fn a_loose_piece_goes_once_its_size_is_within_the_error(){
     // Boxes from 2 cm to 1 m on a slab, and one far away on its own.
     let mut mesh=Stream::default();
@@ -702,7 +735,7 @@ pub(crate) mod cooker{
             assert!(kept[0].error<=size*0.01);
             assert!(kept.len()==1||kept[1].error>size*0.01||kept.iter().map(|a|a.count/3).sum::<u32>()<=pages::KEPT_TRIANGLES as u32);
         }
-        assert!(base.indices.len()*8<g.nodes[..g.roots as usize].iter().map(|n|n.geometry[2] as usize).sum::<usize>()*4,"{} stay",base.indices.len()/3);
+        assert!(base.indices.len()/3*16<192*192*2,"{} stay",base.indices.len()/3);
         // Every finer level has a page of its own.
         let alone=g.apex.iter().filter(|a|a.page!=0).collect::<Vec<_>>();
         assert!(!alone.is_empty());

@@ -95,7 +95,7 @@ impl Now<'_> {
         let (center, radius) = (b.center(), b.radius());
         let near = self.shadow
             && match env.lamps {
-                Some(lamps) => lamps.touching(center, radius).next().is_some(),
+                Some(lamps) => lamps.reaches(center, b.half()),
                 None => env.sight.distance(center) <= 140. + radius || env.pair > 0. && center.distance(env.focus) <= env.pair + radius,
             };
         let mut hits = [false; CASCADES];
@@ -622,7 +622,7 @@ impl Lists {
         let shadow = (env.sun.is_none() || self.keys.is_some())
             && part.casts
             && match env.lamps {
-                Some(lamps) => lamps.touching(center, r).next().is_some(),
+                Some(lamps) => lamps.reaches(center, bounds.half()),
                 None => env.sight.distance(center) <= 140. + r || env.pair > 0. && away <= env.pair + r,
             };
         if let Some(detail) = &model.detail {
@@ -875,6 +875,7 @@ impl Lists {
                     deferred: made.deferred && !lit,
                     custom_master: object.custom_mat[0],
                     reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
+                    half: Vec3::ZERO,
                     boxed: 0,
                 };
                 self.stats.families[made.family] += 1;
@@ -1005,7 +1006,7 @@ impl Lists {
                     let can = turns || who.driven;
                     let caster = crate::shadows::Caster {
                         center: reach.center(),
-                        radius,
+                        half: reach.half(),
                         stamp: still_stamp,
                         sway: if wind_moving { gust } else { 0 },
                         cut: lamp_cut,
@@ -1034,6 +1035,7 @@ impl Lists {
                         deferred: false,
                         custom_master: shadow_master,
                         reach: reach.center().extend(radius),
+                        half: reach.half(),
                         boxed: 0,
                     });
                 }
@@ -1148,6 +1150,7 @@ impl Lists {
                         deferred: false,
                         custom_master: shadow_master,
                         reach: Vec4::ZERO,
+                        half: Vec3::ZERO,
                         boxed: 0,
                     };
                     if piece_dynamic {
@@ -1224,6 +1227,7 @@ impl Lists {
                     masks: sun_masks,
                     lamps: lamp_cut,
                     reach: reach.center().extend(radius),
+                    half: reach.half(),
                 });
             }
     }
@@ -1496,8 +1500,8 @@ mod tests {
 
     /// Every list that a frame leaves behind.
     fn everything(plan: &Planner) -> Vec<String> {
-        let pending = |b: &[Batch]| b.iter().flat_map(|b| &b.pending).map(|p| (p.object, p.start, p.boxed, p.reach.to_array())).collect::<Vec<_>>();
-        let casters = plan.cut_casters.iter().map(|c| (c.job, c.object, c.masks, c.reach.to_array())).collect::<Vec<_>>();
+        let pending = |b: &[Batch]| b.iter().flat_map(|b| &b.pending).map(|p| (p.object, p.start, p.boxed, p.reach.to_array(), p.half.to_array())).collect::<Vec<_>>();
+        let casters = plan.cut_casters.iter().map(|c| (c.job, c.object, c.masks, c.reach.to_array(), c.half.to_array())).collect::<Vec<_>>();
         let jobs = plan.jobs.rows.iter().map(|j| (j.instance, j.style)).collect::<Vec<_>>();
         let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         vec![

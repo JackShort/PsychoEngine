@@ -10,13 +10,19 @@ use wgpu as w;
 pub(crate) struct Reel {
     #[cfg(not(target_arch = "wasm32"))]
     ended: Vec<world::parallel::Errand<w::CommandBuffer>>,
+    /// Where the list of `turn_ahead` goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    ahead: Option<usize>,
 }
 
 impl Reel {
     /// The first list of a picture. Whatever a picture that failed left is gone.
     pub fn begin(&mut self, d: &w::Device) -> w::CommandEncoder {
         #[cfg(not(target_arch = "wasm32"))]
-        self.ended.clear();
+        {
+            self.ended.clear();
+            self.ahead = None;
+        }
         d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("valley frame") })
     }
 
@@ -35,6 +41,25 @@ impl Reel {
             let next = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("picture, continued") });
             let full = std::mem::replace(e, next);
             self.ended.push(world::parallel::errand(move || full.finish()));
+        }
+    }
+
+    /// The same, and keep the place behind this list free for that of `turn_ahead`.
+    pub fn turn_and_wait(&mut self, d: &w::Device, e: &mut w::CommandEncoder) {
+        self.turn(d, e);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ahead = Some(self.ended.len());
+        }
+    }
+
+    /// End the list in `e` and hand it over in the place kept free, in front of
+    /// lists that were recorded before it. Nothing in those may touch what it does.
+    pub fn turn_ahead(&mut self, d: &w::Device, e: &mut w::CommandEncoder) {
+        self.turn(d, e);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(at) = self.ahead.take() {
+            self.ended[at..].rotate_right(1);
         }
     }
 

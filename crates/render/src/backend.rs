@@ -276,7 +276,13 @@ pub fn options() -> w::BackendOptions {
 pub fn flags(backends: Backends) -> w::InstanceFlags {
     let flags = w::InstanceFlags::from_env_or_default();
     let shared = cfg!(windows) && backends.contains(Backends::DX12) && Backends::from_env() != Some(Backends::DX12);
-    if shared && std::env::var_os("WGPU_VALIDATION").is_none() { flags - w::InstanceFlags::VALIDATION } else { flags }
+    let flags = if shared && std::env::var_os("WGPU_VALIDATION").is_none() { flags - w::InstanceFlags::VALIDATION } else { flags };
+    // wgpu can read the arguments of every indirect draw in a pass of its own before
+    // the draw, which keeps the card waiting between the passes of a frame. All of
+    // ours are written by the engine's own shaders, so a release only does this for
+    // Direct3D 12, where wgpu needs it to hand the first vertex and instance over.
+    let trusted = !cfg!(debug_assertions) && !(cfg!(windows) && backends.contains(Backends::DX12)) && std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none();
+    if trusted { flags - w::InstanceFlags::VALIDATION_INDIRECT_CALL } else { flags }
 }
 /// Why the game's shaders cannot be compiled for this backend, known without
 /// trying. FXC, which Windows has, refuses some and takes minutes on others.

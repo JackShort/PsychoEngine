@@ -916,12 +916,11 @@ fn spatial_rgb(uv:vec2f)->vec3f{
     return vec4f(select(wide,near,y<lo||y>hi),center.w);
 }
 const SHADE_TSR_RCAS:u32=33554432u;
-fn tsr_lanczos2(x:f32)->f32{
-    let ax=abs(x);
-    if ax<1e-4{return 1.;}
-    if ax>=2.{return 0.;}
-    let px=PI*ax;
-    return (sin(px)*sin(px*.5))/(px*px*.5);
+// A Lanczos lobe of two texels, as a polynomial that is off by less than .02.
+fn tsr_lanczos2(x:vec3f)->vec3f{
+    let q=min(x*x,vec3f(4.));
+    let a=.4*q-1.;let b=.25*q-1.;
+    return (1.5625*a*a-.5625)*b*b;
 }
 fn tsr_rcas_gain()->f32{
     let rcas_on=(f.shading.x&SHADE_TSR_RCAS)!=0u&&f.settings.z==0u&&f.display[0].w<.5&&f.lens.w>.01&&f.lens.w<.99;
@@ -975,13 +974,87 @@ fn marks(d:vec4f)->u32{
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
+// Whether `temporal` makes a finer picture or one as fine as its input, and whether
+// something is held before the eye. The programs have it as a constant, as each of
+// these jobs leaves out much that another one needs.
+override upscaling:bool=true;
+override holding:bool=true;
+// Where the block of texels around a pixel lies, and what each one weighs in it.
+struct Block{
+    uv:vec2f,px:vec2f,middle:vec2i,last:vec2i,
+    held:bool,         // the texel in the middle shows what is held
+    c_y:vec3f,         // its colour, tone-mapped YCoCg
+    bx:hp3,by:hp3,     // Blackman-Harris along each axis
+    lx:hp3,ly:hp3,     // Lanczos-2
+}
+// What is found there. Colours are tone-mapped and as a rule taken off that of the
+// middle, so that half precision holds small differences between bright ones.
+struct Around{
+    m1:hp3,m2:hp3,lo:hp3,hi:hp3,
+    hit_lo:hp3,hit_hi:hp3,
+    bh:hp4,l2:hp4,tm_min:hp3,tm_max:hp3,
+    cross_x:vec3f,cross_y:vec3f,cross_lo:vec3f,cross_hi:vec3f,
+    min_d:f32,max_d:f32,best_uv:vec2f,far_uv:vec2f,
+    west:f32,east:f32,north:f32,south:f32,
+    luma:f32,count:f32,
+    // Of the layer that the middle shows, and of what is held.
+    has_held:bool,both:bool,near_d:f32,far_d:f32,near_uv:vec2f,held_d:f32,held_uv:vec2f,
+}
+fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
+    let texel=clamp(b.middle+vec2i(ox,oy),vec2i(0),b.last);
+    let there=textureLoad(image,texel,0);
+    let rgb=max(vec3f(0.),there.rgb);
+    let held=holding&&there.w<0.;
+    let same=held==b.held;
+    let middle_uv=(vec2f(texel)+.5)*b.px;
+    let tap_uv=clamp(b.uv+vec2f(f32(ox),f32(oy))*b.px,b.px*.5,vec2f(1.)-b.px*.5);
+    let from_uv=select(tap_uv,middle_uv,upscaling);
+    if holding{
+        (*a).has_held|=held;
+        (*a).both|=!same;
+        if held&&-there.w<(*a).held_d{(*a).held_d=-there.w;(*a).held_uv=middle_uv;}
+    }
+    let shown=hp3(taa_tonemap(rgb));
+    if same{
+        let d=abs(there.w);
+        if holding{
+            if d<(*a).near_d{(*a).near_d=d;(*a).near_uv=from_uv;}
+            (*a).far_d=max((*a).far_d,d);
+        }
+        if ox==1&&oy==0{(*a).east=d;}
+        else if ox==-1&&oy==0{(*a).west=d;}
+        else if ox==0&&oy==1{(*a).south=d;}
+        else if ox==0&&oy==-1{(*a).north=d;}
+        if upscaling{
+            let y=luma(rgb);
+            (*a).luma+=y;(*a).count+=1.;
+            (*a).tm_min=min((*a).tm_min,shown);(*a).tm_max=max((*a).tm_max,shown);
+            (*a).bh+=hp4(shown,1.)*(b.bx[ox+1]*b.by[oy+1]*hp(1./(1.+y)));
+            (*a).l2+=hp4(shown,1.)*(b.lx[ox+1]*b.ly[oy+1]);
+        }
+    }
+    var y=hp3(rgb_to_ycocg(vec3f(shown))-b.c_y);
+    var d=there.w;
+    if !upscaling{
+        (*a).hit_lo=min((*a).hit_lo,y);(*a).hit_hi=max((*a).hit_hi,y);
+        let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+        if oy==0{(*a).cross_x+=s.rgb;}
+        if ox==0{(*a).cross_y+=s.rgb;}
+        if oy==0||ox==0{(*a).cross_lo=min((*a).cross_lo,s.rgb);(*a).cross_hi=max((*a).cross_hi,s.rgb);}
+        y=hp3(rgb_to_ycocg(taa_tonemap(s.rgb))-b.c_y);
+        d=s.w;
+    }
+    (*a).m1+=y;(*a).m2+=y*y;
+    (*a).lo=min((*a).lo,y);(*a).hi=max((*a).hi,y);
+    if d<(*a).min_d{(*a).min_d=d;(*a).best_uv=from_uv;}
+    if d>(*a).max_d{(*a).max_d=d;(*a).far_uv=from_uv;}
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     taa_gain=shown_gain();
     let px=1./f.screen.xy;
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
     let scale=clamp(select(f.screen.x/max(1.,f.screen.z),f.lens.w,f.lens.w>.01),.25,1.);
-    let upscaling=scale<.99;
     let upscale_t=sat((1.-scale)*2.);
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
     // Exact texel depth avoids bilinear sign cancellation across viewmodel (w<0) / world (w>0) boundaries.
@@ -990,18 +1063,11 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let cur_px=clamp(vec2i(floor(in_pos)),vec2i(0),img_max);
     let exact_center=textureLoad(image,cur_px,0);
     let exact_w=exact_center.w;
-    let cur_vm=exact_w<0.;
-    var has_vm=cur_vm;
-    var vm_has_both=false;
-    var vm_min_d=abs(exact_w);
-    var vm_max_d=abs(exact_w);
+    let exact_rgb=max(vec3f(0.),exact_center.rgb);
+    let cur_vm=holding&&exact_w<0.;
     // While upscaling, motion is read at whole texels. Between them it would mix
     // two surfaces, and one would carry copies of the other along.
     let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
-    var vm_best_uv=center_uv;
-    // The nearest texel of a viewmodel, whichever layer the centre shows.
-    var held_d=select(1e9,abs(exact_w),cur_vm);
-    var held_uv=(vec2f(cur_px)+.5)*px;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
     // At native scale the stats are filtered around the output pixel. Whole texels
@@ -1009,94 +1075,42 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     // flicker wherever a thin detail enters or leaves the block. While upscaling,
     // filtering would narrow the clamp until it cuts into swaying grass, which
     // flickers more than those steps do.
-    let exact_rgb=max(vec3f(0.),exact_center.rgb);
-    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),select(current.rgb,exact_rgb,upscaling))));
-    var m1=c_y;var m2=c_y*c_y;
-    var lo_y=c_y;var hi_y=c_y;
-    // The same range without filtering: what the samples of this frame really hit.
-    var hit_lo=rgb_to_ycocg(taa_tonemap(exact_rgb));var hit_hi=hit_lo;
+    let c_tm=hp3(taa_tonemap(exact_rgb));
+    let c_y=rgb_to_ycocg(select(taa_tonemap(max(vec3f(0.),current.rgb)),vec3f(c_tm),upscaling));
     let center_d=select(current.w,exact_w,upscaling);
-    var min_d=center_d;var max_d=center_d;
-    var best_uv=center_uv;var far_uv=center_uv;
-    var cross_x=vec3f(0.);var cross_y=vec3f(0.);
-    var cross_lo=current.rgb;var cross_hi=current.rgb;
     let bh_sigma=mix(.85,.62,upscale_t);
-    let inv_bh_sig2=1./(bh_sigma*bh_sigma);
     let l2_tight=mix(1.,1.35,upscale_t);
-    let c_tm=taa_tonemap(exact_rgb);
+    // Beside the border of the picture, the last texel stands for those beyond.
     let c_din=(vec2f(cur_px)+.5)-in_pos;
-    let c_wbh=exp(-2.29*dot(c_din,c_din)*inv_bh_sig2);
-    let c_kw=1./(1.+luma(exact_rgb));
-    var bh_sum=c_tm*(c_wbh*c_kw);
-    var bh_w=c_wbh*c_kw;
-    let c_wl2=tsr_lanczos2(c_din.x*l2_tight)*tsr_lanczos2(c_din.y*l2_tight);
-    var l2_sum=c_tm*c_wl2;
-    var l2_w=c_wl2;
-    var tm_min=c_tm;
-    var tm_max=c_tm;
-    var d_east=abs(exact_w);var d_west=abs(exact_w);
-    var d_south=abs(exact_w);var d_north=abs(exact_w);
-    var nb_luma_sum=0.;var nb_luma_cnt=0.;
-    for(var oy=-1;oy<=1;oy++){
-        for(var ox=-1;ox<=1;ox++){
-            if ox==0&&oy==0{continue;}
-            let tap_px=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
-            let exact_tap=textureLoad(image,tap_px,0);
-            let sw=exact_tap.w;
-            let s_vm=sw<0.;
-            let same_layer=s_vm==cur_vm;
-            if s_vm{has_vm=true;}
-            if !same_layer{vm_has_both=true;}
-            if s_vm&&-sw<held_d{held_d=-sw;held_uv=(vec2f(tap_px)+.5)*px;}
-            let tap_uv=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
-            let tap_mv=select(tap_uv,(vec2f(tap_px)+.5)*px,upscaling);
-            if same_layer{
-                let ad=abs(sw);
-                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_mv;}
-                vm_max_d=max(vm_max_d,ad);
-                if ox==1&&oy==0{d_east=ad;}
-                else if ox==-1&&oy==0{d_west=ad;}
-                else if ox==0&&oy==1{d_south=ad;}
-                else if ox==0&&oy==-1{d_north=ad;}
-                let tap_rgb=max(vec3f(0.),exact_tap.rgb);
-                let tap_luma=luma(tap_rgb);
-                nb_luma_sum+=tap_luma;
-                nb_luma_cnt+=1.;
-                if upscaling{
-                    let tap_tm=taa_tonemap(tap_rgb);
-                    tm_min=min(tm_min,tap_tm);
-                    tm_max=max(tm_max,tap_tm);
-                    let d_in=(vec2f(tap_px)+.5)-in_pos;
-                    let w_bh=exp(-2.29*dot(d_in,d_in)*inv_bh_sig2);
-                    let kw=1./(1.+tap_luma);
-                    bh_sum+=tap_tm*(w_bh*kw);
-                    bh_w+=w_bh*kw;
-                    let w_l2=tsr_lanczos2(d_in.x*l2_tight)*tsr_lanczos2(d_in.y*l2_tight);
-                    l2_sum+=tap_tm*w_l2;
-                    l2_w+=w_l2;
-                }
-            }
-            var s=vec4f(max(vec3f(0.),exact_tap.rgb),sw);
-            if !upscaling{
-                let hit=rgb_to_ycocg(taa_tonemap(s.rgb));
-                hit_lo=min(hit_lo,hit);hit_hi=max(hit_hi,hit);
-                s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
-                if oy==0||ox==0{
-                    if oy==0{cross_x+=s.rgb;}
-                    if ox==0{cross_y+=s.rgb;}
-                    cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
-                }
-            }
-            let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
-            m1+=sy;m2+=sy*sy;
-            lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-            if s.w<min_d{min_d=s.w;best_uv=tap_mv;}
-            if s.w>max_d{max_d=s.w;far_uv=tap_mv;}
-        }
-    }
-    if upscaling{hit_lo=lo_y;hit_hi=hi_y;}
+    let low_in=max(c_din-1.,.5-in_pos);
+    let high_in=min(c_din+1.,vec2f(img_max)+.5-in_pos);
+    let along_x=vec3f(low_in.x,c_din.x,high_in.x);let along_y=vec3f(low_in.y,c_din.y,high_in.y);
+    let block=Block(uv,px,cur_px,img_max,cur_vm,c_y,
+        hp3(exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)))),hp3(exp(along_y*along_y*(-2.29/(bh_sigma*bh_sigma)))),
+        hp3(tsr_lanczos2(along_x*l2_tight)),hp3(tsr_lanczos2(along_y*l2_tight)));
+    let exact_y=hp3(rgb_to_ycocg(vec3f(c_tm))-c_y);
+    let exact_d=abs(exact_w);
+    var around=Around(hp3(),hp3(),hp3(),hp3(),exact_y,exact_y,
+        hp4(c_tm,1.)*(block.bx.y*block.by.y*hp(1./(1.+luma(exact_rgb)))),hp4(c_tm,1.)*(block.lx.y*block.ly.y),c_tm,c_tm,
+        vec3f(0.),vec3f(0.),current.rgb,current.rgb,
+        center_d,center_d,center_uv,center_uv,exact_d,exact_d,exact_d,exact_d,0.,0.,
+        cur_vm,false,exact_d,exact_d,center_uv,select(1e9,exact_d,cur_vm),(vec2f(cur_px)+.5)*px);
+    look(&around,block,-1,-1);look(&around,block,0,-1);look(&around,block,1,-1);
+    look(&around,block,-1,0);look(&around,block,1,0);
+    look(&around,block,-1,1);look(&around,block,0,1);look(&around,block,1,1);
+    let min_d=around.min_d;let max_d=around.max_d;
+    let lo_y=c_y+vec3f(around.lo);let hi_y=c_y+vec3f(around.hi);
+    // The same range without filtering: what the samples of this frame really hit.
+    let hit_lo=select(c_y+vec3f(around.hit_lo),lo_y,upscaling);
+    let hit_hi=select(c_y+vec3f(around.hit_hi),hi_y,upscaling);
+    let has_vm=holding&&around.has_held;
+    let vm_has_both=holding&&around.both;
+    let vm_min_d=around.near_d;let vm_max_d=around.far_d;
+    let far_uv=around.far_uv;
+    var best_uv=around.best_uv;
     let out_w=select(center_d,exact_w,has_vm);
-    if has_vm{best_uv=select(vm_best_uv,held_uv,vm_has_both);}
+    // The nearest texel of a viewmodel, whichever layer the centre shows.
+    if has_vm{best_uv=select(around.near_uv,around.held_uv,vm_has_both);}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
     if any(best_uv!=uv){
@@ -1107,9 +1121,10 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let own=own_motion(best_uv);
     let moves=own>.05;
     var cur_rgb=max(vec3f(0.),current.rgb);
+    let tm_min=vec3f(around.tm_min);let tm_max=vec3f(around.tm_max);
     if upscaling{
-        let bh_tm=select(c_tm,bh_sum/max(1e-4,bh_w),bh_w>1e-4);
-        let l2_tm=select(bh_tm,clamp(l2_sum/max(1e-4,l2_w),tm_min,tm_max),l2_w>1e-4);
+        let bh_tm=select(vec3f(c_tm),vec3f(around.bh.rgb)/max(1e-4,f32(around.bh.w)),f32(around.bh.w)>1e-4);
+        let l2_tm=select(bh_tm,clamp(vec3f(around.l2.rgb)/max(1e-4,f32(around.l2.w)),tm_min,tm_max),f32(around.l2.w)>1e-4);
         let rec_tm=mix(bh_tm,l2_tm,mix(.88,.40,reactive));
         cur_rgb=clamp(taa_untonemap(clamp(rec_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
     }
@@ -1143,7 +1158,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let screen_motion=length((old-v.uv)*f.screen.xy);
     let hist_px=clamp(vec2i(old*dim),vec2i(0),vec2i(dim)-vec2i(1));
     let exact_hw=textureLoad(history,hist_px,0).w;
-    let hist_vm=exact_hw<0.;
+    let hist_vm=holding&&exact_hw<0.;
     let state=state_of(exact_hw);
     let lasting=state==LASTING;
     let learnt=state==LEARNING||lasting;
@@ -1154,8 +1169,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let cur_d_abs=abs(out_w);
     // One-sided depth-plane slope prevents false disocclusion on oblique planes
     // while immediately flagging hard foreground-to-background reveals.
-    let s_ex=d_east-cur_d_abs;let s_wx=cur_d_abs-d_west;
-    let s_sy=d_south-cur_d_abs;let s_ny=cur_d_abs-d_north;
+    let s_ex=around.east-cur_d_abs;let s_wx=cur_d_abs-around.west;
+    let s_sy=around.south-cur_d_abs;let s_ny=cur_d_abs-around.north;
     let d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
     let sub_off_in=in_pos-(vec2f(cur_px)+.5);
     let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
@@ -1246,8 +1261,9 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
 
     // Variance clipping in tone-mapped YCoCg space (Karis-weighted).
-    let mean=m1*(1./9.);
-    let sigma=sqrt(max(vec3f(0.),m2*(1./9.)-mean*mean));
+    let shift=vec3f(around.m1)*(1./9.);
+    let mean=c_y+shift;
+    let sigma=sqrt(max(vec3f(0.),vec3f(around.m2)*(1./9.)-shift*shift));
     let moving=smoothstep(.05,1.7,screen_motion);
     let confidence=max(still,pan);
     let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
@@ -1393,7 +1409,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         // High-frequency specular firefly damping without clipping reactive effects.
         if reactive<.5{
             let cur_luma=luma(fresh);
-            let nb_luma=nb_luma_sum/max(1.,nb_luma_cnt);
+            let nb_luma=around.luma/max(1.,around.count);
             let spike=smoothstep(3.,9.,cur_luma/max(nb_luma,.2))*smoothstep(2.,6.,cur_luma);
             if spike>1e-3{
                 let cap_luma=mix(cur_luma,max(nb_luma*3.,2.),spike*.55*(1.-reactive*2.));
@@ -1404,8 +1420,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         // Fractional-phase compensation at native scale.
         let phase=fract(uv*f.screen.xy-.5);
         let gain=phase*(1.-phase);
-        let correction=(2.*current.rgb-cross_x)*gain.x+(2.*current.rgb-cross_y)*gain.y;
-        let reach=min(current.rgb*.24+vec3f(.002),(cross_hi-cross_lo)*.22);
+        let correction=(2.*current.rgb-around.cross_x)*gain.x+(2.*current.rgb-around.cross_y)*gain.y;
+        let reach=min(current.rgb*.24+vec3f(.002),(around.cross_hi-around.cross_lo)*.22);
         let delta=clamp(correction*mix(.42,.45,moving),-reach,reach);
         let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));

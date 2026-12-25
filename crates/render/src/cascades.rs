@@ -167,6 +167,8 @@ pub enum RefreshReason {
     BudgetMiss,
     BudgetEvicted,
     CadencePolicy,
+    /// The next wider cascade is already as fine as the picture: see `Eye`.
+    FinerThanPicture,
     Unknown,
 }
 impl RefreshReason {
@@ -188,6 +190,7 @@ impl RefreshReason {
             Self::BudgetMiss => "budgetMiss",
             Self::BudgetEvicted => "budgetEvicted",
             Self::CadencePolicy => "cadencePolicy",
+            Self::FinerThanPicture => "finerThanPicture",
             Self::Unknown => "unknown",
         }
     }
@@ -582,6 +585,39 @@ impl Plan {
         if self.distant == 0 { 74. } else { WIDTHS[self.distant - 1] * 0.5 }
     }
 }
+/// The one camera that looks at the shadows, which may see so much at once
+/// that the finer cascades show nothing the next wider one would not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Eye {
+    /// Distance to the centre of the cascades.
+    pub away: f32,
+    /// Metres across one pixel: up close, and more for each metre of distance.
+    pub pixel: [f32; 2],
+}
+impl Eye {
+    /// Texels per pixel from which on a finer cascade makes no difference, and
+    /// from which on it comes back. In between it stays as it was, so that a
+    /// camera at rest on the border does not switch.
+    const FINE: [f32; 2] = [0.7, 0.8];
+    pub fn new(proj: Mat4, height: f32, away: f32) -> Self {
+        let pixel = 2. / (proj.y_axis.y.abs() * height);
+        Self { away, pixel: if proj.w_axis.w == 0. { [0., pixel] } else { [pixel, 0.] } }
+    }
+    /// Which cascades to leave out, given the texels of all in metres, with 0
+    /// for those that aren't drawn, their widths, and which are left out now.
+    pub fn leaves_out(&self, texels: [f32; 4], widths: [f32; 4], now: [bool; CASCADES]) -> [bool; CASCADES] {
+        std::array::from_fn(|k| {
+            let Some(&next) = texels.get(k + 1).filter(|&&t| t > 0.) else { return false };
+            // The finer cascade has the most to show at its nearest place.
+            let nearest = (self.away - 0.5 * widths[k]).max(0.);
+            next <= Self::FINE[usize::from(now[k])] * (self.pixel[0] + self.pixel[1] * nearest)
+        })
+    }
+}
+/// The light view of a cascade that is left out. Every place lies outside, so
+/// whoever looks for a shadow goes on to the next one.
+pub const NOWHERE: Mat4 = Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::new(8., 8., 8., 1.));
+
 /// Centre of the detail cascade: half its width along the view, or the
 /// focus when that is nearer, so a camera close over the ground keeps the
 /// ground it looks at inside the square.
@@ -648,6 +684,31 @@ mod tests {
         assert!(standard.casters(1) > 512. * 1.41 && compact.casters(0) > 192. * 1.41);
         assert_eq!(report(&standard, 30., 2048, 2048)["widthsM"], json!([30., 148., 384., 1024.]));
         assert_eq!(report(&compact, 30., 1024, 1024)["refreshFrames"], json!([1, 1, 3]));
+    }
+    #[test]
+    fn a_far_eye_leaves_out_what_the_next_cascade_shows_as_well() {
+        let widths = [56., 148., 384., 1024.];
+        let texels = widths.map(|w| w / 4096.);
+        let proj = Mat4::perspective_rh(0.7, 16. / 9., 0.1, 4000.);
+        let out = |away, height, now| Eye::new(proj, height, away).leaves_out(texels, widths, now);
+        let count = |on: [bool; CASCADES]| on.iter().filter(|&&on| on).count();
+        assert_eq!(count(out(60., 1440., [false; CASCADES])), 0);
+        let far = out(1200., 1440., [false; CASCADES]);
+        assert_eq!(far, [true, true, true, false, false]);
+        // More pixels show more, and the widest one always stays.
+        assert_eq!(out(1200., 2600., [false; CASCADES]), [true, true, false, false, false]);
+        assert_eq!(out(1e6, 100., [false; CASCADES]), [true, true, true, false, false]);
+        // On the way in and out it switches once, not back and forth.
+        let border = (0..2000).map(|i| 200. + i as f32).find(|&d| out(d, 1440., [false; CASCADES])[2]).unwrap();
+        assert!(out(border * 0.95, 1440., far)[2] && !out(border * 0.95, 1440., [false; CASCADES])[2]);
+        assert!(!out(border * 0.8, 1440., far)[2]);
+        // The pair alone, and a parallel view, whose pixels do not grow.
+        let pair = Eye::new(proj, 1440., 1200.).leaves_out([texels[0], texels[1], 0., 0.], widths, [false; CASCADES]);
+        assert_eq!(pair, [true, false, false, false, false]);
+        let flat = Mat4::orthographic_rh(-500., 500., -300., 300., 0.1, 4000.);
+        assert_eq!(count(Eye::new(flat, 1440., 0.).leaves_out(texels, widths, [false; CASCADES])), 3);
+        let c = NOWHERE * vec4(3., -70., 900., 1.);
+        assert!(c.w == 1. && c.x > 1. && c.y > 1. && c.z > 1.);
     }
     #[test]
     fn distant_layers_take_turns_and_film_refreshes_every_frame() {

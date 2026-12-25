@@ -112,7 +112,7 @@ pub(crate) struct Ledger {
 
 /// Room for `need` with a quarter on top, in steps of a quarter of a power of
 /// two.
-fn roomy(need: usize, least: usize, most: usize) -> usize {
+pub(super) fn roomy(need: usize, least: usize, most: usize) -> usize {
     let n = (need + need / 4).max(least).max(4);
     let step = 1usize << (n.ilog2() - 2);
     n.next_multiple_of(step).min(most)
@@ -315,7 +315,9 @@ impl Ledger {
             ..self.wanted
         };
         let sizing = self.sizing(need);
-        let ceiling = self.budget.max(sizing.floors + sizing.largest).min(self.most.output);
+        // Where the floors want more than the budget, the output grows ahead of them. While a city
+        // breaks to pieces they rise in every frame, and to replace it takes the card a while.
+        let ceiling = if sizing.floors + sizing.largest > self.budget { self.most.output } else { self.budget };
         let output = sizing.output(self.budget).min(ceiling);
         self.peak = [self.peak[0].max(need.nodes), self.peak[1].max(output)];
         self.calm += 1;

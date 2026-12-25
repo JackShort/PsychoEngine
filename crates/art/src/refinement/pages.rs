@@ -11,6 +11,8 @@ use world::{Project, Visual};
 /// Triangles that a clustered piece may keep in memory for good, whatever it
 /// looks like: some 64 KiB.
 pub(super) const KEPT_TRIANGLES: usize = 4096;
+/// The coarse target of a piece without a coarse version of its own.
+const COARSE_TRIANGLES: usize = 2400;
 
 struct Packed<V> {
     map: Places,
@@ -266,7 +268,9 @@ impl Models {
     fn piece_recipe(data: &Imported, i: usize, settings: Settings) -> (usize, [u32; 2], Settings) {
         let (piece, detail) = (&data.model.pieces[i], &data.model.detail);
         let range = detail.as_ref().map_or([piece.first, piece.count], |d| d.ranges[i]);
-        let coarse = if detail.is_some() { piece.count / 3 } else { range[1] / 30 };
+        // Without a coarse version of its own a model gets as much as an import
+        // gives by default, however many triangles it has.
+        let coarse = if detail.is_some() { piece.count / 3 } else { (range[1] / 30).min(COARSE_TRIANGLES as u32) };
         (coarse as usize, range, Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings })
     }
     /// The triangles that one piece's forest starts from.

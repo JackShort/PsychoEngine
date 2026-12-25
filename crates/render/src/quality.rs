@@ -707,7 +707,7 @@ mod tests {
         let Some((d, q)) = crate::test_card::open(|a| a.limits()) else { return };
 
         let module = gpu::shader_f16(&d, "tsr test image formation", &gpu::shader_source::image_formation(), false);
-        let temporal_pipe = gpu::screen(&d, &module, "temporal", HDR);
+        let temporal = crate::temporal::Temporal::new(&d, &module);
         let present_pipe = gpu::screen(&d, &module, "present", HDR);
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             label: Some("tsr linear"),
@@ -772,7 +772,7 @@ mod tests {
                 Image::new(&d, "tsr h1", out_w, out_h, HDR),
             ];
             let bg = std::array::from_fn::<_, 2, _>(|i| {
-                gpu::group(&d, &temporal_pipe, &[
+                gpu::group(&d, &temporal, &[
                     gpu::buf(0, &uniform),
                     gpu::tex(1, &color.view),
                     gpu::tex(2, &motion.view),
@@ -790,7 +790,7 @@ mod tests {
                 write_hdr(&q, &color, img_px);
                 write_hdr(&q, &motion, mv_px);
                 let mut enc = d.create_command_encoder(&Default::default());
-                gpu::quad(&mut enc, "tsr step", &temporal_pipe, &bg[idx], &hist[idx].view, None);
+                gpu::quad(&mut enc, "tsr step", temporal.of(frame.lens.w, true), &bg[idx], &hist[idx].view, None);
                 q.submit([enc.finish()]);
             }
             read_hdr(&d, &q, &hist[last_idx])

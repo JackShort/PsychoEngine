@@ -243,6 +243,10 @@ impl Bounds {
     fn center(self) -> Vec3 {
         (self.lo + self.hi) * 0.5
     }
+    /// Half its size.
+    fn half(self) -> Vec3 {
+        (self.hi - self.lo) * 0.5
+    }
     fn radius(self) -> f32 {
         // The root of `f32` is one instruction also in WebAssembly, and that of `length` is not.
         (self.hi - self.lo).length_squared().sqrt() * 0.5
@@ -1127,8 +1131,9 @@ pub(crate) struct CutDraw {
     pub masked: bool,
     job: usize,
     instance: u32,
-    /// Centre and radius, as in `Pending`.
+    /// Both as in `Pending`.
     reach: Vec4,
+    half: Vec3,
 }
 /// Runs of draws that one pipeline takes.
 fn cut_runs(draws: &[CutDraw]) -> impl Iterator<Item = &[CutDraw]> {
@@ -1151,6 +1156,7 @@ struct CutCaster {
     /// Whether lamps in reach draw it.
     lamps: bool,
     reach: Vec4,
+    half: Vec3,
 }
 impl CustomRange {
     fn style(&self) -> crate::refinement::Style {
@@ -1235,6 +1241,8 @@ struct Pending {
     /// Centre and radius of what it can cover. The radius is negative for a
     /// piece that lamps draw over their kept depth because it moves.
     reach: Vec4,
+    /// Half the size of the box around that centre, of a piece that casts.
+    half: Vec3,
     /// Of an opaque piece in view, its place in the planner's `boxes`.
     boxed: u32,
 }
@@ -1255,6 +1263,8 @@ struct Batch {
     /// instance, beginning with the one `reach_start` names.
     reach: Option<Vec<Vec4>>,
     reach_start: usize,
+    /// The box of each of them, unless they are transparent.
+    halves: Vec<Vec3>,
     /// Of the pieces in view, `Pending::boxed` of each instance.
     boxed: Option<Vec<u32>>,
 }
@@ -1313,6 +1323,7 @@ impl Batch {
         self.reach_start = instances.len();
         if let Some(reach) = &mut self.reach {
             reach.clear();
+            self.halves.clear();
         }
         if let Some(boxed) = &mut self.boxed {
             boxed.clear();
@@ -1367,6 +1378,7 @@ impl Batch {
             instances.extend(self.pending[begin..end].iter().map(|item| objects[item.object as usize]));
             if let Some(reach) = &mut self.reach {
                 reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
+                self.halves.extend(self.pending[begin..end].iter().map(|item| item.half));
             }
             if let Some(boxed) = &mut self.boxed {
                 boxed.extend(self.pending[begin..end].iter().map(|item| item.boxed));
@@ -1427,8 +1439,9 @@ impl Batch {
     fn near<'a>(&'a self, draw: &Draw, volume: &'a crate::shadows::Volume, moving: bool) -> impl Iterator<Item = Range<u32>> + 'a {
         let reach = self.reach.as_deref().unwrap_or_default();
         let touches = move |i: &u32| {
-            let Some(r) = reach.get(*i as usize - self.reach_start) else { return !moving };
-            r.w.is_sign_negative() == moving && volume.touches(r.truncate(), r.w.abs() + 0.01)
+            let i = *i as usize - self.reach_start;
+            let Some((r, half)) = reach.get(i).zip(self.halves.get(i)) else { return !moving };
+            r.w.is_sign_negative() == moving && volume.touches(r.truncate(), *half + 0.01)
         };
         let Range { start: mut at, end } = draw.instances;
         std::iter::from_fn(move || {
@@ -3369,7 +3382,7 @@ impl Planner {
     fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) {
         // `lamps` are the faces that draw what holds still, and those that
         // draw what moves over it.
-        let wanted = |reach: Vec4| lamps[usize::from(reach.w.is_sign_negative())].iter().any(|l| l.volume.touches(reach.truncate(), reach.w.abs() + 0.01));
+        let wanted = |reach: Vec4, half: Vec3| lamps[usize::from(reach.w.is_sign_negative())].iter().any(|l| l.volume.touches(reach.truncate(), half + 0.01));
         self.sun_actions = actions;
         self.sun_drawn_parts = [0; crate::cascades::CASCADES];
         self.sun_drawn_draws = [0; crate::cascades::CASCADES];
@@ -3420,7 +3433,7 @@ impl Planner {
             }
         }
         if self.sun_frustums.is_some() {
-            self.shadow.pending.retain(|p| wanted(p.reach));
+            self.shadow.pending.retain(|p| wanted(p.reach, p.half));
             self.shadow.compile(&self.objects, &mut self.instances, false);
         }
         // One row and one cut serve every shadow map that a caster is in.
@@ -3430,7 +3443,7 @@ impl Planner {
         self.cut_casters.sort_by_key(|c| (c.master, c.masked));
         for c in &self.cut_casters {
             let drawn = [c.masks[0] & static_drawn_mask, c.masks[1] & dynamic_drawn_mask];
-            let near = c.lamps && wanted(c.reach);
+            let near = c.lamps && wanted(c.reach, c.half);
             let due = near || drawn != [0; 2];
             self.casts.push(crate::refinement::Cast { job: c.job, drawn: due, matrix: c.matrix, wind: c.wind });
             if !due {
@@ -3438,7 +3451,7 @@ impl Planner {
             }
             let instance = self.instances.len() as u32;
             self.instances.push(self.objects[c.object as usize]);
-            let draw = CutDraw { master: c.master, masked: c.masked, job: c.job, instance, reach: c.reach };
+            let draw = CutDraw { master: c.master, masked: c.masked, job: c.job, instance, reach: c.reach, half: c.half };
             if near {
                 self.lamp_cuts.push(draw);
             }
@@ -4349,7 +4362,7 @@ impl Visuals {
     /// The caller has set the pipeline.
     pub(crate) fn draw_shadow_cuts(&self, p: &mut wgpu::RenderPass<'_>, run: &[CutDraw], near: Option<(&crate::shadows::Volume, bool)>) {
         if let Some(c) = &self.cuts {
-            let drawn = |d: &&CutDraw| near.is_none_or(|(v, moving)| d.reach.w.is_sign_negative() == moving && v.touches(d.reach.truncate(), d.reach.w.abs()));
+            let drawn = |d: &&CutDraw| near.is_none_or(|(v, moving)| d.reach.w.is_sign_negative() == moving && v.touches(d.reach.truncate(), d.half + 0.01));
             c.draw_casters(p, &self.instance_ids, run.iter().filter(drawn).map(|d| (d.job, d.instance)));
         }
     }
@@ -5014,6 +5027,7 @@ mod strand_tests {
             deferred: false,
             custom_master: 0,
             reach: Vec4::ZERO,
+            half: Vec3::ZERO,
             boxed: 0,
         };
         let mut batch = Batch::default();
@@ -5037,7 +5051,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0, frosted: false };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

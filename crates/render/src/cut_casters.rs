@@ -37,6 +37,8 @@ pub(super) struct Casters {
     /// Laid out as the camera's. It stays as the last cut left it, since the
     /// cascades drawn then are still in use.
     pub(super) feedback: Buffer,
+    /// Their own, so that the shadows can be drawn after the camera's cut.
+    commands: Buffer,
     /// The camera's output twice, for what it sees and for what only shadows
     /// show, and a floor for every placement beside it.
     pub(super) compacted: Buffer,
@@ -57,7 +59,11 @@ pub(super) struct Casters {
 impl Casters {
     /// Indices that the output should hold.
     fn wants(c: &Cuts) -> usize {
-        (2 * c.output + c.sizing.floors).min(c.sizing.whole).min(c.limits.1 as usize / 4 - c.kept.room).max(c.output)
+        (2 * c.cap + c.sizing.floors).min(c.sizing.whole).min(Self::most(c)).max(c.cap)
+    }
+    /// What fits into one binding.
+    fn most(c: &Cuts) -> usize {
+        c.limits.1 as usize / 4 - c.kept.room
     }
     fn new(d: &Device, c: &Cuts) -> Self {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
@@ -67,8 +73,9 @@ impl Casters {
             grants: like("caster output grants", &c.grants, kept),
             placements: like("caster transforms", &c.placements, B::STORAGE | B::COPY_DST),
             feedback: like("caster demand", &c.feedback, kept),
-            // A little more, since cells of a large world come and go.
-            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, (c.kept.room + Self::wants(c).next_multiple_of(1 << 16)) * 4),
+            commands: like("caster indexed indirect", &c.commands, B::STORAGE | B::INDIRECT),
+            // More than that, since cells of a large world come and go, and houses break.
+            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, (c.kept.room + rows::roomy(Self::wants(c), 1 << 16, Self::most(c))) * 4),
             front: c.kept.room,
             valve: Valve::default(),
             made: 0,
@@ -91,10 +98,10 @@ impl Casters {
         if read.len() < FIELDS || room >= sizing.whole { 0. } else { read[ASKED] as f32 / (room as f32).max(1.) }
     }
     fn fits(&self, c: &Cuts) -> bool {
-        self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.feedback.size() == c.feedback.size() && self.front == c.kept.room && self.compacted.size() as usize / 4 - self.front >= Self::wants(c)
+        self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.commands.size() == c.commands.size() && self.feedback.size() == c.feedback.size() && self.front == c.kept.room && self.compacted.size() as usize / 4 - self.front >= Self::wants(c)
     }
     pub(super) fn bytes(&self) -> usize {
-        [&self.status, &self.grants, &self.placements, &self.feedback, &self.compacted].map(|b| b.size() as usize).iter().sum::<usize>() + walk::Sieve::BYTES
+        [&self.status, &self.grants, &self.placements, &self.feedback, &self.commands, &self.compacted].map(|b| b.size() as usize).iter().sum::<usize>() + walk::Sieve::BYTES
     }
     pub(super) fn unbind(&mut self) {
         *self.bindings.get_mut() = None;
@@ -223,7 +230,7 @@ impl Cuts {
                 group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(12, &c.grants), buf(14, &self.status)]),
                 group(d, &p.judge, &[buf(1, &self.nodes), buf(4, &c.status)]),
                 group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
-                group(d, &p.allocate, &[buf(2, &c.placements), behind(7, &c.compacted, front), buf(8, &self.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants), buf(18, c.sieve.copies())]),
+                group(d, &p.allocate, &[buf(2, &c.placements), behind(7, &c.compacted, front), buf(8, &c.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants), buf(18, c.sieve.copies())]),
                 group(d, &p.levels, &[buf(6, indices), behind(7, &c.compacted, front), buf(12, &c.grants)]),
                 group(
                     d,
@@ -278,7 +285,7 @@ impl Cuts {
         for (job, instance) in casters {
             let at = u64::from(instance) * 4;
             p.set_vertex_buffer(0, ids.slice(at..at + 4));
-            p.draw_indexed_indirect(&self.commands, (job * COMMAND) as u64);
+            p.draw_indexed_indirect(&c.commands, (job * COMMAND) as u64);
         }
     }
     /// Triangles of the last cut that has been read back.

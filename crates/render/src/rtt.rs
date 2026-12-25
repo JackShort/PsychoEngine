@@ -1487,7 +1487,8 @@ impl Renderer {
             (&slot.history, &slot.taa, &slot.blit_taa)
         {
             let h = slot.history_idx;
-            quad(e, "rtt temporal", &p.temporal, &taa[h], &history[h].view, None);
+            // What the player holds is not in the pictures of other cameras.
+            quad(e, "rtt temporal", p.temporal.of(1., false), &taa[h], &history[h].view, None);
             let shown = layer.map_or(h, |layer| {
                 layer.record(e, &self.device, p, r, slot.dust.as_ref(), history, h)
             });

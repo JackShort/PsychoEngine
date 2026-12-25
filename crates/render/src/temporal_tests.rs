@@ -56,7 +56,7 @@ fn scene(p: Vec2, ball: f32, speed: f32, light: f32) -> (Vec3, f32, f32) {
 struct Bench {
     d: w::Device,
     q: w::Queue,
-    pipe: w::RenderPipeline,
+    programs: crate::temporal::Temporal,
     sampler: w::Sampler,
     uniform: w::Buffer,
     exposure: w::Buffer,
@@ -67,7 +67,7 @@ impl Bench {
     fn new() -> Option<Self> {
         let (d, q) = crate::test_card::open(|a| a.limits())?;
         let module = gpu::shader_f16(&d, "temporal trails", &gpu::shader_source::image_formation(), false);
-        let pipe = gpu::screen(&d, &module, "temporal", HDR);
+        let programs = crate::temporal::Temporal::new(&d, &module);
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             mag_filter: w::FilterMode::Linear,
             min_filter: w::FilterMode::Linear,
@@ -75,7 +75,7 @@ impl Bench {
         });
         let uniform = gpu::empty(&d, "temporal frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
         let exposure = gpu::empty(&d, "temporal exposure", w::BufferUsages::STORAGE, 272);
-        Some(Self { d, q, pipe, sampler, uniform, exposure, gain: 1. })
+        Some(Self { d, q, programs, sampler, uniform, exposure, gain: 1. })
     }
     fn write(&self, image: &Image, pixels: &[[f32; 4]]) {
         let raw: Vec<u8> = pixels.iter().flatten().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
@@ -140,7 +140,7 @@ impl Bench {
         let (color, motion) = (source("trail color"), source("trail motion"));
         let history = [0, 1].map(|_| Image::new(&self.d, "trail history", OUT[0], OUT[1], HDR));
         let groups = [0, 1].map(|i: usize| {
-            gpu::group(&self.d, &self.pipe, &[
+            gpu::group(&self.d, &self.programs, &[
                 gpu::buf(0, &self.uniform),
                 gpu::tex(1, &color.view),
                 gpu::tex(2, &motion.view),
@@ -199,7 +199,7 @@ impl Bench {
             self.write(&motion, &vectors);
             let mut e = self.d.create_command_encoder(&Default::default());
             let i = (n % 2) as usize;
-            gpu::quad(&mut e, "trail step", &self.pipe, &groups[i], &history[i].view, None);
+            gpu::quad(&mut e, "trail step", self.programs.of(scale, false), &groups[i], &history[i].view, None);
             self.q.submit([e.finish()]);
             if keep(n) {
                 kept.push(self.read(&history[i]));

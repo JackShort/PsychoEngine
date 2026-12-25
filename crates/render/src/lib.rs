@@ -51,6 +51,7 @@ pub mod plugin;
 pub use plugin::link_shader;
 mod instances;
 mod refinement;
+mod temporal;
 mod baked;
 mod behind;
 mod visbuffer;

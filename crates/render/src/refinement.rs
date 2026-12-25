@@ -639,7 +639,9 @@ impl Cuts{
     /// the largest cut, or restore all of it with `None`.
     pub fn limit(&mut self,indices:Option<usize>)->usize{
         self.limited=indices;
-        self.cap=indices.map_or(self.output,|n|n.clamp((self.sizing.floors+self.sizing.largest).min(self.output),self.output));
+        // The rest of the buffer is there to grow into.
+        let most=self.sizing.output(self.limits.2).min(self.output);
+        self.cap=indices.map_or(most,|n|n.clamp((self.sizing.floors+self.sizing.largest).min(most),most));
         self.cap
     }
     /// Without the levels behind them.

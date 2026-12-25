@@ -221,7 +221,7 @@ struct Programs{
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     particle_overlay:RenderPipeline,
-    compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
+    compose:RenderPipeline,temporal:crate::temporal::Temporal,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     /// Streamed ground under lamps, from the first lamp on.
@@ -277,7 +277,7 @@ impl Programs{
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        glossy:signals.keep().map(|keep|crate::glossy::Programs::new(d,keep)),
        particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),
-       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
+       compose:screen(d,&post,"compose_lit",HDR),temporal:crate::temporal::Temporal::new(d,&post),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),
@@ -1139,6 +1139,8 @@ pub struct Renderer{
    pub(crate) device:Device,pub(crate) queue:crate::post::Post,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
    presentation:presentation::Presentation,
    reel:crate::reel::Reel,
+   /// The shadows and the bounced light of this picture are still to come.
+   unlit:bool,
    pub(crate) overlay:Option<Box<crate::ui::Overlay>>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
@@ -1827,7 +1829,7 @@ impl Plan{
          shadow_attribution:None,
          frozen_shadow_attribution:None,
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
-         presentation:Default::default(),reel:Default::default(),
+         presentation:Default::default(),reel:Default::default(),unlit:false,
          anti_aliasing:Default::default(),
          cluster_error_scale:1.,
          #[cfg(not(target_arch="wasm32"))]noting:false,
@@ -2423,7 +2425,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
       r.local.plan.detail=r.world.visuals.as_mut().map(|v|v.turn_cut(look)).unwrap_or_default();
-      let alone=lenses.len()==1&&due_rtt.is_empty()&&!skip_maps;
+      let alone=lenses.len()<2&&due_rtt.is_empty()&&!skip_maps;
       let from=alone.then(||crate::cascades::Eye::new(proj,self.config.height as f32,eye.distance(center)));
       let frustum_plan=r.distant.frustums(quality.cascades,from,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       frustum_plan.bind(&mut f,shadows);
@@ -2678,7 +2680,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut journal=Journal::default();
       if let Some(clock)=&mut self.clock{clock.next()}
       if let Some(clock)=self.clock.as_ref().filter(|c|c.measures()&&camera.debug==0){clock.begin(&mut commands);}
-      let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
+      let mut encoded=self.record_shared(&mut commands,i,tiles_only,due_rtt.is_empty(),&mut journal);
       self.reel.turn(&self.device,&mut commands);
       if !due_rtt.is_empty(){
          self.steady.transport.settle(&self.queue);
@@ -3586,14 +3588,23 @@ impl Renderer{
   }
   /// Passes shared across every RTT and display view of the frame: vertex
   /// deformation, sun cascades, distant/local/cloud shadows, and DDGI probes.
-  fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,tiles_only:bool,journal:&mut Journal)->u32{
+  /// With `late`, the first view brings the shadows and the bounced light.
+  fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,tiles_only:bool,late:bool,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
-    let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
     let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
-    let mut encoded=0u32;
-    let render=|idx|timer.map(|clock|clock.render(idx));
     let compute=|idx|timer.map(|clock|clock.compute(idx));
+    let casters=|e:&mut w::CommandEncoder,journal:&mut Journal|if let Some(v)=geo.visuals.as_ref(){
+        if v.casts_cuts(){journal.add(Pass::Casters);}
+        v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
+    };
+    // The cuts are all that the first pass of a picture needs, so a single picture begins with
+    // them. The card has a few queues for compute passes and fills them in turn. A pass that waits
+    // for the last picture to end holds up those behind it in its queue, and what plugins do here
+    // often waits, as it may read the lights.
+    let unlit=tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12);
+    let first=late&&!unlit;
+    if first{casters(e,journal);self.reel.turn_and_wait(&self.device,e);}
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreCompute,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     if let Some(models)=geo.visuals.as_ref().filter(|m|m.has_gpu_presentation_sim()){
         journal.add(Pass::Deformation);
@@ -3602,12 +3613,27 @@ impl Renderer{
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::VertexDeform,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     // Tile-only and ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){
+    if unlit{
         // A live view that only looks for its tiles gets its light in the first frame it shows.
         r.transport.skipped.store(self.film.is_none(),std::sync::atomic::Ordering::Relaxed);
-        return encoded
+        return 0
     }
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
+    if !first{casters(e,journal);}
+    self.unlit=late;
+    if late{0}else{self.record_light(e,i,journal)}
+  }
+  /// The shadow maps and the update of the bounced light. The card can draw the shadows' geometry
+  /// and trace the light while it works on the pixels of the surfaces, which need neither. So they
+  /// come after those, or in front of all views when more than one picture needs them.
+  fn record_light(&self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
+    let p=&self.program;let r=&self.steady;let b=&self.bind;
+    let geo=&r.world;
+    let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
+    let timer=self.clock.as_ref().filter(|c|c.measures()&&self.frame.settings[2]==0);
+    let mut encoded=0u32;
+    let render=|idx|timer.map(|clock|clock.render(idx));
+    let compute=|idx|timer.map(|clock|clock.compute(idx));
     let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
         if let Some(((v,program),bind))=models{
             let custom=|master:u32,masked:bool|{
@@ -3644,10 +3670,6 @@ impl Renderer{
             }
         }
     };
-    if let Some(v)=geo.visuals.as_ref(){
-        if v.casts_cuts(){journal.add(Pass::Casters);}
-        v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
-    }
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -3739,6 +3761,7 @@ impl Renderer{
   /// shadow and probe passes run once via `record_shared` before any view.
   /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
   fn record(&mut self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
+    let unlit=std::mem::take(&mut self.unlit);
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -3784,7 +3807,7 @@ impl Renderer{
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // From here on to the end of the opaque scene in one list: see `Reel::turn`.
-    self.reel.turn(&self.device,e);
+    self.reel.turn_ahead(&self.device,e);
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
     let mut depth=z_attach_scene(&v.depth.view);
@@ -3833,8 +3856,10 @@ impl Renderer{
             if noting{self.record_notes(e,Share::Late);}
         }
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
+        if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
     }
+    else if unlit{encoded|=self.record_light(e,i,journal);}
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
     let light_kept=self.frame.shading[1]&1!=0||glossy.is_some();
@@ -3989,7 +4014,8 @@ impl Renderer{
             // A traced picture has no motion to follow and no edges to smooth.
         }else if self.quality.anti_aliasing.temporal(){
             journal.add(Pass::Temporal);
-            quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
+            let holding=r.world.visuals.as_ref().is_some_and(|v|v.has_any_viewmodel());
+            quad(e,"motion reprojection and upscale",p.temporal.of(self.frame.lens.w,holding),&v.taa[i],&v.history[i].view,render(7));
         }else{
             journal.add(Pass::Spatial);
             quad(e,"spatial resolve",&p.spatial,&v.spatial,&v.history[i].view,render(7));

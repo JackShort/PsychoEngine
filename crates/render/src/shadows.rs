@@ -118,7 +118,9 @@ fn fill(faces: usize) -> f64 {
 #[derive(Clone, Copy)]
 pub struct Caster {
     pub center: Vec3,
-    pub radius: f32,
+    /// Half the size of its box. A ball around a wide ship would reach every
+    /// lamp that it passes high above.
+    pub half: Vec3,
     /// Everything that makes older depth of it wrong.
     pub stamp: u64,
     /// The wind that bends it, which leaves older depth only a little
@@ -278,9 +280,11 @@ impl Volume {
     pub fn new(clip: &Mat4, origin: Vec3, range: f32, half: f32) -> Self {
         Self { planes: planes(clip), origin, far: range * (1. + 2. * half.tan().powi(2)).sqrt() }
     }
-    pub fn touches(&self, center: Vec3, radius: f32) -> bool {
+    /// Whether a box may touch it. `half` is half the box's size.
+    pub fn touches(&self, center: Vec3, half: Vec3) -> bool {
         // Most casters are far away, which the first test tells alone.
-        (center - self.origin).length_squared() <= (radius + self.far).powi(2) && inside(&self.planes, center, radius)
+        apart(center - self.origin, half) <= self.far.powi(2)
+            && self.planes.iter().all(|p| p.truncate().dot(center) + p.w >= -p.truncate().abs().dot(half))
     }
 }
 /// The view of the camera that decides which faces matter.
@@ -509,14 +513,17 @@ fn spread(stamp: u64) -> u64 {
 fn face_axis(k: u32) -> Vec3 {
     [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][k as usize]
 }
-// A sphere can touch a 90-degree cube face only if its center
-// lies within one radius of all four inward planes. The padded
-// rejection is conservative at edges shared by two or three faces.
-fn touches_face(q: Vec3, r: f32, face: usize) -> bool {
+// A box can touch a 90-degree cube face only if one of its corners lies on the
+// inner side of each of the four planes. That is conservative at edges shared
+// by two or three faces.
+fn touches_face(q: Vec3, half: Vec3, face: usize) -> bool {
     let i = face / 2;
-    let along = if face % 2 == 0 { q[i] } else { -q[i] };
-    let across = q[(i + 1) % 3].abs().max(q[(i + 2) % 3].abs());
-    along + std::f32::consts::SQRT_2 * r >= across
+    let along = if face % 2 == 0 { q[i] } else { -q[i] } + half[i];
+    along >= 0. && [(i + 1) % 3, (i + 2) % 3].iter().all(|&k| along + half[k] >= q[k].abs())
+}
+/// The square of the distance from the origin to a box.
+pub fn apart(center: Vec3, half: Vec3) -> f32 {
+    (center.abs() - half).max(Vec3::ZERO).length_squared()
 }
 /// Whether a cube face of a one-sided rectangle with this normal can see
 /// anything in front of it: the most frontal corner of its pyramid.
@@ -899,7 +906,7 @@ impl Plan {
         mapped.map(|(_, light)| (Vec3::from_slice(&light.pos_radius[..3]), light.pos_radius[3]))
     }
     fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool) -> Vec<Request> {
-        self.nearby.fill(casters.iter().map(|c| (c.center, c.radius + 0.001)));
+        self.nearby.fill(casters.iter().map(|c| (c.center, c.half.length() + 0.001)));
         // The entries of the last frame, by lamp and face.
         let mut held = Faces::default();
         for (i, e) in self.entries.iter().enumerate().rev().filter(|(_, e)| e.seen + 1 == self.generation) {
@@ -966,15 +973,21 @@ impl Plan {
         if seen == [None; 6] {
             return (out, culled);
         }
+        const PAD: Vec3 = Vec3::splat(0.001);
+        let near = |c: &&Caster| apart(c.center - origin, c.half + PAD) <= range * range;
+        let cone = seen[0].filter(|_| spot).map(|(axis, half)| Volume::new(&projection(origin, axis, half, range), origin, range, half));
         let faces = |c: &Caster| {
-            let (offset, r) = (c.center - origin, c.radius + 0.001);
-            (0..if spot { 1 } else { 6 }).filter(move |&face| spot || touches_face(offset, r, face))
+            let (center, half) = (c.center, c.half + PAD);
+            (0..if spot { 1 } else { 6 }).filter(move |&face| match cone {
+                Some(cone) => cone.touches(center, half),
+                None => touches_face(center - origin, half, face),
+            })
         };
         // Sums, as the casters come in no particular order.
         let mut stamps = [0u64; 6];
         let mut sways = [if wind { self.generation } else { 0 }; 6];
         let mut cut = [false; 6];
-        for c in self.nearby.touching(origin, range).map(|i| &casters[i as usize]) {
+        for c in self.nearby.touching(origin, range).map(|i| &casters[i as usize]).filter(near) {
             for face in faces(c) {
                 stamps[face] = stamps[face].wrapping_add(spread(c.stamp));
                 sways[face] = sways[face].wrapping_add(spread(c.sway));
@@ -983,7 +996,7 @@ impl Plan {
         }
         let mut moving = [0u64; 6];
         let mut steps = [0f32; 6];
-        for c in actors.iter().filter(|c| c.center.distance_squared(origin) <= (c.radius + 0.001 + range).powi(2)) {
+        for c in actors.iter().filter(near) {
             for face in faces(c) {
                 moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
                 steps[face] = steps[face].max(c.step);
@@ -1546,7 +1559,7 @@ mod tests {
     fn retain_depth_for_color_changes_and_discard_moving_casters() {
         let mut p = plan(&[("entry", Shadow::Map)], Tier::Standard);
         let mut lights = [lamp(0.)];
-        let mut objects = [Caster { center: Vec3::Y, radius: 0.5, stamp: 3, sway: 0, cut: false, step: 1. }];
+        let mut objects = [Caster { center: Vec3::Y, half: Vec3::splat(0.5), stamp: 3, sway: 0, cut: false, step: 1. }];
         run(&mut p, &lights, &objects, &[]);
         // Faces looking at the camera's side of the room come first.
         assert_eq!((p.updates.len(), p.hits, p.requested), (4, 0, 6));
@@ -1555,7 +1568,7 @@ mod tests {
         film.film();
         assert!(film.slots() >= 6);
         for sway in 0..3 {
-            let plant = [Caster { center: Vec3::Y, radius: 0.5, stamp: 10, sway, cut: false, step: 1. }];
+            let plant = [Caster { center: Vec3::Y, half: Vec3::splat(0.5), stamp: 10, sway, cut: false, step: 1. }];
             run(&mut film, &lights, &plant, &[]);
             assert_eq!((film.updates.len(), film.views), (6, 6));
             // Its atlas has its size from the first picture on.
@@ -1580,7 +1593,7 @@ mod tests {
         let mut p = plan(&[("a", Shadow::Map), ("b", Shadow::Map)], Tier::Standard);
         let mut lights = [lamp(-1.), lamp(1.)];
         // Clusters around the first lamp, whole pieces around the other.
-        let casters = [(-1., true), (1., false)].map(|(x, cut)| Caster { center: vec3(x, 1., 0.), radius: 0.5, stamp: 3, sway: 0, cut, step: 1. });
+        let casters = [(-1., true), (1., false)].map(|(x, cut)| Caster { center: vec3(x, 1., 0.), half: Vec3::splat(0.5), stamp: 3, sway: 0, cut, step: 1. });
         let mut view = camera();
         for _ in 0..4 {
             look(&mut p, &lights, &casters, &[], &view);
@@ -1618,7 +1631,7 @@ mod tests {
         assert_eq!((p.views, p.hits), (all, all));
         assert!(p.entries.iter().filter(|e| e.cut).all(|e| e.look.turn == 5));
         // With actors about, the static depth under them is what gets redrawn.
-        let actor = [Caster { center: vec3(-1., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
+        let actor = [Caster { center: vec3(-1., 1., 1.2), half: Vec3::splat(0.4), stamp: 0, sway: 0, cut: false, step: 1. }];
         for _ in 0..4 {
             look(&mut p, &lights, &casters, &actor, &view);
         }
@@ -1633,7 +1646,7 @@ mod tests {
         // Wind around the other lamp takes every draw. New detail still gets
         // its turn before long, and no face loses its shadow.
         lights[1].pos_radius[0] = 9.;
-        let mut casters = [casters[0], Caster { center: vec3(9., 1., 0.), radius: 2., stamp: 3, sway: 0, cut: false, step: 1. }];
+        let mut casters = [casters[0], Caster { center: vec3(9., 1., 0.), half: Vec3::splat(2.), stamp: 3, sway: 0, cut: false, step: 1. }];
         view.eye.x = 4.;
         for _ in 0..12 {
             look(&mut p, &lights, &casters, &[], &view);
@@ -1764,8 +1777,8 @@ mod tests {
     fn actors_compose_over_cached_static_depth() {
         let mut p = plan(&[("bulb", Shadow::Map)], Tier::Standard);
         let lights = [lamp(0.)];
-        let walls = [Caster { center: vec3(1., 1., 0.), radius: 0.2, stamp: 12, sway: 0, cut: false, step: 1. }];
-        let mut actor = [Caster { center: vec3(0., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
+        let walls = [Caster { center: vec3(1., 1., 0.), half: Vec3::splat(0.2), stamp: 12, sway: 0, cut: false, step: 1. }];
+        let mut actor = [Caster { center: vec3(0., 1., 1.2), half: Vec3::splat(0.4), stamp: 0, sway: 0, cut: false, step: 1. }];
         for _ in 0..3 {
             run(&mut p, &lights, &walls, &[]);
         }
@@ -1801,7 +1814,7 @@ mod tests {
         let p = plan(&[("a", Shadow::Map), ("b", Shadow::Map), ("far", Shadow::Map)], Tier::Standard);
         let mut far = lamp(0.);
         far.pos_radius[2] = -30.;
-        (p, [lamp(-2.), lamp(2.), far], [Caster { center: vec3(0., 0., -15.), radius: 24., stamp: 5, sway: 0, cut: false, step: 1. }])
+        (p, [lamp(-2.), lamp(2.), far], [Caster { center: vec3(0., 0., -15.), half: Vec3::splat(24.), stamp: 5, sway: 0, cut: false, step: 1. }])
     }
     #[test]
     fn swaying_casters_keep_every_face_and_all_take_turns() {
@@ -1843,7 +1856,7 @@ mod tests {
     #[test]
     fn a_changed_caster_keeps_its_shadow_until_its_turn() {
         let (mut p, lights, plants) = bed();
-        let mut casters = [plants[0], Caster { center: vec3(-2., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false, step: 0. }];
+        let mut casters = [plants[0], Caster { center: vec3(-2., 0., 0.), half: Vec3::splat(1.), stamp: 1, sway: 0, cut: false, step: 0. }];
         for frame in 1..20 {
             casters[0].sway = frame;
             run(&mut p, &lights, &casters, &[]);
@@ -1860,7 +1873,7 @@ mod tests {
             run(&mut p, &lights, &casters, &[]);
             assert_eq!((p.views, p.updates.len()), (all, 4));
             for e in p.entries.iter().filter(|e| e.key.lamp == 0) {
-                if touches_face(casters[1].center - e.origin, 1.001, e.key.face as usize) {
+                if touches_face(casters[1].center - e.origin, Vec3::splat(1.001), e.key.face as usize) {
                     longest = longest.max(p.generation - e.exact);
                 }
             }
@@ -1888,7 +1901,7 @@ mod tests {
             l.pos_radius[2] = at(i).z;
             l
         });
-        let casters = (0..12).map(|i| Caster { center: at(i) + vec3(0., 1., 1.2), radius: 0.4, stamp: 1, sway: 0, cut: false, step: 0.02 });
+        let casters = (0..12).map(|i| Caster { center: at(i) + vec3(0., 1., 1.2), half: Vec3::splat(0.4), stamp: 1, sway: 0, cut: false, step: 0.02 });
         (p, lights.collect(), casters.collect())
     }
     #[test]
@@ -1939,7 +1952,7 @@ mod tests {
     #[test]
     fn actors_compose_over_held_depth() {
         let (mut p, lights, mut plants) = bed();
-        let mut actor = [Caster { center: vec3(-2., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
+        let mut actor = [Caster { center: vec3(-2., 1., 1.2), half: Vec3::splat(0.4), stamp: 0, sway: 0, cut: false, step: 1. }];
         for frame in 1..20 {
             (plants[0].sway, actor[0].stamp) = (frame, frame);
             run(&mut p, &lights, &plants, &actor);
@@ -1987,7 +2000,7 @@ mod tests {
     fn compact_prioritizes_visible_lights_and_never_shows_stale_faces() {
         let mut p = plan(&[("a", Shadow::Map), ("b", Shadow::Map), ("c", Shadow::None)], Tier::Compact);
         let mut lights = [lamp(22.), lamp(0.), lamp(0.)];
-        let mut objects = [Caster { center: vec3(22., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false, step: 1. }];
+        let mut objects = [Caster { center: vec3(22., 0., 0.), half: Vec3::splat(1.), stamp: 1, sway: 0, cut: false, step: 1. }];
         for _ in 0..6 {
             run(&mut p, &lights, &objects, &[])
         }

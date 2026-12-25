@@ -76,16 +76,24 @@ impl Nearby {
     fn index(&self, center: Vec3) -> usize {
         self.along(1, center.z) * self.size[0] + self.along(0, center.x)
     }
-    /// The numbers of those that touch this sphere, in no particular order.
-    pub fn touching(&self, center: Vec3, radius: f32) -> impl Iterator<Item = u32> + '_ {
-        let reach = radius + self.pad;
-        let rows = if self.items.is_empty() { 0..0 } else { self.along(1, center.z - reach)..self.along(1, center.z + reach) + 1 };
+    /// Those in the squares that a box on the ground reaches into, and the large ones.
+    fn around(&self, center: Vec3, half: Vec3) -> impl Iterator<Item = &(Vec3, f32, u32)> + '_ {
+        let reach = half + self.pad;
+        let rows = if self.items.is_empty() { 0..0 } else { self.along(1, center.z - reach.z)..self.along(1, center.z + reach.z) + 1 };
         let near = rows.flat_map(move |row| {
             let start = row * self.size[0];
-            let (a, b) = (start + self.along(0, center.x - reach), start + self.along(0, center.x + reach) + 1);
+            let (a, b) = (start + self.along(0, center.x - reach.x), start + self.along(0, center.x + reach.x) + 1);
             &self.items[self.starts[a] as usize..self.starts[b] as usize]
         });
-        near.chain(&self.large).filter(move |(c, r, _)| (*c - center).length_squared() <= (r + radius).powi(2)).map(|(_, _, i)| *i)
+        near.chain(&self.large)
+    }
+    /// Whether one of them touches this box. `half` is half its size.
+    pub fn reaches(&self, center: Vec3, half: Vec3) -> bool {
+        self.around(center, half).any(|(c, r, _)| crate::shadows::apart(*c - center, half) <= r * r)
+    }
+    /// The numbers of those that touch this sphere, in no particular order.
+    pub fn touching(&self, center: Vec3, radius: f32) -> impl Iterator<Item = u32> + '_ {
+        self.around(center, Vec3::splat(radius)).filter(move |(c, r, _)| (*c - center).length_squared() <= (r + radius).powi(2)).map(|(_, _, i)| *i)
     }
 }
 
@@ -111,6 +119,9 @@ mod tests {
                 found.sort();
                 let all: Vec<u32> = (0..count as u32).filter(|&i| spheres[i as usize].0.distance_squared(center) <= (spheres[i as usize].1 + radius).powi(2)).collect();
                 assert_eq!(found, all, "{count} over {span} m");
+                let half = Vec3::new(next(60.), next(9.), next(60.));
+                let any = spheres.iter().any(|(c, r)| c.clamp(center - half, center + half).distance_squared(*c) <= r * r);
+                assert_eq!(n.reaches(center, half), any, "a box among {count} over {span} m");
             }
         }
     }

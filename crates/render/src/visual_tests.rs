@@ -1414,7 +1414,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), boxed: 0, frosted: false,
+        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius), half: Vec3::splat(radius.abs()), boxed: 0, frosted: false,
     };
     let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
@@ -1452,7 +1452,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let mut make = |start, program, masked, distance, tag: u32| {
         let object = objects.len() as u32;
         objects.push(Object { meta: [tag, 0, 0, 0], ..Object::zeroed() });
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, boxed: 0, frosted: false }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO, half: Vec3::ZERO, boxed: 0, frosted: false }
     };
     let mut batch = Batch::default();
     batch.pending.extend([
@@ -1640,7 +1640,7 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     assert_eq!((wind_obj.meta[2] >> 8) & 7, 6);
     assert!(Wind::unpack(still_obj.meta[2]).is_none(), "non-wind foliage must not trigger wind");
     assert_eq!((still_obj.meta[2] >> 8) & 7, 6);
-    let r_still = plan.shadow_keys.as_ref().unwrap()[0].radius;
+    let r_still = plan.shadow_keys.as_ref().unwrap()[0].half.length();
 
     // At wind == 1.5: wind tree moves into sun_dynamic, bounds pad, and shadow hashes evolve with time.
     plan.wind = 1.5;
@@ -1650,7 +1650,7 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     assert_eq!(plan.sun_static_count[0], 1);
     let h1 = plan.sun_dynamic_hash[0];
     let k1 = plan.shadow_keys.as_ref().unwrap()[0];
-    assert!(k1.radius > r_still + 0.1, "wind must pad caster radius: {} vs {}", k1.radius, r_still);
+    assert!(k1.half.length() > r_still + 0.1, "wind must pad caster radius: {} vs {}", k1.half.length(), r_still);
 
     plan.wind_clock = 2.0;
     plan.extract(&m.visuals, &camera(), 2.0, false, false, 16, None, |_| None);
@@ -1733,7 +1733,7 @@ fn clustered_casters_of_kept_shadow_maps_are_told_of_and_take_no_rows() {
 /// All that a frame hands on, to compare two planners.
 pub(super) fn handed_on(plan: &Planner) -> String {
     let batch = |b: &Batch| b.draws.iter().map(|d| (d.indices.clone(), d.instances.clone())).collect::<Vec<_>>();
-    let keys: Vec<_> = plan.shadow_keys.iter().flatten().chain(&plan.shadow_movers).map(|k| (k.center, k.radius, k.stamp, k.sway)).collect();
+    let keys: Vec<_> = plan.shadow_keys.iter().flatten().chain(&plan.shadow_movers).map(|k| (k.center, k.half, k.stamp, k.sway)).collect();
     format!(
         "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         bytemuck::cast_slice::<_, u32>(&plan.instances),

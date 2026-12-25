@@ -5,7 +5,7 @@ use super::*;
 use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
-    DynamicKey, Frustum, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
+    DynamicKey, Eye, Frustum, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
 };
 use wgpu as w;
 
@@ -52,12 +52,15 @@ pub(crate) struct FrustumPlan {
     near: Option<[Near; 3]>,
     /// The view stays for a while, so still casters are worth keeping.
     lasts: [bool; CASCADES],
+    /// Finer than the picture can show, so neither drawn nor read.
+    left_out: [bool; CASCADES],
 }
 impl FrustumPlan {
     /// Draw and shade the frame with the views of the near and far cascade.
     pub fn bind(&self, f: &mut Frame, side: u32) {
         if let Some([near, ..]) = self.near {
-            (f.sun_near, f.sun_far, f.grade.z) = (self.frustums[0].clip, self.frustums[1].clip, near.width / side as f32);
+            let clip = |k: usize| if self.left_out[k] { cascades::NOWHERE } else { self.frustums[k].clip };
+            (f.sun_near, f.sun_far, f.grade.z) = (clip(0), clip(1), near.width / side as f32);
         }
     }
 }
@@ -85,6 +88,7 @@ pub(super) struct Distant {
     pub has_dynamic: [bool; CASCADES],
     pub wind: [bool; CASCADES],
     pub plan: Plan,
+    left_out: [bool; CASCADES],
     frames: u32,
     near_draws: u32,
     far_draws: u32,
@@ -143,6 +147,7 @@ impl Distant {
             has_dynamic: [false; CASCADES],
             wind: [false; CASCADES],
             plan: Plan::new(false, false, false, false),
+            left_out: [false; CASCADES],
             frames: 0,
             near_draws: 0,
             far_draws: 0,
@@ -219,11 +224,13 @@ impl Distant {
     }
     /// Computes the exact orthographic light-space frustum for every active sun
     /// cascade BEFORE scene extraction so casters are culled and hashed against
-    /// the exact clip matrices used to rasterize them.
+    /// the exact clip matrices used to rasterize them. `eye` is the camera if
+    /// it is the only one that will look at the cascades.
     #[allow(clippy::too_many_arguments)]
     pub fn frustums(
         &self,
         plan: Plan,
+        eye: Option<Eye>,
         pair_side: u32,
         near_width: f32,
         center: Vec3,
@@ -240,6 +247,11 @@ impl Distant {
             return out;
         }
         let side = self.image.width;
+        if let Some(eye) = eye.filter(|_| !offline) {
+            let widths = [near_width, 148., Plan::width(0), Plan::width(1)];
+            let texels = std::array::from_fn(|k| if k < plan.count() as usize { widths[k] / [pair_side, side][k / 2] as f32 } else { 0. });
+            out.left_out = eye.leaves_out(texels, widths, self.left_out);
+        }
         let mut views = [(center, near_width), (center, 148.), (detail, DETAIL_WIDTH)].map(|(c, w)| Near::new(c, sun, w));
         let mut taken = false;
         for (i, (k, side)) in [(0, pair_side), (1, pair_side), (DETAIL_CASCADE, side)].into_iter().enumerate() {
@@ -251,6 +263,9 @@ impl Distant {
                 taken |= views[i].sun != old[i].sun;
             }
             let view = views[i];
+            if out.left_out[k] {
+                continue;
+            }
             out.frustums[k] = Frustum::from_clip(view.clip(side));
             out.centers[k] = view.center.to_array().map(f32::to_bits);
             out.widths[k] = view.width.to_bits();
@@ -258,9 +273,10 @@ impl Distant {
             out.lasts[k] = view.lasts;
         }
         out.near = Some(views);
-        for layer in 0..plan.distant {
+        for layer in (0..plan.distant).filter(|&layer| !out.left_out[2 + layer]) {
             let cadence_turn = plan.due(layer, frame, false);
-            let changed = self.caches[2 + layer].scene_changed(self.scene_gen);
+            // After it was left out, its depth is of long ago.
+            let changed = self.left_out[2 + layer] || self.caches[2 + layer].scene_changed(self.scene_gen);
             let width = Plan::width(layer);
             let held = (!fresh && self.valid[layer]).then_some(self.held[layer]);
             if let Some(view) = Held::next(held, Held { center, sun }, width, side, cadence_turn || changed) {
@@ -296,6 +312,7 @@ impl Distant {
         let frustums = &fp.frustums;
         let fresh = cut_or_reset || offline;
         self.plan = plan;
+        self.left_out = fp.left_out;
         self.due = [false; LAYERS];
         self.actions = [Action::Skip; CASCADES];
         self.reasons = std::array::from_fn(|_| Vec::new());
@@ -324,6 +341,10 @@ impl Distant {
             }
             if !active[k] {
                 self.reasons[k].push(RefreshReason::Disabled);
+                continue;
+            }
+            if fp.left_out[k] {
+                self.reasons[k].push(RefreshReason::FinerThanPicture);
                 continue;
             }
             if !frustums[k].active {
@@ -418,9 +439,9 @@ impl Distant {
         }
 
         // A layer with no depth yet is left out rather than read as open sky.
-        let ready = (0..plan.distant).take_while(|&layer| self.valid[layer]).count();
+        let ready = (0..plan.distant).take_while(|&layer| self.valid[layer] || fp.left_out[2 + layer]).count();
         f.cascade = [2 + ready as u32, plan.taps[0], plan.taps[1], self.valid[DETAIL] as u32];
-        f.sun_wide = self.clip;
+        f.sun_wide = std::array::from_fn(|layer| if fp.left_out[2 + layer] { cascades::NOWHERE } else { self.clip[layer] });
         f.cascade_pitch = vec4(f.grade.z, f.grade.w, Plan::width(0) / side as f32, Plan::width(1) / side as f32);
         let depth = |width: f32| 2. * cascades::reach(width) + 11. - 0.01;
         f.cascade_depth = vec4(246.99, 246.99, depth(Plan::width(0)), depth(Plan::width(1)));
