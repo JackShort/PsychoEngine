@@ -375,16 +375,90 @@ pub(super) fn transparent_attachments<'a>(
     [attach(&color.view, true), attach(&motion.view, true), attach(&veil.view, keep_veil)]
 }
 
-/// Where the transparent pass stops for a new copy of the picture, as a draw and an instance of
-/// it: before each surface that bends what lies behind it. The copy then holds the smoke and glass
-/// drawn so far, and the surface shifts them along with the opaque scene. The first copy is there
-/// before the pass begins.
-pub(super) fn copy_stops(draws: &[crate::visual::Draw], bends: impl Fn(u32) -> bool) -> Vec<(usize, u32)> {
-    let mut stops = vec![];
-    for (k, draw) in draws.iter().enumerate().filter(|(_, d)| d.custom_master != 0 && bends(d.custom_master)) {
-        stops.extend(draw.instances.clone().skip(usize::from(k == 0)).map(|at| (k, at)));
+/// Transparent surfaces that one pass draws over one copy of the picture.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Layer {
+    /// Draws, each with the instances of it that belong here, in the order they are drawn in.
+    pub runs: Vec<(usize, std::ops::Range<u32>)>,
+    /// Whether one of them is rough glass, which reads the blurred levels of the copy.
+    pub frosted: bool,
+}
+impl Layer {
+    fn push(&mut self, k: usize, at: u32, frosted: bool) {
+        self.frosted |= frosted;
+        match self.runs.last_mut() {
+            Some((last, instances)) if *last == k && instances.end == at => instances.end += 1,
+            _ => self.runs.push((k, at..at + 1)),
+        }
     }
-    stops
+}
+/// The transparent surfaces from back to front, with a new layer before each that bends what lies
+/// behind it. The copy then holds the smoke and glass drawn so far, and the surface shifts them
+/// along with the opaque scene.
+pub(crate) fn in_turn(draws: &[crate::visual::Draw], bends: impl Fn(u32) -> bool) -> Vec<Layer> {
+    let mut layers = vec![Layer::default()];
+    for (k, draw) in draws.iter().enumerate() {
+        let bends = draw.custom_master != 0 && bends(draw.custom_master);
+        for at in draw.instances.clone() {
+            if bends && !layers.last().unwrap().runs.is_empty() {
+                layers.push(Layer::default());
+            }
+            layers.last_mut().unwrap().push(k, at, draw.frosted);
+        }
+    }
+    layers
+}
+/// The same picture with fewer copies. Surfaces that lie apart in every view can change places, so
+/// one that bends the scene only has to wait for those behind it that it can show. `reach` is the
+/// centre and radius of every instance, and a surface shows nothing farther from its outline than
+/// that radius.
+pub(crate) fn layers(draws: &[crate::visual::Draw], reach: &[Vec4], clips: &[Mat4], bends: impl Fn(u32) -> bool) -> Vec<Layer> {
+    const GRID: [usize; 2] = [64, 36];
+    // One more than the layer of what was drawn last at each place, or 0.
+    let mut taken = vec![[0u16; GRID[0] * GRID[1]]; clips.len()];
+    let mut layers = vec![Layer::default()];
+    let mut reach = reach.iter();
+    for (k, draw) in draws.iter().enumerate() {
+        let bends = draw.custom_master != 0 && bends(draw.custom_master);
+        for at in draw.instances.clone() {
+            let ball = *reach.next().expect("the reach of every instance");
+            let highest = |ball: Vec4| clips.iter().zip(&taken).flat_map(|(clip, taken)| {
+                let [x, y] = cells(clip, ball, GRID);
+                y.flat_map(move |y| taken[y * GRID[0] + x.start..y * GRID[0] + x.end].iter().copied())
+            }).max().unwrap_or(0) as usize;
+            let layer = if bends { highest(ball.truncate().extend(ball.w * 2.)) } else { highest(ball).saturating_sub(1) };
+            if layer == layers.len() {
+                layers.push(Layer::default());
+            }
+            layers[layer].push(k, at, draw.frosted);
+            for (clip, taken) in clips.iter().zip(&mut taken) {
+                let [x, y] = cells(clip, ball, GRID);
+                for y in y {
+                    taken[y * GRID[0] + x.start..y * GRID[0] + x.end].fill(layer as u16 + 1);
+                }
+            }
+        }
+    }
+    layers
+}
+/// The cells of a grid over the picture that a ball can cover.
+fn cells(clip: &Mat4, ball: Vec4, grid: [usize; 2]) -> [std::ops::Range<usize>; 2] {
+    let (at, w) = (*clip * ball.truncate().extend(1.), clip.row(3));
+    let spread = ball.w * w.truncate().length();
+    // All of it where the ball reaches the plane of the eye.
+    if at.w - spread <= 1e-4 {
+        return grid.map(|n| 0..n);
+    }
+    std::array::from_fn(|axis| {
+        let n = grid[axis] as f32;
+        let across = ball.w * clip.row(axis).truncate().length();
+        let edge = |v: f32| [v / (at.w - spread), v / (at.w + spread)];
+        let (lo, hi) = (edge(at[axis] - across), edge(at[axis] + across));
+        // Half a cell more for what the jitter moves.
+        let cell = |v: f32| ((v * 0.5 + 0.5) * n).clamp(-1., n + 1.);
+        let first = (cell(lo[0].min(lo[1])) - 0.5).floor().clamp(0., n) as usize;
+        first..(cell(hi[0].max(hi[1])) + 0.5).ceil().clamp(first as f32, n) as usize
+    })
 }
 
 impl Targets {
@@ -422,6 +496,66 @@ mod tests {
     /// What WebGPU counts for one sample of these attachments.
     fn cost(formats: &[TextureFormat]) -> usize {
         format_cost(formats)
+    }
+
+    /// Surfaces that lie over each other keep their order, and what a bending one can show is drawn
+    /// in an earlier layer. All else shares as few copies as that leaves.
+    #[test]
+    fn surfaces_change_places_only_where_they_lie_apart() {
+        let clip = Mat4::perspective_infinite_reverse_rh(0.9, 1.6, 0.1) * Mat4::look_at_rh(vec3(0., 60., 40.), Vec3::ZERO, Vec3::Y);
+        let aside = Mat4::perspective_infinite_reverse_rh(0.7, 1., 0.1) * Mat4::look_at_rh(vec3(50., 30., 0.), Vec3::ZERO, Vec3::Y);
+        let mut seed = 7u32;
+        let mut random = |n: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * n
+        };
+        for clips in [vec![clip], vec![clip, aside]] {
+            let balls: Vec<Vec4> = (0..240).map(|i| vec4(random(80.) - 40., random(4.), random(60.) - 30., if i % 5 == 0 { 3. } else { 1. })).collect();
+            // Every fifth bends, three smokes at a time share a draw.
+            let mut draws: Vec<crate::visual::Draw> = vec![];
+            for i in 0..balls.len() as u32 {
+                let master = if i % 5 == 0 { 2 } else { 1 };
+                match draws.last_mut() {
+                    Some(d) if d.custom_master == master && d.instances.len() < 3 => d.instances.end += 1,
+                    _ => draws.push(crate::visual::Draw { indices: 0..3, instances: i..i + 1, masked: false, custom_master: master, frosted: false }),
+                }
+            }
+            let sorted = layers(&draws, &balls, &clips, |m| m == 2);
+            let mut at = vec![None; balls.len()];
+            let mut order = 0;
+            for (l, layer) in sorted.iter().enumerate() {
+                for (k, run) in &layer.runs {
+                    assert!(run.start >= draws[*k].instances.start && run.end <= draws[*k].instances.end);
+                    for i in run.clone() {
+                        assert!(at[i as usize].replace((l, order)).is_none());
+                        order += 1;
+                    }
+                }
+            }
+            let place = |i: usize| at[i].expect("every surface is drawn");
+            let over = |a: Vec4, b: Vec4| clips.iter().any(|clip| {
+                // The outlines themselves, not the cells they cover.
+                let on = |v: Vec4| {
+                    let p = *clip * v.truncate().extend(1.);
+                    (vec2(p.x, p.y) / p.w, v.w * clip.row(1).truncate().length().min(clip.row(0).truncate().length()) / p.w)
+                };
+                let ((a, ra), (b, rb)) = (on(a), on(b));
+                a.distance(b) < ra + rb && a.abs().max_element() < 1. && b.abs().max_element() < 1.
+            });
+            for late in 0..balls.len() {
+                for early in 0..late {
+                    if over(balls[early], balls[late]) {
+                        assert!(place(early).1 < place(late).1, "{early} {late}");
+                        assert!(late % 5 != 0 || place(early).0 < place(late).0, "{early} is not in the copy for {late}");
+                    }
+                }
+            }
+            let copies = in_turn(&draws, |m| m == 2).len();
+            println!("{} layers in place of {copies}", sorted.len());
+            assert!(sorted.len() * 2 < copies);
+        }
+        // Whatever reaches the eye covers all of the picture.
+        assert_eq!(cells(&clip, vec4(0., 60., 40., 1.), [64, 36]), [0..64, 0..36]);
     }
 
     /// Browsers refuse `a && b || c` without parentheses, which naga takes.

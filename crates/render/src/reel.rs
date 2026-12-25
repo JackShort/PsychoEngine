@@ -22,6 +22,11 @@ impl Reel {
 
     /// End the list in `e` and go on with a new one. No pass may be open. The
     /// browser encodes at once, so there it stays one list.
+    ///
+    /// An image that a pass discards has to be filled again in the same list.
+    /// wgpu asks whether an image has contents when a list ends, not when it is
+    /// submitted. It would not notice the pass of a later list that fills the
+    /// image, and would clear it before its next use.
     pub fn turn(&mut self, d: &w::Device, e: &mut w::CommandEncoder) {
         #[cfg(target_arch = "wasm32")]
         let _ = (d, e);

@@ -1095,6 +1095,8 @@ pub(crate) struct Draw {
     pub instances: Range<u32>,
     pub masked: bool,
     pub custom_master: u32,
+    /// Whether a transparent one shows a blurred copy of what lies behind it.
+    pub frosted: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CustomRange {
@@ -1210,6 +1212,8 @@ struct Pending {
     distance: f32,
     /// Its row in the frame's instances.
     object: u32,
+    /// Whether it shows a blurred copy of what lies behind it.
+    frosted: bool,
     /// The forward program that shades the piece when it is opaque.
     program: Program,
     /// Whether the piece can discard fragments in the coverage prepass
@@ -1266,12 +1270,17 @@ impl Batch {
             // materials never violate depth compositing order.
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
+            if let Some(reach) = &mut self.reach {
+                reach.clear();
+                reach.extend(self.pending.iter().map(|item| item.reach));
+            }
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
                 instances.push(objects[item.object as usize]);
                 if let Some(last) = self.draws.last_mut() {
                     if last.indices.start == item.start && last.custom_master == item.custom_master {
                         last.instances.end += 1;
+                        last.frosted |= item.frosted;
                         continue;
                     }
                 }
@@ -1280,6 +1289,7 @@ impl Batch {
                     instances: start..start + 1,
                     masked: item.masked,
                     custom_master: item.custom_master,
+                    frosted: item.frosted,
                 });
             }
             self.builtin_end = self.draws.len();
@@ -1358,6 +1368,7 @@ impl Batch {
                 instances: inst_start..instances.len() as u32,
                 masked,
                 custom_master: master,
+                frosted: false,
             });
             if master != 0 {
                 if let Some(last) = self.custom_ranges.last_mut()
@@ -1613,6 +1624,7 @@ struct Planner {
     /// The near and far pair also takes casters this close to the focus (for local maps).
     pair: f32,
     transparent: Batch,
+    transparent_layers: Vec<crate::render::Layer>,
     /// Layers that are blended into the surfaces they lie on.
     surface_layers: Batch,
     instances: Vec<Object>,
@@ -1909,6 +1921,7 @@ impl Planner {
             models,
             keys: stream.take_tracks(),
             opaque: Batch { boxed: Some(vec![]), ..Default::default() },
+            transparent_layers: vec![],
             viewmodel_opaque: Batch::default(),
             viewmodel_transparent: Batch::default(),
             viewmodel_sight: ViewmodelSight::Inherit,
@@ -1945,7 +1958,7 @@ impl Planner {
             focus: Vec3::ZERO,
             pair: 0.,
             strands: true,
-            transparent: Batch::default(),
+            transparent: Batch { reach: Some(vec![]), ..Default::default() },
             surface_layers: Batch::default(),
             instances: vec![],
             objects: vec![],
@@ -3310,6 +3323,13 @@ impl Planner {
         self.sorted_boxes.clear();
         self.sorted_boxes.extend(self.opaque.boxed.iter().flatten().map(|&i| self.boxes[i as usize]));
         self.transparent.compile(&self.objects, &mut self.instances, true);
+        let bends = |master| custom.as_ref().is_some_and(|c| c.bends_scene(master));
+        let reach = self.transparent.reach.as_deref().unwrap_or_default();
+        self.transparent_layers = if self.stats.bending > 0 {
+            crate::render::layers(&self.transparent.draws, reach, &sight.views().iter().map(|v| v.clip).collect::<Vec<_>>(), bends)
+        } else {
+            crate::render::in_turn(&self.transparent.draws, bends)
+        };
         self.surface_layers.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
@@ -4643,6 +4663,10 @@ impl Visuals {
     pub(crate) fn surface_layer_draws(&self) -> &[Draw] {
         &self.planner.surface_layers.draws
     }
+    /// The same draws in the layers that the views of the frame show them in.
+    pub(crate) fn transparent_layers(&self) -> &[crate::render::Layer] {
+        &self.planner.transparent_layers
+    }
     pub(crate) fn transparent_draws_slice(&self) -> &[Draw] {
         &self.planner.transparent.draws
     }
@@ -4966,6 +4990,7 @@ mod strand_tests {
             count: 3,
             distance: 0.,
             object: 0,
+            frosted: false,
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
             deferred: false,
@@ -4994,7 +5019,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0 };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO, boxed: 0, frosted: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

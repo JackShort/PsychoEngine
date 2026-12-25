@@ -129,6 +129,7 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::De
 }
 #[path = "opaque.rs"]
 pub(crate) mod opaque;
+pub(crate) use opaque::{Layer,in_turn,layers};
 // Surface pipelines are specialized from the material layout. An editor
 // swap introducing a new tier can replace this group alone.
 // Base `SurfacePrograms` contains ZERO custom Master Material WGSL, ZERO `@binding(16)`,
@@ -3325,8 +3326,7 @@ impl Renderer{
       i:usize,
       base_scene:Option<&BindGroup>,
       custom_scenes:&std::collections::BTreeMap<u32,BindGroup>,
-      from:(usize,u32),
-      to:(usize,u32),
+      runs:&[(usize,std::ops::Range<u32>)],
   ){
       let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
       let Some(((m,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
@@ -3334,10 +3334,8 @@ impl Renderer{
       if draws.is_empty(){return}
       m.bind_model_buffers(pass);
       let mut active_master:Option<u32>=None;
-      for (k,draw) in draws.iter().enumerate().skip(from.0){
-          if k>to.0||(k==to.0&&to.1<=draw.instances.start){break}
-          let instances=if k==from.0{from.1.max(draw.instances.start)}else{draw.instances.start}..if k==to.0{to.1}else{draw.instances.end};
-          if instances.is_empty(){continue}
+      for (k,instances) in runs{
+          let draw=&draws[*k];
           let eff=if draw.custom_master!=0
               &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend()).is_some()
               &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
@@ -3363,7 +3361,7 @@ impl Renderer{
               }
               active_master=Some(eff);
           }
-          pass.draw_indexed(draw.indices.clone(),0,instances);
+          pass.draw_indexed(draw.indices.clone(),0,instances.clone());
       }
   }
   /// Copies the picture so far for the glass and the bending surfaces that draw over it.
@@ -3378,14 +3376,14 @@ impl Renderer{
           }
       }
   }
-  /// Draws the transparent surfaces from back to front. With `scene`, a copy of the picture and its
-  /// blurred levels, the pass stops before each surface that bends what lies behind it and
-  /// takes that copy anew.
+  /// Draws the transparent surfaces layer by layer. With `scene`, a copy of the picture and its
+  /// blurred levels, each layer but the first has a pass of its own and takes that copy anew.
   #[allow(clippy::too_many_arguments)]
   pub(super) fn record_transparent(
       &self,
       e:&mut w::CommandEncoder,
       i:usize,
+      layers:&[opaque::Layer],
       targets:[&Image;4],
       scene:Option<(&Image,&[(w::TextureView,BindGroup)])>,
       base_scene:Option<&BindGroup>,
@@ -3393,23 +3391,20 @@ impl Renderer{
       timer:Option<w::RenderPassTimestampWrites<'_>>,
   ){
       let [color,motion,veil,depth]=targets;
-      let Some(m)=self.steady.world.visuals.as_ref()else{return};
-      let draws=m.transparent_draws_slice();
-      let custom=&self.steady.custom_materials;
-      let stops=if scene.is_some(){opaque::copy_stops(draws,|master|custom.bends_scene(master))}else{vec![]};
-      for k in 0..=stops.len(){
-          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,m.frosted());}
-          let from=if k==0{(0,0)}else{stops[k-1]};
-          let to=stops.get(k).copied().unwrap_or((draws.len(),0));
+      // Without a copy all of them share one pass.
+      let passes=layers.chunks(if scene.is_some(){1}else{layers.len().max(1)});
+      let last=passes.len().saturating_sub(1);
+      for (k,layers) in passes.enumerate(){
+          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].frosted);}
           let timestamp_writes=timer.as_ref().map(|t|w::RenderPassTimestampWrites{query_set:t.query_set,
               beginning_of_pass_write_index:t.beginning_of_pass_write_index.filter(|_|k==0),
-              end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==stops.len())})
+              end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==last)})
               .filter(|t|t.beginning_of_pass_write_index.is_some()||t.end_of_pass_write_index.is_some());
           let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
               timestamp_writes,
               color_attachments:&opaque::transparent_attachments(color,motion,veil,k>0),
               depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
-          self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,from,to);
+          for layer in layers{self.record_transparent_models(&mut pass,i,base_scene,custom_scenes,&layer.runs);}
       }
   }
   /// The depth of the scene. `share` names the whole pieces of models that it draws.
@@ -3779,6 +3774,8 @@ impl Renderer{
         if let Some(b)=behind{b.encode(&self.device,&mut pass,&p.behind,&r.uniform,(&v.hiz.view,&v.wide.view),false);}
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
+    // From here on to the end of the opaque scene in one list: see `Reel::turn`.
+    self.reel.turn(&self.device,e);
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
     let mut depth=z_attach_scene(&v.depth.view);
@@ -3811,7 +3808,6 @@ impl Renderer{
     if let Some(b)=behind{b.schedule(e);}
     let vis_active=!ids&&self.quality.has(quality::VIS_BUFFER)&&v.vis.is_some()
         &&geo.visuals.as_ref().is_some_and(|m|m.vis_supported&&m.cuts.is_some());
-    self.reel.turn(&self.device,e);
     if vis_active
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
@@ -3894,14 +3890,15 @@ impl Renderer{
                         color_attachments:&[attach(&v.color.view,true)],..Default::default()});
                     pass.set_pipeline(filter);pass.set_bind_group(0,inputs,&[]);pass.draw(0..3,0..1);
                 }
+                self.reel.turn(&self.device,e);
                 if refract{
                     journal.add(Pass::Refraction);
-                    Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.frosted());
+                    Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.transparent_layers().first().is_some_and(|l|l.frosted));
                 }
                 if through{
                 v.veiled.set(true);
                 if !refract{journal.add(Pass::Transparent);}
-                self.record_transparent(e,i,[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
+                self.record_transparent(e,i,m.transparent_layers(),[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
                     v.refract.as_ref(),&v.custom_refract,render(crate::timing::Timer::lighting_pair(4)));
                 }
             }

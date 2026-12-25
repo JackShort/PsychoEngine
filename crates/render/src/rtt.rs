@@ -1348,14 +1348,17 @@ impl Renderer {
                         pass.set_bind_group(0, inputs, &[]);
                         pass.draw(0..3, 0..1);
                     }
+                    // The layers of the frame are for its own views.
+                    let layers = super::in_turn(m.transparent_draws_slice(), |master| r.custom_materials.bends_scene(master));
                     if refract {
-                        Self::copy_scene(e, p, &slot.color, &slot.scene, &slot.scene_levels, m.frosted());
+                        Self::copy_scene(e, p, &slot.color, &slot.scene, &slot.scene_levels, layers[0].frosted);
                     }
                     if through {
                         slot.veiled.set(true);
                         self.record_transparent(
                             e,
                             probe_idx,
+                            &layers,
                             [&slot.color, &slot.motion, &slot.veil, &slot.depth],
                             refract.then_some((&slot.scene, &slot.scene_levels[..])),
                             slot.refract.as_ref(),
