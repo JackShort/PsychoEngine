@@ -296,7 +296,7 @@ impl<'a> Turn<'a>{
         let mut shared=Vec::with_capacity(12);
         shared.extend(view("sceneGraph"));
         shared.extend(["tick","seat","seed","dt","input","pressed","released","weather"].map(|name|(name,&self.frozen[name])));
-        shared.extend(["soundParameters","soundCursors","joints","subtick"].into_iter().filter_map(view));
+        shared.extend(["soundParameters","soundCursors","joints","subtick","sequenceState","sequenceEvents"].into_iter().filter_map(view));
         let plugins=self.frozen.get("nativePlugins").and_then(Value::as_object).into_iter().flatten()
             .filter(|(k,_)|spec.plugins.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
         let free=spec.spawn.iter().map(|pool|(pool.as_str(),self.free.get(pool).map_or(&[][..],Vec::as_slice))).collect();
@@ -508,10 +508,11 @@ impl<'a> Turn<'a>{
             for (k,b) in &m.bindings{
                 let owner=format!("{id}/{k}");
                 let spec=&self.plan.config.behaviors[&b.module];
+                let told=self.frozen.get("sequenceEvents").is_some()&&(spec.hooks.is_empty()||spec.hooks.contains("onSequence"));
                 let decision=spec.read.contains("Npc") && self.frozen["npc"]["agents"][id]["decide"]==true &&
                     (spec.hooks.is_empty()||spec.hooks.contains("onDecide")||spec.hooks.contains("onDecideBatch"));
                 if mode=="step"&&b.started&&b.enabled==b.active&&
-                    (!b.enabled||(!decision&&self.tick.saturating_sub(1)%spec.interval!=0&&!self.messages.contains_key(&owner)&&!self.due.contains_key(&owner)&&
+                    (!b.enabled||(!decision&&!told&&self.tick.saturating_sub(1)%spec.interval!=0&&!self.messages.contains_key(&owner)&&!self.due.contains_key(&owner)&&
                      !self.contacts.contains_key(id)&&!self.markers.contains_key(id))){continue}
                 by_module.entry((spec.priority,&b.module)).or_default().push(owner);
             }

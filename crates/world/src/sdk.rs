@@ -137,7 +137,7 @@ pub struct Plan{
     pub subscribers:Map<String,Vec<String>>,
 }
 pub const HOOKS:&[&str]=&["onSpawn","onStart","onEnable","onDisable","onDestroy","onTick","onBatch",
-    "onMessage","onTimer","onContact","onTrigger","onReload","onMarker","migrate","onDecide","onDecideBatch"];
+    "onMessage","onTimer","onContact","onTrigger","onReload","onMarker","onSequence","migrate","onDecide","onDecideBatch"];
 pub const BUILTINS:&[&str]=&["Transform","Body","Visual","Driver","Animation","Light","Emitter","Npc","Level"];
 fn check_names<'a>(names:impl IntoIterator<Item=&'a String>)->Result<()>{
     for k in names{if !valid_id(k)||matches!(k.as_str(),"constructor"|"prototype"|"__proto__"|"world"){return Err(format!("invalid SDK name {k}"))}}Ok(())

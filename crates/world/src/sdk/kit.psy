@@ -6,7 +6,7 @@
 // from variables that hold nothing between calls. A script can't leave anything on them: they
 // are frozen. The context itself is a new object in every call.
 const __engineKit=(()=>{
-  let frame,free,rows,mode,actorsBuilt,cursors,soundParameters,joints,nativePlugins
+  let frame,free,rows,mode,actorsBuilt,cursors,soundParameters,joints,nativePlugins,playing,sequenceEvents
   const places=[]
   function getActors(){
     if(actorsBuilt)return actorsBuilt
@@ -64,6 +64,7 @@ const __engineKit=(()=>{
       soundValue:name=>typeof name==="string"&&typeof soundParameters[name]==="number"?soundParameters[name]:null,
       soundCursor:id=>typeof id==="string"&&cursors[id]?.instance===id?structuredClone(cursors[id]):null,
       joint:id=>typeof id==="string"&&Object.hasOwn(joints,id)?{...joints[id]}:null,
+      sequence:()=>playing?{...playing}:null,
       span:(name,work)=>{
         __engineTelemetry("begin",name,self.owner)
         try{return work()}finally{__engineTelemetry("end",name,self.owner)}
@@ -214,6 +215,9 @@ const __engineKit=(()=>{
       stopSound:(stop,offsetSamples=0)=>command("sound",{value:{stop,offsetSamples}}),
       moveSound:(instance,at,options={})=>command("sound",{value:{...options,move:instance,at}}),
       soundControl:(instance,action,options={})=>command("sound",{value:{...options,instance,action}}),
+      playSequence:(play,options={})=>command("sequence",{value:{...options,play}}),
+      skipSequence:()=>command("sequence",{value:{skip:true}}),
+      stopSequence:()=>command("sequence",{value:{stop:true}}),
       event:(kind,detail=null)=>command("event",{value:{kind,detail}}),
       finish:(win,reason)=>command("finish",{value:{win,reason}})
     })
@@ -242,6 +246,8 @@ const __engineKit=(()=>{
     cursors=f.soundCursors||{};delete f.soundCursors
     soundParameters=f.soundParameters||{};delete f.soundParameters
     joints=f.joints||{};delete f.joints
+    playing=f.sequenceState;delete f.sequenceState
+    sequenceEvents=f.sequenceEvents||[];delete f.sequenceEvents
     nativePlugins=f.nativePlugins||{};delete f.nativePlugins
     const tasks=rows.map((row,i)=>places[i].bind(row))
     const list=tasks.map(t=>t.ctx)
@@ -254,6 +260,7 @@ const __engineKit=(()=>{
       }else{
         for(const timer of root.due)if(batch.onTimer){frame.__handler="onTimer";batch.onTimer(root,timer)}
         for(const event of root.messages)if(batch.onMessage){frame.__handler="onMessage";batch.onMessage(root,event)}
+        for(const event of sequenceEvents)if(batch.onSequence){frame.__handler="onSequence";batch.onSequence(root,{...event})}
         const view={...frame,...root}
         delete view.__handler
         // Every named joint by name. The readings are copied when first used,
@@ -322,6 +329,7 @@ const __engineKit=(()=>{
             for(const e of c.messages)invoke("onMessage",c,e)
             for(const e of c.contacts)invoke(e.sensor?"onTrigger":"onContact",c,e)
             for(const e of c.markers)invoke("onMarker",c,e)
+            for(const e of sequenceEvents)invoke("onSequence",c,{...e})
           }
           const thinking=group.filter(c=>c.enabled&&c.npc?.decide)
           if(thinking.length&&frame.batch&&accepts("onDecideBatch")&&typeof batch.onDecideBatch==="function"){
@@ -347,7 +355,8 @@ const __engineKit=(()=>{
             return c.enabled&&(c.due.length&&has("onTimer")||
                 c.messages.length&&has("onMessage")||
                 c.contacts.length&&(has("onTrigger")||has("onContact"))||
-                c.markers.length&&has("onMarker")||c.npc?.decide&&decision)
+                c.markers.length&&has("onMarker")||
+                sequenceEvents.length&&has("onSequence")||c.npc?.decide&&decision)
           }
           let start=0
           for(let i=1;i<list.length;i++)if(precedesTick(list[i])){
@@ -361,7 +370,7 @@ const __engineKit=(()=>{
     const [visits,matched]=__engineWorld("stats")
     const answer={output,results:tasks.map(t=>t.report()),visits,matched}
     for(let i=0;i<tasks.length;i++)places[i].release()
-    frame=free=rows=mode=actorsBuilt=cursors=soundParameters=joints=nativePlugins=undefined
+    frame=free=rows=mode=actorsBuilt=cursors=soundParameters=joints=nativePlugins=playing=sequenceEvents=undefined
     return answer
   }
   // A call that stopped to have a library loaded leaves these behind.

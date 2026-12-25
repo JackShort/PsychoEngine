@@ -470,6 +470,62 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     r.advance(3).unwrap();
     assert!(play(&r).missed_cuts(11,15).camera&&!play(&r).missed_cuts(12,15).camera);
 }
+#[test]fn behaviors_start_sequences_and_hear_of_them(){
+    let mut p=project("return {step(f){return {state:f.state}},onSequence(c,e){c.state.log=[...(c.state.log||[]),c.tick+':'+e.type+(e.label||'')]}}");
+    let host="return {onTick(c){if(c.tick===1){c.state.before=JSON.stringify(c.sequence());c.playSequence('intro',{skip:true,holdInput:true})}\
+        if(c.tick===12){c.state.during=JSON.stringify(c.sequence());c.skipSequence()}\
+        if(c.tick===20)c.playSequence('glide',{blendIn:3});if(c.tick===30)c.stopSequence()}}";
+    // Runs in one tick of a hundred, and in those in which it is told something.
+    let ear="return {onTick(c){},onSequence(c,e){c.state.heard+=c.tick+e.type[0]+' ';c.state.at=c.sequence()?.name||''}}";
+    let play_=p.game.play.as_mut().unwrap();
+    play_.sdk=Some(serde_json::from_value(json!({"version":1,"behaviors":{
+        "host":{"script":"host","state":{"type":"object","properties":{"before":{"type":"string","default":""},"during":{"type":"string","default":""}}}},
+        "ear":{"script":"ear","interval":100,"batch":true,"hooks":["onTick","onSequence"],"state":{"type":"object","properties":{
+            "heard":{"type":"string","default":""},"at":{"type":"string","default":""}}}},
+        "deaf":{"script":"ear","interval":100,"hooks":["onTick"],"state":{"type":"object","properties":{
+            "heard":{"type":"string","default":""},"at":{"type":"string","default":""}}}}}})).unwrap());
+    for (id,modules) in [("mover",json!({"a":{"module":"host"},"b":{"module":"ear"}})),("lamp",json!({"b":{"module":"ear"},"c":{"module":"deaf"}}))]{
+        let e=p.scene.entities.iter_mut().find(|e|e.id==id).unwrap();
+        e.components.driver=Some(serde_json::from_value(json!({"bindings":modules})).unwrap());
+    }
+    p.scripts.insert("host".into(),host.into());
+    p.scripts.insert("ear".into(),ear.into());
+    let code=cook_rules(&crate::sdk::link(&p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let mut r=Run::new(&p,&code,21,0).unwrap();
+    r.advance(40).unwrap();
+    let state=|owner:&str|{let (id,k)=owner.split_once('/').unwrap();json!(play(&r).sdk)["members"][id]["bindings"][k]["state"].clone()};
+    let host=state("mover/a");
+    assert_eq!(host["before"],"null");
+    let during:Value=serde_json::from_str(host["during"].as_str().unwrap()).unwrap();
+    assert_eq!((&during["shot"],during["frame"].as_f64(),&during["canSkip"]),(&json!("wide"),Some(10.),&json!(true)));
+    for owner in ["mover/b","lamp/b"]{
+        let v=state(owner);
+        assert_eq!((v["heard"].as_str().unwrap(),v["at"].as_str().unwrap()),("2s 12m 13s 13m 13m 13e 21s 31s ",""),"{owner}");
+    }
+    assert_eq!(state("lamp/c")["heard"],"");
+    assert_eq!(log(&r),["2:start","12:markerearly","13:skip","13:markerlate","13:markerlast","13:end","21:start","31:stop"]);
+}
+#[test]fn many_behaviors_hear_the_largest_skip(){
+    let mut p=project("return {step(f){return {state:f.state}}}");
+    p.game.budgets=Some(serde_json::from_value(json!({"target":"web"})).unwrap());
+    let markers=(0..64).map(|i|json!({"frame":10,"label":format!("m{i}")})).collect::<Vec<_>>();
+    let triggers=(0..32).map(|_|json!({"frame":9,"name":"boom"})).collect::<Vec<_>>();
+    let play_=p.game.play.as_mut().unwrap();
+    play_.sequences.insert("full".into(),json!({"version":1,"fps":[60,1],"triggers":triggers,"markers":markers,"shots":[{"id":"a","range":[0,60],"camera":"high"}]}));
+    play_.sdk=Some(serde_json::from_value(json!({"version":1,"behaviors":{"ear":{"script":"ear","hooks":["onSequence"],
+        "state":{"type":"object","properties":{"n":{"type":"integer","default":0}}}},"host":{"script":"host","hooks":["onTick"]}}})).unwrap());
+    p.scripts.insert("ear".into(),"return {onSequence(c,e){c.state.n+=1}}".into());
+    p.scripts.insert("host".into(),"return {onTick(c){if(c.tick===1)c.playSequence('full',{skip:true});if(c.tick===3)c.skipSequence()}}".into());
+    for i in 0..50{
+        p.scene.entities.push(serde_json::from_value(json!({"id":format!("ear{i}"),"name":"Ear","components":{"Driver":{"bindings":{"ear":{"module":"ear"}}}}})).unwrap());
+    }
+    p.scene.entities.iter_mut().find(|e|e.id=="lamp").unwrap().components.driver=Some(serde_json::from_value(json!({"bindings":{"host":{"module":"host"}}})).unwrap());
+    let code=cook_rules(&crate::sdk::link(&p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let mut r=Run::new(&p,&code,21,0).unwrap();
+    r.advance(10).unwrap();
+    // Start, skip, 64 markers and the end.
+    for i in 0..50{assert_eq!(json!(play(&r).sdk)["members"][format!("ear{i}")]["bindings"]["ear"]["state"]["n"],67);}
+}
 #[test]fn a_live_edit_ends_a_sequence_that_is_gone(){
     let mut p=project(&script("if(f.tick===1)out.sequence={play:'intro',holdInput:true}"));
     let mut r=start(&p);
