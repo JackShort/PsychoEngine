@@ -127,6 +127,8 @@ fn gz(bytes:&[u8])->Result<Vec<u8>>{
 pub struct ExportOptions {
     pub compressed_only: bool,
     pub max_file_bytes: Option<u64>,
+    /// Files without compressed copies, for a build that no web server ever sends.
+    pub(crate) originals: bool,
 }
 impl ExportOptions {
     /// Named ceilings can be tightened, but never silently relaxed.
@@ -156,6 +158,7 @@ impl ExportOptions {
                 None => false,
             },
             max_file_bytes,
+            originals: false,
         };
         options.validate()?;
         Ok(options)
@@ -251,6 +254,11 @@ fn emit_by(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions,wri
            return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes,write);
        }
    }
+   if options.originals&&!is_discovery{
+       check_limit(name,data.len(),options.max_file_bytes)?;
+       write(&local(dir,name)?,data)?;
+       return Ok(json!({"path":name,"sha256":sha(data),"bytes":data.len(),"transfer":data.len(),"startup":startup,"type":mime(name)}));
+   }
    let compressed=gz(data)?;
    if !options.compressed_only&&can_only
        &&options.max_file_bytes.is_some_and(|max|data.len() as u64>max||compressed.len() as u64>max)
@@ -315,11 +323,15 @@ pub fn export_with(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String
 pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,steps:&Steps)->Result<Value>{
     export_incremental_with_options(p,project_dir,dest,files,previous,ExportOptions::default(),steps)
 }
-pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,options:ExportOptions,steps:&Steps)->Result<Value>{
+pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,mut options:ExportOptions,steps:&Steps)->Result<Value>{
    steps.begin();
    options.validate()?;
+   // `export.web` refuses a build for the desktop, so nothing would ever ask for
+   // the compressed copies. A city has 65,000 files, and theirs took 2 GB.
+   options.originals=p.budgets().is_native()&&!options.active();
    ensure!(previous.is_none()||!dest.exists(),"reuse requires an empty staging area");
    let mut reuse=reuse::Reuse::default();
+   reuse.originals=options.originals;
    let mut crowded=None;
    reuse.previous=if options.active(){None}else{previous};
    let portable=!p.ui.is_null();
@@ -395,7 +407,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       files.insert(name.clone(),fs::read(local(temp,&name)?)?);
    }
 
-   let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
+   let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());if options.originals{hash.update(b"originals");}hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
    let list:Vec<_>=files.iter().collect();
    let digests=each(&list,|(_,data)|Ok(blake3::hash(data)))?;
    for ((name,_),digest) in list.iter().zip(digests){hash.update(name.as_bytes());hash.update(digest.as_bytes());}
@@ -459,7 +471,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let data=serde_json::to_vec(&manifest)?;
    initial_bytes+=gz(&data)?.len()as u64;
    let preferred=initial_bytes-savings;
-   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes};
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes,..Default::default()};
    // All immutable files are materialized before the two discovery documents are replaced.
    emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
    emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
@@ -523,7 +535,7 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
        fs::copy(from,to)?;
    }
    let data=serde_json::to_vec(&manifest)?;
-   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes};
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes,..Default::default()};
    emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
    emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
    Ok((verify(dest)?,compressed_only_files))
@@ -551,7 +563,7 @@ pub fn mark_debug_draw(dest:&Path,max_file_bytes:Option<u64>)->Result<Value>{
    let folder=format!("app-{}",manifest["build"].as_str().context("missing build id")?);
    manifest["debugDraw"]=json!(true);
    let data=serde_json::to_vec(&manifest)?;
-   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes};
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes,..Default::default()};
    emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
    emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
    verify(dest)
@@ -606,6 +618,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<
    let build=manifest["build"].as_str().context("missing build id")?;
    ensure!(build.len()==20&&build.bytes().all(|c|c.is_ascii_hexdigit()),"bad build ID");
    let folder=format!("app-{build}");
+   let desktop=manifest["target"]=="native";
    ensure!(manifest["entry"]["path"]=="index.html","invalid entry");
    let bytes=fs::read(local(dest,"manifest.json")?)?;
    ensure!(fs::read(local(dest,&format!("{folder}/manifest.json"))?)?==bytes,"inconsistent manifests");
@@ -661,6 +674,10 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<
        }
        if !copies{return Ok(layout);}
        let gzip=item["gzipSha256"].as_str();
+       if gzip.is_none()&&desktop&&name!="index.html"{
+           ensure!(item["transfer"]==item["bytes"]&&item.get("brotli").is_none(),"unexpected compressed copy: {name}");
+           return Ok(layout);
+       }
        ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
        let transfer=item["transfer"].as_u64().filter(|&n|n>0)
            .with_context(||format!("invalid transfer size: {name}"))?;
@@ -866,21 +883,21 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     };
     fs::create_dir_all(&programs)?;
     fs::create_dir_all(&content)?;
-    let mut files=serde_json::Map::new();
-    for (name,item) in sealed["files"].as_object().context("missing files")?{
-        if browser_only(name){continue}
+    let listed:Vec<_>=sealed["files"].as_object().context("missing files")?.iter().filter(|(name,_)|!browser_only(name)).collect();
+    let mut files:serde_json::Map<_,_>=each(&listed,|(name,item)|{
         let only=item["brotli"]["only"]==1;
-        let file=if only{format!("{name}.br")}else{name.clone()};
-        let data=fs::read(local(dir,&format!("{app}/{file}"))?).with_context(||format!("missing sealed file {file}"))?;
-        let expected=if only{&item["brotli"]["sha256"]}else{&item["sha256"]};
-        ensure!(*expected==sha(&data),"sealed {name} differs from the build");
+        let file=if only{format!("{name}.br")}else{name.to_string()};
         let to=local(&content,&file)?;
         fs::create_dir_all(to.parent().context("missing parent")?)?;
-        fs::write(to,data)?;
+        // Where the disk can, the copy shares its blocks with the build. A large
+        // level would take gigabytes otherwise.
+        fs::copy(local(dir,&format!("{app}/{file}"))?,&to).with_context(||format!("missing sealed file {file}"))?;
+        let expected=if only{&item["brotli"]["sha256"]}else{&item["sha256"]};
+        ensure!(*expected==sha(&fs::read(&to)?),"sealed {name} differs from the build");
         let mut entry=json!({"path":name,"sha256":item["sha256"],"bytes":item["bytes"],"type":item["type"]});
         if only{entry["brotli"]=item["brotli"].clone()}
-        files.insert(name.clone(),entry);
-    }
+        Ok((name.to_string(),entry))
+    })?.into_iter().collect();
     ensure!(files.contains_key("world.json")&&files.contains_key("orders.psbc"),"the build has no simulation");
     if let Some(icon)=&icon{
         ensure!(!files.contains_key(NATIVE_ICON),"the build already has a file named {NATIVE_ICON}");
@@ -1035,7 +1052,7 @@ mod tests {
         assert_eq!(ExportOptions::from_args(&json!({"deliveryProfile":"portable"}))?,ExportOptions::default());
         for mib in [10,25] {
             let mut args=json!({"deliveryProfile":format!("static-{mib}mib"),"compressedOnly":true});
-            assert_eq!(ExportOptions::from_args(&args)?,ExportOptions{compressed_only:true,max_file_bytes:Some(mib<<20)});
+            assert_eq!(ExportOptions::from_args(&args)?,ExportOptions{compressed_only:true,max_file_bytes:Some(mib<<20),..Default::default()});
             args["maxFileBytes"]=json!(4096);
             assert_eq!(ExportOptions::from_args(&args)?.max_file_bytes,Some(4096));
             args["maxFileBytes"]=json!((mib<<20)+1);
@@ -1238,12 +1255,50 @@ mod tests {
         emit(&full, "index.html", initial, true)?;
         verify(&full)?;
 
+        // The same for the desktop: only the three documents that a browser asks for first have copies.
+        let desktop = full.with_file_name("desktop");
+        fs::create_dir_all(&desktop)?;
+        let mut native = manifest.clone();
+        native["target"] = json!("native");
+        for (key, data, startup) in &entries_raw {
+            let options = ExportOptions { originals: true, ..Default::default() };
+            native["files"][*key] = emit_with_options(&desktop, &format!("{folder}/{key}"), data, *startup, options)?;
+        }
+        let seal = |manifest: &Value| -> Result<Value> {
+            let bytes = serde_json::to_vec(manifest)?;
+            emit(&desktop, &format!("{folder}/manifest.json"), &bytes, true)?;
+            emit(&desktop, "manifest.json", &bytes, true)?;
+            emit(&desktop, "index.html", initial, true)?;
+            verify(&desktop)
+        };
+        seal(&native)?;
+        assert!(!desktop.join(format!("{folder}/player_bg.wasm.gz")).exists() && !desktop.join(format!("{folder}/player_bg.wasm.br")).exists());
+        let (_, served) = crate::collection::inspect(&desktop)?;
+        assert!(served[&format!("{folder}/player_bg.wasm")] == crate::collection::Encoding::Plain && served["index.html"] == crate::collection::Encoding::Gzip);
+        let player = Player { target: crate::desktop::Target::host(), bytes: fs::read(std::env::current_exe()?)?, notices: b"notices".to_vec(), extras: vec![], warnings: vec![] };
+        native["files"]["interface.pui"] = emit_with_options(&desktop, &format!("{folder}/interface.pui"), b"pui", true, ExportOptions { originals: true, ..Default::default() })?;
+        seal(&native)?;
+        let app = full.with_file_name("app");
+        fs::create_dir_all(&app)?;
+        export_native(&desktop, &app, &player, &NativeOptions::default())?;
+        assert_eq!(fs::read(app.join("content/scenery/bunker.mesh"))?, big_mesh);
+        // A build for browsers can't leave them out, and a changed file is found.
+        native["target"] = json!("any");
+        assert!(seal(&native).unwrap_err().to_string().contains("gzip digest"));
+        native["target"] = json!("native");
+        seal(&native)?;
+        fs::write(desktop.join(format!("{folder}/scenery/bunker.mesh")), &small_mesh)?;
+        assert!(verify(&desktop).is_err());
+        let broken = full.with_file_name("broken");
+        fs::create_dir_all(&broken)?;
+        assert!(export_native(&desktop, &broken, &player, &NativeOptions::default()).unwrap_err().to_string().contains("differs from the build"));
+
         // 1. Threshold mode: only the deferred 120 KiB bunker mesh exceeds 60 KiB.
         fs::create_dir_all(&capped)?;
         let (capped_proof, converted) = copy_export_with_options(
             &full,
             &capped,
-            ExportOptions { compressed_only: false, max_file_bytes: Some(60_000) },
+            ExportOptions { compressed_only: false, max_file_bytes: Some(60_000), ..Default::default() },
         )?;
         assert_eq!(converted, 1);
         assert_eq!(capped_proof["build"], build);
@@ -1273,7 +1328,7 @@ mod tests {
         let (_, all_converted) = copy_export_with_options(
             &full,
             &all_compressed,
-            ExportOptions { compressed_only: true, max_file_bytes: None },
+            ExportOptions { compressed_only: true, max_file_bytes: None, ..Default::default() },
         )?;
         assert_eq!(all_converted, 3);
         for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/bunker.mesh"] {
@@ -1297,7 +1352,7 @@ mod tests {
         assert_eq!(report["hosted"]["omittedGzip"], omitted);
         assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
         assert_eq!(report["hosted"]["verifiedFiles"], copies.len());
-        assert!(verify_hosted(&all_compressed,ExportOptions{compressed_only:false,max_file_bytes:Some(1024)}).is_err());
+        assert!(verify_hosted(&all_compressed,ExportOptions{compressed_only:false,max_file_bytes:Some(1024),..Default::default()}).is_err());
         let sidecar=all_compressed.join("index.html.gz");
         fs::write(&sidecar,b"invalid gzip")?;
         assert!(hosted().is_err());
@@ -1323,7 +1378,7 @@ mod tests {
         assert!(capped_manifest.get("debugDraw").is_none());
         let marked = capped.parent().unwrap().join("marked");
         fs::create_dir_all(&marked)?;
-        let limit = ExportOptions { compressed_only: false, max_file_bytes: Some(60_000) };
+        let limit = ExportOptions { compressed_only: false, max_file_bytes: Some(60_000), ..Default::default() };
         let (plain_proof, _) = copy_export_with_options(&full, &marked, limit)?;
         let marked_proof = mark_debug_draw(&marked, limit.max_file_bytes)?;
         let marked_manifest: Value = crate::project::json_file(marked.join("manifest.json"))?;
@@ -1352,7 +1407,7 @@ mod tests {
         assert!(copy_export_with_options(
             &full,
             &too_small,
-            ExportOptions { compressed_only: false, max_file_bytes: Some(1024) },
+            ExportOptions { compressed_only: false, max_file_bytes: Some(1024), ..Default::default() },
         ).is_err());
         Ok(())
     }

@@ -54,6 +54,9 @@ fn mount(entries: &mut Entries, root: &Path, prefix: &str) -> Result<Value> {
         }
         let encoding = if file.get("brotli").is_some() {
             Encoding::Brotli
+        } else if file.get("gzipSha256").is_none() && file["transfer"] == file["bytes"] {
+            // A build for the desktop has no compressed copies.
+            Encoding::Plain
         } else {
             Encoding::Gzip
         };

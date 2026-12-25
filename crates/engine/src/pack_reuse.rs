@@ -29,6 +29,8 @@ pub(crate) struct Previous {
 #[derive(Default)]
 pub(super) struct Reuse {
     pub previous: Option<Previous>,
+    /// The new build has no compressed copies, see `ExportOptions::originals`.
+    pub originals: bool,
     hits: u64,
     linked_files: u64,
     linked_bytes: u64,
@@ -63,6 +65,7 @@ impl Reuse {
         (m["wire"] == WIRE_FORMAT
             && item["startup"] == startup
             && item["brotli"].get("only").is_none()
+            && item.get("gzipSha256").is_none() == self.originals
             && item["type"] == mime(key)
             && item["bytes"] == data.len() as u64
             && m["build"].as_str().is_some_and(|id| item["path"] == format!("app-{id}/{key}"))
@@ -104,7 +107,7 @@ impl Reuse {
                 Err(_) => self.misses += 1,
             }
         }
-        super::emit(dest, name, data, startup)
+        super::emit_with_options(dest, name, data, startup, super::ExportOptions { originals: self.originals, ..Default::default() })
     }
     /// Take what is the same from an immutable build by cloning its whole
     /// folder. A large scene has tens of thousands of files, and macOS takes
@@ -181,7 +184,10 @@ fn sweep(folder: &Path, prefix: &str, keep: &mut impl FnMut(&str, u64) -> bool) 
 }
 /// The copies of a file in a build, and their sizes.
 fn encodings(item: &Value) -> Vec<(&'static str, &Value)> {
-    let mut list = vec![("", &item["bytes"]), (".gz", &item["transfer"])];
+    let mut list = vec![("", &item["bytes"])];
+    if item.get("gzipSha256").is_some() {
+        list.push((".gz", &item["transfer"]));
+    }
     if let Some(br) = item.get("brotli") {
         list.push((".br", &br["bytes"]));
     }
@@ -221,10 +227,10 @@ fn link_item(root: &Path, dest: &Path, name: &str, item: &Value) -> Result<(u64,
 }
 fn copy_item(root: &Path, dest: &Path, name: &str, item: &Value) -> Result<u64> {
     let old = item["path"].as_str().context("missing asset path")?;
-    let mut encodings = vec![
-        ("", &item["bytes"], &item["sha256"]),
-        (".gz", &item["transfer"], &item["gzipSha256"]),
-    ];
+    let mut encodings = vec![("", &item["bytes"], &item["sha256"])];
+    if let Some(digest) = item.get("gzipSha256") {
+        encodings.push((".gz", &item["transfer"], digest));
+    }
     if let Some(br) = item.get("brotli") {
         encodings.push((".br", &br["bytes"], &br["sha256"]));
     }
@@ -371,6 +377,49 @@ mod tests {
         assert_eq!(rebuilt["sha256"], item["sha256"]);
         assert_eq!(reuse.misses, 1);
         assert_eq!(fs::read(dst2.0.join(&next))?, data);
+        Ok(())
+    }
+
+    /// A build for the desktop has the originals alone, and lends and borrows nothing else.
+    #[test]
+    fn a_build_without_compressed_copies_shares_only_with_its_kind() -> Result<()> {
+        let data = |k: usize| (0..9_000).map(|i| ((i * 29 + i / 17 + k) % 101) as u8).collect::<Vec<_>>();
+        let files: BTreeMap<_, _> = (0..90).map(|k| (format!("scenery/{k}.mesh"), data(k))).collect();
+        let list = files.iter().collect::<Vec<_>>();
+        for originals in [true, false] {
+            let options = super::super::ExportOptions { originals, ..Default::default() };
+            let src = scratch()?;
+            let mut items = serde_json::Map::new();
+            for (key, bytes) in &files {
+                items.insert(key.clone(), super::super::emit_with_options(&src.0, &format!("app-prev/{key}"), bytes, false, options)?);
+            }
+            assert_eq!(fs::read_dir(src.0.join("app-prev/scenery"))?.count(), if originals { 90 } else { 180 });
+            for next in [true, false] {
+                for mode in [ReuseMode::DevImmutable, ReuseMode::Isolated] {
+                    let dst = scratch()?;
+                    let mut reuse = Reuse {
+                        previous: Some(Previous { root: src.0.clone(), manifest: json!({"wire":WIRE_FORMAT,"build":"prev","files":items}), mode }),
+                        originals: next,
+                        ..Default::default()
+                    };
+                    let adopted = reuse.adopt(&dst.0, "app-next", &list, |_| false)?;
+                    let whole = cfg!(target_os = "macos") && mode == ReuseMode::DevImmutable && next == originals;
+                    assert_eq!(adopted.len(), if whole { 90 } else { 0 });
+                    for (key, bytes) in &files {
+                        let name = format!("app-next/{key}");
+                        let lent = mode == ReuseMode::DevImmutable && next == originals;
+                        assert_eq!(reuse.lends(key, bytes, false), lent);
+                        let item = match adopted.get(key) {
+                            Some(item) => item.clone(),
+                            None => reuse.emit(&dst.0, key, &name, bytes, false)?,
+                        };
+                        let there = ["", ".gz", ".br"].map(|s| dst.0.join(format!("{name}{s}")).exists());
+                        assert_eq!(there, [true, !next, false], "{name}");
+                        assert_eq!(item["transfer"] == item["bytes"], next);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
