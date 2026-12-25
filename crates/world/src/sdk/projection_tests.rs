@@ -108,6 +108,8 @@ fn vm_costs_are_measurements_only() {
     for key in ["enterMs", "marshalMs", "invokeMs", "detachMs", "leaveMs"] {
         assert!(timings[key].as_f64().unwrap() >= 3.);
     }
+    let steps = stats["rows"][0]["instructions"].as_u64().unwrap();
+    assert!(steps > 0 && steps <= stats["rows"][0]["instructionBudget"].as_u64().unwrap());
     let mut live = run(&p);
     live.observe(Some(clock));
     live.instrument(true);
@@ -115,6 +117,8 @@ fn vm_costs_are_measurements_only() {
     let sample = live.profiles().markers().next().unwrap();
     assert!(sample["costs"]["vm"]["invokeMs"].is_number());
     assert!(sample["costs"]["heapBeforeBytes"].is_null());
+    let counted = live.profiles().markers().filter_map(|m| m["costs"]["instructions"].as_u64());
+    assert_eq!(counted.sum::<u64>(), steps, "the count must not depend on what else is measured");
     assert_eq!(r.recording(), live.recording());
 }
 #[test]

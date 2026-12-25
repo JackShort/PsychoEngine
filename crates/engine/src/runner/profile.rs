@@ -59,6 +59,7 @@ fn values(row: &Value, mut push: impl FnMut(&str, &str, f64)) {
             ("queryVisits", "visits", "entities"),
             ("queryMatches", "matches", "entities"),
             ("commands", "commands", "commands"),
+            ("instructions", "instructions", "steps"),
         ] {
             if let Some(x) = row["costs"][field].as_f64() {
                 push(&format!("{label}.{module}"), unit, x)
@@ -431,7 +432,7 @@ pub(super) fn inspect(mut live: Live, a: &Value) -> Result<Value> {
         "attribution":"CPU intervals and multi-row batches are shared. owner selects script markers only. Module time includes VM marshalling. selfMs subtracts directly nested spans.",
         "scope":"rows are whole replay. Selected metrics count invocations or marks separately. Telemetry coverage and callback costs describe the retained replay recorder.",
         "overhead":"hostCallbackMs excludes VM conversions, buffering and export. Request pairs for a matched timing trial.",
-        "unavailable":["GPU and browser presentation in headless mode","Exact retired VM instructions and allocation counts"]
+        "unavailable":["GPU and browser presentation in headless mode","VM allocation counts"]
     });
     let mut trial = None;
     if selected {
