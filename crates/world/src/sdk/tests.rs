@@ -605,6 +605,42 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
     assert!(error.contains("missing write capability for Body"),"{error}");
 }
 
+/// It sleeps with what it watches. Messages still come.
+#[test]
+fn a_binding_that_watches_others_runs_when_one_of_them_moves() {
+    let motion="return {onTick(c){c.state.n++;c.change(c.me,{translation:[0,c.state.n,0]})},onMessage(c){c.state.starts++}}";
+    let mut p=build(r#"return {step(f){
+        if(f.tick===20)f.send("a","ping",1,"move")
+        return {state:f.state,actors:f.tick>=5&&f.tick<8?{b:{translation:[f.tick,0,0]}}:{}}
+    }}"#,motion,false);
+    let watch=|p:&mut Project,id:&str|p.scene.entities.iter_mut().find(|e|e.id=="a").unwrap().components.driver.as_mut().unwrap().bindings.get_mut("move").unwrap().watch=[id.to_owned()].into();
+    // The other binding would move what is watched.
+    p.scene.entities.iter_mut().find(|e|e.id=="b").unwrap().components.driver.as_mut().unwrap().bindings.clear();
+    watch(&mut p,"nobody");
+    assert!(sdk::link(&p,&p.scripts[&p.game.rules]).and_then(|_|Run::new(&p,&cook_rules(&sdk::link(&p,&p.scripts[&p.game.rules])?).unwrap(),21,0)).err().unwrap().contains("missing watched actor nobody"));
+    watch(&mut p,"b");
+    let state=|r:&Run|{let s=&r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["a"].bindings["move"].state;(s["n"].as_i64().unwrap(),s["starts"].as_i64().unwrap())};
+    let mut r=run(&p);
+    let mut seen=vec![];
+    for _ in 0..12{r.advance(1).unwrap();seen.push(state(&r).0);}
+    assert_eq!(seen,[0,0,0,0,0,1,2,3,3,3,3,3]);
+    r.advance(20).unwrap();
+    assert_eq!(state(&r),(3,1));
+
+    // A body that falls and comes to rest.
+    p.game.play.as_mut().unwrap().physics=serde_json::from_value(json!({"gravity":[0,-9.81,0]})).unwrap();
+    for (id,kind,y) in [("ball","dynamic",1.),("floor","static",0.)]{
+        p.scene.entities.push(serde_json::from_value(json!({"id":id,"name":id,"components":{"Transform":{"translation":[30,50.+y,0]},
+            "Body":{"kind":kind,"shape":{"type":"box","halfExtents":[0.3,0.3,0.3]},"terrain":false}}})).unwrap());
+    }
+    watch(&mut p,"ball");
+    let mut r=run(&p);
+    r.advance(200).unwrap();
+    let n=state(&r).0;
+    assert!((10..150).contains(&n),"{n}");
+    r.advance(200).unwrap();
+    assert_eq!(state(&r).0,n);
+}
 #[test]
 fn a_step_reads_joints_by_name_from_the_first_tick() {
     let mut p=build(r#"return {step(f){

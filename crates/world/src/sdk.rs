@@ -69,6 +69,8 @@ impl Default for Behavior{
 pub struct Binding{
     pub module:String,pub params:Value,pub state:Value,pub disabled:bool,
     pub controls:Set<String>,
+    /// With names here `onTick` and `onBatch` wait until one of these moves.
+    #[serde(skip_serializing_if="Set::is_empty")]pub watch:Set<String>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,Ord,PartialOrd)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +193,7 @@ impl Config{
                     for other in &b.controls{
                         if p.by_id(other).is_none_or(|e|!self.uses_scene_graph()&&e.components.driver.is_none()&&e.components.body.is_none()&&e.components.plugin_data.is_empty()){return Err(format!("{key}/{id}: missing controlled actor {other}"))}
                     }
+                    if let Some(other)=b.watch.iter().find(|other|p.by_id(other).is_none()){return Err(format!("{key}/{id}: missing watched actor {other}"))}
                 }
                 for(k,v)in &d.components{
                     self.components.get(k).ok_or_else(||format!("{key}: missing component schema {k}"))?.value(&format!("{key}.{k}"),v)?;

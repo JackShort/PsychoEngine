@@ -27,6 +27,8 @@ struct Turn<'a>{
     timers:Map<String,Vec<String>>,
     contacts:Map<String,Vec<Value>>,frozen:Value,free:std::sync::Arc<Map<String,Vec<Handle>>>,
     all_visible:world_view::Visible,markers:Map<String,Value>,
+    /// The owners that watch actors of which none moves.
+    quiet:Set<String>,
     remaining:u32,bytes:usize,
 }
 #[derive(Deserialize)]
@@ -186,9 +188,13 @@ impl<'a> Turn<'a>{
         let sg=plan.config.uses_scene_graph();
         let mut all_visible=Vec::with_capacity(store.members.len());
         let mut marker_actors:Vec<&str>=Vec::new();
+        let mut quiet=Set::new();
         let mut driver_of=stage.actors.along();
         for(id,member)in &store.members{
             let driver=driver_of(id).ok_or_else(||format!("member {id} has no driver"))?;
+            for (k,b) in driver.bindings.iter().filter(|(_,b)|!b.watch.is_empty()){
+                if !b.watch.iter().any(|other|stirs(game,other)){quiet.insert(format!("{id}/{k}"));}
+            }
             if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
             all_visible.push(id.clone());
             if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
@@ -233,7 +239,7 @@ impl<'a> Turn<'a>{
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
-        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free:std::sync::Arc::new(free),all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
+        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free:std::sync::Arc::new(free),all_visible:world_view::Visible::new(all_visible),markers,quiet,remaining,bytes:usize::MAX/2})
     }
     fn row<'r>(&'r self,store:&'r Storage,owner:&'r str)->Result<Row<'r>>{
         let key=crate::digest(owner.as_bytes());
@@ -254,7 +260,7 @@ impl<'a> Turn<'a>{
             me:&store.members[id].handle,id,binding:k,
             params:module.params.value(&format!("{owner}.params"),&binding.params)?,
             started:inst.started,active:inst.active,enabled:inst.enabled,
-            scheduled:self.tick.saturating_sub(1)%module.interval==0,
+            scheduled:self.tick.saturating_sub(1)%module.interval==0&&!self.quiet.contains(owner),
             contacts:self.contacts.get(id).map_or(&[],Vec::as_slice),markers:self.markers.get(id),
         }),..row})
     }
@@ -525,7 +531,7 @@ impl<'a> Turn<'a>{
                 let decision=spec.read.contains("Npc") && self.frozen["npc"]["agents"][id]["decide"]==true &&
                     (spec.hooks.is_empty()||spec.hooks.contains("onDecide")||spec.hooks.contains("onDecideBatch"));
                 if mode=="step"&&b.started&&b.enabled==b.active&&
-                    (!b.enabled||(!decision&&!told&&self.tick.saturating_sub(1)%spec.interval!=0&&!self.messages.contains_key(&owner)&&!self.due.contains_key(&owner)&&
+                    (!b.enabled||(!decision&&!told&&(self.tick.saturating_sub(1)%spec.interval!=0||self.quiet.contains(&owner))&&!self.messages.contains_key(&owner)&&!self.due.contains_key(&owner)&&
                      !self.contacts.contains_key(id)&&!self.markers.contains_key(id))){continue}
                 by_module.entry((spec.priority,&b.module)).or_default().push(owner);
             }
@@ -547,6 +553,14 @@ impl<'a> Turn<'a>{
         }
         Ok((out,replies))
     }
+}
+/// Whether an actor moves: its body does, or something put it elsewhere in the last tick.
+fn stirs(game:&Arcade,id:&str)->bool{
+    game.physics.pose(id).is_some_and(|b|b.enabled&&!b.sleeping&&(b.velocity!=[0.;3]||b.angular_velocity!=[0.;3]))||
+        match (game.poses.get(id),game.previous.get(id)){
+            (Some(now),Some(old))=>(now.translation,now.rotation,now.scale)!=(old.translation,old.rotation,old.scale),
+            (now,old)=>now.is_some()!=old.is_some(),
+        }
 }
 /// The most owners in one call.
 pub(super) const BATCH:usize=128;
