@@ -296,7 +296,7 @@ impl Renderer {
         base: &[u8],
         coarse: &[u8],
     ) -> Result<(Option<Visuals>, Option<Box<Materials>>, SteadyBindings), String> {
-        let native = game.project.budgets().is_native();
+        let native = game.project.budgets().is_unlimited();
         check_manifest(next, native)?;
         let world = &self.steady.world;
         let geometry = scene::Geometry::decode_for(&next.pages[0], base, native)?;
@@ -640,7 +640,7 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
         let staged = (|| -> Result<(Box<Persistent>, SteadyBindings, scene_order::Selection, Option<ParticleGroups>, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
-            check_manifest(&manifest, game.project.budgets().is_native())?;
+            check_manifest(&manifest, game.project.budgets().is_unlimited())?;
             let d = &self.device;
             let q = &self.queue;
             let p = &self.program;

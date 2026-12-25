@@ -73,7 +73,7 @@ fn frontend(files:&BTreeMap<String,Vec<u8>>)->BTreeMap<&String,String>{
     files.iter().map(|(k,v)|(k,world::digest(v))).collect()
 }
 fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
-    let unconstrained = budgets.target != world::BudgetTarget::Web;
+    let unconstrained = budgets.is_unlimited();
     let ref_limits = art::refinement::Limits::for_native(unconstrained);
     let scenery_vertices = budgets.geometry.vertices.min(u32::MAX as usize).saturating_sub(500_000);
     let scenery_indices = budgets.geometry.indices.min(u32::MAX as usize);

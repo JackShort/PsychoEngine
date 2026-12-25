@@ -126,7 +126,7 @@ def make(engine, out, offices, entities):
     revision = opened["revision"]
     for k in range(offices):
         revision = imported(c, revision, k, f"import-{k}")
-    ops = [dict(op="game.set", field="budgets", value=dict(target="native")),  # a player for browsers takes 1,024 pages
+    ops = [dict(op="game.set", field="budgets", value=dict(target="native")),
            dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 30, 80])),
            dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 40, -200], fov=55)),
            *city(offices, entities)]

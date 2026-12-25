@@ -496,7 +496,7 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 ### Images and letters in graphics memory
 
-**Images** share one texture. Packaging and the player pack them with a one-pixel border into the smallest size that fits: up to 2048 texels the sides are powers of two, and beyond that they grow in steps of 128 to at most 4096 (16384 for a game with `game.budgets.target:"native"`). An interface without images has a texture of one texel. `draw.atlas` in `ui.test` and in the live report gives the size and `draw.atlasPixels` the texels in use. Changing screens keeps the texture, and replacing a package can change it.
+**Images** share one texture. Packaging and the player pack them with a one-pixel border into the smallest size that fits: up to 2048 texels the sides are powers of two, and beyond that they grow in steps of 128 to at most 16384 (4096 for a game with `game.budgets.target:"web"`). An interface without images has a texture of one texel. `draw.atlas` in `ui.test` and in the live report gives the size and `draw.atlasPixels` the texels in use. Changing screens keeps the texture, and replacing a package can change it.
 
 **Letters** have pages of 2048 × 2048 texels with one byte each (4 MiB), so images take no room from them. A glyph is stored once for each font, size and blur, when a screen first shows it. An ideograph takes about 0.3 KiB at 16 px and 2.3 KiB at 48 px, in physical pixels.
 

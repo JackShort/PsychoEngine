@@ -1698,7 +1698,7 @@ impl Planner {
     /// `morph_room`: bytes that the rows of blend shapes and live cloth may take.
     fn within(p: &Project, manifest: &Manifest, stream: &mut Stream, morph_room: usize) -> Result<Self, String> {
         let catalog = &manifest.visuals;
-        catalog.validate_for(stream, p.budgets().is_native())?;
+        catalog.validate_for(stream, p.budgets().is_unlimited())?;
         art::refinement::validate_models(manifest,stream)?;
         let mut roots = vec![];
         let mut slots = catalog.slots.iter();
@@ -3779,7 +3779,7 @@ pub struct Visuals {
     index_count: usize,
     /// Why `vis_supported` is false.
     pub(crate) vis_missing: Option<String>,
-    /// True when this scene was built with desktop-native (`game.budgets.target = "native"`) limits.
+    /// Whether this scene may pass the limits for browsers, see `is_unlimited` of its budgets.
     native: bool,
     pub bytes: usize,
 }
@@ -3878,7 +3878,7 @@ impl Visuals {
             }
             return Ok(None);
         }
-        let native = p.budgets().is_native();
+        let native = p.budgets().is_unlimited();
         let (pieces, bones) = manifest.visuals.placement_counts_for(native)?;
         let limits = d.limits();
         let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);

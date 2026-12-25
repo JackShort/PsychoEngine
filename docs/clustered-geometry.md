@@ -110,7 +110,7 @@ The sun's cascades and the [shadow maps of lamps](local-shadows.md#static-and-mo
 
 `visuals.refinement.casters` reports the last cut: `turn`, `drawn`, `triangles`, `unseenScale`, `crowd`, `missingError` and `demand`. `shading.sunShadows.casterCut` gives its time on the GPU.
 
-Hierarchy depth is bounded at 12. Each domain admits up to 1,048,576 placed nodes, 16,384 placed groups and an output of 16,777,216 indices, and more in a [desktop-only build](graphics-memory.md#build-ceilings-desktop-only-vs-web). The output holds the profile's cut budget or every floor plus the largest placement, whichever is larger, and never more than the whole terminal cut. Model pages live in a pool bounded by the profile budget. Prototype pages reserve an upper bound. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
+Hierarchy depth is bounded at 12. Each domain admits up to 1,048,576 placed nodes, 16,384 placed groups and an output of 16,777,216 indices, and more in a [project that is not for browsers alone](graphics-memory.md#build-ceilings). The output holds the profile's cut budget or every floor plus the largest placement, whichever is larger, and never more than the whole terminal cut. Model pages live in a pool bounded by the profile budget. Prototype pages reserve an upper bound. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
 
 ### Protecting opaque surfaces during a stall
 
@@ -331,7 +331,7 @@ Earlier builds tried a hierarchy unasked. They tried every placed model of at le
 
 Built-in shapes are not listed.
 
-The build says the same without a player. When a model or prototype asked for clusters and could not have them, in any level, the result of `build.create` and `export.native` has a warning `models_not_clustered`. Its `models` list every such asset with the `reason`, the `scenes` it happened in and a `hint`. `clustered:"auto"` leaves the choice to the cooker, so it only counts when the scene ran into a limit. The page limit is the usual one: a scene for the browser has 1,024 pages, and a game for the desktop alone gets 16,384 with `game.budgets.target` set to `"native"`.
+The build says the same without a player. When a model or prototype asked for clusters and could not have them, in any level, the result of `build.create` and `export.native` has a warning `models_not_clustered`. Its `models` list every such asset with the `reason`, the `scenes` it happened in and a `hint`. `clustered:"auto"` leaves the choice to the cooker, so it only counts when the scene ran into a limit. The page limit is the usual one with `game.budgets.target` set to `"web"`: such a scene has 1,024 pages, any other 1,048,576.
 
 ### A triangle-limited scene
 
@@ -676,7 +676,7 @@ cargo run -p art --release --example coverage -- "$APP" 7340038 0 0xa5d3069a
 
 ## Limits
 
-Bounded residency, moving and GPU-posed skinned placements, a shared output with a coarser floor, cutout simplification that keeps covered area, a portable lock-free compute Visibility Buffer for small and sub-pixel opaque clusters, and separate portable vs desktop-native (`game.budgets.target = "native"`) build limits are in place. See [graphics memory](graphics-memory.md#build-ceilings-desktop-only-vs-web) for the exact portable and desktop-only ceilings.
+Bounded residency, moving and GPU-posed skinned placements, a shared output with a coarser floor, cutout simplification that keeps covered area, a portable lock-free compute Visibility Buffer for small and sub-pixel opaque clusters, and separate build limits for `game.budgets.target = "web"` and all other projects are in place. See [graphics memory](graphics-memory.md#build-ceilings) for the ceilings.
 
 * **Blend shapes and bound deformations** keep conventional levels, reported as `deformed` and `animated`. Skinned node bounds and root floors are posed on the GPU from `model_joints` each frame before `assess` (with CPU posing retained as a fallback and reference). A box around transformed boxes is conservative but loose where a joint turns far from its bind pose. Projected error grows with the largest stretch among a node's joints, not by how far each joint moved. The locks where the dominant joint changes keep more triangles near each bend.
 * **Cutout coverage** is kept as surface and texture area, because the cooker has no texture data for models. Each level keeps both areas within 1.5% and 0.5% of what its children cover, so a deep hierarchy can drift by a few percent from the source. A level that cannot keep them stops the branch there. The simplifier keeps every disconnected part of a cutout, so a model made mostly of separate cards keeps most of its source indices in the foundation and gains little from asking. Cards are neither thinned nor merged. The stall coverage pass still uses opaque masks.

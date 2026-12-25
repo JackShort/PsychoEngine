@@ -51,7 +51,7 @@ fn explain(p: &world::Project, why: &str) -> (String, String) {
     let limits = Limits::for_project(p);
     // Two of the limits are those of a browser until the target says otherwise.
     let desktop = |rest: &str| {
-        if budgets.is_native() {
+        if budgets.is_unlimited() {
             return rest.to_owned();
         }
         format!("For a desktop game, set game.budgets.target to \"native\", which raises this limit. {rest}")

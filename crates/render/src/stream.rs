@@ -72,7 +72,7 @@ impl ReadyPage{
 impl Resources{
  pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
     let compact=budgets.tier.compact();
-    let native=p.budgets().is_native();
+    let native=p.budgets().is_unlimited();
     check_manifest(&manifest,native)?;
     let mut g=Geometry::decode_for(&manifest.pages[0],base,native)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
@@ -448,6 +448,17 @@ mod tests {
 
         manifest.pages[1].id = art::refinement::NATIVE_MAX_PAGE_ID;
         assert!(check_manifest(&manifest, true).is_err());
+
+        // A player takes as many pages as the cooker makes, whatever the project is for.
+        for target in ["any", "web", "native"] {
+            let mut p = world::fixtures::example();
+            p.game.budgets = Some(serde_json::from_value(serde_json::json!({"target": target})).unwrap());
+            let most = art::refinement::Limits::for_project(&p).max_page_id;
+            for (id, fits) in [(most - 1, true), (most, false)] {
+                manifest.pages[1].id = id;
+                assert_eq!(check_manifest(&manifest, p.budgets().is_unlimited()).is_ok(), fits, "{target} {id}");
+            }
+        }
     }
 
     #[test]

@@ -60,7 +60,7 @@ pub const MAX_CUT_INDICES: usize = 16 << 20;
 /// Portable/browser builds cap detail pages at 1,024 (`1056` max page ID).
 pub const PORTABLE_DETAIL_PAGES: usize = 1_024;
 pub const PORTABLE_MAX_PAGE_ID: u32 = 32 + PORTABLE_DETAIL_PAGES as u32;
-/// Desktop-native builds (`game.budgets.target = "native"`) lift browser-sized
+/// All other builds (`game.budgets.target` other than `"web"`) lift browser-sized
 /// clustering and page limits so dense scenes can fill multi-hundred-MiB to GiB
 /// desktop geometry pools. A page costs an address, two feedback words and
 /// a few bytes on the CPU, so this only keeps a broken manifest from asking
@@ -71,8 +71,8 @@ pub const NATIVE_MAX_PLACED_NODES: usize = 4 << 20;
 pub const NATIVE_MAX_PLACED_GROUPS: usize = 65_535;
 pub const NATIVE_MAX_CUT_INDICES: usize = 64 << 20;
 
-/// Active clustered-geometry and detail-page ceilings for either portable
-/// (browser/WebGPU) or desktop-native (`game.budgets.target = "native"`) builds.
+/// Active clustered-geometry and detail-page ceilings: portable with
+/// `game.budgets.target = "web"`, desktop-native for all other projects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub placed_nodes: usize,
@@ -101,7 +101,7 @@ impl Limits {
         if native { Self::NATIVE } else { Self::PORTABLE }
     }
     pub fn for_project(project: &world::Project) -> Self {
-        Self::for_native(project.budgets().target != world::BudgetTarget::Web)
+        Self::for_native(project.budgets().is_unlimited())
     }
 }
 pub const MAX_DEPTH: u32 = 12;
