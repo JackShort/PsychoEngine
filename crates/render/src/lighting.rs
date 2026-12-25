@@ -3,6 +3,8 @@ use wgpu::{self as w,Buffer,BufferUsages as B};
 use super::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use serde_json::{json,Value};
+use std::ops::Range;
+use super::visual::boxes::News;
 mod tiles;
 pub(crate) mod clusters;
 mod rigid;
@@ -517,7 +519,12 @@ pub struct Transport{
  clouds:Vec2,
  reach_tables:Option<usize>,
  /// Frames left of the extra rays around a lamp that went out.
- glow:u32,seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
+ glow:u32,
+ /// What the owner of the moving boxes knows of them, for the next `update`.
+ pub(crate) news:News,
+ /// The turn of the last news and how many boxes there were with it.
+ heard:(u32,usize),
+ seen:Vec<BoxProxy>,chosen:Chosen,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
@@ -623,7 +630,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,news:Default::default(),heard:(0,0),seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -835,7 +842,13 @@ impl Transport{
     let models=owners(&dynamic);
     let (previous_tree,previous_nodes)=(self.nodes.len(),self.nodes.len()+self.rigid.rows.len());
     self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
-    let moved=self.wake(f,t,lights,&raw,&dynamic,changed,relight);
+    // Boxes that are the same as in the last frame are not looked at again.
+    let news=std::mem::take(&mut self.news);
+    let follows=news.turn==self.heard.0.wrapping_add(1)&&self.heard.1==actors.len()&&self.seen.len()==raw.len();
+    self.heard=(news.turn,actors.len());
+    let mut fresh=news.places.filter(|_|follows&&self.chosen.all&&!renewed&&!self.carried).unwrap_or_else(||vec![0..actors.len()]);
+    fresh.push(actors.len()..raw.len());
+    let moved=self.wake(f,t,lights,&raw,&dynamic,&fresh,changed,relight);
     let mut written=self.tree.follow(&mut self.nodes,&self.statics,renewed,&dynamic,self.rigid.rows.len(),&models);
     self.last=dynamic;
     self.chosen.keep();
@@ -993,8 +1006,9 @@ impl Transport{
     }
  }
  /// Restart the probes that this frame's changes reach. Answers whether an
- /// object moved.
- fn wake(&mut self,f:&Frame,t:&world::Terrain,lights:&[Radiance],raw:&[BoxProxy],dynamic:&[BoxProxy],changed:bool,relight:bool)->bool{
+ /// object moved. While as many boxes stand as before, only the `fresh` ones can have.
+ #[allow(clippy::too_many_arguments)]
+ fn wake(&mut self,f:&Frame,t:&world::Terrain,lights:&[Radiance],raw:&[BoxProxy],dynamic:&[BoxProxy],fresh:&[Range<usize>],changed:bool,relight:bool)->bool{
     let clouds=cloud_travel(f);
     let before=std::mem::replace(&mut self.clouds,clouds);
     let slid=if f.counts[3]==0{0.}else{clouds.distance(before)};
@@ -1032,7 +1046,8 @@ impl Transport{
     let mut moved=vec![];
     let (mut boxes,mut passing,mut steps)=(vec![],vec![],vec![]);
     let offset=now as isize-old as isize;
-    for i in (0..head).chain(now-tail..now){
+    let every=[0..head,now-tail..now];
+    for i in if old==now{fresh}else{&every[..]}.iter().cloned().flatten(){
         let k=if i<head{i}else{(i as isize-offset)as usize};
         let (a,b)=(&self.seen[k],&raw[i]);
         let far=|x:&[f32;4],y:&[f32;4]|Vec3::from_slice(x).distance_squared(Vec3::from_slice(y))>=0.00036;

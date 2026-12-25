@@ -2506,6 +2506,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
+      r.transport.news=r.world.visuals.as_ref().map(|m|m.news()).unwrap_or_default();
       r.transport.update(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.

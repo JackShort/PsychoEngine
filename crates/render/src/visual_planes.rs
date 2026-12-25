@@ -2,9 +2,6 @@
 //! from their local bounds. The broad phase still uses the world AABB.
 use super::{Bounds, BoxProxy, Mat4, Vec3};
 
-#[derive(Default)]
-pub(super) struct Rigid(pub Vec<(usize, BoxProxy)>);
-
 /// What the planes of a box need to know of the way its model stands. All boxes of a piece share
 /// it, and a frame can have ten thousand of them.
 pub(super) struct Stand {

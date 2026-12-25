@@ -725,7 +725,7 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
     plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| None);
     assert_eq!(plan.proxies.len(), 2);
-    for b in &plan.proxies {
+    for b in plan.proxies.iter() {
         assert_eq!(b.albedo, [0.375, 0.1875, 0.09375, 0.]);
     }
 }
@@ -1737,7 +1737,7 @@ pub(super) fn handed_on(plan: &Planner) -> String {
         "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         bytemuck::cast_slice::<_, u32>(&plan.instances),
         plan.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(),
-        plan.planes.0.iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
+        plan.proxies.planes().iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
         [&plan.opaque, &plan.transparent, &plan.shadow].map(batch),
         [&plan.sun_static, &plan.sun_dynamic].map(|b| b.each_ref().map(batch)),
         [plan.sun_static_hash, plan.sun_static_places, plan.sun_dynamic_hash, plan.sun_wind_hash, plan.sun_non_wind_dynamic_hash],
@@ -1801,8 +1801,11 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         size: vec4(1., 0.5, 1., 0.2),
         reach: vec4(4., 1., 0.1, 0.),
     };
+    // The boxes of the last frame, each with its planes, to compare the news with.
+    let mut before = vec![];
+    let mut quiet = 0;
     // Each change lasts for some frames, so that the actors come to rest again.
-    for frame in 0..60 {
+    for frame in 0..70 {
         match frame {
             5 => [&mut kept, &mut anew].map(|p| p.wind = 1.5).iter().for_each(drop),
             10 => [&mut kept, &mut anew].map(|p| p.bends = vec![bend]).iter().for_each(drop),
@@ -1826,7 +1829,7 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             55 => [&mut kept, &mut anew].map(|p| p.set_origin(vec3(64., 0., 0.))).iter().for_each(drop),
             _ => {}
         }
-        let limit = if frame % 2 == 0 { 16 } else { 3 };
+        let limit = if frame % 2 == 0 || frame >= 60 { 16 } else { 3 };
         for plan in [&mut kept, &mut anew] {
             plan.wind_clock = frame as f32;
             if frame > 5 && frame % 3 == 0 {
@@ -1850,6 +1853,23 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             assert_eq!(plan.stats.high, usize::from(frame >= 45 && view.px > 1.), "frame {frame}");
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        // The light hears of every box that differs, and of no other.
+        for plan in [&kept, &anew] {
+            let row = |b: &BoxProxy| bytemuck::cast::<_, [u32; 12]>(*b);
+            let planes: BTreeMap<_, _> = plan.proxies.planes().iter().map(|(at, p)| (*at, row(p))).collect();
+            let now: Vec<_> = plan.proxies.iter().enumerate().map(|(at, b)| (row(b), planes.get(&at).copied())).collect();
+            let news = plan.proxies.news();
+            assert_eq!(news.turn, 2 + frame);
+            if let Some(places) = news.places {
+                let told: Vec<_> = places.into_iter().flatten().collect();
+                let differs: Vec<_> = (0..now.len()).filter(|at| before.get(*at) != Some(&now[*at])).collect();
+                assert_eq!(told, differs, "frame {frame}");
+                quiet += usize::from(told.is_empty());
+            }
+            if std::ptr::eq(plan, &anew) {
+                before = now;
+            }
+        }
         let lit = |p: &Planner| p.objects.iter().filter(|o| o.custom_mat[3] == BAKED).count();
         assert_eq!(lit(&kept), usize::from(frame % 3 != 1 && frame < 15), "frame {frame}");
         // What the path tracer gets, with the shade that no camera sees.
@@ -1876,7 +1896,8 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             assert_eq!(casters, if frame < 20 { 4 } else { 5 }, "frame {frame}");
         }
     }
-    assert!(!kept.planes.0.is_empty());
+    assert!(!kept.proxies.planes().is_empty());
+    assert!(quiet > 20, "{quiet}");
 
     // A picture of a film keeps nothing, and works out no boxes that have no room. It hands on the same ones.
     let mut split = vec![];
@@ -1887,7 +1908,7 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             plan.extract(&m.visuals, &camera(), 60., true, false, limit, None, |_| Some(state.clone()));
         }
         let boxes = |p: &Planner| {
-            let planes: Vec<_> = p.planes.0.iter().map(|(i, p)| (*i, p.min, p.max, p.albedo)).collect();
+            let planes: Vec<_> = p.proxies.planes().iter().map(|(i, p)| (*i, p.min, p.max, p.albedo)).collect();
             (p.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(), planes, p.stats.omitted_proxies)
         };
         assert_eq!(boxes(&kept), boxes(&anew), "limit {limit}");

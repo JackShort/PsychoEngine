@@ -503,7 +503,7 @@ mod tests {
                         posed: plan.stats.sampled + plan.stats.reused,
                         visible: plan.stats.visible,
                         joints: plan.joints.clone(),
-                        boxes: plan.proxies.clone(),
+                        boxes: plan.proxies.to_vec(),
                         parts: plan.roots.iter().map(|r| (r.parts[0].pose.joints.clone(), r.parts[0].drawn)).collect(),
                     }
                 })

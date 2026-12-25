@@ -64,6 +64,15 @@ pub(super) struct Leaves {
     /// The room that the split ones ask for. The largest number keeps it whole.
     pub count: usize,
 }
+impl Leaves {
+    /// Whether there is room for the split ones after `len` boxes.
+    pub fn splits(&self, len: usize, limit: usize) -> bool {
+        self.count.checked_add(len).is_some_and(|n| n <= limit)
+    }
+    pub fn of(&self, split: bool) -> &[Leaf] {
+        if split { &self.split } else { self.whole.as_slice() }
+    }
+}
 /// A piece as it is drawn, whether it is in view or not.
 #[derive(Clone, Copy)]
 pub(super) struct Made {
@@ -161,10 +170,16 @@ pub(super) struct Row {
     /// that it was last compared in and the stamp it was made with.
     pub program: Option<(u64, Option<u64>)>,
     pub leaves: Option<Leaves>,
+    /// Where the leaves are among the boxes. Begins anew with other leaves.
+    pub place: boxes::Place,
     /// `None` for a piece that cannot be seen at all.
     pub made: Option<Made>,
 }
 impl Row {
+    /// Whether its one box in the bounce light leans with the wind.
+    pub fn leans(&self) -> bool {
+        self.still.is_some()
+    }
     /// Whether the row is known and its material has not changed since.
     pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
         if self.ready && let Some((epoch, stamp)) = &mut self.program {
@@ -209,7 +224,7 @@ impl Rest {
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
-            bounds, reach, solid, ready: false, program: None, leaves: None, made: None,
+            bounds, reach, solid, ready: false, program: None, leaves: None, place: Default::default(), made: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());
         let mut all = Bounds::default();

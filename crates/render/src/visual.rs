@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path = "visual_rest.rs"]
 mod rest;
+#[path = "visual_boxes.rs"]
+pub(crate) mod boxes;
 #[path = "visual_ready.rs"]
 mod ready;
 #[path = "visual_beat.rs"]
@@ -1607,11 +1609,10 @@ struct Planner {
     shown: Vec<(usize, Vec<Shown>)>,
     stats: Stats,
     marks: Vec<Value>,
-    proxies: Vec<BoxProxy>,
+    proxies: boxes::List,
     traced_updates: Vec<crate::traced::DynamicUpdate>,
     /// How many of these lists have reached the traced scene.
     traced_sent: u64,
-    planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     /// Those of them that move, which lamps draw apart.
     shadow_movers: Vec<crate::shadows::Caster>,
@@ -1931,10 +1932,9 @@ impl Planner {
             shown: vec![],
             stats: Stats::default(),
             marks: vec![],
-            proxies: vec![],
+            proxies: Default::default(),
             traced_updates: vec![],
             traced_sent: 0,
-            planes: planes::Rigid::default(),
             shadow_keys: has_local_shadow_maps(p).then(Vec::new),
             shadow_movers: vec![],
             requests: BTreeSet::new(),
@@ -2033,9 +2033,8 @@ impl Planner {
         for model in &mut self.models{model.samples.reset();}
         self.morphs.rows.clear();
         self.pres_sim.begin_frame();
-        self.proxies.clear();
+        self.proxies.begin();
         self.traced_updates.clear();
-        self.planes.0.clear();
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
         self.shadow_movers.clear();
         self.marks.clear();
@@ -2875,7 +2874,7 @@ impl Planner {
                     }
                     if opacity <= 0. || cutoff > 1. {
                         if let Some(row) = row {
-                            (row.ready, row.leaves, row.made) = (true, None, None);
+                            (row.ready, row.leaves, row.place, row.made) = (true, None, Default::default(), None);
                         }
                         continue;
                     }
@@ -3355,7 +3354,7 @@ impl Planner {
                         stamp,
                     };
                     if let Some(row) = &mut row {
-                        (row.ready, row.leaves, row.made) = (true, leaves, Some(made));
+                        (row.ready, row.leaves, row.place, row.made) = (true, leaves, Default::default(), Some(made));
                     } else {
                         let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
                         fresh.push(rest::Fresh { index: i, leaves, held, made });
@@ -3366,22 +3365,21 @@ impl Planner {
                 for (i, piece) in model.pieces.iter().enumerate() {
                     // Most pieces are kept, so this looks before it takes.
                     let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
-                    let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
+                    let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
                     if let Some(leaves) = held {
-                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
-                        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
-                        self.proxies.extend(of.iter().map(|&(proxy, _)| moved.map_or(proxy, |m| m.leaf(proxy))));
-                    } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
-                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= split_limit);
-                        let first = self.proxies.len();
-                        let of = if split { leaves.split.as_slice() } else { leaves.whole.as_slice() };
-                        self.proxies.extend(of.iter().map(|&(proxy, _)| row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy))));
-                        self.planes.0.extend(of.iter().zip(first..).filter_map(|((_, planes), at)| planes.map(|p| (at, p))));
+                        let of = leaves.of(leaves.splits(self.proxies.len(), split_limit));
+                        self.proxies.put(of.iter().map(|&(proxy, _)| (moved.map_or(proxy, |m| m.leaf(proxy)), None)));
+                    } else if let Some(new) = &new {
+                        if let Some(leaves) = &new.leaves {
+                            self.proxies.put(leaves.of(leaves.splits(self.proxies.len(), split_limit)).iter().copied());
+                        }
+                    } else if let Some(row) = &mut row {
+                        self.proxies.rest(row, split_limit);
                     }
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
-                        (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
+                        (None, Some(&mut rest::Row { made: Some(made), bounds, reach, .. })) => {
                             let (near, cascades) = if made.shade > 0. { in_shadow(bounds, reach) } else { Default::default() };
                             let hits = rest::Hits { visible: in_view(reach), near, cascades };
                             if !hits.any() && !gathers {
@@ -5172,7 +5170,8 @@ impl Visuals {
     }
     pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
     pub fn shadow_movers(&self)->&[crate::shadows::Caster]{&self.planner.shadow_movers}
-    pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
+    pub fn planes(&self) -> &[(usize,BoxProxy)] { self.planner.proxies.planes() }
+    pub fn news(&self) -> boxes::News { self.planner.proxies.news() }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
     }
@@ -5304,7 +5303,7 @@ impl Visuals {
             "shadowDraws":if p.sun_frustums.is_some(){p.sun_drawn_draws.iter().sum::<usize>()}else{p.shadow.draws.len()},
             "refinement":self.cuts.as_ref().map(Cuts::report),
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
-            "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
+            "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.proxies.planes().len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
         if let Some(b)=self.baked.as_ref().filter(|b|b.light.layers>0) {
