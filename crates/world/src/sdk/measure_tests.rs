@@ -32,7 +32,7 @@ pub(in crate::sdk) fn vm(t: Option<ScriptTiming>) {
     })
 }
 
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 9] = [
     ("idle", "return {}"),
     (
         "empty",
@@ -49,6 +49,14 @@ const KINDS: [(&str, &str); 7] = [
     (
         "send",
         "function tick(c){c.send(c.me,'ping',c.tick)} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)},onMessage(c,e){c.state.n=e.data}}",
+    ),
+    (
+        "timer",
+        "function tick(c){c.schedule('next',2,{n:c.tick});for(const t of c.due)c.state.n+=t.data.n} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)}}",
+    ),
+    (
+        "count",
+        "function tick(c){c.write(c.me,'counter',{n:c.read(c.me,'counter').n+c.tick})} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)}}",
     ),
     // The mean velocity of up to eight neighbors, as a flock would want it.
     (

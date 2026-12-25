@@ -510,6 +510,24 @@ fn a_refused_command_or_state_says_what_is_wrong() {
         ("c.enable(c.me,'nothing')", r#"0 "enable": no such binding"#),
         (&format!("c.change({other},{{tint:[1,1,1]}})"), r#"0 "change": no control over unit-02"#),
         (&format!("c.destroy({other});c.destroy({other})"), "duplicate retirement"),
+        ("c.write(c.me,'counter',{n:1});c.remove(c.me,'counter')", r#"1 "remove": conflicting_write unit-01.data:counter"#),
+        ("c.remove(c.me,'gone')", r#"0 "remove": unit-01.gone cannot remove in its current state"#),
+        ("c.write(c.me,'gone',{n:1})", r#"0 "write": unit-01.gone cannot write in its current state"#),
+        ("c.send(c.me,'none')", r#"0 "send": unknown event none"#),
+        ("c.send(c.me,'hidden')", r#"0 "send": publish hidden not declared"#),
+        ("c.emit('ping','x')", r#"0 "emit": ping: expected number within declared bounds"#),
+        ("c.send(c.me,'text','x'.repeat(4096))", r#"0 "send": message payload exceeds 4096 bytes"#),
+        ("c.send(c.me,'text','x')", r#"0 "send": missing_subscriber unit-01 for text"#),
+        ("c.send(c.me,'ping',1,'other')", r#"0 "send": missing_subscriber unit-01 for ping"#),
+        ("c.send({...c.me,generation:7},'ping',1)", "stale_reference unit-01"),
+        ("c.enable(c.me,'move',false);c.send(c.me,'ping',1)", r#"1 "send": missing_subscriber unit-01 for ping"#),
+        ("c.sendDown('ping',1)", r#"scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2"#),
+        ("for(let i=0;i<200;i++)c.emit('ping',i)", r#"128 "emit": message delivery budget exceeded"#),
+        ("c.schedule('a b',1)", r#"0 "schedule": expected a stable key"#),
+        ("c.schedule('a',-1)", r#"0 "schedule": invalid value: integer `-1`, expected u32"#),
+        ("c.schedule('a',4e9)", r#"0 "schedule": timer outside allowed duration or data size"#),
+        ("c.schedule('a',1,'x'.repeat(2047))", r#"0 "schedule": timer outside allowed duration or data size"#),
+        ("c.schedule('a',1,'x'.repeat(2046))", "fine"),
         ("c.state.none=1", "unit-01/move.state.none: undeclared property"),
         ("c.state.n='x'", "unit-01/move.state.n: expected integer within declared bounds"),
         ("c.state.list=[1,[2]]", "unit-01/move.state.list[1]: expected number within declared bounds"),
@@ -523,11 +541,70 @@ fn a_refused_command_or_state_says_what_is_wrong() {
         p.scene.entities[id].tags = vec!["other".into()];
         p.game.budgets = serde_json::from_value(json!({"target": "web"})).unwrap();
         let spec = sdk(&mut p).behaviors.get_mut("motion").unwrap();
-        spec.write.extend(["Visual", "Light", "counter"].map(String::from));
+        spec.write.extend(["Visual", "Light", "counter", "gone"].map(String::from));
+        spec.publish.insert("text".into());
+        for (name, kind) in [("hidden", json!({"type":"null"})), ("text", json!({"type":"string","maxLength":100000}))] {
+            sdk(&mut p).events.insert(name.into(), serde_json::from_value(kind).unwrap());
+        }
+        let gone = sdk(&mut p).components["counter"].clone();
+        sdk(&mut p).components.insert("gone".into(), gone);
+        let spec = sdk(&mut p).behaviors.get_mut("motion").unwrap();
         let more = json!({"type":"object","properties":{"list":{"type":"array","items":{"type":"number"}},"long":{"type":"string","maxLength":100000}}});
         spec.state.properties.extend(serde_json::from_value::<crate::sdk::Schema>(more).unwrap().properties);
         let end = same(&p, 3).0.err().unwrap_or("fine".into());
         assert!(end.ends_with(says), "{script}: {end}");
+        // The tools look at every command as the script made it, so there all checks wait their turn.
+        let mut r = run(&p);
+        r.capture_profiles(|| 1.);
+        assert_eq!(r.advance(3).err().unwrap_or("fine".into()), end, "{script}");
+    }
+}
+
+/// Behaviors come, go on and off in the same tick in which others write to them.
+#[test]
+fn commands_checked_ahead_do_the_same_as_in_their_turn() {
+    let mut p = crowd(6, 3, r#"return {onTick(c){
+        const t=c.tick,i=Number(c.id.slice(5)),to=k=>c.ref("unit-0"+k)
+        if(c.id.startsWith("copy")){c.emit("ping",t);if(t%7===0)c.destroy();return}
+        c.schedule(t%3?"soon":"later",2+t%3,{t,list:[i]},t%5)
+        if(t%4===2)c.cancel("later")
+        if(t%6===4)c.remove(c.me,"counter")
+        else if(t%6===5)c.add(c.me,"counter",{n:t})
+        else if(t>6||t<4)c.write(c.me,"counter",{n:c.read(c.me,"counter").n+i})
+        if(i===0&&t%4===1)c.send(to(1),"ping",t)
+        if(i===1&&t%4===1)c.enable(c.me,"move",false)
+        if(i===2){c.emit("ping",t);if(t%4===3)c.send(to(1),"ping",t,"move")}
+        if(i===3&&t%5===0)try{const child=c.spawn("copy",{});c.send(child,"ping",t)}catch(e){c.state.starts++}
+        if(i===0&&t%6===2)c.enable(c.me,"move",false)
+        if(i===4){c.sendUp("ping",t);c.send("world","ping",t)}
+        if(i===5)c.sendDown("ping",t,{maxDepth:1,tags:t%2?["blue"]:[]})
+    },onMessage(c,m){c.state.n=(c.state.n*31+m.data+m.sequence)%9973},onTimer(c,t){c.state.n=(c.state.n*31+t.data.t+t.data.list[0])%9973}}"#);
+    p.scripts.insert(p.game.rules.clone(), r#"return {step(f){
+        if(f.tick%4===3)f.enable(f.ref("unit-01"),"move",true)
+        if(f.tick%6===5)f.enable(f.ref("unit-00"),"move",true)
+        return {}
+    }}"#.into());
+    sdk(&mut p).scene_graph = true;
+    for e in &mut p.scene.entities {
+        if ["unit-00", "unit-04"].contains(&e.id.as_str()) {
+            e.parent = Some("unit-05".into());
+        }
+    }
+    let play = |threads, tools: bool| {
+        with_threads(threads, || {
+            let mut r = run(&p);
+            if tools {
+                r.capture_profiles(|| 1.);
+            }
+            r.advance(60).unwrap();
+            (r.state.digest(), serde_json::to_value(&r.events).unwrap())
+        })
+    };
+    let in_turn = play(1, true);
+    let count = |kind| in_turn.1.as_array().unwrap().iter().filter(|e| e["kind"] == kind).count();
+    assert!(count("message.sent") > 300 && count("entity.spawn") > 5 && count("timer.cancelled") > 50);
+    for threads in [1, 3, 16] {
+        assert_eq!(play(threads, false), in_turn, "{threads} threads");
     }
 }
 

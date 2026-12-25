@@ -102,7 +102,7 @@ crate::refill!(Instance{module,version,state,enabled,streams,started,active,relo
 pub struct Member{
     pub handle:Handle,pub components:Map<String,Value>,pub bindings:Map<String,Instance>,
 }
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Timer{
     pub owner:String,pub key:String,pub due:u32,pub interval:u32,pub data:Value,

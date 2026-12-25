@@ -42,17 +42,27 @@ pub(super) struct Returned{
     #[serde(skip)]pub checked:bool,
 }
 /// What a script asks for.
-#[derive(Deserialize)]
-#[serde(from="Value")]
 pub(super) enum Command{
-    /// New values for fields of an actor, checked by [`commit::prepare`].
-    Set{write:bool,id:String,fields:serde_json::Map<String,Value>},
+    /// New values for fields of an actor. This and the next ones have passed [`commit::prepare`].
+    Set{op:&'static str,id:String,fields:serde_json::Map<String,Value>},
+    /// The new value of a component that the game declares, or nothing if it goes.
+    Data{op:&'static str,id:String,key:String,value:Option<Value>},
+    Send{op:&'static str,message:Box<commit::Message>},
+    Schedule{slot:String,timer:Timer},
     Other(Value),
 }
-impl From<Value> for Command{fn from(v:Value)->Self{Self::Other(v)}}
+impl<'de> Deserialize<'de> for Command{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{Value::deserialize(d).map(Self::Other)}
+}
 impl Command{
     /// Its name as JSON.
-    pub fn op(&self)->Value{match self{Self::Set{write,..}=>json!(if *write{"write"}else{"change"}),Self::Other(c)=>c["op"].clone()}}
+    pub fn op(&self)->Value{
+        match self{
+            Self::Set{op,..}|Self::Data{op,..}|Self::Send{op,..}=>json!(op),
+            Self::Schedule{..}=>json!("schedule"),
+            Self::Other(c)=>c["op"].clone(),
+        }
+    }
     fn spawn(&self)->Option<&Value>{match self{Self::Other(c) if c["op"]=="spawn"=>Some(c),_=>None}}
 }
 type Answer=(Result<Value>,scene::Meter,world_view::ReadReport);
@@ -397,7 +407,7 @@ impl<'a> Turn<'a>{
         lap("read reply");
         self.fits(module,owners,&output)?;
         // The tools show a refused command as the script made it.
-        if !temp.profile.capture{for row in &mut output.results{commit::prepare(store,self.plan,self.stage,module,row)}}
+        if !temp.profile.capture{for row in &mut output.results{commit::prepare(store,self.plan,self.stage,module,self.tick,row)}}
         self.reserve(&output)?;
         Ok(output)
     }
@@ -440,7 +450,7 @@ impl<'a> Turn<'a>{
         self.fits(module,owners,&reply).ok()?;
         for row in &mut reply.results{
             commit::check_state(self.plan,self.stage,module,row).ok()?;
-            commit::prepare(store,self.plan,self.stage,module,row);
+            commit::prepare(store,self.plan,self.stage,module,self.tick,row);
         }
         Some(Ahead{reply,bytes:reads.read_bytes,queries:scene::used().ok()?.0[0]-queries,mesh:turn.mesh.get(),seen,costs})
     }
