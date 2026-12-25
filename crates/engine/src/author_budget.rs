@@ -36,6 +36,7 @@ pub(crate) fn budget(a: &Value, background: bool) -> Result<Limits> {
         max_output_bytes: Some(1024 * 1024),
         max_result_bytes: Some(32 * 1024 * 1024),
         max_value_depth: Some(256),
+        names: psychoscript::LimitNames { max_objects: Some("heapMiB"), max_heap_bytes: Some("heapMiB"), ..Default::default() },
         ..Default::default()
     })
 }
@@ -127,5 +128,18 @@ pub(super) fn drive(
             ensure!(active, "job cancelled or lease lost");
             checked = Instant::now();
         }
+    }
+}
+
+/// A script that makes too much reads which of its own settings raises the limit.
+#[cfg(test)]
+#[test]
+fn a_full_script_names_the_setting_that_helps() {
+    for (background, given, count) in [(false, json!({"heapMiB": 1}), 6250), (true, json!({"heapMiB": 1, "maxSteps": 1_000_000}), 6250)] {
+        let limits = budget(&given, background).unwrap();
+        let made = psychoscript::Runtime::make().limits(limits).execute("const all=[]; while(true) all.push([])");
+        let error = made.json().unwrap_err();
+        let says = error.message_lossy();
+        assert!(says.contains(&count.to_string()) && says.contains("raise heapMiB") && !says.contains("Limits::"), "{}: {says}", error.kind);
     }
 }

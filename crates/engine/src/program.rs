@@ -104,9 +104,9 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
         "maxSteps":limits.max_steps,"heapMiB":limits.max_heap_bytes.unwrap()/1048576,"timeoutMs":limits.timeout_ms,
         "calls":calls,"hostResultBytes":bytes_read.load(Ordering::Relaxed)});
     let mut value=match outcome.json(){
-        Ok(v)=>v,Err(e)=>return fault("script_error",&e.message_lossy(),json!({"kind":format!("{:?}",e.kind),"location":format!("{:?}",e.location),
+        Ok(v)=>v,Err(e)=>return fault("script_error",&e.message_lossy().replace("; raise Limits::max_strings",""),json!({"kind":format!("{:?}",e.kind),"location":format!("{:?}",e.location),
             "usage":usage,"fix":match format!("{:?}",e.kind).as_str(){
-                "StepExceeded"|"MemoryLimitExceeded"|"SliceExceeded"|"TimeoutExceeded"|"ObjectLimitExceeded"=>"Use script.submit with explicit maxSteps, heapMiB and timeoutMs or checkpoint smaller batches. Check for infinite loops.",
+                "StepExceeded"|"MemoryLimitExceeded"|"SliceExceeded"|"TimeoutExceeded"|"ObjectLimitExceeded"|"StringLimitExceeded"=>"Use script.submit with explicit maxSteps, heapMiB and timeoutMs or checkpoint smaller batches. Check for infinite loops.",
                 _=>"Inspect the reported line after subtracting hostLines. Check the operation with describe."},
             "hostLines":prelude.lines().count(),"calls":calls,"context":{"task":task,"revision":context["revision"],"session":s.id},"logs":outcome.log_lines()}))
     };

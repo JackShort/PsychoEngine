@@ -367,7 +367,19 @@ fn a_call_has_the_same_room_in_every_vm() {
         let first = play(1, false);
         match stops {
             None => assert_eq!(first.0, Ok(()), "{name}"),
-            Some(e) => assert!(first.0.as_ref().is_err_and(|got| got.contains(e)), "{name}: {:?}", first.0),
+            Some(e) => {
+                let got = first.0.as_ref().unwrap_err();
+                assert!(got.contains(e), "{name}: {got}");
+                // They name the limit of a call or a library, and no setting of the script engine.
+                let limit = match (e.contains("Object"), e.contains("library ")) {
+                    (true, false) => "too many arrays, objects and functions. It has room for 2 million",
+                    (true, true) => "too many arrays, objects and functions. A library may make 2 million",
+                    (false, false) if e.contains("String") => "too many strings. It has room for 4 million",
+                    (false, true) => "too many strings. A library may make 4 million",
+                    _ => "Use fewer or smaller ones",
+                };
+                assert!(got.contains(limit) && !got.contains("Limits::"), "{name}: {got}");
+            }
         }
         for (threads, seek) in [(3, false), (16, false), (1, true), (16, true)] {
             if !seek || stops.is_none() {
@@ -417,10 +429,11 @@ fn full_vms_stop_with_the_same_error() {
         ("strings", one(&strings(125_000)), "handler onTick: StringLimitExceeded"),
         ("library", one("n=useLibrary('large').n"), "library large did not load: ObjectLimitExceeded"),
         ("libraries", one("n=useLibrary('one').n+useLibrary('two').n"), "the libraries of this call hold more than 256 MB"),
+        ("many-libraries", one("n=useLibrary('one').n+useLibrary('two').n+useLibrary('three').n+useLibrary('four').n"), "the libraries of this call hold more than 256 MB"),
     ] {
         let mut p = crowd(3, 0, &format!("return {{onTick(c){{let n=0;{script};c.state.n=n}}}}"));
         sdk(&mut p).behaviors.get_mut("motion").unwrap().budget = 100_000_000;
-        for (id, rows) in [("one", 190_000), ("two", 190_000), ("large", 210_000)] {
+        for (id, rows) in [("one", 190_000), ("two", 190_000), ("three", 190_000), ("four", 190_000), ("large", 210_000)] {
             p.scripts.insert(id.into(), format!("const rows=Array.from({{length:{rows}}},()=>[[],[],[],[],[],[],[],[],[]]); return {{rows,n:rows.length}}"));
             sdk(&mut p).libraries.insert(id.into(), id.into());
         }

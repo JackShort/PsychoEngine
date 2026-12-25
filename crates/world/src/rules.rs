@@ -46,10 +46,7 @@ struct Machine{
 const ROOM:usize=psychoscript::DEFAULT_MAX_OBJECTS;
 /// The script engine has a limit for the objects and strings in a VM, and clears none away while a
 /// script runs. So how many a call can make depends on what the VM still holds of others.
-fn full(d:&psychoscript::Diagnostic)->bool{
-    use psychoscript::DiagnosticKind::*;
-    matches!(d.kind,ObjectLimitExceeded|StringLimitExceeded)
-}
+fn full(d:&psychoscript::Diagnostic)->bool{crowded(d).is_some()}
 /// Why a call must be made again. What a VM did before may not decide whether a call passes.
 #[doc(hidden)]
 pub enum Again{
@@ -128,6 +125,9 @@ impl Crew{
     /// How many bytes the libraries of a VM may hold. An object takes at least 64 of them, and a
     /// string 16 and as many where it is used.
     fn held(&self)->usize{2*self.room()*psychoscript::OBJECT_BYTES as usize}
+    fn too_large(&self)->String{
+        format!("the libraries of this call hold more than {} MB. Use fewer or smaller ones in one call, or put numbers into one long array instead of an array or object for each row",self.held()/1_000_000)
+    }
     /// The modules that stay in order in this pass.
     pub(crate) fn paused(&self)->BTreeSet<String>{
         let mut paused=self.paused.lock().unwrap_or_else(|e|e.into_inner());
@@ -175,7 +175,21 @@ impl Drop for Hand{
 }
 fn error(d:psychoscript::Diagnostic)->String{
     let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
-    format!("{}{at}: {}",d.kind,d.message_lossy())
+    let says=match crowded(&d){
+        Some((things,millions))=>format!("This call made too many {things}. It has room for {millions} million of its own, and what it no longer uses counts until it ends. Make fewer, use them again, or spread the work over several ticks."),
+        None=>d.message_lossy().into(),
+    };
+    format!("{}{at}: {says}",d.kind)
+}
+/// What there are too many of in a VM that is full, and how many millions a call or a library may
+/// make in any case. The script engine's own words name a setting that a game does not have.
+fn crowded(d:&psychoscript::Diagnostic)->Option<(&'static str,usize)>{
+    use psychoscript::DiagnosticKind::*;
+    match d.kind{
+        ObjectLimitExceeded=>Some(("arrays, objects and functions",ROOM/1_000_000)),
+        StringLimitExceeded=>Some(("strings",2*ROOM/1_000_000)),
+        _=>None,
+    }
 }
 /// How deep values may nest on their way into a script and out of it. The reader of
 /// saved state stops at 128 levels, and the state and the tools around a script's
@@ -477,7 +491,10 @@ impl OrderPolicy for Rules{
     fn load(&mut self,libraries:&[String],steps:u32,afresh:bool)->Result<()>{
         // The call may have caught the error and run out of steps.
         let mut machine=match self.machine.take().filter(|_|!afresh){Some(m)=>m,None=>Machine::start(&self.crew.module)?};
-        let failed=|name:&str,e|format!("library {name} did not load: {}",error(e));
+        let failed=|name:&str,e|match crowded(&e){
+            Some((things,millions))=>format!("library {name} did not load: {}: It made too many {things}. A library may make {millions} million while it loads, and what it no longer uses counts as well. Make fewer, or split it into several libraries.",e.kind),
+            None=>format!("library {name} did not load: {}",error(e)),
+        };
         machine.large|=afresh;
         let l=self.crew.limits(steps,machine.large);
         for name in libraries{
@@ -488,13 +505,15 @@ impl OrderPolicy for Rules{
             if machine.large&&!afresh{alone()?}
             if afresh{machine.vm.collect_garbage()}
             let Err(e)=machine.load(name,&l)else{continue};
-            if afresh||!full(&e){return Err(failed(name,e))}
+            if !full(&e){return Err(failed(name,e))}
+            // Each has shown that it fits alone, so there are too many of them.
+            if afresh{return Err(self.crew.too_large())}
             if !machine.large{alone()?}
             return self.load(libraries,steps,true)
         }
         if machine.vm.heap_bytes()>self.crew.held(){
             if !afresh{return self.load(libraries,steps,true)}
-            return Err(format!("the libraries of this call hold more than {} MB",self.crew.held()/1_000_000))
+            return Err(self.crew.too_large())
         }
         machine.fresh=afresh;
         self.machine=Some(machine);
