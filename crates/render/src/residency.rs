@@ -494,13 +494,16 @@ impl Residency{
         self.compactions+=1;
         moves.into_values().collect()
     }
-    /// Evict until the resident bytes fit the ceiling or nothing more may
-    /// go. Used when a diagnostic lowers the ceiling.
+    /// Evict until the resident pages fit the ceiling or nothing more may go.
+    /// Used when a diagnostic lowers the ceiling, and when the pool shrinks.
+    /// Then each half has to fit, or the fuller one would stay too large.
     pub fn trim(&mut self,demand:&Demand)->Vec<u32>{
         let mut out=vec![];
-        if self.used<=self.limit{return out}
+        let [v,i]=if self.resizing{self.capacity(self.budget)}else{[u32::MAX;2]};
+        let fits=|r:&Self|r.used<=r.limit&&r.vertices.used_total()<=v&&r.indices.used_total()<=i;
+        if fits(self){return out}
         for page in self.candidates(demand){
-            if self.used<=self.limit{break}
+            if fits(self){break}
             self.remove(page);
             out.push(page);
         }
@@ -729,6 +732,33 @@ mod tests{
         r.retarget(6*size);
         assert_eq!((r.limit,r.budget),(2*size,6*size));
         assert_eq!(r.crowd(&busy,std::iter::empty()),0.);
+    }
+
+    #[test]
+    fn both_halves_of_a_pool_follow_a_smaller_budget(){
+        // Pages of many vertices, then pages of many triangles.
+        let pages=[[(10,10);4],[(2,90);4]].concat();
+        let all=8*(6*40+50*4);
+        let mut r=Residency::new(all,40,&pages);
+        for (k,&(v,i)) in pages.iter().enumerate(){r.admit(32+k as u32,v,i,1,&demand(1,&[])).unwrap();}
+        // The view used the triangles last. The bytes fit without the first
+        // four, but 360 indices are more than the smaller pool has.
+        let late=(36..40).map(|p|(p,50)).collect::<Vec<_>>();
+        r.retarget(all/2);
+        assert_eq!(r.trim(&demand(100,&late)),[32,33,34,35,36]);
+        let size=loop{if let Fit::Swap(size)=r.fit([u32::MAX;2]){break size}};
+        assert_eq!(size,[34,290]);
+        r.swapped(size);
+        assert!(r.trim(&demand(100,&late)).is_empty());
+        // Pages in use stay, and the pool keeps the room they take.
+        let mut r=Residency::new(all,40,&pages);
+        for (k,&(v,i)) in pages.iter().enumerate(){r.admit(32+k as u32,v,i,1,&demand(1,&[])).unwrap();}
+        let busy=(36..40).map(|p|(p,99)).collect::<Vec<_>>();
+        r.retarget(all/2);
+        assert_eq!(r.trim(&demand(100,&busy)),[32,33,34,35]);
+        assert_eq!(loop{if let Fit::Swap(size)=r.fit([u32::MAX;2]){break size}},[34,360]);
+        // The views have to ask for less until it fits.
+        assert!(r.crowd(&demand(100,&busy),std::iter::empty())>1.2);
     }
 
     #[test]
