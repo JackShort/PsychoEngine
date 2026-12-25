@@ -241,7 +241,7 @@ impl Renderer{
         let shape=self.outgrown()?;
         let p=&self.program;
         let graph=p.graph.spec.clone();
-        let env=custom_pipelines::ForwardEnvKey::new(shape.signals,p.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref())).with_notes(p.sorters.is_some());
+        let env=custom_pipelines::ForwardEnvKey::new(shape.signals,p.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref())).with_notes(p.sorter.is_some());
         Some(Group{shape,from:p.lighting.clone(),models:p.visuals.is_some(),forward:p.forward,
             kinds:p.held().union(self.first.shared(self.missing())),resolve:p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready(),
             keep:shape.signals.keep().filter(|&k|p.glossy.as_ref().is_none_or(|g|g.keep!=k)),

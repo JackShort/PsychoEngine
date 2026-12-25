@@ -799,8 +799,11 @@ fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
     manifest.visuals.models.push(model);
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
     let mut state = Presentation::default();
+    let mut lit = vec![];
     let mut look = |state: &Presentation, reset| {
         plan.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| Some(state.clone()));
+        let own = plan.opaque.pending.iter().map(|p| (p.reach, p.half)).collect::<Vec<_>>();
+        lit.push((plan.proxies.iter().map(|b| (b.min, b.max, b.albedo)).collect::<Vec<_>>(), own));
         (plan.opaque.draws.iter().map(|d| d.instances.len()).sum::<usize>(), plan.stats.skinned, plan.joints.iter().map(|j| (j.previous, j.current)).collect::<Vec<_>>())
     };
     // The wall, its box and the sphere, which belongs to the whole like its parent.
@@ -815,9 +818,22 @@ fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
     let (_, _, joints) = look(&state, false);
     assert_eq!(joints[1], (moved, further));
     assert_eq!(joints[0].1, Mat4::ZERO);
+    // They lie still, and all of the picture but their motion stays as it was.
+    for _ in 0..4 {
+        let (n, skinned, joints) = look(&state, false);
+        assert_eq!((n, skinned), (1, 1));
+        assert_eq!(joints, [(Mat4::ZERO, Mat4::ZERO), (further, further)]);
+    }
+    // One of them goes on after all.
+    let last = Mat4::from_translation(vec3(4., 5., 0.));
+    state.pieces = Some(Pieces { version: 3, joints: vec![Mat4::ZERO, last].into() });
+    assert_eq!(look(&state, false).2[1], (further, last));
     // Put together again.
     state.pieces = None;
     assert_eq!(look(&state, false).0, 3);
+    // The frames of the second version, and the one after them.
+    assert!(lit[3..7].iter().all(|l| l.0 == lit[2].0 && l.1 == lit[2].1) && !lit[2].0.is_empty());
+    assert_ne!(lit[7].0, lit[2].0);
 }
 
 #[test]

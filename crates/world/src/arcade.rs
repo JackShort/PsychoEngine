@@ -145,7 +145,7 @@ impl State {
  }
  /// Whether a simulation shows the pieces of this entity's model instead of the whole. See [`crate::visual::Form`].
  pub fn broken(&self,id:&str)->bool{
-    self.play.as_ref().is_some_and(|f|f.native_states.pieces(id,1.).is_some())
+    self.play.as_ref().is_some_and(|f|f.native_states.broken(id))
  }
  pub fn material_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
     self.play.as_ref().map_or(default,|g|g.material_param(id,default,alpha))

@@ -71,6 +71,10 @@ impl PluginStates {
     pub fn pieces(&self, entity: &str, alpha: f32) -> Option<crate::visual::Pieces> {
         self.0.values().find_map(|state| state.pieces(entity, alpha))
     }
+    /// Whether `pieces` has any for it.
+    pub fn broken(&self, entity: &str) -> bool {
+        self.0.values().any(|state| state.broken(entity))
+    }
 
     pub fn get<T: PluginState + 'static>(&self, id: &str) -> Option<&T> {
         self.0.get(id)?.as_any().downcast_ref::<T>()

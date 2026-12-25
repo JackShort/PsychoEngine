@@ -237,7 +237,7 @@ struct Programs{
     plugin_frame_layout:w::BindGroupLayout,
     /// Sort the pixels by material for geometry that draws once, without and
     /// with tile feedback. Present where the device can do that: see notes.rs.
-    sorters:Option<[RenderPipeline;2]>,
+    sorter:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -249,7 +249,7 @@ impl Programs{
         self.rtt,
         self.surface.ray_queries,
         graphics::graph_materials_digest(self.graph.spec.as_ref()),
-    ).with_notes(self.sorters.is_some())
+    ).with_notes(self.sorter.is_some())
  }
  #[inline(never)]
  #[allow(clippy::too_many_arguments)]
@@ -263,13 +263,13 @@ impl Programs{
     let tile=d.create_sampler(&tile_sampler());
     let surface=SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt,wanted,custom_plan.has_deferred());
     #[cfg(not(target_arch="wasm32"))]
-    let sorters=crate::notes::served(d).then(||crate::notes::sorters(d));
+    let sorter=crate::notes::served(d).then(||crate::notes::sorter(d));
     #[cfg(target_arch="wasm32")]
-    let sorters=None;
-    let env=custom_pipelines::ForwardEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec)).with_notes(sorters.is_some());
+    let sorter=None;
+    let env=custom_pipelines::ForwardEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec)).with_notes(sorter.is_some());
     let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
     Box::new(Self{
-       surface,custom,sorters,
+       surface,custom,sorter,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),sun_tiles:crate::sun_tiles::Programs::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d,look),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
@@ -876,11 +876,11 @@ impl Targets{
  /// Everything a view needs to read notes this frame.
  #[cfg(not(target_arch="wasm32"))]
  pub(super) fn ensure_notes(&mut self,d:&Device,p:&Programs,r:&Persistent){
-    let (Some(models),Some(sorters))=(r.world.visuals.as_ref(),p.sorters.as_ref())else{return};
+    let (Some(models),Some(sorter))=(r.world.visuals.as_ref(),p.sorter.as_ref())else{return};
     let Some(starts)=&models.note_starts else{return};
     let masters=models.custom_gbuf_ranges().iter().filter_map(|range|Some((range.master,p.custom.get(range.master)?.programs.noted()?)));
     let cut=models.cuts.as_ref().map(|c|(&c.compacted,&c.commands));
-    crate::notes::View::fit(&mut self.notes,d,(self.color.width,self.color.height),&self.depth.view,sorters,
+    crate::notes::View::fit(&mut self.notes,d,(self.color.width,self.color.height),&self.depth.view,sorter,
         [starts,&models.indices],cut,p.custom.generation(),masters);
  }
  pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
@@ -2141,7 +2141,12 @@ impl Renderer{
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
-pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
+pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{self.draw_beside(game,options,&mut||{})}
+}
+impl Renderer{
+/// `draw`, which also calls `meanwhile` on this thread while others work out the models. A draw that
+/// ends before that does not call it.
+pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
       #[cfg(not(target_arch="wasm32"))]
       self.follow_memory();
@@ -2424,7 +2429,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Cloth, hair and plugins follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       // The depth on screen is from the last draw, which can be of any other moment of a film.
-      r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects,run.is_none());
+      // A film has to know what its particles hit. In play they wait until the models are on their way.
+      let mut particles=Some((f.storm.x,camera.debug==0&&camera.effects));
+      if (offline||run.is_some())&&let Some((snow,shown))=particles.take(){
+          r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,snow,shown,run.is_none());
+      }
       let bend_keys=crate::bends::load_tracked(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry_with_keys(&mut f,&last,reset,&bend_keys,&self.bend_keys);
       if let Some(v)=&mut r.world.visuals{v.set_origin(origin.truncate());v.set_film_motion(motion,r.fx.collides(),self.film.is_some());}
@@ -2497,9 +2506,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // The interface needs nothing of the picture, so it runs beside the models.
       let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&(tex.is_some()||late)&&self.ports.is_empty());
       let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
+      let (fx,materials,mut tiles)=(&mut r.fx,&mut r.materials,None);
       world::parallel::beside(move||{
           world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom))},||{
           if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
+          if let Some((snow,shown))=particles{fx.prepare(queue,posed_state,view,camera.seconds,alpha,weather.x,weather.z,snow,shown,run.is_none());}
+          if !offline{tiles=Some(materials.virtual_frame(&self.device,queue));}
+          meanwhile();
       });
       self.upload_material_values();
       let r=&mut self.steady;
@@ -2692,7 +2705,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=self.steady.world.visuals.as_ref(){
           self.steady.materials.note_translucent_demand(v.translucent_material_demand());
       }
-      if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
+      if tiles.unwrap_or_else(||self.steady.materials.virtual_frame(&self.device,&self.queue)){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
       {
          if let Some(h)=&self.steady.transport.hardware{let _=h.build(&self.queue);}
@@ -3294,17 +3307,20 @@ impl Renderer{
       #[cfg(not(target_arch="wasm32"))]
       {
           let v=&*self.targets;
-          let (Some(notes),Some(models),Some(sorters))=(&v.notes,self.steady.world.visuals.as_ref(),&self.program.sorters)else{return false};
+          let (Some(notes),Some(models),Some(sorter))=(&v.notes,self.steady.world.visuals.as_ref(),&self.program.sorter)else{return false};
           let feedback=v.signals.feedback.as_ref();
           let mut colors=cg.color_attachments(false).to_vec();
           if let Some(tiles)=feedback{colors.push(attach(&tiles.view,true));}
           let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
-              label:Some("surface from notes"),timestamp_writes:None,color_attachments:&colors,
+              label:Some("notes by material"),timestamp_writes:None,color_attachments:&[],
               depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&notes.sort,
-                  depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Discard}),stencil_ops:None}),..Default::default()});
-          let tiles=usize::from(feedback.is_some());
-          pass.set_pipeline(&sorters[tiles]);pass.set_bind_group(0,&notes.sorted[tiles],&[]);
+                  depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Store}),stencil_ops:None}),..Default::default()});
+          pass.set_pipeline(sorter);pass.set_bind_group(0,&notes.sorted,&[]);
           pass.draw(0..3,0..1);
+          drop(pass);
+          let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
+              label:Some("surface from notes"),timestamp_writes:None,color_attachments:&colors,
+              depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&notes.sort,depth_ops:None,stencil_ops:None}),..Default::default()});
           let mut last=0;
           for range in models.custom_gbuf_ranges(){
               if range.master==last{continue}
@@ -3648,13 +3664,19 @@ impl Renderer{
         if v.casts_cuts(){journal.add(Pass::Casters);}
         v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
     };
-    // The cuts are all that the first pass of a picture needs, so a single picture begins with
-    // them. The card has a few queues for compute passes and fills them in turn. A pass that waits
-    // for the last picture to end holds up those behind it in its queue, and what plugins do here
-    // often waits, as it may read the lights.
+    // A single picture begins with its cuts, which need nothing of the last one but its depth. The
+    // card makes them while it still finishes that picture. The camera's comes first, in the place
+    // kept free here: its geometry then runs beside the cut of the casters, which reads what the
+    // camera chose. The card has a few queues for compute passes and fills them in turn. A pass
+    // that waits for the last picture to end holds up those behind it in its queue, and what
+    // plugins do here often waits, as it may read the lights.
     let unlit=tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12);
     let first=late&&!unlit;
-    if first{casters(e,journal);self.reel.turn_and_wait(&self.device,e);}
+    if first{
+        self.reel.turn_and_wait(&self.device,e);
+        casters(e,journal);
+        self.reel.turn(&self.device,e);
+    }
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreCompute,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     if let Some(models)=geo.visuals.as_ref().filter(|m|m.has_gpu_presentation_sim()){
         journal.add(Pass::Deformation);
@@ -3838,6 +3860,8 @@ impl Renderer{
     let hide=behind.is_some_and(|b|b.culls());
     let [first,seen]=if hide{[Share::First,Share::Seen]}else{[Share::All;2]};
     let separate_depth=depth_cut||has_custom_gbuf||hide;
+    // The list ends between the notes and the surfaces, and the forward pass comes after that.
+    let parted=cfg!(not(target_arch="wasm32"))&&has_custom_gbuf;
     #[cfg(not(target_arch="wasm32"))]
     let noting=self.noting&&has_custom_gbuf&&v.notes.is_some();
     #[cfg(target_arch="wasm32")]
@@ -3870,7 +3894,7 @@ impl Renderer{
         if let Some(b)=behind{b.encode(&self.device,&mut pass,&p.behind,&r.uniform,(&v.hiz.view,&v.wide.view),false);}
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
-    // From here on to the end of the opaque scene in one list: see `Reel::turn`.
+    // Whatever a pass discards from here on is filled again in the same list: see `Reel::turn`.
     self.reel.turn_ahead(&self.device,e);
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
@@ -3879,7 +3903,7 @@ impl Renderer{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(if depth_cut{"cluster visibility prepass"}else{"depth prepass"}),
             timestamp_writes:render(17),
-            color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
+            color_attachments:&v.depth_attachments(false,parted)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false,first,noting);
         drop(pass);
         if noting{self.record_notes(e,Some(first),false,false);}
@@ -3914,13 +3938,13 @@ impl Renderer{
         journal.add(Pass::CustomGbuf);
         if hide{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
-                color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
+                color_attachments:&v.depth_attachments(true,parted)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
             self.record_model_coverage(&mut pass,Share::Late,noting);
         }
         if noting&&(hide||clumped){self.record_notes(e,hide.then_some(Share::Late),true,clumped);}
         // The notes above and the surfaces below each take about as long to encode as all other
-        // lists together. Nothing that a pass discards here is read by the other half.
-        self.reel.turn(&self.device,e);
+        // lists together. The depth passes keep their images for this: see `Reel::turn`.
+        if parted{self.reel.turn(&self.device,e);}
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
         if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}

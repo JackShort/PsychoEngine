@@ -530,6 +530,13 @@ impl Wrecks {
             Pieces { version: high | 1, joints: w.still.get_or_init(|| w.joints(t, 1.)).clone() }
         })
     }
+    /// Whether `pieces` has any for it.
+    pub fn broken(&self, entity: &str) -> bool {
+        match self.playback_pieces(entity, 1.) {
+            Some(cached) => cached.is_some(),
+            None => self.live.get(entity).is_some_and(|w| w.broken) && self.defs.contains_key(entity),
+        }
+    }
     pub fn save(&self) -> Vec<u8> {
         let v1_only = self.fields.is_empty()
             && self.next_field == 0

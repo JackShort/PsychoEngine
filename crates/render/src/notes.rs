@@ -406,8 +406,8 @@ fn formats(tiles: bool) -> Vec<w::TextureFormat> {
     }
     list
 }
-/// A pipeline of the pass over the screen. One that `fills` runs where the sorted depth is its own,
-/// and says whether it does so for plain models only.
+/// A pipeline over the screen. One that `fills` runs where the sorted depth is its own, and says
+/// whether it does so for plain models only. Without that it only sorts.
 fn over_screen(
     d: &w::Device,
     label: &str,
@@ -419,8 +419,7 @@ fn over_screen(
     let constants: &[(&str, f64)] = if fills == Some(true) { &[("PLAIN", 1.)] } else { &[] };
     let compilation_options = w::PipelineCompilationOptions { constants, ..Default::default() };
     let fills = fills.is_some();
-    let write_mask = if fills { w::ColorWrites::ALL } else { w::ColorWrites::empty() };
-    let targets: Vec<_> = formats(tiles).into_iter().map(|format| Some(w::ColorTargetState { format, blend: None, write_mask })).collect();
+    let targets: Vec<_> = formats(tiles).into_iter().filter(|_| fills).map(|format| Some(format.into())).collect();
     d.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
@@ -446,15 +445,14 @@ const SORTER: &str = "
     return vec4f(vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.,0.,1.);
 }
 @fragment fn sort_notes(@builtin(position) at:vec4f)->@builtin(frag_depth) f32{
-    let note=textureLoad(notes,vec2i(at.xy),0).x;
-    if note==0u{discard;}
-    return f32(note>>22u)/1024.;
+    return f32(textureLoad(notes,vec2i(at.xy),0).x>>22u)/1024.;
 }
 ";
-/// What sorts the pixels of the screen by material, without and with tile feedback.
-pub(crate) fn sorters(d: &w::Device) -> [w::RenderPipeline; 2] {
+/// What sorts the pixels of the screen by material. It has a pass of its own: in the one that shades
+/// them, a card that works tile by tile would wait in every tile until the depth is written.
+pub(crate) fn sorter(d: &w::Device) -> w::RenderPipeline {
     let (module, _) = module_timed(d, "notes by material", SORTER.into());
-    [false, true].map(|tiles| over_screen(d, "notes by material", &module, ["screen", "sort_notes"], tiles, None))
+    over_screen(d, "notes by material", &module, ["screen", "sort_notes"], false, None)
 }
 
 /// The notes of one view, and what reads them.
@@ -462,8 +460,7 @@ pub(crate) struct View {
     size: (u32, u32),
     pub notes: w::TextureView,
     pub sort: w::TextureView,
-    /// Without and with tile feedback.
-    pub sorted: [w::BindGroup; 2],
+    pub sorted: w::BindGroup,
     /// Per material.
     pub groups: BTreeMap<u32, [w::BindGroup; 2]>,
     /// What the groups were made of.
@@ -475,7 +472,7 @@ pub(crate) struct View {
     pub bytes: usize,
 }
 impl View {
-    fn new(d: &w::Device, size: (u32, u32), depth: &w::TextureView, sorters: &[w::RenderPipeline; 2]) -> Self {
+    fn new(d: &w::Device, size: (u32, u32), depth: &w::TextureView, sorter: &w::RenderPipeline) -> Self {
         let make = |label, format, usage| {
             d.create_texture(&w::TextureDescriptor {
                 label: Some(label),
@@ -492,7 +489,7 @@ impl View {
         };
         let notes = make("triangle of each pixel", FORMAT, w::TextureUsages::TEXTURE_BINDING);
         let sort = make("material of each pixel", SORT, w::TextureUsages::empty());
-        let sorted = sorters.each_ref().map(|p| crate::gpu::group(d, p, &[tex(0, &notes)]));
+        let sorted = crate::gpu::group(d, sorter, &[tex(0, &notes)]);
         let none = crate::gpu::empty(d, "no cut", w::BufferUsages::STORAGE, 32);
         let parts = std::array::from_fn(|_| none.clone());
         let bytes = size.0 as usize * size.1 as usize * 12;
@@ -506,14 +503,14 @@ impl View {
         d: &w::Device,
         size: (u32, u32),
         depth: &w::TextureView,
-        sorters: &[w::RenderPipeline; 2],
+        sorter: &w::RenderPipeline,
         own: [&w::Buffer; 2],
         cut: Option<(&w::Buffer, &w::Buffer)>,
         generation: u64,
         masters: impl Iterator<Item = (u32, &'a Programs)>,
     ) {
         if held.as_ref().is_none_or(|v| v.size != size || v.depth != *depth) {
-            *held = Some(Self::new(d, size, depth, sorters));
+            *held = Some(Self::new(d, size, depth, sorter));
         }
         let v = held.as_mut().unwrap();
         let parts = [own[0].clone(), own[1].clone(), cut.map_or(&v.none, |c| c.0).clone(), cut.map_or(&v.none, |c| c.1).clone()];

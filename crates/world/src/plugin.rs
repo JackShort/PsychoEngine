@@ -47,6 +47,11 @@ pub trait PluginState: Any + Send + Sync {
     fn pieces(&self, _entity: &str, _alpha: f32) -> Option<crate::visual::Pieces> {
         None
     }
+    /// Whether `pieces` has an answer now. It is asked of every breakable entity in every picture,
+    /// so a state that puts its pieces together for that should answer this by itself.
+    fn broken(&self, entity: &str) -> bool {
+        self.pieces(entity, 1.).is_some()
+    }
 }
 
 impl Clone for Box<dyn PluginState> {

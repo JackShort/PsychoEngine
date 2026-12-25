@@ -357,7 +357,9 @@ fn loose(place:Placement)->f32{return f32(place.control.y>>8u)/16.;}
 // The cut that the sun's cascades draw. A surface that the camera sees opens
 // exactly where the camera's own cut of this frame opens it, so it and the
 // shadow on it come from the same triangles. Every other caster in reach
-// stays, only coarser: nothing is culled here.
+// stays, only coarser: nothing is culled here. `seen` holds what the camera
+// chose in this frame, or in the last one where its cut comes later. The rule
+// below makes the same of either.
 @compute @workgroup_size(64)
 fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);

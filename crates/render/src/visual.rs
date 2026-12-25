@@ -2353,14 +2353,18 @@ impl Planner {
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
                 let made = self.ready.made(root_index, part_index);
-                let keeps = part.keeps(&beat);
+                // The pieces of a broken model lie still most of the time. Then their boxes,
+                // hundreds in a large one, are those of the last picture.
+                let lies = broken.is_some() && rests && !advancing;
+                let keeps = part.keeps(&beat) || lies && part.held.is_some();
                 // Since the pose, its bounds and boxes have only moved.
                 let moved = part.held.as_ref().filter(|_| keeps).and_then(|h| h.moved(world));
                 if made.is_none() && !keeps {
                     part.turn_pose();
                 }
                 let mut clock=None;
-                if let Some(pieces) = broken {
+                if broken.is_some() && keeps {
+                } else if let Some(pieces) = broken {
                     part.pose.starts.clear();
                     part.pose.joints.clear();
                     for skin in &model.rig.skins {
@@ -2526,7 +2530,7 @@ impl Planner {
                     seen.union(reach);
                 }
                 // Keep them if the next pictures may go by them. The wind goes on in between.
-                let saves = moved.is_none() && beat.every > 1 && !advancing && !simulated && !part.viewmodel && broken.is_none()
+                let saves = moved.is_none() && (beat.every > 1 && broken.is_none() || lies) && !advancing && !simulated && !part.viewmodel
                     && !model.rig.is_empty() && model.pieces.iter().all(|p| p.material.wind.is_none());
                 if saves {
                     let held = part.held.get_or_insert_default();

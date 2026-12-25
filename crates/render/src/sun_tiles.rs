@@ -26,8 +26,10 @@ const SHARE: usize = SIDE * SIDE / 16;
 const NEAR: usize = 32;
 /// Beyond this part of the map all of it is drawn.
 const MOST: f32 = 0.5;
-/// Beyond this part of the map the kept depth is copied rather than put back in places.
-const COPY: f32 = 0.25;
+/// Beyond this part of the map the kept depth is copied rather than put back in places. A copy
+/// always takes the whole map, 64 MiB of it, which keeps the memory busy for longer than drawing
+/// most of it does.
+const COPY: f32 = 0.7;
 
 /// Lower and upper corner in the clip space of the map.
 pub type Rect = [f32; 4];
@@ -280,10 +282,11 @@ impl SunTiles {
     /// The live map shows the kept depth with movers over it, at these places.
     pub fn lay(&mut self, layer: usize, movers: Vec<Rect>) {
         let old = self.over[layer].replace(movers);
-        self.back[layer] = old.and_then(|mut rects| {
-            rects.extend(self.tiles[layer].iter().flat_map(Tiles::rects));
-            let part = |r: &Rect| (r[2].min(1.) - r[0].max(-1.)).max(0.) * (r[3].min(1.) - r[1].max(-1.)).max(0.) * 0.25;
-            (rects.iter().map(part).sum::<f32>() <= COPY).then_some(rects)
+        self.back[layer] = old.and_then(|rects| {
+            // Movers crowd together, so their places are joined first.
+            let mut tiles = self.tiles[layer].unwrap_or_default();
+            rects.into_iter().for_each(|r| tiles.add(r));
+            (tiles.count() as f32 <= COPY * (SIDE * SIDE) as f32).then(|| tiles.rects())
         });
     }
 }

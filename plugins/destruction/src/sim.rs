@@ -693,6 +693,10 @@ impl PluginState for DestructionState {
         self.wrecks.pieces(entity, alpha)
     }
 
+    fn broken(&self, entity: &str) -> bool {
+        self.wrecks.broken(entity)
+    }
+
     fn snapshot(&self) -> Vec<u8> {
         let own = self.snapshot_assemblies();
         if self.wrecks.is_empty() {

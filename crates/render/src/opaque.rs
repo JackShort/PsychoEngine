@@ -529,13 +529,14 @@ impl Targets {
     }
     /// The attachments of a pass that draws depth before the forward pass.
     /// That one clears all but the tags, so a tiled GPU need not write the
-    /// others. `go_on` adds to the tags of an earlier pass.
-    pub(super) fn depth_attachments(&self, go_on: bool) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
+    /// others. `go_on` adds to the tags of an earlier pass. `parted` keeps them all the same, for a
+    /// forward pass in a later command list: see `reel::Reel::turn`.
+    pub(super) fn depth_attachments(&self, go_on: bool, parted: bool) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
         let mut out = self.forward_attachments(go_on, false, false);
         for (slot, attachment) in out.iter_mut().enumerate() {
             let tags = slot.checked_sub(2).and_then(|i| self.signals.iter().nth(i)).is_some_and(|img| img.texture.format() == TextureFormat::R32Uint);
             if let Some(a) = attachment.as_mut().filter(|_| !tags) {
-                a.ops.store = w::StoreOp::Discard;
+                a.ops.store = if parted { w::StoreOp::Store } else { w::StoreOp::Discard };
             }
         }
         out

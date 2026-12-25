@@ -81,8 +81,12 @@ impl View {
     pub fn interface_restore(&mut self, data: &str) -> Res<()> {
         both!(self, r => r.interface_restore(data))
     }
-    pub fn draw(&mut self, game: &Game, options: &str) -> Res<bool> {
-        both!(self, r => r.draw(game, options))
+    /// See `Renderer::draw_beside`.
+    pub fn draw(&mut self, game: &Game, options: &str, meanwhile: &mut dyn FnMut()) -> Res<bool> {
+        match self {
+            View::Spatial(r) => Ok(r.draw_beside(game, options, meanwhile)?),
+            View::Planar(r) => Ok(r.draw(game, options)?),
+        }
     }
     pub fn report(&self) -> Value {
         parse(&both!(self, r => r.report()))
@@ -3316,26 +3320,23 @@ impl Runtime {
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
         self.last_hud = self.game.tick() as i64;
-        let hud = self.game.hud_value();
-        let mut events = match parse(&self.game.events(if all { 0 } else { self.events_index })) {
+        self.events.push(Self::tell(&self.game, &mut self.events_index, &mut self.occlusion, all, listener));
+    }
+    /// The state of the game and what happened in it since `told`.
+    fn tell(game: &Game, told: &mut usize, occlusion: &mut Option<crate::audio::occlusion::Occlusion>, all: bool, listener: Option<Value>) -> Event {
+        let hud = game.hud_value();
+        let mut events = match parse(&game.events(if all { 0 } else { *told })) {
             Value::Array(list) => list,
             _ => vec![],
         };
-        self.events_index = if all { events.len() } else { self.events_index + events.len() };
+        *told = if all { events.len() } else { *told + events.len() };
         // Occlusion for the sounds now playing, measured beside the simulation.
         let eye = crate::audio::mixer::vector(&listener.as_ref().unwrap_or(&hud["play"]["camera"])["eye"]);
-        if all && let Some(o) = &mut self.occlusion {
+        if all && let Some(o) = occlusion {
             o.jump()
         }
-        let acoustics = self.occlusion.as_mut().and_then(|o| o.measure(&self.game, eye, &mut events));
-        self.events.push(Event::State {
-            hud,
-            events,
-            all,
-            listener,
-            acoustics,
-            heard: false,
-        });
+        let acoustics = occlusion.as_mut().and_then(|o| o.measure(game, eye, &mut events));
+        Event::State { hud, events, all, listener, acoustics, heard: false }
     }
     fn changed(&mut self) {
         self.arm_active = false;
@@ -3702,27 +3703,36 @@ impl Runtime {
         }
         let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
         let step = if self.scripted { 1 } else { 3 };
+        let mut due = None;
         if self.must_refresh
             || (tick as i64 != self.last_hud
                 && ((self.last_hud - tick as i64).abs() >= step || ended || rate == 0.))
         {
-            let listener = camera_arm.as_ref().map(|a| a["resolved"].clone()).filter(|v| !v.is_null());
-            self.state(false, listener);
+            self.last_hud = tick as i64;
+            due = Some(camera_arm.as_ref().map(|a| a["resolved"].clone()).filter(|v| !v.is_null()));
         }
-        for event in &mut self.events {
-            if matches!(event, Event::State { heard: false, .. }) {
-                hear(event);
+        // The game's news and its sounds want nothing of the picture. This thread sees to them while
+        // the others work out the models.
+        let (game, told, occlusion, events) = (&self.game, &mut self.events_index, &mut self.occlusion, &mut self.events);
+        let mut news = || {
+            events.extend(due.take().map(|listener| Self::tell(game, told, occlusion, false, listener)));
+            for event in events.iter_mut() {
+                if matches!(event, Event::State { heard: false, .. }) {
+                    hear(event);
+                }
+                if let Event::State { heard, .. } = event {
+                    *heard = true;
+                }
             }
-            if let Event::State { heard, .. } = event {
-                *heard = true;
-            }
-        }
+        };
         let view = self.view.as_mut().expect("renderer");
         if let (Some(model), Some(_)) = (&args.interface, &self.interface) {
             view.interface_frame(&model.to_string())?;
         }
         let start = Instant::now();
-        let drawn = view.draw(&self.game, &Value::Object(opts).to_string());
+        let drawn = view.draw(&self.game, &Value::Object(opts).to_string(), &mut news);
+        // In case the picture ended before the models.
+        news();
         let frame = view.frame_number();
         let shown = matches!(drawn, Ok(true)) && !holding;
         self.times.draw(start, Instant::now(), view.take_handoff(), shown.then_some(frame));
