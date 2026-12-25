@@ -107,7 +107,7 @@ fn every_command_a_guide_names_exists() {
         "animation.constraints", "animation.expressions", "animation.fbik", "animation.graph", "animation.ik",
         "animation.layers", "animation.locomotion", "animation.look", "animation.morphs", "animation.ragdoll",
         "animation.write", "component.Emitter", "fab.accept", "film.direct.shots", "geometry.visuals.clusterAdvice", "grade.stops",
-        "grade.whiteBalance", "material.params", "material.vertex", "view.depthOfField.anchors.suggestion", "water.surface",
+        "grade.whiteBalance", "material.params", "material.vertex", "terrain.paths", "view.depthOfField.anchors.suggestion", "water.surface",
     ];
     // What a script calls on studio().
     let studio = include_str!("../../engine/src/preview.psy");

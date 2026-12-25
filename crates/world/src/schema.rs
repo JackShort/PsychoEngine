@@ -444,6 +444,7 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.emitter.is_some() { base.emitter = overlay.emitter.clone(); }
     if overlay.decal.is_some() { base.decal = overlay.decal.clone(); }
     if overlay.bend_volume.is_some() { base.bend_volume = overlay.bend_volume.clone(); }
+    if overlay.clearing.is_some() { base.clearing = overlay.clearing.clone(); }
     for (k, v) in &overlay.custom {
         base.custom.insert(k.clone(), v.clone());
     }
@@ -745,6 +746,8 @@ pub struct Components {
     pub decal:Option<Decal>,
     #[serde(rename="BendVolume",default,skip_serializing_if="Option::is_none")]
     pub bend_volume:Option<BendVolume>,
+    #[serde(rename="Clearing",default,skip_serializing_if="Option::is_none")]
+    pub clearing:Option<Clearing>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub policy:Option<crate::npc::PolicyBinding>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -959,6 +962,30 @@ impl BendVolume{
         Ok(())
     }
 }
+/// Rectangles on the ground, in the entity's own X and Z, where none of the
+/// ground's own grass and flowers grow: the floor of a house, for example. The
+/// transform's scale is not applied.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct Clearing{pub areas:Vec<ClearArea>}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ClearArea{
+    /// Metres from the entity.
+    #[serde(default,skip_serializing_if="is_middle")]pub center:[f32;2],
+    /// Width along X and depth along Z in metres.
+    pub size:[f32;2],
+}
+fn is_middle(v:&[f32;2])->bool{*v==[0.;2]}
+impl Clearing{
+    pub const AREAS:usize=32;
+    pub fn check(&self)->crate::Result<()>{
+        if !(1..=Self::AREAS).contains(&self.areas.len()){return Err(format!("areas needs 1 to {} rectangles",Self::AREAS))}
+        if !self.areas.iter().flat_map(|a|a.size).all(|v|(0.05..=1000.).contains(&v)){return Err("size must be within 0.05-1000 m".into())}
+        if !self.areas.iter().flat_map(|a|a.center).all(|v|(-1000.0..=1000.).contains(&v)){return Err("center must be within ±1000 m".into())}
+        Ok(())
+    }
+}
 
 pub fn valid_id(s:&str)->bool{
     !s.is_empty()&&s.len()<=96&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.chars().all(|c|c.is_ascii_alphanumeric()||"_-.".contains(c))
@@ -1161,6 +1188,7 @@ impl Project {
                 check(bends<=crate::MAX_SCENE_BENDS,"bendVolume.capacity",id,&bend_cap_msg);
                 if let Err(message)=v.check(){check(false,"bendVolume.bounds",id,&message)}
             }
+            if let Some(v)=&c.clearing{if let Err(message)=v.check(){check(false,"clearing.bounds",id,&message)}}
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&d.rate.is_finite()&&d.rate>=0.,"emitter.bounds",id,"Invalid emitter settings");
                 if let Some(config)=&d.simulation{
                     emitters+=1;slots=slots.saturating_add(config.capacity);
@@ -1285,6 +1313,11 @@ impl Project {
             .map(|e|(&e.id,&e.parent,self.position(e),&e.components.transform,&e.components.bend_volume))
             .collect();
         let base=if !bends.is_empty(){fingerprint(&(base,"bend-volumes.v1",bends))}else{base};
+        let clearings:Vec<_>=self.scene.entities.iter()
+            .filter(|e|e.components.clearing.is_some())
+            .map(|e|(&e.id,&e.parent,self.position(e),&e.components.transform,&e.components.clearing))
+            .collect();
+        let base=if !clearings.is_empty(){fingerprint(&(base,"clearings.v1",clearings))}else{base};
         let base=if !self.game.plugin_configs.is_empty(){fingerprint(&(base,"plugin-configs.v1",&self.game.plugin_configs))}else{base};
         let plugin_data:Vec<_>=self.scene.entities.iter()
             .filter(|e|!e.components.plugin_data.is_empty())

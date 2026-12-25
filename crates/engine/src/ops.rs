@@ -250,4 +250,32 @@ mod tests {
         service.call("schema.describe", json!({"name":"Light","session":session,"key":"k"})).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+    /// What `schema.describe` tells of the ground is what an edit takes.
+    #[test]
+    fn the_ground_is_described_field_by_field_and_takes_what_the_description_says() {
+        let ground = crate::reference::component("terrain").unwrap();
+        let known: std::collections::BTreeSet<&String> = ground["schema"]["properties"].as_object().unwrap().keys().collect();
+        let all = serde_json::to_value(world::Terrain::default()).unwrap();
+        assert!(all.as_object().unwrap().keys().all(|k| known.contains(k)), "{known:?}");
+        let t: world::Terrain = serde_json::from_value(json!({
+            "form":"hills","paths":ground["example"]["value"],"brushes":[{"center":[1,2],"radius":3,"core":0.5,"add":1,"level":null}],
+            "field":{"origin":[0,0],"spacing":1,"columns":2,"rows":2,"cm":[0,1,2,3]}
+        })).unwrap();
+        t.validate().unwrap();
+        // Each limit that it names is the one that counts.
+        for (name, field) in ground["schema"]["properties"].as_object().unwrap() {
+            for (end, by) in [("minimum", -1.), ("maximum", 1.)] {
+                let Some(x) = field[end].as_f64().filter(|_| name != "seed") else { continue };
+                let with = |x: f64| -> world::Terrain {
+                    let mut v = serde_json::to_value(&t).unwrap();
+                    v[name] = json!(x);
+                    serde_json::from_value(v).unwrap()
+                };
+                assert!(with(x).validate().is_ok() && with(x + by * 0.01 * x.abs().max(1.)).validate().is_err(), "{name} {end}");
+            }
+        }
+        let one = crate::reference::component("terrain.paths").unwrap();
+        assert_eq!(one["schema"]["items"]["required"], json!(["points", "width"]));
+        assert!(crate::reference::component("terrain.path").unwrap_err().to_string().contains("terrain.paths"));
+    }
 }

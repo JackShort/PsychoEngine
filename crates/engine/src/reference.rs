@@ -11,7 +11,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Clearing","Policy","Spot","Custom"];
 
 /// The one part of `game.play` that a player touches directly.
 fn controls()->Value{
@@ -42,8 +42,47 @@ fn controls()->Value{
     "example":{"op":"game.set","field":"play.controls","value":{"move":false,"actions":[{"id":"crank","label":"Turn the crank","key":"Space"},{"id":"drawer","label":"Drawer","key":"KeyE"}]}},
     "script":"if (f.input.crank) { /* held */ } if (f.pressed.drawer) { /* just pressed */ }"})
 }
+/// The simple ground: `game.terrain`, which is no component.
+fn ground()->Value{
+    let number=|min:f64,max:f64,text:&str|json!({"type":"number","minimum":min,"maximum":max,"description":text});
+    let color=|text:&str|json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$","description":text});
+    let point=|text:&str|json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":text});
+    let mut properties=json!({
+        "form":{"enum":["flat","hills","island","valley","void"],"description":"void has no ground. valley is the classic scene and takes no paths, brushes or elevation."},
+        "water":{"enum":["dry","sea","river"],"description":"river belongs to valley"},
+        "seed":{"type":"integer","minimum":0,"maximum":u32::MAX},
+        "elevation":number(-10_000.,10_000.,"metres. Heights in the scene count from the ground, so entities go with it."),
+        "relief":number(0.,10_000.,"metres, height of the hills"),"wavelength":number(1.,10_000.,"metres from hill to hill"),
+        "center":point("[x,z] of an island"),"radius":point("[x,z] of an island, 1 to 100000 metres"),
+        "shore":number(1.,10_000.,"metres"),"maxGrade":number(0.,5.,"steepest slope one can walk, as height over distance"),"wadeDepth":number(0.,10_000.,"metres"),
+        "turf":color("the ground"),"beach":color("sand by the water"),"trail":color("the paths"),"waterColor":color("the sea"),
+        "paths":{"type":"array","description":"Trodden ways in the trail colour, without plants","items":{"type":"object","additionalProperties":false,"required":["points","width"],"properties":{
+            "points":{"type":"array","minItems":2,"items":point("[x,z] metres")},"width":number(0.48,64.,"metres")}}},
+        "brushes":{"type":"array","maxItems":4096,"items":{"type":"object","additionalProperties":false,"required":["center","radius"],"properties":{
+            "center":point("[x,z]"),"radius":number(0.5,100_000.,"metres"),"core":number(0.,0.99,"share of the radius that has the full effect"),
+            "add":number(-10_000.,10_000.,"metres up"),"level":{"type":["number","null"],"description":"a height to level the ground to"}}}},
+        "field":{"type":["object","null"],"description":"Heights as centimetres, row by row from the least x and z","required":["origin","spacing","columns","rows","cm"],"properties":{
+            "origin":point("[x,z]"),"spacing":number(0.25,128.,"metres"),"columns":{"type":"integer","minimum":2,"maximum":4097},"rows":{"type":"integer","minimum":2,"maximum":4097},
+            "cm":{"type":"array","items":{"type":"integer","minimum":-32767,"maximum":32767}}}},
+        "surfaces":{"type":["object","null"],"description":"Imported tiles and plants for the ground. See rule.explain terrain.surface."}
+    });
+    let usual=serde_json::to_value(world::Terrain::default()).unwrap_or_default();
+    for (name,field) in properties.as_object_mut().into_iter().flatten(){
+        if let Some(v)=usual.get(name).filter(|v|!v.is_null()){field["default"]=v.clone()}
+    }
+    json!({"name":"terrain","class":"source","fields":{"set":"game.set","field":"terrain.<name>"},
+        "description":"The simple ground of a scene. terrain.configure replaces all of it, game.set one field. To keep grass out of a house give the house a Clearing. terrain.build makes landscapes with cliffs, caves and roads.",
+        "schema":{"type":"object","additionalProperties":false,"properties":properties},
+        "example":{"op":"game.set","field":"terrain.paths","value":[{"points":[[0,2],[0,12],[6,20]],"width":2.4}]}})
+}
 pub fn component(name:&str)->Result<Value>{
     if matches!(name,"play.controls"|"controls"){return Ok(controls())}
+    if name=="terrain"{return Ok(ground())}
+    if let Some(field)=name.strip_prefix("terrain."){
+        let all=ground();
+        let one=&all["schema"]["properties"][field];
+        if !one.is_null(){return Ok(json!({"name":name,"class":"source","fields":{"set":"game.set","field":name},"schema":one}))}
+    }
     let point=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
     let color=json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$","description":"sRGB"});
     let range=|min:f64,max:f64,unit:&str|json!({"type":"number","minimum":min,"maximum":max,"description":unit});
@@ -156,6 +195,12 @@ pub fn component(name:&str)->Result<Value>{
             "easeIn":range(0.,10.,"seconds to press down, default 0.2"),"easeOut":range(0.,10.,"seconds to rise again, default 0.5"),
             "active":{"type":"boolean","default":true,"description":"false lets the leaves rise and keeps the volume for later"}
         }),json!(["size"])),
+        "Clearing"=>("presentation",json!({
+            "areas":{"type":"array","minItems":1,"maxItems":world::schema::Clearing::AREAS,"description":"Rectangles where none of the ground's own grass and flowers grow, such as the floor of a house. They stand and turn with the entity. The transform's scale is not applied.",
+                "items":{"type":"object","additionalProperties":false,"required":["size"],"properties":{
+                    "center":{"type":"array","minItems":2,"maxItems":2,"items":range(-1000.,1000.,"metres along the entity's X and Z"),"default":[0,0]},
+                    "size":{"type":"array","minItems":2,"maxItems":2,"items":range(0.05,1000.,"metres along the entity's X and Z")}}}}
+        }),json!(["areas"])),
         "Policy"=>("simulation",json!({
             "policy":{"type":"string","description":"Named policy in play.npc.policies. Mutually exclusive with inline."},
             "inline":{"type":"object","description":"Self-contained declarative policy object ({entry, modes, transitions}) carried directly by this entity or prefab."},
@@ -246,7 +291,7 @@ pub fn component(name:&str)->Result<Value>{
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},
         "Custom"=>("extension",json!({}),json!([])),
-        _=>anyhow::bail!("unknown component. Inspect installed kit schemas with kit.describe")
+        _=>anyhow::bail!("no component has the name {name}. The components are {}. The ground is `terrain`, or one field such as terrain.paths, and the controls are `play.controls`. For what a kit brings, use kit.describe",COMPONENTS.join(", "))
     };
     let mut schema=json!({"type":"object","properties":properties,"required":required,"additionalProperties":name=="Custom"});
     if name=="Visual" {

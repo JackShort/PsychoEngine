@@ -4,6 +4,18 @@ PsychoEngine authors outdoor landscapes, cliffs, caves, arches, overhangs, terra
 
 Legacy 2.5D CDLOD heightfield landscapes (`terrain.landscape`, `terrain.paint`, `terrain.hole`, `terrain.brush`, `terrain.path`) are retired. Instead of maintaining a separate heightfield renderer and 2.5D hole hacks, `pe-terrain` evaluates a deterministic, non-destructive JSON modifier stack at author/cook time and emits ordinary spatial **`VMD1` `.model` mesh partitions**, deduplicated **4-layer world-space triplanar PBR `MaterialInstance`s**, and static **`Shape::Mesh` colliders** (with per-triangle physical surfaces). Shipped game players (`crates/player` `.wasm` and `crates/desktop`) link **0 bytes** of terrain authoring, erosion, or meshing code—every terrain chunk streams, shades, casts shadows, traces GI, collides, and bakes into `pe-navigation` through the standard 3D mesh pipeline.
 
+The simple ground of a scene is still there for a yard, a field or a test level: `terrain.configure` with `form` `flat`, `hills` or `island`. Its paths and brushes are data now, without commands of their own. `schema.describe {"name":"terrain"}` lists all fields, and `game.set` changes one:
+
+```js
+await call("scene.patch", {
+  base: ctx.revision,
+  requestKey: "way-to-the-door",
+  ops: [{ op: "game.set", field: "terrain.paths", value: [{ points: [[0, 2], [0, 12], [6, 20]], width: 2.4 }] }]
+})
+```
+
+This ground grows its own grass. A [`Clearing`](materials.md#clearings) on a house keeps it out of the rooms.
+
 ---
 
 ## Core Workflow

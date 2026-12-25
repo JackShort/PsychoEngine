@@ -542,6 +542,16 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 
 [Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
+## Clearings
+
+The ground of a scene grows its own grass and flowers. A `Clearing` keeps them out of rectangles that stand and turn with an entity, such as the floor of a house:
+
+```json
+{"op":"component.set","entity":"house","component":"Clearing","value":{"areas":[{"size":[6.4,6]},{"center":[0,4],"size":[2,2]}]}}
+```
+
+`center` and `size` are metres along the entity's own X and Z, and the transform's scale is not applied. The ground keeps its colour there, unlike under `terrain.paths`. Plants placed with `geometry.scatter` or `geometry.pcg` are entities of their own and stay.
+
 ## Bend volumes
 
 A bend volume presses foliage down under an object, such as a pack set on the ground, and lets it rise again when the object goes. It moves only model vertices that carry a [wind bend weight](#character-exports), whether that came from `_WIND_WEIGHT`, height or a vertex colour. Trunks, roots and models without `wind` stay where they are. It works in still air as well.
