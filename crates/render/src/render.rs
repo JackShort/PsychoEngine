@@ -3963,9 +3963,8 @@ impl Renderer{
             self.record_model_coverage(&mut pass,Share::Late,noting);
         }
         if noting&&(hide||clumped){self.record_notes(e,hide.then_some(Share::Late),true,clumped);}
-        // The notes above and the surfaces below each take about as long to encode as all other
-        // lists together. Nothing that a pass discards here is read by the other half.
-        self.reel.turn(&self.device,e);
+        // No other list may start here. The first depth of the frame discards targets that the
+        // surfaces below fill, and wgpu would clear those once more: see `Reel::turn`.
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
         if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
