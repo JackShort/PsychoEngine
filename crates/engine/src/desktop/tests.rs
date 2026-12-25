@@ -402,7 +402,8 @@ fn only_an_authoring_player_has_its_tools_and_no_game_ships_with_it() {
     let refused = find_in(&root.0, None, Some(WIN)).unwrap_err().to_string();
     assert!(refused.contains("authoring player"), "{refused}");
 
-    let missing = tracer_in(&root.0, local_in(&root.0, None, None, None).map(|_| unreachable!())).unwrap_err();
+    let empty = folder();
+    let missing = tracer_in(&empty.0, local_in(&empty.0, None, None, None)).unwrap_err();
     assert!(format!("{missing:#}").contains("never in the browser: missing native player"), "{missing:#}");
 }
 
