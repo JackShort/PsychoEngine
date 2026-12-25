@@ -20,6 +20,20 @@ enum Mode {
     Fullscreen,
 }
 
+/// The pixels that a window's picture gets. They are the window's own, except where macOS shows more
+/// pixels than the screen has and the window fills that screen.
+pub fn drawn(window: &Window) -> PhysicalSize<u32> {
+    let size = window.inner_size();
+    #[cfg(target_os = "macos")]
+    if Mode::observe(window) != Mode::Windowed
+        && let Some(monitor) = window.current_monitor()
+    {
+        let share = crate::placement::panel_share(&monitor);
+        return PhysicalSize::new((f64::from(size.width) * share).round() as u32, (f64::from(size.height) * share).round() as u32);
+    }
+    size
+}
+
 impl Mode {
     fn parse(name: &str) -> Option<Self> {
         match name {

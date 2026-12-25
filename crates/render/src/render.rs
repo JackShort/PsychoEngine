@@ -219,7 +219,7 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,
+    clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,sun_tiles:crate::sun_tiles::Programs,
     vis:crate::visbuffer::VisPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,behind:crate::behind::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
@@ -274,7 +274,7 @@ impl Programs{
     let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
     Box::new(Self{
        surface,custom,sorters,
-       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),sun_tiles:crate::sun_tiles::Programs::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d,look),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
@@ -374,8 +374,8 @@ struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
-    /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;3]>,
+    /// For the notes, the pass over the screen that reads them, and late notes.
+    noted:Option<[BindGroup;4]>,
     layer:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
@@ -390,8 +390,8 @@ struct CustomVisualBindings{
     solid_coverage:Option<BindGroup>,
     coverage:[Option<BindGroup>;2],
     gbuf_model:Option<BindGroup>,
-    /// For the notes and the pass over the screen that reads them.
-    noted:Option<[BindGroup;3]>,
+    /// For the notes, the pass over the screen that reads them, and late notes.
+    noted:Option<[BindGroup;4]>,
     layer:Option<BindGroup>,
     haze:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
@@ -582,7 +582,7 @@ impl SteadyBindings{
                 coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(u,pipe,i==0,bu.mask_uses_orm,cov_params))),
                 gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
                 #[cfg(not(target_arch="wasm32"))]
-                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note,bu.vertex_uses_params),make_custom_gbuf(u,&n.fill[0],fwd_params),make_custom_gbuf(u,&n.fill[1],fwd_params)]),
+                noted:mp.noted().map(|n|[make_shadow_opaque(u,&n.note[0],bu.vertex_uses_params),make_custom_gbuf(u,&n.fill[0],fwd_params),make_custom_gbuf(u,&n.fill[1],fwd_params),make_shadow_opaque(u,&n.note[1],bu.vertex_uses_params)]),
                 #[cfg(target_arch="wasm32")]
                 noted:None,
                 layer:mp.layer().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
@@ -2514,7 +2514,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // The interface needs nothing of the picture, so it runs beside the models.
       let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&(tex.is_some()||late)&&self.ports.is_empty());
       let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
-      world::parallel::beside(move||world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom)),||{
+      world::parallel::beside(move||{
+          world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom))},||{
           if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
       });
       self.upload_material_values();
@@ -2539,7 +2540,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (Some(v),Some(play))if vis_active&&quality.has(quality::DECALS)=>v.local_decals(&r.world.manifest.visuals,&play.decals),
           _=>vec![],
       };
-      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local,self.cluster_error_scale);
+      r.world.prepare_cuts(&self.queue,{let t=self.targets.depth.texture.size();(t.width*t.height) as f32},camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local,self.cluster_error_scale);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
       if !matches!(f.settings[2],4|12){
@@ -2647,8 +2648,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,stale,offline,skip_maps);
-      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,
+          std::array::from_fn(|k|r.world.visuals.as_ref().map(|v|v.sun_casters(k)).unwrap_or_default()),&self.program.sun_tiles,stale,offline,skip_maps);
+      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind,&r.distant.tiles.tiles);
       if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
       #[cfg(not(target_arch="wasm32"))]
       self.prepare_notes(!matches!(camera.debug,4|12));
@@ -3150,7 +3152,7 @@ impl Renderer{
       if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,&self.queue,self.noting);}
   }
   /// What draws a range with notes in this frame, or None if it draws the ordinary way.
-  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&[RenderPipeline;2],&[BindGroup;3])>{
+  fn noted(&self,range:&crate::visual::CustomRange)->Option<(&[RenderPipeline;2],&[RenderPipeline;2],&[BindGroup;4])>{
       #[cfg(not(target_arch="wasm32"))]
       if self.noting&&crate::visual::Visuals::may_note(range){
           let programs=self.program.custom.get(range.master)?.programs.noted()?;
@@ -3289,24 +3291,26 @@ impl Renderer{
   }
   /// Draw what draws once into the depth, with a note per pixel. It comes after
   /// everything else in the depth, so that no note is left where that is in front.
-  fn record_notes(&self,e:&mut w::CommandEncoder,share:Share){
+  /// `share` says which whole pieces. `late` is for what the first depth of the frame
+  /// shows to be in sight after all, `clumps` whether some of that is of cuts.
+  fn record_notes(&self,e:&mut w::CommandEncoder,share:Option<Share>,late:bool,clumps:bool){
       #[cfg(not(target_arch="wasm32"))]
       {
           let v=&*self.targets;
           let (Some(notes),Some(models))=(&v.notes,self.steady.world.visuals.as_ref())else{return};
-          let late=share==Share::Late;
           let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
               label:Some(if late{"late geometry with notes"}else{"geometry with notes"}),timestamp_writes:None,
               color_attachments:&[attach(&notes.notes,late)],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
           for range in models.custom_gbuf_ranges(){
               let Some((note,_,groups))=self.noted(range)else{continue};
-              pass.set_pipeline(note);pass.set_bind_group(0,&groups[0],&[]);
-              models.draw_custom_direct(&mut pass,range,share);
+              pass.set_pipeline(&note[usize::from(late)]);pass.set_bind_group(0,&groups[if late{3}else{0}],&[]);
+              if let Some(share)=share{models.draw_custom_direct(&mut pass,range,share);}
               if !late{models.draw_custom_cuts(&mut pass,range);}
+              else if clumps{models.draw_custom_cuts_late(&mut pass,range);}
           }
       }
       #[cfg(target_arch="wasm32")]
-      let _=(e,share);
+      let _=(e,share,late,clumps);
   }
   /// Work out the surface of every pixel that has a note. Returns whether it cleared the targets.
   fn record_noted_surfaces(&self,e:&mut w::CommandEncoder,cg:&crate::custom_gbuf::CustomGbufTargets)->bool{
@@ -3460,9 +3464,11 @@ impl Renderer{
       }
   }
   /// Copies the picture so far for the glass and the bending surfaces that draw over it.
-  fn copy_scene(e:&mut w::CommandEncoder,p:&Programs,color:&Image,scene:&Image,levels:&[(w::TextureView,BindGroup)],frosted:bool){
-      e.copy_texture_to_texture(color.texture.as_image_copy(),scene.texture.as_image_copy(),
-          w::Extent3d{width:color.width,height:color.height,depth_or_array_layers:1});
+  fn copy_scene(e:&mut w::CommandEncoder,p:&Programs,color:&Image,scene:&Image,levels:&[(w::TextureView,BindGroup)],area:opaque::Area,frosted:bool){
+      let Some([x,y,width,height])=area.texels([color.width,color.height])else{return};
+      let origin=w::Origin3d{x,y,z:0};
+      e.copy_texture_to_texture(w::TexelCopyTextureInfo{origin,..color.texture.as_image_copy()},w::TexelCopyTextureInfo{origin,..scene.texture.as_image_copy()},
+          w::Extent3d{width,height,depth_or_array_layers:1});
       // Rough glass reads a blurred scene. Each level is a small pass.
       if frosted{
           for (view,source) in levels{
@@ -3490,7 +3496,7 @@ impl Renderer{
       let passes=layers.chunks(if scene.is_some(){1}else{layers.len().max(1)});
       let last=passes.len().saturating_sub(1);
       for (k,layers) in passes.enumerate(){
-          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].frosted);}
+          if let Some((scene,levels))=scene.filter(|_|k>0){Self::copy_scene(e,&self.program,color,scene,levels,layers[0].area,layers[0].frosted);}
           let timestamp_writes=timer.as_ref().map(|t|w::RenderPassTimestampWrites{query_set:t.query_set,
               beginning_of_pass_write_index:t.beginning_of_pass_write_index.filter(|_|k==0),
               end_of_pass_write_index:t.end_of_pass_write_index.filter(|_|k==last)})
@@ -3810,7 +3816,8 @@ impl Renderer{
                     draw_pair_dynamic(&mut pass,level);
                 }
             }
-            Action::ComposeOverStatic=>{
+            // Only the wide maps draw in parts.
+            Action::ComposeOverStatic|Action::PatchStaticAndCompose=>{
                 r.distant.copy_static_to_live(e,level,&r.shadow[level].texture,level);
                 if r.distant.has_dynamic[level]{
                     journal.add(Pass::Shadow(level));
@@ -3880,6 +3887,12 @@ impl Renderer{
     let noting=self.noting&&has_custom_gbuf&&v.notes.is_some();
     #[cfg(target_arch="wasm32")]
     let noting=false;
+    // Only what is drawn with notes can come in two draws.
+    #[cfg(not(target_arch="wasm32"))]
+    let clumped=noting&&depth_cut&&geo.visuals.as_ref().is_some_and(|m|m.custom_gbuf_ranges().iter().all(|r|!r.cuts||!crate::visual::Visuals::may_note(r)||self.noted(r).is_some()));
+    #[cfg(target_arch="wasm32")]
+    let clumped=false;
+    if let Some(c)=geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()){c.by_clumps(clumped);}
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
     for (cut,source,_) in geo.cuts_with_joints(){
@@ -3914,7 +3927,7 @@ impl Renderer{
             color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false,first,noting);
         drop(pass);
-        if noting{self.record_notes(e,first);}
+        if noting{self.record_notes(e,Some(first),false,false);}
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
@@ -3948,9 +3961,11 @@ impl Renderer{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
                 color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
             self.record_model_coverage(&mut pass,Share::Late,noting);
-            drop(pass);
-            if noting{self.record_notes(e,Share::Late);}
         }
+        if noting&&(hide||clumped){self.record_notes(e,hide.then_some(Share::Late),true,clumped);}
+        // The notes above and the surfaces below each take about as long to encode as all other
+        // lists together. Nothing that a pass discards here is read by the other half.
+        self.reel.turn(&self.device,e);
         self.record_custom_gbuf(e,cg,&v.depth.view,seen,noting);
         if unlit{encoded|=self.record_light(e,i,journal);}
         if !ids{self.record_told_light(e,cg,&cg.resolve_groups[i]);}
@@ -4023,7 +4038,7 @@ impl Renderer{
                 self.reel.turn(&self.device,e);
                 if refract{
                     journal.add(Pass::Refraction);
-                    Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.transparent_layers().first().is_some_and(|l|l.frosted));
+                    if let Some(first)=m.transparent_layers().first(){Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,first.area,first.frosted);}
                 }
                 if through{
                 v.veiled.set(true);

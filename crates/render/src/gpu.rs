@@ -213,7 +213,7 @@ fn viewmodel_blend_now(d:&Device,module:&ShaderModule,formats:&[F],features:Forw
 fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->w::RenderPipeline{
  raster_with_constants_timed(d,module,vs,fs,formats,depth,constants).0
 }
-fn raster_with_constants_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->(w::RenderPipeline,CompileRecord){
+pub fn raster_with_constants_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->(w::RenderPipeline,CompileRecord){
  let recipe=format!("{vs} {fs:?} {formats:?} {depth} {constants:?}");
  let (vs,fs,formats,constants)=(vs.to_owned(),fs.map(str::to_owned),formats.to_vec(),constants.to_vec());
  render_timed(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))

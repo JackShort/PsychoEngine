@@ -200,7 +200,7 @@ await call("asset.import", {
 - `triangles` must fall from level to level and stay between `triangles` and `coarseTriangles` of the model. `below` must fall as well and not lie below `threshold`.
 - Every level is reduced from the finest one, and all of them share its page, so the threshold is the only point where a download can be missing.
 - Vertex colours count in each reduction of such a model, the coarse one included. A road that is painted on a sheet of ground keeps its edges. Without a skin the triangles may also become long and thin, which saves most of them on flat ground.
-- Not with blend shapes or [baked UVs](#prepare-topology-and-uvs). A [clustered](clustered-geometry.md) placement uses the levels of its own hierarchy.
+- Not with blend shapes or [baked UVs](#topology-uvs-and-fidelity). A [clustered](clustered-geometry.md) placement uses the levels of its own hierarchy.
 
 `report.levels` has what each level came to.
 

@@ -427,17 +427,19 @@ pub struct Platform {
 }
 
 fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resolution) -> View {
-    let physical = window.inner_size();
+    let own = window.inner_size();
     let factor = window.scale_factor().max(0.25);
+    let (w, h) = ((f64::from(own.width.max(64)) / factor).max(64.), (f64::from(own.height.max(48)) / factor).max(48.));
+    let physical = crate::window_mode::drawn(window);
     let (width, height) = (physical.width.max(64), physical.height.max(48));
-    let (w, h) = ((width as f64 / factor).max(64.), (height as f64 / factor).max(48.));
-    // The surface is the window's own pixels. Only the scene is capped.
-    let size = video.size([width, height], [w, h], factor, compact, resolution.scale);
+    let ratio = f64::from(width) / w;
+    // The interface is drawn in all pixels of the surface. Only the scene is capped.
+    let size = video.size([width, height], [w, h], ratio, compact, resolution.scale);
     resolution.set_resolve_size(size.resolve_width, size.resolve_height);
     View {
         size,
         logical: [w, h],
-        ratio: width as f64 / w,
+        ratio,
     }
 }
 
@@ -1488,7 +1490,8 @@ impl Platform {
     }
     /// Give screen readers what the last frame showed, and take what they want from this one.
     fn read_aloud(&mut self) {
-        self.reader.show(&self.elements, self.feedback["focus"].as_str().unwrap_or_default(), self.view.ratio, self.focused);
+        let scale = self.window.scale_factor().max(0.25);
+        self.reader.show(&self.elements, self.feedback["focus"].as_str().unwrap_or_default(), scale, self.focused);
         for event in self.reader.asked() {
             self.screen.used(std::time::Instant::now(), false);
             self.route(event);

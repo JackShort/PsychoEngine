@@ -40,7 +40,9 @@ impl Reel {
         {
             let next = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("picture, continued") });
             let full = std::mem::replace(e, next);
-            self.ended.push(world::parallel::errand(move || full.finish()));
+            self.ended.push(world::parallel::errand(move || {
+                full.finish()
+            }));
         }
     }
 

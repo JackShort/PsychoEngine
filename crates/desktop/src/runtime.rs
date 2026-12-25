@@ -3318,7 +3318,7 @@ impl Runtime {
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
         self.last_hud = self.game.tick() as i64;
-        let hud = parse(&self.game.hud());
+        let hud = self.game.hud_value();
         let mut events = match parse(&self.game.events(if all { 0 } else { self.events_index })) {
             Value::Array(list) => list,
             _ => vec![],
@@ -3592,7 +3592,7 @@ impl Runtime {
                 }
             } else {
                 let key = &mut self.control_key;
-                passed = self.game.pass(elapsed, args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
+                passed = self.game.pass(elapsed, clamp(args.elapsed, 0., 0.24) * 1000., args.stop_at_tick.unwrap_or(u32::MAX), |game, first| {
                     let (true, Some(input)) = (self.scripted, &args.input) else { return Ok(()) };
                     if first && let Some(pulse) = &args.pulse {
                         return Self::apply_controls(game, key, input, Some(pulse));

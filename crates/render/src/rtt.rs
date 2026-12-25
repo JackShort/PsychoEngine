@@ -1351,7 +1351,7 @@ impl Renderer {
                     // The layers of the frame are for its own views.
                     let layers = super::in_turn(m.transparent_draws_slice(), |master| r.custom_materials.bends_scene(master));
                     if refract {
-                        Self::copy_scene(e, p, &slot.color, &slot.scene, &slot.scene_levels, layers[0].frosted);
+                        Self::copy_scene(e, p, &slot.color, &slot.scene, &slot.scene_levels, layers[0].area, layers[0].frosted);
                     }
                     if through {
                         slot.veiled.set(true);

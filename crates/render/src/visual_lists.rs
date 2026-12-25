@@ -9,7 +9,7 @@
 //! those that came before and after it, so every list has the order of the
 //! actors, whoever rests, and does not depend on the number of threads.
 use super::*;
-use crate::{cascades::{CASCADES, Frustum, Gather}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster};
+use crate::{cascades::{CASCADES, DISTANT, Frustum, Gather}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster, sun_tiles::Still};
 use world::Presentation;
 
 /// Actors in a group. Enough for a thread to be worth its waking, and few enough
@@ -201,6 +201,8 @@ pub(super) struct Lists {
     shadow: Vec<Pending>,
     sun_static: [Vec<Pending>; CASCADES],
     sun_dynamic: [Vec<Pending>; CASCADES],
+    /// The still casters of the wide maps that gather them, see sun_tiles.rs.
+    stills: [Vec<Still>; DISTANT],
     sun_static_attr: [Vec<RawCasterSubmission>; CASCADES],
     sun_dynamic_attr: [Vec<RawCasterSubmission>; CASCADES],
     sun_piece_masks: Vec<(u8, u8)>,
@@ -247,6 +249,7 @@ struct Places<'l> {
     shadow: &'l mut [Pending],
     sun_static: [&'l mut [Pending]; CASCADES],
     sun_dynamic: [&'l mut [Pending]; CASCADES],
+    stills: [&'l mut [Still]; DISTANT],
     sun_piece_masks: &'l mut [(u8, u8)],
     placed: &'l mut [Placed],
     cut_casters: &'l mut [CutCaster],
@@ -281,6 +284,9 @@ impl Places<'_> {
         for k in 0..CASCADES {
             moved(self.sun_static[k], &from.sun_static[k][a.sun_static[k]..b.sun_static[k]]);
             moved(self.sun_dynamic[k], &from.sun_dynamic[k][a.sun_dynamic[k]..b.sun_dynamic[k]]);
+        }
+        for k in 0..DISTANT {
+            self.stills[k].copy_from_slice(&from.stills[k][a.stills[k]..b.stills[k]]);
         }
         self.sun_piece_masks.copy_from_slice(&from.sun_piece_masks[a.sun_piece_masks..b.sun_piece_masks]);
         for (to, p) in self.placed.iter_mut().zip(&mut from.placed[a.placed..b.placed]) {
@@ -343,6 +349,7 @@ struct Mark {
     shadow: usize,
     sun_static: [usize; CASCADES],
     sun_dynamic: [usize; CASCADES],
+    stills: [usize; DISTANT],
     sun_piece_masks: usize,
     boxes: usize,
     placed: usize,
@@ -371,6 +378,7 @@ impl Lists {
             swap(&mut self.sun_static[k], &mut p.sun_static[k].pending);
             swap(&mut self.sun_dynamic[k], &mut p.sun_dynamic[k].pending);
         }
+        swap(&mut self.stills, &mut p.stills);
         swap(&mut self.sun_static_attr, &mut p.sun_static_attr);
         swap(&mut self.sun_dynamic_attr, &mut p.sun_dynamic_attr);
         swap(&mut self.sun_piece_masks, &mut p.sun_piece_masks);
@@ -427,6 +435,7 @@ impl Lists {
             list.clear();
         }
         self.sun_static.iter_mut().chain(&mut self.sun_dynamic).for_each(Vec::clear);
+        self.stills.iter_mut().for_each(Vec::clear);
         self.sun_static_attr.iter_mut().chain(&mut self.sun_dynamic_attr).for_each(Vec::clear);
         self.sun_piece_masks.clear();
         self.sun = Sums::default();
@@ -461,6 +470,7 @@ impl Lists {
             shadow: self.shadow.len(),
             sun_static: self.sun_static.each_ref().map(Vec::len),
             sun_dynamic: self.sun_dynamic.each_ref().map(Vec::len),
+            stills: self.stills.each_ref().map(Vec::len),
             sun_piece_masks: self.sun_piece_masks.len(),
             boxes: self.boxes.len(),
             placed: self.placed.len(),
@@ -498,6 +508,9 @@ impl Lists {
         for k in 0..CASCADES {
             grow(&mut self.sun_static[k], &from.sun_static[k], a.sun_static[k], b.sun_static[k]);
             grow(&mut self.sun_dynamic[k], &from.sun_dynamic[k], a.sun_dynamic[k], b.sun_dynamic[k]);
+        }
+        for k in 0..DISTANT {
+            grow(&mut self.stills[k], &from.stills[k], a.stills[k], b.stills[k]);
         }
         grow(&mut self.sun_piece_masks, &from.sun_piece_masks, a.sun_piece_masks, b.sun_piece_masks);
         self.placed.resize_with(at.placed + (b.placed - a.placed), Placed::default);
@@ -538,6 +551,8 @@ impl Lists {
         let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k]), k += 1).0);
         k = 0;
         let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| (cut(list, stretches, |m| m.sun_dynamic[k]), k += 1).0);
+        k = 0;
+        let mut stills = self.stills.each_mut().map(|list| (cut(list, stretches, |m| m.stills[k]), k += 1).0);
         let mut sun_piece_masks = cut(&mut self.sun_piece_masks, stretches, |m| m.sun_piece_masks);
         let mut placed = cut(&mut self.placed, stretches, |m| m.placed);
         let mut cut_casters = cut(&mut self.cut_casters, stretches, |m| m.cut_casters);
@@ -559,6 +574,7 @@ impl Lists {
             shadow: shadow.next().unwrap(),
             sun_static: sun_static.each_mut().map(|v| v.next().unwrap()),
             sun_dynamic: sun_dynamic.each_mut().map(|v| v.next().unwrap()),
+            stills: stills.each_mut().map(|v| v.next().unwrap()),
             sun_piece_masks: sun_piece_masks.next().unwrap(),
             placed: placed.next().unwrap(),
             cut_casters: cut_casters.next().unwrap(),
@@ -966,6 +982,7 @@ impl Lists {
                     distance: sorted_at(bc.distance_squared(now.view.eye), part.sort_offset + who.sort_offset),
                     object: object_row,
                     frosted: made.family == 2 && made.roughness > 0.,
+                    glass: made.family == 2,
                     program,
                     masked: made.masked,
                     deferred: made.deferred && !lit,
@@ -1126,7 +1143,7 @@ impl Lists {
                         count,
                         distance: bc.distance_squared(now.view.eye),
                         object: caster_row,
-                        frosted: false,
+                        frosted: false, glass: false,
                         program: Program::Plain,
                         masked: shadow_masked,
                         deferred: false,
@@ -1245,14 +1262,14 @@ impl Lists {
                         count,
                         distance: piece_dist,
                         object: caster_row,
-                        frosted: false,
+                        frosted: false, glass: false,
                         program: Program::Plain,
                         masked: shadow_masked,
                         deferred: false,
                         custom_master: shadow_master,
                         unlit: false,
-                        reach: Vec4::ZERO,
-                        half: Vec3::ZERO,
+                        reach: reach.center().extend(radius),
+                        half: reach.half(),
                         boxed: 0,
                     };
                     if piece_dynamic {
@@ -1293,7 +1310,12 @@ impl Lists {
                             self.sun_static[k].push(item);
                         }
                         self.sun.static_hash[k] = self.sun.static_hash[k].wrapping_add(spread(sun_stamp));
-                        self.sun.static_places[k] = self.sun.static_places[k].wrapping_add(spread(compute_stamp(made.place, false) ^ id_mix));
+                        let place = spread(compute_stamp(made.place, false) ^ id_mix);
+                        self.sun.static_places[k] = self.sun.static_places[k].wrapping_add(place);
+                        if let Some(stills) = k.checked_sub(2).and_then(|k| self.stills.get_mut(k)).filter(|_| frustum.calm) {
+                            let place = place ^ (who.part as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                            stills.push(Still { place, detail: spread(sun_stamp) as u32, rect: frustum.rect(reach.center(), reach.half() + PAD) });
+                        }
                         self.sun.static_count[k] += 1;
                         if env.attributes {
                             let (lod, bucket, reasons, instance_key, bounds) = attribution(false, wind_moving);

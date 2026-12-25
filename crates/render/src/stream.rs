@@ -266,6 +266,7 @@ impl Resources{
                 let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15);
                 state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
                 state.static_places[k]=state.static_places[k].wrapping_mul(0x100000001b3)^h;
+                state.others[k]=state.others[k].wrapping_mul(0x100000001b3)^h;
                 state.static_counts[k]+=1;
             }
         }
@@ -279,6 +280,7 @@ impl Resources{
             }else{
                 state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
                 state.static_places[k]=state.static_places[k].wrapping_mul(0x100000001b3)^h;
+                state.others[k]=state.others[k].wrapping_mul(0x100000001b3)^h;
                 state.static_counts[k]+=self.instances.cascade_counts[k];
             }
         }
@@ -291,9 +293,9 @@ impl Resources{
         v.set_shadow_attribution(enabled);
     }
  }
- pub fn commit_shadows(&mut self,q:&dyn crate::post::Mail,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:[&[crate::shadows::Draw];2],wind:[bool;crate::cascades::CASCADES])->bool{
+ pub fn commit_shadows(&mut self,q:&dyn crate::post::Mail,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:[&[crate::shadows::Draw];2],wind:[bool;crate::cascades::CASCADES],tiles:&crate::sun_tiles::Due)->bool{
     self.instances.commit_shadows(q,actions,wind);
-    self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions,lamps))
+    self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions,lamps,tiles))
  }
  #[allow(clippy::too_many_arguments)]
  pub(crate) fn build_shadow_attribution(

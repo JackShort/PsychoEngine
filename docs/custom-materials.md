@@ -113,6 +113,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `blend` | `"opaque" \| "masked" \| "translucent"` | `"opaque"` | Pipeline routing and alpha-cutout mode. |
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
 | `twoSided` | `bool` | `false` | Flips shading normals on back faces. Back faces draw with either value, except those of a surface that [bends the scene](#bending-the-scene): they draw only with `true`. |
+| `onSurface` | `bool` | `false` | A layer that lies on opaque surfaces, such as snow, dust, mud or paint. See [Layers on surfaces](#layers-on-surfaces). Needs `blend: "translucent"` and a `surface` hook that sets `o.opacity`. Cannot have `unlit` or `shading`. |
 | `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. A `translucent` one is built without any of that code, so stacked cards of smoke or fire cost a fraction of lit ones. It is no glass either: `refraction`, thin panes and coats need `unlit: false`. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
@@ -530,6 +531,16 @@ Only opaque surfaces count as the scene: two translucent surfaces do not fade ag
 
 Fog, clouds and the ambient occlusion of the scene stop at a translucent surface. It gets the air between itself and the lens, by its opacity, so a cloud of smoke keeps its colour when a distant field and a wall close by stand behind it. Where several such surfaces lie over one another, the pixel gets the air before their mean distance.
 
+### Layers on surfaces
+
+Slush on a street, soot on a wall and a painted crossing are part of the surface that they lie on. With `onSurface: true` a translucent material is mixed into that surface before it is lit, by its `o.opacity`: base colour, roughness, metallic, normal and emission. The pixel is then lit once, however many layers lie on it, and shadows, lamps, reflections and bounced light treat it as one surface. An ordinary translucent mesh laid over the ground is lit again for every layer.
+
+```json
+{"blend":"translucent","onSurface":true,"surface":"var o = oe_surface(p);\nlet n = oe_fbm2(p.position.xz * 0.6, 4u);\no.base = vec3f(0.42, 0.44, 0.47);\no.opacity = smoothstep(0.45, 0.6, n) * oe_depth_fade(0.25);\nreturn o;"}
+```
+
+The mesh should lie a little above the surface, and where it does not touch, `oe_depth_fade` thins it out. Layers apply from the farthest to the nearest. Only the opaque and cut-out surfaces of custom materials take them. Over built-in materials, terrain and the first-person layer they do not show, so give the ground under them a custom material.
+
 ### Bending the scene
 
 The pressure wave of an explosion and the air above a fire are seen only by how they distort what lies behind them. `oe_bend_scene` shifts that picture, and needs no opacity of its own:
@@ -544,7 +555,7 @@ o.opacity = 0.0;
 return o;
 ```
 
-The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. The frame stops before each such surface and copies the picture so far, so transparent surfaces behind it shift along with the scene and those in front of it stay where they are. Particles draw later and are not shifted. Both sides of a closed shape would read the same copy, so without `twoSided` the far side does not draw. With it, the side that draws last shows. Each bending surface in view costs one copy of the picture and one more render pass. `family: "glass"` bends the view by its own index of refraction and ignores the call.
+The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. The frame stops before each such surface and copies the picture so far, so transparent surfaces behind it shift along with the scene and those in front of it stay where they are. Particles draw later and are not shifted. Both sides of a closed shape would read the same copy, so without `twoSided` the far side does not draw. With it, the side that draws last shows. Bending surfaces that do not cover each other on screen share one copy of the picture and one more render pass. Each further layer of them over one another costs another copy and another pass. A copy holds only the part of the picture that its surfaces can show, so a small shimmer costs little. Glass that blurs what is behind it copies the whole picture. `family: "glass"` bends the view by its own index of refraction and ignores the call.
 
 ### Bounded loops and `// oe:repeat`
 

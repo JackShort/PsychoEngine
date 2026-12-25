@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn a_model_that_can_break_asks_for_the_level_its_pieces_would_need() {
         let root = |page| Node { min: [-5.; 3], max: [5.; 3], geometry: [page, 0, 300], error: 0.02, ..Default::default() };
-        let apex = [(42, 0.05), (43, 0.2), (0, 1.)].map(|(page, error)| Apex { page, first: 0, count: 30, error }).to_vec();
+        let apex = [(42, 0.05), (43, 0.2), (0, 1.)].map(|(page, error)| Apex { page, first: 0, count: 30, error, closed: 0 }).to_vec();
         let g = Group { slot: 3, nodes: vec![root(40), root(41)], roots: 2, pixels: 1.25, apex, ..Default::default() };
         let mut catalog = Catalog::default();
         catalog.hierarchy = vec![g.clone(), Group { slot: 4, ..g }];

@@ -29,8 +29,12 @@ struct NotePoint{
     let told=(model_instances[inst].custom_mat.x<<NOTE_OBJECT_BITS)|select(0u,0x80000000u,plain_model(model_instances[inst]));
     return NotePoint(visual_depth(inst,corner).pos,(inst+1u)|told);
 }
+// Set while the pass draws what the depth of the last frame had hidden. The clumps
+// of a cut have draws of their own then, see clumps.wgsl.
+override LATE:u32=0u;
+const NOTE_LATE=0x80000000u;
 @fragment fn note(at:NotePoint,@builtin(primitive_index) triangle:u32)->@location(0) vec2u{
-    return vec2u(at.note,triangle);
+    return vec2u(at.note,triangle|LATE);
 }
 
 // Covers the screen at the depth of one material, which `sort_notes` has given
@@ -42,9 +46,11 @@ struct NotePoint{
 
 fn note_corners(object:u32,triangle:u32)->vec3u{
     let start=note_starts[object];
-    let at=triangle*3u;
+    let at=(triangle&~NOTE_LATE)*3u;
     if (start&NOTE_CUT)!=0u{
-        let first=note_draws[start&~NOTE_CUT][2]+at;
+        // The late draws stand behind the others.
+        let row=(start&~NOTE_CUT)+select(0u,arrayLength(&note_draws)/2u,(triangle&NOTE_LATE)!=0u);
+        let first=note_draws[row][2]+at;
         return vec3u(note_cut[first],note_cut[first+1u],note_cut[first+2u]);
     }
     return vec3u(note_indices[start+at],note_indices[start+at+1u],note_indices[start+at+2u]);

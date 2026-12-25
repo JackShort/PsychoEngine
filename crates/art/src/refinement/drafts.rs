@@ -6,7 +6,7 @@ use crate::visual::Imported;
 use crate::work::{Reader, Writer};
 
 /// The code that makes a forest. A change to it makes them all anew.
-const RECIPE: &str = concat!(include_str!("builder.rs"), include_str!("../refinement.rs"), include_str!("../../Cargo.toml"), env!("CARGO_PKG_VERSION"));
+const RECIPE: &str = concat!(include_str!("builder.rs"), include_str!("outer.rs"), include_str!("../refinement.rs"), include_str!("../../Cargo.toml"), env!("CARGO_PKG_VERSION"));
 
 /// Names all that the forests of a model are made from.
 pub(super) fn key(data: &Imported, parts: impl Iterator<Item = (usize, [u32; 2], Settings)>) -> String {
@@ -24,7 +24,7 @@ pub(super) fn write(drafts: &[Option<Draft>]) -> Vec<u8> {
     w.number(drafts.len() as u64);
     for draft in drafts {
         w.number(draft.is_some() as u64);
-        let Some(Draft { group, indices, apex }) = draft else { continue };
+        let Some(Draft { group, indices, apex, closed }) = draft else { continue };
         // Pages, support and materials come later. A new field has to be
         // written here as well.
         let Group { slot, piece, materials, roots, pixels, nodes, support, apex: placed, bones } = group;
@@ -52,9 +52,10 @@ pub(super) fn write(drafts: &[Option<Draft>]) -> Vec<u8> {
         w.number(indices.len() as u64);
         indices.iter().for_each(|ids| w.run(ids));
         w.number(apex.len() as u64);
-        for (ids, error) in apex {
+        for ((ids, error), &closed) in apex.iter().zip(closed) {
             w.run(ids);
             w.floats(&[*error]);
+            w.number(closed.into());
         }
     }
     w.0
@@ -86,12 +87,12 @@ pub(super) fn read(bytes: &[u8], pieces: usize, vertices: usize) -> Option<Vec<O
             ..Default::default()
         };
         let indices = list(r, |r| r.run(vertices))?;
-        let apex = list(r, |r| Some((r.run(vertices)?, r.floats::<1>()?[0])))?;
+        let (apex, closed) = list(r, |r| Some(((r.run(vertices)?, r.floats::<1>()?[0]), short(r)?)))?.into_iter().unzip();
         let nodes = group.nodes.len();
         let whole = indices.len() == nodes
             && group.roots as usize <= nodes
             && group.nodes.iter().all(|n| n.children[0] as usize + n.children[1] as usize <= nodes);
-        whole.then_some(Some(Draft { group, indices, apex }))
+        whole.then_some(Some(Draft { group, indices, apex, closed }))
     })?;
     (out.len() == pieces && r.0.is_empty()).then_some(out)
 }

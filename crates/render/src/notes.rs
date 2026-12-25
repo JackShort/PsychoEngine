@@ -12,7 +12,7 @@
 //! what a slope is taken of. The third takes the slopes from that. They are the values that the
 //! rasterizer's blocks give, and cost little, since the compiler drops the rest of the first two.
 
-use crate::gpu::{CompileRecord, buf, module_timed, raster_timed, tex};
+use crate::gpu::{CompileRecord, buf, module_timed, raster_with_constants_timed, tex};
 use std::collections::BTreeMap;
 use wgpu::{self as w, naga};
 
@@ -377,14 +377,17 @@ fn copies(src: &str) -> Result<String, String> {
 
 /// What draws one material in this way: `note` along with the depth, and `fill` over the screen.
 pub(crate) struct Programs {
-    pub note: w::RenderPipeline,
+    /// For what draws first, and for what turns out to be in sight after that.
+    pub note: [w::RenderPipeline; 2],
     /// For any model, and for a `plain_model`.
     pub fill: [w::RenderPipeline; 2],
 }
 impl Programs {
     pub fn new(d: &w::Device, linked: &str, tiles: bool) -> Result<(Self, [CompileRecord; 3]), String> {
         let (module, a) = module_timed(d, "geometry drawn once", source(linked, tiles)?);
-        let (note, b) = raster_timed(d, &module, "visual_note", Some("note"), &[FORMAT], true);
+        let start = crate::timestamp();
+        let note = [0., f64::from(1u32 << 31)].map(|late| raster_with_constants_timed(d, &module, "visual_note", Some("note"), &[FORMAT], true, &[("LATE", late)]).0);
+        let b = CompileRecord { elapsed_ms: (crate::timestamp() - start).max(0.), dxil: Default::default() };
         let start = crate::timestamp();
         let stages = ["screen_note", "custom_gbuf_noted"];
         let fill = [("surface from notes", false), ("surface of plain models from notes", true)]

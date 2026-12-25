@@ -96,6 +96,12 @@ impl Frustum {
         let d = self.abs_x * e.x + self.abs_y * e.y + self.abs_z * e.z;
         p.x.abs() <= 1.0 + d.x && p.y.abs() <= 1.0 + d.y && p.z + d.z >= 0.0 && p.z - d.z <= 1.0
     }
+    /// Lower and upper corner of a box in the clip space of the map.
+    pub fn rect(&self, center: Vec3, half: Vec3) -> crate::sun_tiles::Rect {
+        let p = self.clip.transform_point3(center);
+        let d = [self.abs_x, self.abs_y, self.abs_z].iter().zip(half.to_array()).fold(Vec3::ZERO, |sum, (axis, e)| sum + *axis * e);
+        [p.x - d.x, p.y - d.y, p.x + d.x, p.y + d.y]
+    }
     /// The same test without the near plane. Ground between the sun and the
     /// box still casts into it, flattened onto that plane.
     pub fn reaches_aabb(&self, lo: Vec3, hi: Vec3) -> bool {
@@ -157,13 +163,15 @@ pub enum Action {
     BuildStaticAndCompose,
     /// Copy cached static depth into live depth and overlay dynamic casters (if any).
     ComposeOverStatic,
+    /// The same after some tiles of the cached layer were drawn anew. See sun_tiles.rs.
+    PatchStaticAndCompose,
 }
 impl Action {
     pub fn draws_static(self) -> bool {
-        matches!(self, Self::Full | Self::BuildStaticAndCompose)
+        matches!(self, Self::Full | Self::BuildStaticAndCompose | Self::PatchStaticAndCompose)
     }
     pub fn draws_dynamic(self) -> bool {
-        matches!(self, Self::Full | Self::BuildStaticAndCompose | Self::ComposeOverStatic)
+        matches!(self, Self::Full | Self::BuildStaticAndCompose | Self::ComposeOverStatic | Self::PatchStaticAndCompose)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -171,6 +179,7 @@ impl Action {
             Self::Full => "full",
             Self::BuildStaticAndCompose => "buildStatic",
             Self::ComposeOverStatic => "compose",
+            Self::PatchStaticAndCompose => "patchStatic",
         }
     }
 }
@@ -242,6 +251,8 @@ pub struct RefreshInput {
     pub held: bool,
     /// Fingerprint of the static casters without their detail levels.
     pub places: u64,
+    /// The same of those that are not among the models of the scene.
+    pub others: u64,
     /// Turns for which casters that only sway keep their depth.
     pub sway_turns: u32,
     pub cadence_due: bool,
@@ -273,6 +284,8 @@ pub struct CascadeCache {
     live_wind_hash: u64,
     live_non_wind_hash: u64,
     live_places: u64,
+    /// Fingerprint of the still casters that are not among the models of the scene.
+    others: u64,
     /// Turns since the live layer and its static casters were drawn.
     since: u32,
     static_since: u32,
@@ -375,6 +388,37 @@ impl CascadeCache {
         Decision { action: Action::ComposeOverStatic, reasons: vec![RefreshReason::DynamicCastersChanged] }
     }
 
+    /// Whether the kept depth is of this view of the same scene, with the same casters
+    /// besides those that the tiles tell apart.
+    pub fn keeps(&self, now: &StaticKey, others: u64) -> bool {
+        self.keeps_still()
+            && self.others == others
+            && self.live_static.is_some_and(|live| StaticKey { hash: live.hash, count: live.count, ..*now } == live)
+    }
+    /// The view of the kept depth, if `now` differs from it in that and in the casters that
+    /// the tiles tell apart, but in nothing else.
+    pub fn moved(&self, now: &StaticKey, others: u64) -> Option<Mat4> {
+        let live = self.live_static?;
+        let clip = live.clip_bits;
+        (clip != now.clip_bits && self.keeps(&StaticKey { clip_bits: clip, ..*now }, others)).then(|| Mat4::from_cols_array(&clip.map(f32::from_bits)))
+    }
+    /// A turn of a layer that `keeps` what it shows, or has `moved`. `patched` says whether some tiles
+    /// of the kept depth are drawn anew, after which that shows all of `still`.
+    pub fn renew(&mut self, still: StaticKey, patched: bool, places: u64, moving: DynamicKey, wind_hash: u64, non_wind_hash: u64) -> Decision {
+        let (moved, changed) = self.live_static.map_or((false, false), |live| (live.clip_bits != still.clip_bits, live.hash != still.hash || live.count != still.count));
+        (self.live_static, self.cached_static, self.live_places) = (Some(still), Some(still), places);
+        let mut decision = self.follow(moving, wind_hash, non_wind_hash);
+        if patched {
+            if decision.action == Action::Skip {
+                decision.reasons.clear();
+            }
+            decision.action = Action::PatchStaticAndCompose;
+            let still = if moved { RefreshReason::CameraMoved } else if changed { RefreshReason::StaticCastersChanged } else { RefreshReason::CadencePolicy };
+            decision.reasons.insert(0, still);
+        }
+        decision
+    }
+
     /// Decide the cascade action and attribute every observed reason for a
     /// refresh. If a refresh occurred without any tracked cause changing,
     /// explicitly reports `[RefreshReason::Unknown]`.
@@ -420,6 +464,7 @@ impl CascadeCache {
         if action.draws_static() {
             self.static_since = 0;
             self.live_places = input.places;
+            self.others = input.others;
         }
         self.invalidated_by_scene = false;
 
@@ -972,6 +1017,7 @@ mod tests {
             allow_static_cache: true,
             held: false,
             places: sh,
+            others: 0,
             sway_turns: 0,
             cadence_due: false,
         };
@@ -1019,6 +1065,7 @@ mod tests {
         let mut c = CascadeCache::default();
         let at = |sh, places, sc, dh, wh, nwh, sway_turns| RefreshInput {
             places,
+            others: 0,
             sway_turns,
             ..mk(clip_a, sun_a, center_a, 0, sh, sc, dh, 2, wh, nwh)
         };

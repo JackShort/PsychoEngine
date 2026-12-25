@@ -92,6 +92,79 @@ fn free(monitor: &MonitorHandle) -> Option<[f64; 4]> {
     let top = all.origin.y + all.size.height - work.origin.y - work.size.height;
     Some([work.origin.x - all.origin.x, top, work.size.width, work.size.height].map(|v| v * screen.backingScaleFactor()))
 }
+/// How many of its own pixels a screen has for each one that macOS counts, at most 1.
+///
+/// With a display setting such as "More Space" macOS counts more pixels than the panel has and
+/// shrinks every picture to it. A game that fills the screen draws the panel's own pixels instead,
+/// which is sharper and less work.
+#[cfg(target_os = "macos")]
+pub fn panel_share(monitor: &MonitorHandle) -> f64 {
+    use std::ffi::c_void;
+    use winit::platform::macos::MonitorHandleExtMacOS;
+    type Ref = *const c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGDisplayShowDuplicateLowResolutionModes: Ref;
+        fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
+        fn CGDisplayCopyAllDisplayModes(display: u32, options: Ref) -> Ref;
+        fn CGDisplayModeGetPixelWidth(mode: Ref) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: Ref) -> usize;
+        fn CGDisplayModeGetIOFlags(mode: Ref) -> u32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: Ref;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize, key: *const c_void, value: *const c_void) -> Ref;
+        fn CFArrayGetCount(list: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(list: Ref, at: isize) -> Ref;
+        fn CFRelease(object: Ref);
+    }
+    /// `kDisplayModeNativeFlag`
+    const NATIVE: u32 = 0x0200_0000;
+    let display = monitor.native_id();
+    // SAFETY: The two frameworks have these functions and constants under these types. What `Copy`
+    // and `Create` return is released once, and the modes of the list are read before the list is.
+    unsafe {
+        let size = |mode: Ref| [CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode)];
+        let now = CGDisplayCopyDisplayMode(display);
+        if now.is_null() {
+            return 1.;
+        }
+        let shown = size(now);
+        CFRelease(now);
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            &kCGDisplayShowDuplicateLowResolutionModes,
+            &kCFBooleanTrue,
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        let list = CGDisplayCopyAllDisplayModes(display, options);
+        if !options.is_null() {
+            CFRelease(options);
+        }
+        if list.is_null() {
+            return 1.;
+        }
+        let panel = (0..CFArrayGetCount(list))
+            .map(|at| CFArrayGetValueAtIndex(list, at))
+            .filter(|&mode| CGDisplayModeGetIOFlags(mode) & NATIVE != 0)
+            .map(size)
+            .max();
+        CFRelease(list);
+        share(shown, panel)
+    }
+}
+/// The part of `shown` that the panel has, if it has fewer pixels of the same shape.
+#[cfg(any(target_os = "macos", test))]
+fn share(shown: [usize; 2], panel: Option<[usize; 2]>) -> f64 {
+    let Some([w, h]) = panel.filter(|p| p[0] > 0 && p[1] > 0 && shown[0] > 0 && shown[1] > 0) else { return 1. };
+    let (across, down) = (w as f64 / shown[0] as f64, h as f64 / shown[1] as f64);
+    if across < 1. && (across / down - 1.).abs() < 0.01 { across.max(0.25) } else { 1. }
+}
 #[cfg(windows)]
 fn free(monitor: &MonitorHandle) -> Option<[f64; 4]> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
@@ -209,6 +282,17 @@ mod tests {
     }
     const USUAL: [f64; 2] = [1280., 720.];
 
+    #[test]
+    fn a_full_screen_draws_no_more_pixels_than_the_panel_has() {
+        // A MacBook Pro of 16 inches with "More Space", as it comes, and with larger text.
+        assert!((share([4112, 2658], Some([3456, 2234])) - 0.8405).abs() < 1e-3);
+        assert_eq!(share([3456, 2234], Some([3456, 2234])), 1.);
+        assert_eq!(share([2624, 1696], Some([3456, 2234])), 1.);
+        // A mode of another shape has bars at the sides, and some screens tell nothing.
+        assert_eq!(share([4112, 2313], Some([3456, 2234])), 1.);
+        assert_eq!(share([4112, 2658], None), 1.);
+        assert_eq!(share([0, 0], Some([0, 0])), 1.);
+    }
     #[test]
     fn a_window_returns_to_its_monitor() {
         let monitors = [monitor("left", [0, 0], [1920., 1080.], 1.), monitor("right", [1920, -200], [3840., 2160.], 2.)];

@@ -164,7 +164,7 @@ fn what_is_hidden_changes_no_detail_of_the_rest() {
         drop(pass);
         q.submit([e.finish()]);
         let grants = read::<[u32; 8]>(&d, &q, &cuts.grants);
-        let drawn = read::<[u32; 5]>(&d, &q, &cuts.commands).iter().map(|c| c[0]).collect::<Vec<_>>();
+        let drawn = read::<[u32; 5]>(&d, &q, &cuts.commands).iter().take(jobs.rows.len()).map(|c| c[0]).collect::<Vec<_>>();
         let nodes = read::<[u32; 4]>(&d, &q, &cuts.status).iter().map(|c| (1..=3).contains(&c[2])).collect::<Vec<_>>();
         (grants.iter().map(|g| g[3] & (APEX | SHED | 7 << 13)).collect::<Vec<_>>(), drawn, nodes, read::<u32>(&d, &q, &cuts.feedback))
     };

@@ -126,7 +126,7 @@ Read `renderer.report().sunCascadeRefresh.staticCache` or the equivalent field o
 | `memoryBudgetBytes`, `nonCacheBytes`, `headroomBytes` | The shadow pool, the live depth in it and the space left for copies. With a `gpuBudgetMiB` from the host, its allowance, the estimate of everything else and the difference |
 | `budgetBytes`, `usedBytes`, `layerBytes` | Current pool limit, allocated backup storage and cost per layer |
 | `capacity`, `layers` | Whole slots allowed and names of actual owners |
-| `hits`, `builds`, `fullDraws` | Reuses, static builds with composition and full redraws |
+| `hits`, `builds`, `patches`, `fullDraws` | Reuses, static builds with composition, builds of [some tiles](lighting-depth.md#what-changes-in-a-wide-map) and full redraws |
 | `bypasses`, `evictions` | Eligible refreshes denied a slot and layers released or reassigned |
 
 Use counter differences within the same renderer and shadow layout. Compare identical cameras, motion and resolution across trials. Report near and far timestamps separately because GPU work can overlap. Use the whole-frame time to judge the trade-off.

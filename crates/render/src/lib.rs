@@ -123,6 +123,7 @@ mod light_profiles;
 mod sun_pair;
 mod shadow_attribution;
 mod shadow_cache;
+mod sun_tiles;
 /// Player- and live-mode-configurable graphics scalability settings.
 pub mod scalability;
 mod quality;mod cascades;mod decals;
@@ -192,6 +193,8 @@ impl Game{
         if ahead.is_none(){self.run.observe(None)}
         ahead
     }
+    /// When the parts of the last tick began, in milliseconds, and when it ended.
+    pub fn last_tick(&self)->[f64;7]{self.run.timing_boundaries()}
     /// Commit the next of them. False when none is left.
     pub fn take_ahead(&mut self,ahead:&mut world::Ahead)->JsResult<bool>{
         if !self.run.take_ahead(ahead).map_err(err)?{return Ok(false)}
@@ -597,6 +600,10 @@ impl Game {
       }}
       data
   }
+}
+impl Game{
+    /// What `hud` says, for a caller that needs no text of it.
+    pub fn hud_value(&self)->serde_json::Value{self.run.hud()}
 }
 #[cfg(feature="verification")]
 pub mod verify_hooks {

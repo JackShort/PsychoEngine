@@ -67,7 +67,7 @@ fn plain(slot: u32, skip: u32, apex: Vec<art::refinement::Apex>) -> Group {
 #[test]
 fn the_sieve_leaves_out_only_what_cannot_be_drawn() {
     let Some((d, q)) = gpu() else { return };
-    let levels = [(30, 0.33), (12, 0.45)].map(|(count, error)| art::refinement::Apex { page: 0, first: 30_000 + count, count, error });
+    let levels = [(30, 0.33), (12, 0.45)].map(|(count, error)| art::refinement::Apex { page: 0, first: 30_000 + count, count, error, closed: 0 });
     let groups = [plain(0, 0, vec![]), plain(1, 2, levels.to_vec())];
     assert!(groups[0].nodes.len() == 1365 && groups[0].places() == 1408 && groups[1].roots == 16);
     let places = (0..36).map(|n| Mat4::from_translation(Vec3::new((n % 6) as f32 * 64. - 192., 0., (n / 6) as f32 * 64. - 192.)) * Mat4::from_rotation_y((n % 4) as f32 * 0.3)).collect::<Vec<_>>();
