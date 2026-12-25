@@ -21,7 +21,7 @@ pub fn asset(lab: &Lab, id: &str) -> (world::Asset, Vec<u8>, Imported) {
     let model = prep::imported(&a, &bytes).unwrap();
     (a, bytes, model)
 }
-fn import(lab: &Lab, id: &str, file: &[u8]) {
+pub fn import(lab: &Lab, id: &str, file: &[u8]) {
     std::fs::create_dir_all(lab.project_root().join("assets")).unwrap();
     std::fs::write(lab.project_root().join("assets/in.glb"), file).unwrap();
     lab.put("asset.import", json!({"base":lab.head(),"id":id,"path":"assets/in.glb","author":"Test","license":"CC0-1.0","distribute":true})).unwrap();

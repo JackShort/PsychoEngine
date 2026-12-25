@@ -11,20 +11,22 @@ pub fn count(model: &Imported) -> usize {
     if model.model.detail.is_some() { model.model.steps.len() + 2 } else { 1 }
 }
 
+/// The triangles of one piece of a level, and the stream that they count in.
+pub fn piece(model: &Imported, level: usize, i: usize) -> (&Stream, &[u32]) {
+    let coarse = level + 1 >= count(model);
+    let p = &model.model.pieces[i];
+    let (stream, [first, count]) = if coarse { (&model.stream, [p.first, p.count]) } else { (&model.detail, model.model.range(level as u8, i)) };
+    (stream, &stream.indices[first as usize..][..count as usize])
+}
 /// The vertices of each piece of a level, by their place in its stream, and
 /// the triangles between them.
 fn pieces(model: &Imported, level: usize) -> (&Stream, Vec<(Vec<u32>, Vec<[u32; 3]>)>) {
-    let coarse = level + 1 >= count(model);
-    let stream = if coarse { &model.stream } else { &model.detail };
-    let range = |i: usize| {
-        let p = &model.model.pieces[i];
-        if coarse { [p.first, p.count] } else { model.model.range(level as u8, i) }
-    };
+    let stream = if level + 1 >= count(model) { &model.stream } else { &model.detail };
     let list = (0..model.model.pieces.len())
         .map(|i| {
-            let [first, count] = range(i);
             let (mut new, mut own) = (HashMap::new(), vec![]);
-            let local: Vec<u32> = stream.indices[first as usize..][..count as usize]
+            let local: Vec<u32> = piece(model, level, i)
+                .1
                 .iter()
                 .map(|&v| *new.entry(v).or_insert_with(|| { own.push(v); own.len() as u32 - 1 }))
                 .collect();

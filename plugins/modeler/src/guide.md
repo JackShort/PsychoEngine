@@ -1,6 +1,6 @@
 # Modelling guide
 
-`model.build` turns a recipe, a short JavaScript program, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a short JavaScript program, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
 {"name":"model.build","args":{"base":"r_…","id":"chair","source":"part(\"seat\", box(0.45, 0.04, 0.45).on([0, 0.43, 0]))","requestKey":"chair-1"}}
@@ -39,7 +39,7 @@
 | `look: "traced"` | the same views with exact light, for final pictures |
 | `passes: ["geomNormals", "uvChecker"]` | what the mesh holds: normals, texture layout, turned faces |
 
-`model.export {id, path: "dist/chair.glb"}` writes the model for other programs.
+`model.export {id, path: "dist/chair.glb"}` writes the model for other programs and tells what is in the file. It takes a budget: guide `model export`.
 
 **Your work is private until you hand it over.** A session opens on a branch of its own, so a model you build and place is saved there and nowhere else: the project's files and other sessions do not have it. When it is finished, open `main`, merge your branch into it, and write the files. `session.attach` names your branch.
 
@@ -574,6 +574,42 @@ For a cheaper version of the same model you do not need this: `levels: [{ triang
 - `files: ["curvature", "thickness"]` writes more maps as pictures for a material of your own. Those in metres, or one over metres, have 16 bits and say in `range` what black and white mean.
 - `to: "vertices"` puts the colours into the corners of the mesh and needs no texture. Good for things that stay small or far away. It cannot hold anything smaller than a triangle.
 - `slots` bakes only some materials of the cheap model. Glass, leaves, hair and materials of the project always keep their own.
+
+## export
+
+One GLB beneath `dist`, for other programs. It works for recipes and for imported models.
+
+```json
+{"name":"model.export","args":{"id":"chair","path":"dist/chair.glb","budget":{"triangles":20000,"bytes":3000000,"maxTexture":1024},"requestKey":"chair-glb"}}
+```
+
+**Say what the file may hold.** There is no budget unless you give one. With `triangles`, `vertices`, `bytes`, `materials` or `bones` in it, a file that holds more is not written: the error `over_budget` has the excess in `over`, the costliest parts, images and levels in `costs`, and what to try first in `fix`. `maxTexture` is different. It halves larger images until they fit, in the file only. A start for one model, to be shared out if many are on the screen:
+
+| For | triangles | bytes | materials | bones | maxTexture |
+| --- | --- | --- | --- | --- | --- |
+| a web page | 50000 | 3000000 | 4 | 60 | 1024 |
+| a phone, main figure | 15000 | 2000000 | 2 | 60 | 1024 |
+| a phone, small thing | 2000 | 300000 | 1 | 0 | 512 |
+| a PC, main figure | 100000 | 30000000 | 8 | 150 | 2048 |
+| a PC, small thing | 10000 | 5000000 | 3 | 0 | 1024 |
+
+**Read `contents`.** It counts what a reader finds in the file:
+
+- `triangles` and `vertices` as shown, so a mesh that three parts share counts three times. In `stored` it counts once, with the cheaper `levels`.
+- `bytes`: `geometry`, `levels`, `textures` with each of the `images`, `animation`, and `other`, which is text.
+- `mesh`: `flat` triangles without area, `open` edges with one face, `crowded` edges with more than two, and `doubled` triangles that lie on another one and face the same way, which flickers. `worst` names a part for each. Cloth, leaves and cards are open on purpose. A recipe's solids are closed.
+- `uv`: triangles `outside` the image, and the `shared` part of the image that several faces show although it holds painted shadows. `of` names the materials.
+- `texels` for a metre: a twentieth of the surface has fewer than `least`, half has fewer than `middle`. 500 is plenty for a thing in a room, and 1000 for one in the hand. `coarsest` is the material to look at first.
+
+**Too large?** In this order:
+
+1. `level: 1` writes a cheaper version alone, if the recipe has `levels`. `levels: false` leaves them out.
+2. `maxTexture`. Half the edge is about a quarter of the bytes.
+3. `compress: true` packs meshes and clips to about a quarter, and images a little. The reader needs `EXT_meshopt_compression` and `KHR_mesh_quantization`, which most web viewers and this engine have and many editors do not. `compressed.moved` is the most that a point moves, in metres, and never more than 0.00005.
+
+- Surfaces with a map of normals get tangents, so that light bends the same everywhere. `tangents: true` gives them to all surfaces with an image, `false` to none.
+- In a recipe's file every part has `mass` in kilograms and `centerOfMass` in its own space in its `extras`, beside its `joint`.
+- An imported model goes out as the game has it, with its nodes, skins, blend shapes and clips. `level` chooses one of its levels. `notices` says what a file cannot hold, such as wind.
 
 ## library
 

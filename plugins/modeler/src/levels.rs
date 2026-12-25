@@ -255,7 +255,7 @@ fn hulls(set: &Set, fit: &FitSettings) -> Result<Value> {
     fault("no_hull", &format!("No shape of this kind could be fitted: {why}"), json!({"fix":"hull: \"convex\", or {kind: \"compound\", maxShapes: 8} for a hollow or a long shape"}))
 }
 
-fn asset<'a>(p: &'a Project, id: &str) -> Result<&'a Asset> {
+pub fn asset<'a>(p: &'a Project, id: &str) -> Result<&'a Asset> {
     match p.assets.get(id) {
         Some(a) if matches!(a.format.as_str(), "model" | "glb" | "gltf") => Ok(a),
         Some(a) => fault("not_a_model", &format!("`{id}` is a {}, not a model.", a.format), json!({"fix":"Name a model."})),

@@ -305,6 +305,14 @@ impl<'a> Check<'a> {
                         self.say(Error, "ACCESSOR_VECTOR3_NON_UNIT", &at, format!("Normal {n} is not of length one."));
                     }
                 }
+                "TANGENT" => {
+                    if let Some(n) = x.rows().position(|t| (length(&t[..3]) - 1.).abs() > 5e-4) {
+                        self.say(Error, "ACCESSOR_VECTOR3_NON_UNIT", &at, format!("Tangent {n} is not of length one."));
+                    }
+                    if let Some(n) = x.rows().position(|t| t[3].abs() != 1.) {
+                        self.say(Error, "ACCESSOR_INVALID_SIGN", &at, format!("Tangent {n} has another side than 1 or -1."));
+                    }
+                }
                 "WEIGHTS_0" => {
                     sets[1] += 1;
                     if let Some(n) = x.rows().position(|w| (w.iter().sum::<f64>() - 1.).abs() > 2e-3) {
@@ -325,6 +333,19 @@ impl<'a> Check<'a> {
                 }
                 _ if name.starts_with("TEXCOORD_") => sets[2] += 1,
                 _ => {}
+            }
+        }
+        for (k, target) in p["targets"].as_array().into_iter().flatten().enumerate() {
+            for (name, i) in target.as_object().into_iter().flatten() {
+                let at = format!("{at}/targets/{k}/{name}");
+                let Some(x) = self.numbers(i, "vertices", Some(34962)) else { continue };
+                if !matches!(name.as_str(), "POSITION" | "NORMAL" | "TANGENT") || !x.is(3, &[FLOAT]) {
+                    self.say(Error, "MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT", at, "A shape shifts positions, normals or tangents, by three floats.");
+                } else if count != Some(x.count()) {
+                    self.say(Error, "MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT", at, "The attributes have different lengths.");
+                } else if name == "POSITION" && !x.bounds {
+                    self.say(Error, "MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS", at, "Positions need min and max.");
+                }
             }
         }
         if p["attributes"]["POSITION"].is_null() {
@@ -531,14 +552,19 @@ impl<'a> Check<'a> {
                 if times.x.windows(2).any(|w| w[0] >= w[1]) {
                     self.say(Error, "ACCESSOR_ANIMATION_INPUT_NON_INCREASING", &at, "The times do not rise.");
                 }
-                let width = if path == "rotation" { 4 } else { 3 };
-                if !["translation", "rotation", "scale"].contains(&path) || !out.is(width, &[FLOAT]) {
+                let shapes = nodes[n]["mesh"].as_u64().and_then(|m| self.doc["meshes"][m as usize]["primitives"][0]["targets"].as_array().map(Vec::len));
+                // Those on either side of a cubic key say how it is passed.
+                let cubic = s["interpolation"] == "CUBICSPLINE";
+                let width = match path { "rotation" => 4, "weights" => 1, _ => 3 };
+                let known = ["translation", "rotation", "scale"].contains(&path) || path == "weights" && shapes.is_some();
+                let each = if path == "weights" { shapes.unwrap_or(1) } else { 1 } * if cubic { 3 } else { 1 };
+                if !known || !out.is(width, &[FLOAT]) {
                     self.say(Error, "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT", &at, format!("The keys do not suit {path}."));
-                } else if path == "rotation" && out.rows().any(|q| (length(q) - 1.).abs() > 5e-4) {
+                } else if path == "rotation" && !cubic && out.rows().any(|q| (length(q) - 1.).abs() > 5e-4) {
                     self.say(Error, "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION", &at, "A rotation is not of length one.");
                 }
-                if out.count() != times.count() {
-                    self.say(Error, "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_COUNT", &at, "There is not one key for each time.");
+                if out.count() != times.count() * each {
+                    self.say(Error, "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_COUNT", &at, "The keys do not match the times.");
                 }
             }
         }

@@ -300,11 +300,49 @@ Rays run against the smooth normal of the cheap surface, whatever its hard edges
 {"name":"model.export","args":{"id":"lamp","path":"dist/models/lamp.glb","requestKey":"lamp-glb"}}
 ```
 
-This writes one GLB for other programs, at the textures the model was built with. Parts are named nodes with their pivots, sockets are empty nodes beneath their part, a joint is in the `extras.joint` of its part (axis in the part's space, limits in radians or metres), and a figure has its skeleton and clips. The same revision always gives the same bytes. An existing file is only written over with `replace: true`.
+This writes one GLB for other programs, at the textures the model was built with. Parts are named nodes with their pivots, sockets are empty nodes beneath their part, and a figure has its skeleton and clips. The `extras` of a part hold its `joint` (axis in the part's space, limits in radians or metres), its `mass` in kilograms and its `centerOfMass`. The same revision always gives the same bytes. An existing file is only written over with `replace: true`.
 
 The levels that a recipe states are in the file as `MSFT_lod`. Programs that do not know that extension show the full model. The nodes of the levels, such as `door.lod1`, stand outside the scene, and a part that others hang on carries its mesh on a node `door.mesh` of its own, so that a change of level leaves its children alone. `levels: false` leaves them out, and `level: 1` writes that level alone, with all parts, joints and clips.
 
-Every file is checked against the glTF 2.0 rules, under the codes of the Khronos validator, and is not written if it breaks one. `issues` lists the rest, such as unused objects. The check covers what the engine writes and is no replacement for the Khronos validator. Normal maps come without tangents. Programs then work them out themselves, as the specification says.
+A model that was not built from a recipe is written from its asset, as the game has it: nodes, skins, blend shapes, clips and one level, the finest unless `level` names another. `notices` lists what a GLB cannot say, such as wind, wrinkle maps or a material of the project. `rights` repeats the licence and author given when it was imported, and whether it may be distributed.
+
+Every file is checked against the glTF 2.0 rules, under the codes of the Khronos validator, and is not written if it breaks one. `issues` lists the rest, such as unused objects. The check covers what the engine writes and is no replacement for the Khronos validator.
+
+Surfaces with a map of normals, or with a brushed look, have tangents in the file. The specification lets each program work them out itself, and then a baked map bends light a little differently in each. `tangents: true` adds them to every surface with texture coordinates, and `tangents: false` leaves them all out.
+
+### Budgets
+
+```json
+{"name":"model.export","args":{"id":"lamp","path":"dist/models/lamp-web.glb","budget":{"triangles":20000,"bytes":4000000,"maxTexture":512},"compress":true,"requestKey":"lamp-web"}}
+```
+
+There is no limit unless the call sets one. `triangles`, `vertices`, `bytes`, `materials` and `bones` are the most that the file may hold. A file that holds more is not written, and the error `over_budget` says by how much (`over`), what costs most (`costs`: parts, images, levels) and what to try first (`fix`). `maxTexture` is the longest side of an image. Larger ones are halved until they fit, colours as light and normals as directions, and `smaller` lists them. Only the file changes. The asset keeps its images.
+
+### Contents
+
+`contents` in the answer is read back from the finished file:
+
+| Field | Meaning |
+| --- | --- |
+| `triangles`, `vertices`, `materials`, `bones`, `min`, `max` | What the scene shows at rest, each time that it shows it. `stored` counts every mesh once, levels too. |
+| `bytes` | `geometry`, `levels`, `textures`, `animation`, `other` and `all`. `images` has the twelve largest with their size and what they are for. |
+| `mesh` | `flat` triangles without area, `open` edges with one face, `crowded` edges with more than two, `doubled` triangles that lie on one that faces the same way, within 0.02 mm. `worst` names a part for each. |
+| `uv` | Triangles `outside` the image where it does not repeat on purpose, and the `shared` part of the used image that several faces show, for materials with painted shadows. |
+| `texels` | Texels for a metre of surface at a twentieth, the middle and nineteen twentieths of the area, and the `coarsest` material. |
+
+None of these breaks a rule. An open edge is a fault in a cupboard and right in a flag.
+
+### Smaller files
+
+`compress: true` packs meshes and clips as `EXT_meshopt_compression` and stores directions as whole numbers, as `KHR_mesh_quantization` allows. Both are required to open the file, so it is off by default. PNG images are written again with more effort and keep every texel. Measured on three recipes:
+
+| Model | Plain | `compress` | Meshes alone | `compress` and `maxTexture: 512` |
+| --- | --- | --- | --- | --- |
+| cottage, 82,902 triangles | 23.3 MB | 14.6 MB | 5.7 to 1.4 MB | 5.8 MB |
+| guard, 77,364 triangles | 6.0 MB | 3.0 MB | 3.7 to 0.8 MB | 1.6 MB |
+| digger, 7,616 triangles | 2.8 MB | 2.2 MB | 0.39 to 0.09 MB | 0.9 MB |
+
+Points move by 0.05 mm at most, or by a 16,000th of the mesh if that is less. The packer measures it, and `compressed.moved` has the result in metres. Texture coordinates keep a sixteenth of a texel at 4096, and the times of clips are exact. The importer reads such files.
 
 ## Live games
 

@@ -10,7 +10,7 @@ const OWN: &str = include_str!("guide.md");
 /// topic too, as `model example rifle`.
 pub const TOPICS: &[&str] = &[
     "model", "model api", "model workflow", "model shapes", "model edges", "model placing", "model joints", "model reach", "model materials", "model shading", "model coats", "model checks",
-    "model levels", "model baking", "model library", "model together",
+    "model levels", "model baking", "model export", "model library", "model together",
     "model weapons", "model vehicles", "model driving", "model furniture", "model buildings", "model characters", "model creatures", "model examples",
 ];
 
@@ -29,6 +29,10 @@ pub fn search_words(phrase: &str, words: &[&str]) -> &'static [&'static str] {
     let baked = ["bake", "baking", "baked", "normalmap", "highpoly", "high-poly", "curvature", "cage"];
     if has(&baked) || phrase.contains("normal map") || phrase.contains("high poly") || phrase.contains("ambient occlusion map") {
         return &["model.bake", "model.levels", "model baking"];
+    }
+    // An export of the game is another thing.
+    if has(&["meshopt"]) || has(&["export", "exporting"]) && has(&["model", "models", "mesh", "glb", "gltf"]) {
+        return &["model.export", "model.levels", "model export"];
     }
     let photo = ["photo", "photograph", "resection", "camera pose", "matchmove"];
     if has(&photo) && (has(&craft) || has(&["model", "camera", "match", "reference"])) || phrase.contains("camera pose") {
@@ -85,6 +89,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model reach", own("reach")),
             ("model levels", own("levels")),
             ("model baking", own("baking")),
+            ("model export", own("export")),
             ("model library", own("library")),
             ("model together", own("together")),
             ("model shapes", join("Solids, outlines and the methods every shape has. Metres, Y up, front is -Z.", &["solids", "outlines", "shape"]) + "\n\nIn `sweep` the outline's x points to the right of the path and its y up, looking along it. `rect(0.1, 0.02)` on a level path is a strip lying flat, 0.1 wide and 0.02 thick. Swap the numbers to stand it on edge. On a path that starts straight up, x stays on the model's x, so the strip's wide side faces front."),
@@ -164,7 +169,10 @@ pub fn schema(op: &str, root: &mut Value) {
     } else if op == "model.export" {
         say("path", "A .glb beneath the project's dist folder.");
         say("replace", "Write over a file that is already there.");
-        say("level", "Write one of the recipe's levels alone. 0 is the model itself.");
+        say("budget", "{triangles, vertices, bytes, materials, bones, maxTexture}: the most that the file may hold. If it holds more, nothing is written and the error says by how much and what costs most. Images with a side longer than maxTexture are halved instead, in the file only. No limits without it. Guide \"model export\" has some to start with.");
+        say("compress", "true packs meshes and clips, for programs that read EXT_meshopt_compression and KHR_mesh_quantization.");
+        say("tangents", "true writes them for every surface with texture coordinates, false for none. Without it those with a map of normals get them.");
+        say("level", "Write one level alone. 0 is the model itself. An imported model always goes out with one.");
         say("levels", "false leaves the cheaper versions out of the file.");
     } else if op == "model.levels" {
         say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps, shell}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. shell: true wraps the model in one closed surface for it, false keeps its parts, and without it the nearer of the two is taken. The last one is always in memory, so make it small.");

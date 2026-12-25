@@ -1,6 +1,7 @@
 //! What the parts of a model weigh: what the recipe states, or else their
 //! volume in the materials that they show.
-use crate::kernel::{doc::Material, model::Model};
+use crate::kernel::{Solid, doc::Material, model::Model};
+use glam::DVec3;
 use std::collections::BTreeMap;
 
 /// Kilograms per cubic metre, by what a preset or a material is called.
@@ -76,6 +77,17 @@ pub fn density(model: &Model, part: usize) -> f64 {
 pub fn kilograms(model: &Model, part: usize) -> f64 {
     let p = &model.parts[part];
     p.mass.unwrap_or_else(|| p.solid.volume().abs() * density(model, part))
+}
+/// The middle of the mass of a solid, or of its box if it holds nothing.
+pub fn centre(solid: &Solid) -> DVec3 {
+    let (mut six, mut sum) = (0., DVec3::ZERO);
+    for t in 0..solid.triangles.len() {
+        let [a, b, c] = solid.corners(t);
+        let v = a.dot(b.cross(c));
+        six += v;
+        sum += (a + b + c) * v / 4.;
+    }
+    if six.abs() > 1e-15 { sum / six } else { solid.bounds().map_or(DVec3::ZERO, |b| b.center()) }
 }
 
 /// What the weight of some parts comes from, in a few words, heaviest first.

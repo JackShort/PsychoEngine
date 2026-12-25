@@ -73,9 +73,9 @@ fn commands() -> [CommandDef; 9] {
             domain: "model",
             grant: "execute",
             effect: "export",
-            signature: "id path level?:integer levels?:boolean revision? replace?:boolean requestKey",
-            result: "path bytes:integer digest nodes:object levels:array issues:array",
-            summary: "Write a finished recipe-built model as one GLB beneath dist, for other programs: textures, part names, clips and skeleton, with sockets as empty nodes and joints in each part's extras. The file is checked against the glTF rules before it is written.",
+            signature: "id path budget?:object compress?:boolean tangents?:boolean level?:integer levels?:boolean revision? replace?:boolean requestKey",
+            result: "path bytes:integer digest nodes:object contents:object rights?:object smaller?:array compressed?:object levels?:array issues:array notices?:array",
+            summary: "Write a finished model as one GLB beneath dist, for other programs: textures, part names, clips and skeleton. A recipe's model also has sockets as empty nodes, and each part's joint, mass and centre in its extras. The file is checked against the glTF rules, and `contents` tells what is in it: triangles, bytes by kind, faults of the mesh, texels per metre. With a budget {triangles, vertices, bytes, materials, bones, maxTexture} nothing over it is written, and the answer says where to cut.",
             handler: Arc::new(|ctx, args| {
                 let (db, s) = ctx.active_session()?;
                 super::export(db, s, args)

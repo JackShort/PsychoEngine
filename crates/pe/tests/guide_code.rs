@@ -276,7 +276,7 @@ fn the_document_on_models() {
         text.split(&format!("```{kind}\n")).skip(1).map(|t| t.split("```").next().unwrap()).collect()
     };
     let (recipes, calls, shell) = (blocks("js"), blocks("json"), blocks("sh"));
-    assert_eq!((recipes.len(), calls.len(), shell.len()), (6, 6, 1), "a new piece of code needs its line here");
+    assert_eq!((recipes.len(), calls.len(), shell.len()), (6, 7, 1), "a new piece of code needs its line here");
     let revision = || lab.service.call("session.attach", json!({"session":lab.session})).unwrap()["revision"].clone();
     let clean = |made: &Value| assert_eq!(made["report"]["ok"], true, "{}", made["report"]);
 
@@ -356,4 +356,10 @@ fn the_document_on_models() {
     assert_eq!(export["name"], "model.export");
     let out = lab.call("model.export", export["args"].clone());
     assert!(std::path::Path::new(out["path"].as_str().unwrap()).is_file());
+    // The same with a budget, which it keeps.
+    let export: Value = serde_json::from_str(calls[6]).unwrap();
+    let out = lab.call("model.export", export["args"].clone());
+    let (most, has) = (&export["args"]["budget"], &out["contents"]);
+    assert!(has["triangles"].as_u64() <= most["triangles"].as_u64() && has["bytes"]["all"].as_u64() <= most["bytes"].as_u64(), "{has}");
+    assert!(has["bytes"]["images"][0]["size"][0].as_u64() <= most["maxTexture"].as_u64() && out["compressed"]["to"] == out["bytes"], "{out}");
 }
