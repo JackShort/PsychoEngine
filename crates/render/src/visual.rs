@@ -1301,14 +1301,18 @@ pub enum Program {
     Plain = 0,
     /// Pieces with a relief map, and eyes.
     Deep = 1,
-    /// Skin and hair.
+    /// Skin.
     Living = 2,
+    /// Hair. What skin and hair need is large, and little of it is the same.
+    Hair = 3,
 }
 impl Program {
+    pub const ALL: [Self; 4] = [Self::Plain, Self::Deep, Self::Living, Self::Hair];
     /// The program for a family and whether its colour map has a relief map.
     pub fn of(family: usize, relief: bool) -> Self {
         match family {
-            3 | 4 => Self::Living,
+            3 => Self::Living,
+            4 => Self::Hair,
             7 => Self::Deep,
             _ if relief => Self::Deep,
             _ => Self::Plain,
@@ -1375,7 +1379,7 @@ struct Batch {
     builtin_end: usize,
     /// Where built-in opaque draws of each program begin within `0..builtin_end`.
     /// Each program's draws end where the next one's begin; the last ends at `builtin_end`.
-    starts: [usize; 3],
+    starts: [usize; Program::ALL.len()],
     /// Contiguous ranges within `builtin_end..draws.len()` partitioned with
     /// deferred ranges in `0..custom_gbuf_end` and forward ranges in `custom_gbuf_end..`.
     custom_ranges: Vec<CustomRange>,
@@ -1396,14 +1400,14 @@ impl Batch {
         self.pending.clear();
         self.draws.clear();
         self.builtin_end = 0;
-        self.starts = [0; 3];
+        self.starts = Default::default();
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
     }
     fn compile(&mut self, objects: &[Object], instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
         self.builtin_end = 0;
-        self.starts = [0; 3];
+        self.starts = Default::default();
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
         if transparent {
@@ -1435,7 +1439,8 @@ impl Batch {
                 });
             }
             self.builtin_end = self.draws.len();
-            self.starts = [0, self.draws.len(), self.draws.len()];
+            self.starts = [self.draws.len(); Program::ALL.len()];
+            self.starts[0] = 0;
             return;
         }
         // Partition built-in (`custom_master == 0`) first, then deferred custom
@@ -1479,7 +1484,7 @@ impl Batch {
                 }
             } else if !finished_builtin {
                 self.builtin_end = self.draws.len();
-                for p in program as usize + 1..3 {
+                for p in program as usize + 1..Program::ALL.len() {
                     self.starts[p] = self.builtin_end;
                 }
                 finished_builtin = true;
@@ -1524,7 +1529,7 @@ impl Batch {
         self.custom_gbuf_end = self.custom_ranges.iter().take_while(|r| r.deferred).count();
         if !finished_builtin {
             self.builtin_end = self.draws.len();
-            for p in program as usize + 1..3 {
+            for p in program as usize + 1..Program::ALL.len() {
                 self.starts[p] = self.builtin_end;
             }
         }
@@ -1564,7 +1569,7 @@ impl Batch {
     /// Where the draws that `of` gives lie among all.
     fn span_of(&self, program: Program) -> Range<usize> {
         let i = program as usize;
-        self.starts[i]..if i + 1 < 3 { self.starts[i + 1] } else { self.builtin_end }
+        self.starts[i]..if i + 1 < self.starts.len() { self.starts[i + 1] } else { self.builtin_end }
     }
     /// Either the built-in solid (`!masked`) or masked (`masked`) opaque draws of one program.
     fn slice(&self, program: Program, masked: bool) -> &[Draw] {
@@ -1581,11 +1586,11 @@ impl Batch {
 struct Stats {
     /// Placements drawn as clusters, by the forward program each needs.
     /// Each program draws only its own placements from the shared cut.
-    cut_programs: [usize; 3],
+    cut_programs: [usize; Program::ALL.len()],
     /// Clustered placements that a material program shades.
     custom_cuts: usize,
     /// Opaque pieces shaded by each program, those drawn as clusters included.
-    programs: [usize; 3],
+    programs: [usize; Program::ALL.len()],
     hidden: usize,
     visible: usize,
     submitted: usize,
@@ -5254,8 +5259,8 @@ impl Visuals {
                 .map(|(&slot,pages)|json!({"slot":slot,"source":self.advice["models"].as_array().and_then(|m|m.iter().find(|m|m["slot"]==slot)).map(|m|m["source"].clone()),"pages":pages})).collect();
         }
         // Opaque pieces by forward program, and those that draw clusters.
-        let names = ["plain", "deep", "living"];
-        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
+        let names = ["plain", "deep", "living", "hair"];
+        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],"hair":s.programs[3],
             "customClusters":s.custom_cuts,
             "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
@@ -5369,7 +5374,7 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
-        assert_eq!(batch.starts, [0, 2, 2]);
+        assert_eq!(batch.starts, [0, 2, 2, 4]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
@@ -5379,7 +5384,7 @@ mod strand_tests {
         batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
+        assert_eq!((batch.starts, batch.draws.len()), ([0; 4], 0));
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
@@ -5401,12 +5406,17 @@ mod strand_tests {
         // Without deep pieces, skin starts where plain ends.
         batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
         batch.compile(&[Object::zeroed()], &mut instances, false);
-        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
-        // Families: skin and hair live, eyes are deep with or without relief.
+        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1, 2], 0));
+        // Hair comes last, after a program that draws nothing.
+        batch.pending.extend([piece(40, Program::Hair), piece(20, Program::Deep), piece(40, Program::Hair)]);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
+        assert_eq!(batch.starts, [0, 0, 1, 1]);
+        assert_eq!((starts(batch.of(Program::Hair)), batch.of(Program::Living).len()), (vec![(40, 2)], 0));
+        // Families: skin and hair have their own, eyes are deep with or without relief.
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
             Program::Plain, Program::Plain, Program::Plain, Program::Living,
-            Program::Living, Program::Plain, Program::Plain, Program::Deep]);
-        assert_eq!((Program::of(0, true), Program::of(3, true)), (Program::Deep, Program::Living));
+            Program::Hair, Program::Plain, Program::Plain, Program::Deep]);
+        assert_eq!((Program::of(0, true), Program::of(3, true), Program::of(4, true)), (Program::Deep, Program::Living, Program::Hair));
     }
 
     #[test]

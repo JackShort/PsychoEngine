@@ -6,7 +6,7 @@
 //! Opaque and masked `Program::Plain` custom Masters (including first-person
 //! viewmodels) compile ONLY the lean lighting-free `custom_gbuf.wgsl` module
 //! (`GbufMasterPrograms`) and NEVER touch `main.wgsl`. Forward-only Masters
-//! (translucent, `Program::Deep`/`Living`, terrain, or non-deferred
+//! (translucent, `Program::Deep`/`Living`/`Hair`, terrain, or non-deferred
 //! slab/lightmap/RTT fallback) compile `ForwardMasterPrograms` from
 //! `main.wgsl` only when needed.
 
@@ -205,6 +205,7 @@ pub(super) struct ForwardNeed {
     pub solid: bool,
     pub deep: bool,
     pub living: bool,
+    pub hair: bool,
     pub blend: bool,
     pub viewmodel_blend: bool,
     pub terrain_scenery: bool,
@@ -215,6 +216,7 @@ impl ForwardNeed {
         !(self.solid
             || self.deep
             || self.living
+            || self.hair
             || self.blend
             || self.viewmodel_blend
             || self.terrain_scenery)
@@ -224,6 +226,7 @@ impl ForwardNeed {
         self.solid |= other.solid;
         self.deep |= other.deep;
         self.living |= other.living;
+        self.hair |= other.hair;
         self.blend |= other.blend;
         self.viewmodel_blend |= other.viewmodel_blend;
         self.terrain_scenery |= other.terrain_scenery;
@@ -322,6 +325,7 @@ impl CustomProjectPlan {
             let mut any_plain_forward = false;
             let mut any_deep = false;
             let mut any_living = false;
+            let mut any_hair = false;
 
             let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>| {
                 match blend {
@@ -336,6 +340,7 @@ impl CustomProjectPlan {
                     match crate::visual::Program::of(s.family as usize, false) {
                         crate::visual::Program::Deep => any_deep = true,
                         crate::visual::Program::Living => any_living = true,
+                        crate::visual::Program::Hair => any_hair = true,
                         crate::visual::Program::Plain => {
                             let non_deferred = crate::visual::has_non_deferred_slab(s)
                                 || (s.family == world::shading::Family::Glass && s.weight > 0.0);
@@ -378,6 +383,7 @@ impl CustomProjectPlan {
                     solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
+                    hair: any_hair && any_opaque_or_masked,
                     blend: any_translucent,
                     viewmodel_blend: any_translucent && in_vm,
                     terrain_scenery: any_terrain && has_surface,
@@ -560,6 +566,7 @@ pub(super) struct ForwardMasterPrograms {
     viewmodel_blend: OnceLock<RenderPipeline>,
     deep: OnceLock<RenderPipeline>,
     living: OnceLock<RenderPipeline>,
+    hair: OnceLock<RenderPipeline>,
     terrain_scenery: OnceLock<RenderPipeline>,
     telemetry: Mutex<MasterTelemetry>,
 }
@@ -580,6 +587,9 @@ impl ForwardMasterPrograms {
     pub fn living(&self) -> Option<&RenderPipeline> {
         self.living.get()
     }
+    pub fn hair(&self) -> Option<&RenderPipeline> {
+        self.hair.get()
+    }
     pub fn terrain_scenery(&self) -> Option<&RenderPipeline> {
         self.terrain_scenery.get()
     }
@@ -590,6 +600,7 @@ impl ForwardMasterPrograms {
             + usize::from(self.viewmodel_blend.get().is_some())
             + usize::from(self.deep.get().is_some())
             + usize::from(self.living.get().is_some())
+            + usize::from(self.hair.get().is_some())
             + usize::from(self.terrain_scenery.get().is_some())
     }
 
@@ -598,6 +609,7 @@ impl ForwardMasterPrograms {
             solid: self.solid.get().is_some(),
             deep: self.deep.get().is_some(),
             living: self.living.get().is_some(),
+            hair: self.hair.get().is_some(),
             blend: self.blend.get().is_some(),
             viewmodel_blend: self.viewmodel_blend.get().is_some(),
             terrain_scenery: self.terrain_scenery.get().is_some(),
@@ -609,6 +621,7 @@ impl ForwardMasterPrograms {
             solid: need.solid && self.solid.get().is_none(),
             deep: need.deep && self.deep.get().is_none(),
             living: need.living && self.living.get().is_none(),
+            hair: need.hair && self.hair.get().is_none(),
             blend: need.blend && self.blend.get().is_none(),
             viewmodel_blend: need.viewmodel_blend && self.viewmodel_blend.get().is_none(),
             terrain_scenery: need.terrain_scenery && self.terrain_scenery.get().is_none(),
@@ -634,6 +647,9 @@ impl ForwardMasterPrograms {
         }
         if let Some(p) = built.living {
             let _ = self.living.set(p);
+        }
+        if let Some(p) = built.hair {
+            let _ = self.hair.set(p);
         }
         if let Some(p) = built.terrain_scenery {
             let _ = self.terrain_scenery.set(p);
@@ -690,6 +706,9 @@ impl MasterPrograms {
     }
     pub fn living(&self) -> Option<&RenderPipeline> {
         self.forward.as_deref().and_then(ForwardMasterPrograms::living)
+    }
+    pub fn hair(&self) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(ForwardMasterPrograms::hair)
     }
     pub fn terrain_scenery(&self) -> Option<&RenderPipeline> {
         self.forward
@@ -783,6 +802,7 @@ struct BuiltForwardPipelines {
     viewmodel_blend: Option<RenderPipeline>,
     deep: Option<RenderPipeline>,
     living: Option<RenderPipeline>,
+    hair: Option<RenderPipeline>,
     terrain_scenery: Option<RenderPipeline>,
     telemetry: MasterTelemetry,
 }
@@ -883,6 +903,12 @@ fn build_forward_pipelines(
         telemetry.add_record(rec);
         p
     });
+    let hair = need.hair.then(|| {
+        let (p, rec) =
+            forward_surface_timed(d, module, env.signals.lit_vertex(), "hair_surface", attachments, env.forward);
+        telemetry.add_record(rec);
+        p
+    });
     let blend = need.blend.then(|| {
         let (p, rec) =
             forward_surface_timed(d, module, "visual", "transparent", &crate::render::opaque::VEILED, env.forward);
@@ -907,6 +933,7 @@ fn build_forward_pipelines(
         viewmodel_blend,
         deep,
         living,
+        hair,
         terrain_scenery,
         telemetry,
     }
@@ -956,6 +983,7 @@ impl BuiltForwardMaster {
             viewmodel_blend: OnceLock::new(),
             deep: OnceLock::new(),
             living: OnceLock::new(),
+            hair: OnceLock::new(),
             terrain_scenery: OnceLock::new(),
             telemetry: Mutex::new(MasterTelemetry::default()),
         };
@@ -1639,7 +1667,7 @@ impl CustomPipelineCache {
 
     /// Ensures every pipeline needed by the current frame's actual draws exists
     /// (handling dynamic runtime fades of deferred opaque actors into translucent,
-    /// dynamic viewmodel / non-deferred slab / `deep` / `living` upgrades, or
+    /// dynamic viewmodel / non-deferred slab / `deep` / `living` / `hair` upgrades, or
     /// debug ID passes). Returns `true` if any lazy pipeline was compiled or
     /// attached and bindings must refresh.
     pub fn ensure_needs(

@@ -16,6 +16,7 @@ pub enum Kind {
     Solid,
     Deep,
     Living,
+    Hair,
     /// Transparent models, in the world and in the first-person pass.
     Blend,
     ViewmodelBlend,
@@ -29,11 +30,11 @@ pub enum Kind {
     Cloth,
 }
 impl Kind {
-    pub const ALL: [Self; 9] =
-        [Self::Solid, Self::Deep, Self::Living, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround, Self::Cloth];
+    pub const ALL: [Self; 10] =
+        [Self::Solid, Self::Deep, Self::Living, Self::Hair, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround, Self::Cloth];
     /// The forward programs with their pipelines, in drawing order.
-    pub const OPAQUE: [(Program, Self); 3] =
-        [(Program::Plain, Self::Solid), (Program::Deep, Self::Deep), (Program::Living, Self::Living)];
+    pub const OPAQUE: [(Program, Self); 4] =
+        [(Program::Plain, Self::Solid), (Program::Deep, Self::Deep), (Program::Living, Self::Living), (Program::Hair, Self::Hair)];
     fn of(program: Program) -> Self {
         Self::OPAQUE[program as usize].1
     }
@@ -162,6 +163,7 @@ mod tests {
         assert_eq!(kinds(vec![piece(None, false, Some(3))]), [Kind::Deep]);
         assert_eq!(kinds(vec![piece(Some("eye"), false, None)]), [Kind::Deep]);
         assert_eq!(kinds(vec![piece(Some("skin"), false, None), piece(None, false, None)]), [Kind::Solid, Kind::Living]);
+        assert_eq!(kinds(vec![piece(Some("hair"), false, None), piece(Some("skin"), false, None)]), [Kind::Living, Kind::Hair]);
         assert_eq!(kinds(vec![piece(Some("glass"), false, None)]), [Kind::Blend]);
         assert_eq!(kinds(vec![piece(Some("hair"), true, None)]), [Kind::Blend]);
     }

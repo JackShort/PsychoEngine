@@ -120,10 +120,11 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::De
         Kind::Solid=>(lit,"model_surface"),
         // Pieces with a relief map, and eyes, which read more of the material.
         Kind::Deep=>(lit,"deep_surface"),
-        // Opaque skin and hair. Their lighting is a large share of the surface
-        // shader, and a program that holds it runs slower on every surface, so
-        // `Solid` is compiled without it and these take the rest.
+        // Opaque skin, and opaque hair. The lighting of each is a large share of the
+        // surface shader, and a program that holds it runs slower on every surface,
+        // so `Solid` is compiled without both and neither holds the other's.
         Kind::Living=>(lit,"living_surface"),
+        Kind::Hair=>(lit,"hair_surface"),
         Kind::Blend=>return forward_surface(d,module,"visual","transparent",&opaque::VEILED,features),
         // Alpha-blends RGB over the composed HDR target while preserving the
         // alpha distance channel untouched.
@@ -362,6 +363,7 @@ struct CustomViewmodelBindings{
     gbuf_model:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
+    hair:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
     blend:Option<[BindGroup;2]>,
 }
@@ -373,6 +375,7 @@ struct CustomVisualBindings{
     gbuf_model:Option<BindGroup>,
     solid:Option<[BindGroup;2]>,
     living:Option<[BindGroup;2]>,
+    hair:Option<[BindGroup;2]>,
     deep:Option<[BindGroup;2]>,
     blend:Option<[BindGroup;2]>,
 }
@@ -504,7 +507,7 @@ impl SteadyBindings{
         };
         let surfaces=|uniform:&Buffer,drawn:&[Kind]|->KindBindings{
             Kind::ALL.map(|kind|p.kind(kind).filter(|_|drawn.contains(&kind))
-                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints)),false,p.surface.ray_queries,matches!(kind,Kind::Solid|Kind::Deep|Kind::Living)))))
+                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints)),false,p.surface.ray_queries,matches!(kind,Kind::Solid|Kind::Deep|Kind::Living|Kind::Hair)))))
         };
         let make_custom_gbuf=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
             let mut list=vec![
@@ -520,7 +523,7 @@ impl SteadyBindings{
             let vm_u=empty(d,"viewmodel view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
             let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0,false,false));
             let solid_coverage=make_solid_coverage(&vm_u,&programs.solid_coverage,false);
-            let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::ViewmodelBlend]);
+            let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::ViewmodelBlend]);
             let mut custom=std::collections::BTreeMap::new();
             for (master_id,active) in p.custom.active_iter(){
                 let mp=&active.programs;
@@ -534,6 +537,7 @@ impl SteadyBindings{
                     gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(&vm_u,pipe,fwd_params)),
                     solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                     living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
+                    hair:mp.hair().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                     deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                     blend:mp.viewmodel_blend().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq,false))),
                 });
@@ -555,6 +559,7 @@ impl SteadyBindings{
                 gbuf_model:mp.gbuf_model().map(|pipe|make_custom_gbuf(u,pipe,fwd_params)),
                 solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
+                hair:mp.hair().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,true))),
                 blend:mp.blend().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq,false))),
             });
@@ -563,7 +568,7 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false,false,false)),
             coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0,false,false)),
             solid_coverage:make_solid_coverage(u,&programs.solid_coverage,false),
-            kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Blend]),
+            kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Hair,Kind::Blend]),
             custom,
             viewmodel,
         }
@@ -3002,6 +3007,7 @@ impl Renderer{
                       crate::visual::Program::Plain=>entry.forward.solid=true,
                       crate::visual::Program::Deep=>entry.forward.deep=true,
                       crate::visual::Program::Living=>entry.forward.living=true,
+                      crate::visual::Program::Hair=>entry.forward.hair=true,
                   }
               }
               if range.masked{
@@ -3109,6 +3115,7 @@ impl Renderer{
               Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
               Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
               Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
+              Program::Hair=>(active.programs.hair().or_else(||active.programs.solid()),cbind.hair.as_ref().or(cbind.solid.as_ref())),
           };
           let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);
@@ -3242,7 +3249,7 @@ impl Renderer{
                     }
                 };
                 use crate::visual::Program;
-                for kind in [Program::Plain,Program::Deep,Program::Living].into_iter().filter(|&k|v.draws(k)){
+                for kind in Program::ALL.into_iter().filter(|&k|v.draws(k)){
                     set_id(pass,0);
                     v.draw_opaque(pass,kind,Share::All);
                 }
@@ -3270,7 +3277,7 @@ impl Renderer{
         use crate::visual::Program;
         let clusters=share!=Share::Late;
         let mut solid=None;
-        for kind in [Program::Plain,Program::Deep,Program::Living]{
+        for kind in Program::ALL{
             if clusters&&v.has_cuts(kind){
                 if solid!=Some(false){
                     pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
@@ -3829,7 +3836,7 @@ impl Renderer{
     let record_depth_prepass=|pass:&mut w::RenderPass<'_>|{
         // 1. Reverse-Z depth prepass into isolated viewmodel_depth (solid & masked).
         let mut solid=None;
-        for kind in [Program::Plain,Program::Deep,Program::Living]{
+        for kind in Program::ALL{
             if models.has_viewmodel_opaque(kind,false){
                 if solid!=Some(true){
                     pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&vm_bind.solid_coverage,&[]);
@@ -3988,6 +3995,7 @@ impl Renderer{
                 Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
                 Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
                 Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
+                Program::Hair=>(active.programs.hair().or_else(||active.programs.solid()),cbind.hair.as_ref().or(cbind.solid.as_ref())),
             };
             let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
             pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);

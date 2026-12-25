@@ -1573,9 +1573,9 @@ fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
 // classes 0..63, while visual() supplies a 64-based material index.
 // Only visual instances carry coating bits. Both paths use the same light
 // field and retain the fabric response of procedural cloth.
-// `living` says whether the surface may be skin or hair. Each entry point
-// passes a constant, and a compiler drops their lighting from the program of
-// one that passes false. That program then shades every other surface as
+// `skin` and `hair` (`strands` further in) say whether the surface may be
+// one. Each entry point passes constants, and a compiler drops their lighting
+// from the program of one that passes false. That program then shades every other surface as
 // fast as it did before skin and hair grew. `deep` likewise holds relief
 // maps, anisotropy and eyes: surface_detail() and what it changes.
 struct SurfaceState{
@@ -1590,7 +1590,7 @@ struct SurfaceState{
    cavity:f32, relief:f32, skin_reach:f32,
    custom_alpha:f32, custom_coat:vec2f, custom_sheen:vec2f,
 }
-fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
+fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,ldx:vec3f,ldy:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
    // The engine's own surfaces have kinds under 64 and models have none of
@@ -1829,7 +1829,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            veil=sample.alpha;
            base*=sample.base;
            var bump=sample.detail;
-           if living&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
+           if skin&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
            rough=select(rough*sample.roughness,rough_base,rough_ov);
            metal=select(metal*sample.metal,metal_base,metal_ov);
            if detail.blend>0.{
@@ -1966,7 +1966,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // exact for material diagnostics.
    // Skin keeps the mapped normal for diffuse light. Pores bend only the
    // highlights, and widen them once they are too small to draw.
-   let flesh=living&&layer.family==3u;
+   let flesh=skin&&layer.family==3u;
    let macro_n=n;
    var cavity=1.;
    var relief=0.;
@@ -2040,7 +2040,7 @@ struct LitInput{
    body_dye:vec3f, body_data:vec2f,
    dx:vec3f, dy:vec3f, ds:vec2f, dt:vec2f, bend_x:vec3f, bend_y:vec3f,
 }
-fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
+fn shade_lit_surface(s:LitInput,model_slot:bool,strands:bool,deep:bool)->Pixel{
    let p=s.p;let V=s.V;let dist=s.dist;let kind=s.kind;
    let built=select(kind,0u,model_slot);
    let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
@@ -2108,7 +2108,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            bounce=pair.n;
            toward=pair.r;
        }
-       let hair=living&&layer.family==4u;
+       let hair=strands&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);
        let sun=scene_sun(p);
        let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
@@ -2478,7 +2478,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
    /*OE_INDIRECT_OUT*/
    return o;
 }
-fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
    let built=select(s.kind,0u,model_slot);
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
@@ -2585,7 +2585,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        v.dye.rgb, v.data.zw,
        dx, dy, ds, dt, bend_x, bend_y,
    );
-   return without_shadow(shade_lit_surface(lit,model_slot,living,deep),model_slot&&v.data.y<0.);
+   return without_shadow(shade_lit_surface(lit,model_slot,strands,deep),model_slot&&v.data.y<0.);
 }
 // The sign of the reflection's strength says that a model casts no shadow, for
 // the short sun shadow that is found in the depth of the picture.
@@ -2594,26 +2594,27 @@ fn without_shadow(shaded:Pixel,yes:bool)->Pixel{
    if yes{o.motion.w=-1.-o.motion.w;}
    return o;
 }
-fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
+fn shade_surface(v:Varying,model_slot:bool,skin:bool,hair:bool,deep:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
    let ldx=dpdx(v.local_p);let ldy=dpdy(v.local_p);
    let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
    let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
-   let state=eval_surface_material(v,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
+   let state=eval_surface_material(v,model_slot,skin,deep,dx,dy,ds,dt,bend_x,bend_y,ldx,ldy);
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   return finish_surface_lighting(v,state,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
+   return finish_surface_lighting(v,state,model_slot,hair,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
 }
 fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let zero=vec3f(0.);
    let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero,dx,dy);
    return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
 }
-@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
-@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false);}
-@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true);}
-@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false);}
+@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false,false);}
+@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false);}
+@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,true);}
+@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false,false);}
+@fragment fn hair_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true,false);}
 
 // Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
 // Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and

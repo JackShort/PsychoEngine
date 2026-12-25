@@ -93,7 +93,7 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
 /// so that a roughness map shows no edge between the two. Coats, brushed
 /// metal, fibres, skin and glass keep their rays.
 const GLOSSY_HELD: &str = "if f.occlusion_range.w>0.&&spec_rough>=f.occlusion_range.w*(1.25+.5*note_noise(floor(s.pos_xy*.5)))&&spec_rough<f.mesh_reach.z
-        &&!(has_coat||hair||flesh||canopy||(deep&&(living||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
+        &&!(has_coat||hair||flesh||canopy||(deep&&(strands||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
         &&max(split.x,max(split.y,split.z))>MESH_SHARE.x{glossy_note=note_surface(n,spec_rough);}";
 const DITHER: &str = "let u=note_noise(s.pos_xy);ambient_spec=note_light(ambient_spec,u);spec_weight=note_weight(spec_weight,-u);";
 impl Demand {
@@ -683,7 +683,7 @@ mod tests {
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
 
-                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "solid_depth", "solid_coverage", "sky"] {
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "solid_depth", "solid_coverage", "sky"] {
                     let (kills, _) = analyze(&module, entry);
                     assert!(!kills, "entry {entry} must not contain discard");
                 }
@@ -710,12 +710,12 @@ mod tests {
                 for entry in ["surface", "transparent", "transparent_held", "vis_resolve", "visual"] {
                     assert!(light.iter().all(|b| !analyze(&module, entry).1.contains(b)), "{entry}");
                 }
-                for entry in ["model_surface", "deep_surface", "living_surface"] {
+                for entry in ["model_surface", "deep_surface", "living_surface", "hair_surface"] {
                     assert_eq!(analyze(&module, entry).1.contains(&light[1]), demand.baked, "{entry}");
                 }
                 assert_eq!(analyze(&module, demand.lit_vertex()).1.contains(&light[0]), demand.baked);
                 // Whatever takes live probes reads those of the bake first.
-                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "transparent", "transparent_held", "vis_resolve", "custom_resolve"] {
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "hair_surface", "transparent", "transparent_held", "vis_resolve", "custom_resolve"] {
                     assert_eq!(analyze(&module, entry).1.contains(&(0, 63)), demand.baked, "{entry}");
                 }
             }
