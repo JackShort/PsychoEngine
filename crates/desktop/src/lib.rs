@@ -305,7 +305,7 @@ impl Host {
     fn finish(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|_| !self.closed) {
             if let Some(pads) = &mut live.pads {
-                pads.still();
+                pads.close();
             }
             live.place.keep(&live.window, &live.shell.display);
             finish_shell(&mut live.shell);
