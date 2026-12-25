@@ -47,7 +47,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe proxy --bind ADDR --coordinator  Run a Layer 2 edge replication WebSocket proxy
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe fork <init|status|build|verify|compare|pin|rollback|run> --path DIR
-  pe build --custom [project] --target <web|desktop|pe> --output DIR [--plugins IDS] [--add-plugin CRATE=PATH] [--compile] [--release]
+  pe build --custom [project] --target <web|desktop|pe> --output DIR [--plugins IDS] [--add-plugin CRATE=PATH] [--compile] [--release] [--speed]
   pe api                                Export the command schemas and script declarations
   pe doctor                             Verify the active runtime and report missing dependencies
   pe version                            Report SDK and API versions
