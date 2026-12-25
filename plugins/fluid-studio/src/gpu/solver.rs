@@ -269,11 +269,15 @@ impl<'a> Solver<'a> {
             let rows = |k: usize| (m.flow[2] as u32 >> (8 * k) & 255) as u8;
             [std::array::from_fn(|k| p[k] * EDGE + rows(k).trailing_zeros() as i32), std::array::from_fn(|k| p[k] * EDGE + 7 - rows(k).leading_zeros() as i32)]
         });
-        let visible = volume::bounds(ends).map(|(min, size)| {
+        let corners = |(min, size): ([i32; 3], [i32; 3])| {
             let at = |p: [i32; 3]| (self.origin + Vec3::from(p.map(|x| x as f32)) * self.doc.cell).to_array();
             (at(min), at(std::array::from_fn(|k| min[k] + size[k])))
-        });
-        Moment { frame: 0, bricks: self.active.len() as u32, smoke: sum(0) * f64::from(self.keep), hottest: most(1), fastest: self.speed, fuel: sum(2), visible }
+        };
+        let visible = volume::bounds(ends).map(corners);
+        let thin = shows(&self.doc) * 0.1;
+        let any = self.active.iter().zip(&self.measures).filter(|(_, m)| m.flow[2] > 0. || m.most[0] > thin);
+        let whole = volume::bounds(any.flat_map(|((p, _), _)| [p.map(|x| x * EDGE), p.map(|x| x * EDGE + 7)])).map(corners);
+        Moment { frame: 0, bricks: self.active.len() as u32, smoke: sum(0) * f64::from(self.keep), hottest: most(1), fastest: self.speed, fuel: sum(2), visible, whole }
     }
 
     /// The gas one frame later.
@@ -387,7 +391,8 @@ impl<'a> Solver<'a> {
         let sum = |f: &dyn Fn(&Measure) -> f32| self.measures.iter().map(|m| f64::from(f(m))).sum::<f64>();
         let (after, before, cells) = (sum(&|m| m.sums[0]), sum(&|m| m.sums[1]), sum(&|m| m.sums[3]).max(1.));
         self.speed = self.measures.iter().map(|m| m.flow[0]).fold(0., f32::max);
-        if !self.speed.is_finite() || !after.is_finite() {
+        // The largest of several numbers passes over one that is none.
+        if self.measures.iter().any(|m| !m.sums.iter().chain(&m.flow).all(|x| x.is_finite())) || !self.speed.is_finite() || !after.is_finite() {
             return Err(wild());
         }
         let keep = if after > 1e-6 && before > 1e-6 { (before / after) as f32 } else { 1. };
@@ -529,7 +534,7 @@ impl<'a> Solver<'a> {
             ground: d.ground.unwrap_or(-1e30),
             origin: self.origin.extend(0.).to_array(),
             wind: wind.extend(d.air).to_array(),
-            counts: [d.sources.len() as u32, d.colliders.len() as u32, self.forces().iter().filter(|f| f.more[0] > 0.).count() as u32, (0.1 / (8. * d.cell * d.look.density.max(1e-3))).to_bits()],
+            counts: [d.sources.len() as u32, d.colliders.len() as u32, self.forces().iter().filter(|f| f.more[0] > 0.).count() as u32, shows(d).to_bits()],
             gas: four(d.gas.lift, d.gas.weight, d.gas.fade, d.gas.cool),
             more: four(d.gas.swirl, d.gas.drag, self.keep, 0.),
             burn: four(d.burning.rate, d.burning.ignition, d.burning.heat, d.burning.soot),
@@ -709,6 +714,10 @@ impl<'a> Solver<'a> {
     }
 }
 
+/// Smoke of which the width of a brick hides a tenth.
+fn shows(doc: &Doc) -> f32 {
+    0.1 / (8. * doc.cell * doc.look.density.max(1e-3))
+}
 fn wild() -> Stop {
     Stop::Failed("the simulation left all bounds. Use smaller forces, speeds or pressures".into())
 }

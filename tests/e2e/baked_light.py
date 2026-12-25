@@ -131,10 +131,12 @@ def pictures(room):
     done = room.bake(samples=256)
     print("  ", json.dumps({k: v for k, v in done.items() if k != "revision"}))
     assert done["state"] == "baked" and done["parts"] > 12, done
+    # The answer shows where the light is worst, in a picture.
+    assert done["worst"]["views"] > 4 and 0 < done["worst"]["mean"] < 6 and Path(done["previews"][0]).is_file(), done["worst"]
     left = {name: row["why"] for row in done["left"] for name in row["entities"]}
     assert set(left) == {"window", "ball"}, left
-    # A probe a metre for what moves, few of them stuck in walls.
-    assert max(done["probes"]["spacing"]) <= 1 and done["probes"]["inside"] * 3 < done["probes"]["count"], done["probes"]
+    # A probe every half metre for what moves, few of them stuck in walls.
+    assert max(done["probes"]["spacing"]) <= .5 and done["probes"]["inside"] * 3 < done["probes"]["count"], done["probes"]
     baked = room.look("baked")
     for view in VIEWS:
         a, b = apart(live[view], traced[view]), apart(baked[view], traced[view])
@@ -198,15 +200,28 @@ def web(room, baked):
         assert off < 1, (view, off)
 
 
+def partly(room):
+    """A stool moves, and only parts that it gave or took light are traced."""
+    room.edit(dict(op="set", entity="stool_0", component="Transform", field="translation", value=[-.6, .1, .4]))
+    done = room.bake()
+    print("   baked again:", json.dumps({k: done.get(k) for k in ("kept", "parts", "traced", "texels", "seconds", "traceSeconds", "worst")}))
+    assert 0 < done["kept"] < done["parts"] and done["traced"] * 2 < done["texels"] and room.state()["holds"], done
+    traced, baked = room.look("traced-moved", dict(samples=512, bounces=8, denoise=True)), room.look("baked-moved")
+    for view in VIEWS:
+        off = apart(baked[view], traced[view])
+        print(f"   {view}: {off:.2f} from the traced picture")
+        assert off < 3, (view, off)
+
+
 def stopped(room):
     c = room.client
-    ask = dict(base=room.revision, samples=4096, texelsPerMeter=10, background=True)
+    ask = dict(base=room.revision, samples=2048, texelsPerMeter=10, background=True)
     job = c("scene.bake", **ask, requestKey="long")["id"]
     end = time.time() + 90
     while True:
         state = c("job.status", job=job)
         progress = state.get("progress") or {}
-        if (progress.get("completed") or 0) >= 5000 and progress.get("phase") == "bake":
+        if (progress.get("completed") or 0) >= 3000 and progress.get("phase") == "bake":
             break
         assert state["state"] in ("queued", "running") and time.time() < end, state
         time.sleep(.3)
@@ -229,7 +244,7 @@ def stopped(room):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", type=Path, default=root / "target/release/pe")
+    ap.add_argument("--engine", type=Path, default=root / "target/release/engine")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--web", action="store_true", help="draw the baked room in a browser too")
     a = ap.parse_args()
@@ -242,6 +257,8 @@ def main():
             web(room, baked)
         print("changes")
         changes(room, live, baked)
+        print("a part of it")
+        partly(room)
         print("stop and carry on")
         stopped(room)
         room.client("session.close", requestKey="close")

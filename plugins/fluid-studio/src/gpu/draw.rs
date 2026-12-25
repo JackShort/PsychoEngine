@@ -51,6 +51,8 @@ struct Lamp {
 }
 
 const SAMPLES: u32 = 8;
+/// A film plays the same grain again and again, so it has less of it.
+const FILM_SAMPLES: u32 = 32;
 /// Bounces of light between smoke and smoke. Odd, so that the last one ends
 /// in the buffer that pictures read.
 const ROUNDS: u32 = 9;
@@ -68,6 +70,17 @@ pub enum Lamps {
     /// blue sky, each of strength 1, on white smoke. So one picture tells how
     /// much of either reaches the gas.
     Left(f32),
+    /// Nothing but its own fire, on smoke of the recipe's color.
+    Fire,
+}
+impl Lamps {
+    pub fn of(channel: Channel, camera: &Camera) -> Self {
+        match channel {
+            Channel::Gas | Channel::Light => Self::Left(camera.azimuth),
+            Channel::Glow => Self::Fire,
+            _ => Self::Stage,
+        }
+    }
 }
 struct Light {
     sun: Vec3,
@@ -147,7 +160,7 @@ pub struct Scene {
     things: Buffer,
     view: View,
     /// The top of the scale for each channel.
-    tops: [f32; 8],
+    tops: [f32; 10],
     heat: f32,
 }
 
@@ -192,11 +205,14 @@ impl<'a> Painter<'a> {
             at = Light { sun: left * 0.8 + near * 0.35 + Vec3::Y * 0.5, sunlight: Vec3::X, zenith: Vec3::Z, horizon: Vec3::Z, fire: 0., back: 0. };
             color = [0.999; 3];
         }
+        if lamps == Lamps::Fire {
+            at = Light { sunlight: Vec3::ZERO, zenith: Vec3::ZERO, horizon: Vec3::ZERO, fire: 1., back: 0., ..at };
+        }
         let edge = v.cell * EDGE as f32;
         let low = Vec3::from(v.origin) + Vec3::from(min.map(|x| x as f32)) * edge;
         let (lo, hi) = (Vec3::from(range.0), Vec3::from(range.1));
         let round = ((hi - lo).length() * 0.5).max(v.cell);
-        let fires = if at.fire > 0. { self.lamps(doc, v, at.fire * doc.look.glow) } else { vec![] };
+        let fires = if at.fire > 0. && lamps == Lamps::Stage { self.lamps(doc, v, at.fire * doc.look.glow) } else { vec![] };
         // Lines at a round number of metres, about eight across the stage.
         let every = 10f32.powf((round / 2.).log10().floor());
         let every = [1., 2., 5., 10.].map(|m| m * every).into_iter().find(|m| *m >= round / 4.).unwrap_or(every);
@@ -236,7 +252,7 @@ impl<'a> Painter<'a> {
             lamps: gpu.filled("lamps", &if fires.is_empty() { vec![Lamp::default()] } else { fires }),
             things: gpu.filled("things", &things(doc, v.time)),
             view,
-            tops: [0., top(0) * round * 0.5, top(1), top(2), fast, turning, top(0), 0.].map(|t: f32| t.max(1e-6)),
+            tops: [0., top(0) * round * 0.5, top(1), top(2), fast, turning, top(0), 0., 0., 0.].map(|t: f32| t.max(1e-6)),
             heat: top(1),
         };
         if v.places.is_empty() {
@@ -310,7 +326,8 @@ impl<'a> Painter<'a> {
         }
     }
 
-    pub fn draw(&self, scene: &Scene, camera: &Camera, channel: Channel) -> Res<Picture> {
+    /// The linear numbers of a picture, before they become bytes.
+    pub fn numbers(&self, scene: &Scene, camera: &Camera, channel: Channel) -> Res<Vec<[f32; 4]>> {
         let gpu = self.gpu;
         let (width, height) = (camera.width, camera.height);
         let mut view = scene.view;
@@ -324,14 +341,15 @@ impl<'a> Painter<'a> {
         let up = right.cross(ahead);
         // A long lens, so that shapes keep their proportions. It stands where
         // every corner of the range is inside the picture.
-        let tall = (30f32.to_radians() * 0.5).tan();
-        let aspect = width as f32 / height as f32;
+        let half: f32 = if camera.span.is_some() { 0.5 } else { 15. };
+        let tall = half.to_radians().tan();
+        let aspect = camera.span.map_or(width as f32 / height as f32, |[w, h]| w / h);
         let mut back = 0f32;
         for k in 0..8 {
             let c = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z }) - middle;
             back = back.max((c.dot(up).abs() / tall).max(c.dot(right).abs() / (tall * aspect)) - c.dot(ahead));
         }
-        let back = back * 1.06 / camera.zoom;
+        let back = camera.span.map_or(back * 1.06 / camera.zoom, |[_, h]| h * 0.5 / tall);
         let mut eye = middle - ahead * back;
         if view.range_high[3] > 0. {
             eye.y = eye.y.max(view.range_low[3] + back * 0.01);
@@ -344,9 +362,10 @@ impl<'a> Painter<'a> {
         view.zenith[3] = scene.heat;
         view.lines[1] = height as f32;
         let image = gpu.buffer("image", u64::from(width) * u64::from(height) * 16);
-        for sample in 0..SAMPLES {
+        let samples = if channel.film() { FILM_SAMPLES } else { SAMPLES };
+        for sample in 0..samples {
             for row in (0..height).step_by(ROWS as usize) {
-                view.frame = [width, row, sample, SAMPLES];
+                view.frame = [width, row, sample, samples];
                 let set = gpu.uniform(&view);
                 let mut w = gpu.work();
                 w.run(
@@ -359,7 +378,12 @@ impl<'a> Painter<'a> {
             gpu.finish()?;
         }
         let raw = gpu.fetch(&[(&image, u64::from(width) * u64::from(height) * 16)])?;
-        let pixels: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&raw[0]);
+        Ok(bytemuck::pod_collect_to_vec(&raw[0]))
+    }
+
+    pub fn draw(&self, scene: &Scene, camera: &Camera, channel: Channel) -> Res<Picture> {
+        let pixels = self.numbers(scene, camera, channel)?;
+        let (width, height, most) = (camera.width, camera.height, scene.tops[channel as usize]);
         // A smooth sky in steps of a 255th would show bands without grain.
         let mut seed = 1u32;
         let mut grain = || {

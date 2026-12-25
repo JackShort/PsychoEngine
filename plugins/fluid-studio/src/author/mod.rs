@@ -3,7 +3,10 @@
 //! A recipe lives in the project's documents, so it has revisions, merges and
 //! never goes into a game. What it makes is worked out again when it is asked
 //! for, and kept in `.engine/fluid` as long as there is room.
+mod bake;
+mod film;
 mod guide;
+mod lens;
 mod sheet;
 mod tool;
 mod views;
@@ -164,15 +167,26 @@ pub fn inspect(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         request["requestKey"] = json!(format!("fluid/{id}/{now}"));
     }
     let job = jobs::submit(db, s, &request, NewJob { operation: "fluid.inspect", revision: &rev, args: json!({"request":ask}), answer: json!({}), check: &|_| Ok(()) })?;
+    wait_for(db, s, a, &job, json!({"revision":rev,"what":what}))
+}
+/// The answer of a job if it comes soon, else where to ask for it. `about`
+/// says what the job is for.
+fn wait_for(db: &Db, s: &Session, a: &Value, job: &Value, about: Value) -> Result<Value> {
     let state = jobs::wait(db, s, &json!({"job":job["id"],"timeoutMs":a.int("waitMs", WAIT)?}))?;
     match state.opt("state") {
         Some("succeeded") => Ok(state["result"].clone()),
         Some("failed") => Err(error::Fault(state["error"].clone()).into()),
         Some("cancelled") => fault("cancelled", "The simulation was stopped.", json!({})),
-        _ => Ok(json!({
-            "id": id, "revision": rev, "what": what, "job": job["id"], "state": "running", "progress": state["progress"],
-            "next": "job.wait returns the pictures when they are done. job.cancel stops the simulation.",
-        })),
+        _ => {
+            let mut out = json!({
+                "id": a["id"], "job": job["id"], "state": "running", "progress": state["progress"],
+                "next": "job.wait returns the answer when it is done. job.cancel stops the simulation.",
+            });
+            if let (Some(out), Value::Object(about)) = (out.as_object_mut(), about) {
+                out.extend(about);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -260,6 +274,14 @@ fn report(doc: &Doc, run: &Run) -> Value {
             told.push("The end of the loop differs from its beginning by more than two frames that follow each other. Use a longer blend.".into());
         }
     }
+    if let Some(r) = &doc.repeat {
+        let smoke = run.moments.iter().map(|m| m.smoke);
+        let (least, most) = (smoke.clone().fold(f64::MAX, f64::min), smoke.fold(0., f64::max));
+        let enough = (r.seconds + r.blend).max(2.);
+        if doc.warm < enough && most > 1.4 * least {
+            told.push(format!("The loop begins while the gas still grows, so it rises and starts over: {:.0} % more smoke at its height. Leave `warm` out of fluid(…), or give at least {enough:.1} s.", (most / least.max(1e-9) - 1.) * 100.));
+        }
+    }
     if run.range.is_none() {
         told.push("Nothing is thick enough to be seen. Give the source more smoke, or look({ density: … }) a higher value.".into());
     }
@@ -301,10 +323,12 @@ fn keep_picture(db: &Db, s: &Session, image: image::RgbaImage, about: Value, out
     Ok(())
 }
 
+type Work = fn(&Db, &Session, &Value, tool::Watch) -> Result<Value>;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FluidStudioPlugin;
 
-fn commands() -> [CommandDef; 2] {
+fn commands() -> [CommandDef; 4] {
     [
         CommandDef {
             name: "fluid.build",
@@ -332,6 +356,32 @@ fn commands() -> [CommandDef; 2] {
                 inspect(db, s, args)
             }),
         },
+        CommandDef {
+            name: bake::OP,
+            domain: "fluid",
+            grant: "stage",
+            effect: "edit",
+            signature: "base id as? entity? position?:array view? frames?:integer size?:integer maxBytes?:integer waitMs?:integer requestKey",
+            result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?",
+            summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games.",
+            handler: Arc::new(|ctx, args| {
+                let (db, s) = ctx.active_session()?;
+                bake::bake(db, s, args)
+            }),
+        },
+        CommandDef {
+            name: "fluid.export",
+            domain: "fluid",
+            grant: "execute",
+            effect: "export",
+            signature: "asset path revision? replace?:boolean requestKey",
+            result: "asset revision files:array",
+            summary: "Write a film that fluid.bake made beneath dist, for other programs: one PNG with a JSON description beside it.",
+            handler: Arc::new(|ctx, args| {
+                let (db, s) = ctx.active_session()?;
+                bake::export(db, s, args)
+            }),
+        },
     ]
 }
 impl AuthorPlugin for FluidStudioPlugin {
@@ -340,15 +390,15 @@ impl AuthorPlugin for FluidStudioPlugin {
     }
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         commands().into_iter().try_for_each(|c| reg.register(c))?;
-        reg.with_pictures(&["fluid.build", "fluid.inspect"])
+        reg.with_pictures(&["fluid.build", "fluid.inspect", bake::OP])
     }
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
-        if name == "fluid.build" || name == "fluid.inspect" {
+        if name.starts_with("fluid.") {
             guide::schema(name, schema);
         }
     }
     fn enrich_example(&self, name: &str, example: &mut Value) {
-        if name == "fluid.build" || name == "fluid.inspect" {
+        if name.starts_with("fluid.") {
             guide::example(name, example);
         }
     }
@@ -362,11 +412,12 @@ impl AuthorPlugin for FluidStudioPlugin {
         guide::search_words(phrase, words)
     }
     fn job(&self, operation: &str) -> Option<JobKind> {
-        (operation == "fluid.inspect").then_some(JobKind {
-            run: |db, s, args, watch| look(db, s, &args["request"], watch),
-            module: "fluid-studio",
-            recovery: "Follow the fix if there is one, then ask again with fluid.build or fluid.inspect",
-        })
+        let (run, recovery): (Work, _) = match operation {
+            "fluid.inspect" => (|db, s, args, watch| look(db, s, &args["request"], watch), "Follow the fix if there is one, then ask again with fluid.build or fluid.inspect"),
+            bake::OP => (|db, s, args, watch| bake::job(db, s, &args["request"], watch), "Follow the fix if there is one, then send the request again with a new requestKey"),
+            _ => return None,
+        };
+        Some(JobKind { run, module: "fluid-studio", recovery })
     }
 }
 /// Idempotent.

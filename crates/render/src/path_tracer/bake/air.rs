@@ -19,8 +19,10 @@ const MOST: usize = 1 << 15;
 const HEAD: f32 = 2.2;
 /// How far a probe can step aside, in cells.
 const ASIDE: f32 = 0.45;
-/// The factor of the first harmonics, as `update_probes` has it.
-const LEAN: f32 = 1.83;
+/// The distances of a probe stop at so many cells, as in `update_probes`.
+pub(super) const REACH: f32 = 1.5;
+/// The factors of the first harmonics: match PROBE_SLOPE in light.wgsl.
+const LEAN: Vec3 = vec3(1.83, 2., 1.83);
 
 /// The box of all lit parts, filled with probes about `spacing` metres apart.
 pub(super) fn plan(scene: &Scene, gathered: &[crate::visual::Gathered], spacing: f32) -> Option<Air> {
@@ -130,13 +132,16 @@ fn pack(r: &[f32], at: Vec3, valid: bool) -> [u32; PROBE] {
     let n = r[7].max(1.);
     let light = Vec3::from_slice(&r[4..]) / n;
     // For each colour how far it leans along x, y and z.
-    let lean = [8, 12, 16].map(|k| Vec3::from_slice(&r[k..]) * (LEAN / n));
+    let lean = [8, 12, 16].map(|k| Vec3::from_slice(&r[k..]) * LEAN / n);
+    // Match probe_balance.
+    let high = r[35] / n / again::brightness(light.to_array()).max(1e-6);
+    let balance = (high.clamp(-0.5, 1.) * 2047.).round() as i32 as u32;
     let along = |axis: usize| lean.map(|l| l[axis]);
     let (x, y, z) = (along(0), along(1), along(2));
     let ((p, m), (p2, m2)) = (distances(r, 20), distances(r, 28));
     let two = |a: f32, b: f32| [a, b].map(|v| u32::from(half::f16::from_f32(v.clamp(-65000., 65000.)).to_bits())).into_iter().rev().fold(0, |w, v| w << 16 | v);
     [
-        at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), u32::from(valid) | (n as u32).min(0x7fff) << 1,
+        at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), u32::from(valid) | (n as u32).min(1023) << 1 | balance << 20,
         two(light.x, light.y), two(light.z, z[0]), two(x[0], x[1]), two(x[2], z[1]),
         two(y[0], y[1]), two(y[2], z[2]), two(p.x, p.y), two(p.z, m.x),
         two(m.y, m.z), two(p2.x, p2.y), two(p2.z, m2.x), two(m2.y, m2.z),

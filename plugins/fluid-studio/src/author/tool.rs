@@ -69,20 +69,57 @@ impl Drop for Folder {
     }
 }
 
+/// The run of a recipe, simulated if it is not kept.
+pub fn run(db: &Db, place: &Place, doc: &Doc, watch: Watch) -> Result<Run> {
+    if let Some(run) = place.known() {
+        return Ok(run);
+    }
+    Ok(ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots: vec![], passing: false }, watch)?.1)
+}
+/// The numbers of a film's shots, four `f16` a pixel, drawn while a second
+/// simulation passes them.
+pub fn film(db: &Db, place: &Place, doc: &Doc, shots: Vec<Shot>, watch: Watch) -> Result<Vec<Vec<u8>>> {
+    let sizes: Vec<usize> = shots.iter().map(|s| (s.camera.width * s.camera.height * 8) as usize).collect();
+    let (folder, _, _) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep: vec![], shots, passing: true }, watch)?;
+    let mut out = vec![];
+    for (i, size) in sizes.iter().enumerate() {
+        let pixels = fs::read(folder.0.join(Order::picture(i))).context("the tool left out a picture")?;
+        ensure!(pixels.len() == *size, "a picture has the wrong size");
+        out.push(pixels);
+    }
+    Ok(out)
+}
+impl Place {
+    /// Something that was made from the run, and is kept as long as it.
+    pub fn beside(&self, key: &str, make: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+        let file = self.run.join(key);
+        if let Ok(old) = fs::read(&file) {
+            return Ok(old);
+        }
+        let new = make()?;
+        project::atomic(&file, &new)?;
+        let _ = tidy(&self.run);
+        Ok(new)
+    }
+}
+
 pub struct Drawn {
     pub run: Run,
     /// None for a frame that the simulation did not reach.
     pub pictures: Vec<Option<(RgbaImage, f32)>>,
 }
-pub fn work(db: &Db, place: &Place, doc: &Doc, keep: Vec<u32>, shots: Vec<Shot>, watch: Watch) -> Result<Drawn> {
+fn ask(db: &Db, place: &Place, order: Order, watch: Watch) -> Result<(Folder, Run, Vec<f32>)> {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
     let folder = Folder(project::local(&db.root, &format!("{KEPT}/order-{}-{stamp}", std::process::id()))?);
     fs::create_dir_all(&folder.0)?;
-    let order = Order { doc: doc.clone(), run: place.run.clone(), keep, shots };
     fs::write(folder.0.join(ORDER), serde_json::to_vec(&order)?)?;
     let (run, tops) = hear(&place.player, &folder.0, watch)?;
+    Ok((folder, run, tops))
+}
+pub fn work(db: &Db, place: &Place, doc: &Doc, keep: Vec<u32>, shots: Vec<Shot>, watch: Watch) -> Result<Drawn> {
+    let (folder, run, tops) = ask(db, place, Order { doc: doc.clone(), run: place.run.clone(), keep, shots: shots.clone(), passing: false }, watch)?;
     let mut pictures = vec![];
-    for (i, shot) in order.shots.iter().enumerate() {
+    for (i, shot) in shots.iter().enumerate() {
         if !run.kept.contains(&shot.frame) {
             pictures.push(None);
             continue;

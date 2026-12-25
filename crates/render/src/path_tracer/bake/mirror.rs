@@ -13,6 +13,9 @@ const WIDTH: usize = WORDS * 4;
 const ROUGHEST: f32 = 0.7;
 /// Directions that a texel of a rough level takes its light from.
 const TAPS: u32 = 128;
+/// One texel in this many is compared with the picture of the last bake. No
+/// divisor of a side, so that they lie across the faces.
+const LOOK: u32 = 13;
 /// As many as the layers of an array hold on every device.
 const MOST: usize = 256 / 6;
 /// All volumes together stay below this, with smaller faces if need be.
@@ -42,21 +45,46 @@ pub(super) struct Run {
     walk: Walk,
     /// The volumes still to trace, first the one under way.
     left: Vec<usize>,
+    /// Pictures of the last bake that may still be right, by their volume.
+    known: BTreeMap<usize, Vec<u32>>,
+    looking: bool,
+    kept: usize,
     count: usize,
     samples: u32,
     /// Volumes that look out from inside of something.
     inside: Vec<usize>,
 }
 impl Run {
-    pub fn new(mirror: Mirror, left: Vec<usize>, samples: u32, desk: Desk) -> Self {
-        let walk = Walk::new(rows(&mirror, left[0]), samples, u32::MAX);
-        Self { count: left.len(), mirror, desk, walk, left, samples, inside: vec![] }
+    pub fn new(mirror: Mirror, left: Vec<usize>, samples: u32, desk: Desk, known: &mut BTreeMap<u32, Finished>) -> Self {
+        let known = left.iter().filter_map(|&v| Some((v, known.remove(&(1 + v as u32)).filter(|f| f.texels.len() == mirror.each())?.texels))).collect();
+        let mut out = Self { count: left.len(), walk: Walk::new(vec![], samples, 0), mirror, desk, left, known, looking: false, kept: 0, samples, inside: vec![] };
+        out.next();
+        out
+    }
+    /// Begin with the first volume that is left. Returns whether there is one.
+    fn next(&mut self) -> bool {
+        let Some(volume) = self.left.first() else { return false };
+        self.looking = self.known.contains_key(volume);
+        self.walk = Walk::new(rows(&self.mirror, *volume, if self.looking { LOOK } else { 1 }), self.samples, u32::MAX);
+        true
+    }
+    /// Whether the picture of the last bake shows what rays find now.
+    fn holds(&self, picture: &[u32]) -> bool {
+        let side = self.mirror.side;
+        let found: Vec<again::Found> = self.walk.done.chunks_exact(WIDTH).enumerate().map(|(i, r)| {
+            let texel = i as u32 * LOOK + LOOK / 2;
+            let was = light::unpack(picture[texel as usize]);
+            // Faces one below the other.
+            again::Found { at: [texel % side, texel / side], more: [0, 1, 2].map(|k| r[4 + k] / r[7].max(1.) - was[k]), was: again::brightness(was), error: again::brightness(was) * 0.3 }
+        }).collect();
+        !again::changed(&found, [side, side * 6]).contains(&true)
     }
 }
-fn rows(mirror: &Mirror, volume: usize) -> Vec<f32> {
+/// One direction in `every` of a picture.
+fn rows(mirror: &Mirror, volume: usize, every: u32) -> Vec<f32> {
     let [x, y, z] = mirror.captures[volume];
     let side = mirror.side;
-    (0..6 * side * side).flat_map(|i| [x, y, z, f32::from_bits(i / (side * side) | (i % side) << 3 | (i / side % side) << 13 | side.ilog2() << 23), 0., 0., 0., 0.]).collect()
+    (0..6 * side * side / every).map(|i| i * every + every / 2).flat_map(|i| [x, y, z, f32::from_bits(i / (side * side) | (i % side) << 3 | (i / side % side) << 13 | side.ilog2() << 23), 0., 0., 0., 0.]).collect()
 }
 impl Extra for Run {
     fn work(&mut self) -> (&Desk, &mut Walk) {
@@ -69,6 +97,14 @@ impl Extra for Run {
         (self.count as f64 - self.left.len() as f64 + self.walk.share()) / self.count as f64
     }
     fn turn(&mut self, report: &mut Value, ready: &mut Vec<Finished>) -> bool {
+        if self.looking {
+            let picture = self.known.remove(&self.left[0]).unwrap();
+            if self.holds(&picture) {
+                ready.push(Finished { place: 1 + self.left.remove(0) as u32, size: [6, picture.len() as u32 / 6], texels: picture });
+                self.kept += 1;
+            }
+            return self.next() || self.over(report);
+        }
         let volume = self.left.remove(0);
         let mut seen = 0.;
         let cube: Vec<Vec3> = self
@@ -85,11 +121,12 @@ impl Extra for Run {
         }
         let texels: Vec<u32> = levels(cube, self.mirror.side, self.mirror.levels).into_iter().map(|c| light::pack(c.to_array())).collect();
         ready.push(Finished { place: 1 + volume as u32, size: [6, texels.len() as u32 / 6], texels });
-        if let Some(next) = self.left.first() {
-            self.walk = Walk::new(rows(&self.mirror, *next), self.samples, u32::MAX);
-            return true;
-        }
-        report["reflections"] = json!({"volumes": self.mirror.captures.len(), "side": self.mirror.side, "levels": self.mirror.levels, "traced": self.count, "inside": self.inside});
+        self.next() || self.over(report)
+    }
+}
+impl Run {
+    fn over(&self, report: &mut Value) -> bool {
+        report["reflections"] = json!({"volumes": self.mirror.captures.len(), "side": self.mirror.side, "levels": self.mirror.levels, "traced": self.count - self.kept, "inside": self.inside});
         false
     }
 }

@@ -6,9 +6,10 @@ use crate::{
         draw::{Lamps, Painter, Scene},
         solver::{Solver, Stop, Take},
     },
-    order::{self, Channel, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
+    order::{self, Limited, Moment, ORDER, Order, RUN, Range, Run, Seam, Shot, Word},
     volume::Volume,
 };
+use half::f16;
 use std::{
     fs,
     io::Write,
@@ -43,38 +44,89 @@ pub fn work(gpu: &Gpu, folder: &Path, say: &mut dyn FnMut(&Word) -> Res<()>) -> 
         Some(run) => run,
         None => simulate(gpu, &order, &frames, say)?,
     };
-    let painter = Painter::new(gpu)?;
-    let mut tops = vec![0.; order.shots.len()];
-    let mut done = 0;
     let range = run.range.unwrap_or(([-0.5, 0., -0.5], [0.5, 1., 0.5]));
-    for frame in &frames {
-        let shots: Vec<usize> = (0..order.shots.len()).filter(|i| order.shots[*i].frame == *frame).collect();
-        if shots.is_empty() || !run.kept.contains(frame) {
-            continue;
-        }
-        let data = fs::read(order.run.join(order::volume(*frame))).map_err(text)?;
-        let volume = Volume::read(&data).ok_or("a kept volume cannot be read")?;
-        let mut lit: Vec<(Lamps, Scene)> = vec![];
-        for i in shots {
-            say(&Word::Drawing { done, of: order.shots.len() })?;
-            let Shot { camera, channel, .. } = &order.shots[i];
-            let lamps = if *channel == Channel::Gas { Lamps::Left(camera.azimuth) } else { Lamps::Stage };
-            if !lit.iter().any(|l| l.0 == lamps) {
-                lit.push((lamps, painter.scene(&order.doc, &volume, range, lamps)?));
-            }
-            let Some((_, scene)) = lit.iter().find(|l| l.0 == lamps) else { continue };
-            let picture = painter.draw(scene, camera, *channel)?;
-            tops[i] = picture.most;
-            fs::write(folder.join(Order::picture(i)), &picture.rgba).map_err(text)?;
-            done += 1;
+    let mut easel = Easel { painter: Painter::new(gpu)?, order: &order, folder, range, tops: vec![0.; order.shots.len()], done: 0 };
+    let mut shown: Vec<u32> = order.shots.iter().map(|s| s.frame).filter(|f| *f < end(&run)).collect();
+    shown.sort_unstable();
+    shown.dedup();
+    if order.passing && shown.iter().any(|f| !run.kept.contains(f)) {
+        replay(gpu, &mut easel, &shown, &run, say)?;
+    } else {
+        for frame in shown.iter().filter(|f| run.kept.contains(f)) {
+            let data = fs::read(order.run.join(order::volume(*frame))).map_err(text)?;
+            easel.paint(*frame, &Volume::read(&data).ok_or("a kept volume cannot be read")?, say)?;
         }
     }
+    let tops = easel.tops;
     say(&Word::Done { run: Box::new(run), tops })
+}
+/// The first frame that a run does not have.
+fn end(run: &Run) -> u32 {
+    run.limited.as_ref().map_or(u32::MAX, |l| l.frame)
 }
 /// Whether a run from before has all frames that it can have.
 fn ready(run: &Run, order: &Order, frames: &[u32]) -> bool {
-    let end = run.limited.as_ref().map_or(u32::MAX, |l| l.frame);
-    frames.iter().filter(|f| **f < end).all(|f| run.kept.contains(f) && order.run.join(order::volume(*f)).is_file())
+    frames.iter().filter(|f| **f < end(run)).all(|f| run.kept.contains(f) && order.run.join(order::volume(*f)).is_file())
+}
+
+struct Easel<'a> {
+    painter: Painter<'a>,
+    order: &'a Order,
+    folder: &'a Path,
+    range: Range,
+    tops: Vec<f32>,
+    done: usize,
+}
+impl Easel<'_> {
+    /// Every shot of one frame.
+    fn paint(&mut self, frame: u32, volume: &Volume, say: &mut dyn FnMut(&Word) -> Res<()>) -> Res<()> {
+        let mut lit: Vec<(Lamps, Scene)> = vec![];
+        for (i, Shot { camera, channel, .. }) in self.order.shots.iter().enumerate().filter(|(_, s)| s.frame == frame) {
+            say(&Word::Drawing { done: self.done, of: self.order.shots.len() })?;
+            let lamps = Lamps::of(*channel, camera);
+            if !lit.iter().any(|l| l.0 == lamps) {
+                lit.push((lamps, self.painter.scene(&self.order.doc, volume, self.range, lamps)?));
+            }
+            let Some((_, scene)) = lit.iter().find(|l| l.0 == lamps) else { continue };
+            let pixels = if channel.film() {
+                let numbers = self.painter.numbers(scene, camera, *channel)?;
+                bytemuck::pod_collect_to_vec(&numbers.iter().map(|p| p.map(f16::from_f32)).collect::<Vec<_>>())
+            } else {
+                let picture = self.painter.draw(scene, camera, *channel)?;
+                self.tops[i] = picture.most;
+                picture.rgba
+            };
+            fs::write(self.folder.join(Order::picture(i)), &pixels).map_err(text)?;
+            self.done += 1;
+        }
+        Ok(())
+    }
+}
+/// Simulate once more and draw the frames as they pass.
+fn replay(gpu: &Gpu, easel: &mut Easel, shown: &[u32], run: &Run, say: &mut dyn FnMut(&Word) -> Res<()>) -> Res<()> {
+    let doc = &easel.order.doc;
+    let clock = Instant::now();
+    let mut take = Take::new(gpu, doc)?;
+    let last = (end(run) - 1).min(doc.frames());
+    let first = -i64::from(doc.warm_frames());
+    for frame in first..=i64::from(last) {
+        if frame > first {
+            take.advance().map_err(|e| match e {
+                Stop::Full { .. } => "the memory was full earlier than the first time".to_owned(),
+                Stop::Failed(reason) => reason,
+            })?;
+        }
+        say(&Word::Simulating { frame, frames: doc.frames(), bricks: take.solver.bricks() as u32, seconds: clock.elapsed().as_secs_f64() })?;
+        let Ok(n) = u32::try_from(frame) else { continue };
+        if shown.contains(&n) || n == last {
+            let volume = take.solver.volume()?;
+            easel.paint(n, &volume, say)?;
+            if n == last && run.limited.is_none() && volume.digest() != run.digest {
+                return Err("the second simulation came out different from the first, so a film of it would not fit".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn wider(range: &mut Option<Range>, more: Option<Range>) {

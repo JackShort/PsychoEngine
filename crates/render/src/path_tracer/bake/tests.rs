@@ -75,6 +75,8 @@ impl Stage {
         let manifest = serde_json::to_string(&made.index).unwrap();
         let level = Level { base: made.pages[0].clone(), coarse: None };
         let mut r = Renderer::open_headless(&game, &manifest, false, size[0], size[1], 1., false, None, None, None, level).expect("open_headless");
+        // Pages of clustered models have tests of their own.
+        assert!(made.index.pages.iter().skip(1).all(|p| p.name == "baked-light"));
         for (page, bytes) in made.index.pages.iter().zip(&made.pages).skip(1) {
             r.page(page.id, bytes).unwrap();
         }
@@ -88,18 +90,29 @@ impl Stage {
     }
     /// The same with the probes of the air.
     pub fn bake_all(&self, ask: &Ask, options: Value) -> (Package, Lit, Value) {
+        let (made, lit, report, _) = self.bake_after(ask, options, &BTreeMap::new());
+        (made, lit, report)
+    }
+    /// The same after an earlier bake, given as this returns it at the end:
+    /// by the digest of a part, or the number of what is no part.
+    pub fn bake_after(&self, ask: &Ask, options: Value, known: &BTreeMap<String, Finished>) -> (Package, Lit, Value, BTreeMap<String, Finished>) {
         let made = self.cook(ask, None);
+        let names: BTreeMap<u32, String> = made.room.blocks.iter().map(|b| (b.place, b.digest.clone())).collect();
+        let numbered = known.iter().filter_map(|(k, f)| Some((k.parse().ok()?, f.size, f.texels.clone())));
+        let known = names.iter().filter_map(|(place, name)| known.get(name).map(|f| (*place, f.size, f.texels.clone()))).chain(numbered).collect();
+        let mut parts = BTreeMap::new();
         let (game, mut r) = self.open(&made, [64, 48]);
         r.path_arm();
         assert!(r.draw(&game, "{}").unwrap());
         let device = r.device.clone();
-        let mut report: Value = serde_json::from_str(&wait(Some(&device), r.bake_start(&game, &options.to_string())).unwrap()).unwrap();
+        let mut report: Value = serde_json::from_str(&wait(Some(&device), r.bake_start(&game, &options.to_string(), known)).unwrap()).unwrap();
         while report["done"] != true {
             report = serde_json::from_str(&wait(Some(&device), r.bake_step(400.)).unwrap()).unwrap();
         }
         let light = Light { layers: report["layers"].as_u64().unwrap() as u32, ..made.index.visuals.light.clone().unwrap() };
         let mut lit = Lit { texels: vec![0; light.texels()], layers: light.layers, sun: serde_json::from_value(report["sun"].clone()).unwrap(), more: More::default() };
         for f in r.bake_take().unwrap() {
+            parts.insert(names.get(&f.place).cloned().unwrap_or(f.place.to_string()), f.clone());
             if f.place == 0 {
                 let air: Air = serde_json::from_value(report["air"].clone()).unwrap();
                 assert_eq!((f.size, f.texels.len()), ([PROBE as u32, air.count() as u32], air.count() * PROBE));
@@ -112,7 +125,7 @@ impl Stage {
             }
         }
         r.bake_stop();
-        (made, lit, report)
+        (made, lit, report, parts)
     }
 }
 fn again(m: &art::visual::Imported) -> art::visual::Imported {
@@ -228,18 +241,20 @@ fn a_closed_room_in_the_sun_stays_dark_along_its_walls() {
     stage.add("room", room).add("floor", floor);
     let (made, atlas, report) = stage.bake(&Ask { texels_per_meter: 12., ..Default::default() }, json!({"samples": 128, "bounces": 6}));
     let at = |p: Vec3, n: Vec3| light_at(&made, &atlas, 4, p, n).expect("a lit place")[1];
-    let out = at(vec3(1.9, UP, 0.), Vec3::Y).min(at(vec3(0., UP, 2.5), Vec3::Y));
+    let (east, south) = (at(vec3(1.9, UP, 0.), Vec3::Y), at(vec3(0., UP, 2.5), Vec3::Y));
+    assert!(east.is_finite() && south.is_finite());
+    let out = east.min(south);
     let mut worst = (0f32, Vec3::ZERO);
     for i in 0..=40 {
         let t = i as f32 / 20. - 1.;
         let edge = 0.9999;
         for p in [vec3(half.x * edge, UP, half.z * t * edge), vec3(-half.x * edge, UP, half.z * t * edge), vec3(half.x * t * edge, UP, half.z * edge), vec3(half.x * t * edge, UP, -half.z * edge), vec3(half.x * t * 0.5, UP, 0.)] {
             let v = at(p, Vec3::Y);
-            worst = if v > worst.0 { (v, p) } else { worst };
+            worst = if v > worst.0 || v.is_nan() { (v, p) } else { worst };
         }
         for up in [0.0002, 0.05, 1.] {
             let v = at(vec3(-half.x, UP + up, half.z * t * edge), Vec3::X);
-            worst = if v > worst.0 { (v, vec3(-half.x, UP + up, half.z * t)) } else { worst };
+            worst = if v > worst.0 || v.is_nan() { (v, vec3(-half.x, UP + up, half.z * t)) } else { worst };
         }
     }
     println!("outside {out}, inside at most {worst:?}, {} of {} texels inside of walls", report["filled"], report["texels"]);
