@@ -3643,6 +3643,39 @@ fn gpu_material_programs_shade_clustered_models() {
     }
 }
 
+/// Skin and hair ask for the sun in a program of their own. What stands in the
+/// sun must darken them as it darkens a plain wall, on every backend.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_the_sun_casts_shadows_on_skin_and_hair() {
+    for family in ["standard", "skin", "hair"] {
+        let asset = |family: &str| MaterialAsset {
+            shading: Some(serde_json::from_value(json!({"family": family, "weight": 0.8, "roughness": 0.5})).unwrap()),
+            ..Default::default()
+        };
+        let (mut project, manifest_text, base, code) = headless_quad_fixture(
+            BTreeMap::from([("wall".to_string(), asset(family)), ("plain".to_string(), asset("standard"))]),
+            BTreeMap::new(),
+            &[("blocker", [-0.4, -0.4, 0.4, 0.4], 1.0, "plain"), ("wall", [-3., -3., 3., 3.], 0.0, "wall")],
+        );
+        project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut renderer =
+            crate::Renderer::open_headless(&game, &manifest_text, false, 64, 64, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+                .expect("open_headless skin and hair");
+        for _ in 0..12 {
+            let view = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0,0.6,0.8],"strength":3,"jitter":false});
+            assert!(renderer.draw(&game, &view.to_string()).expect("draw"));
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        // Beside the shadow of the blocker, then in its middle.
+        let [open, shaded] = [(12, 45), (32, 45)]
+            .map(|(x, y)| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, y, 1, 1)).unwrap()[1]);
+        println!("{family}: {open} in the sun, {shaded} in the shadow");
+        assert!(open > 2. * shaded, "{family}: {open} in the sun, {shaded} in the shadow");
+    }
+}
+
 /// A clustered model whose coarse root is a closed square and whose detail is
 /// two bars with a gap between them. Once the detail is on the card, light
 /// falls through the gap that the camera sees, also with the camera and the
