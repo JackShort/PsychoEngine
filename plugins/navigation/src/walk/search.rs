@@ -24,6 +24,7 @@ impl RequestExt for Request {
 pub(super) trait TicketExt {
     fn path(&self, v: &View<'_>) -> Vec<Point>;
     fn inspect(&self, v: &View<'_>, cost: u32) -> Value;
+    fn polygons(&self, v: &View<'_>) -> Vec<u32>;
     fn verify(&self, v: &View<'_>, start: usize) -> Result<Option<(usize, Block)>>;
 }
 impl TicketExt for Ticket {
@@ -51,19 +52,19 @@ impl TicketExt for Ticket {
         path
     }
     fn inspect(&self, v: &View<'_>, cost: u32) -> Value {
-        let mut polygons = self
-            .cells
-            .iter()
-            .map(|&c| v.layer.poly_of(c))
-            .collect::<Vec<_>>();
-        polygons.dedup();
         let via=self.links.iter().map(|(&i,&n)|{
             let l=v.link_at(n);
             let reverse=v.layer.links[n as usize].as_ref().is_ok_and(|p|p[0]!=self.cells[i]);
             json!({"index":i,"id":l.id,"kind":l.kind,"body":l.body,"reverse":reverse,"ride":l.ride})
         }).collect::<Vec<_>>();
         json!({"status":"ready","reachable":true,"path":self.path(v),
-            "polygons":polygons,"via":via,"ticket":self,"cost":cost as f32/1000.})
+            "via":via,"ticket":self,"cost":cost as f32/1000.})
+    }
+    /// The polygons that it crosses, as `navigation.inspect` numbers them.
+    fn polygons(&self, v: &View<'_>) -> Vec<u32> {
+        let mut polygons: Vec<_> = self.cells.iter().map(|&c| v.layer.poly_of(c)).collect();
+        polygons.dedup();
+        polygons
     }
     /// Validate all supplied IDs and edges before using a public ticket.
     fn verify(&self, v: &View<'_>, start: usize) -> Result<Option<(usize, Block)>> {
@@ -621,6 +622,9 @@ impl Mesh {
             }
             Outcome::Ready(ticket, cost) => {
                 let mut out = ticket.inspect(&v, cost);
+                if r.polygons {
+                    out["polygons"] = json!(ticket.polygons(&v));
+                }
                 if let Some(leave) = &leave {
                     // The rest of the way is in a level that is not loaded.
                     out["partial"] = json!(true);

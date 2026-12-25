@@ -321,6 +321,7 @@ fn breaking_and_restoring_a_static_wall_in_place_rebakes_navigation_automaticall
         exit: None,
         to_level: None,
         budget: Some(2000),
+        polygons: false,
     };
     let blocked = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
     assert_eq!(blocked["reachable"], json!(false), "intact wall must block route: {blocked}");

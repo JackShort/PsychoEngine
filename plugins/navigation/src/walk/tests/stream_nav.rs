@@ -542,6 +542,7 @@ fn incremental_region_update_matches_fresh_rebuild_and_works_only_around_new_cel
     let mut cold = run(&p);
     let mut incremental_builds = 0usize;
     let mut compared_meshes = 0usize;
+    let mut routes = 0usize;
     let mut prev_region = warm.stream_region().unwrap();
 
     for tick in 1u32..=650 {
@@ -609,9 +610,16 @@ fn incremental_region_update_matches_fresh_rebuild_and_works_only_around_new_cel
                     inc_mesh.tiled.as_ref().unwrap().joined,
                     fresh_mesh.tiled.as_ref().unwrap().joined
                 );
-                // Inspect JSON checks lazy polygons, portals, stats, and span counts.
                 let play = warm.state.play.as_ref().unwrap();
                 let terrain = &warm.nav.stage.as_ref().unwrap().terrain;
+                // A plain route doesn't merge the polygons of the whole region.
+                let [x, _, z] = play.physics.pose("hero").unwrap().translation;
+                let to = [x, terrain.height(x, z - 3.), z - 3.];
+                let ask = serde_json::from_value(json!({"actor":"hero","to":to})).unwrap();
+                let route = inc_mesh.route(terrain, &play.physics, &ask, usize::MAX).unwrap();
+                routes += (route["reachable"] == true) as usize;
+                assert!(inc_mesh.layers.values().all(|l| l.lazy.0.get().is_none()));
+                // Inspect JSON checks lazy polygons, portals, stats, and span counts.
                 for p_name in inc_mesh.config.profiles.keys() {
                     let inc_info = inc_mesh
                         .inspect(terrain, &play.physics, p_name, None, true)
@@ -655,6 +663,7 @@ fn incremental_region_update_matches_fresh_rebuild_and_works_only_around_new_cel
         incremental_builds >= 8,
         "expected >=8 incremental updates, got {incremental_builds}"
     );
+    assert!(routes > 0, "no route was found");
     assert!(
         live(&warm).rebases >= 1,
         "expected at least one rebase during parity walk"

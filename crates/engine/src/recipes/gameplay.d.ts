@@ -47,7 +47,7 @@ interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, cen
 interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
 interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }
 interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visited:number, blockers:Obstruction[], meshRevision:string, navigationRevision:string, profile:string, actor:string|null, units:"m", controllerVerified:false }
-type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
+type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons?:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
 interface RouteCheck { valid:boolean, changed:boolean, meshRevision:string, navigationRevision?:string, fromIndex?:number, invalidatedAt?:number|null, reason:string|null, blocked?:Obstruction|null }
 interface AtmosphereSample { from:Vec3, to:Vec3, tick:number, sample:{wind:number,clouds:number,rain:number,snow:number}, altitudeM:number, solar:Vec3, lunar:Vec3, primary:"sun"|"moon",shadowDirection:Vec3,direct:Vec3,ambientGain:number,solarVisibility:number,phase:number,moonVisibility:number,solarDepth:Vec3,solarTransmission:Vec3,aerial:[number,number,number,number],clearDepth:number,clearTransmittance:number,transmittance:number }
 type SpotsTargetRef = Vec3 | Target
@@ -87,7 +87,7 @@ type SceneQuery =
   | {type:"terrain", point:[number,number]}
   | {type:"water", point:Vec3}
   | {type:"previewMove", actor:Target, value:CharacterMove}
-  | ({type:"route", to:Vec3, profile?:string, budget?:number} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
+  | ({type:"route", to:Vec3, profile?:string, budget?:number, polygons?:boolean} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
   | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
   | {type:"bone", actor:Target, bone:string}
   | {type:"hitRegions", actor:Target}

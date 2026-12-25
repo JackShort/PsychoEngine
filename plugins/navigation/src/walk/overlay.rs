@@ -36,6 +36,7 @@ impl Mesh {
                 budget: q.budget,
                 to_level: None,
                 exit: None,
+                polygons: false,
             };
             let route = self.route(terrain, physics, &request, MAX_EXPANSIONS)?;
             let mut points = vec![];
