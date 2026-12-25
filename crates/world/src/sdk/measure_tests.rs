@@ -1,5 +1,6 @@
 //! What a tick spends on calling scripts, split by step. Run in release:
 //! `cargo test --release -p world --lib measure_script_calls -- --ignored --nocapture`.
+//! `CALL_WORLD` is a world script to call beside the behaviors, for `CALL_KINDS=idle` on its own.
 use super::*;
 use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock, time::Instant};
 
@@ -110,7 +111,7 @@ fn scene(count: usize, kind: &str, batch: bool) -> Project {
     p.scene = serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities}))
         .unwrap();
     p.scripts
-        .insert(p.game.rules.clone(), "return {step(f){return {}}}".into());
+        .insert(p.game.rules.clone(), std::env::var("CALL_WORLD").unwrap_or("return {step(f){return {}}}".into()));
     p.scripts.insert("unit".into(), script.into());
     p
 }
