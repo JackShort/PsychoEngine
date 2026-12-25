@@ -114,9 +114,9 @@ impl<R> Run<R> {
     #[rustfmt::skip]
     fn change<S, E>(self, f: impl FnOnce(R) -> std::result::Result<S, E>) -> std::result::Result<Run<S>, E> {
         let Run { loading, edits, transitions, applied, parted, native_plugins, state, nav, simulation, opening, template, initial, inputs,
-            events, receipts, rules, code, keys, cache, temp, horizon, paused_error, exchange } = self;
+            events, receipts, rules, code, keys, cache, temp, horizon, paused_error, exchange, taken } = self;
         Ok(Run { loading, edits, transitions, applied, parted, native_plugins, state, nav, simulation, opening, template, initial, inputs,
-            events, receipts, rules: f(rules)?, code, keys, cache, temp, horizon, paused_error, exchange })
+            events, receipts, rules: f(rules)?, code, keys, cache, temp, horizon, paused_error, exchange, taken })
     }
 }
 

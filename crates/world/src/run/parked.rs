@@ -104,6 +104,7 @@ impl Parked {
             horizon: 0,
             paused_error: None,
             exchange: Default::default(),
+            taken: None,
         })
     }
 }

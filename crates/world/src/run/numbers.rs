@@ -45,6 +45,7 @@ impl Recording{
                     match key.as_str(){
                         "params"=>if params&&let Some(map)=value.as_object_mut(){map.values_mut().for_each(decimal)},
                         "uiEvents"|"triggers"|"xr"|"v"|"seats"=>{}
+                        crate::network_view::VOTERS if value.is_array()=>{}
                         _=>if axes{decimal(value)},
                     }
                 }

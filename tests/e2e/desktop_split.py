@@ -42,6 +42,11 @@ SCRIPT = [
     # The keyboard stays player one, with plain action names.
     {"key": "Space", "down": True}, {"wait": {"frames": 5}}, {"key": "Space", "down": False}, {"wait": {"frames": 10}},
     {"inspect": "one.json"},
+    # A cutscene that both have to skip. A tap of the keyboard is one vote, and it stays.
+    {"pads": [pad(fire=1)]}, {"wait": {"frames": 10}}, {"pads": [pad()]}, {"wait": {"frames": 10}},
+    {"key": "Space", "down": True}, {"wait": {"frames": 5}}, {"key": "Space", "down": False}, {"wait": {"frames": 20}},
+    {"inspect": "vote.json"},
+    {"pads": [pad(fire=1)]}, {"wait": {"frames": 10}}, {"pads": [pad()]}, {"wait": {"frames": 10}}, {"inspect": "skipped.json"},
     # Unplugging pauses and reserves seat two for the same controller, which resumes it without a press.
     {"pads": []}, {"wait": {"frames": 5}}, {"inspect": "gone.json"},
     {"pads": [pad()]}, {"wait": {"frames": 5}}, {"inspect": "back.json"},
@@ -123,6 +128,12 @@ def check(args, work):
     assert last["seat"] == 0 and last["reached"] == 0, "no controller holds seat one"
     assert one["input"]["pads"]["played"] == 1
     assert one["input"]["haptics"]["invalid"] == 0
+
+    vote, skipped = read("vote.json"), read("skipped.json")
+    assert vote["hud"]["play"]["message"] == "1 of 2 want to skip", vote["hud"]["play"]
+    assert len(vote["metrics"]["presented"].get("views") or []) < 2, "the cutscene has the whole display"
+    assert skipped["hud"]["play"]["message"] == "" and thumps(skipped)[0] == 1, "the vote of player one is no thump: %s" % skipped["hud"]["play"]
+    assert len(skipped["metrics"]["presented"]["views"]) == 2, skipped["metrics"]["presented"]
 
     gone = read("gone.json")
     assert gone["input"]["pads"]["pads"] == [] and gone["input"]["pads"]["reserved"] == {"1": "virtual B"}, gone["input"]["pads"]

@@ -30,6 +30,15 @@ pub enum Skip{
 }
 impl Default for Skip{fn default()->Self{Self::Command(false)}}
 impl Skip{fn allowed(&self)->bool{*self!=Self::Command(false)}}
+/// How many of the seats must press the control of `skip`.
+#[derive(Debug,Clone,Copy,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="lowercase")]
+pub enum SkipBy{#[default]One,Majority,All}
+impl SkipBy{
+    fn one(&self)->bool{*self==Self::One}
+    /// Nobody can't agree to anything, so it is never less than one.
+    fn needed(self,seats:usize)->usize{match self{Self::One=>1,Self::Majority=>seats/2+1,Self::All=>seats.max(1)}}
+}
 
 /// How a sequence is played. The blends count in ticks.
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -41,6 +50,7 @@ pub struct Options{
     /// Scripts and plugins see no controls while it plays.
     #[serde(default,skip_serializing_if="no")]pub hold_input:bool,
     #[serde(default)]pub skip:Skip,
+    #[serde(default,skip_serializing_if="SkipBy::one")]pub skip_by:SkipBy,
     /// Start so many ticks later. A streamed world loads around the first shot meanwhile.
     #[serde(default,skip_serializing_if="none")]pub prepare:u32,
 }
@@ -50,8 +60,11 @@ impl Options{
         if self.blend_in>MAX_BLEND||self.blend_out>MAX_BLEND{return Err(format!("sequence blendIn and blendOut are 0 to {MAX_BLEND} ticks"))}
         if self.prepare>MAX_BLEND{return Err(format!("sequence prepare is 0 to {MAX_BLEND} ticks"))}
         if let Skip::Control(name)=&self.skip && !valid_id(name){return Err("sequence skip must be true, false or the name of a control".into())}
+        if self.vote().is_none()&&!self.skip_by.one(){return Err("sequence skipBy needs a control to vote with, so skip must be its name".into())}
         Ok(())
     }
+    /// The control that gives a vote, if one seat alone can't skip.
+    fn vote(&self)->Option<&str>{match &self.skip{Skip::Control(key) if !self.skip_by.one()=>Some(key),_=>None}}
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -64,6 +77,30 @@ pub struct Playing{
     #[serde(default,skip_serializing_if="Option::is_none")]pub from:Option<Lens>,
     /// What the camera of the shot keeps from the ticks before.
     #[serde(default,skip_serializing_if="Option::is_none")]pub trail:Option<Trail>,
+    /// The seats that a person has taken, as the host or the player last named them for a vote.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub voters:Option<Vec<u8>>,
+    /// Those of them that want to skip.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub votes:Vec<u8>,
+}
+impl Playing{
+    /// Without a word from the host only the first seat counts.
+    fn voters(&self)->&[u8]{self.voters.as_deref().unwrap_or(&[0])}
+    /// The seats that count from now on. A vote of one that left goes with it.
+    fn hear(&mut self,voters:Option<Vec<u8>>){
+        let Some(voters)=voters.filter(|_|self.options.vote().is_some()) else{return};
+        self.votes.retain(|seat|voters.contains(seat));
+        self.voters=Some(voters);
+    }
+    /// A vote stays until the end or until its seat leaves. Returns whether there are enough.
+    fn count(&mut self,pressed:Vec<u8>)->bool{
+        let mut votes=std::mem::take(&mut self.votes);
+        votes.extend(pressed);
+        votes.sort_unstable();
+        votes.dedup();
+        votes.retain(|seat|self.voters().contains(seat));
+        self.votes=votes;
+        self.votes.len()>=self.options.skip_by.needed(self.voters().len())
+    }
 }
 /// The way back to the game's camera.
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -99,6 +136,8 @@ impl Cutscene{
         if let Some(p)=&self.playing{named(&p.name,&p.options)?}
         if let Some(n)=&self.next{named(&n.name,&n.options)?}
         if let Some(t)=self.playing.as_ref().and_then(|p|p.trail.as_ref()){t.validate()?}
+        let rising=|list:&[u8]|list.is_sorted_by(|a,b|a<b);
+        if self.playing.as_ref().is_some_and(|p|!rising(p.voters())||!rising(&p.votes)||p.votes.iter().any(|s|!p.voters().contains(s))){return Err("invalid votes to skip a sequence".into())}
         if self.places.len()>MAX_PLACES||self.places.iter().flatten().any(|v|!v.is_finite()||v.abs()>200_000.){return Err("invalid places of a sequence".into())}
         if self.leaving.as_ref().is_some_and(|l|l.ticks>MAX_BLEND){return Err("invalid blend out of a sequence".into())}
         let lenses=self.playing.iter().filter_map(|p|p.from.as_ref()).chain(self.leaving.iter().map(|l|&l.from));
@@ -110,6 +149,7 @@ impl Cutscene{
         next.shift(place)?;
         // As in a film, the horizon starts anew where a level does.
         if let Some(t)=next.playing.as_mut().and_then(|p|p.trail.as_mut()){(t.horizon,t.fit)=(None,None)}
+        if let Some(p)=&mut next.playing{p.votes.clear()}
         if let (Some(own),Some(camera))=(&mut next.own,fresh){*own=Own{camera:camera.clone(),views:vec![]}}
         Ok(next)
     }
@@ -141,21 +181,21 @@ impl Cutscene{
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub(super) struct Order{
     play:Option<String>,#[serde(default)]stop:bool,
-    speed:Option<f64>,#[serde(default)]blend_in:u32,#[serde(default)]blend_out:u32,#[serde(default)]hold_input:bool,#[serde(default)]skip:Skip,#[serde(default)]prepare:u32,
+    speed:Option<f64>,#[serde(default)]blend_in:u32,#[serde(default)]blend_out:u32,#[serde(default)]hold_input:bool,#[serde(default)]skip:Skip,#[serde(default)]skip_by:SkipBy,#[serde(default)]prepare:u32,
 }
 enum Wish{Play(String,Options),Ask(Request)}
 impl Order{
     fn read(self,stage:&Stage)->Result<Wish>{
         Ok(match self{
-            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip,prepare}=>{
+            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip,skip_by,prepare}=>{
                 if !stage.sequences.contains_key(&name){return Err(format!("sequence: play.sequences has no {name}"))}
-                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip,prepare};
+                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip,skip_by,prepare};
                 options.validate()?;
                 Wish::Play(name,options)
             }
-            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip),prepare:0} if stop!=skip=>
+            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip),skip_by:SkipBy::One,prepare:0} if stop!=skip=>
                 Wish::Ask(if stop{Request::Stop}else{Request::Skip}),
-            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,prepare}, {skip:true} or {stop:true}".into()),
+            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,skipBy,prepare}, {skip:true} or {stop:true}".into()),
         })
     }
 }
@@ -175,6 +215,15 @@ pub(super) struct Due{
     pub sounds:Vec<Value>,
     writes:Writes,
     snap:bool,cut:bool,cut_actors:Vec<String>,
+}
+/// What was held in the last tick, and what came with this one beside the controls.
+pub(super) struct Before<'a>{
+    pub flat:&'a BTreeMap<String,i16>,
+    /// By seat, if this tick brought new controls that way.
+    pub seats:Option<BTreeMap<u8,BTreeMap<String,i16>>>,
+    pub xr:Option<&'a XrState>,
+    /// The seats that may vote from now on.
+    pub voters:Option<Vec<u8>>,
 }
 /// The controls as the players hold them, see [`Arcade::hold_input`].
 pub(super) struct Held{flat:BTreeMap<String,i16>,seats:BTreeMap<u8,BTreeMap<String,i16>>}
@@ -212,13 +261,17 @@ impl Arcade{
         due.sounds.extend((0..VOICES).filter(|i|self.sounding(*i)).map(|i|json!({"instance":voice(i),"action":"stop"})));
     }
     /// Everything of the tick that comes before the scripts: commands, time, triggers, markers,
-    /// sounds, parameters and the end. `before` and `before_xr` are the controls of the last tick.
-    pub(super) fn advance_cutscene(&mut self,stage:&Stage,tick:u32,before:&BTreeMap<String,i16>,before_xr:Option<&XrState>,step:&mut Step)->Result<Due>{
+    /// sounds, parameters and the end.
+    pub(super) fn advance_cutscene(&mut self,stage:&Stage,tick:u32,mut before:Before,step:&mut Step)->Result<Due>{
         let mut due=Due::default();
         let Some(mut c)=self.cutscene.take() else{return Ok(due)};
         if self.locks.as_ref().is_some_and(|l|l.has("scripts")){
             // The game stands still, and so does the sequence.
-            if let Some(p)=&mut c.playing{p.began+=1;due.holds=p.options.hold_input}
+            if let Some(p)=&mut c.playing{
+                p.began+=1;
+                due.holds=p.options.hold_input;
+                p.hear(before.voters);
+            }
             if let Some(l)=&mut c.leaving{l.since+=1}
             if let Some(n)=&mut c.next{n.at+=1}
             self.cutscene=Some(c);
@@ -242,12 +295,18 @@ impl Arcade{
             let from=c.own.is_some().then(||Lens{cut:false,..self.camera.clone()});
             (c.leaving,due.cut)=(None,false);
             note(&mut due,step,tick,"start",json!({"name":name,"frame":0}));
-            c.playing=Some(Playing{name,began:tick,options,from,trail:None});
+            c.playing=Some(Playing{name,began:tick,options,from,trail:None,voters:None,votes:vec![]});
+        }
+        if let Some(p)=&mut c.playing{
+            p.hear(before.voters.take());
+            if let Skip::Control(key)=&p.options.skip{
+                let pressed=self.pressed_by(key,&before);
+                skip|=if p.options.skip_by.one(){!pressed.is_empty()}else{p.count(pressed)};
+            }
         }
         if let Some(p)=&c.playing{
             let program=&stage.sequences[&p.name];
             let (name,speed)=(p.name.clone(),p.options.speed);
-            if let Skip::Control(key)=&p.options.skip{skip|=self.just_pressed(key,before,before_xr)}
             skip&=p.options.skip.allowed();
             let after=if tick<=p.began{-1.}else{program.frame(tick-1-p.began,speed)};
             let now=program.frame(tick.saturating_sub(p.began),speed);
@@ -293,17 +352,24 @@ impl Arcade{
         if !c.idle(){self.cutscene=Some(c)}
         Ok(due)
     }
-    fn just_pressed(&self,key:&str,before:&BTreeMap<String,i16>,before_xr:Option<&XrState>)->bool{
-        // Each player on a split screen has the same controls, the second one with `P2` and so on.
-        for name in ["","P2","P3","P4"].map(|n|format!("{key}{n}")){
-            let down=|m:&BTreeMap<String,i16>|m.get(&name).is_some_and(|v|*v!=0);
-            if down(&self.controls)&&!down(before){return true}
+    /// The seats that pressed a control in this tick. Seats that share the plain controls have
+    /// `P2` and so on in the name of theirs.
+    fn pressed_by(&self,key:&str,before:&Before)->Vec<u8>{
+        let edges=|now:&BTreeMap<String,i16>,old:Option<&BTreeMap<String,i16>>|{
+            let new=|(name,v):&(&String,&i16)|**v!=0&&old.and_then(|m|m.get(*name)).is_none_or(|v|*v==0);
+            now.iter().filter(new).filter_map(|(name,_)|crate::controls::seat_of(key,name)).collect::<Vec<_>>()
+        };
+        let mut seats:Vec<u8>=match &before.seats{
+            Some(old)=>self.seat_controls.iter().filter(|(seat,now)|!edges(now,old.get(seat)).is_empty()).map(|(seat,_)|*seat).collect(),
+            None=>edges(&self.controls,Some(before.flat)),
+        };
+        if self.controls.get(key).is_none_or(|v|*v==0){
+            let mut maps:[serde_json::Map<String,Value>;3]=Default::default();
+            let [held,pressed,released]=&mut maps;
+            xr::merge_actions(self.xr.as_ref(),before.xr,held,pressed,released);
+            if maps[1].contains_key(key){seats.push(0)}
         }
-        if self.controls.get(key).is_some_and(|v|*v!=0){return false}
-        let mut maps:[serde_json::Map<String,Value>;3]=Default::default();
-        let [held,pressed,released]=&mut maps;
-        xr::merge_actions(self.xr.as_ref(),before_xr,held,pressed,released);
-        maps[1].contains_key(key)
+        seats
     }
     fn sequence_sounds(&self,stage:&Stage,program:&Program,after:f64,to:f64,due:&mut Due){
         let cues=program.cues(after,to);
@@ -476,14 +542,28 @@ impl Arcade{
         self.cutscene.get_or_insert_default().request=Some(request);
         Ok(())
     }
+    /// The control that seats vote with in the tick `next`, and the seats that were named
+    /// for it so far.
+    pub(crate) fn vote(&self,next:u32)->Option<(&str,Option<&[u8]>)>{
+        let c=self.cutscene.as_ref()?;
+        let frozen=self.locks.as_ref().is_some_and(|l|l.has("scripts"));
+        if let Some(n)=c.next.as_ref().filter(|n|n.at<=next&&!frozen){return n.options.vote().map(|key|(key,None))}
+        let p=c.playing.as_ref()?;
+        p.options.vote().map(|key|(key,p.voters.as_deref()))
+    }
     /// What scripts and tools see of the sequence that plays.
     pub fn sequence_view(&self,stage:&Stage,tick:u32)->Option<Value>{
         let p=self.cutscene.as_ref()?.playing.as_ref()?;
         let s=stage.sequences.get(&p.name)?;
         let frame=s.frame(tick.saturating_sub(p.began),p.options.speed).min(s.end());
-        Some(json!({"name":p.name,"shot":s.sequence.shots[s.shot(frame)].id,"frame":frame,"frames":s.sequence.end_frame(),
+        let mut view=json!({"name":p.name,"shot":s.sequence.shots[s.shot(frame)].id,"frame":frame,"frames":s.sequence.end_frame(),
             "seconds":s.sequence.seconds_from_frame(frame),"duration":s.sequence.duration_seconds(),"speed":p.options.speed,
-            "canSkip":p.options.skip.allowed(),"holdsInput":p.options.hold_input}))
+            "canSkip":p.options.skip.allowed(),"holdsInput":p.options.hold_input});
+        if p.options.vote().is_some(){
+            let of=p.voters().len();
+            view["skipVotes"]=json!({"seats":p.votes,"of":of,"needed":p.options.skip_by.needed(of)});
+        }
+        Some(view)
     }
 }
 #[cfg(test)]

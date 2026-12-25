@@ -41,7 +41,7 @@ const worldModule:GameModule = {
 const listeners:BehaviorModule = {
   onSequence(c, event) {
     if (event.type === "marker") c.track("last", event.label)
-    if (event.type === "end" && !event.skipped) c.playSequence("next", {blendIn:30, skip:"start", holdInput:true})
+    if (event.type === "end" && !event.skipped) c.playSequence("next", {blendIn:30, skip:"start", skipBy:"majority", holdInput:true})
     if (c.sequence()?.canSkip) c.skipSequence()
   },
   onMarker(c, name) {
@@ -54,6 +54,7 @@ const listeners:BehaviorModule = {
       const value = frame.soundValue("missing")
       const cursor = frame.soundCursor("missing")
       const shot:string|undefined = frame.sequence()?.shot
+      const voted:number|undefined = frame.sequence()?.skipVotes?.seats.length
       rows[0].send("world","pulse",{sample:clock.sample, silent:value === null && cursor === null})
     }
   }

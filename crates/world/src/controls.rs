@@ -323,6 +323,11 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
 /// its suffix, so all seats travel in the one input record of a tick, as the
 /// axes of network seats do. A single player adds nothing to the plan.
 pub const MAX_PLAYERS: u64 = 16;
+/// The seat whose name for the control `key` is `name`: `fireP2` is `fire` of seat 1.
+pub fn seat_of(key: &str, name: &str) -> Option<u8> {
+    let suffix = name.strip_prefix(key)?;
+    (0..MAX_PLAYERS as usize).find(|seat| suffix == seat_suffix(*seat)).map(|seat| seat as u8)
+}
 pub fn seat_suffix(seat: usize) -> String {
     if seat == 0 {
         String::new()
