@@ -84,7 +84,7 @@ fn a_cut_that_skips_what_is_out_of_view_chooses_as_one_that_visits_all() {
             c.cast(&d, &q, &casts);
             let blocks = c.walk.blocks().len() + c.casters.as_ref().unwrap().walk.blocks().len();
             let mut e = d.create_command_encoder(&Default::default());
-            c.encode_casters(&d, &mut e, &uniform, &source, None);
+            c.encode_casters(&d, &mut e, &uniform, &source, None, None);
             let casters = c.casters.as_ref().unwrap();
             let kept = [&casters.compacted, &casters.feedback, &casters.grants, &c.commands].map(|b| {
                 let copy = empty(&d, "kept", B::COPY_DST | B::COPY_SRC, b.size() as usize);

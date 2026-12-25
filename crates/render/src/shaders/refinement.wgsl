@@ -16,7 +16,9 @@ struct Placement {
 // software, and where the first lie among those of its placement.
 struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
 // The box around all parents of a block's nodes with their largest error, and
-// their pixel limit. A negative error keeps the block whatever the view.
+// their pixel limit. That is negative where joints move the parents, and the box
+// of the whole placement counts. A negative error keeps the block whatever the
+// view.
 struct Block { lower:vec4f, upper:vec4f }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
@@ -25,9 +27,9 @@ struct DrawIndexed {
 // lies in the foundation, and up to eight apex levels, finest first. Each is
 // one contiguous range of the foundation, or all of a page.
 struct Floor {
-  lower:vec4f, // object minimum, reserved
+  lower:vec4f, // object minimum, how far the joints stretch any of it, or 0
   upper:vec4f, // object maximum, base pixel limit
-  range:vec4u, // floor's first source index, index count, apex levels, reserved
+  range:vec4u, // floor's first source index, index count, apex levels, entry of the first of those
   first:array<vec4u,2>, // each apex level's first source index
   count:array<vec4u,2>, // and index count
   error:array<vec4f,2>, // and object-space error
@@ -48,7 +50,9 @@ struct SwQueue {
 }
 @group(0) @binding(1) var<storage,read> nodes:array<PatchNode>;
 @group(0) @binding(2) var<storage,read> placements:array<Placement>;
-@group(0) @binding(3) var<storage,read> pages:array<vec2u>; // first, verified
+// First and verified for each page, then for each level where it stands
+// unpacked in front of the outputs, and whether it does. See cut_kept.rs.
+@group(0) @binding(3) var<storage,read> pages:array<vec2u>;
 @group(0) @binding(4) var<storage,read_write> choices:array<Selection>;
 @group(0) @binding(5) var depth_tiles:texture_2d<f32>;
 @group(0) @binding(6) var<storage,read> source:array<u32>;
@@ -66,6 +70,11 @@ struct SwQueue {
 @group(0) @binding(16) var<storage,read_write> words:array<atomic<u32>>;
 // Workgroups for the blocks that stay, and how many blocks those are.
 @group(0) @binding(17) var<storage,read_write> sieve:array<atomic<u32>,4>;
+// Workgroups that copy the levels, and how much stands in front of the output.
+@group(0) @binding(18) var<storage,read_write> copies:array<u32,4>;
+// Levels to unpack for good: first source index, where the level goes, which of
+// its indices, and how many. The highest bit tells triangles of a page.
+@group(0) @binding(19) var<storage,read> tasks:array<vec4u>;
 
 // Counters before the request keys. The Rust side reads the same layout.
 // 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
@@ -79,6 +88,8 @@ const IDLE:u32=4u;   // see PLACE_IDLE
 const STANDIN:u32=8u; // the level stands in for the cut or another level
 const PAGED:u32=16u; // the level's triangles are those of a page
 const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
+const AHEAD:u32=64u; // so much was clear before the walk, see foresee
+const KEPT:u32=128u; // the level stands unpacked and takes no room
 // A page asked for with this comes only while there is free room for it.
 const SPARE:u32=1u;
 
@@ -154,6 +165,19 @@ fn intersects(box:Box)->bool{
       && p.z>=-dot(abs(axes[2].xyz),e)
       && p.w-p.z>=-dot(abs(w-axes[2].xyz),e);
 }
+// Whether all of it is in view.
+fn encloses(box:Box)->bool{
+  let axes=transpose(f.clip);
+  let p=f.clip*vec4f(box.mid,1.);
+  let e=box.extent;
+  let w=axes[3].xyz;
+  return p.w+p.x>=dot(abs(w+axes[0].xyz),e)
+      && p.w-p.x>=dot(abs(w-axes[0].xyz),e)
+      && p.w+p.y>=dot(abs(w+axes[1].xyz),e)
+      && p.w-p.y>=dot(abs(w-axes[1].xyz),e)
+      && p.z>=dot(abs(axes[2].xyz),e)
+      && p.w-p.z>=dot(abs(w-axes[2].xyz),e);
+}
 // The profile's pixel limit, widened by the error scale that keeps the cut
 // inside the shared output. An explicit limit is exact and unscaled.
 fn pixel_limit(base:f32,place:Placement)->f32{
@@ -223,8 +247,15 @@ fn taken_at()->u32{return listed_at()+((arrayLength(&nodes)+63u)/64u+3u)/4u;}
 // Whether a node of the block can have an open parent. The test is that of
 // `assess` on the box around all parents, which is never farther away nor
 // smaller, with a hundredth to spare for rounding.
-fn reaches(block:Block,place:Placement)->bool{
+fn reaches(at:u32,draw:u32,place:Placement)->bool{
+  var block=blocks[at];
   if block.lower.w<0.{return true;}
+  if block.upper.w<0.{
+    let low=floors[draw];
+    block=Block(vec4f(low.lower.xyz,block.lower.w*max(low.lower.w,0.)),vec4f(low.upper.xyz,-block.upper.w));
+    // Nobody has posed it yet.
+    if low.lower.w<=0.{return true;}
+  }
   let around=world_box(PatchNode(block.lower,block.upper,vec4u(0u),vec4u(0u)),place);
   let box=Box(around.mid,around.extent*1.001+vec3f(.001));
   let caster=(place.control.y&PLACE_CASTER)!=0u;
@@ -249,7 +280,9 @@ fn sift(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u3
   if block>=all{return;}
   let node=nodes[block*64u];
   let place=placements[node.tree.y];
-  let stays=node.mesh.z!=0u&&(place.control.y&PLACE_ACTIVE)!=0u&&reaches(blocks[block],place);
+  // The roots are the first nodes. They tell whether anything is in view.
+  let stays=node.mesh.z!=0u&&(place.control.y&PLACE_ACTIVE)!=0u&&
+    (node.tree.x==NONE||(!foreseen(node.tree.y)&&reaches(block,node.tree.y,place)));
   let stayed=atomicExchange(&words[(arrayLength(&nodes)+block)*4u],select(0u,1u,stays))!=0u;
   if !stays&&!stayed{return;}
   let slot=atomicAdd(&sieve[3],1u);
@@ -301,7 +334,7 @@ fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:
           flags|=FOLIAGE_DENSE;
         }
       }
-      if node.mesh.w!=0u{
+      if node.mesh.w!=0u&&!foreseen(node.tree.y){
         let px=pixel_limit(node.upper.w,placement);
         let previous=(choices[i].flags&WANTS_DETAIL)!=0u&&f.settings.y==0u;
         if error>=px*select(1.,.8,previous){flags|=WANTS_DETAIL;}
@@ -335,7 +368,7 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
     let box=world_box(node,placement);
     let inside=intersects(pressed_box(box,placement));
     if inside{error=projected(node.lower,box,placement);}else{error=beyond(node.lower.w,box,placement);}
-    if node.mesh.w!=0u{
+    if node.mesh.w!=0u&&!foreseen(node.tree.y){
       let before=seen[i];
       var px=pixel_limit(node.upper.w,placement);
       if !inside||before.reason>=5u||(before.flags&ACTIVE)==0u{
@@ -491,6 +524,41 @@ fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
   let error=floors[draw].error[k/4][k%4];
   return select(beyond(error,box,place),projected(vec4f(low.lower.xyz,error),box,place),inside);
 }
+// The coarsest apex level whose error is under the limit, or -1. A level as
+// coarse as last frame's holds until its error passes the full limit; a coarser
+// one needs 80%.
+fn level_for(draw:u32,low:Floor,box:Box,place:Placement,inside:bool,before:u32)->i32{
+  let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
+  var limit=pixel_limit(low.upper.w,place);
+  if !inside{limit*=loose(place);}
+  for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
+    if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){return k;}
+  }
+  return -1;
+}
+fn foreseen(draw:u32)->bool{return (grants[draw].mode&AHEAD)!=0u;}
+// A placement far away draws a whole level in place of its nodes. Where that is
+// clear beforehand, the walk goes through its roots alone, and none of them
+// opens. What the edge of the picture cuts off may still draw fewer triangles by
+// its nodes. No edge cuts casters off.
+@compute @workgroup_size(64)
+fn foresee(@builtin(global_invocation_id) id:vec3u){
+  let draw=id.x;
+  if draw>=min(arrayLength(&placements),arrayLength(&grants)){return;}
+  let place=placements[draw];
+  let before=grants[draw].mode;
+  var mode=before&~AHEAD;
+  if (place.control.y&PLACE_ACTIVE)!=0u{
+    let low=floors[draw];
+    let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
+    let caster=(place.control.y&PLACE_CASTER)!=0u;
+    if caster||encloses(box){
+      let level=level_for(draw,low,box,place,!caster||intersects(pressed_box(box,place)),before);
+      if level>=0&&level_there(draw,level){mode|=AHEAD;}
+    }
+  }
+  grants[draw].mode=mode;
+}
 fn rank(draw:u32,lane:u32,again:bool){
   let place=placements[draw];
   // What a placement that takes no part once chose does not count.
@@ -549,26 +617,15 @@ fn rank(draw:u32,lane:u32,again:bool){
     var least=min(total,low.range.y);
     var source=low.range.x;
     // The coarsest apex level whose error is under the limit replaces the
-    // whole cut, unless what is left of the cut in view is smaller. A level
-    // as coarse as last frame's holds until its error passes the full
-    // limit; a coarser one needs 80%.
+    // whole cut, unless what is left of the cut in view is smaller.
     let first=grants[draw];
     let levels=i32(min(low.range.z,8u));
     let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
     let live=(place.control.y&PLACE_ACTIVE)!=0u;
     asked=0u;
     if !again&&total>0u&&levels>0&&live{
-      let before=first.mode;
-      let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
-      var limit=pixel_limit(low.upper.w,place);
-      if !inside{limit*=loose(place);}
-      var want=-1;
-      for(var k=levels-1;k>=0;k--){
-        if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){
-          if floors[draw].count[k/4][k%4]<=total{want=k;}
-          break;
-        }
-      }
+      var want=level_for(draw,low,box,place,inside,first.mode);
+      if want>=0&&floors[draw].count[want/4][want%4]>total&&(first.mode&AHEAD)==0u{want=-1;}
       // Until that is there, the next finer thing that is, so that nothing gets
       // coarser on the way, or else the finest of the coarser levels. The
       // last one is always there.
@@ -589,6 +646,12 @@ fn rank(draw:u32,lane:u32,again:bool){
         source=select(pages[page].x,floors[draw].first[show/4][show%4],page==0u);
         mode|=select(0u,PAGED,page!=0u);
         sw_size=0u;
+        let own=low.range.w+u32(show);
+        mark(own);
+        if pages[own].y!=0u{
+          source=pages[own].x;
+          mode=(mode&~PAGED)|KEPT;
+        }
       }else if want>=0{mode|=STANDIN;}
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
@@ -727,28 +790,85 @@ fn share_out(lane:u32,again:bool){
     g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
     if shedding{
       g.floor=floors[e].range.x;
-      g.mode&=~PAGED;
+      g.mode&=~(PAGED|KEPT);
     }
-    let hw_count=select(g.wanted-g.pad.y,g.least,shedding);
-    g.first=hw_count;
-    total+=hw_count;
+    g.first=room_of(g);
+    total+=g.first;
     grants[e]=g;
   }
   workgroupBarrier();
   lanes[lane]=total;
   scan_lanes(lane);
   var first=lanes[lane];
+  if lane==255u{
+    copies[0]=(first+total+COPIED-1u)/COPIED;
+    copies[1]=1u;
+    copies[2]=1u;
+  }
+  let front=copies[3];
   for(var e=a;e<b;e++){
-    let size=grants[e].first;
+    let g=grants[e];
+    let size=g.first;
     grants[e].first=first;
-    atomicStore(&draws[e].count,size);
+    atomicStore(&draws[e].count,length_of(g));
     draws[e].instances=1u;
-    draws[e].first=first;
+    draws[e].first=select(front+first,g.floor,(g.mode&KEPT)!=0u);
     draws[e].base=0;
     // Bind one actual instance row, even on adapters without
     // indirect-first-instance support.
     draws[e].first_instance=0u;
     first+=size;
+  }
+}
+// A level can have most of the picture's triangles, so all workgroups copy them
+// together, each a stretch of the output. What nodes draw there is for pack_cut.
+const COPIED:u32=2048u;
+fn length_of(g:Grant)->u32{
+  if (g.mode&IDLE)!=0u{return 0u;}
+  return select(g.wanted-g.pad.y,g.least,(g.mode&SHED)!=0u);
+}
+// And what that takes of the output.
+fn room_of(g:Grant)->u32{return select(length_of(g),0u,(g.mode&KEPT)!=0u);}
+// The vertex group of every 256 triangles stands before them, last first.
+fn corner(first:u32,at:u32)->u32{
+  let t=at/3u;
+  return (source[first-1u-(t>>8u)]<<10u)|((source[first+t]>>(at%3u*10u))&1023u);
+}
+const UNPACKED:u32=3072u;
+@compute @workgroup_size(64)
+fn unpack_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let task=tasks[id.x];
+  let packed=(task.w&0x80000000u)!=0u;
+  for(var k=lane;k<min(task.w&0x7fffffffu,UNPACKED);k+=64u){
+    let at=task.z+k;
+    if packed{compacted[task.y+at]=corner(task.x,at);}
+    else{compacted[task.y+at]=source[task.x+at];}
+  }
+}
+@compute @workgroup_size(64)
+fn copy_levels(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let start=id.x*COPIED;
+  // The last placement whose range starts no later than the stretch.
+  var e=0u;
+  var above=arrayLength(&grants);
+  while(above-e>1u){
+    let mid=(e+above)/2u;
+    if grants[mid].first<=start{e=mid;}else{above=mid;}
+  }
+  var g=grants[e];
+  var end=g.first+room_of(g);
+  for(var k=start+lane;k<min(start+COPIED,arrayLength(&compacted));k+=64u){
+    while(k>=end&&e+1u<arrayLength(&grants)){
+      e++;
+      g=grants[e];
+      end=g.first+room_of(g);
+    }
+    if k>=end{break;}
+    if (g.mode&(APEX|SHED))==0u||k<g.first{continue;}
+    let at=k-g.first;
+    if (g.mode&PAGED)==0u{
+      if g.floor+at<arrayLength(&source){compacted[k]=source[g.floor+at];}
+    }else if g.floor+at/3u<arrayLength(&source){compacted[k]=corner(g.floor,at);}
   }
 }
 // One workgroup packs 64 consecutive node records. Each lane settles one
@@ -780,17 +900,15 @@ fn settle(i:u32,lane:u32){
   let whole=(grant.mode&(APEX|SHED|IDLE))==0u;
   let within=choices[state_of(i)].destination+choices[i].destination;
   let offset=grant.first+within;
-  // A placement drawing its floor copies that range once, from the lane of
-  // its first node, in place of every node it selected.
+  // The lane of its first node counts the level that a placement draws in
+  // place of every node it selected.
   let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
   if (grant.mode&(APEX|SHED))!=0u&&(grant.mode&IDLE)==0u&&i==grant.node&&granted>0u{
     let packed=(grant.mode&PAGED)!=0u;
-    if grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
+    let there=(grant.mode&KEPT)!=0u;
+    if !there&&(grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted)){
       count(7u,1u);
     }else{
-      let slot=atomicAdd(&filled,1u);
-      spans[slot]=select(vec4u(grant.floor,granted,grant.first,0u),vec4u(0u,granted,grant.first,grant.floor+1u),packed);
-      supports[slot]=vec2u(0u);
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);

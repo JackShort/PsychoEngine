@@ -5,7 +5,8 @@
 //! of the ones that did last time, which clears what they chose. The card then
 //! goes through that list. It keeps the blocks that hold a root and those with
 //! a node that may have an open parent, by a box around all parents of a block.
-//! What lies below a closed node costs a sixty-fourth of a test.
+//! What lies below a closed node costs a sixty-fourth of a test. Of a placement
+//! that draws a whole level, only the blocks of the roots stay.
 //!
 //! All of it lies in the table of choices, behind the last node: a state for
 //! each block, the list of the CPU, then the number of blocks that stay and
@@ -43,15 +44,15 @@ pub(crate) struct Block {
     /// Corner of the box around the parents, and the largest error of any. A
     /// negative one keeps the block whatever the view.
     lower: [f32; 4],
-    /// The other corner, and the pixel limit.
+    /// The other corner, and the pixel limit. That is negative where joints move
+    /// the parents, and the box of the whole placement counts.
     upper: [f32; 4],
 }
-/// The blocks of one copy, whose records start at `start`. The boxes of a
-/// skinned copy follow its joints, so all its blocks stay.
+/// The blocks of one copy, whose records start at `start`.
 pub(super) fn blocks(records: &[Record], start: u32, skinned: bool) -> Vec<Block> {
     let block = |nodes: &[Record]| {
         let nodes = nodes.iter().filter(|n| n.mesh[2] != 0);
-        let (mut lo, mut hi, mut error, mut pixels, mut stays) = (Vec3::INFINITY, Vec3::NEG_INFINITY, 0f32, f32::INFINITY, skinned);
+        let (mut lo, mut hi, mut error, mut pixels, mut stays) = (Vec3::INFINITY, Vec3::NEG_INFINITY, 0f32, f32::INFINITY, false);
         for n in nodes {
             pixels = pixels.min(n.upper[3]);
             let Some(p) = n.tree[0].checked_sub(start).and_then(|p| records.get(p as usize)) else {
@@ -62,17 +63,24 @@ pub(super) fn blocks(records: &[Record], start: u32, skinned: bool) -> Vec<Block
             hi = hi.max(Vec3::from_slice(&p.upper));
             (error, pixels) = (error.max(p.lower[3]), pixels.min(p.upper[3]));
         }
-        if stays { Block { lower: [0., 0., 0., -1.], upper: [0.; 4] } } else { Block { lower: lo.extend(error).to_array(), upper: hi.extend(pixels).to_array() } }
+        match (stays, skinned) {
+            (true, _) => Block { lower: [0., 0., 0., -1.], upper: [0.; 4] },
+            (_, true) => Block { lower: [0., 0., 0., error], upper: [0., 0., 0., -pixels] },
+            _ => Block { lower: lo.extend(error).to_array(), upper: hi.extend(pixels).to_array() },
+        }
     };
     records.chunks(BLOCK).map(block).collect()
 }
 
-/// The dispatch that goes through the blocks that stay.
-pub(super) struct Sieve(Buffer);
+/// The dispatches that the card writes: that through the blocks that stay, and
+/// that which copies the levels.
+pub(super) struct Sieve(Buffer, Buffer);
 impl Sieve {
-    pub const BYTES: usize = 16;
-    pub fn new(d: &Device) -> Self {
-        Self(empty(d, "cluster walk", B::STORAGE | B::INDIRECT | B::COPY_DST | B::COPY_SRC, Self::BYTES))
+    pub const BYTES: usize = 32;
+    /// `front` indices stand before the output.
+    pub fn new(d: &Device, front: usize) -> Self {
+        let made = |label, row: [u32; 4]| upload(d, label, B::STORAGE | B::INDIRECT | B::COPY_DST | B::COPY_SRC, &row);
+        Self(made("cluster walk", [0; 4]), made("cluster level copies", [0, 0, 0, front as u32]))
     }
     /// Before the blocks are sorted out again.
     pub fn clear(&self, e: &mut w::CommandEncoder, choices: &Buffer, room: usize) {
@@ -82,9 +90,12 @@ impl Sieve {
     pub fn groups(&self) -> &Buffer {
         &self.0
     }
+    pub fn copies(&self) -> &Buffer {
+        &self.1
+    }
     /// Which bindings the first step takes.
-    pub fn bind(&self, d: &Device, p: &w::ComputePipeline, uniform: &Buffer, [nodes, blocks, placements, choices]: [&Buffer; 4]) -> BindGroup {
-        group(d, p, &[buf(0, uniform), buf(1, nodes), buf(2, placements), buf(15, blocks), buf(16, choices), buf(17, &self.0)])
+    pub fn bind(&self, d: &Device, p: &w::ComputePipeline, uniform: &Buffer, [nodes, blocks, placements, choices, grants, floors]: [&Buffer; 6]) -> BindGroup {
+        group(d, p, &[buf(0, uniform), buf(1, nodes), buf(2, placements), buf(11, floors), buf(12, grants), buf(15, blocks), buf(16, choices), buf(17, &self.0)])
     }
 }
 
@@ -92,10 +103,10 @@ impl Sieve {
 pub(super) struct Walk {
     /// Per row, whether what its nodes chose is still in the table.
     left: Vec<bool>,
-    /// Scratch: per block, whether the list has it, and whether its boxes
-    /// follow joints.
+    /// Scratch: per block, whether the list has it, and whether it holds roots
+    /// that joints move.
     listed: Vec<(bool, bool)>,
-    /// Those that follow joints first.
+    /// Those with such roots first.
     list: Vec<u32>,
     blocks: usize,
     posed: usize,
@@ -109,9 +120,9 @@ impl Walk {
         self.left[row] = true;
     }
     /// List the blocks for this frame. `rows` has the first node and the count of
-    /// each row, whether it takes part and whether joints move it. `room` is
-    /// that of the node table.
-    pub fn plan(&mut self, rows: impl Iterator<Item = ([u32; 2], bool, bool)>, room: usize) {
+    /// each row, whether it takes part and how many roots it has that joints
+    /// move. `room` is that of the node table.
+    pub fn plan(&mut self, rows: impl Iterator<Item = ([u32; 2], bool, u32)>, room: usize) {
         self.listed.clear();
         self.listed.resize(room.max(1).div_ceil(BLOCK), (false, false));
         for (row, ([first, count], live, posed)) in rows.enumerate() {
@@ -120,7 +131,8 @@ impl Walk {
             }
             if std::mem::replace(&mut self.left[row], live) | live && count > 0 {
                 let (from, to) = (first as usize / BLOCK, (first + count - 1) as usize / BLOCK);
-                self.listed[from..=to].fill((true, posed));
+                self.listed[from..=to].fill((true, false));
+                self.listed[from..from + (posed as usize).div_ceil(BLOCK)].fill((true, true));
             }
         }
         self.list.clear();
@@ -144,7 +156,7 @@ impl Walk {
     pub fn groups(&self) -> (u32, u32) {
         lines(self.blocks.div_ceil(BLOCK))
     }
-    /// Workgroups that go through the blocks that joints move.
+    /// Workgroups that go through the roots that joints move.
     pub fn posed(&self) -> (u32, u32) {
         lines(self.posed)
     }

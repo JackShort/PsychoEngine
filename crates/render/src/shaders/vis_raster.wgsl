@@ -465,18 +465,32 @@ fn matrix_stretch(m: mat4x4f) -> f32 {
 // error directly from `model_joints` before `refinement.wgsl::assess`.
 @compute @workgroup_size(64)
 fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    // The list of the CPU, as in refinement.wgsl. These blocks lead it.
+    // The list of the CPU, as in refinement.wgsl. The blocks with the roots of
+    // skinned placements lead it. The rest waits until it is known to matter.
     let k = wg.x + wg.y * 65535u;
     let at = arrayLength(&cluster_nodes) + (arrayLength(&cluster_nodes) + 63u) / 64u + k / 4u;
     if at >= arrayLength(&cluster_choices) { return; }
     let block = cluster_choices[at][k % 4u];
-    let i = block * 64u + lane;
-    if block == 0xffffffffu || i >= arrayLength(&cluster_nodes) { return; }
+    if block != 0xffffffffu { pose_node(block * 64u + lane); }
+}
+// The other blocks, once the walk is known. As `walked` in refinement.wgsl.
+@compute @workgroup_size(64)
+fn pose_walked_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let k = wg.x + wg.y * 65535u;
+    let blocks = (arrayLength(&cluster_nodes) + 63u) / 64u;
+    let at = arrayLength(&cluster_nodes) + blocks + (blocks + 3u) / 4u;
+    if k >= cluster_choices[at].x { return; }
+    let block = cluster_choices[at + 1u + k / 4u][k % 4u];
+    // One that no longer stays needs none, and roots have theirs.
+    if (block & 0x80000000u) != 0u || cluster_rest_nodes[block * 64u].tree.x == 0xffffffffu { return; }
+    pose_node(block * 64u + lane);
+}
+fn pose_node(i: u32) {
+    if i >= arrayLength(&cluster_nodes) || cluster_bone_ranges[i].y == 0u { return; }
     let rest = cluster_rest_nodes[i];
     let info = cluster_skin_meta[rest.tree.y];
     if info.x == 0u { return; }
     let span = cluster_bone_ranges[i];
-    if span.y == 0u { return; }
     let base = info.x - 1u;
     var lo = vec3f(1e30);
     var hi = vec3f(-1e30);
@@ -518,14 +532,20 @@ fn pose_skinned_floors(@builtin(global_invocation_id) id: vec3u) {
     if info.x == 0u || info.z == 0u { return; }
     var lo = vec3f(1e30);
     var hi = vec3f(-1e30);
+    // The roots have every joint of what lies below them.
+    var stretch = 0.;
     for (var r = 0u; r < info.z; r++) {
         let node = cluster_nodes[info.y + r];
         lo = min(lo, node.lower.xyz);
         hi = max(hi, node.upper.xyz);
+        for (var k = 0u; k < cluster_bone_ranges[info.y + r].y; k++) {
+            let bone = cluster_node_bones[cluster_bone_ranges[info.y + r].x + k];
+            stretch = max(stretch, matrix_stretch(model_joints[info.x - 1u + bitcast<u32>(bone.min_joint.w)].current));
+        }
     }
     if lo.x <= hi.x {
         var fl = cluster_floors[e];
-        fl.lower = vec4f(lo, fl.lower.w);
+        fl.lower = vec4f(lo, max(stretch, 1e-6));
         fl.upper = vec4f(hi, fl.upper.w);
         cluster_floors[e] = fl;
     }

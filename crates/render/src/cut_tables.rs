@@ -97,7 +97,7 @@ fn write_nodes(q: &Queue, [nodes, blocks]: [&Buffer; 2], skin: Option<[&Buffer; 
     }
 }
 pub(super) fn output(d: &Device, indices: usize) -> Buffer {
-    empty(d, "selected cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC, indices * 4)
+    empty(d, "selected cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, indices * 4)
 }
 
 /// The buffers of a new room. Those that keep their size stay.
@@ -123,20 +123,20 @@ pub(super) struct Move {
     done: usize,
 }
 
-fn make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Made {
+fn make(d: &Device, old: Room, plan: &Plan, skinned: bool, front: usize) -> Made {
     let new = plan.room;
     Made {
         nodes: (new.nodes != old.nodes || plan.packed.is_some()).then(|| NodeTables::new(d, new.nodes, skinned)),
         rows: (new.rows != old.rows).then(|| RowTables::new(d, new.rows, skinned)),
-        compacted: (new.output != old.output).then(|| output(d, new.output)),
+        compacted: (new.output != old.output).then(|| output(d, front + new.output)),
     }
 }
 /// The same, or nothing when the card has no room. The native device answers
 /// at once.
 #[cfg(not(target_arch = "wasm32"))]
-fn try_make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Option<Made> {
+fn try_make(d: &Device, old: Room, plan: &Plan, skinned: bool, front: usize) -> Option<Made> {
     let scope = d.push_error_scope(w::ErrorFilter::OutOfMemory);
-    let made = make(d, old, plan, skinned);
+    let made = make(d, old, plan, skinned, front);
     let mut answer = std::pin::pin!(scope.pop());
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     matches!(answer.as_mut().poll(&mut context), std::task::Poll::Ready(None)).then_some(made)
@@ -144,7 +144,7 @@ fn try_make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Option<Made> {
 
 impl Element {
     pub(super) fn new(g: &Group, tag: u32, [start, count]: [u32; 2]) -> Self {
-        let low = floor(g);
+        let low = floor(g, 0);
         Self {
             slot: g.slot,
             piece: g.piece,
@@ -158,6 +158,10 @@ impl Element {
             skinned: !g.bones.is_empty(),
             roots: g.roots,
         }
+    }
+    /// How many roots it has that joints move.
+    pub(super) fn posed(&self) -> u32 {
+        if self.skinned { self.roots } else { 0 }
     }
     /// A row that nobody has. It draws nothing.
     fn vacant() -> Self {
@@ -257,21 +261,21 @@ impl Cuts {
         true
     }
     fn start(&self, d: &Device, plan: Plan, at_once: bool) -> Move {
-        let (old, skinned) = (self.room, self.skinned_gpu.is_some());
+        let (old, skinned, front) = (self.room, self.skinned_gpu.is_some(), self.kept.room);
         #[cfg(not(target_arch = "wasm32"))]
         let work = {
             let (d, plan) = (d.clone(), plan.clone());
             let _ = at_once;
-            Work::Busy(std::thread::spawn(move || try_make(&d, old, &plan, skinned)))
+            Work::Busy(std::thread::spawn(move || try_make(&d, old, &plan, skinned, front)))
         };
         #[cfg(target_arch = "wasm32")]
         let work = if at_once {
             // Nobody can wait for the answer here. A card without room for
             // the opening frame ends the game, as for any other buffer.
-            Work::Ready(Box::new(make(d, old, &plan, skinned)))
+            Work::Ready(Box::new(make(d, old, &plan, skinned, front)))
         } else {
             let scope = d.push_error_scope(w::ErrorFilter::OutOfMemory);
-            let made = make(d, old, &plan, skinned);
+            let made = make(d, old, &plan, skinned, front);
             let (error, answer) = (scope.pop(), std::rc::Rc::new(std::cell::Cell::new(None)));
             let told = answer.clone();
             wasm_bindgen_futures::spawn_local(async move { told.set(Some(error.await.is_none())) });
@@ -305,7 +309,7 @@ impl Cuts {
             }
             let held = ledger.row(row);
             self.elements[row] = held.map_or_else(Element::vacant, |(g, span)| Element::new(&groups[g], 0, span));
-            self.floor_rows[row] = held.map_or_else(Floor::default, |(g, _)| floor(&groups[g]));
+            self.floor_rows[row] = held.map_or_else(Floor::default, |(g, _)| floor(&groups[g], self.kept.entry(g)));
             self.walk.touch(row);
             q.write_buffer(&self.floors, (row * size_of::<Floor>()) as u64, bytemuck::bytes_of(&self.floor_rows[row]));
         }
@@ -385,6 +389,7 @@ impl Cuts {
             }
         }
         if let Some(next) = made.compacted {
+            self.kept.carry(d, q, &self.compacted, &next);
             self.compacted = next;
         }
         ledger.moved(&m.plan);

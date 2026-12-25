@@ -3041,7 +3041,7 @@ impl Renderer{
       if wanted&&self.program.custom.takes_notes()&&v.custom_gbuf_ranges().iter().any(crate::visual::Visuals::may_note){
           self.noting=v.tell_starts(&self.queue);
       }
-      if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,self.noting);}
+      if let Some(c)=v.cuts.as_mut(){c.keep_first(&self.device,&self.queue,self.noting);}
   }
   /// What draws a range with notes in this frame, or None if it draws the ordinary way.
   fn noted(&self,range:&crate::visual::CustomRange)->Option<(&RenderPipeline,&RenderPipeline,&[BindGroup;2])>{
@@ -3719,7 +3719,10 @@ impl Renderer{
     let noting=false;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
-    for (cut,_) in geo.cuts(){cut.clear(e,false)}
+    for (cut,source,_) in geo.cuts_with_joints(){
+        cut.unpack(&self.device,e,source);
+        cut.clear(e,false);
+    }
     if let Some(b)=behind{
         b.clear(e);
         // The tiles still hold the depth of the last frame.

@@ -40,13 +40,15 @@ pub(super) struct Casters {
     /// The camera's output twice, for what it sees and for what only shadows
     /// show, and a floor for every placement beside it.
     pub(super) compacted: Buffer,
+    /// Indices of levels in front of it. See cut_kept.rs.
+    front: usize,
     pub(super) valve: Valve,
     /// The frame of the last cut.
     pub(super) made: u64,
     upload: Vec<Placement>,
     pub(super) walk: walk::Walk,
     pub(super) sieve: walk::Sieve,
-    bindings: RefCell<Option<[BindGroup; 6]>>,
+    bindings: RefCell<Option<([BindGroup; 8], Option<Poses>)>>,
     /// Whether this frame draws a cascade from the cut.
     due: bool,
     /// Frames since anything clustered cast into a cascade.
@@ -55,7 +57,7 @@ pub(super) struct Casters {
 impl Casters {
     /// Indices that the output should hold.
     fn wants(c: &Cuts) -> usize {
-        (2 * c.output + c.sizing.floors).min(c.sizing.whole).min(c.limits.1 as usize / 4).max(c.output)
+        (2 * c.output + c.sizing.floors).min(c.sizing.whole).min(c.limits.1 as usize / 4 - c.kept.room).max(c.output)
     }
     fn new(d: &Device, c: &Cuts) -> Self {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
@@ -66,12 +68,13 @@ impl Casters {
             placements: like("caster transforms", &c.placements, B::STORAGE | B::COPY_DST),
             feedback: like("caster demand", &c.feedback, kept),
             // A little more, since cells of a large world come and go.
-            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC, Self::wants(c).next_multiple_of(1 << 16) * 4),
+            compacted: empty(d, "caster cluster indices", B::STORAGE | B::INDEX | B::COPY_SRC | B::COPY_DST, (c.kept.room + Self::wants(c).next_multiple_of(1 << 16)) * 4),
+            front: c.kept.room,
             valve: Valve::default(),
             made: 0,
             upload: vec![],
             walk: Default::default(),
-            sieve: walk::Sieve::new(d),
+            sieve: walk::Sieve::new(d, c.kept.room),
             bindings: RefCell::new(None),
             due: false,
             idle: 0,
@@ -79,7 +82,7 @@ impl Casters {
     }
     /// Indices that a cut may draw.
     fn room(&self, cap: usize, floors: usize) -> usize {
-        (2 * cap + floors).min(self.compacted.size() as usize / 4)
+        (2 * cap + floors).min(self.compacted.size() as usize / 4 - self.front)
     }
     /// What all casters in reach want of that room, by the last cut read back.
     pub(super) fn fills(&self, read: &[u32], cap: usize, sizing: &Sizing) -> f32 {
@@ -88,7 +91,7 @@ impl Casters {
         if read.len() < FIELDS || room >= sizing.whole { 0. } else { read[ASKED] as f32 / (room as f32).max(1.) }
     }
     fn fits(&self, c: &Cuts) -> bool {
-        self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.feedback.size() == c.feedback.size() && self.compacted.size() as usize / 4 >= Self::wants(c)
+        self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.feedback.size() == c.feedback.size() && self.front == c.kept.room && self.compacted.size() as usize / 4 - self.front >= Self::wants(c)
     }
     pub(super) fn bytes(&self) -> usize {
         [&self.status, &self.grants, &self.placements, &self.feedback, &self.compacted].map(|b| b.size() as usize).iter().sum::<usize>() + walk::Sieve::BYTES
@@ -156,7 +159,9 @@ impl Cuts {
         }
         if self.casters.as_ref().is_none_or(|c| !c.fits(self)) {
             let valve = self.casters.take().map(|c| c.valve).unwrap_or_default();
-            self.casters = Some(Casters { valve, ..Casters::new(d, self) });
+            let made = Casters { valve, ..Casters::new(d, self) };
+            self.kept.carry(d, q, &self.compacted, &made.compacted);
+            self.casters = Some(made);
             self.bytes = self.weigh();
         }
         let places = self.places();
@@ -185,7 +190,7 @@ impl Cuts {
             p.control[2] = stretch(cast.matrix).to_bits();
         }
         q.write_buffer(&c.placements, 0, bytemuck::cast_slice(&c.upload));
-        c.walk.plan(c.upload.iter().map(|p| ([p.span[0], p.span[1]], p.control[1] != 0, false)), places);
+        c.walk.plan(c.upload.iter().zip(&self.elements).map(|(p, e)| ([p.span[0], p.span[1]], p.control[1] != 0, e.posed())), places);
         c.walk.write(q, &c.status, places);
     }
     pub fn has_casters(&self) -> bool {
@@ -196,7 +201,8 @@ impl Cuts {
         self.casters.as_ref().is_some_and(|c| c.due)
     }
     /// Make the cut. The passes that draw it follow.
-    pub fn encode_casters(&self, d: &Device, e: &mut w::CommandEncoder, uniform: &Buffer, indices: &Buffer, time: Option<w::ComputePassTimestampWrites<'_>>) {
+    pub fn encode_casters(&self, d: &Device, e: &mut w::CommandEncoder, uniform: &Buffer, indices: &Buffer, joints: Option<&Buffer>, time: Option<w::ComputePassTimestampWrites<'_>>) {
+        self.unpack(d, e, indices);
         let Some(c) = &self.casters else { return };
         if !c.due {
             // The slowest cascade waits a few frames for its turn. After that
@@ -207,14 +213,18 @@ impl Cuts {
             return;
         }
         let p = &self.pipelines;
+        let front = c.front * 4;
         let mut cached = c.bindings.borrow_mut();
-        let [sift, assess, judge, rank, allocate, compact] = cached.get_or_insert_with(|| {
-            [
-                c.sieve.bind(d, &p.sift, uniform, [&self.nodes, &self.blocks, &c.placements, &c.status]),
-                group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(14, &self.status)]),
+        let ([foresee, sift, assess, judge, rank, allocate, levels, compact], poses) = cached.get_or_insert_with(|| {
+            let poses = self.skinned_gpu.as_ref().zip(joints).map(|(s, joints)| s.bind(d, joints, [&self.nodes, &c.status, &self.floors]));
+            let groups = [
+                group(d, &p.foresee, &[buf(0, uniform), buf(2, &c.placements), buf(3, &self.addresses), buf(11, &self.floors), buf(12, &c.grants)]),
+                c.sieve.bind(d, &p.sift, uniform, [&self.nodes, &self.blocks, &c.placements, &c.status, &c.grants, &self.floors]),
+                group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(12, &c.grants), buf(14, &self.status)]),
                 group(d, &p.judge, &[buf(1, &self.nodes), buf(4, &c.status)]),
                 group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
-                group(d, &p.allocate, &[buf(2, &c.placements), buf(7, &c.compacted), buf(8, &self.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
+                group(d, &p.allocate, &[buf(2, &c.placements), behind(7, &c.compacted, front), buf(8, &self.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants), buf(18, c.sieve.copies())]),
+                group(d, &p.levels, &[buf(6, indices), behind(7, &c.compacted, front), buf(12, &c.grants)]),
                 group(
                     d,
                     &p.compact,
@@ -223,30 +233,41 @@ impl Cuts {
                         buf(3, &self.addresses),
                         buf(4, &c.status),
                         buf(6, indices),
-                        buf(7, &c.compacted),
+                        behind(7, &c.compacted, front),
                         buf(9, &c.feedback),
                         buf(12, &c.grants),
                         buf(13, &self.sw_queue),
                     ],
                 ),
-            ]
+            ];
+            (groups, poses)
         });
         e.clear_buffer(&c.feedback, 0, None);
         c.sieve.clear(e, &c.status, self.places());
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("cut casters"), timestamp_writes: time });
+        let poses = self.skinned_gpu.as_ref().zip(poses.as_ref());
+        if let Some((s, poses)) = poses {
+            s.pose_roots(&mut pass, poses, c.walk.posed(), self.elements.len());
+        }
+        let nodes = Ok(c.sieve.groups());
         for (program, bindings, groups) in [
-            (&p.sift, sift, Some(c.walk.groups())),
-            (&p.casters, assess, None),
-            (&p.judge, judge, None),
-            (&p.rank, rank, Some((self.elements.len() as u32, 1))),
-            (&p.allocate, allocate, Some((1, 1))),
-            (&p.compact, compact, None),
+            (&p.foresee, &*foresee, Err((self.foresight(), 1))),
+            (&p.sift, sift, Err(c.walk.groups())),
+            (&p.casters, assess, nodes),
+            (&p.judge, judge, nodes),
+            (&p.rank, rank, Err((self.elements.len() as u32, 1))),
+            (&p.allocate, allocate, Err((1, 1))),
+            (&p.levels, levels, Ok(c.sieve.copies())),
+            (&p.compact, compact, nodes),
         ] {
+            if let Some((s, poses)) = poses.filter(|_| std::ptr::eq(program, &p.casters)) {
+                s.pose_walked(&mut pass, poses, c.sieve.groups());
+            }
             pass.set_pipeline(program);
-            pass.set_bind_group(0, &*bindings, &[]);
+            pass.set_bind_group(0, bindings, &[]);
             match groups {
-                Some((x, y)) => pass.dispatch_workgroups(x, y, 1),
-                None => pass.dispatch_workgroups_indirect(c.sieve.groups(), 0),
+                Err((x, y)) => pass.dispatch_workgroups(x, y, 1),
+                Ok(told) => pass.dispatch_workgroups_indirect(told, 0),
             }
         }
     }

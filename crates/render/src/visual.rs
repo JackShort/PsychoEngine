@@ -4291,7 +4291,7 @@ impl Visuals {
     /// Cut the clustered casters, before the passes that draw them.
     pub(crate) fn encode_casters(&self, e: &mut wgpu::CommandEncoder, uniform: &Buffer, time: Option<wgpu::ComputePassTimestampWrites<'_>>) {
         if let Some(c) = &self.cuts {
-            c.encode_casters(&self.device, e, uniform, &self.indices, time);
+            c.encode_casters(&self.device, e, uniform, &self.indices, Some(&self.joints), time);
         }
     }
     /// Whether a shadow map of this frame draws clustered casters.

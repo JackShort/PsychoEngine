@@ -9,6 +9,7 @@ const LEAVES: u32 = 32;
 const ROOT: u32 = 33;
 const FINE: u32 = 34;
 const PAGES: usize = 35;
+const LEVELS: usize = 2;
 const SOURCE: usize = 4096;
 
 /// One root over four leaves, a finer level in a page and the last one in the
@@ -43,6 +44,8 @@ struct Rig {
 }
 struct Look {
     mode: u32,
+    /// Where the drawn indices start, behind those that stand unpacked.
+    first: u32,
     drawn: Vec<u32>,
     feedback: Vec<u32>,
 }
@@ -51,7 +54,7 @@ impl Look {
         self.feedback[FIELDS + page as usize]
     }
     fn held(&self, page: u32) -> bool {
-        self.feedback[FIELDS + PAGES + page as usize] != 0
+        self.feedback[FIELDS + PAGES + LEVELS + page as usize] != 0
     }
 }
 impl Rig {
@@ -102,16 +105,18 @@ impl Rig {
         self.cuts.unbind();
         for second in [false, true].into_iter().filter(|s| again || !s) {
             let mut e = self.d.create_command_encoder(&Default::default());
+            self.cuts.unpack(&self.d, &mut e, &self.source);
             self.cuts.clear(&mut e, second);
             let mut pass = e.begin_compute_pass(&Default::default());
             self.cuts.encode(&self.d, &mut pass, &uniform, (&near, &wide), &self.source, None, second, 0);
             drop(pass);
             self.q.submit([e.finish()]);
         }
-        let count = read::<[u32; 5]>(&self.d, &self.q, &self.cuts.commands)[0];
-        let compacted = read::<u32>(&self.d, &self.q, &self.cuts.compacted);
+        let (indices, commands) = self.cuts.latest();
+        let count = read::<[u32; 5]>(&self.d, &self.q, commands)[0];
+        let compacted = read::<u32>(&self.d, &self.q, indices);
         let mode = read::<[u32; 8]>(&self.d, &self.q, &self.cuts.grants)[0][3];
-        Look { mode, drawn: compacted[count[2] as usize..][..count[0] as usize].to_vec(), feedback: read(&self.d, &self.q, &self.cuts.feedback) }
+        Look { mode, first: count[2], drawn: compacted[count[2] as usize..][..count[0] as usize].to_vec(), feedback: read(&self.d, &self.q, &self.cuts.feedback) }
     }
 }
 /// What `page` drew: the corners of `n` triangles in the group.
@@ -209,4 +214,90 @@ fn a_traced_model_whose_roots_are_not_there_shows_its_finest_level_that_is() {
     assert_eq!(traced(&r, 30.), [[FINE, 0, 240]]);
     r.load(ROOT);
     assert_eq!(traced(&r, 30.), [[ROOT, 0, 300]]);
+}
+
+/// A level that is drawn again and again stands unpacked before long, for as long
+/// as its page stays where it is. Nothing of it shows in the picture.
+#[test]
+fn a_level_stands_unpacked_while_its_page_stays() {
+    let Some(mut r) = Rig::new() else { return };
+    [LEAVES, ROOT, FINE].into_iter().for_each(|p| r.load(p));
+    // Far enough for the finer level, and farther still for the last.
+    let (fine, last) = (30., 1000.);
+    let front = r.cuts.kept.room as u32;
+    assert_eq!(front, 320);
+    let mut frame = 0;
+    // What the card says once a frame is over, as `schedule` reads it back.
+    let mut tell = |r: &Rig, look: &Look| {
+        frame += 1;
+        let marks = &look.feedback[FIELDS + PAGES + LEVELS..];
+        let mut told = r.cuts.readback.lock().unwrap();
+        told.frame = frame;
+        told.needed.resize(marks.len(), 0);
+        told.needed.iter_mut().zip(marks).filter(|(_, m)| **m != 0).for_each(|(n, _)| *n = frame);
+    };
+    let stands = |l: &Look| l.mode & KEPT != 0 && l.first < front;
+    for (away, wanted) in [(fine, corners(9, 80)), (last, (6..36).collect())] {
+        let first = r.look(away, false);
+        assert!(!stands(&first) && first.first >= front && first.drawn == wanted, "{:?}", first.mode);
+        tell(&r, &first);
+        for again in [false, true] {
+            let next = r.look(away, again);
+            assert!(stands(&next) && next.drawn == wanted, "{:?}", next.mode);
+            // Its page is still asked for, as the vertices lie there.
+            assert_eq!(next.held(FINE), away == fine);
+            tell(&r, &next);
+        }
+    }
+    assert_eq!(r.cuts.kept.held(), (2, 270));
+    // The indices of a second run lie elsewhere, and so do its levels.
+    r.cuts.keep_first(&r.d, &r.q, true);
+    let apart = r.look(fine, true);
+    assert!(stands(&apart) && apart.drawn == corners(9, 80));
+    r.cuts.keep_first(&r.d, &r.q, false);
+    // The page goes and comes back elsewhere.
+    r.cuts.evict(&r.q, FINE);
+    assert_eq!(r.cuts.kept.held(), (1, 30));
+    let mut words = (0..SOURCE as u32).collect::<Vec<_>>();
+    page(&mut words, 2500, 80, 11);
+    r.source = upload(&r.d, "source", B::STORAGE, &words);
+    r.cuts.install(&r.q, FINE, 2501, 80);
+    // It is unpacked anew before anything draws it.
+    let moved = r.look(fine, true);
+    assert!(stands(&moved) && moved.drawn == corners(11, 80));
+}
+/// The levels that nobody has drawn for the longest time make room for others.
+#[test]
+fn what_nobody_draws_makes_room() {
+    let Some((d, q)) = gpu() else { return };
+    let level = |count, k: u32| Apex { page: 0, first: k * 100, count, error: 0.1 * (k + 1) as f32 };
+    let groups = [Group { apex: vec![level(90, 0), level(60, 1), level(30, 2)], ..group() }];
+    let module = shader(&d, "levels", include_str!("shaders/refinement.wgsl"), false);
+    let mut k = super::kept::Kept::new(&d, &module, &groups, &BTreeSet::from([0]), PAGES, 128);
+    let addresses = empty(&d, "addresses", B::STORAGE | B::COPY_DST | B::COPY_SRC, (PAGES + k.len()) * 8);
+    assert_eq!((k.room, k.len(), k.entry(0)), (128, 3, PAGES as u32));
+    let source = upload(&d, "source", B::STORAGE, &(0..400u32).collect::<Vec<_>>());
+    let out = tables::output(&d, 128);
+    let turn = |k: &mut super::kept::Kept, marks: [u64; 3], seen: u64| {
+        let needed = [vec![0; PAGES], marks.to_vec()].concat();
+        k.follow(&q, &addresses, &[[0, 1]; PAGES], &needed, seen);
+        let mut e = d.create_command_encoder(&Default::default());
+        k.unpack(&d, &mut e, &source, &[&out]);
+        q.submit([e.finish()]);
+        let (at, words) = (read::<[u32; 2]>(&d, &q, &addresses), read::<u32>(&d, &q, &out));
+        [90, 60, 30].iter().enumerate().map(|(i, &n)| {
+            let [first, there] = at[PAGES + i];
+            if there == 1 {
+                assert_eq!(words[first as usize..][..n], (0..n as u32).map(|j| i as u32 * 100 + j).collect::<Vec<_>>());
+            }
+            there == 1
+        }).collect::<Vec<_>>()
+    };
+    // The first two do not fit together. The small one goes beside either.
+    assert_eq!(turn(&mut k, [1, 1, 0], 1), [true, false, false]);
+    assert_eq!(turn(&mut k, [1, 50, 50], 50), [true, false, true]);
+    assert_eq!(turn(&mut k, [1, 100, 100], 100), [false, true, true]);
+    // Nothing else wants the room, so it stays.
+    assert_eq!(turn(&mut k, [1, 100, 100], 1000), [false, true, true]);
+    assert_eq!(turn(&mut k, [1000, 1000, 100], 1000), [false, true, false]);
 }

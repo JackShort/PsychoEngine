@@ -2,7 +2,7 @@
 //! The three buffers are copied together before mapping. Diagnostics replay
 //! source spans in the same order in which the GPU packed the index list.
 use super::*;
-use crate::refinement::{ACTIVE, APEX, Cuts, Element, FIELDS, FOLIAGE_DENSE, Record, SHED, SW_RASTER, walk::state, words};
+use crate::refinement::{ACTIVE, APEX, Cuts, Element, FIELDS, FOLIAGE_DENSE, KEPT, Record, SHED, SW_RASTER, walk::state, words};
 use std::{collections::BTreeMap,ops::Range};
 
 type Batch=(Range<u32>,Range<u32>);
@@ -36,10 +36,12 @@ struct Plan<'a>{
     output:usize,
     /// Nodes that the table has room for.
     places:usize,
+    /// Indices of levels that stand unpacked in front of the output.
+    front:u32,
 }
 impl<'a> Plan<'a>{
     fn of(c:&'a Cuts,records:&'a [Record])->Self{
-        Plan{records,elements:&c.elements,committed:&c.committed,committed_extent:&c.committed_extent,output:c.cap,places:c.places()}
+        Plan{records,elements:&c.elements,committed:&c.committed,committed_extent:&c.committed_extent,output:c.cap,places:c.places(),front:c.front() as u32}
     }
 }
 impl Snapshot {
@@ -123,6 +125,8 @@ impl Snapshot {
         let v=&self.feedback;
         let edge=v[19];
         let (mut next,mut drawn,mut apexes,mut shed)=(0u32,0u32,0u32,0u32);
+        // Levels that stand unpacked in front of the output take none of it.
+        let (mut kept,mut kept_indices)=(vec![],0u32);
         for (j,(draw,args)) in cuts.elements.iter().zip(self.commands.chunks_exact(5)).enumerate(){
             let [wanted,least,first,mode,sw_grant]=grants[j];
             let total_span=spans[j]+sw_spans[j];
@@ -146,21 +150,24 @@ impl Snapshot {
             let expect=if apex{[full[1],full[1].min(floor),0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
             let bucket=mode>>8&31;
             let count=if shedding{least}else{wanted.saturating_sub(sw_grant)};
+            let stands=mode&KEPT!=0;
+            let start=if stands{args[2]}else{cuts.front+first};
             // A shed draw still names what it wanted before hidden parts went.
             let honest=if shedding&&!apex{total_span>0&&least==floor&&wanted>=total_span&&wanted<=draw.capacity}else{[wanted,least,sw_grant]==expect};
             if total_span>draw.capacity||!honest||mode&APEX!=0&&(level.is_none()||total_span==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
-                first!=next||args!=[count,1,first,0,0]{
+                first!=next||args!=[count,1,start,0,0]||stands&&(shedding||mode&APEX==0||start+count>cuts.front){
                 return Err(format!("Invalid indirect arguments at command {j}"))
             }
             if !whole(j)&&count>0{
                 let instance=draw.instance.ok_or("Floor drawn for an inactive cluster")?;
-                result.push((first,j,(source[0]..source[0]+count,instance..instance+1)));
+                let batch=(source[0]..source[0]+count,instance..instance+1);
+                if stands{kept.push(batch);kept_indices+=count;}else{result.push((first,j,batch));}
                 apexes+=u32::from(apex&&!shedding);
                 shed+=u32::from(shedding);
                 hw_clusters+=1;
             }
-            next+=count;
+            if !stands{next+=count;}
             drawn+=u32::from(count>0);
         }
         result.sort_unstable_by_key(|(offset,_,_)|*offset);
@@ -174,11 +181,11 @@ impl Snapshot {
         if (next+sw_indices) as usize>cuts.output||shed>0&&v[18] as usize<=cuts.output||v[18]<demand{
             return Err("Cluster output grants exceed or misuse the shared output".into())
         }
-        if v[7]!=0||v[10]!=next||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||
+        if v[7]!=0||v[10]!=next+kept_indices||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||
             [v[2],v[12],v[1],v[3],v[4],v[5]]!=counts[2..]||[v[20],v[21],v[22]]!=[sw_clusters,sw_indices,hw_clusters]{
             return Err("Indirect command counts disagree with cluster decisions".into())
         }
-        let mut all:Vec<Batch>=result.into_iter().map(|(_,_,span)|span).collect();
+        let mut all:Vec<Batch>=result.into_iter().map(|(_,_,span)|span).chain(kept).collect();
         all.extend(sw_result);
         Ok(all)
     }
@@ -374,10 +381,10 @@ mod tests{
         (records,elements,committed,extent,snapshot)
     }
     fn audit(records:&[Record],elements:&[Element],committed:&[[u32;2]],extent:&[u32],s:&Snapshot)->Result<Vec<Batch>,String>{
-        s.check(Plan{records,elements,committed,committed_extent:extent,output:12,places:records.len()})
+        s.check(Plan{records,elements,committed,committed_extent:extent,output:12,places:records.len(),front:0})
     }
     fn audit_within(output:usize,records:&[Record],elements:&[Element],committed:&[[u32;2]],extent:&[u32],s:&Snapshot)->Result<Vec<Batch>,String>{
-        s.check(Plan{records,elements,committed,committed_extent:extent,output,places:records.len()})
+        s.check(Plan{records,elements,committed,committed_extent:extent,output,places:records.len(),front:0})
     }
 
     #[test]

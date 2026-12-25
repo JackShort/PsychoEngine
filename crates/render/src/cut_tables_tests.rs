@@ -101,7 +101,7 @@ impl Rig {
             if let Some(list) = c.skinned_gpu.as_ref().and_then(|s| s.spans.get(&g)) {
                 joints[at..at + list.len()].copy_from_slice(list);
             }
-            assert_eq!(bytemuck::bytes_of(&floors[row]), bytemuck::bytes_of(&floor(&self.groups[g])));
+            assert_eq!(bytemuck::bytes_of(&floors[row]), bytemuck::bytes_of(&floor(&self.groups[g], c.kept.entry(g))));
         }
         let same = |a: &[Record], b: &[Record]| bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b);
         assert!(same(&nodes, &wanted));

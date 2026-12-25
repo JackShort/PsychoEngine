@@ -262,6 +262,8 @@ pub fn group(d:&Device,p:&impl Bind,entries:&[w::BindGroupEntry<'_>])->w::BindGr
     d.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&p.layout(),entries})
 }
 pub fn buf(binding:u32,v:&Buffer)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:v.as_entire_binding()}}
+/// All of a buffer behind its first `from` bytes.
+pub fn behind(binding:u32,v:&Buffer,from:usize)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:w::BindingResource::Buffer(w::BufferBinding{buffer:v,offset:from as u64,size:None})}}
 pub fn tex(binding:u32,v:&TextureView)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:w::BindingResource::TextureView(v)}}
 pub fn sample(binding:u32,v:&w::Sampler)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:w::BindingResource::Sampler(v)}}
 

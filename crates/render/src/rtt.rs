@@ -1205,7 +1205,8 @@ impl Renderer {
         let separate_depth = depth_cut || has_custom_gbuf;
         let cloud_idx = slot.history_idx;
 
-        for (cut, _) in geo.cuts() {
+        for (cut, source, _) in geo.cuts_with_joints() {
+            cut.unpack(&self.device, e, source);
             cut.clear(e, false);
         }
         {
