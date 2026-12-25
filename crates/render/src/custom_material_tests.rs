@@ -3643,6 +3643,97 @@ fn gpu_material_programs_shade_clustered_models() {
     }
 }
 
+/// The pieces of models that stand behind others are left out of a frame, and
+/// no frame may show it: at rest, after a cut, in a fast turn, and with a new
+/// size of the window.
+#[test]
+fn gpu_leaving_out_hidden_pieces_changes_no_pixel() {
+    let plain = MaterialAsset { shading: Some(serde_json::from_value(json!({"family": "standard", "weight": 0., "roughness": 0.5})).unwrap()), ..Default::default() };
+    // One ball of 28,800 triangles stands behind the wall 48 times, and beside it six times.
+    let mut stream = Stream::default();
+    let wall = push_quad(&mut stream, -3., -3., 3., 3., 0.);
+    let (v0, first) = (stream.vertices.len() as u32, stream.indices.len());
+    const N: u32 = 120;
+    for a in 0..=N {
+        for b in 0..=N {
+            let (up, round) = (a as f32 / N as f32 * PI, b as f32 / N as f32 * TAU);
+            let n = vec3(up.sin() * round.cos(), up.cos(), -up.sin() * round.sin());
+            stream.vertices.push(ModelVertex::new(n * 0.4, n, vec2(b as f32, a as f32) / N as f32));
+            if a < N && b < N {
+                let at = v0 + a * (N + 1) + b;
+                stream.indices.extend([at, at + N + 1, at + 1, at + 1, at + N + 1, at + N + 2]);
+            }
+        }
+    }
+    let mut ball = Piece::measure(&stream, first).unwrap();
+    ball.material = Finish { color: [0.8, 0.5, 0.3, 1.0], roughness: 0.5, ..Default::default() };
+    let (mut project, manifest_text, base, code) =
+        headless_piece_fixture(BTreeMap::from([("plain".to_string(), plain)]), BTreeMap::new(), stream, vec![("wall", wall, "plain"), ("ball", ball, "plain")]);
+    project.game.terrain = serde_json::from_value(json!({"form": "void"})).unwrap();
+    let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    let places = (0..47).map(|i| [(i % 4) as f32 - 1.5, (i / 4 % 4) as f32 - 1.5, -1. - (i / 16) as f32]).chain((0..6).map(|i| [if i < 3 { -4. } else { 4. }, (i % 3) as f32 - 1., -1.]));
+    for (i, at) in places.enumerate() {
+        manifest.visuals.slots.push(1);
+        manifest.labels.insert(3000 + i as u32, format!("ball{i}"));
+        let mut entity = serde_json::to_value(project.scene.entities.iter().find(|e| e.id == "ball").unwrap()).unwrap();
+        (entity["id"], entity["name"], entity["components"]["Transform"]) = (json!(format!("ball{i}")), json!(format!("ball{i}")), json!({"translation": at}));
+        project.scene.entities.push(serde_json::from_value(entity).unwrap());
+    }
+    let manifest_text = serde_json::to_string(&manifest).unwrap();
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut shots = vec![];
+    for hide in [false, true] {
+        let level = crate::Level { base: base.clone(), coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 96, 96, 1.0, false, None, None, None, level).expect("open_headless");
+        let (mut frames, mut least, mut late) = (vec![], u64::MAX, 0);
+        for n in 0..120 {
+            let (eye, target) = match n {
+                // Around the side, where the wall hides nothing, and back again.
+                60..70 => ([9., 1., 2.], [0., 0., -2.]),
+                // Once around in 14 frames.
+                80..94 => {
+                    let turn = (n - 80) as f32 / 14. * TAU;
+                    ([0., 0.5, 5.], [5. * turn.sin(), 0.5, 5. - 5. * turn.cos()])
+                }
+                // Close past the wall in long steps, so that whole balls come into sight at once.
+                100..120 => {
+                    let x = (n - 110) as f32 * 1.1;
+                    ([x, 0., 2.], [x, 0., -20.])
+                }
+                _ => ([0., 0.5, 5.], [0., 0., 0.]),
+            };
+            if n == 96 {
+                r.resize(144, 80, 1., None, None);
+            }
+            let view = json!({"eye": eye, "target": target, "fov": 70, "sun": [0.3, 0.5, 0.8], "strength": 3, "jitter": false, "clusterDepth": hide});
+            assert!(r.draw(&game, &view.to_string()).expect("draw"));
+            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+            let report: Value = serde_json::from_str(&r.report()).unwrap();
+            let behind = report.pointer("/geometry/visuals/behind").unwrap_or_else(|| panic!("no report of hidden pieces: {:?}", report.as_object().unwrap().keys())).clone();
+            assert!(hide || behind["active"] == false, "{behind}");
+            if n > 100 {
+                late += behind["late"].as_u64().unwrap();
+            }
+            if (40..60).contains(&n) {
+                least = least.min(behind["triangles"].as_u64().unwrap());
+            }
+            let [width, height] = if n < 96 { [96, 96] } else { [144, 80] };
+            frames.push(crate::render::native::wait(Some(&r.device), r.resolved_pixels(0, 0, width, height)).unwrap());
+        }
+        if hide {
+            assert!(least > 1_000_000, "{least} triangles were left out at rest");
+            assert!(late > 0, "nothing came into sight");
+        }
+        shots.push(frames);
+    }
+    let [all, some] = &shots[..] else { unreachable!() };
+    for (n, (a, b)) in all.iter().zip(some).enumerate() {
+        let wrong = a.chunks(3).zip(b.chunks(3)).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "{wrong} pixels differ in frame {n}");
+        assert!(a.iter().any(|v| *v > 0.01), "frame {n} is black");
+    }
+}
+
 /// Skin and hair ask for the sun in a program of their own. What stands in the
 /// sun must darken them as it darkens a plain wall, on every backend.
 #[cfg(not(target_arch = "wasm32"))]
