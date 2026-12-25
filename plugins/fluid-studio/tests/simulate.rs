@@ -412,11 +412,14 @@ fn marks_drift_with_the_gas() {
 /// Pictures of what the sky and the sun throw back, with a camera that goes
 /// along with the wind.
 fn follow(gpu: &Gpu, source: &str, frames: &[u32]) -> Vec<Vec<f32>> {
+    pictures(gpu, source, frames, Channel::Light)
+}
+fn pictures(gpu: &Gpu, source: &str, frames: &[u32], channel: Channel) -> Vec<Vec<f32>> {
     let folder = std::env::temp_dir().join(format!("fluid-detail-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let doc = doc(source);
     let camera = |f: u32| Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([doc.wind[0] * f as f32 / doc.fps, 0., 0.]), span: Some([1.6, 1.6]), width: 128, height: 128 };
-    let shots: Vec<Shot> = frames.iter().map(|f| Shot { frame: *f, channel: Channel::Light, camera: camera(*f) }).collect();
+    let shots: Vec<Shot> = frames.iter().map(|f| Shot { frame: *f, channel, camera: camera(*f) }).collect();
     let order = Order { doc: doc.clone(), run: folder.join("run"), keep: vec![], shots, passing: true };
     std::fs::write(folder.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
     worker::work(gpu, &folder, &mut |_| Ok(())).unwrap();
@@ -463,6 +466,55 @@ fn crisp_narrows_the_edge_and_leaves_the_rest() {
     // The faint rim outside the edge is gone, and it hid a little.
     assert!((0.8..1.02).contains(&(cover(&sharp) / cover(&soft))));
 }
+
+/// Light of a fire in a picture, and how much it changes from pixel to pixel
+/// sideways and upward.
+fn light(p: &[f32]) -> [f64; 3] {
+    let at = |x: usize, y: usize| f64::from(p[(x + 128 * y) * 4]).min(1.);
+    let mut out = [0.; 3];
+    for (x, y) in (0..127).flat_map(|y| (0..127).map(move |x| (x, y))) {
+        out[0] += at(x, y);
+        out[1] += (at(x + 1, y) - at(x, y)).abs();
+        out[2] += (at(x, y + 1) - at(x, y)).abs();
+    }
+    out
+}
+
+#[test]
+fn licks_draw_flames_out_and_leave_smoke_alone() {
+    let Some((gpu, _turn)) = card() else { return };
+    let with = |recipe: &str, licks: f32| format!("{recipe}\ndetail({{ size: 0.12, depth: 0.7, licks: {licks} }})");
+    let fire = "fluid({ cell: 0.03, seconds: 1.5, fps: 20 })\nground(-0.7)\nsource(\"pan\", cone(0.3, 0.2, 0.1).at(0, -0.6, 0), { fuel: 0.6, heat: 1300, velocity: [0, 1, 0], rough: 1, grain: 0.1 })\nburning({ soot: 0.05 })";
+    let of = |licks: f32| light(&pictures(gpu, &with(fire, licks), &[28], Channel::Glow).remove(0));
+    let (round, drawn) = (of(0.), of(1.));
+    let across = |l: [f64; 3]| l[1] / l[2];
+    println!("light {:.0} and {:.0}, change sideways for each upward {:.2} and {:.2}", round[0], drawn[0], across(round), across(drawn));
+    // Streaks lie side by side, and what is torn away gives no light.
+    assert!(across(drawn) > across(round) * 1.1);
+    assert!((0.4..1.02).contains(&(drawn[0] / round[0])));
+    let smoke = |licks: f32| follow(gpu, &with(DRIFT, licks), &[14]).remove(0);
+    assert!(smoke(0.) == smoke(1.));
+}
+
+#[test]
+fn cracks_cool_the_creases_of_a_fireball() {
+    let Some((gpu, _turn)) = card() else { return };
+    let of = |cracks: f32| pictures(gpu, &format!("{BALL}\ndetail({{ size: 0.35, depth: 0.7, rough: 0.4, crisp: 1, cracks: {cracks} }})"), &[2], Channel::Glow).remove(0);
+    // In the middle of the ball, the darkest tenth against the brightest.
+    let gaps = |p: &[f32]| {
+        let mut all: Vec<f32> = (44..84).flat_map(|y| (44..84).map(move |x| (x, y))).map(|(x, y)| p[(x + 128 * y) * 4]).collect();
+        all.sort_by(f32::total_cmp);
+        let mean = |part: &[f32]| part.iter().sum::<f32>() / part.len() as f32;
+        (mean(&all[..160]), mean(&all[1440..]))
+    };
+    let (whole, cracked) = (gaps(&of(0.)), gaps(&of(0.8)));
+    println!("light in the gaps and on the heads {whole:.3?}, with cracks {cracked:.3?}");
+    // The gaps go dark, and the heads keep most of their light.
+    assert!(cracked.0 / cracked.1 < 0.5 * whole.0 / whole.1);
+    assert!(cracked.1 > 0.5 * whole.1);
+}
+/// Hot black smoke that stands still. Pale smoke would throw light into the cracks.
+const BALL: &str = "fluid({ cell: 0.03, seconds: 0.5, fps: 20 })\nburst(\"ball\", sphere(0.6), { smoke: 3, heat: 2200, rough: 0, seconds: 0.05 })\ngas({ swirl: 0, lift: 0, cool: 0 })\nlook({ smoke: \"#0a0a0a\", density: 30 })";
 
 #[test]
 fn bumps_come_round_with_a_loop() {

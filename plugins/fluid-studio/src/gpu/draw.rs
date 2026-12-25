@@ -44,6 +44,7 @@ struct View {
     back: [f32; 4],
     detail: [f32; 4],
     turns: [f32; 4],
+    flames: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -258,6 +259,7 @@ impl<'a> Painter<'a> {
             back: [at.back, at.back, at.back, 0.4],
             detail: detail.map_or([0.; 4], |d| [d.size, d.size * d.depth / v.cell, d.rough, d.crisp]),
             turns: [v.turns[0], v.turns[1], 0.25 * 0.56 / (soft(detail.map_or(0., |d| d.size * d.depth / v.cell)) as f32).sqrt(), 0.],
+            flames: detail.map_or([0.; 4], |d| [d.licks, d.cracks, 0., 0.]),
         };
         let top = |k: usize| v.most.iter().map(|m| m[k]).fold(0f32, f32::max);
         let still: [f16; 4] = [f16::ZERO; 4];

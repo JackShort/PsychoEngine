@@ -295,6 +295,12 @@ pub struct Detail {
     /// How sharply the gas ends, from 0 as the cells have it to 1 within half a
     /// cell.
     pub crisp: f32,
+    /// How far flames are drawn out into streaks with torn tips, from 0 for the
+    /// round heads of smoke to 1.
+    pub licks: f32,
+    /// How much cooler a crease is than a head, so that burning smoke shows
+    /// bright cells of any shape between dark cracks.
+    pub cracks: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

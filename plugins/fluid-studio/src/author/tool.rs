@@ -37,7 +37,7 @@ pub fn place(db: &Db, doc: &Doc) -> Result<Place> {
     let (player, sha) = desktop::tool(TOOL)?;
     // How it looks changes only the pictures. Of the detail, the simulation
     // only has to know that there is any.
-    let detail = doc.detail.as_ref().map(|_| Detail { size: 0., depth: 0., rough: 0., crisp: 0. });
+    let detail = doc.detail.as_ref().map(|_| Detail { size: 0., depth: 0., rough: 0., crisp: 0., licks: 0., cracks: 0. });
     let bare = Doc { look: Default::default(), detail, ..doc.clone() };
     let key = blake3::hash(format!("{sha}{}", serde_json::to_string(&bare)?).as_bytes()).to_hex()[..24].to_owned();
     Ok(Place { player, run: project::local(&db.root, &format!("{KEPT}/{key}"))? })

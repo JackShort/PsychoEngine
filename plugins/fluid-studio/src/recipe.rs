@@ -391,11 +391,13 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("settle", &mut n.settle, 0., 1000.)?;
             }
             "detail" => {
-                let mut d = Detail { size: 0., depth: 0.5, rough: 0.5, crisp: 0.5 };
+                let mut d = Detail { size: 0., depth: 0.5, rough: 0.5, crisp: 0.5, licks: 0.5, cracks: 0. };
                 c.num("size", &mut d.size, 0.001, 1000.)?;
                 c.num("depth", &mut d.depth, 0., 2.)?;
                 c.num("rough", &mut d.rough, 0., 1.)?;
                 c.num("crisp", &mut d.crisp, 0., 1.)?;
+                c.num("licks", &mut d.licks, 0., 1.)?;
+                c.num("cracks", &mut d.cracks, 0., 1.)?;
                 doc.detail = Some(d);
             }
             "repeat" => {
@@ -501,8 +503,8 @@ mod tests {
     fn detail_follows_the_cells_unless_it_has_a_size() {
         let detail = |more: &str| run(&format!("fluid({{ cell: 0.125 }})\nsource(\"a\", sphere(1), {{ smoke: 1 }})\n{more}"), &Map::new()).unwrap().doc.detail;
         assert_eq!(detail(""), None);
-        assert_eq!(detail("detail()"), Some(Detail { size: 1.25, depth: 0.5, rough: 0.5, crisp: 0.5 }));
-        assert_eq!(detail("detail({ size: 0.5, depth: 1, rough: 0 })"), Some(Detail { size: 0.5, depth: 1., rough: 0., crisp: 0.5 }));
+        assert_eq!(detail("detail()"), Some(Detail { size: 1.25, depth: 0.5, rough: 0.5, crisp: 0.5, licks: 0.5, cracks: 0. }));
+        assert_eq!(detail("detail({ size: 0.5, depth: 1, rough: 0, licks: 1, cracks: 0.7 })"), Some(Detail { size: 0.5, depth: 1., rough: 0., crisp: 0.5, licks: 1., cracks: 0.7 }));
         assert_eq!(fault("source(\"a\", sphere(0.2), { smoke: 1 })\ndetail({ deep: 1 })").code, "unknown_option");
     }
     #[test]

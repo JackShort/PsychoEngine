@@ -21,6 +21,7 @@ struct View{
  back:vec4f,      // how bright the sky is behind the stage; w: share of light that spreads as if it went on straight
  detail:vec4f,    // width of the largest bumps in metres, how deep they go in cells, how much finer ones count, how sharp the edge is
  turns:vec4f,     // how much either set of marks counts
+ flames:vec4f,    // how far flames are drawn out into streaks, how much cooler a crease is
 }
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<storage,read> table:array<u32>;
