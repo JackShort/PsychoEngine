@@ -21,9 +21,11 @@ impl World {
         #[cfg(not(target_arch = "wasm32"))]
         if !q.running && !q.wanted.is_empty() {
             q.running = true;
-            let w = self.clone();
+            let world = Arc::downgrade(self);
             let spawned = std::thread::Builder::new().name("warm cells".into()).spawn(move || {
                 loop {
+                    // Once the last run is over, nobody needs the other cells.
+                    let Some(w) = world.upgrade() else { return };
                     let next = {
                         let mut q = w.queue.lock().unwrap();
                         let next = q.wanted.pop();

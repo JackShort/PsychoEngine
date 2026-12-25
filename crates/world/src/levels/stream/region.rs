@@ -21,7 +21,10 @@ pub struct Region {
 pub(super) struct CachedRegion {
     pub origin: Cell,
     pub span: u32,
-    pub nav: Navigation,
+    /// Without actors and level. The level names its region and that the world, which would then
+    /// hold itself in memory.
+    stage: crate::Stage,
+    ground: crate::navigation::Ground,
     members: Members,
     /// See `frame`. Its entities are those of `members`.
     pub frame: Project,
@@ -208,20 +211,11 @@ impl Region {
     /// What a runtime reads of the region of a stream record. It takes over all that the last
     /// region of this world has in common with this one, and equals that of `build_fresh`.
     pub fn navigation(w: &Arc<World>, live: &Live) -> Result<Navigation> {
-        Self::navigation_with(w, live, |_| ())
-    }
-    /// The same after `finish` has added what depends on the run. The world keeps the result for
-    /// the next region, so a change made any later would have to copy the whole stage.
-    pub(crate) fn navigation_with(w: &Arc<World>, live: &Live, finish: impl FnOnce(&mut Navigation)) -> Result<Navigation> {
         // Without the last region, as after an error, the next one is built from the catalogue.
         let last = w.region_cache.lock().unwrap().take();
         match last {
-            Some(last) => Self::follow(w, live, last, finish),
-            None => {
-                let mut nav = Self::build_fresh(w, live, None)?.1;
-                finish(&mut nav);
-                Ok(nav)
-            }
+            Some(last) => Self::follow(w, live, last),
+            None => Ok(Self::build_fresh(w, live, None)?.1),
         }
     }
 
@@ -268,15 +262,25 @@ impl Region {
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
         stage.level = Some(region.context(count)?);
-        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone(), members, frame });
+        region.keep(&nav, members, frame);
         Ok((project, nav))
     }
 
+    /// Leave behind what the next region takes over.
+    fn keep(&self, nav: &Navigation, members: Members, mut frame: Project) {
+        let Some(stage) = nav.stage.as_deref() else { return };
+        let entities = std::mem::take(&mut frame.scene.entities);
+        let stage = stage.follow_stream(&self.world.project, &frame, stage.walk.clone());
+        frame.scene.entities = entities;
+        *self.world.region_cache.lock().unwrap() =
+            Some(CachedRegion { origin: self.origin, span: self.span, stage, ground: nav.ground.clone(), members, frame });
+    }
+
     /// The last region of this world with what has changed since.
-    fn follow(w: &Arc<World>, live: &Live, last: CachedRegion, finish: impl FnOnce(&mut Navigation)) -> Result<Navigation> {
+    fn follow(w: &Arc<World>, live: &Live, last: CachedRegion) -> Result<Navigation> {
         let started = now_ms();
         let cells = live.cells();
-        let CachedRegion { origin: prev_origin, span: prev_span, mut nav, members, mut frame } = last;
+        let CachedRegion { origin: prev_origin, span: prev_span, stage: prev, ground: clearance, members, mut frame } = last;
         let had = std::mem::take(&mut frame.scene.entities);
         let (members, entities) = collect_entities(w, live, Some((prev_origin, members, had)))?;
         let count = entities.len();
@@ -289,11 +293,7 @@ impl Region {
         }
         let same_patch = prev_origin == live.origin && prev_span == span;
         let terrain = if same_patch {
-            nav.stage
-                .as_ref()
-                .ok_or("streaming requires a gameplay stage")?
-                .terrain
-                .clone()
+            prev.terrain.clone()
         } else {
             ground(w, live.origin, span)?
         };
@@ -303,11 +303,7 @@ impl Region {
             .play
             .as_ref()
             .and_then(|p| p.navigation.as_ref());
-        let prev_walk = nav
-            .stage
-            .as_ref()
-            .and_then(|s| s.walk.as_ref().ok())
-            .and_then(|w| w.as_deref());
+        let prev_walk = prev.walk.as_ref().ok().and_then(|w| w.as_deref());
         let walk = match (play_nav, prev_walk) {
             (Some(config), Some(prev_mesh)) => {
                 content::update_with_terrain(prev_mesh, w, live, config, Some(&terrain))?
@@ -318,8 +314,7 @@ impl Region {
             (None, _) => None,
         };
         fill(w, &mut frame, entities, terrain)?;
-        let last = nav.stage.take().ok_or("streaming requires a gameplay stage")?;
-        let mut stage = last.follow_stream(&w.project, &frame, Ok(walk));
+        let mut stage = prev.follow_stream(&w.project, &frame, Ok(walk));
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
@@ -332,12 +327,11 @@ impl Region {
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
         stage.level = Some(region.context(count)?);
-        nav.stage = Some(Arc::new(stage));
+        let mut nav = Navigation { stage: Some(Arc::new(stage)), ground: clearance, ..Default::default() };
         if scripted(&w.project) {
             nav.follow_scene(&frame, !same_patch);
         }
-        finish(&mut nav);
-        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone(), members, frame });
+        region.keep(&nav, members, frame);
         Ok(nav)
     }
 

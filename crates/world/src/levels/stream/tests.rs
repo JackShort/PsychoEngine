@@ -68,7 +68,7 @@ fn follows_like_a_fresh_build(r: &Run) {
         [format!("{stage:#?}"), bound, format!("{:?} {:?} {clearance:?}", nav.solids, nav.sensors),
             format!("{} {:?}", level.members, level.references)]
     };
-    for (a, b) in shown(&followed.nav).iter().zip(shown(&fresh)) {
+    for (a, b) in shown(&r.nav).iter().zip(shown(&fresh)) {
         for (a, b) in a.lines().zip(b.lines()) {
             assert_eq!(a, b, "tick {}", r.state.tick);
         }
@@ -247,6 +247,11 @@ fn a_moved_actor_parks_when_its_cell_leaves_and_returns_with_its_pose() {
     let back = Address::new(live(&t).origin, t.state.play.as_ref().unwrap().poses[&cart].translation, 32).unwrap();
     assert_eq!(back.cell, moved.cell);
     assert!((0..3).all(|i| (back.local[i] - moved.local[i]).abs() < 1e-3), "{back:?} {moved:?}");
+    // The region that a world keeps for the next one doesn't keep the world. Another thread may
+    // still be preparing a cell.
+    let world = Arc::downgrade(&t.stream_world().unwrap());
+    drop(t);
+    assert!((0..2000).any(|_| world.strong_count() == 0 || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
 }
 
 #[test]

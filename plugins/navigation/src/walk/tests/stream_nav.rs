@@ -211,6 +211,11 @@ fn restart_reuses_only_the_matching_catalog_and_reopens_the_original_region() {
             .unwrap()
             .digest()
     );
+
+    // Nothing keeps a world after its last run but the cell that another thread may be preparing.
+    let world = Arc::downgrade(&original);
+    drop((r, copy, original, warm));
+    assert!((0..2000).any(|_| world.strong_count() == 0 || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
 }
 
 #[test]

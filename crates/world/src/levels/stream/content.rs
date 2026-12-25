@@ -184,6 +184,12 @@ fn warm(w: &World, cells: &[Cell]) {
     });
 }
 
+/// Whether a cell is there, for a mesh that the world itself keeps.
+fn exists(w: &Arc<World>) -> Arc<dyn Fn(Cell) -> bool + Send + Sync> {
+    let world = Arc::downgrade(w);
+    Arc::new(move |c| world.upgrade().is_some_and(|w| w.exists(c)))
+}
+
 pub(super) fn assemble_with_terrain(
     w: &Arc<World>,
     live: &Live,
@@ -196,8 +202,6 @@ pub(super) fn assemble_with_terrain(
     for c in live.cells() {
         tiles.push((c, w.tile(c)?.ok_or("missing navigation tile")?));
     }
-    let world = w.clone();
-    let exists: Arc<dyn Fn(Cell) -> bool + Send + Sync> = Arc::new(move |c| world.exists(c));
     Ok(Some(Arc::new(tiles::assemble_in(
         config,
         w.size(),
@@ -206,7 +210,7 @@ pub(super) fn assemble_with_terrain(
         w.project.game.environment.water_y,
         terrain,
         &tiles,
-        exists,
+        exists(w),
     )?)))
 }
 
@@ -222,8 +226,6 @@ pub(super) fn update_with_terrain(
     for c in live.cells() {
         tiles.push((c, w.tile(c)?.ok_or("missing navigation tile")?));
     }
-    let world = w.clone();
-    let exists: Arc<dyn Fn(Cell) -> bool + Send + Sync> = Arc::new(move |c| world.exists(c));
     Ok(Some(Arc::new(tiles::update_in(
         prev,
         config,
@@ -233,6 +235,6 @@ pub(super) fn update_with_terrain(
         w.project.game.environment.water_y,
         terrain,
         &tiles,
-        exists,
+        exists(w),
     )?)))
 }
