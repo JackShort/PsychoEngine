@@ -16,12 +16,26 @@ pub struct Region {
     pub stats: Value,
 }
 
-/// Pure cached state of the last built region on a `World`, enabling
-/// incremental stage, terrain, and navigation updates without full rebuilds.
+/// The last built region of a `World`. The next one takes over from it all that both have in
+/// common, so that only what changed costs time.
 pub(super) struct CachedRegion {
     pub origin: Cell,
     pub span: u32,
     pub nav: Navigation,
+    members: Members,
+    /// See `frame`. Its entities are those of `members`.
+    pub frame: Project,
+}
+
+/// Whose entities a region has, in their order.
+#[derive(Default)]
+struct Members {
+    /// How many shared ones come first.
+    shared: usize,
+    /// Every live cell with the number of its entities. Those of the visitors come last.
+    cells: Vec<(Cell, usize)>,
+    /// Sorted, as in `Live`.
+    absent: Vec<String>,
 }
 
 /// Cells per edge of a patch centred on `origin` that covers `cells` on `origin`'s stratum.
@@ -51,29 +65,59 @@ fn scripted(p: &Project) -> bool {
     p.game.play.as_ref().is_none_or(|v| v.navigation.is_none() || v.sdk.is_some())
 }
 
-fn collect_entities(w: &World, live: &Live) -> Result<Vec<crate::Entity>> {
+/// The entities of a region. Those that the last region had too are moved over from it, because
+/// copying the entities of all live cells takes longer than all the rest.
+fn collect_entities(w: &World, live: &Live, last: Option<(Cell, Members, Vec<crate::Entity>)>) -> Result<(Members, Vec<crate::Entity>)> {
     let p = &w.project;
     let size = w.size();
-    let cells = live.cells();
     let skip = live.absent.iter().cloned().collect::<Set<_>>();
-    let mut entities = w
-        .shared
-        .iter()
-        .map(|&i| {
+    let (origin, old, had) = last.unwrap_or_default();
+    let mut had = had.into_iter();
+    let mut entities = Vec::with_capacity(had.len());
+    entities.extend(had.by_ref().take(old.shared));
+    if entities.is_empty() {
+        entities.extend(w.shared.iter().map(|&i| {
             let mut e = p.scene.entities[i].clone();
             // Only a pose moves along when the frame origin moves, so shared scenery needs one too.
             if w.scenery.contains(&i) {
                 e.components.driver = Some(crate::Driver { receive: Some(false), ..Default::default() });
             }
             e
-        })
-        .collect::<Vec<_>>();
-    if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
-        entities[..=index].rotate_right(1)
+        }));
+        if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
+            entities[..=index].rotate_right(1)
+        }
     }
-    for &c in &cells {
-        let content = w.content(c)?;
-        entities.extend(content.placed(live.origin, size, &skip));
+    let mut members = Members { shared: entities.len(), cells: Vec::with_capacity(live.cells.len()), absent: live.absent.clone() };
+    // Cells that miss other actors than before.
+    let turned = |a: &[String], b: &[String]| a.iter().filter(|id| b.binary_search(id).is_err()).filter_map(|id| w.home(id)).collect::<Vec<_>>();
+    let turned = [turned(&old.absent, &live.absent), turned(&live.absent, &old.absent)].concat();
+    // Both lists are sorted by cell.
+    let mut before = old.cells.into_iter().peekable();
+    for r in &live.cells {
+        let c = r.cell;
+        while let Some((_, n)) = before.next_if(|v| v.0 < c) {
+            had.by_ref().take(n).for_each(drop);
+        }
+        let start = entities.len();
+        let held = before.next_if(|v| v.0 == c).map(|(_, n)| had.by_ref().take(n));
+        match held {
+            Some(held) if !turned.contains(&c) => {
+                entities.extend(held);
+                if origin != live.origin {
+                    let content = w.content(c)?;
+                    let roots = content.trees.iter().map(|&(i, _)| &content.entities[i]).filter(|e| !skip.contains(&e.id));
+                    for (e, root) in entities[start..].iter_mut().filter(|e| e.parent.is_none()).zip(roots) {
+                        e.components.transform.translation = place(c, root.components.transform.translation, live.origin, size);
+                    }
+                }
+            }
+            held => {
+                held.into_iter().flatten().for_each(drop);
+                entities.extend(w.content(c)?.placed(live.origin, size, &skip));
+            }
+        }
+        members.cells.push((c, entities.len() - start));
     }
     for id in &live.visitors {
         let home = w.home(id).ok_or_else(|| format!("visitor {id} has no home cell"))?;
@@ -91,33 +135,25 @@ fn collect_entities(w: &World, live: &Live) -> Result<Vec<crate::Entity>> {
             entities.push(e)
         }
     }
-    Ok(entities)
+    Ok((members, entities))
 }
 
-/// The game and the scene of a region. The assets, materials and scripts that they name are only in
-/// the project of the world, because copying those takes much longer than all the rest.
-fn frame(
-    w: &World,
-    entities: Vec<crate::Entity>,
-    terrain: crate::Terrain,
-) -> Result<(Project, Option<crate::navigation::walk::Config>)> {
+/// The game and the scene of a region, still without entities and ground. The assets, materials and
+/// scripts that they name are only in the project of the world, because copying those takes much
+/// longer than all the rest.
+fn frame(w: &World) -> Result<Project> {
     let p = &w.project;
     let mut game = p.game.clone();
     let play = game.play.as_mut().ok_or("levels require game.play")?;
     play.levels = None;
-    let navigation = play.navigation.take();
-    let shared_ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
-    play.physics
-        .joints
-        .retain(|j| shared_ids.contains(j.a.as_str()) && shared_ids.contains(j.b.as_str()));
-    game.terrain = Some(terrain);
+    play.navigation = None;
     game.scene = w.levels.initial.clone();
-    let project = Project {
+    Ok(Project {
         game,
         scene: crate::Scene {
             schema: p.scene.schema,
             scene: w.levels.initial.clone(),
-            entities,
+            entities: vec![],
             instances: Map::new(),
             prefabs: Map::new(),
             prefab_trees: Map::new(),
@@ -133,19 +169,26 @@ fn frame(
         scripts: Map::new(),
         routes: Map::new(),
         ui: Value::Null,
-    };
-    Ok((project, navigation))
+    })
+}
+/// Put the entities and the ground of now into a frame.
+fn fill(w: &World, frame: &mut Project, entities: Vec<crate::Entity>, terrain: crate::Terrain) -> Result<()> {
+    let mut joints = w.project.game.play.as_ref().map(|v| v.physics.joints.clone()).unwrap_or_default();
+    if !joints.is_empty() {
+        let ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
+        joints.retain(|j| ids.contains(j.a.as_str()) && ids.contains(j.b.as_str()));
+    }
+    frame.game.play.as_mut().ok_or("levels require game.play")?.physics.joints = joints;
+    frame.game.terrain = Some(terrain);
+    frame.scene.entities = entities;
+    frame.scene.places = Default::default();
+    Ok(())
 }
 
 /// A region as a project of its own.
-fn make_project(
-    w: &World,
-    entities: Vec<crate::Entity>,
-    terrain: crate::Terrain,
-    initial: Option<&str>,
-) -> Result<(Project, Option<crate::navigation::walk::Config>)> {
+fn make_project(w: &World, frame: &Project, initial: Option<&str>) -> Result<Project> {
     let p = &w.project;
-    let (mut project, navigation) = frame(w, entities, terrain)?;
+    let mut project = frame.clone();
     if let Some(name) = initial {
         let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
         let play = project.game.play.as_mut().ok_or("levels require game.play")?;
@@ -158,16 +201,27 @@ fn make_project(
     project.material_instances = p.material_instances.clone();
     project.kits = p.kits.clone();
     project.scripts = p.scripts.clone();
-    Ok((project, navigation))
+    Ok(project)
 }
 
 impl Region {
     /// What a runtime reads of the region of a stream record. It takes over all that the last
     /// region of this world has in common with this one, and equals that of `build_fresh`.
     pub fn navigation(w: &Arc<World>, live: &Live) -> Result<Navigation> {
-        match Self::follow(w, live)? {
-            Some(nav) => Ok(nav),
-            None => Ok(Self::build_fresh(w, live, None)?.1),
+        Self::navigation_with(w, live, |_| ())
+    }
+    /// The same after `finish` has added what depends on the run. The world keeps the result for
+    /// the next region, so a change made any later would have to copy the whole stage.
+    pub(crate) fn navigation_with(w: &Arc<World>, live: &Live, finish: impl FnOnce(&mut Navigation)) -> Result<Navigation> {
+        // Without the last region, as after an error, the next one is built from the catalogue.
+        let last = w.region_cache.lock().unwrap().take();
+        match last {
+            Some(last) => Self::follow(w, live, last, finish),
+            None => {
+                let mut nav = Self::build_fresh(w, live, None)?.1;
+                finish(&mut nav);
+                Ok(nav)
+            }
         }
     }
 
@@ -176,8 +230,8 @@ impl Region {
     pub fn build_fresh(w: &Arc<World>, live: &Live, initial: Option<&str>) -> Result<(Project, Navigation)> {
         let started = now_ms();
         let cells = live.cells();
-        let entities = collect_entities(w, live)?;
-        let members = entities.len();
+        let (members, entities) = collect_entities(w, live, None)?;
+        let count = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
         if span * n + 3 > 4097 {
@@ -185,14 +239,15 @@ impl Region {
                 "a live region of {span} cells per edge exceeds the 4097-sample ground patch. Lower cells.stream release or cells.terrain.segments"
             ));
         }
-        let terrain = ground(w, live.origin, span)?;
-        let (project, navigation) = make_project(w, entities, terrain, initial)?;
+        let mut frame = frame(w)?;
+        fill(w, &mut frame, entities, ground(w, live.origin, span)?)?;
+        let project = make_project(w, &frame, initial)?;
         let mut nav = if scripted(&w.project) {
             Navigation::cook(&project)
         } else {
             Navigation { stage: Some(Arc::new(crate::Stage::from_project(&project))), ..Default::default() }
         };
-        let walk = match &navigation {
+        let walk = match w.project.game.play.as_ref().and_then(|p| p.navigation.as_ref()) {
             Some(config) => content::assemble_with_terrain(w, live, config, Some(project.game.terrain()))?,
             None => None,
         };
@@ -204,7 +259,7 @@ impl Region {
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
-            "entities": project.scene.entities.len(),
+            "entities": count,
             "actors": stage.actors.len(),
             "span": span,
             "groundSamples": (span * n + 3).pow(2),
@@ -212,24 +267,19 @@ impl Region {
             "buildMs": now_ms() - started
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
-        stage.level = Some(region.context(members)?);
-        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone() });
+        stage.level = Some(region.context(count)?);
+        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone(), members, frame });
         Ok((project, nav))
     }
 
-    /// The last region of this world with what has changed since. `None` without one.
-    fn follow(w: &Arc<World>, live: &Live) -> Result<Option<Navigation>> {
-        let prev = {
-            let guard = w.region_cache.lock().unwrap();
-            let Some(cached) = guard.as_ref() else {
-                return Ok(None);
-            };
-            (cached.origin, cached.span, cached.nav.clone())
-        };
+    /// The last region of this world with what has changed since.
+    fn follow(w: &Arc<World>, live: &Live, last: CachedRegion, finish: impl FnOnce(&mut Navigation)) -> Result<Navigation> {
         let started = now_ms();
         let cells = live.cells();
-        let entities = collect_entities(w, live)?;
-        let members = entities.len();
+        let CachedRegion { origin: prev_origin, span: prev_span, mut nav, members, mut frame } = last;
+        let had = std::mem::take(&mut frame.scene.entities);
+        let (members, entities) = collect_entities(w, live, Some((prev_origin, members, had)))?;
+        let count = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
         if span * n + 3 > 4097 {
@@ -237,7 +287,6 @@ impl Region {
                 "a live region of {span} cells per edge exceeds the 4097-sample ground patch. Lower cells.stream release or cells.terrain.segments"
             ));
         }
-        let (prev_origin, prev_span, mut nav) = prev;
         let same_patch = prev_origin == live.origin && prev_span == span;
         let terrain = if same_patch {
             nav.stage
@@ -268,14 +317,13 @@ impl Region {
             }
             (None, _) => None,
         };
-        let (frame, _) = frame(w, entities, terrain)?;
-        let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;
-        let stage = Arc::make_mut(stage);
-        stage.follow_stream(&w.project, &frame, Ok(walk));
+        fill(w, &mut frame, entities, terrain)?;
+        let last = nav.stage.take().ok_or("streaming requires a gameplay stage")?;
+        let mut stage = last.follow_stream(&w.project, &frame, Ok(walk));
         let key = live.key();
         let stats = json!({
             "cells": cells.len(),
-            "entities": members,
+            "entities": count,
             "actors": stage.actors.len(),
             "span": span,
             "groundSamples": (span * n + 3).pow(2),
@@ -283,17 +331,14 @@ impl Region {
             "buildMs": now_ms() - started
         });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
-        stage.level = Some(region.context(members)?);
+        stage.level = Some(region.context(count)?);
+        nav.stage = Some(Arc::new(stage));
         if scripted(&w.project) {
-            let plugins = stage.native_plugins.clone();
-            nav.follow_scene(&frame, &plugins, !same_patch);
+            nav.follow_scene(&frame, !same_patch);
         }
-        *w.region_cache.lock().unwrap() = Some(CachedRegion {
-            origin: live.origin,
-            span,
-            nav: nav.clone(),
-        });
-        Ok(Some(nav))
+        finish(&mut nav);
+        *w.region_cache.lock().unwrap() = Some(CachedRegion { origin: live.origin, span, nav: nav.clone(), members, frame });
+        Ok(nav)
     }
 
     fn context(self: &Arc<Self>, members: usize) -> Result<Context> {

@@ -53,12 +53,18 @@ const IDLE: &str = "return {step(f){return {}}}";
 fn follows_like_a_fresh_build(r: &Run) {
     let w = r.stream_world().unwrap();
     let followed = w.region_cache.lock().unwrap().take().unwrap();
-    let (_, fresh) = Region::build_fresh(&w, live(r), None).unwrap();
+    let (_, mut fresh) = Region::build_fresh(&w, live(r), None).unwrap();
+    let shift = r.frame_shift();
+    let made = w.region_cache.lock().unwrap().take().unwrap().frame;
+    assert!(followed.frame.scene.entities == made.scene.entities, "tick {}", r.state.tick);
+    assert_eq!(followed.frame.game.play, made.game.play);
+    w.place_shared_discs(&mut fresh, shift);
+    Arc::make_mut(fresh.stage.as_mut().unwrap()).follow_frame(shift);
     let shown = |nav: &crate::Navigation| {
         let mut stage = crate::Stage::clone(nav.stage.as_deref().unwrap());
         let bound = std::mem::take(&mut stage.timelines).bound();
         let level = stage.level.take().unwrap();
-        let clearance = nav.ground.as_ref().map(|g| [[0, 0], [900, -400], [-700, 650]].map(|[x, z]| g.distance(crate::Pos(x, z))));
+        let clearance = nav.ground.get().map(|g| [[0, 0], [900, -400], [-700, 650]].map(|[x, z]| g.distance(crate::Pos(x, z))));
         [format!("{stage:#?}"), bound, format!("{:?} {:?} {clearance:?}", nav.solids, nav.sensors),
             format!("{} {:?}", level.members, level.references)]
     };
@@ -98,6 +104,8 @@ fn live_set_rule_loads_near_cells_and_keeps_them_with_hysteresis() {
     assert!(corner.iter().all(|v| w.exists(v.0)));
     assert_eq!(parse(&name([-3, 0, 2147483647])), Some([-3, 0, 2147483647]));
     assert_eq!(parse("c1_2"), None);
+    assert_eq!(parse(&name([i32::MIN, 0, 10])), Some([i32::MIN, 0, 10]));
+    assert!(["c01_0_0", "c+1_0_0", "c-0_0_0", "c-01_0_0", "c1_0_0_0", "c1_0_", "c1_0_-", "1_0_0"].iter().all(|v| parse(v).is_none()));
 }
 
 #[test]
@@ -225,7 +233,16 @@ fn a_moved_actor_parks_when_its_cell_leaves_and_returns_with_its_pose() {
     let mut walk = p.clone();
     walk.scripts.insert("main".into(), PUSH.replace("const out={actors:{}}", "const out={actors:{}};if(f.tick>220&&f.tick<400)out.actors.hero={velocity:[30,0,0]};if(f.tick>=400&&f.tick<580)out.actors.hero={velocity:[-30,0,0]};if(f.tick>=580)out.actors.hero={velocity:[0,0,0]}"));
     let mut t = run(&walk);
-    t.advance(700).unwrap();
+    let (mut key, mut away) = (live(&t).key(), 0);
+    for _ in 0..700 {
+        t.step().unwrap();
+        if live(&t).key() != key {
+            key = live(&t).key();
+            away += usize::from(!live(&t).absent.is_empty() || !live(&t).visitors.is_empty());
+            follows_like_a_fresh_build(&t);
+        }
+    }
+    assert!(away > 0);
     assert!(t.events.iter().any(|e| e.kind == "level.parked" && e.detail.contains(&cart) && e.detail.contains("\"kept\":true")));
     let back = Address::new(live(&t).origin, t.state.play.as_ref().unwrap().poses[&cart].translation, 32).unwrap();
     assert_eq!(back.cell, moved.cell);

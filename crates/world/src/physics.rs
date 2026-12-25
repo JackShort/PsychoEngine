@@ -1634,7 +1634,8 @@ fn bounded(a: [f32; 3], limit: f32) -> bool {
 /// of its actor. A run refuses to start without it.
 pub fn check_hit_regions(p: &crate::Project) -> Result<()> {
     if p.game.play.as_ref().is_some_and(|play| !play.physics.hit_regions.is_empty()) {
-        animated::Catalog::prepare(p, p, Default::default())?;
+        let cast = crate::arcade::Cast::new(p.uses_scene_graph(), &p.scene.entities);
+        animated::Catalog::prepare(p, p, &cast, Default::default())?;
     }
     Ok(())
 }

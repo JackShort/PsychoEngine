@@ -294,8 +294,11 @@ impl World {
         self.homes.get(id).map(|h| h.cell).or_else(|| self.stamped_home(id))
     }
     fn stamped_home(&self, id: &str) -> Option<Cell> {
-        let cell = stamp::home(id)?;
-        (self.stamped.contains(id.split('.').next()?) && self.exists(cell)).then_some(cell)
+        // Reading the cell takes much longer than this look, and every tick asks for every actor.
+        if !self.stamped.contains(id.split('.').next()?) {
+            return None;
+        }
+        stamp::home(id).filter(|&c| self.exists(c))
     }
     /// Those of `actors` that may have left their home cell, with that cell:
     /// authored roots that can move, and everything from a stamp.

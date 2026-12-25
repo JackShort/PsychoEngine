@@ -923,9 +923,8 @@ fn replace_body_false_returns_both_body_and_hit_regions_and_update_stream_refres
     assert_eq!(only_hr.len(), 1);
     assert_eq!(only_hr[0].region.as_deref(), Some("pelvis"));
 
-    // Stage::update_stream preserves/refreshes animated models cleanly across streamed region swaps.
-    let mut streamed = stage.clone();
-    streamed.follow_stream(&project, &project, Ok(None));
+    // Stage::follow_stream preserves/refreshes animated models cleanly across streamed region swaps.
+    let streamed = stage.follow_stream(&project, &project, Ok(None));
     let head = play
         .query_physics(&streamed, 0, &ray_hr([0., 1.78, 3.], [0., 0., -1.], true))
         .unwrap();

@@ -26,18 +26,19 @@ pub(super) fn matching_navigation(
         if region.key == live.key() {
             return Ok(None);
         }
-        let mut nav = levels::stream::Region::navigation(&region.world, live)?;
         let shift = region.world.cell(&active.id).map(|opened| {
             levels::stream::offset(opened, live.origin, region.world.size()).map(|v| v as f32)
         });
-        if let Some(shift) = shift {
-            region.world.place_shared_discs(&mut nav, shift);
-        }
-        if let Some(stage) = nav.stage.as_mut() {
-            let stage = std::sync::Arc::make_mut(stage);
-            stage.native_plugins = plugins;
-            stage.follow_frame(shift.unwrap_or_default());
-        }
+        let nav = levels::stream::Region::navigation_with(&region.world, live, |nav| {
+            if let Some(shift) = shift {
+                region.world.place_shared_discs(nav, shift);
+            }
+            if let Some(stage) = nav.stage.as_mut() {
+                let stage = std::sync::Arc::make_mut(stage);
+                stage.native_plugins = plugins;
+                stage.follow_frame(shift.unwrap_or_default());
+            }
+        })?;
         return Ok(Some(nav));
     }
     if base

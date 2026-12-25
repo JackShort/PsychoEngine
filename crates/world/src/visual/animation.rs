@@ -1270,7 +1270,7 @@ struct Binding {
 }
 #[derive(Debug, Clone, Default)]
 pub struct Timelines {
-    clips: BTreeMap<String, Motion>,
+    clips: crate::Lent<BTreeMap<String, Motion>>,
     indexes: BTreeMap<String, std::sync::Arc<MotionIndex>>,
     graphs: BTreeMap<String, std::sync::Arc<graph::Compiled>>,
     actors: BTreeMap<String, Binding>,
@@ -1285,13 +1285,17 @@ impl Timelines {
     }
     /// The same animations for another scene of `source`, as if made anew for it. What was read of a
     /// model stays, also while nothing shows it.
-    pub(crate) fn follow(&mut self, source: &Project, entities: &[crate::Entity]) {
+    pub(crate) fn follow(&self, source: &Project, entities: &[crate::Entity]) -> Self {
+        let mut next = Self::default();
         if self.invalid.is_some() {
-            *self = Self::default();
-            self.compile_graphs(source);
+            next.compile_graphs(source);
+        } else {
+            next.clips = self.clips.clone();
+            next.indexes = self.indexes.clone();
+            next.graphs = self.graphs.clone();
         }
-        self.actors.clear();
-        self.bind(source, entities);
+        next.bind(source, entities);
+        next
     }
     /// What depends on the scene, for a comparison.
     #[cfg(test)]

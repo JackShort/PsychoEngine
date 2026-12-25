@@ -232,9 +232,14 @@ pub fn name(c: Cell) -> String {
 }
 /// Inverse of `name`.
 pub fn parse(s: &str) -> Option<Cell> {
-    let mut it = s.strip_prefix('c')?.split('_').map(|v| v.parse::<i32>().ok());
+    // Only the digits that `name` writes: no `+1`, `01` or `-0`.
+    let number = |v: &str| {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        (v == "0" || matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))).then(|| v.parse::<i32>().ok())?
+    };
+    let mut it = s.strip_prefix('c')?.split('_').map(number);
     let c = [it.next()??, it.next()??, it.next()??];
-    (it.next().is_none() && name(c) == s).then_some(c)
+    it.next().is_none().then_some(c)
 }
 /// Squared distance in metres from a focus to the box of a cell.
 pub fn gap2(focus: &Address, cell: Cell, size: u32) -> f64 {

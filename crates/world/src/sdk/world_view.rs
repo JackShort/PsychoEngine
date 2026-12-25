@@ -500,12 +500,8 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
     let Some(member) = scene.members.get(id) else {
         return Ok(Val::undefined());
     };
-    let plan = scene
-        .stage
-        .plan
-        .as_ref()
-        .ok_or("missing SDK plan for world view")?;
-    let tags = plan.tags.get(id).map_or(&[][..], Vec::as_slice);
+    scene.stage.plan.as_ref().ok_or("missing SDK plan for world view")?;
+    let tags = scene.stage.actor_tags.get(id).map_or(&[][..], Vec::as_slice);
     let layer = scene.physics.body(id).map_or(0, |b| b.layer);
 
     match &scope.mode {
@@ -1254,7 +1250,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         region = places.map(|places| (places, lo, hi));
     }
     let stage = scene.stage.clone();
-    let plan = stage.plan.as_ref().ok_or("missing SDK plan for query")?;
+    stage.plan.as_ref().ok_or("missing SDK plan for query")?;
     // Every query counts all visible actors, however few of them it looks at.
     let (before, all) = (scene.world.visits, scene.world.visible.len());
     let after = visited(&mut scene.world.visits, all)?;
@@ -1265,7 +1261,7 @@ fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value)
         let id = &scene.world.visible[idx];
         scene.world.visits = before + idx as u32 + 1;
         if let Some(want_tag) = tag {
-            let tags = plan.tags.get(id).map_or(&[][..], Vec::as_slice);
+            let tags = stage.actor_tags.get(id).map_or(&[][..], Vec::as_slice);
             if !tags.iter().any(|t| t == want_tag) {
                 continue;
             }
@@ -1652,7 +1648,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     }
                     filter_tags = Some(list);
                 }
-                let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
+                s.stage.plan.as_ref().ok_or("missing SDK plan")?;
                 let mut matched_ids: Vec<&str> = Vec::new();
                 let hierarchy = &s.stage.hierarchy;
                 let mut next: Vec<(&str, usize)> = Vec::new();
@@ -1674,7 +1670,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                     let ok = match filter_tags.as_deref() {
                         None | Some([]) => true,
                         Some(want) => {
-                            let at = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
+                            let at = s.stage.actor_tags.get(k).map_or(&[][..], Vec::as_slice);
                             want.iter().any(|w| at.iter().any(|t| t == w))
                         }
                     };
@@ -1705,7 +1701,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 if !s.world.visible.contains(&root_id) {
                     return Ok(Val::null());
                 }
-                let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
+                s.stage.plan.as_ref().ok_or("missing SDK plan")?;
                 let exact_prefixed = format!("{root_id}--{needle}");
                 let suffix = format!("--{needle}");
                 let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -1736,7 +1732,7 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                         }
                     }
                     for &k in &level {
-                        let tags = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
+                        let tags = s.stage.actor_tags.get(k).map_or(&[][..], Vec::as_slice);
                         if tags.iter().any(|t| t == &needle) {
                             let member = &s.members[k];
                             return handle_val(cx, &member.handle);

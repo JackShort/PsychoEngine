@@ -197,7 +197,7 @@ impl To{
                 for eid in entities{
                     let Some(member)=store.members.get(&eid)else{continue};
                     if !tags.is_empty(){
-                        let etags=plan.tags.get(&eid).map(Vec::as_slice).unwrap_or(&[]);
+                        let etags=stage.actor_tags.get(&eid).map(Vec::as_slice).unwrap_or(&[]);
                         if !tags.iter().any(|t|etags.contains(t)){continue}
                     }
                     list.extend(member.bindings.iter().filter(|(_,b)|hears(b)).map(|(k,_)|format!("{eid}/{k}")));

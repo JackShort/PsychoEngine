@@ -44,7 +44,7 @@ pub(crate) type Bound = BTreeMap<String, Arc<BoundAsset>>;
 
 /// Models for the linked ragdoll actors that have a pose binding. The assets come from
 /// `source`. `bound` keeps what was read for [`Catalog::prepare`].
-pub(crate) fn prepare(source: &Project, p: &Project, bound: &mut Bound) -> Result<Models> {
+pub(crate) fn prepare(source: &Project, p: &Project, cast: &crate::arcade::Cast, bound: &mut Bound) -> Result<Models> {
     let mut models = Models::new();
     let Some(play) = p.game.play.as_ref() else {
         return Ok(models);
@@ -52,7 +52,7 @@ pub(crate) fn prepare(source: &Project, p: &Project, bound: &mut Bound) -> Resul
     let mut total = 0;
     for link in &play.physics.ragdolls {
         let fail = |e: String| format!("ragdolls.{}: {e}", link.actor);
-        let Some(entity) = p.by_id(&link.actor) else {
+        let Some(entity) = cast.find(&link.actor) else {
             continue;
         };
         let Some(visual) = entity.components.visual.as_ref() else {
@@ -281,7 +281,7 @@ fn transform_mat(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
 }
 
 fn anchor_from_entities(
-    by_id: &BTreeMap<&str, &Entity>,
+    cast: &crate::arcade::Cast,
     terrain: &Terrain,
     entity: &Entity,
 ) -> Result<placement::Anchor> {
@@ -312,7 +312,7 @@ fn anchor_from_entities(
         if controller.is_none() {
             relative = local * relative;
         }
-        current = *by_id.get(parent).ok_or("missing visual parent")?;
+        current = cast.find(parent).ok_or("missing visual parent")?;
     }
     let fallback = ancestors.into_iter().rev().reduce(|a, b| a * b).unwrap();
     if !fallback.is_finite() || !relative.is_finite() {
@@ -370,11 +370,14 @@ impl Catalog {
 
     /// Prepare bound animated actors and hit-region bindings for the scene of `p`, with the
     /// assets of `project` that aren't in `assets` yet.
-    pub(crate) fn prepare(project: &Project, p: &Project, mut assets: Bound) -> Result<Self> {
+    pub(crate) fn prepare(
+        project: &Project,
+        p: &Project,
+        cast: &crate::arcade::Cast,
+        mut assets: Bound,
+    ) -> Result<Self> {
         let entities = &p.scene.entities;
         let terrain = p.game.terrain();
-        let by_id: BTreeMap<&str, &Entity> =
-            entities.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut actors = BTreeMap::new();
         let mut hit_regions = BTreeMap::new();
         let mut total = 0usize;
@@ -389,7 +392,7 @@ impl Catalog {
         for link in links {
             linked_actors.insert(link.actor.as_str());
             let fail = |e: String| format!("hitRegions.{}: {e}", link.actor);
-            let Some(&entity) = by_id.get(link.actor.as_str()) else {
+            let Some(entity) = cast.find(&link.actor) else {
                 continue;
             };
             let bound_visual = entity
@@ -406,7 +409,7 @@ impl Catalog {
                 None => None,
             };
             if let Some((visual, id, asset)) = loaded {
-                let anchor = anchor_from_entities(&by_id, terrain, entity).map_err(&fail)?;
+                let anchor = anchor_from_entities(cast, terrain, entity).map_err(&fail)?;
                 let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
                 let fit = placement::fit(
                     placement::local(Mat4::IDENTITY, visual),
@@ -465,7 +468,7 @@ impl Catalog {
                         )));
                     }
                 }
-                let anchor = anchor_from_entities(&by_id, terrain, entity).map_err(&fail)?;
+                let anchor = anchor_from_entities(cast, terrain, entity).map_err(&fail)?;
                 hit_regions.insert(link.actor.clone(), HitRegionSource::Root { anchor });
             }
         }
@@ -495,7 +498,7 @@ impl Catalog {
             let Ok(Some(asset)) = load_bound_asset(project, id, &mut assets, &mut total) else {
                 continue;
             };
-            let Ok(anchor) = anchor_from_entities(&by_id, terrain, entity) else {
+            let Ok(anchor) = anchor_from_entities(cast, terrain, entity) else {
                 continue;
             };
             let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
