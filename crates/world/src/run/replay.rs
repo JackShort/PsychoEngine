@@ -9,23 +9,26 @@ pub struct Replay<R = Rules> {
     /// Only the version that wrote it takes it. See `Run::restore_across`.
     own: bool,
     spared: bool,
+    /// It began at a state from the way there. If that leads nowhere, it begins again without it.
+    ahead: bool,
 }
 fn other(e: String) -> String {
     format!("{OTHER_VERSION}: {e}")
 }
 impl Run {
     /// Begin to open a save of any version of this game. `kept` is the state that `build` kept
-    /// beside it, or nothing. One that fits spares the replay. Which saves open, see
-    /// `Run::restore_across`.
+    /// beside it, or nothing. One of its last tick spares the replay, and an earlier one all of it
+    /// up to there. Which saves open, see `Run::restore_across`.
     pub fn replay(&self, r: &Recording, kept: &[u8], build: &str) -> Result<Replay> {
         if let Some(run) = self.unpacked(r, kept, build) {
-            return Ok(Replay { run, recording: r.clone(), own: true, spared: true });
+            let ahead = run.state.tick < r.ticks;
+            return Ok(Replay { run, own: self.own(r), recording: r.as_written().into_owned(), spared: !ahead, ahead });
         }
         let mut r = r.as_written().into_owned();
         if !r.intact() {
             return Err("damaged_recording".into());
         }
-        let own = r.digest.is_empty() || !r.epochs.is_empty() || !self.transitions.is_empty();
+        let own = self.own(&r);
         let run = if own {
             match self.before_epochs(&r).map_err(other)? {
                 Some(previous) => previous.loaded(&r),
@@ -35,42 +38,54 @@ impl Run {
             r.simulation.clone_from(&self.simulation);
             self.loaded(&r)
         };
-        Ok(Replay { run: run.map_err(other)?, recording: r, own, spared: false })
+        Ok(Replay { run: run.map_err(other)?, recording: r, own, spared: false, ahead: false })
+    }
+    fn own(&self, r: &Recording) -> bool {
+        r.digest.is_empty() || !r.epochs.is_empty() || !self.transitions.is_empty()
     }
 }
 impl Replay {
     /// Play on until the end or until `stop` says so, which is asked after each tick. Returns
     /// whether it is at the end.
     pub fn advance(&mut self, mut stop: impl FnMut() -> bool) -> Result<bool> {
-        let run = &mut self.run;
-        let end = self.recording.ticks.min(run.state.limit);
-        while run.state.tick < end && run.state.result.is_none() {
-            run.step().map_err(other)?;
-            if stop() {
-                break;
+        let end = self.recording.ticks.min(self.run.state.limit);
+        loop {
+            let run = &mut self.run;
+            let mut went = Ok(());
+            while run.state.tick < end && run.state.result.is_none() {
+                went = run.step().map_err(other);
+                if went.is_err() || stop() {
+                    break;
+                }
             }
+            let there = run.state.tick >= end || run.state.result.is_some();
+            if !self.ahead || went.is_ok() && !there || there && self.fits().is_ok() {
+                return went.map(|()| there);
+            }
+            (self.run, self.ahead) = (self.run.loaded(&self.recording).map_err(other)?, false);
         }
-        Ok(run.state.tick >= end || run.state.result.is_some())
     }
     /// The run, if it is the one that was saved. Before the end it never is.
     pub fn finish(self) -> Result<Run> {
-        let (mut run, r) = (self.run, &self.recording);
-        if !self.spared {
-            run.state.invariant().map_err(other)?;
-            if self.own {
-                if !run.recorded(r) {
-                    return Err(other("recording_mismatch".into()));
-                }
-            } else {
-                let now = run.recording();
-                let equal = now.digest == r.digest || (!r.seen.is_empty() && now.seen == r.seen);
-                if now.ticks != r.ticks || !equal || now.inputs != r.inputs || now.seat != r.seat {
-                    return Err(other("the same inputs lead to another state here".into()));
-                }
-            }
-            run.exchange = Default::default();
+        if self.spared {
+            return Ok(self.run);
         }
-        Ok(run)
+        self.fits()?;
+        Ok(Run { exchange: Default::default(), ..self.run })
+    }
+    /// Whether the run at its end is the one that was saved.
+    fn fits(&self) -> Result<()> {
+        let (run, r) = (&self.run, &self.recording);
+        run.state.invariant().map_err(other)?;
+        if self.own {
+            return if run.recorded(r) { Ok(()) } else { Err(other("recording_mismatch".into())) };
+        }
+        let now = run.recording();
+        let equal = now.digest == r.digest || (!r.seen.is_empty() && now.seen == r.seen);
+        if now.ticks != r.ticks || !equal || now.inputs != r.inputs || now.seat != r.seat {
+            return Err(other("the same inputs lead to another state here".into()));
+        }
+        Ok(())
     }
 }
 impl<R> Replay<R> {

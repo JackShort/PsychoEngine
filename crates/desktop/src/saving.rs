@@ -5,7 +5,7 @@
 //!
 //! The [journal](crate::journal) goes the same way, so it is removed only after the saves that were
 //! asked for before.
-use crate::storage::{Recovery, Saves};
+use crate::storage::{Recovery, Saves, StateFile};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
@@ -13,12 +13,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+/// Packs a state. That is slow and needs the game no longer.
+pub type Pack = Box<dyn FnOnce() -> Vec<u8> + Send>;
 pub struct Job {
     pub slot: String,
     /// What `Saves::commit` takes.
     pub data: Value,
     /// Packs the state for the file beside the recording.
-    pub state: Option<Box<dyn FnOnce() -> Vec<u8> + Send>>,
+    pub state: Option<Pack>,
     /// Look again at what the last error left behind.
     pub recovery: bool,
 }
@@ -54,8 +56,10 @@ enum Work {
     Save(Job),
     /// A line of the journal, with its path if it is the first.
     Note(Option<PathBuf>, String),
-    /// Remove the journal.
-    Forget(PathBuf),
+    /// The state beside the journal of this path, which takes the place of the one before.
+    Keep(PathBuf, Pack),
+    /// Remove the journal. Its state goes to the save that has all of it, if there is one.
+    Forget(PathBuf, Option<StateFile>),
 }
 #[derive(Default)]
 struct Queue {
@@ -81,6 +85,7 @@ impl Shared {
                 if let Some(path) = first {
                     // The first game on a computer has no folder yet.
                     let _ = path.parent().map(fs::create_dir_all);
+                    StateFile::beside(&path).remove();
                     *journal = File::create(path).ok();
                 }
                 // A full disk leaves a line cut off, and the ones before it still count.
@@ -89,8 +94,19 @@ impl Shared {
                     *journal = None;
                 }
             }
-            Work::Forget(path) => {
+            Work::Keep(path, state) => {
+                // Without a journal it belongs to nothing.
+                if lock(&self.journal).is_some() {
+                    StateFile::beside(&path).write(&state());
+                }
+            }
+            Work::Forget(path, save) => {
                 *lock(&self.journal) = None;
+                let state = StateFile::beside(&path);
+                if let Some(save) = save {
+                    state.go(&save);
+                }
+                state.remove();
                 let _ = fs::remove_file(path);
             }
         }
@@ -163,9 +179,14 @@ impl Saving {
     pub fn note(&self, first: Option<PathBuf>, line: String) {
         self.ask(Work::Note(first, line));
     }
-    /// Remove the journal once the saves that were asked for before are written.
-    pub fn forget(&self, journal: PathBuf) {
-        self.ask(Work::Forget(journal));
+    /// Keep a state beside the journal, after the lines that it has until now.
+    pub fn keep(&self, journal: PathBuf, state: Pack) {
+        self.ask(Work::Keep(journal, state));
+    }
+    /// Remove the journal once the saves that were asked for before are written. `save` is where
+    /// its state belongs now.
+    pub fn forget(&self, journal: PathBuf, save: Option<StateFile>) {
+        self.ask(Work::Forget(journal, save));
     }
     fn wait(&self, until: impl Fn(&Queue) -> bool) {
         let mut queue = lock(&self.shared.queue);
@@ -272,7 +293,7 @@ mod tests {
         at.recv().unwrap();
         saving.note(None, "3\n".into());
         saving.save(job("local", 4));
-        saving.forget(path.clone());
+        saving.forget(path.clone(), None);
         assert_eq!(text(), "1\n2\n", "the journal stays while the save before its end is not written");
         go();
         saving.settle();
@@ -284,7 +305,7 @@ mod tests {
         saving.save(first);
         at.recv().unwrap();
         saving.save(job("local", 6));
-        saving.forget(path.clone());
+        saving.forget(path.clone(), None);
         let journal = path.clone();
         let there = move || {
             assert!(journal.exists(), "the journal goes after the save");

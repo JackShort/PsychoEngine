@@ -542,6 +542,38 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
     r.step().unwrap();
     assert!(play(&r).camera.film_lights.is_empty()&&play(&r).cutscene.is_none());
 }
+#[test]fn a_save_in_the_middle_of_a_shot_with_lights_goes_on_as_the_run_did(){
+    let shots=json!([{"id":"a","range":[0,400],"follow":"mover","lookAt":"face","dampingFrames":9,"tracks":{"eye":[0,1,6]},"lights":{
+        "key":{"follow":"mover","lookAt":"face","tracks":{"position":[1,2,3],"inner":10,"outer":20,"lumens":{"keys":[{"frame":0,"value":100},{"frame":400,"value":300}]}}},
+        "side":{"follow":"hat","local":true,"tracks":{"position":[0,0,1],"lumens":50}},
+        "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":400,"value":0}]}}}}}]);
+    let p=walk(shots,",blendIn:30,blendOut:30","out.actors.mover.translation=[Math.sin(f.tick*0.07)*4,1,f.tick*0.02+(f.input.moveX||0)]");
+    let on=|r:&mut Run,ticks:u32|for _ in 0..ticks{
+        if r.state.tick%17==0{r.control(json!({"moveX":(r.state.tick%9) as f64/9.})).unwrap();}
+        r.advance(1).unwrap();
+    };
+    let mut r=start(&p);
+    // While the shot blends in, in the middle of it, and at the end of the recording.
+    let states=[20,150,100].map(|ticks|{on(&mut r,ticks);r.keep_state().unwrap().pack("build")});
+    let (whole,end)=(r.recording(),r.saved().unwrap());
+    let lights=play(&r).camera.film_lights.clone();
+    assert_eq!(lights.len(),3);
+    let mut after=vec![];
+    for _ in 0..12{on(&mut r,50);after.push(r.saved().unwrap());}
+    assert!(play(&r).cutscene.is_none());
+    for threads in [1,3,16]{
+        crate::parallel::with_threads(threads,||{
+            for (from,state) in [(0,&[][..]),(20,&states[0]),(170,&states[1]),(270,&states[2])]{
+                let mut replay=start(&p).replay(&whole,state,"build").unwrap();
+                assert_eq!(replay.progress(),[from,270]);
+                while !replay.advance(||true).unwrap(){}
+                let mut other=replay.finish().unwrap();
+                assert!(play(&other).camera.film_lights==lights&&other.saved().unwrap()==end,"from {from} on {threads} threads");
+                for want in &after{on(&mut other,50);assert!(&other.saved().unwrap()==want,"after {from} on {threads} threads");}
+            }
+        });
+    }
+}
 #[test]fn a_damped_camera_falls_behind_and_catches_up(){
     let shots=json!([{"id":"a","range":[0,200],"follow":"mover","dampingFrames":9,"tracks":{"eye":[0,1,4],"target":[0,0,-50]}}]);
     let p=walk(shots,"","if(f.tick===60)out.actors.mover.translation=[90,1,0];if(f.tick>60)out.actors.mover.translation=[90+Math.min(f.tick-60,60)*0.05,1,0]");

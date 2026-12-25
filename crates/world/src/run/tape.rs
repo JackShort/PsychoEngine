@@ -106,6 +106,26 @@ impl Tape {
         hash.update(&out.as_bytes()[done..]);
         (out, hash.finalize())
     }
+    /// The digest of `head` and the commands up to `tick`, which costs nothing right after that tick.
+    pub(super) fn played(&self, head: &str, tick: u32) -> blake3::Hash {
+        if self.upto == tick && self.head == head {
+            return self.hash.finalize();
+        }
+        played(head, self.rows.range(..=tick).flat_map(|(_, v)| v))
+    }
+}
+fn played<'a>(head: &str, commands: impl Iterator<Item = &'a Command>) -> blake3::Hash {
+    let mut out = head.to_owned();
+    commands.for_each(|command| append(&mut out, head.len(), command));
+    blake3::hash(out.as_bytes())
+}
+impl Recording {
+    /// What names a run at `tick`, whatever it does after that: the game, its version, the seed and
+    /// all inputs until then.
+    pub(super) fn played(&self, tick: u32) -> blake3::Hash {
+        let empty = Self { epochs: self.epochs.clone(), simulation: self.simulation.clone(), inputs: vec![], digest: String::new(), seen: String::new(), integrity: String::new(), ..*self };
+        played(&halves(&empty).0, self.inputs.iter().filter(|c| c.tick <= tick))
+    }
 }
 /// What a recording without inputs has before and after the place for them.
 fn halves(empty: &Recording) -> (String, String) {
@@ -124,6 +144,10 @@ impl Run {
         let sum = hash.to_hex().to_string();
         text.insert_str(text.len() - "\"}".len(), &sum);
         (text, sum)
+    }
+    /// `Recording::played` of this run at its tick.
+    pub(super) fn played(&self) -> blake3::Hash {
+        self.inputs.played(&halves(&self.frame(String::new(), String::new())).0, self.state.tick)
     }
     /// The recording as JSON, the same bytes as `recording` gives.
     pub fn recording_text(&self) -> String {
@@ -179,6 +203,7 @@ mod tests {
             let text = run.recording_text();
             assert_eq!(text, serde_json::to_string(&plain).unwrap());
             assert_eq!(run.text(plain.digest.clone(), plain.seen.clone()).1, plain.integrity);
+            assert_eq!(run.played(), plain.played(plain.ticks));
             plain
         };
         same(&run);

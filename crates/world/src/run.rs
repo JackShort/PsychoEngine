@@ -407,9 +407,13 @@ impl Run{
     let mut fresh=self.loaded(r)?;
     fresh.resume(saved)?;
     if !fresh.recorded(r){return Err("recording_mismatch".into())}
-    fresh.events=events;fresh.receipts=receipts;
-    if let Some(snap)=fresh.cache.back_mut(){(snap.event_count,snap.receipt_count)=(fresh.events.len(),fresh.receipts.len());}
+    fresh.take_over(events,receipts);
     Ok(fresh)
+ }
+ /// The events and receipts of a run that was just resumed.
+ fn take_over(&mut self,events:Vec<Event>,receipts:Vec<Receipt>){
+    self.events=events;self.receipts=receipts;
+    if let Some(snap)=self.cache.back_mut(){(snap.event_count,snap.receipt_count)=(self.events.len(),self.receipts.len());}
  }
  /// A run at tick 0 with all inputs of `r`.
  fn loaded(&self,r:&Recording)->Result<Self>{

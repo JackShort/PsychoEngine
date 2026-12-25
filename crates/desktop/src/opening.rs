@@ -63,14 +63,14 @@ impl Drop for Opening {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Instant;
 
-    const LONG: Duration = Duration::from_secs(120);
+    pub(crate) const LONG: Duration = Duration::from_secs(120);
     /// `work` is how many turns a loop takes in each tick.
-    fn game(work: u32) -> Game {
+    pub(crate) fn game(work: u32) -> Game {
         let source = "return {step(f){let n=0;for(let i=0;i<WORK;i++)n+=i%7;return {state:{x:(f.state.x||0)+(f.input.moveX||0)+n}}}}".replace("WORK", &work.to_string());
         let mut entities = vec![json!({"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,4,12]},"Camera":{"target":[0,0,0],"fov":45}}})];
         entities.extend((0..6).map(|i| {
@@ -82,7 +82,7 @@ mod tests {
             "scene":{"schema":1,"scene":"main","entities":entities},"scripts":{"main":source}});
         Game::new(&project.to_string(), &world::cook_rules(source.as_str()).unwrap()).unwrap()
     }
-    fn play(game: &mut Game, ticks: u32) {
+    pub(crate) fn play(game: &mut Game, ticks: u32) {
         for _ in 0..ticks {
             if game.tick().is_multiple_of(9) {
                 game.controls(&json!({"moveX":f64::from(game.tick() % 5) / 5.}).to_string()).unwrap();

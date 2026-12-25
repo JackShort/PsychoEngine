@@ -118,6 +118,19 @@ fn replace(path: &Path, value: &[u8]) -> std::io::Result<()> {
 /// thread. `Run::open` finds out by itself if it does not belong to the recording.
 pub struct StateFile(PathBuf);
 impl StateFile {
+    /// The one of a journal.
+    pub fn beside(journal: &Path) -> Self {
+        Self(journal.with_extension("state"))
+    }
+    /// Go where the recording has gone.
+    pub fn go(&self, to: &Self) {
+        if fs::rename(&self.0, &to.0).is_err() {
+            to.remove();
+        }
+    }
+    pub fn remove(&self) {
+        let _ = fs::remove_file(&self.0);
+    }
     /// Without room there is none. The recording beside it is complete without it.
     pub fn write(&self, state: &[u8]) -> bool {
         let done = state.len() < STATE_LIMIT && replace(&self.0, state).is_ok();

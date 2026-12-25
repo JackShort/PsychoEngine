@@ -449,6 +449,8 @@ impl Game{
     pub fn take_progress(&mut self)->Option<String>{self.run.take_progress().map(|v|v.to_string())}
     /// The recording and the state at its end, for a save that opens at once.
     pub fn keep(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep().map_err(err)?))}
+    /// Only the state, for a journal that has the recording itself.
+    pub fn keep_state(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep_state().map_err(err)?))}
     pub fn save(&self)->String{self.run.recording_text()}
     /// What was played after a tick, for a journal. See `Run::stretch`.
     pub fn stretch(&self,after:u32)->String{serde_json::to_string(&self.run.stretch(after)).unwrap()}

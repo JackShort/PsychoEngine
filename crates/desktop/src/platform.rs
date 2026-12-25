@@ -719,7 +719,7 @@ impl Platform {
         }
         self.phase = next.into();
         if next == "result" && let Some(journal) = &mut self.journal {
-            journal.end(&self.saving);
+            journal.end(&self.saving, None);
         }
         self.mixer.scene(next, self.tick);
         // Start already discarded the previous run's input. Preserve only
@@ -1140,7 +1140,7 @@ impl Platform {
         if let Some(journal) = &mut self.journal {
             journal.restart();
             if id == "menu" {
-                journal.end(&self.saving);
+                journal.end(&self.saving, None);
             }
         }
         self.sent_controls.clear();
@@ -1655,7 +1655,7 @@ impl Platform {
         if self.phase != "failure" {
             self.saving.saves().closed(self.played, returned);
             if let Some(journal) = &mut self.journal {
-                journal.end(&self.saving);
+                journal.end(&self.saving, None);
             }
         }
         closing::write(|| self.saving.settle());
@@ -2112,9 +2112,13 @@ impl Platform {
             return;
         }
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
-        let kept = self.saving.saves().keep_recovery(&data, self.resumed);
+        let mut saves = self.saving.saves();
+        let kept = saves.keep_recovery(&data, self.resumed);
+        // The state that the journal has of this run spares most of the replay.
+        let state = kept.as_ref().ok().and_then(|status| saves.state_file("recovery", status));
+        drop(saves);
         if let Some(journal) = self.journal.as_mut().filter(|_| kept.is_ok_and(|s| s["mode"] == "persistent")) {
-            journal.end(&self.saving);
+            journal.end(&self.saving, state);
         }
     }
     /// Keep what was played on disk, in case the program ends without a word.
