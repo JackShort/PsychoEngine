@@ -313,7 +313,7 @@ fn stray<'a>(v: &'a Value, known: &[&str]) -> Option<&'a str> {
 fn check_fields(raw: &Value) -> Result<()> {
     let known = [
         "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect", "shots", "bindings", "cues", "markers",
-        "triggers",
+        "triggers", "subtitles",
     ];
     match stray(raw, &known) {
         Some("startTick") => {
@@ -383,6 +383,7 @@ fn check(p: &Project, raw: &Value, actors: &BTreeSet<String>, whole: bool) -> Re
         ("triggers", s.triggers.len(), MAX_TRIGGERS),
         ("markers", s.markers.len(), MAX_MARKERS),
         ("cues", s.cues.len(), MAX_CUES),
+        ("subtitles", s.subtitles.len(), MAX_CUES),
     ] {
         if n > most {
             let why = if matches!(what, "triggers" | "markers") { ", because a skip brings all of them in one tick" } else { "" };

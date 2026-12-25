@@ -2,7 +2,7 @@
 // decoding only a short window. Runs offline with a scripted device clock.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {Mixer,streamInfo,streamFrames,decodePcm} from '../../web/audio.mjs'
+import {Mixer,streamInfo,streamFrames,decodePcm,words} from '../../web/audio.mjs'
 
 const STEPS=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
   157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
@@ -526,4 +526,25 @@ console.log('Streamed beds, cues, cursors, IMA-ADPCM and FLAC decode in windows 
   const workletSrc=fs.readFileSync(new URL('../../web/audio-worklet.mjs',import.meta.url),'utf8')
   assert.ok(workletSrc.includes('this.pending.length+data.length>65536'))
 }
+{
+  // The caption of a voice that is stopped goes with it, and one in several languages stays whole.
+  const said=[]
+  const line={en:'Yes',de:'Ja'}
+  const mixer=new Mixer({cues:{line:{file:'narration',caption:line,captionMs:5000},bell:{preset:'bell',caption:'A bell'}}},
+    {volume:1,sound:true},'test',(text,ms)=>said.push([text,ms]))
+  const send=(tick,action,cue,instance)=>mixer.events([{kind:'audio',tick,detail:JSON.stringify({action,cue,cursor:{instance}})}],tick)
+  send(1,'play','line','sequence.0')
+  send(2,'stop','bell','other')
+  assert.deepEqual(said,[[line,5000]])
+  send(3,'stop','line','sequence.0')
+  assert.deepEqual(said.at(-1),['',0])
+  // Another caption came in between, so the voice takes nothing away.
+  send(4,'play','line','sequence.0')
+  mixer.play('bell')
+  send(5,'stop','line','sequence.0')
+  assert.deepEqual(said.at(-1),['A bell',undefined])
+  assert.deepEqual(['de-AT','de','en-GB','fr',''].map(lang=>words(line,lang)),['Ja','Ja','Yes','Yes','Yes'])
+  assert.deepEqual([words('A bell','de'),words({fr:'Oui'},'de'),words(undefined)],['A bell','Oui',''])
+}
+
 console.log('PASS >3600s FLAC with 65535 block size, >4 ambient beds, and relaxed audio limits')

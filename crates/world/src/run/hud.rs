@@ -1,9 +1,18 @@
 //! Public presentation snapshot used by native headless checks and the WebGPU worker.
 use super::*;
 impl Run {
+    /// The line of the sequence that the game plays, for the picture of this tick.
+    pub fn subtitle(&self) -> Option<&crate::caption::Caption> {
+        let playing = self.state.play.as_ref()?.cutscene.as_ref()?.playing.as_ref()?;
+        let program = self.nav.stage.as_ref()?.sequences.get(&playing.name)?;
+        program.sequence.subtitle(program.frame(self.state.tick.saturating_sub(playing.began), playing.options.speed))
+    }
     pub fn hud(&self) -> Value {
         let s = &self.state;
         let mut play = s.play.as_ref().map(Arcade::hud).unwrap_or(Value::Null);
+        if let Some(line) = self.subtitle() {
+            play["subtitle"] = json!(line)
+        }
         // Sound events count from where the level opened, so the players put the listener there too.
         let (shift, carried) = (self.frame_shift(), self.carried());
         let first = s.play.is_some() && s.tick == 1;

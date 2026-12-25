@@ -342,7 +342,7 @@ pub struct Platform {
     previous: f64,
     last_tick_time_ms: Option<f64>,
     cut: bool,
-    caption: String,
+    caption: Value,
     caption_until: f64,
     speed: f64,
     next_id: u64,
@@ -544,7 +544,7 @@ impl Platform {
             previous: 0.,
             last_tick_time_ms: None,
             cut: true,
-            caption: String::new(),
+            caption: json!(""),
             caption_until: 0.,
             speed: 1.,
             next_id: 1,
@@ -1846,7 +1846,7 @@ impl Platform {
             "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
-            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
+            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.clone()}else{json!("")},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
             "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"progress":self.progress.progress.status,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);

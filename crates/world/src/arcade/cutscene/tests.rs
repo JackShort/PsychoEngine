@@ -532,6 +532,33 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
     }
     assert!(last<0.1&&r.state.tick<55,"{last}");
 }
+#[test]fn subtitles_come_with_their_frames_and_go_with_a_skip(){
+    let mut p=project(&script("if(f.tick===3||f.tick===60)out.sequence={play:'talk',skip:true,speed:2};if(f.tick===70)out.sequence={skip:true}"));
+    let lines=json!([{"range":[10,20],"text":"Who's there?"},{"range":[20,30],"text":{"en":"Me.","de":"Ich.","pt-BR":"Eu."}},{"range":[34,40],"text":{"fr":"Moi."}}]);
+    p.game.play.as_mut().unwrap().sequences.insert("talk".into(),json!({"version":1,"fps":[60,1],"subtitles":lines,
+        "shots":[{"id":"a","range":[0,40],"camera":"high"}]}));
+    p.validate().unwrap();
+    let mut r=start(&p);
+    let shown=|r:&Run,locale:&str|r.subtitle().map_or(String::new(),|c|c.read(locale).to_owned());
+    while r.state.tick<80{
+        r.step().unwrap();
+        // Two frames a tick, from the tick after the command on.
+        let first=if r.state.tick<60{4}else{61};
+        let frame=(r.state.tick as i32-first)*2;
+        let skipped=r.state.tick>70;
+        let texts=match frame{_ if skipped=>["";3],10..20=>["Who's there?";3],20..30=>["Me.","Ich.","Me."],34..40=>["Moi.";3],_=>["";3]};
+        assert_eq!(["en-GB","de-AT","ja"].map(|l|shown(&r,l)),texts,"tick {}",r.state.tick);
+        assert_eq!(r.hud()["play"].get("subtitle").is_some(),!texts[0].is_empty());
+    }
+    let eu=crate::caption::Caption::Many([("pt-BR","Eu."),("pt","Eu sou."),("en","Me.")].map(|(k,v)|(k.into(),v.into())).into());
+    assert_eq!(["pt-BR","pt-PT","","de"].map(|l|eu.read(l)),["Eu.","Eu sou.","Me.","Me."]);
+    // A page that plays the same reads it from the status.
+    let own=serde_json::from_value(p.game.play.as_ref().unwrap().sequences["talk"].clone()).unwrap();
+    let mut player=crate::sequence::SequencePlayer::load(&p,own).unwrap();
+    assert!(player.status()["subtitle"].is_null());
+    player.frame=25.;
+    assert_eq!(player.status()["subtitle"]["de"],"Ich.");
+}
 #[test]fn a_turn_never_loses_its_length(){
     let mut p=project(&script("if(f.tick===1)out.sequence={play:'turn',skip:true}"));
     let turn=|keys:&[[f64;4]],mode:&str,add:Value|{
@@ -692,6 +719,12 @@ fn walk(shots:Value,options:&str,more:&str)->Project{
         ("/shots/0/grade",json!({"stops":99}),"stops"),
         ("/shots/0/tracks/grade.gamma",json!(0),"gamma"),
         ("/shots/0/tracks/gain.music",json!(1),"can't show the track gain.music"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a"},{"range":[8,12],"text":"b"}]),"subtitle at frame 8: it starts before the one in front of it has ended"),
+        ("/subtitles",json!([{"range":[9,9],"text":"a"}]),"subtitle at frame 9: its range"),
+        ("/subtitles",json!([{"range":[0,99999],"text":"a"}]),"ends with the sequence"),
+        ("/subtitles",json!([{"range":[0,9],"text":{}}]),"one for each language"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a".repeat(641)}]),"up to 640 bytes"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a","speaker":"b"}]),"speaker"),
         ("/shots/0/speed",json!(2),"recorded take"),
         ("/shots/0/camera",json!("nowhere"),"no camera nowhere"),
         ("/shots/0/camera",json!("mover"),"no camera mover"),

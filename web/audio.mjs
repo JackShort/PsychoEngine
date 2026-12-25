@@ -488,6 +488,12 @@ export function audioConfig(base,overlay){
   return {...base,...overlay,cues:{...base.cues,...overlay.cues},graphs:{...base.graphs,...overlay.graphs}}
 }
 
+// A caption is a text, or one for each language. The player's native half picks in the same order.
+export const words=(caption,lang='')=>{
+  if(!caption||typeof caption!=='object')return String(caption??'')
+  return caption[lang]??caption[lang.split('-')[0]]??caption.en??Object.values(caption)[0]??''
+}
+
 export class Mixer {
   constructor(config,prefs,build,caption,module,budgets){
     this.budgets=budgets
@@ -999,9 +1005,15 @@ export class Mixer {
     this.lagging=false
     this.graphs.rejoin(this.sustained,this.parameters,this.tick)
   }
+  // Show the caption of a cue, as text or by language. `sound` is its name if it can be stopped.
+  say(def,sound=null){
+    if(!def?.caption)return
+    this.captioned=sound
+    this.caption?.(def.caption,def.captionMs)
+  }
   play(id,event={},when=0){
     const def=options(Object.hasOwn(this.config.cues||{},id)?this.config.cues[id]:id)
-    if(def.caption)this.caption?.(def.caption,def.captionMs)
+    this.say(def)
     if(this.graphLoad&&this.sustains(id))this.track(id,event)
     if(this.silent)return
     if(this.graphLoad&&(def.graph||Object.hasOwn(this.config.graphs,id))){
@@ -1115,7 +1127,13 @@ export class Mixer {
       }
       if(data.cursor){
         const def=this.config.cues?.[data.cue]
-        if(data.action==='play'&&def?.caption)this.caption?.(def.caption,def.captionMs)
+        const sound=data.cursor.instance
+        if(data.action==='play')this.say(def,sound)
+        else if(data.action==='stop'&&sound&&sound===this.captioned){
+          // Nobody says it any more.
+          this.captioned=null
+          this.caption?.('',0)
+        }
         continue
       }
       const delta=(e.tick-tick)/60

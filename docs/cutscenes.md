@@ -131,6 +131,25 @@ If the thing isn't there, because the level doesn't have it, its cell isn't load
 
 `clearance` is a track in metres that keeps the camera at least so far above the ground of a [terrain](terrain.md). It doesn't see walls or mesh terrain.
 
+## Subtitles
+
+`subtitles` are lines with the frames that show them. `range` has the first frame with the line and the first without it.
+
+```json
+"subtitles": [
+  {"range": [12, 60], "text": "Who's there?"},
+  {"range": [66, 96], "text": {"en": "Only me.", "de": "Nur ich.", "pt-BR": "Sou eu."}}
+]
+```
+
+`text` is one text for everybody, or one for each language. The player shows the one for the [`locale` of the interface](portable-ui.md#captions), such as `de-AT`. If there is none, it takes the one without the region (`de`), then `en`, then any other.
+
+A line needs no sound, and it follows the sequence: it waits during a pause, comes back with a saved game and is gone after a skip. Lines are in order and one shows at a time, so put two speakers into one text. A text has up to 640 bytes.
+
+The interface gets the line as [`ui.game.caption`](portable-ui.md#captions) and decides how it looks. The display of a browser game without an interface of its own shows it in the language of the browser, unless captions are off in its settings.
+
+For a voice of a few lines you can also give its cue a [`caption`](presentation.md#sound) in `play.audio`. That one shows for `captionMs`, also outside of sequences. While a subtitle shows, it stays hidden.
+
 ## Commands
 
 | Call | What it does |
@@ -205,12 +224,11 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 | Light tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
 | Actor | `clip` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
 | Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
+| Subtitle | `range`, `text` |
 
-`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, and lasts up to an hour.
+`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
 
-Subtitles are the [captions of the cues](presentation.md) in `play.audio` (`caption` and `captionMs`). Both players show them when the cue plays.
-
-`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`.
+`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
 
 ## Cost
 

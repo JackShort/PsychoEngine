@@ -49,6 +49,14 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 - Tabs, selects, multi-line fields, dialogs and rich text are described under [controls for menus, inventories and chat](#controls-for-menus-inventories-and-chat).
 - `view` runs again when something it read has changed, such as `ui.game.tick`, `ui.game.state` or `ui.scroll`. After an event it also runs when `handle` changed something. When `handle` left everything as it was, for example because it does nothing for a scroll, only the elements move. The engine can tell this apart if what the script keeps outside its functions is plain data, such as a table of names. With a `class`, a `Map`, a getter or a function that another call made there, `view` runs after every event. An element that `view` returns the same as before is kept with all that it holds. The style of an element is worked out again only when its own classes, states such as `:hover` or inline `style` changed, when something above it did that its rules or inherited values can depend on, or while its own transition or animation runs. A new window size, scale, theme, language or preference does it for every element. So give a value that changes in every frame to the element that shows it, as text or inline `style`. A class on the screen that changes in every frame costs the most.
 
+## Captions
+
+`ui.game.caption` is the line to read now, or an empty text. It is a [subtitle of a cutscene](cutscenes.md#subtitles) or else the [caption of a sound](presentation.md#sound), in the language of `ui.viewport.locale`. That is `en` unless your configuration sets another `locale`. The players only provide the line, so draw it where it fits, and leave it out if the player has turned captions off:
+
+```jsx
+{ui.state.captions && ui.game.caption && <text id="caption">{ui.game.caption}</text>}
+```
+
 ## Agent authoring and inspection
 
 Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../crates/interface/src/ui.d.ts). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` has no size limit of its own. Its compiled code counts towards the size of the interface package. Elements can nest 32 levels deep.

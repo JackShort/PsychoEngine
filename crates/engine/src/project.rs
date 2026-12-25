@@ -527,6 +527,19 @@ mod template_tests {
         Ok(())
     }
     #[test]
+    fn a_new_games_message_leaves_room_for_captions() -> Result<()> {
+        let p=template("blank")?;
+        let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;
+        for (i,size) in [[1280.,720.],[960.,540.],[667.,375.],[375.,667.]].into_iter().enumerate(){
+            let model=json!({"phase":"playing","settings":{},"hud":{"message":"Space skips"},"caption":"A line that somebody says"});
+            view.update(&model,interface::Viewport{size,..Default::default()},i as f32*16.,None).map_err(anyhow::Error::msg)?;
+            let at=|text:&str|view.tree.nodes.iter().find(|n|n.text==text).map(|n|n.bounds).unwrap();
+            let (message,caption)=(at("Space skips"),at("A line that somebody says"));
+            assert!(caption.y+caption.height<=message.y&&message.y+message.height<=size[1],"{size:?}: {caption:?} {message:?}");
+        }
+        Ok(())
+    }
+    #[test]
     fn json_file_and_source_inspect_accept_records_above_32_mib() -> Result<()> {
         let dir=std::env::temp_dir().join(format!(
             "pe-large-json-{}-{}",

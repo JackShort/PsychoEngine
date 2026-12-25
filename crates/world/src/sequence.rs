@@ -49,6 +49,17 @@ pub struct Sequence {
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub triggers: Vec<SequenceTrigger>,
+    /// Lines to read while the frames show, in order and one at a time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<Subtitle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Subtitle {
+    /// The first frame that shows it and the first that doesn't.
+    pub range: [u32; 2],
+    pub text: crate::caption::Caption,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -435,6 +446,28 @@ impl Sequence {
     pub fn seconds_from_frame(&self, frame: f64) -> f64 {
         frame / self.fps_f64()
     }
+    /// The line of a frame.
+    pub fn subtitle(&self, frame: f64) -> Option<&crate::caption::Caption> {
+        let next = self.subtitles.partition_point(|s| f64::from(s.range[0]) <= frame);
+        let line = &self.subtitles[next.checked_sub(1)?];
+        (frame < f64::from(line.range[1])).then_some(&line.text)
+    }
+    fn check_subtitles(&self) -> Result<()> {
+        let mut free = 0;
+        for line in &self.subtitles {
+            let [from, to] = line.range;
+            let wrong = |why: &str| Err(format!("subtitle at frame {from}: {why}"));
+            if from < free {
+                return wrong("it starts before the one in front of it has ended");
+            }
+            if to <= from || to > self.end_frame() {
+                return wrong("its range needs a frame at least, and ends with the sequence at the latest");
+            }
+            line.text.validate().or_else(|e| wrong(&e))?;
+            free = to;
+        }
+        Ok(())
+    }
     pub fn validate(&self, project: &Project) -> Result<()> {
         if self.version != 1 {
             return Err("expected sequence version 1".into());
@@ -450,6 +483,7 @@ impl Sequence {
             return Err("sensorMm outside 4–120 mm".into());
         }
         self.check_bindings()?;
+        self.check_subtitles()?;
         let param_specs = project.game.play.as_ref().map(|h| &h.params);
         let trig_specs = project.game.play.as_ref().map(|h| &h.triggers);
         let mut ids = BTreeSet::new();
@@ -869,6 +903,7 @@ impl SequencePlayer {
             "fps": self.sequence.fps,
             "rate": self.rate,
             "looping": self.looping,
+            "subtitle": self.sequence.subtitle(self.frame),
             "sample": self.last_sample.as_ref().map(SequenceSample::to_json),
         })
     }

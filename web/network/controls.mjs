@@ -215,6 +215,7 @@ export class SeatControls{
     on(document,'visibilitychange',()=>{if(document.hidden)this.reset()})
   }
   #access(packet){
+    if(packet.locale&&document.documentElement.lang!==packet.locale)document.documentElement.lang=packet.locale
     const mirror=this.#mirror
     if(packet.semantics){
       this.#semantics=packet.semantics

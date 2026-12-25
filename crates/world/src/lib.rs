@@ -27,6 +27,7 @@ pub mod plugin;
 pub mod levels;
 pub mod params;
 pub use params::{ParamSource,ParamSpec,ParamType,ParamValue,RuntimeParams,TriggerSpec};
+pub mod caption;
 pub mod cutscene;
 pub mod sequence;
 pub mod arcade;

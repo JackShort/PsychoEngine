@@ -448,7 +448,10 @@ pub struct Mixer {
     pub camera: Option<Value>,
     /// When a tick is heard while no graphs keep that clock.
     ticks: Ticks,
-    pub captions: Vec<(String, f64)>,
+    /// New captions, as text or by language, and how many milliseconds each stays. An empty one takes the last away.
+    pub captions: Vec<(Value, f64)>,
+    /// The named sound that the last caption came with.
+    captioned: Option<String>,
     next_id: u64,
     library: Library,
 }
@@ -526,6 +529,7 @@ impl Mixer {
             camera: None,
             ticks: Ticks::default(),
             captions: vec![],
+            captioned: None,
             next_id: 1,
             library,
             config,
@@ -1086,6 +1090,14 @@ impl Mixer {
         graphs.rejoin(self, e, &sounds, &parameters);
         (self.sustained, self.parameters, self.graphs) = (sounds, parameters, Some(graphs));
     }
+    /// Show the caption of a cue, if it has one. `sound` is its name if it can be stopped.
+    fn caption(&mut self, def: &Value, sound: Option<&str>) {
+        let caption = &def["caption"];
+        if caption.is_object() || caption.as_str().is_some_and(|text| !text.is_empty()) {
+            self.captions.push((caption.clone(), def["captionMs"].as_f64().unwrap_or(2000.)));
+            self.captioned = sound.map(str::to_owned);
+        }
+    }
     /// Play a cue by name from the UI or from a simulation event.
     pub fn play(&mut self, id: &str, event: &Value) {
         self.with(|m, e| m.play_at(e, id, event, 0.))
@@ -1096,9 +1108,7 @@ impl Mixer {
             None => &Value::Null,
         });
         let def = if self.config["cues"].get(id).is_some() { def } else { json!({"preset":id}) };
-        if let Some(caption) = def["caption"].as_str() {
-            self.captions.push((caption.into(), def["captionMs"].as_f64().unwrap_or(2000.)));
-        }
+        self.caption(&def, None);
         if self.wants_graphs && self.sustains(id) {
             self.track(Some(id), event);
         }
@@ -1313,10 +1323,14 @@ impl Mixer {
             }
             if truthy(&data["cursor"]) {
                 let def = &self.config["cues"][cue];
+                let sound = data["cursor"]["instance"].as_str();
                 if data["action"] == "play" {
-                    if let Some(caption) = def["caption"].as_str() {
-                        self.captions.push((caption.into(), def["captionMs"].as_f64().unwrap_or(2000.)));
-                    }
+                    let def = def.clone();
+                    self.caption(&def, sound);
+                } else if data["action"] == "stop" && sound.is_some() && self.captioned.as_deref() == sound {
+                    // Nobody says it any more.
+                    self.captioned = None;
+                    self.captions.push((json!(""), 0.));
                 }
                 continue;
             }

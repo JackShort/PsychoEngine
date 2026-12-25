@@ -2,8 +2,10 @@
 //! The compiler is excluded from the player.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::rc::Rc;
+use world::caption::Caption;
 pub type Result<T> = std::result::Result<T, String>;
 pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
@@ -863,6 +865,7 @@ impl Surface {
             self.requested_view = view;
             resolved
         };
+        let model = &*translated(model, &view.locale);
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_model(model, &view, &vm_input) {
             #[cfg(test)]
@@ -897,6 +900,8 @@ impl Surface {
             self.requested_view = view;
             resolved
         };
+        let subtitled = subtitled(platform_model, run);
+        let platform_model = &*translated(&subtitled, &view.locale);
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_world(platform_model, run, &view, &vm_input) {
             if let Some(obj) = self.model.as_object_mut() {
@@ -916,16 +921,37 @@ impl Surface {
             return self.finish_update(time, matrix, false);
         }
         let mut bound = platform_model.clone();
-        bind_world(&mut bound, run);
+        bind_state(&mut bound, run);
         self.eval_and_commit(bound, view, time, matrix)
     }
 }
 pub mod draw;
 #[cfg(all(test, feature = "compiler"))]
 mod tests;
+/// The model with its caption in the language of the reader, if that comes in several.
+fn translated<'a>(model: &'a Value, locale: &str) -> Cow<'a, Value> {
+    let Some(caption) = model.get("caption").filter(|v| v.is_object()) else { return Cow::Borrowed(model) };
+    let text = Caption::deserialize(caption).map_or_else(|_| String::new(), |c| c.read(locale).to_owned());
+    let mut model = model.clone();
+    model["caption"] = json!(text);
+    Cow::Owned(model)
+}
+/// The model with the line of the sequence that the game plays, which goes before the caption of a sound.
+fn subtitled<'a>(model: &'a Value, run: &world::Run) -> Cow<'a, Value> {
+    let Some(line) = run.subtitle() else { return Cow::Borrowed(model) };
+    let mut model = model.clone();
+    model["caption"] = json!(line);
+    Cow::Owned(model)
+}
 /// Write the committed portion of the view model. This intentionally
 /// leaves local platform settings, selection, phase and input intact.
 pub fn bind_world(model: &mut Value, run: &world::Run) {
+    bind_state(model, run);
+    if let Some(line) = run.subtitle() {
+        model["caption"] = json!(line)
+    }
+}
+fn bind_state(model: &mut Value, run: &world::Run) {
     let state = &run.state;
     model["tick"] = json!(state.tick);
     model["outcome"] = json!(state.result);

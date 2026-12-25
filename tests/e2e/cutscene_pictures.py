@@ -87,6 +87,14 @@ def sharpness(rows, left, right, top, bottom):
     return sum((sum(p) - sum(q)) ** 2 for row in part for p, q in zip(row, row[1:])) / (len(part) * len(part[0]) * 9)
 
 
+def edges(rows):
+    """Where the green box begins and ends in a line above the horizon, in parts of the picture's width."""
+    line = rows[len(rows) * 3 // 10]
+    green = [x for x, (r, g, b) in enumerate(line) if g > 1.2 * max(r, b)]
+    assert green, "the box isn't in the picture"
+    return [green[0] / len(line), (green[-1] + 1) / len(line)]
+
+
 def check(opt, out):
     client = Client(opt.engine.resolve(), out / "state")
     client.env.pop("ENGINE_SOCKET", None)
@@ -121,8 +129,7 @@ def check(opt, out):
                 found[name] = sharpness(decode(still["previews"][0]), w * 21 // 100, w * 37 // 100, h // 5, h // 2)
             along = [decode(client("render.capture", **shared, tick=tick, requestKey=f"along-{tick}-{profile}")["previews"][0])
                      for tick in (ALONG + 10, END - 10)]
-            middle = [[row[w * 45 // 100:w * 55 // 100] for row in rows[h * 35 // 100:h * 65 // 100]] for rows in along]
-            found["along"] = dict(actor=apart(*middle), scene=apart(*along))
+            found["along"] = dict(actor=[edges(rows) for rows in along], scene=apart(*along))
             print(profile, json.dumps(found), flush=True)
     finally:
         client("render.close", requestKey="close")
@@ -132,7 +139,9 @@ def check(opt, out):
             assert found[name]["before"] > 40, (profile, name, found[name])
             assert found[name]["after"] < opt.most, ("the shot before a cut still shows", profile, name, found[name])
         assert found["far"] > found["near"] * 1.25, ("the wall doesn't come into focus", profile, found)
-        assert found["along"]["actor"] < 6 and found["along"]["scene"] > 40, ("the camera doesn't go along", profile, found["along"])
+        first, last = found["along"]["actor"]
+        still = all(abs(a - b) < .01 for a, b in zip(first, last))
+        assert still and found["along"]["scene"] > 40, ("the camera doesn't go along", profile, found["along"])
     print("Cutscene pictures passed", out)
 
 

@@ -66,7 +66,7 @@ struct Alias {
     range: Option<f32>,
     priority: Option<u8>,
     duck: Option<bool>,
-    caption: Option<String>,
+    caption: Option<crate::caption::Caption>,
     caption_ms: Option<u32>,
     rise: Option<f32>,
     #[serde(default)]
@@ -90,7 +90,7 @@ impl Alias {
             || !(0.22..=4.).contains(&pitch)
             || !(0.1..=10000.).contains(&range)
             || priority > 5
-            || self.caption.as_ref().is_some_and(|s| s.len() > 640)
+            || self.caption.as_ref().is_some_and(|c| c.validate().is_err())
             || self.caption_ms.is_some_and(|v| v > 60000)
             || self
                 .rise

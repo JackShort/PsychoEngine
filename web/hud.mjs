@@ -1,5 +1,6 @@
 // Screen-space UI uses native text and controls. A single transparent canvas
 // projects world-space annotations with the submitted frame's camera matrix.
+import {words} from './audio.mjs'
 const $=id=>document.getElementById(id)
 const finite=(v,fallback=0)=>Number.isFinite(Number(v))?Number(v):fallback
 const clamp=(n,a=0,b=1)=>Math.max(a,Math.min(b,finite(n)))
@@ -168,6 +169,7 @@ export class Display {
     clearTimeout(this.captionTimeout)
     clearTimeout(this.calloutTimeout)
     text($('captions'))
+    this.line=''
     this.callout=''
     $('callout').hidden=true
   }
@@ -216,10 +218,19 @@ export class Display {
     }
     for(const [id,n] of this.nodes)if(!active.has(id)){n.el.remove();this.nodes.delete(id)}
   }
-  caption(value,ms=2300){
-    if(!this.prefs.captions||!value)return
+  // The line of a cutscene. It comes and goes with its frames.
+  subtitle(value){
+    const line=this.prefs.captions?words(value,navigator.language):''
+    if(line===this.line)return
+    this.line=line
     clearTimeout(this.captionTimeout)
-    text($('captions'),value)
+    text($('captions'),line)
+  }
+  caption(value,ms=2300){
+    if(!this.prefs.captions||this.line)return
+    clearTimeout(this.captionTimeout)
+    text($('captions'),words(value,navigator.language))
+    if(!value)return
     this.captionTimeout=setTimeout(()=>text($('captions')),clamp(ms,600,10000))
   }
   announce(value){
@@ -271,6 +282,7 @@ export class Display {
     this.aim(state.meter)
     this.hint(state.prompt)
     this.announce(state.callout)
+    this.subtitle(state.subtitle)
     this.crosshair=state.crosshair??this.ui.crosshair
     this.markers=rows(this.ui.markers,state.markers,'position').filter(m=>point(m.position)).slice(0,96)
     this.eye=state.camera?.eye
