@@ -2340,6 +2340,22 @@ mod tests {
         }
     }
 
+    /// Cargo refuses the whole build over one feature that a plugin lacks.
+    #[test]
+    fn every_catalog_plugin_declares_the_features_a_build_asks_for() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for plugin in PLUGIN_CATALOG {
+            let manifest = root.join(plugin.rel_path).join("Cargo.toml");
+            let parsed = inspect_cargo_manifest(&fs::read_to_string(&manifest).unwrap()).unwrap();
+            assert_eq!(parsed.package_name, plugin.crate_name);
+            for target in [BuildTarget::Web, BuildTarget::Desktop, BuildTarget::Pe] {
+                for feature in plugin.target_features(target) {
+                    assert!(parsed.features.contains(*feature), "{} has no `{feature}`", plugin.id);
+                }
+            }
+        }
+    }
+
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_owned()).collect()
     }
