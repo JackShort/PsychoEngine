@@ -24,9 +24,10 @@ class Bench:
         return self.c("session.attach")["revision"]
 
     def install(self,kit):
-        """Apply a kit after checking that its manifest embeds the scripts beside it."""
+        """Apply the newest version of a kit after checking that its manifest embeds the scripts beside it."""
         folder=root/"kits"/kit
-        manifest=json.loads((folder/"1.0.0.json").read_text())
+        newest=max(folder.glob("[0-9]*.json"),key=lambda path:tuple(map(int,path.stem.split("."))))
+        manifest=json.loads(newest.read_text())
         for name,source in manifest["sdk"]["scripts"].items():
             path=folder/(name.split(".",1)[1]+".psy")
             assert source==path.read_text(),"rebuild the manifest with kits/%s/bundle.py"%kit

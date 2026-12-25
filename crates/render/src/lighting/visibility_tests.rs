@@ -324,6 +324,57 @@ fn floor_open(p:vec2f)->bool{return p.x>50.;}
     assert_eq!(out[23], 0., "a wide probe beside a pillar counts");
 }
 
+/// Boxes have no inner side. So those of the ground carry a mark, and a ray that meets one from
+/// below tells its probe that it is buried. The underside of a table does not.
+#[test]
+fn a_ray_that_meets_the_ground_from_below_is_inside_it() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let trace = include_str!("../shaders/probes.wgsl");
+    let local = include_str!("../../../world/src/graphics/illumination/local.wgsl");
+    let source = [
+        "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}
+struct Frame{counts:vec4u,mesh:vec4u,trail:vec4f,ground_layers:array<vec4u,1>}
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
+struct Meeting{t:f32,front:bool,n:vec3f,albedo:vec3f,emission:f32}
+const MESH_PROBES=1u;
+// No plain ground, only the box.
+const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u),vec4f(1.),array<vec4u,1>(vec4u(0u)));
+var<private> nodes:array<OESceneNode,2>;
+fn oe_occluder(i:u32)->OESceneNode{return nodes[i];}
+fn oe_occluder_count()->u32{return 1u;}
+fn mesh_enabled(k:u32)->bool{return false;}
+fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true,d,d,0.);}
+fn hash2(p:vec2f)->f32{return .5;}
+fn floor_at(p:vec2f)->f32{return 0.;}
+fn floor_open(p:vec2f)->bool{return true;}
+fn floor_streamed()->bool{return false;}
+fn plain_ground(p:vec3f)->vec3f{return p;}
+fn ground_reflectance(p:vec2f)->vec3f{return p.xyx;}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+",
+        part(local, "struct OEInterval", "// The broad test skips"),
+        part(trace, "fn box_model(", "// Where the rays of a probe start"),
+        "fn put(k:u32,solid:f32,y:f32){
+    let slope=normalize(vec3f(-.5,1.,0.));
+    nodes[0]=OESceneNode(vec4f(-4.,-1.,-4.,1.),vec4f(4.,1.,4.,solid),vec4f(.5,.5,.5,0.));
+    nodes[1]=OESceneNode(vec4f(1.,0.,0.,4.),vec4f(slope,.2),vec4f(0.,0.,1.,4.));
+    let h=cast_ray(vec3f(0.,y,0.),vec3f(0.,-sign(y),0.),80.,80.,0.);
+    out[2u*k]=h.d;out[2u*k+1u]=f32(h.inside);
+}
+@compute @workgroup_size(1) fn main(){
+    put(0u,1.5,-9.);put(1u,1.5,9.); // level ground from below and above
+    put(2u,2.5,-9.);put(3u,2.5,9.); // a slope
+    put(4u,1.,-9.);put(5u,2.,-9.);  // things that are not ground
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 12);
+    assert_eq!([1, 3, 5, 7, 9, 11].map(|i| out[i]), [1., 0., 1., 0., 0., 0.]);
+    assert!([0, 2, 8].iter().all(|&i| (out[i] - 8.).abs() < 1e-3), "{out:?}");
+    // The slope is 20 cm thick to either side, along its normal.
+    assert!([4, 6, 10].iter().all(|&i| (out[i] - 9. + 0.2 * 1.25f32.sqrt()).abs() < 1e-3), "{out:?}");
+}
+
 /// The light that gets out of a house with a window and an open door, against
 /// rays from its lamp: what a lamp of a distant cell reads from its table.
 #[test]

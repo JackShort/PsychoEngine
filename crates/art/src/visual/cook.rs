@@ -41,7 +41,7 @@ fn identify(data: &mut Imported, (mesh_id, rig_id): (String, String), native: bo
             Some(detail) => (&data.detail, detail.ranges[i]),
             None => (&data.stream, [p.first, p.count]),
         };
-        p.boxes = proxy::build(p, g, range);
+        (p.boxes, p.slopes) = proxy::build(p, g, range);
     }
     Ok(rig_id)
 }

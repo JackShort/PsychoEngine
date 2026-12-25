@@ -129,7 +129,7 @@ fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
             let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
             if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return 0.;}
         }else if (entry>.002)&(exit<.998){
-            transmission*=1.-node.hi.w;
+            transmission*=1.-min(1.,node.hi.w);
             if transmission<=.001{return 0.;}
         }
     }

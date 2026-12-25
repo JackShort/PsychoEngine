@@ -67,6 +67,17 @@ impl Model {
                 )));
             }
         }
+        if !piece.slopes.is_empty() && piece.slopes.len() != piece.boxes.len() {
+            return Err(fault(format!("{} slopes for {} boxes", piece.slopes.len(), piece.boxes.len())));
+        }
+        for (b, ([lo, hi], s)) in piece.boxes.iter().zip(&piece.slopes).enumerate() {
+            let Some(s) = s else { continue };
+            // What is left of the height is that of the slanted box.
+            let rise = s[0].abs() * (hi[0] - lo[0]) + s[1].abs() * (hi[2] - lo[2]);
+            if !rise.is_finite() || rise > (hi[1] - lo[1]) * 1.0001 {
+                return Err(fault(format!("slopes[{b}] {s:?} leave the box")));
+            }
+        }
         piece.materials().try_for_each(Finish::validate_fields).map_err(fault)?;
         if let Some((axis, a, z)) = invalid_bounds(&piece.min, &piece.max) {
             return Err(fault(format!(

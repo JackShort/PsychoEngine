@@ -45,6 +45,9 @@ impl BoxProxy{
  pub fn envelope(mut self,tag:u32)->Self{
     self.albedo[0]=-((1+tag%1023)as f32+self.albedo[0].clamp(0.,0.999));self
  }
+ /// Mark a solid box that stands for the ground. A probe that sees it from below is buried.
+ pub fn ground(mut self)->Self{self.albedo[3]=Self::GROUND;self}
+ pub const GROUND:f32=1.;
  pub fn bounds(lo:Vec3,hi:Vec3,color:Vec3,tag:u32,glow:f32)->Self{
     Self{min:lo.extend(tag as f32).to_array(),max:hi.extend(glow).to_array(),albedo:color.extend(0.).to_array()}
  }

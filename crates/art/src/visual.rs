@@ -808,6 +808,11 @@ pub struct Piece {
     pub max: [f32; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boxes: Vec<[[f32; 3]; 2]>,
+    /// For each box that stands for one surface of the ground, how far it rises along x and z.
+    /// Its sides are upright, its top and bottom slanted, and the box itself is what bounds it.
+    /// Below it there is no light. Empty if no box is ground.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slopes: Vec<Option<[f32; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +833,16 @@ pub struct Piece {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tress: Option<Tress>,
 }
+/// One of the boxes that stand for a piece.
+#[derive(Clone, Copy, Debug)]
+pub struct Solid {
+    /// Its corners while it is upright.
+    pub bounds: [Vec3; 2],
+    /// What slants it, if its top and bottom follow a slope.
+    pub slant: Option<Mat4>,
+    /// Whether it is the ground, with no light below it.
+    pub ground: bool,
+}
 impl Piece {
     /// What the piece wears at a level, counted from the finest.
     pub fn material_at(&self, level: usize) -> &Finish {
@@ -843,6 +858,22 @@ impl Piece {
     }
     pub fn materials_mut(&mut self) -> impl Iterator<Item = &mut Finish> {
         std::iter::once(&mut self.material).chain(self.level_materials.iter_mut().flatten())
+    }
+    /// Its `boxes`, as what they stand for.
+    pub fn solids(&self) -> impl Iterator<Item = Solid> + '_ {
+        self.boxes.iter().enumerate().map(|(i, &[lo, hi])| {
+            let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+            let slope = self.slopes.get(i).copied().flatten();
+            let ground = slope.is_some();
+            let Some([x, z]) = slope.filter(|s| *s != [0.; 2]) else {
+                return Solid { bounds: [lo, hi], slant: None, ground };
+            };
+            let (d, middle) = (hi - lo, (lo + hi) * 0.5);
+            let half = ((d.y - x.abs() * d.x - z.abs() * d.z) * 0.5).max(0.);
+            let mut slant = Mat4::IDENTITY;
+            (slant.x_axis.y, slant.z_axis.y, slant.w_axis.y) = (x, z, -x * middle.x - z * middle.z);
+            Solid { bounds: [lo.with_y(middle.y - half), hi.with_y(middle.y + half)], slant: Some(slant), ground }
+        })
     }
     pub fn measure(stream: &Stream, first: usize) -> Result<Self, String> {
         let indices = stream

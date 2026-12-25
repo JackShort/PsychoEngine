@@ -66,6 +66,8 @@ fn box_albedo(node:OESceneNode)->vec3f{
     let c=node.reflectance.xyz;
     return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
 }
+// Whether a box stands for the ground: see `flatten` in boxes.rs.
+fn box_ground(node:OESceneNode)->bool{return node.hi.w>1.&&fract(node.hi.w)>.25;}
 // Objects count within `range`. The ground counts within `ground`, so a ray
 // from a high floor meets the street rather than the sky below the horizon.
 // `model` is the rigged model whose box holds the origin, or zero.
@@ -117,6 +119,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
                h.n=-sign(d)*axis;
                h.d=max(.001,entry);
            }
+           // Below the ground there is no light, though its boxes are open there.
+           h.inside=box_ground(node)&&h.n.y<-.05;
            h.albedo=box_albedo(node);
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
