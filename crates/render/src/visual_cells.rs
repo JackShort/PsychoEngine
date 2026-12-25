@@ -458,6 +458,7 @@ impl Planner {
             home: Some(Home { cell: content.cell, rest: anchor.fallback, far: want.far }),
             parts: vec![],
             look: None,
+            dress: None,
             beat: Default::default(),
             hidden: false,
             breaks: false,

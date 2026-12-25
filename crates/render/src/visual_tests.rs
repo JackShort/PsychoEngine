@@ -1915,6 +1915,33 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         split.push(kept.proxies.len());
     }
     assert_eq!(split, [5, 5, 5, 5, 6, 6], "one box for each piece, or two for the wall");
+
+    // One that moves on in every frame keeps its paint alone.
+    let mut state = Presentation::default();
+    for frame in 0..50 {
+        state.translation = [frame as f32 * 0.01, 0., 0.];
+        match frame {
+            5 => state.tint = [0.9, 0.4, 0.2],
+            10 => state.emission = 2.,
+            15 => drop(state.materials.insert("*".into(), world::MaterialOverride { tint: Some([0.5, 1., 0.5]), roughness: Some(0.3), ..Default::default() })),
+            20 => state.materials.get_mut("*").unwrap().opacity = Some(0.6),
+            25 => state.materials.clear(),
+            30 => (state.roughness, state.metallic, state.wetness) = (Some(0.2), Some(0.9), Some(0.7)),
+            35 => state.opacity = 0.5,
+            40 => state.opacity = 1.,
+            _ => {}
+        }
+        anew.forget();
+        for plan in [&mut kept, &mut anew] {
+            (plan.filming, plan.wind_clock) = (false, frame as f32);
+            // Another material for the simple mesh of the wall, and its detail comes and goes.
+            let px = if (43..46).contains(&frame) { 0.1 } else { 700. };
+            plan.extract(&m.visuals, &View { px, ..camera() }, frame as f32, frame == 0, false, 16, None, |_| Some(state.clone()));
+        }
+        assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        let painted = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).map(|p| p.paints.known()).sum::<usize>();
+        assert_eq!((painted(&kept), painted(&anew)), (if frame % 5 > 0 { 6 } else { painted(&kept) }, 0), "frame {frame}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

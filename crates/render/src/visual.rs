@@ -29,6 +29,8 @@ mod traced;
 mod rest;
 #[path = "visual_boxes.rs"]
 pub(crate) mod boxes;
+#[path = "visual_paint.rs"]
+mod paint;
 #[path = "visual_ready.rs"]
 mod ready;
 #[path = "visual_beat.rs"]
@@ -745,6 +747,7 @@ struct Part {
     /// Whether the two stamps were taken since the actor came to rest.
     stamped: bool,
     rest: Option<Box<rest::Rest>>,
+    paints: paint::Paints,
     /// What it keeps while it is not posed for every picture.
     held: Option<Box<beat::Held>>,
     /// What the traced scene was told since the actor came to rest, and the
@@ -880,6 +883,8 @@ struct Root {
     parts: Vec<Part>,
     /// How it looked in the last frame, when that can be told from numbers.
     look: Option<rest::Look>,
+    /// What its pieces are painted for.
+    dress: Option<Box<paint::Dress>>,
     beat: beat::Beat,
     /// Whether nothing of it shows, and so none of its decals.
     hidden: bool,
@@ -906,6 +911,7 @@ impl Root {
             home: None,
             parts: vec![],
             look: None,
+            dress: None,
             beat: Default::default(),
             hidden: false,
             breaks: false,
@@ -1078,6 +1084,7 @@ impl Root {
                 dynamic_reason: crate::shadow_attribution::CasterReasons::EMPTY,
                 stamped: false,
                 rest: None,
+                paints: Default::default(),
                 held: None,
                 told: None,
                 stirs: vec![Stir::default(); model.pieces.len()],
@@ -1224,6 +1231,23 @@ struct Pending {
     /// Of an opaque piece in view, its place in the planner's `boxes`.
     boxed: u32,
 }
+impl Pending {
+    /// Where a solid piece goes in its batch: by its program, whether it has
+    /// holes, its mesh, its distance and `at`, its place in the list. One number
+    /// sorts faster than one field after the other.
+    fn order(&self, at: usize) -> u128 {
+        debug_assert!(self.custom_master < 1 << 24);
+        let kind = u32::from(self.custom_master != 0) << 28
+            | u32::from(!self.deferred) << 27
+            | self.custom_master << 3
+            | (self.program as u32) << 1
+            | u32::from(self.masked);
+        // These bits have the order of `f32::total_cmp`.
+        let near = self.distance.to_bits() as i32;
+        let near = (near ^ ((near >> 31) as u32 >> 1) as i32) as u32 ^ 1 << 31;
+        u128::from(kind) << 96 | u128::from(self.start) << 64 | u128::from(near) << 32 | at as u128
+    }
+}
 #[derive(Default)]
 struct Batch {
     pending: Vec<Pending>,
@@ -1243,6 +1267,10 @@ struct Batch {
     reach_start: usize,
     /// Of the pieces in view, `Pending::boxed` of each instance.
     boxed: Option<Vec<u32>>,
+    /// While it compiles: `Pending::order` of each piece, and of each group with
+    /// one mesh where it goes and which of the pieces it has.
+    order: Vec<u128>,
+    groups: Vec<(u128, usize, usize)>,
 }
 impl Batch {
     fn clear(&mut self) {
@@ -1297,38 +1325,26 @@ impl Batch {
         if let Some(boxed) = &mut self.boxed {
             boxed.clear();
         }
-        self.pending.sort_unstable_by(|a, b| {
-            (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
-                .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
-                .then_with(|| a.distance.total_cmp(&b.distance))
-                .then_with(|| a.object.cmp(&b.object))
-        });
-        let mut groups: Vec<(bool, u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < self.pending.len() {
-            let p = &self.pending[i];
-            let mut end = i + 1;
-            while end < self.pending.len()
-                && self.pending[end].custom_master == p.custom_master
-                && self.pending[end].deferred == p.deferred
-                && self.pending[end].program == p.program
-                && self.pending[end].masked == p.masked
-                && self.pending[end].start == p.start
-            {
-                end += 1;
+        self.order.clear();
+        self.order.extend(self.pending.iter().enumerate().map(|(at, p)| p.order(at)));
+        self.order.sort_unstable();
+        self.groups.clear();
+        for (at, &order) in self.order.iter().enumerate() {
+            if at == 0 || self.order[at - 1] >> 64 != order >> 64 {
+                // The nearest piece of a mesh says where all of them go.
+                let (kind, start, near) = (order >> 96, order >> 64 & 0xffff_ffff, order >> 32 & 0xffff_ffff);
+                self.groups.push((kind << 64 | near << 32 | start, at, at));
             }
-            groups.push((p.deferred, p.custom_master, p.program, p.masked, p.distance, p.start, p.count, i, end));
-            i = end;
+            if let Some(group) = self.groups.last_mut() {
+                group.2 = at + 1;
+            }
         }
-        groups.sort_unstable_by(|a, b| {
-            (a.1 != 0, !a.0, a.1, a.2, a.3)
-                .cmp(&(b.1 != 0, !b.0, b.1, b.2, b.3))
-                .then_with(|| a.4.total_cmp(&b.4))
-                .then_with(|| a.5.cmp(&b.5))
-        });
+        self.groups.sort_unstable_by_key(|g| g.0);
         let mut program = Program::Plain;
         let mut finished_builtin = false;
-        for (deferred, master, prog, masked, _, first_index, count, begin, end) in groups {
+        for &(_, begin, end) in &self.groups {
+            let all = self.order[begin..end].iter().map(|&order| &self.pending[order as u32 as usize]);
+            let &Pending { deferred, custom_master: master, program: prog, masked, start: first_index, count, .. } = all.clone().next().unwrap();
             if master == 0 {
                 if prog != program {
                     for p in program as usize + 1..=prog as usize {
@@ -1344,12 +1360,12 @@ impl Batch {
                 finished_builtin = true;
             }
             let inst_start = instances.len() as u32;
-            instances.extend(self.pending[begin..end].iter().map(|item| objects[item.object as usize]));
+            instances.extend(all.clone().map(|item| objects[item.object as usize]));
             if let Some(reach) = &mut self.reach {
-                reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
+                reach.extend(all.clone().map(|item| item.reach));
             }
             if let Some(boxed) = &mut self.boxed {
-                boxed.extend(self.pending[begin..end].iter().map(|item| item.boxed));
+                boxed.extend(all.map(|item| item.boxed));
             }
             let draw_idx = self.draws.len();
             self.draws.push(Draw {
@@ -1641,7 +1657,7 @@ struct Planner {
 impl Planner {
     /// Work out every actor again in the next frame.
     fn forget(&mut self) {
-        self.roots.iter_mut().for_each(|r| r.look = None);
+        self.roots.iter_mut().for_each(|r| (r.look, r.dress) = (None, None));
     }
     fn set_origin(&mut self, origin: Vec3) {
         self.pres_sim.set_origin(origin);
@@ -1972,8 +1988,8 @@ impl Planner {
             .iter()
             .map(|m| (m.id.clone(), m.slot))
             .collect();
+        self.forget();
         for root in &mut self.roots {
-            root.look = None;
             for part in &mut root.parts {
                 let model = &manifest.visuals.models[part.slot];
                 part.piece_materials = resolve_piece_materials(
@@ -2099,6 +2115,14 @@ impl Planner {
             self.beats.plan(&mut self.roots, seconds, reset || audit || self.filming || gathers);
         }
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
+        let tables = paint::Tables {
+            surfaces: &self.surface_slots,
+            screens: &self.rtt_slots,
+            coverage: &self.coverage,
+            relief: &self.relief,
+            second: &self.second_layer,
+            lightmapped: &self.lightmapped,
+        };
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
@@ -2127,6 +2151,7 @@ impl Planner {
             let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, &state, parent, driven) };
             let rests = look.is_some() && root.look == look;
             root.look = look;
+            let worn = !advancing && paint::Dress::worn(&mut root.dress, &state);
             let simulated = has_any_pres_sim && self.pres_sim.moves_root(root_index);
             let before = self.stats.submitted;
             let mut clips = vec![];
@@ -2584,6 +2609,9 @@ impl Planner {
                     }
                     (near, hits)
                 };
+                // Those of an actor that rests know all that a paint says.
+                let mut paints = if advancing { Default::default() } else { std::mem::take(&mut part.paints) };
+                paints.fit((worn && kept.is_none()).then_some((part.high, part.step)), model.pieces.len());
                 for (i, piece) in model.pieces.iter().enumerate() {
                     let program = part.piece_materials.get(i).and_then(Option::as_ref).filter(|m| m.programmable).map(|m| m.id.as_deref());
                     if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref(), program.flatten())) {
@@ -2608,271 +2636,27 @@ impl Planner {
                         Some(Tress::Strands) => (true, false),
                         Some(Tress::Cards) | None => (true, true),
                     };
-                    let mut response = if part.imported {
-                        // Read together with the range that is drawn below.
-                        if part.high { piece.material_at(part.step.into()) } else { piece.coarse_material() }.clone()
-                    } else {
-                        part.finish.clone()
+                    let made;
+                    let paint = match paints.get(i, custom.as_deref(), program) {
+                        Some(paint) => paint,
+                        None => {
+                            made = paint::Paint::of(part, i, piece, &gpu.volume[i], &state, tint, tables, custom.as_deref_mut());
+                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref(), program));
+                            &made
+                        }
                     };
-                    if let Some(layer) = part.override_layer {
-                        response.texture = Some(layer);
-                        response.average = part.finish.average;
-                        response.roughness = 1.;
-                        response.metallic = 1.;
-                        response.cutoff = part.finish.cutoff;
-                    }
-                    let mut mat_color = Vec3::ONE;
-                    let mut mat_opacity = 1.0_f32;
-                    let mut mat_emission: Option<f32> = None;
-                    let mut mat_repeat: Option<f32> = None;
-                    let mut mat_shading: Option<world::shading::Shading> = None;
-                    let mut custom_mat = [0u32; 4];
-                    let mut custom_masked = false;
-                    let piece_mat = part.piece_materials.get(i).and_then(Option::as_ref);
-                    if let Some(pm) = piece_mat {
-                        if let Some((slot, avg, surf_cutoff)) = pm.surface_layer {
-                            response.texture = Some(slot);
-                            response.average = avg;
-                            response.roughness = 1.;
-                            response.metallic = 1.;
-                            if surf_cutoff > 0. {
-                                response.cutoff = surf_cutoff;
-                            }
-                        } else if pm.from_slot_map && part.override_layer.is_some() {
-                            response.texture = None;
-                            response.cutoff = 0.;
-                        }
-                        if let Some(c) = pm.color {
-                            if part.imported {
-                                response.color[0] = c[0];
-                                response.color[1] = c[1];
-                                response.color[2] = c[2];
-                            } else {
-                                mat_color = Vec3::from_array(c);
-                            }
-                        }
-                        if let Some(r) = pm.roughness
-                            && (part.imported || !part.explicit_roughness)
-                        {
-                            response.roughness = r.clamp(0., 1.);
-                        }
-                        if let Some(m) = pm.metallic
-                            && (part.imported || !part.explicit_metallic)
-                        {
-                            response.metallic = m.clamp(0., 1.);
-                        }
-                        if let Some(w) = pm.wetness
-                            && part.wetness.is_none()
-                        {
-                            response.wetness = w.clamp(0., 1.);
-                        }
-                        if let Some(o) = pm.opacity {
-                            mat_opacity = o.clamp(0., 1.);
-                        }
-                        if let Some(em) = pm.emission
-                            && !part.explicit_emission
-                        {
-                            mat_emission = Some(em);
-                        }
-                        if let Some(rep) = pm.repeat
-                            && !part.explicit_repeat
-                        {
-                            mat_repeat = Some(rep);
-                        }
-                        mat_shading = pm.shading;
-                        if let Some(blend) = pm.blend {
-                            match blend {
-                                world::materials::BlendMode::Opaque => {
-                                    response.blend = false;
-                                }
-                                world::materials::BlendMode::Masked => {
-                                    response.blend = false;
-                                    response.cutoff = pm.cutoff.max(0.001);
-                                    custom_masked = true;
-                                }
-                                world::materials::BlendMode::Translucent => {
-                                    response.blend = true;
-                                    response.cutoff = 0.;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(wetness) = part.wetness {
-                        response.wetness = wetness;
-                    }
-                    let piece_override = resolve_material_override(
-                        &state.materials,
-                        i,
-                        piece.material_name.as_deref(),
-                    );
-                    let mut custom_param_hash = 0u64;
-                    if let Some(pm) = piece_mat
-                        && pm.programmable
-                    {
-                        let ov_params = piece_override.as_ref().map(|o| &o.params);
-                        if let Some(cm) = custom.as_deref_mut()
-                            && let Some(mat_id) = pm.id.as_deref()
-                            && let Some(slot) = cm.resolve_slot(mat_id, ov_params, |surf_id| {
-                                self.surface_slots
-                                    .get(surf_id)
-                                    .copied()
-                                    .unwrap_or(crate::materials::custom::UNBOUND_SURFACE_SLOT)
-                            })
-                        {
-                            custom_mat = slot;
-                            custom_param_hash = cm.slot_hash(slot[0], slot[1]);
-                        } else if pm.fallback_master_id != 0 {
-                            custom_mat = [
-                                pm.fallback_master_id,
-                                crate::materials::custom::FALLBACK_ZERO_SLOT,
-                                pm.flags,
-                                pm.max_displacement.to_bits(),
-                            ];
-                        }
-                    }
-                    let has_wpo = custom_mat[0] != 0 && (custom_mat[2] & 16) != 0;
-                    let custom_masked_prog = custom_mat[0] != 0 && (custom_mat[2] & 2) != 0;
-                    let eff_roughness = piece_override
-                        .as_ref()
-                        .and_then(|o| o.roughness)
-                        .or(state.roughness);
-                    let eff_metallic = piece_override
-                        .as_ref()
-                        .and_then(|o| o.metallic)
-                        .or(state.metallic);
-                    let eff_wetness = piece_override
-                        .as_ref()
-                        .and_then(|o| o.wetness)
-                        .or(state.wetness);
-                    let eff_wetness_direct = piece_override
-                        .as_ref()
-                        .and_then(|o| o.wetness_direct)
-                        .or(state.wetness_direct)
-                        .or_else(|| {
-                            piece_override
-                                .as_ref()
-                                .and_then(|o| o.wetness)
-                                .map(|_| true)
-                        });
-                    let (eff_layer_blend, eff_layer_blend_offset) =
-                        if let Some(w) = piece_override.as_ref().and_then(|o| o.layer_blend) {
-                            (Some(w), None)
-                        } else if let Some(off) =
-                            piece_override.as_ref().and_then(|o| o.layer_blend_offset)
-                        {
-                            (None, Some(off))
-                        } else {
-                            (state.layer_blend, state.layer_blend_offset)
-                        };
-                    let eff_rtt_slot = piece_override
-                        .as_ref()
-                        .and_then(|o| o.render_target.as_deref())
-                        .and_then(|id| self.rtt_slots.get(id).copied())
-                        .or(part.rtt_slot);
-                    if let Some(r) = eff_roughness {
-                        response.roughness = r.clamp(0., 1.);
-                    }
-                    if let Some(m) = eff_metallic {
-                        response.metallic = m.clamp(0., 1.);
-                    }
-                    if let Some(w) = eff_wetness {
-                        response.wetness = w.clamp(0., 1.);
-                    }
-                    let mat_flags = pack_material_flags(
-                        eff_roughness,
-                        eff_metallic,
-                        eff_wetness_direct,
-                        eff_layer_blend,
-                        eff_layer_blend_offset,
-                    );
-                    let mut shading = part.finish.shading.or(mat_shading).or(response.shading).unwrap_or_default();
-                    if let Some(ov) = &piece_override {
-                        if ov.coat_weight.is_some() || ov.coat_roughness.is_some() {
-                            if let Some(coat) = &mut shading.coat {
-                                if let Some(w) = ov.coat_weight {
-                                    coat.weight = w.clamp(0., 1.);
-                                }
-                                if let Some(r) = ov.coat_roughness {
-                                    coat.roughness = r.clamp(0., 1.);
-                                }
-                            } else if shading.family == world::shading::Family::Clearcoat {
-                                if let Some(w) = ov.coat_weight {
-                                    shading.weight = w.clamp(0., 1.);
-                                }
-                                if let Some(r) = ov.coat_roughness {
-                                    shading.roughness = r.clamp(0., 1.);
-                                }
-                            } else if let Some(w) = ov.coat_weight.filter(|&w| w > 0.) {
-                                shading.coat = Some(world::shading::CoatSlab {
-                                    weight: w.clamp(0., 1.),
-                                    roughness: ov.coat_roughness.unwrap_or(0.12).clamp(0., 1.),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                        if ov.sheen_weight.is_some() || ov.sheen_roughness.is_some() {
-                            if let Some(sheen) = &mut shading.sheen {
-                                if let Some(w) = ov.sheen_weight {
-                                    sheen.weight = w.clamp(0., 1.);
-                                }
-                                if let Some(r) = ov.sheen_roughness {
-                                    sheen.roughness = r.clamp(0., 1.);
-                                }
-                            } else if let Some(w) = ov.sheen_weight.filter(|&w| w > 0.) {
-                                shading.sheen = Some(world::shading::SheenSlab {
-                                    weight: w.clamp(0., 1.),
-                                    roughness: ov.sheen_roughness.unwrap_or(0.5).clamp(0., 1.),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    }
                     // Traced light crosses glass and takes its colour, so a
                     // traced picture keeps the shadow that a map cannot hold.
                     #[cfg(any(test, feature = "path-tracer"))]
-                    let traced_casts = casts && (shading.casts_shadow != Some(false) || shading.transmission() > 0.);
-                    let shadowless = shading.casts_shadow == Some(false);
-                    let transmission=shading.transmission();
-                    let piece_tint = piece_override
-                        .as_ref()
-                        .and_then(|o| o.tint)
-                        .map_or(Vec3::ONE, Vec3::from_array);
-                    let color = (if part.imported {
-                        tint * Vec3::from_slice(&response.color[..3])
-                    } else {
-                        tint * mat_color
-                    }) * piece_tint;
-                    // MASK multiplies material, vertex and texture alpha before
-                    // thresholding. Keep the separate actor fade continuous.
-                    let mask = part.imported && response.cutoff > 0. && !response.blend;
-                    let cutoff = if custom_masked {
-                        response.cutoff
-                    } else if mask {
-                        response.cutoff / response.color[3].max(1e-8)
-                    } else {
-                        response.cutoff
-                    };
-                    let override_opacity = piece_override
-                        .as_ref()
-                        .and_then(|o| o.opacity)
-                        .unwrap_or(1.);
-                    let opacity = state.opacity
-                        * part.finish.color[3]
-                        * mat_opacity
-                        * if part.imported && !mask {
-                            response.color[3]
-                        } else {
-                            1.
-                        }
-                        * override_opacity;
+                    let traced_casts = casts && (!paint.shadowless || paint.transmission > 0.);
                     // A program that moves vertices goes on doing so, and slabs
                     // take rows of a table that is filled in every frame.
-                    let own = has_wpo || shading.has_slab();
+                    let own = paint.bulges || paint.slab.is_some();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if let Some(row) = &mut row {
-                        row.program = program.map(|id| custom.as_deref().map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
+                        row.program = rest::Stamp::of(custom.as_deref(), program);
                     }
-                    if opacity <= 0. || cutoff > 1. {
+                    if paint.unseen {
                         if let Some(row) = row {
                             (row.ready, row.leaves, row.place, row.made) = (true, None, Default::default(), None);
                         }
@@ -2881,63 +2665,18 @@ impl Planner {
                     // A strand has no test of its own. The slot tells the
                     // shader what it is and how far it has faded in.
                     let strand = piece.tress == Some(Tress::Strands);
-                    let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
-                    let eff_part_emission = mat_emission.unwrap_or(part.emission);
-                    let override_emission = piece_override
-                        .as_ref()
-                        .and_then(|o| o.emission)
-                        .unwrap_or(1.);
-                    let glow = if let Some(ec) = piece_override.as_ref().and_then(|o| o.emission_color) {
-                        Vec3::from_array(ec) * override_emission * state.emission
-                    } else if eff_rtt_slot.is_some() {
-                        tint * piece_tint
-                            * (if eff_part_emission > 0. { eff_part_emission } else { 1. })
-                            * state.emission
-                            * override_emission
-                    } else {
-                        (tint * piece_tint * Vec3::from_array(response.glow) + color * eff_part_emission)
-                            * state.emission
-                            * override_emission
-                    };
-                    let uv_scale = piece_override
-                        .as_ref()
-                        .and_then(|o| o.uv_scale)
-                        .unwrap_or([1., 1.]);
-                    let uv_offset = piece_override
-                        .as_ref()
-                        .and_then(|o| o.uv_offset)
-                        .unwrap_or([0., 0.]);
-                    let uv_xform = vec4(uv_scale[0], uv_scale[1], uv_offset[0], uv_offset[1]);
-                    let coverage = if cutoff > 0. || response.blend {
-                        response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
-                    } else { 1. };
-                    let average = (color * gpu.volume[i].paint * Vec3::from_array(response.average)).to_array();
-                    let coverage = coverage * shading.blocked(average);
+                    let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { paint.cutoff };
+                    let &paint::Paint { opacity, coverage, .. } = paint;
                     // The one comparison of the compact profile would show the
                     // dots of a part shadow, so glass casts a full one or none.
-                    let shade = if shadowless { 0. } else { shading.shade(average) };
-                    let shade = if view.compact { shade.round() } else { shade };
+                    let shade = if view.compact { paint.shade.round() } else { paint.shade };
                     let casts = casts && shade > 0.;
                     let mut leaves = None;
                     let stands = part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015;
                     let mut held = stands && moved.is_some() && piece.skin.is_some();
                     if stands && !held {
-                        let emitted = if eff_rtt_slot.is_some() {
-                            color * part.emission * state.emission * override_emission
-                        } else {
-                            glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]))
-                        };
-                        let power = emitted.max_element();
+                        let &paint::Paint { power, albedo, sheer, .. } = paint;
                         let volume = &gpu.volume[i];
-                        let albedo = if power > 0.02 {
-                            emitted / power
-                        } else {
-                            color
-                                * volume.paint
-                                * Vec3::from_array(response.average)
-                                * (1. - response.metallic * 0.25)
-                        };
-                        let sheer = piece_mat.is_some_and(PieceMaterial::sheer) && power <= 0.02;
                         let proxies = if piece.skin.is_some() {
                             volume.occluders.len()
                         } else {
@@ -2961,12 +2700,12 @@ impl Planner {
                         };
                         let piece_has_sim = simulated
                             && self.pres_sim.has_piece(sim_key);
-                        let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
-                            && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
+                        let rigid = opacity>=1. && coverage>=1. && !paint.blend && piece.skin.is_none()
+                            && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !paint.bulges;
                         let sheet = piece_has_sim
                             .then(|| self.pres_sim.piece_box(sim_key, sim_root(&self.pres_sim, sim_key, matrix, &part.pose)))
                             .flatten();
-                        let flat = sheet.is_some() && opacity >= 1. && !response.blend;
+                        let flat = sheet.is_some() && opacity >= 1. && !paint.blend;
                         let stand = rigid.then(|| planes::Stand::new(matrix));
                         // `local` has its own axes. A box that is `loose` around a
                         // sheet too small or too round for them is open inside.
@@ -3058,15 +2797,10 @@ impl Planner {
                         fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
-                    let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
-                    let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     let joint_base = piece.skin.map(|k| part.pose.starts[k] + *joint_base.get_or_insert_with(|| {
                         gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut self.stats)
                     }));
                     let joints = joint_base.map_or(0, |first| first as u32 + 1);
-                    let repeat = mat_repeat.unwrap_or_else(|| {
-                        part.finish.repeat * if part.imported { response.repeat } else { 1. }
-                    });
                     let mut morph = if let Some(shapes) = &gpu.volume[i].shapes {
                         let now = part.pose.weights(piece.node);
                         let previous = if reset || keeps {
@@ -3080,14 +2814,12 @@ impl Planner {
                     };
                     let has_morph = morph != 0;
                     self.stats.morph_parts += usize::from(has_morph);
-                    let slab_words = shading.pack_slab();
-                    let has_slab = shading.has_slab();
                     let desc_cap = if has_any_pres_sim {
                         self.descriptor_limit
                     } else {
                         self.morphs.capacity
                     };
-                    if has_slab {
+                    if let Some(slab_words) = paint.slab {
                         if has_morph {
                             if self.morphs.rows.len() < desc_cap {
                                 let head = ((morph >> 8) - 1) as usize;
@@ -3143,7 +2875,7 @@ impl Planner {
                             }
                         }
                     }
-                    let depth = if transmission > 0. {
+                    let depth = if paint.transmission > 0. {
                         let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
                         let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
                         let bounds = (size * scale).min_element();
@@ -3154,17 +2886,17 @@ impl Planner {
                     // The near side of a thin pane can draw both, since they
                     // get the same light. A picture on the glass differs from
                     // side to side, and glass that bends is no flat pane.
-                    let pane = (transmission > 0.
+                    let pane = (paint.transmission > 0.
                         && !both_sides()
-                        && !shading.has_slab()
+                        && paint.slab.is_none()
                         && !part.viewmodel
                         && piece.skin.is_none()
                         && morph == 0
                         && !has_pres_sim
-                        && custom_mat[0] == 0
-                        && response.texture.is_none()
-                        && response.emissive_map.is_none()
-                        && eff_rtt_slot.is_none())
+                        && paint.custom[0] == 0
+                        && paint.texture.is_none()
+                        && paint.emissive.is_none()
+                        && !paint.screen)
                     .then(|| gpu.volume[i].panes.as_ref()?.at(&matrix))
                     .flatten()
                     .filter(|p| clear_of(p, &matrix, sight));
@@ -3172,52 +2904,28 @@ impl Planner {
                     // Without a texture nothing reads its coordinates. They
                     // say where on the pane a pixel is, and the repeat along
                     // which axis the pane is thin.
-                    let (repeat, uv_xform) = pane.map_or((repeat, uv_xform), |p| (p.axis as f32, Vec4::from_array(p.frame())));
-                    let wind_cfg = response.wind.filter(|_| {
-                        matches!(
-                            shading.family,
-                            world::shading::Family::Standard | world::shading::Family::Foliage
-                        )
-                    });
-                    let mut shading_bits = shading.packed() << 8;
-                    if shading.family == world::shading::Family::Foliage {
-                        // Foliage does not read roughness/IOR bits (18..32); reserve them for wind.
-                        shading_bits &= 0x0003_ffff;
-                    }
-                    #[cfg(fault = "foliage_wind_skip_pack")]
-                    let wind_bits = 0u32;
-                    #[cfg(not(fault = "foliage_wind_skip_pack"))]
-                    let wind_bits = wind_cfg.map_or(0, |w| w.pack());
-                    let glow_map = eff_rtt_slot.map_or_else(
-                        || response.emissive_map.unwrap_or(NO_LAYER),
-                        |r| RTT_SLOT_BASE + r,
-                    );
-                    let (meta2, meta3, cm2) = pack_material_slots(
-                        response.texture.unwrap_or(NO_LAYER),
-                        glow_map,
-                        shading_bits | wind_bits,
-                        meta,
-                        custom_mat[2],
-                    );
+                    let (repeat, uv_xform) = pane.map_or((paint.repeat, paint.uv), |p| (p.axis as f32, Vec4::from_array(p.frame())));
+                    let mut custom_mat = paint.custom;
+                    let (meta2, meta3, cm2) = pack_material_slots(paint.texture.unwrap_or(NO_LAYER), paint.glow_map, paint.bits, meta, custom_mat[2]);
                     custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS };
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(matrix),
-                        tint: color.extend(opacity),
-                        glow: glow.extend(cutoff),
+                        tint: paint.color.extend(opacity),
+                        glow: paint.glow.extend(cutoff),
                         response: vec4(
-                            response.roughness,
-                            response.metallic,
+                            paint.roughness,
+                            paint.metallic,
                             repeat,
                             // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
                             // An opaque model below zero casts no shadow.
-                            if (!part.casts || shadowless) && !response.blend && transmission <= 0. { -1. } else if response.blend { 1. } else { 0. } + glass,
+                            if (!part.casts || paint.shadowless) && !paint.blend && paint.transmission <= 0. { -1. } else if paint.blend { 1. } else { 0. } + glass,
                         ),
                         meta: [
-                            pack_tag_wetness(root.tag, response.wetness),
-                            pack_joints_material(joints, mat_flags),
+                            pack_tag_wetness(root.tag, paint.wetness),
+                            pack_joints_material(joints, paint.flags),
                             meta2,
                             meta3,
                         ],
@@ -3230,24 +2938,9 @@ impl Planner {
                     } else {
                         (base + piece.first, piece.count)
                     };
-                    let program = Program::of(shading.family as usize, relief.is_some());
-                    let has_lightmap = response
-                        .emissive_map
-                        .is_some_and(|slot| self.lightmapped.get(slot as usize).copied().unwrap_or(false));
-                    let has_second_layer = response
-                        .texture
-                        .and_then(|slot| self.second_layer.get(slot as usize).copied().flatten())
-                        .is_some();
-                    let deferred_eligible = custom_mat[0] != 0
-                        && program == Program::Plain
-                        && !has_non_deferred_slab(shading)
-                        && !has_lightmap
-                        && eff_rtt_slot.is_none()
-                        && !has_second_layer
-                        && !(shading.family == world::shading::Family::Glass && shading.weight > 0.0);
-                    let shadow_master = if has_wpo || custom_masked_prog { custom_mat[0] } else { 0 };
-                    let shadow_masked = custom_masked_prog
-                        || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
+                    let shadow_master = if paint.bulges || paint.custom_masked { custom_mat[0] } else { 0 };
+                    let shadow_masked = paint.custom_masked
+                        || (paint.bulges && (cutoff != 0. || gpu.volume[i].has_low_alpha || paint.blend || opacity < 0.9999));
                     let (place, stamp) = if row.is_some() || hits.near || hits.sun() {
                         // Track draw data that can affect depth, including
                         // alpha testing and LOD. A previous matrix never
@@ -3281,8 +2974,8 @@ impl Planner {
                         if has_morph {
                             hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
                         }
-                        if has_slab {
-                            hash.write(bytemuck::cast_slice(&slab_words));
+                        if let Some(slab_words) = &paint.slab {
+                            hash.write(bytemuck::cast_slice(slab_words));
                         }
                         for v in [opacity * shade, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
@@ -3291,12 +2984,12 @@ impl Planner {
                             for w in object.custom_mat {
                                 hash.write_u32(w);
                             }
-                            if has_wpo {
+                            if paint.bulges {
                                 hash.write_u32(seconds.to_bits());
                                 hash.write_u32(self.wind_clock.to_bits());
                             }
-                            if has_wpo || custom_masked_prog {
-                                hash.write_u64(custom_param_hash);
+                            if paint.bulges || paint.custom_masked {
+                                hash.write_u64(paint.params);
                             }
                         }
                         // The mesh of its detail level comes last.
@@ -3310,46 +3003,42 @@ impl Planner {
                     // Baked light holds where the part stands as it stood
                     // then, and as solid. Everything else reads live light.
                     let baked = part.place != 0
-                        && !has_wpo
-                        && !response.blend
+                        && !paint.bulges
+                        && !paint.blend
                         && opacity >= 0.9999
-                        && transmission <= 0.
-                        && eff_rtt_slot.is_none()
+                        && paint.transmission <= 0.
+                        && !paint.screen
                         && part.baked_at.get(i).is_some_and(|m| m.abs_diff_eq(matrix, 1e-3));
                     let made = rest::Made {
                         object,
                         light: if baked { part.place } else { 0 },
                         start,
                         count,
-                        program,
-                        masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
-                        deferred: deferred_eligible,
-                        clear: response.blend || opacity < 0.9999 || transmission > 0.,
-                        foliage: cutoff != 0. || shading.family == world::shading::Family::Foliage,
+                        program: paint.program,
+                        masked: cutoff != 0. || gpu.volume[i].has_low_alpha || paint.masked_blend,
+                        deferred: paint.deferred,
+                        clear: paint.blend || opacity < 0.9999 || paint.transmission > 0.,
+                        foliage: cutoff != 0. || paint.family == world::shading::Family::Foliage,
                         strand,
-                        slab: has_slab,
-                        wind: wind_cfg.is_some(),
-                        bulges: has_wpo,
-                        custom_masked: custom_masked_prog,
+                        slab: paint.slab.is_some(),
+                        wind: paint.wind,
+                        bulges: paint.bulges,
+                        custom_masked: paint.custom_masked,
                         shadow_masked,
                         shadow_master,
                         #[cfg(any(test, feature = "path-tracer"))]
                         traced: part.casts && traced_casts,
                         #[cfg(any(test, feature = "path-tracer"))]
-                        blend: response.blend,
-                        family: shading.family as usize,
-                        weight: shading.weight,
-                        roughness: shading.roughness,
+                        blend: paint.blend,
+                        family: paint.family as usize,
+                        weight: paint.weight,
+                        roughness: paint.lobe,
                         shade,
-                        glow_map,
-                        texture: response.texture,
-                        emissive: if eff_rtt_slot.is_some() {
-                            None
-                        } else {
-                            response.emissive_map.filter(|_| glow.max_element() > 0.)
-                        },
-                        relief,
-                        second,
+                        glow_map: paint.glow_map,
+                        texture: paint.texture,
+                        emissive: paint.emissive.filter(|_| !paint.screen && paint.glow.max_element() > 0.),
+                        relief: paint.relief,
+                        second: paint.second,
                         place,
                         stamp,
                     };
@@ -3359,6 +3048,9 @@ impl Planner {
                         let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
                         fresh.push(rest::Fresh { index: i, leaves, held, made });
                     }
+                }
+                if !advancing {
+                    part.paints = paints;
                 }
                 // Then draw all of them, in the order of the model.
                 let mut fresh = fresh.drain(..).peekable();

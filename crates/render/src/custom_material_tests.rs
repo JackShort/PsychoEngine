@@ -4288,8 +4288,8 @@ fn gpu_a_conductor_scatters_nothing_on_the_forward_and_the_deferred_path() {
     assert!(lit[1] < lit[0] * 0.95 && lit[3] < lit[2] * 0.95, "{lit:?}");
     assert!((lit[1] - lit[3]).abs() < lit[1] * 0.05, "both paths look alike: {lit:?}");
 }
-/// A piece whose material has a program is kept while its actor rests, and is made again when a
-/// parameter changes or its slot moves in the table.
+/// A piece whose material has a program is kept while its actor rests, and its paint while it
+/// moves. Both are made again when a parameter changes or its slot moves in the table.
 #[test]
 fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
     use crate::visual::tests::{camera, handed_on};
@@ -4326,25 +4326,45 @@ fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
     let mut custom = CustomMaterials::new(&d, &project);
     let [mut kept, mut anew] = [(); 2].map(|_| Planner::new(&project, &manifest, &mut stream).unwrap());
     let mut slots = vec![];
-    for frame in 0..24 {
+    let mut shown = Presentation::default();
+    for frame in 0..56 {
+        // From the 24th frame on both actors move.
+        let moves = frame >= 24;
+        shown.translation[0] = if moves { frame as f32 * 0.001 } else { 0. };
+        // Rows of its own are given out anew in every frame.
+        if frame == 48 {
+            shown.materials = BTreeMap::from([("*".into(), world::MaterialOverride {
+                params: BTreeMap::from([("tint".into(), color_spec("#00ffff").default)]),
+                ..Default::default()
+            })]);
+        }
         match frame {
-            8 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),
+            8 | 32 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),
             // Equal rows share a slot, so the second material moves to that of the first.
-            16 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#ff0000")),
+            16 | 40 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#ff0000")),
             _ => None,
         };
+        // An edit of a material reaches actors that rest and those that move.
+        if frame == 4 || frame == 28 {
+            project.materials.get_mut("first").unwrap().roughness = Some(if moves { 0.2 } else { 0.4 });
+            for plan in [&mut kept, &mut anew] {
+                plan.refresh_materials(&project, &manifest).unwrap();
+            }
+        }
         anew.forget();
         let before = custom.epoch();
         custom.begin_frame_with(&project, &state, 1., |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
-        assert_eq!(custom.epoch() != before, [0, 8, 16].contains(&frame), "frame {frame}");
+        assert_eq!(custom.epoch() != before, [0, 8, 16, 32, 40].contains(&frame), "frame {frame}");
         for plan in [&mut kept, &mut anew] {
             plan.extract_with_custom(&manifest.visuals, &camera(), frame as f32, frame == 0, false, 32, None, Some(&mut custom), |_| {
-                Some(Presentation::default())
+                Some(shown.clone())
             });
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
-        assert_eq!((ready(&kept), ready(&anew)), (if frame == 0 { 0 } else { 2 }, 0), "frame {frame}");
+        assert_eq!((ready(&kept), ready(&anew)), (if [0, 4].contains(&frame) || moves { 0 } else { 2 }, 0), "frame {frame}");
+        let painted = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).map(|p| p.paints.known()).sum::<usize>();
+        assert_eq!((painted(&kept), painted(&anew)), (if moves && frame != 28 && frame < 48 { 2 } else { 0 }, 0), "frame {frame}");
         slots.push(custom.resolve_slot("second", None, |_| 0).unwrap()[1]);
     }
     assert!(slots[8] == slots[0] && slots[16] != slots[8], "{slots:?}");
