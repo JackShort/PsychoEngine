@@ -1588,6 +1588,48 @@ mod headless_tests {
         };
         (shown.buffers["albedo"].chunks_exact(8).map(|p| [half(p), half(&p[2..]), half(&p[4..])]).collect(), *renderer.frame)
     }
+    #[test]
+    fn grass_does_not_fray_the_soft_edge_of_a_shadow() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        // The top of the pillar is 2.5 m high and level, and so is the edge of its shadow 2.5 m behind it.
+        project.game.environment = serde_json::from_value(json!({"sun": [0.2, 0.6, 0.6], "clouds": 0, "vegetation": 0})).unwrap();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 128, 128, 1.0, false, None, None, None, level).expect("open_headless");
+        for _ in 0..4 {
+            assert!(renderer.draw(&game, r#"{"eye":[-0.8,3,-2.49],"target":[-0.8,0,-2.5],"fov":40,"jitter":false}"#).expect("draw"));
+        }
+        let half = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+            if e == 0 { m * 2f32.powi(-24) } else { (1. + m / 1024.) * 2f32.powi(e - 15) }
+        };
+        let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["shadow","normals"]}"#).unwrap();
+        let lit = shown.buffers["shadow"].chunks_exact(8).map(half).collect::<Vec<_>>();
+        if let Ok(dir) = std::env::var("GROUND_PICTURES") {
+            let mut out = b"P5 128 128 255\n".to_vec();
+            out.extend(lit.iter().map(|v| (v * 255.) as u8));
+            std::fs::write(format!("{dir}/fray.pgm"), out).unwrap();
+        }
+        // Along a row of the picture the light is the same everywhere.
+        let (mut off, mut far, mut n) = (0., 0, 0);
+        for row in lit.chunks_exact(128) {
+            let mean = row.iter().sum::<f32>() / 128.;
+            if (0.05..0.95).contains(&mean) {
+                off += row.iter().map(|v| (v - mean).powi(2)).sum::<f32>();
+                far += row.iter().filter(|v| (*v - mean).abs() > 0.2).count();
+                n += 128;
+            }
+        }
+        let off = (off / n as f32).sqrt();
+        println!("{n} pixels at the edge are off by {off}, {far} of them by more than a fifth");
+        assert!(n > 128 * 4, "no soft edge in the picture: {n}");
+        // The turned samples alone leave 0.05. When the blades tilted them it was 0.09, and 75 pixels stood out.
+        assert!(off < 0.065 && far < 8, "the edge is off by {off}, and {far} pixels stand out");
+    }
     fn mean(colors: impl Iterator<Item = [f32; 3]>) -> Vec3 {
         let (sum, n) = colors.fold((Vec3::ZERO, 0.), |(s, n), c| (s + Vec3::from_array(c), n + 1.));
         sum / n

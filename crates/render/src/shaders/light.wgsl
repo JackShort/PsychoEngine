@@ -193,6 +193,8 @@ fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
 // which sets the disk that the comparison taps cover: a contact stays
 // sharp and a shadow widens with distance from its caster. Each tap
 // follows the receiver's own plane so a wide disk does not shade a slope.
+// `n` is the normal of that plane. The relief of a texture would tilt the
+// disk of every pixel its own way and break the soft edge into streaks.
 fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let clip=sun_clip(i);
    let metres=sun_pitch(i);
@@ -262,7 +264,7 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
     return (a+b+c+e)*.25;
 }
 // `wide` asks for the profile's filtered lookup. Probe updates pass false.
-fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    let filtered=wide&&f.settings.x==0u;
    let soft=filtered&&f.cascade.z>0u;
    if i<2u&&!soft{
@@ -274,7 +276,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    let coord=sun_clip(i)*vec4f(q,1.);
    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
-   if soft{return sun_soft(i,uv,coord.z,n,px);}
+   if soft{return sun_soft(i,uv,coord.z,plane,px);}
    if !filtered{return sun_compare(i,uv,coord.z);}
    return sun_four(i,uv,coord.z);
 }
@@ -297,7 +299,10 @@ fn sun_edge(i:u32,p:vec3f)->f32{
 // into the next one across its border. Beyond the last cascade the sun is
 // open. One call reads every cascade: the lookup is large, and each call is
 // compiled in again.
-fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px);}
+// The same for a surface whose normal `n` holds a relief that its own plane,
+// with the normal `plane`, does not have.
+fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    let count=f.cascade.x;
    var lit=0.;var share=1.;
    var i=SUN_DETAIL;var edge=1.;
@@ -312,7 +317,7 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
             if edge<.985||i+1u==count{break;}
          }
       }
-      let a=sun_cascade(i,p,n,wide,px);
+      let a=sun_cascade(i,p,n,plane,wide,px);
       if edge<=.88||stage==2u{lit+=share*a;break;}
       let fade=smoothstep(.88,.985,edge);
       // The last sphere fades to open sun. The pair alone ends at its square.

@@ -2154,7 +2154,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
-               let got=umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,s.pos_xy);
+               let got=umbra_on(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),gn,!far,s.pos_xy);
                // By name: on Vulkan a store to `shades[side]` got lost, and skin and hair stood in no shadow.
                if far{shades.y=got;}else{shades.x=got;}
            }
