@@ -76,19 +76,36 @@ fn axis(value: f64, highest: f64) -> f64 {
 pub fn read(kind: Kind, bluetooth: bool, sticks: &Sticks, r: &[u8]) -> Option<Held> {
     match (kind, r.first()?) {
         // Over a cable both models use number 1, each with its own order.
-        (Kind::Ps5, 0x01) if !bluetooth => sony(r.get(1..)?, 4, 7),
-        (Kind::Ps4, 0x01) if !bluetooth => sony(r.get(1..)?, 7, 4),
+        (Kind::Ps5, 0x01) if !bluetooth => sony(r.get(1..64)?, 4, 7),
+        (Kind::Ps4, 0x01) if !bluetooth => sony(r.get(1..64)?, 7, 4),
         // Over Bluetooth they start with a short one, which has one order for
         // both. For the PlayStation 4 only SDL says so. A controller that got an
         // output report sends the long one.
         (Kind::Ps4 | Kind::Ps5, 0x01) => sony(r.get(1..)?, 7, 4),
-        (Kind::Ps5, 0x31) if bluetooth => sony(r.get(2..)?, 4, 7),
-        (Kind::Ps4, 0x11..=0x19) if bluetooth && r.get(1)? & 0x80 != 0 => sony(r.get(3..)?, 7, 4),
+        (Kind::Ps5, 0x31) if bluetooth => sony(r.get(2..LONG)?, 4, 7),
+        // Numbers up to 0x19 carry sound as well, which nobody asks for here.
+        // No description says where their checksum is, so they are not read.
+        (Kind::Ps4, 0x11) if bluetooth && r.get(1)? & 0x80 != 0 => sony(r.get(3..LONG)?, 7, 4),
         (Kind::Switch, 0x3f) => switch_short(r),
         // An answer to an order has the buttons too.
         (Kind::Switch, 0x30 | 0x21) => switch_long(r, sticks),
         _ => None,
     }
+}
+/// The length of the long reports over Bluetooth. The last four bytes are a
+/// checksum. Windows may add more behind them.
+const LONG: usize = 78;
+/// Whether the checksum of a report is right. Nothing for a report without one.
+///
+/// For the PlayStation 4 SDL and Chromium have it in the same place, and for the
+/// PlayStation 5 only SDL has it. Only SDL says that Bluetooth's own first byte
+/// of an input report, 0xa1, counts too. `Session` allows for a mistake in that.
+pub fn whole(kind: Kind, bluetooth: bool, r: &[u8]) -> Option<bool> {
+    matches!((kind, bluetooth, r.first()?), (Kind::Ps5, true, 0x31) | (Kind::Ps4, true, 0x11)).then(|| r.get(..LONG).is_some_and(|r| r[LONG - 4..] == seal(0xa1, &r[..LONG - 4])))
+}
+/// The checksum for these bytes, with the one that Bluetooth sends before them.
+pub fn seal(first: u8, r: &[u8]) -> [u8; 4] {
+    checksum([&[first], r]).to_le_bytes()
 }
 /// `r` starts with the left stick. The triggers and the buttons follow in either order.
 fn sony(r: &[u8], triggers: usize, buttons: usize) -> Option<Held> {
@@ -261,8 +278,8 @@ pub fn sony_rumble(kind: Kind, bluetooth: bool, motors: Motors) -> Vec<u8> {
     if bluetooth {
         let end = r.len() - 4;
         // Bluetooth's own first byte of an output report counts, though it is not in `r`.
-        let sum = checksum([&[0xa2], &r[..end]]);
-        r[end..].copy_from_slice(&sum.to_le_bytes());
+        let sum = seal(0xa2, &r[..end]);
+        r[end..].copy_from_slice(&sum);
     }
     r
 }
@@ -302,6 +319,35 @@ pub fn switch_rumble(count: u8, motors: Motors) -> Vec<u8> {
 pub fn switch_order(count: u8, motors: Motors, order: u8, values: &[u8]) -> Vec<u8> {
     [&[0x01, count & 0x0f][..], &switch_motors(motors), &[order], values].concat()
 }
+/// The address of a controller, which it has over a cable as well.
+pub type Address = [u8; 6];
+/// The feature report in which a PlayStation controller on a cable gives its
+/// address, last byte first, behind the number of the report.
+///
+/// This is SDL's. ds4drv takes another number for the PlayStation 4, with the
+/// same six bytes. If it is wrong, a controller on a cable that is still
+/// connected over Bluetooth counts twice, as it would without this.
+pub fn sony_address(kind: Kind) -> Option<u8> {
+    match kind {
+        Kind::Ps4 => Some(0x12),
+        Kind::Ps5 => Some(0x09),
+        Kind::Switch => None,
+    }
+}
+/// From six bytes with the last one first. One that is empty is none.
+pub fn address(r: &[u8]) -> Option<Address> {
+    let mut a: Address = r.try_into().ok()?;
+    a.reverse();
+    (a != [0; 6] && a != [0xff; 6]).then_some(a)
+}
+/// From the twelve digits that Windows has as the serial number over Bluetooth.
+pub fn spelled_address(text: &str) -> Option<Address> {
+    let digits: Vec<u8> = text.chars().filter(|c| !matches!(c, ':' | '-')).map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
+    let mut a: Vec<u8> = (digits.len() == 12).then(|| digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())?;
+    a.reverse();
+    address(&a)
+}
+
 /// The orders used here.
 pub const VIBRATION: u8 = 0x48;
 /// Which report to send, with its number.
@@ -317,6 +363,12 @@ pub fn switch_cable(word: u8) -> Vec<u8> {
 }
 pub fn switch_cable_did(r: &[u8], word: u8) -> bool {
     r.len() > 1 && r[..2] == [0x81, word]
+}
+/// Asks a Switch controller on a cable what it is. dekuNukem and SDL have the
+/// address in the same place of the answer.
+pub const STATUS: u8 = 0x01;
+pub fn switch_address(r: &[u8]) -> Option<Address> {
+    address(r.get(4..10).filter(|_| switch_cable_did(r, STATUS))?)
 }
 pub fn switch_memory((address, len): (u32, u8)) -> Vec<u8> {
     [&address.to_le_bytes()[..], &[len]].concat()
@@ -365,7 +417,8 @@ mod tests {
         assert!(held.axes[0].abs() < 0.01 && held.axes[1] == 1. && held.axes[2] == -1.);
         assert_eq!(read(Kind::Ps5, true, &radio), Some(held));
         // At rest, as the DualSense Explorer shows it, by cable and in the short form.
-        for (bluetooth, rest) in [(false, vec![0x01, 0x7e, 0x81, 0x84, 0x84, 0, 0, 0x4b, 0x08, 0, 0]), (true, vec![0x01, 0x7d, 0x7e, 0x83, 0x82, 0x08, 0, 0, 0, 0])] {
+        for (bluetooth, mut rest) in [(false, vec![0x01, 0x7e, 0x81, 0x84, 0x84, 0, 0, 0x4b, 0x08, 0, 0]), (true, vec![0x01, 0x7d, 0x7e, 0x83, 0x82, 0x08, 0, 0, 0, 0])] {
+            rest.resize(if bluetooth { 10 } else { 64 }, 0);
             let held = read(Kind::Ps5, bluetooth, &rest).unwrap();
             assert_eq!(held.buttons, [0.; 16]);
             assert!(held.axes.iter().all(|a| a.abs() < 0.05));
@@ -385,9 +438,58 @@ mod tests {
         // One that says it has no buttons in it, one of another number, and short ones.
         assert_eq!(read(Kind::Ps4, true, &radio(0x40)), None);
         assert_eq!(read(Kind::Ps4, false, &radio(0xc0)), None);
-        for len in 0..10 {
-            assert_eq!(read(Kind::Ps4, true, &cable[..len]), None);
-            assert_eq!(read(Kind::Ps5, true, &[&[0x31][..], &[0; 9]].concat()[..len]), None);
+        for number in 0x12..=0x19 {
+            assert_eq!(read(Kind::Ps4, true, &[&[number][..], &radio(0xc0)[1..]].concat()), None);
+        }
+    }
+    #[test]
+    fn a_report_that_is_cut_off_says_nothing() {
+        for (kind, bluetooth, number, whole_len) in [
+            (Kind::Ps5, false, 0x01, 64), (Kind::Ps4, false, 0x01, 64), (Kind::Ps5, true, 0x01, 10), (Kind::Ps4, true, 0x01, 10),
+            (Kind::Ps5, true, 0x31, 78), (Kind::Ps4, true, 0x11, 78), (Kind::Switch, true, 0x3f, 12), (Kind::Switch, false, 0x30, 12),
+        ] {
+            let mut r = vec![0xff; 600];
+            r[0] = number;
+            for len in 0..r.len() {
+                assert_eq!(read(kind, bluetooth, &r[..len]).is_some(), len >= whole_len, "{kind:?} {number} {len}");
+            }
+        }
+    }
+    #[test]
+    fn a_long_report_over_bluetooth_has_a_checksum() {
+        for (kind, number) in [(Kind::Ps5, 0x31), (Kind::Ps4, 0x11)] {
+            let mut r: Vec<u8> = (0..78).collect();
+            r[0] = number;
+            let sum = checksum([&[0xa1], &r[..74]]);
+            r[74..].copy_from_slice(&sum.to_le_bytes());
+            assert_eq!(whole(kind, true, &r), Some(true));
+            // Windows may hand out more than the controller sent.
+            assert_eq!(whole(kind, true, &[&r[..], &[0; 469]].concat()), Some(true));
+            for len in 1..78 {
+                assert_eq!(whole(kind, true, &r[..len]), Some(false));
+            }
+            for bit in 8..78 * 8 {
+                r[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(whole(kind, true, &r), Some(false), "bit {bit}");
+                r[bit / 8] ^= 1 << (bit % 8);
+            }
+            assert_eq!((whole(kind, false, &r), whole(kind, true, &[1; 78]), whole(kind, true, &[])), (None, None, None));
+        }
+    }
+    #[test]
+    fn a_controller_has_the_same_address_both_ways() {
+        let a = [0x7c, 0xbb, 0x8a, 0xea, 0x30, 0x57];
+        for text in ["7cbb8aea3057", "7C:BB:8A:EA:30:57", "7c-bb-8a-ea-30-57"] {
+            assert_eq!(spelled_address(text), Some(a));
+        }
+        // The answer in dekuNukem's notes.
+        let mut answer = vec![0x81, 0x01, 0x00, 0x02, 0x57, 0x30, 0xea, 0x8a, 0xbb, 0x7c];
+        assert_eq!(switch_address(&answer), Some(a));
+        assert_eq!(switch_address(&answer[..9]), None);
+        answer[1] = 0x02;
+        assert_eq!(switch_address(&answer), None);
+        for none in ["", "7cbb8aea305", "7cbb8aea3057a", "000000000000", "ffffffffffff", "not an address"] {
+            assert_eq!(spelled_address(none), None, "{none}");
         }
     }
     #[test]

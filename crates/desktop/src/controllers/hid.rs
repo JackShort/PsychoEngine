@@ -5,7 +5,7 @@
 //!
 //! No other device is opened. The path that Windows gives a device has the
 //! numbers of its maker and product, and the open device must confirm them.
-use super::reports::{Held, Kind, Motors};
+use super::reports::{self, Address, Held, Kind, Motors};
 use super::session::Session;
 use crate::input::{Family, Pad, RumbleBatch};
 use render::journal;
@@ -26,8 +26,8 @@ use windows_sys::Win32::{
             CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification, CM_Unregister_Notification, CR_SUCCESS, HCMNOTIFICATION,
         },
         HumanInterfaceDevice::{
-            GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData,
-            HidP_GetCaps,
+            GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+            HidD_GetPreparsedData, HidD_GetSerialNumberString, HidP_GetCaps,
         },
     },
     Foundation::{ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_FAILED},
@@ -66,8 +66,12 @@ fn bluetooth(path: &str) -> bool {
     ["{00001124-0000-1000-8000-00805f9b34fb}", "{00001812-0000-1000-8000-00805f9b34fb}"].iter().any(|service| path.contains(service))
 }
 /// A launcher that passes a controller on as an Xbox one names the real one
-/// here, as `0x054c/0x0ce6,…`. Read as well, it would count twice.
-fn ignored(list: &str, vendor: u16, product: u16) -> bool {
+/// here, as `0x054c/0x0ce6,…`. Read as well, it would count twice. Or it names
+/// the only ones to read.
+fn ignored(list: &str, only: &str, vendor: u16, product: u16) -> bool {
+    listed(list, vendor, product) || !only.trim().is_empty() && !listed(only, vendor, product)
+}
+fn listed(list: &str, vendor: u16, product: u16) -> bool {
     let number = |text: &str| u16::from_str_radix(text.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
     list.split(',').filter_map(|entry| entry.split_once('/')).any(|(v, p)| number(v) == Some(vendor) && number(p) == Some(product))
 }
@@ -105,6 +109,7 @@ struct Port {
     writes: bool,
     input: usize,
     output: usize,
+    feature: usize,
 }
 /// Open one of the controllers known here. Nothing if it is something else.
 fn controller(path: &str, expected: (u16, u16)) -> io::Result<Option<Port>> {
@@ -136,7 +141,25 @@ fn controller(path: &str, expected: (u16, u16)) -> io::Result<Option<Port>> {
     if (attributes.VendorID, attributes.ProductID) != expected || !plays {
         return Ok(None);
     }
-    Ok(Some(Port { file, writes, input: caps.InputReportByteLength.into(), output: caps.OutputReportByteLength.into() }))
+    Ok(Some(Port { file, writes, input: caps.InputReportByteLength.into(), output: caps.OutputReportByteLength.into(), feature: caps.FeatureReportByteLength.into() }))
+}
+/// The address of a controller. A Switch controller on a cable says it later.
+/// Over Bluetooth only Windows is asked, because a question to a PlayStation
+/// controller can change its reports as its first rumble does.
+fn who(port: &Port, kind: Kind, bluetooth: bool) -> Option<Address> {
+    let handle = port.file.as_raw_handle();
+    if bluetooth {
+        let mut text = [0u16; 127];
+        // SAFETY: the length is that of the text in bytes.
+        let done = unsafe { HidD_GetSerialNumberString(handle, text.as_mut_ptr().cast(), size_of_val(&text) as u32) };
+        let len = text.iter().position(|c| *c == 0)?;
+        return done.then(|| reports::spelled_address(&String::from_utf16_lossy(&text[..len])))?;
+    }
+    let mut r = vec![0; port.feature];
+    *r.first_mut()? = reports::sony_address(kind)?;
+    // SAFETY: the length is that of the buffer.
+    let done = unsafe { HidD_GetFeature(handle, r.as_mut_ptr().cast(), r.len() as u32) };
+    reports::address(r.get(1..7).filter(|_| done)?)
 }
 
 fn event(manual: bool) -> io::Result<OwnedHandle> {
@@ -220,12 +243,13 @@ struct Asks {
 struct Shows {
     /// It has shown that it is a controller to play with.
     here: bool,
+    who: Option<Address>,
     held: Option<Held>,
     rumbles: bool,
 }
 impl Line {
-    fn new(session: &Session) -> io::Result<Self> {
-        Ok(Self { wake: event(false)?, asks: Mutex::default(), shows: Mutex::new(Shows { here: session.here(), held: None, rumbles: session.rumbles() }) })
+    fn new() -> io::Result<Self> {
+        Ok(Self { wake: event(false)?, asks: Mutex::default(), shows: Mutex::default() })
     }
     fn ask(&self, change: impl FnOnce(&mut Asks)) {
         change(&mut lock(&self.asks));
@@ -270,7 +294,11 @@ fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
         if leaves.is_some_and(|end| end <= now) {
             return Ok(());
         }
-        lock(&line.shows).rumbles = session.rumbles();
+        {
+            let mut shows = lock(&line.shows);
+            (shows.here, shows.rumbles, shows.who) = (session.here(), session.rumbles(), shows.who.or(session.who()));
+            shows.held = session.held().cloned();
+        }
         if session.silent() && !std::mem::replace(&mut told, true) {
             journal::say("A Switch controller on a cable does not answer. Try it over Bluetooth.");
         }
@@ -279,7 +307,7 @@ fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
         let write = writes.since.map(|since| until(since + PATIENCE));
         // Nothing can be sent while a report is on its way.
         let next = if write.is_some() { None } else { session.due(now) };
-        let wait = [write, next, leaves.map(until)].into_iter().flatten().min();
+        let wait = [write, next, leaves.map(until), session.falls_silent(now)].into_iter().flatten().min();
         let wait = wait.map_or(INFINITE, |d| d.as_millis() as u32 + 1);
         let events = [reads.ready.as_raw_handle(), line.wake.as_raw_handle(), writes.ready.as_raw_handle()];
         // SAFETY: the events live longer than the wait.
@@ -291,13 +319,12 @@ fn talk(port: &Port, line: &Line, mut session: Session) -> io::Result<()> {
         }
         if done(&reads) {
             let len = reads.end()?;
-            session.report(&reads.buffer[..len]);
-            {
-                let mut shows = lock(&line.shows);
-                (shows.here, shows.held) = (session.here(), session.held().cloned());
-            }
+            session.report(&reads.buffer[..len], Instant::now());
             let buffer = std::mem::take(&mut reads.buffer);
             reads.begin(buffer, false)?;
+        } else {
+            // Only after a look whether a report was waiting.
+            session.hush(Instant::now());
         }
     }
 }
@@ -313,8 +340,38 @@ fn done(t: &Transfer) -> bool {
 struct Known {
     path: String,
     kind: Kind,
+    bluetooth: bool,
+    /// Its address, as it was when it went away.
+    who: Option<Address>,
     /// Nothing while it is away.
     line: Option<Arc<Line>>,
+}
+impl Known {
+    fn who(&self) -> Option<Address> {
+        self.line.as_ref().map_or(self.who, |line| lock(&line.shows).who)
+    }
+}
+/// The place of each controller in the list that the game gets. Each has whether
+/// it is there, whether that is over Bluetooth, and its address.
+///
+/// One controller can be connected both ways at once. Then it counts over the
+/// cable, and it keeps one place whichever way it comes.
+fn places(all: &[(bool, bool, Option<Address>)]) -> Vec<Option<usize>> {
+    let mut places: Vec<Option<usize>> = vec![];
+    for (i, (here, bluetooth, who)) in all.iter().enumerate() {
+        let same = || all.iter().enumerate().filter(|(_, other)| who.is_some() && other.2 == *who && other.1 != *bluetooth);
+        let place = if !*here || *bluetooth && same().any(|(_, other)| other.0) {
+            None
+        } else {
+            // Copies can all have one address.
+            same().map(|(j, _)| j).chain([i]).min().filter(|p| !places.contains(&Some(*p))).or(Some(i))
+        };
+        places.push(place);
+    }
+    places
+}
+fn shown(known: &[Known]) -> Vec<Option<usize>> {
+    places(&known.iter().map(|k| (k.line.as_ref().is_some_and(|line| lock(&line.shows).here), k.bluetooth, k.who())).collect::<Vec<_>>())
 }
 enum News {
     /// Windows has said that a device came or went.
@@ -338,16 +395,14 @@ impl Makes {
         Ok(Self { known, news, gone })
     }
     pub fn read(&self, list: &mut Vec<Pad>) {
-        for (i, known) in lock(&self.known).iter().enumerate() {
-            let Some(line) = &known.line else { continue };
+        let all = lock(&self.known);
+        for (known, place) in all.iter().zip(shown(&all)) {
+            let (Some(line), Some(place)) = (&known.line, place) else { continue };
             let shows = lock(&line.shows).clone();
-            if !shows.here {
-                continue;
-            }
             // Nothing is held before the first report.
             let held = shows.held.unwrap_or_default();
             let family = if known.kind == Kind::Switch { Family::Nintendo } else if known.kind == Kind::Ps5 { Family::DualSense } else { Family::PlayStation };
-            list.push(Pad { index: FIRST + i, id: known.kind.name().into(), buttons: held.buttons.to_vec(), axes: held.axes, rumble: shows.rumbles, family: Some(family) });
+            list.push(Pad { index: FIRST + place, id: known.kind.name().into(), buttons: held.buttons.to_vec(), axes: held.axes, rumble: shows.rumbles, family: Some(family) });
         }
     }
     pub fn still(&self) {
@@ -360,7 +415,8 @@ impl Makes {
             self.still();
         }
         let known = lock(&self.known);
-        let line = |index: &usize| known.get(index.checked_sub(FIRST)?)?.line.as_ref();
+        let places = shown(&known);
+        let line = |index: &usize| known[places.iter().position(|p| *p == index.checked_sub(FIRST))?].line.as_ref();
         for line in batch.cancelled.iter().filter_map(line) {
             line.ask(|a| *a = Asks { still: true, leave: a.leave, pulse: None });
         }
@@ -395,14 +451,14 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
     let mut registered: HCMNOTIFICATION = Default::default();
     // SAFETY: `tell` outlives the registration, which ends below.
     let told = unsafe { CM_Register_Notification(&filter, std::ptr::from_ref(tell).cast(), Some(changed), &mut registered) } == CR_SUCCESS;
-    let ignore = std::env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES").unwrap_or_default();
+    let [ignore, only] = ["SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"].map(|name| std::env::var(name).unwrap_or_default());
     // Those that another program keeps to itself, each named once.
     let mut refused: Vec<String> = vec![];
     loop {
         let mut again = !told;
         for path in paths() {
             let Some((vendor, product)) = numbers(&path) else { continue };
-            let Some(kind) = Kind::made(vendor, product).filter(|_| !ignored(&ignore, vendor, product)) else { continue };
+            let Some(kind) = Kind::made(vendor, product).filter(|_| !ignored(&ignore, &only, vendor, product)) else { continue };
             if lock(known).iter().any(|k| k.path == path && k.line.is_some()) {
                 continue;
             }
@@ -412,7 +468,7 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
                     let mut known = lock(known);
                     match known.iter_mut().find(|k| k.path == path) {
                         Some(known) => known.line = Some(line),
-                        None => known.push(Known { path, kind, line: Some(line) }),
+                        None => known.push(Known { bluetooth: bluetooth(&path), path, kind, who: None, line: Some(line) }),
                     }
                 }
                 Ok(None) => {}
@@ -431,6 +487,7 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
             Ok(News::Changed) | Err(RecvTimeoutError::Timeout) => {}
             Ok(News::Ended(path)) => {
                 if let Some(known) = lock(known).iter_mut().find(|k| k.path == path) {
+                    known.who = known.who();
                     known.line = None;
                 }
                 // One that is still there is not asked again and again.
@@ -448,12 +505,15 @@ fn watch(known: &Mutex<Vec<Known>>, tell: &Sender<News>, heard: &Receiver<News>,
     }
 }
 fn start(port: Port, kind: Kind, path: &str, tell: &Sender<News>, keep: &Sender<()>) -> io::Result<Arc<Line>> {
-    let session = Session::new(kind, bluetooth(path), port.writes);
-    let line = Arc::new(Line::new(&session)?);
+    let bluetooth = bluetooth(path);
+    let line = Arc::new(Line::new()?);
     let (mine, tell, keep, path) = (line.clone(), tell.clone(), keep.clone(), path.to_owned());
     std::thread::Builder::new().name("controller".into()).spawn(move || {
         // It ends with an error when the controller is unplugged or switched off.
-        let _ = talk(&port, &mine, session);
+        // It is not in the list before this has an answer.
+        let who = who(&port, kind, bluetooth);
+        lock(&mine.shows).who = who;
+        let _ = talk(&port, &mine, Session::new(kind, bluetooth, port.writes));
         drop(port);
         let _ = tell.send(News::Ended(path));
         drop(keep);
@@ -464,7 +524,6 @@ fn start(port: Port, kind: Kind, path: &str, tell: &Sender<News>, keep: &Sender<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::reports;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::{
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
@@ -484,7 +543,7 @@ mod tests {
             std::fs::File::from(OwnedHandle::from_raw_handle(handle))
         };
         let here = std::fs::OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED).open(path).unwrap();
-        (there, Port { file: here.into(), writes: true, input: 64, output: 48 })
+        (there, Port { file: here.into(), writes: true, input: 64, output: 48, feature: 0 })
     }
     fn ps5(cross: bool) -> Vec<u8> {
         let mut r = vec![0; 64];
@@ -494,7 +553,7 @@ mod tests {
     /// The thread of a controller, and whether it has ended.
     fn begin(port: Port) -> (Arc<Line>, Receiver<bool>) {
         let session = Session::new(Kind::Ps5, false, port.writes);
-        let line = Arc::new(Line::new(&session).unwrap());
+        let line = Arc::new(Line::new().unwrap());
         let (tell, ended) = mpsc::channel();
         let mine = line.clone();
         std::thread::spawn(move || {
@@ -608,8 +667,41 @@ mod tests {
     #[test]
     fn a_launcher_hides_what_it_passes_on() {
         let list = "0x045E/0x028E,0x054c/0x0ce6,,bad";
-        assert!(ignored(list, 0x054c, 0x0ce6) && ignored(list, 0x045e, 0x028e));
-        assert!(!ignored(list, 0x054c, 0x09cc) && !ignored("", 0x054c, 0x0ce6));
+        assert!(ignored(list, "", 0x054c, 0x0ce6) && ignored(list, "", 0x045e, 0x028e));
+        assert!(!ignored(list, "", 0x054c, 0x09cc) && !ignored("", "", 0x054c, 0x0ce6));
+        // The other way round, only what is listed is read.
+        assert!(ignored("", "0x28de/0x11ff", 0x054c, 0x0ce6) && !ignored("", "0x054c/0x0ce6", 0x054c, 0x0ce6));
+    }
+    #[test]
+    fn a_controller_connected_both_ways_counts_once() {
+        let (a, b) = (Some([1; 6]), Some([2; 6]));
+        let (cable, radio) = (false, true);
+        // A cable is plugged into one that plays over Bluetooth. It keeps its place.
+        assert_eq!(places(&[(true, radio, a), (true, radio, b)]), [Some(0), Some(1)]);
+        assert_eq!(places(&[(true, radio, a), (true, radio, b), (true, cable, a)]), [None, Some(1), Some(0)]);
+        assert_eq!(places(&[(false, radio, a), (true, radio, b), (true, cable, a)]), [None, Some(1), Some(0)]);
+        assert_eq!(places(&[(true, radio, a), (true, radio, b), (false, cable, a)]), [Some(0), Some(1), None]);
+        // The other way round.
+        assert_eq!(places(&[(true, cable, a), (true, radio, a)]), [Some(0), None]);
+        assert_eq!(places(&[(false, cable, a), (true, radio, a)]), [None, Some(0)]);
+        // Two without an address, and copies that all have the same one.
+        assert_eq!(places(&[(true, cable, None), (true, radio, None)]), [Some(0), Some(1)]);
+        assert_eq!(places(&[(true, cable, a), (true, cable, a)]), [Some(0), Some(1)]);
+        assert_eq!(places(&[(false, radio, a), (true, cable, a), (true, cable, a)]), [None, Some(0), Some(2)]);
+    }
+    #[test]
+    fn one_that_falls_silent_lets_go() {
+        let (mut there, port) = pipe("silent", 1 << 16);
+        let (line, _ended) = begin(port);
+        for _ in 0..100 {
+            there.write_all(&ps5(true)).unwrap();
+        }
+        wait("the press arrives", || cross(&line));
+        let from = Instant::now();
+        wait("the release", || !cross(&line));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        there.write_all(&ps5(true)).unwrap();
+        wait("it is back", || cross(&line));
     }
     /// On this computer, whatever it has. It opens only controllers of these makes.
     #[test]

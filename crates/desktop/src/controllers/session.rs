@@ -1,13 +1,22 @@
 //! The conversation with one PlayStation or Switch controller: what to send
 //! next, and what its answers mean. It touches no device, so the tests run it
 //! without one. `hid` carries the reports.
-use super::reports::{self, Held, Kind, Motors, Sticks};
+use super::reports::{self, Address, Held, Kind, Motors, Sticks};
 use std::time::{Duration, Instant};
 
 const MS: Duration = Duration::from_millis(1);
 /// Attempts in a row before a controller counts as one without motors, and how
 /// often an order is said that gets no answer.
 const TRIES: u32 = 3;
+/// After so long without a report nothing counts as held any more. SDL takes a
+/// PlayStation controller for lost after the same time.
+const SILENCE: Duration = Duration::from_millis(500);
+/// So many reports without news show that a controller sends them all the time.
+/// Some send only what changes, and with those silence means nothing.
+const REPEATS: u32 = 50;
+/// So many wrong checksums without a right one show that this controller counts
+/// them in another way. That is about a fifth of a second.
+const STRANGE: u32 = 50;
 
 pub struct Session {
     kind: Kind,
@@ -15,6 +24,15 @@ pub struct Session {
     /// Another program lets this one only read.
     writes: bool,
     held: Option<Held>,
+    /// The number of the last report, when it came, and how many had no news.
+    number: u8,
+    heard: Option<Instant>,
+    repeats: u32,
+    /// One of its checksums was right, and how many were wrong until then.
+    sealed: bool,
+    wrong: u32,
+    /// Its address, if it has to be asked for that by a report.
+    who: Option<Address>,
     sticks: Sticks,
     /// Its memory was asked how the sticks were measured.
     measured: bool,
@@ -54,6 +72,12 @@ impl Session {
             bluetooth,
             writes,
             held: None,
+            number: 0,
+            heard: None,
+            repeats: 0,
+            sealed: false,
+            wrong: 0,
+            who: None,
             sticks: Sticks::default(),
             measured: false,
             wanted: None,
@@ -71,6 +95,8 @@ impl Session {
             // hello again at that speed, and stay with the cable. One that was
             // only just plugged in needs a moment for the first.
             new.say(Say::Cable(0x02, true), 20);
+            // Then who it is, because it may be connected over Bluetooth too.
+            new.say(Say::Cable(reports::STATUS, true), TRIES);
             new.say(Say::Cable(0x03, true), TRIES);
             new.say(Say::Cable(0x02, true), TRIES);
             new.say(Say::Cable(0x04, false), 1);
@@ -86,7 +112,10 @@ impl Session {
     }
     /// Whether the game should know of this controller.
     pub fn here(&self) -> bool {
-        self.held.is_some() || !self.on_cable()
+        !self.on_cable() || self.held.is_some() && !(self.rumbles() && self.orders.iter().any(|o| matches!(o.say, Say::Cable(reports::STATUS, _))))
+    }
+    pub fn who(&self) -> Option<Address> {
+        self.who
     }
     /// What is held, once the controller has said so.
     pub fn held(&self) -> Option<&Held> {
@@ -97,29 +126,61 @@ impl Session {
     }
     /// It was asked for its buttons in vain.
     pub fn silent(&self) -> bool {
-        !self.here() && (self.orders.is_empty() || !self.rumbles())
+        self.held.is_none() && self.on_cable() && (self.orders.is_empty() || !self.rumbles())
     }
     /// The controller sent a report.
-    pub fn report(&mut self, r: &[u8]) {
+    pub fn report(&mut self, r: &[u8], now: Instant) {
+        match reports::whole(self.kind, self.bluetooth, r) {
+            Some(true) => self.sealed = true,
+            Some(false) => {
+                self.wrong = self.wrong.saturating_add(1);
+                // What is held stays so, but no longer than `SILENCE`.
+                if self.sealed || self.wrong <= STRANGE {
+                    return;
+                }
+            }
+            None => {}
+        }
         if let Some(held) = reports::read(self.kind, self.bluetooth, &self.sticks, r) {
-            self.held = Some(held);
+            // The answers of a Switch controller come among its other reports.
+            let number = if r[0] == 0x21 { 0x30 } else { r[0] };
+            if number != self.number {
+                (self.number, self.repeats) = (number, 0);
+            } else if self.held.as_ref() == Some(&held) {
+                self.repeats = self.repeats.saturating_add(1);
+            }
+            (self.held, self.heard) = (Some(held), Some(now));
         }
         if self.kind != Kind::Switch {
             return;
         }
         // The long report has the bare numbers of the sticks.
-        if r[0] == 0x30 && !std::mem::replace(&mut self.measured, true) {
+        if r.first() == Some(&0x30) && !std::mem::replace(&mut self.measured, true) {
             self.say(Say::Memory(reports::FACTORY), TRIES);
             self.say(Say::Memory(reports::PLAYER), TRIES);
         }
         let did = match self.orders.first().map(|o| &o.say) {
-            Some(Say::Cable(word, _)) => reports::switch_cable_did(r, *word),
+            Some(Say::Cable(word, _)) => {
+                self.who = self.who.or(reports::switch_address(r));
+                reports::switch_cable_did(r, *word)
+            }
             Some(Say::Order(number, _)) => reports::switch_did(r, *number),
             Some(Say::Memory(place)) => reports::switch_remembers(r, *place).map(|values| self.sticks.learn(*place, values)).is_some(),
             None => false,
         };
         if did {
             self.orders.remove(0);
+        }
+    }
+    /// How long until silence means that nothing is held. Nothing if it never does.
+    pub fn falls_silent(&self, now: Instant) -> Option<Duration> {
+        let holds = self.repeats >= REPEATS && self.held.as_ref().is_some_and(|h| *h != Held::default());
+        Some((self.heard.filter(|_| holds)? + SILENCE).saturating_duration_since(now))
+    }
+    /// Let go of everything if the controller has said nothing for too long.
+    pub fn hush(&mut self, now: Instant) {
+        if self.falls_silent(now).is_some_and(|d| d.is_zero()) {
+            self.held = Some(Held::default());
         }
     }
     /// Turn the motors for a time. The newest request counts.
@@ -255,11 +316,12 @@ mod tests {
     const FULL: Motors = Motors { strong: 1., weak: 0.5 };
     /// A controller that has said that nothing is held.
     fn session(kind: Kind, bluetooth: bool) -> Session {
+        let now = Instant::now();
         let mut s = Session::new(kind, bluetooth, true);
         match (kind, bluetooth) {
-            (Kind::Switch, _) => s.report(&[0x3f, 0, 0, 8, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80]),
-            (_, true) => s.report(&[0x01, 0x80, 0x80, 0x80, 0x80, 8, 0, 0, 0, 0]),
-            _ => s.report(&[&[0x01, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 8][..], &[8; 55]].concat()),
+            (Kind::Switch, _) => s.report(&[0x3f, 0, 0, 8, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80], now),
+            (_, true) => s.report(&[0x01, 0x80, 0x80, 0x80, 0x80, 8, 0, 0, 0, 0], now),
+            _ => s.report(&[&[0x01, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 8][..], &[8; 55]].concat(), now),
         }
         assert!(s.held().is_some());
         s
@@ -326,7 +388,7 @@ mod tests {
         assert_eq!(s.next(now + 20 * MS), None, "it has not answered");
         let mut answer = [0; 49];
         (answer[0], answer[13], answer[14]) = (0x21, 0x80, 0x48);
-        s.report(&answer);
+        s.report(&answer, now);
         assert!(s.held().is_some(), "an answer is no button");
         let sent = run(&mut s, now + 30 * MS, 400, |_| true);
         assert_eq!(sent.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [0, 50, 100, 150, 180]);
@@ -370,23 +432,137 @@ mod tests {
         unread.pulse(FULL, 500, now);
         assert!(run(&mut unread, now, 300, |_| true).is_empty());
         let mut locked = Session::new(Kind::Ps5, true, false);
-        locked.report(&[0x01, 0x80, 0x80, 0x80, 0x80, 8, 0, 0, 0, 0]);
+        locked.report(&[0x01, 0x80, 0x80, 0x80, 0x80, 8, 0, 0, 0, 0], now);
         locked.pulse(FULL, 500, now);
         assert!(run(&mut locked, now, 300, |_| true).is_empty() && !locked.rumbles());
     }
+    /// The long report of a DualSense over Bluetooth.
+    fn long(cross: bool) -> Vec<u8> {
+        let mut r = vec![0; 78];
+        (r[0], r[2], r[3], r[4], r[5], r[9]) = (0x31, 0x80, 0x80, 0x80, 0x80, 8 | if cross { 0x20 } else { 0 });
+        let sum = reports::seal(0xa1, &r[..74]);
+        r[74..].copy_from_slice(&sum);
+        r
+    }
+    fn cross(s: &Session) -> bool {
+        s.held().unwrap().buttons[0] == 1.
+    }
+    #[test]
+    fn a_damaged_report_neither_presses_nor_lets_go() {
+        let now = Instant::now();
+        let mut s = session(Kind::Ps5, true);
+        // Damaged before the first good one.
+        let mut bad = long(true);
+        bad[20] ^= 1;
+        for _ in 0..STRANGE {
+            s.report(&bad, now);
+        }
+        assert!(!cross(&s));
+        s.report(&long(true), now);
+        let mut bad = long(false);
+        bad[20] ^= 1;
+        for i in 0..1000 {
+            s.report(&bad, now);
+            s.report(&long(false)[..i % 78], now);
+        }
+        assert!(cross(&s));
+        s.report(&long(false), now);
+        assert!(!cross(&s));
+        // One that never has a checksum as described is read all the same.
+        let mut s = session(Kind::Ps5, true);
+        let mut other = long(true);
+        other[74] ^= 0xff;
+        for i in 0..=STRANGE {
+            assert!(!cross(&s), "{i}");
+            s.report(&other, now);
+        }
+        assert!(cross(&s));
+        let mut short = other;
+        short[9] = 8;
+        s.report(&short[..77], now);
+        assert!(cross(&s), "but not when it is cut off");
+    }
+    #[test]
+    fn noise_is_no_press() {
+        let now = Instant::now();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u8
+        };
+        for (kind, number) in [(Kind::Ps5, 0x31), (Kind::Ps4, 0x11)] {
+            let mut s = session(kind, true);
+            s.sealed = true;
+            let before = s.held().cloned();
+            for i in 0..20_000 {
+                let mut r: Vec<u8> = (0..i % 100).map(|_| byte()).collect();
+                if let Some(first) = r.first_mut() {
+                    *first = number;
+                }
+                s.report(&r, now);
+            }
+            assert_eq!(s.held().cloned(), before);
+        }
+        // Without a checksum noise can look like a press. It must not do more.
+        for kind in [Kind::Ps4, Kind::Ps5, Kind::Switch] {
+            for bluetooth in [false, true] {
+                let mut s = Session::new(kind, bluetooth, true);
+                for i in 0..20_000 {
+                    let r: Vec<u8> = (0..i % 100).map(|_| byte()).collect();
+                    s.report(&r, now);
+                    if let Some(h) = s.held() {
+                        assert!(h.buttons.iter().all(|b| (0. ..=1.).contains(b)) && h.axes.iter().all(|a| (-1. ..=1.).contains(a)));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_silent_controller_holds_nothing() {
+        let now = Instant::now();
+        let mut s = session(Kind::Ps5, true);
+        // One that sends all the time, every 4 ms.
+        for i in 0..100 {
+            s.report(&long(true), now + i * 4 * MS);
+        }
+        let last = now + 396 * MS;
+        s.hush(last + 499 * MS);
+        assert!(cross(&s) && s.falls_silent(last) == Some(SILENCE));
+        // Damaged reports are no sign of life.
+        let mut bad = long(true);
+        bad[9] ^= 1;
+        s.report(&bad, last + 499 * MS);
+        s.hush(last + 500 * MS);
+        assert!(s.held() == Some(&Held::default()) && s.falls_silent(last).is_none());
+        s.report(&long(true), last + 900 * MS);
+        assert!(cross(&s), "it is back");
+        // One that says only what changes may hold a button as long as it likes.
+        let mut s = session(Kind::Switch, true);
+        for i in 0..200 {
+            s.report(&[0x3f, i % 2, 0, 8, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80], now);
+        }
+        s.hush(now + 60_000 * MS);
+        assert!(cross(&s) && s.falls_silent(now).is_none());
+    }
     #[test]
     fn the_long_report_takes_over_from_the_short_one() {
+        let now = Instant::now();
         let mut s = session(Kind::Ps5, true);
-        let mut long = [0; 78];
-        (long[0], long[2], long[3], long[4], long[5], long[9]) = (0x31, 0x80, 0x80, 0x80, 0x80, 0x20 | 8);
-        s.report(&long);
+        s.report(&long(true), now);
         assert_eq!(s.held().unwrap().buttons[0], 1.);
     }
     /// A Switch controller on a cable that answers like the descriptions say.
     fn answer(r: &[u8]) -> Option<Vec<u8>> {
         let mut out = vec![0; 64];
         match r[0] {
-            0x80 if r[1] != 0x04 => (out[0], out[1]) = (0x81, r[1]),
+            0x80 if r[1] != 0x04 => {
+                (out[0], out[1]) = (0x81, r[1]);
+                if r[1] == reports::STATUS {
+                    out[3..10].copy_from_slice(&[0x03, 6, 5, 4, 3, 2, 1]);
+                }
+            }
             0x01 => {
                 // The sticks at 2,000 of 4,095, as in every report.
                 out[6..12].copy_from_slice(&[0xd0, 0x07, 0x7d, 0xd0, 0x07, 0x7d]);
@@ -416,17 +592,17 @@ mod tests {
             while let Some(r) = s.next(now) {
                 s.written(true, now);
                 if let Some(answer) = answer(&r) {
-                    s.report(&answer);
+                    s.report(&answer, now);
                 }
                 said.push(if r[0] == 0x80 { (r[0], r[1]) } else { (r[0], r[10]) });
             }
             if at >= 10 {
-                s.report(&long);
+                s.report(&long, now);
             }
         }
-        let cable = [(0x80, 0x02), (0x80, 0x03), (0x80, 0x02), (0x80, 0x04)];
+        let cable = [(0x80, 0x02), (0x80, 0x01), (0x80, 0x03), (0x80, 0x02), (0x80, 0x04)];
         assert_eq!(said, [&cable[..], &[(0x01, 0x03), (0x01, 0x30), (0x01, 0x10), (0x01, 0x10)]].concat());
-        assert!(s.here() && s.due(now).is_none());
+        assert!(s.here() && s.due(now).is_none() && s.who() == Some([1, 2, 3, 4, 5, 6]));
         // The right stick is at 3,000 both ways, which is its end up and to the right.
         assert_eq!(s.held().unwrap().axes, [0., 0., 1., -1.]);
         // It gets its rumble, and in the end the leave to go.
@@ -436,7 +612,7 @@ mod tests {
         s.written(true, now);
         let mut did = [0; 64];
         (did[0], did[13], did[14]) = (0x21, 0x80, 0x48);
-        s.report(&did);
+        s.report(&did, now);
         assert_eq!(run(&mut s, now + 30 * MS, 40, |_| true).len(), 1);
         s.leave();
         assert!(!s.done());
@@ -456,8 +632,14 @@ mod tests {
         // Another program has already done all this.
         let mut long = [0; 64];
         long[0] = 0x30;
-        s.report(&long);
+        s.report(&long, now);
         assert!(s.here() && !s.silent());
+        // It waits to be asked who it is.
+        let mut s = Session::new(Kind::Switch, false, true);
+        s.report(&long, now);
+        assert!(!s.here());
+        run(&mut s, now, 3000, |_| true);
+        assert!(s.here() && s.who().is_none());
         // One that takes no report at all.
         let mut s = Session::new(Kind::Switch, false, true);
         assert_eq!(run(&mut s, now, 5000, |_| false).len(), 3);
