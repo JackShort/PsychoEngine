@@ -179,7 +179,7 @@ In a city of 541 breakable buildings and 82 different models of pieces, the foun
 
 ### Captures
 
-The native preview worker fills the pool when it opens a scene. If pages are left over, it draws each view until the view asks for no more, and only then starts the warmup, as it does for [texture tiles](virtual-texturing.md). The result's `geometryPages` gives the extra `frames`, the `pages` loaded, `residentPages`, `missingPages`, `errorScale` and `settled`. An `errorScale` above 1 means that the view needed more than the pool holds and settled on coarser clusters. The field is absent when the pool holds the whole scene.
+The native preview worker fills the pool when it opens a scene. If pages are left over, it draws each view until the view asks for no more, and only then starts the warmup, as it does for [texture tiles](virtual-texturing.md). The result's `geometryPages` gives the extra `frames`, the `pages` loaded, `residentPages`, `missingPages`, `errorScale` and `settled`. An `errorScale` above 1 means that the view needed more than the pool holds and settled on coarser clusters. The field is absent when the pool holds the whole scene. With `backend: "browser"` a view gets its pages in the same way, but the result has no such field.
 
 A still with a warmup also draws on after it, for up to 120 frames, until the level of detail and the shadow maps that follow it have been the same for 8 frames. Otherwise the picture could show clusters at one `errorScale` with shadows from another. The later frames of a clip don't wait.
 

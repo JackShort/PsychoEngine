@@ -124,7 +124,7 @@ async function loadScene(q){
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
     await page.evaluate(async app=>{
       if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
-      for(const p of meta.pages.slice(1))await load(p.id)
+      await fillPages()
       window.opening=g.save()
       window.shownLevel=levelNow()
     },app)
@@ -194,7 +194,8 @@ function installLevels(compact){
       r.commitLevel(g,prepared)
       if(!compact&&graph.backgroundWidth)await loadBackground(await fetchItem(prefix+'background.sky'))
       for(const m of materials)r.materials(await fetchItem(prefix+'materials/'+m.slot+'-'+(compact?256:m.detailEdge??512)+'.mat'))
-      for(const p of graph.pages.slice(1))r.page(p.id,await fetchItem(prefix+'scenery/'+p.name+'.mesh'))
+      showPages(graph.pages,prefix)
+      await fillPages()
       levelPrefix=prefix
     }
     shownLevel=id
