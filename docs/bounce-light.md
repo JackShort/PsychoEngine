@@ -18,7 +18,7 @@ A probe keeps its record while a grid moves. A step of one cell replaces one pla
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
-A ray looks for boxes up to 80 m away, and for the ground and everything whose triangles are traced up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
+A ray looks for boxes up to 80 m away. It looks up to 400 m for the ground, also where [boxes stand for mesh terrain](mesh-tracing.md#boxes-that-stand-in-for-a-model), and for everything whose triangles are traced. So a room on a high floor gets light from the street, and a far hill hides the sky behind it. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
 A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground.
 
@@ -249,11 +249,11 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
-* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) instead of mesh terrain. In highland the mean lies 5 to 10 percent above that of the true surface.
+* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) instead of mesh terrain. In highland the mean lies between 3 percent below and 4 percent above that of the true surface.
 * The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
-* Boxes past 80 m block no bounce light, which on Compact is every object. A closed hall longer than that would let sky in.
+* Boxes past 80 m block no bounce light, except those of the ground. On Compact that is every object. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame, and a box of a lorry's size at 14 m/s about 13,000, or 3,600 on Compact.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.

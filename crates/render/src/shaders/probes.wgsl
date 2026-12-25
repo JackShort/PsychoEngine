@@ -66,10 +66,12 @@ fn box_albedo(node:OESceneNode)->vec3f{
     let c=node.reflectance.xyz;
     return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
 }
-// Whether a box stands for the ground: see `flatten` in boxes.rs.
-fn box_ground(node:OESceneNode)->bool{return node.hi.w>1.&&fract(node.hi.w)>.25;}
-// Objects count within `range`. The ground counts within `ground`, so a ray
-// from a high floor meets the street rather than the sky below the horizon.
+// Whether a box stands for the ground, or a branch of the tree has such a box:
+// see `flatten` in boxes.rs.
+fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.w)>.25,node.reflectance.x>0.,node.hi.w==0.);}
+// Objects count within `range`. The ground counts within `ground`, also where
+// boxes stand for it, so a ray from a high floor meets the street and one along
+// a valley meets the far hill rather than the sky.
 // `model` is the rigged model whose box holds the origin, or zero.
 fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
@@ -99,7 +101,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
-        if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        let near=select(min(h.d,range),far,box_ground(node));
+        if entry>near||exit<max(.009,entry){i=u32(node.lo.w);continue;}
         if node.hi.w>0.{
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
@@ -112,7 +115,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>h.d||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>near||hit.far<max(.009,hit.near){i++;continue;}
                h.n=hit.normal;
                h.d=max(.001,hit.near);
            }else{

@@ -386,7 +386,8 @@ fn floor_(){put(vec3f(-9.,-.2,-9.),vec3f(9.,0.,9.),0.);}
 }
 
 /// Boxes have no inner side. So those of the ground carry a mark, and a ray that meets one from
-/// below tells its probe that it is buried. The underside of a table does not.
+/// below tells its probe that it is buried. The underside of a table does not. Rays also meet
+/// the boxes of the ground past the reach that others have.
 #[test]
 fn a_ray_that_meets_the_ground_from_below_is_inside_it() {
     let Some((d, q)) = crate::test_card::device() else { return };
@@ -399,7 +400,7 @@ struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
 struct Meeting{t:f32,front:bool,n:vec3f,albedo:vec3f,emission:f32}
 const MESH_PROBES=1u;
 // No plain ground, only the box.
-const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u),vec4f(1.),array<vec4u,1>(vec4u(0u)));
+var<private> f:Frame=Frame(vec4u(0u,1u,0u,0u),vec4u(0u),vec4f(1.),array<vec4u,1>(vec4u(0u)));
 var<private> nodes:array<OESceneNode,2>;
 fn oe_occluder(i:u32)->OESceneNode{return nodes[i];}
 fn oe_occluder_count()->u32{return 1u;}
@@ -422,16 +423,26 @@ fn ground_reflectance(p:vec2f)->vec3f{return p.xyx;}
     let h=cast_ray(vec3f(0.,y,0.),vec3f(0.,-sign(y),0.),80.,80.,0.);
     out[2u*k]=h.d;out[2u*k+1u]=f32(h.inside);
 }
+// One box under a branch of the tree, `x` away.
+fn far(k:u32,solid:f32,x:f32,red:f32){
+    f.counts.y=2u;
+    nodes[0]=OESceneNode(vec4f(x,-4.,-4.,2.),vec4f(x+8.,4.,4.,0.),vec4f(red,0.,0.,0.));
+    nodes[1]=OESceneNode(vec4f(x,-4.,-4.,2.),vec4f(x+8.,4.,4.,solid),vec4f(.5,.5,.5,0.));
+    out[k]=cast_ray(vec3f(0.),vec3f(1.,0.,0.),80.,400.,0.).d;
+}
 @compute @workgroup_size(1) fn main(){
     put(0u,1.5,-9.);put(1u,1.5,9.); // level ground from below and above
     put(2u,2.5,-9.);put(3u,2.5,9.); // a slope
     put(4u,1.,-9.);put(5u,2.,-9.);  // things that are not ground
+    far(12u,1.5,200.,1.);far(13u,1.,200.,1.);far(14u,1.,40.,0.);
+    far(15u,1.5,200.,0.); // a branch that names no ground is not entered
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 12);
+    let out = run(&d, &q, source, &[], 16);
     assert_eq!([1, 3, 5, 7, 9, 11].map(|i| out[i]), [1., 0., 1., 0., 0., 0.]);
     assert!([0, 2, 8].iter().all(|&i| (out[i] - 8.).abs() < 1e-3), "{out:?}");
+    assert_eq!(out[12..16], [200., 400., 40., 400.]);
     // The slope is 20 cm thick to either side, along its normal.
     assert!([4, 6, 10].iter().all(|&i| (out[i] - 9. + 0.2 * 1.25f32.sqrt()).abs() < 1e-3), "{out:?}");
 }

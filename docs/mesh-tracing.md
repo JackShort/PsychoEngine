@@ -151,12 +151,14 @@ From high up, where the focus is far above the ground, only the wide probes reac
 
 In highland, 600 frames after a cut:
 
-| View | Level boxes | Slanted | Slanted and marked | Standard |
-| --- | --- | --- | --- | --- |
-| Valley, from high up | −37%, 42% | −35%, 40% | +10%, 13% | +4%, 7% |
-| Meadow | −2%, 12% | −1%, 11% | +5%, 7% | +2%, 5% |
-| Ground around a sunken room | −4%, 15% | +4%, 13% | +8%, 12% | +6%, 12% |
-| In that room | +3%, 7% | +6%, 9% | +6%, 9% | +3%, 7% |
+| View | Level boxes | Slanted | Slanted and marked | The same, met up to 400 m away | Standard |
+| --- | --- | --- | --- | --- | --- |
+| Valley, from high up | −37%, 42% | −35%, 40% | +10%, 13% | −2%, 7% | +4%, 7% |
+| Meadow | −2%, 12% | −1%, 11% | +5%, 7% | −3%, 6% | +2%, 5% |
+| Ground around a sunken room | −4%, 15% | +4%, 13% | +8%, 12% | +1%, 10% | +6%, 12% |
+| In that room | +3%, 7% | +6%, 9% | +6%, 9% | +4%, 8% | +3%, 7% |
+
+Rays used to look for all boxes only up to 80 m away, so hills beyond that shone like the sky. Now they look for those of the ground up to 400 m. Each branch of the tree of boxes says whether it holds any, so a ray skips the others past 80 m. In a made-up world of hills, 800 m wide, a ray visits 11 percent more branches and boxes for that. In one without mesh terrain it visits as many as before.
 
 The boxes are part of the cooked model. A game exported earlier plays as before and keeps its old boxes until it is exported again.
 
