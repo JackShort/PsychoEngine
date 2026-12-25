@@ -135,6 +135,21 @@ mod live_shader_tests {
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name} WGSL validation error:\n{}", e.emit_to_string(wgsl)));
+        for ep in module.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Fragment) {
+            let taken: usize = ep.function.arguments.iter().map(|a| handed_over(&module, a.ty, a.binding.as_ref())).sum();
+            assert!(taken <= 16, "{} in {name} takes {taken} values, and browsers promise 16", ep.name);
+        }
+    }
+
+    /// The values that a fragment gets from the vertices, as browsers count them.
+    fn handed_over(module: &naga::Module, ty: naga::Handle<naga::Type>, binding: Option<&naga::Binding>) -> usize {
+        use naga::{Binding, BuiltIn, TypeInner};
+        match (binding, &module.types[ty].inner) {
+            (Some(Binding::Location { .. }), _) => 1,
+            (Some(Binding::BuiltIn(BuiltIn::FrontFacing | BuiltIn::SampleIndex | BuiltIn::SampleMask)), _) => 1,
+            (None, TypeInner::Struct { members, .. }) => members.iter().map(|m| handed_over(module, m.ty, m.binding.as_ref())).sum(),
+            _ => 0,
+        }
     }
 
     #[test]
