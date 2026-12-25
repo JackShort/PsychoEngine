@@ -303,6 +303,173 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         assert_eq!(r.state.digest(),digest);
     }
 }
+#[test]fn a_streamed_world_loads_what_a_far_shot_shows(){
+    let mut p=project("");
+    let shared:Vec<_>=p.scene.entities.iter().map(|e|e.id.clone()).collect();
+    let game=p.game.play.as_mut().unwrap();
+    game.sequences=serde_json::from_value(json!({
+        "tour":{"version":1,"fps":[60,1],"shots":[{"id":"here","range":[0,300],"camera":"high"},
+            {"id":"far","range":[300,330],"tracks":{"eye":[900,5,0],"target":[890,0,0]}}]},
+        "away":{"version":1,"fps":[60,1],"shots":[{"id":"far","range":[0,30],"tracks":{"eye":[900,5,0],"target":[890,0,0]}}]}})).unwrap();
+    game.levels=Some(serde_json::from_value(json!({"version":1,"initial":"start","shared":shared,"references":["mover"],"scenes":{"start":{}},
+        "cells":{"size":64,"origins":{"start":[0,0,0]},"focus":"mover","terrain":{"segments":8,"relief":0,"ridges":0},
+            "stream":{"extent":{"min":[-8,0,-8],"max":[23,0,7]}}}})).unwrap());
+    p.scripts.insert(p.game.rules.clone(),script("if(f.tick===4)out.sequence={play:'tour'};if(f.tick===400)out.sequence={play:'away',prepare:60}"));
+    let mut r=start(&p);
+    let near=|r:&Run|{let live=r.active_level().unwrap().stream.clone().unwrap();(live.contains([14,0,0]),live.contains([0,0,0]),live.origin)};
+    let (mut first,mut cut)=(0,0);
+    while r.state.tick<380{
+        r.step().unwrap();
+        let (far,here,origin)=near(&r);
+        assert!(here&&origin==[0,0,0],"tick {}: the player's place stays",r.state.tick);
+        if far&&first==0{first=r.state.tick}
+        if play(&r).camera.eye[0]==900.&&cut==0{cut=r.state.tick}
+        if cut>0&&r.state.tick<cut+30{assert!(far,"tick {}",r.state.tick)}
+    }
+    assert!(cut==305&&first>=120&&first<=cut-150,"loaded in tick {first}, shown in {cut}");
+    assert!(!near(&r).0,"the far place goes again");
+    while play(&r).camera.eye[0]!=900.{
+        r.step().unwrap();
+        if r.state.tick>420{assert!(near(&r).0)}
+    }
+    assert_eq!(r.state.tick,461);
+    assert_eq!(log(&r),["5:start","335:end","461:start"]);
+    let digest=r.state.digest();
+    r.seek(430).unwrap();
+    while r.state.tick<461{r.step().unwrap();}
+    assert_eq!(r.state.digest(),digest);
+}
+#[test]fn a_start_that_waits_can_be_called_off(){
+    let mut r=run("if(f.tick===1)out.sequence={play:'glide'};if(f.tick===5)out.sequence={play:'intro',prepare:10};if(f.tick===8)out.sequence={skip:true};
+        if(f.tick===20)out.sequence={play:'glide',prepare:5};if(f.tick===22)out.sequence={stop:true}");
+    r.advance(60).unwrap();
+    assert_eq!(log(&r),["2:start","16:stop","16:start","16:door","23:stop"]);
+    assert!(play(&r).cutscene.is_none());
+}
+#[test]fn every_player_of_a_split_screen_can_skip(){
+    for name in ["jump","jumpP2","jumpP4","jumpP5"]{
+        let mut r=run("if(f.tick===1)out.sequence={play:'intro',holdInput:true,skip:'jump'}");
+        press(&mut r,10,json!({name:1}));
+        r.advance(12).unwrap();
+        assert_eq!(play(&r).cutscene.is_none(),name!="jumpP5","{name}");
+    }
+}
+#[test]fn the_largest_skip_fits_in_a_tick(){
+    let mut p=project(&script("if(f.tick===2)out.sequence={play:'full',skip:true};if(f.tick===4)out.sequence={skip:true};
+        if(f.triggers&&f.triggers.length)s.n=[f.triggers.length,f.triggers.filter(t=>t.skipped).length,(f.sequenceEvents||[]).length]"));
+    p.game.budgets=Some(serde_json::from_value(json!({"target":"web"})).unwrap());
+    let long="x".repeat(1000);
+    let triggers=(0..32).map(|i|json!({"frame":i,"name":"boom","detail":{"n":long}})).collect::<Vec<_>>();
+    let markers=(0..64).map(|i|json!({"frame":10,"label":format!("m{i}")})).collect::<Vec<_>>();
+    let mut full=json!({"version":1,"fps":[60,1],"triggers":triggers,"markers":markers,"shots":[{"id":"a","range":[0,60],"camera":"high"}]});
+    p.game.play.as_mut().unwrap().sequences.insert("full".into(),full.clone());
+    let mut r=start(&p);
+    r.advance(10).unwrap();
+    // Frames 0 and 1 fired on their own, frame 2 falls into the tick of the skip.
+    assert_eq!(play(&r).state["n"],json!([30,29,66]));
+    let told=r.events.iter().filter(|e|e.kind=="trigger.boom"&&e.detail.contains("skipped")).count();
+    assert_eq!(told,29);
+    for (key,row) in [("triggers",json!({"frame":3,"name":"boom"})),("markers",json!({"frame":3,"label":"m"}))]{
+        let kept=full[key].clone();
+        full[key].as_array_mut().unwrap().push(row);
+        p.game.play.as_mut().unwrap().sequences.insert("full".into(),full.clone());
+        assert!(p.validate().unwrap_err().contains("in one tick"),"{key}");
+        full[key]=kept;
+    }
+}
+#[test]fn a_sequence_focuses_and_blends_its_blur(){
+    let mut p=project(&script("out.camera={eye:[0,4,7],target:[0,0,0],fov:45};if(f.tick===1)out.sequence={play:'close',blendIn:10,blendOut:10}"));
+    p.game.play.as_mut().unwrap().sequences.insert("close".into(),json!({"version":1,"fps":[60,1],"shots":[
+        {"id":"a","range":[0,30],"tracks":{"eye":[0,1,4],"target":[0,1,0],"aperture":2.8,"shutter":180}},
+        {"id":"b","range":[30,60],"tracks":{"eye":[0,1,4],"target":[0,1,0],"aperture":2,"focusMeters":{"keys":[{"frame":30,"value":2},{"frame":60,"value":8}]}}}]}));
+    let mut r=start(&p);
+    let mut last=128.;
+    for tick in 2..=12{
+        while r.state.tick<tick{r.step().unwrap();}
+        let o=play(&r).camera.optics.unwrap();
+        assert!(o.aperture<last&&o.focus_meters==4.,"tick {tick}: {o:?}");
+        last=o.aperture;
+    }
+    let o=play(&r).camera.optics.unwrap();
+    assert_eq!((o.aperture,o.shutter_angle,o.sensor_height_mm),(2.8,180.,20.25));
+    while r.state.tick<47{r.step().unwrap();}
+    let o=play(&r).camera.optics.unwrap();
+    assert!(o.aperture==2.&&(o.focus_meters-5.).abs()<1e-5&&o.shutter_angle==0.,"{o:?}");
+    while r.state.tick<66{r.step().unwrap();}
+    assert!(play(&r).camera.optics.unwrap().aperture>50.);
+    r.advance(20).unwrap();
+    assert!(play(&r).camera.optics.is_none());
+    for (tracks,why) in [(json!({"eye":[0,1,4],"target":[0,1,0],"focusMeters":3}),"needs a track for aperture"),
+        (json!({"eye":[0,1,4],"rotation":[0,0,0,1],"aperture":3}),"needs a track for focusMeters"),
+        (json!({"eye":[0,1,4],"target":[0,1,0],"aperture":300}),"aperture")]{
+        p.game.play.as_mut().unwrap().sequences.insert("close".into(),json!({"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,30],"tracks":tracks}]}));
+        let e=p.validate().unwrap_err();
+        assert!(e.contains(why),"{e}");
+    }
+}
+#[test]fn a_turn_never_loses_its_length(){
+    let mut p=project(&script("if(f.tick===1)out.sequence={play:'turn',skip:true}"));
+    let turn=|keys:&[[f64;4]],mode:&str,add:Value|{
+        let keys:Vec<_>=keys.iter().enumerate().map(|(i,v)|json!({"frame":i*20,"value":v})).collect();
+        json!({"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,40],"camera":"high",
+            "actors":{"mover":{"tracks":{"rotation":{"interpolation":mode,"keys":keys,"additive":add}}}}}]})
+    };
+    let q=[0.5,-0.5,0.5,0.5];
+    let not=q.map(|v:f64|-v);
+    // The same turn with opposite signs, half a turn either way, and signs that nearly cancel.
+    let rows=[vec![q,not,q],vec![[0.,0.,0.,1.],[0.,1.,0.,0.],[0.,-1.,0.,0.]],vec![[0.,0.,0.,1.],[0.,0.,1e-9,-1.],[0.,1.,0.,1e-9]]];
+    let back=json!([{"weight":0.5,"keys":[{"frame":0,"value":[0,0,0,1]},{"frame":40,"value":[0,0,0,-1]}]},
+        {"weight":1,"keys":[{"frame":0,"value":[0,1,0,0]},{"frame":40,"value":[0,-1,0,0]}]}]);
+    for keys in &rows{for mode in ["hold","linear","cubic"]{for add in [json!([]),back.clone()]{
+        p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(keys,mode,add));
+        p.validate().unwrap();
+        let program=&crate::cutscene::programs(&p)["turn"];
+        for i in 0..=400{
+            let mut w=crate::cutscene::Writes::default();
+            program.write(0,f64::from(i)*0.1,&p.game.play.as_ref().unwrap().params,[0.;3],&mut w);
+            let r=glam::Quat::from_array(w.actors["mover"].rotation.unwrap());
+            assert!((r.length()-1.).abs()<1e-5,"{mode} at {i}: {r:?}");
+        }
+        let mut r=start(&p);
+        for _ in 0..50{
+            r.step().unwrap();
+            for t in [0.,0.3,0.5,1.]{
+                let shown=play(&r).poses["mover"].sample(&play(&r).previous["mover"],t);
+                assert!((glam::Quat::from_array(shown.rotation).length()-1.).abs()<1e-3,"{mode} tick {}",r.state.tick);
+            }
+        }
+    }}}
+    // Two signs of one turn show that turn all the way.
+    p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(&rows[0],"linear",json!([])));
+    let mut w=crate::cutscene::Writes::default();
+    crate::cutscene::programs(&p)["turn"].write(0,10.,&p.game.play.as_ref().unwrap().params,[0.;3],&mut w);
+    assert!(glam::Quat::from_array(w.actors["mover"].rotation.unwrap()).dot(glam::Quat::from_array(q.map(|v|v as f32))).abs()>0.99999);
+    for bad in [[0.;4],[0.,0.,0.,0.5]]{
+        p.game.play.as_mut().unwrap().sequences.insert("turn".into(),turn(&[q,bad,q],"linear",json!([])));
+        let e=p.validate().unwrap_err();
+        assert!(e.contains("unit quaternion"),"{e}");
+    }
+}
+#[test]fn a_cut_carries_nothing_over(){
+    let mut p=project(&script("if(f.tick===1)out.sequence={play:'two'}"));
+    p.game.play.as_mut().unwrap().sequences.insert("two".into(),json!({"version":1,"fps":[60,1],"shots":[
+        {"id":"a","range":[0,10],"camera":"high","actors":{"lamp":{"tracks":{"opacity":1,"tint":[1,0,0],"translation":[0,0,0]}},"mover":{"tracks":{"opacity":1}}}},
+        {"id":"b","range":[10,20],"tracks":{"eye":[5,1,4],"target":[0,1,0]},
+            "actors":{"lamp":{"tracks":{"opacity":0.25,"tint":[0,0,1],"translation":[9,0,0]}},"mover":{"tracks":{"opacity":0.25,"emission":3}}}}]}));
+    let mut r=start(&p);
+    while r.state.tick<12{r.step().unwrap();}
+    let g=play(&r);
+    for id in ["lamp","mover"]{
+        let (now,old)=(&g.poses[id],&g.previous[id]);
+        assert_eq!((now.opacity,now.tint,now.emission,now.translation),(old.opacity,old.tint,old.emission,old.translation),"{id}");
+        assert_eq!(now.opacity,0.25);
+    }
+    // Halfway between two ticks the picture is wholly in the new shot.
+    assert_eq!((g.camera_across(0.1,None).eye,g.camera.cut),([5.,1.,4.],true));
+    // A player that draws once in several ticks learns of the cut as well.
+    r.advance(3).unwrap();
+    assert!(play(&r).missed_cuts(11,15).camera&&!play(&r).missed_cuts(12,15).camera);
+}
 #[test]fn a_live_edit_ends_a_sequence_that_is_gone(){
     let mut p=project(&script("if(f.tick===1)out.sequence={play:'intro',holdInput:true}"));
     let mut r=start(&p);
@@ -339,7 +506,7 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         ("/shots/0/camera",json!("nowhere"),"no camera nowhere"),
         ("/shots/0/camera",json!("mover"),"no camera mover"),
         ("/shots/1/dissolve",json!(3),"cover frame"),
-        ("/shots/0/tracks/aperture",json!(2),"can't show the track aperture"),
+        ("/shots/0/tracks/lookAt",json!([0,1,0]),"can't show the track lookAt"),
         ("/shots/0/params/none",json!(2),"unknown runtime parameter none"),
         ("/shots/0/params/heat",json!(2),"heat"),
         ("/shots/0/actors/ghost",json!({"tracks":{"opacity":1}}),"ghost has no pose"),

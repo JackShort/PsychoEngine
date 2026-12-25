@@ -2,15 +2,16 @@
 //! running game can show, the check of a project, and what a sequence says at one of its frames.
 //! How the world plays them is in `arcade/cutscene.rs`.
 use crate::sequence::{Cue, Marker, Sequence, SequenceTrigger, Shot, Track};
-use crate::{Lens, ParamValue, Project, Result, climate::Weather, valid_id};
+use crate::{Lens, ParamValue, Project, Result, climate::Weather, grading::Optics, valid_id};
 use glam::{DQuat, DVec3, DVec4, Vec3};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const MAX_SEQUENCES: usize = 64;
-/// Triggers of a sequence don't count in the budget of a tick, because a skip fires all that are left.
-pub const MAX_TRIGGERS: usize = 256;
-pub const MAX_MARKERS: usize = 256;
+/// A skip fires all triggers and markers that are left in one tick, so a sequence has no more than
+/// a tick can carry. Those of the host and the script have a budget of their own.
+pub const MAX_TRIGGERS: usize = crate::params::MAX_TRIGGERS_PER_TICK;
+pub const MAX_MARKERS: usize = 64;
 pub const MAX_CUES: usize = 1024;
 pub const MAX_CUES_PER_FRAME: usize = 8;
 pub const MAX_SHOTS: usize = 256;
@@ -18,8 +19,11 @@ pub const MAX_SHOTS: usize = 256;
 pub const MAX_TICKS: f64 = 216_000.;
 
 const LIGHT: [&str; 6] = ["sun", "strength", "fog", "rain", "wind", "exposure"];
-const CAMERA: [&str; 9] =
-    ["eye", "target", "rotation", "focalMm", "fov", "roll", "focusMeters", "nearMeters", "farMeters"];
+const CAMERA: [&str; 11] = [
+    "eye", "target", "rotation", "focalMm", "fov", "roll", "focusMeters", "aperture", "shutter", "nearMeters", "farMeters",
+];
+/// An aperture that blurs next to nothing, for a camera without one.
+const PINHOLE: f32 = 128.;
 const ACTOR: [&str; 7] = ["translation", "rotation", "scale", "tint", "emission", "opacity", "seconds"];
 
 pub type Programs = BTreeMap<String, Arc<Program>>;
@@ -121,7 +125,37 @@ impl Program {
             },
         };
         let lens = shot.lens(&self.sequence, frame, &base, Vec3::from_array(shift).as_dvec3());
-        Lens { grade: lens.grade.or(own.grade), ..lens }
+        Lens { grade: lens.grade.or(own.grade), optics: self.optics(shot, frame, &lens), ..lens }
+    }
+    /// Depth of field and motion blur. The focus is at the target if no track sets it.
+    fn optics(&self, shot: &Shot, frame: f64, lens: &Lens) -> Option<Optics> {
+        let read = |key: &str| shot.tracks.get(key).map(|track| track.value(frame).x as f32);
+        let (aperture, shutter, focus) = (read("aperture"), read("shutter"), read("focusMeters"));
+        if lens.optics.is_none() && aperture.is_none() && shutter.is_none() {
+            return None;
+        }
+        let s = &self.sequence;
+        let aspect = s.aspect.map_or(16. / 9., |[w, h]| f64::from(w) / f64::from(h));
+        let mut o = lens.optics.unwrap_or(Optics {
+            focus_meters: Vec3::from_array(lens.eye).distance(Vec3::from_array(lens.target)),
+            aperture: PINHOLE,
+            sensor_height_mm: (s.sensor_mm * (s.crop[2] - s.crop[0]) / aspect) as f32,
+            max_radius_px: 10.,
+            blades: 0,
+            shutter_angle: 0.,
+        });
+        o.focus_meters = focus.unwrap_or(o.focus_meters);
+        o.aperture = aperture.unwrap_or(o.aperture);
+        o.shutter_angle = shutter.unwrap_or(o.shutter_angle);
+        Some(o)
+    }
+    /// Where the camera stands at a frame.
+    pub fn place(&self, frame: f64, own: &Lens, shift: [f32; 3]) -> [f32; 3] {
+        self.lens(frame, own, shift).eye
+    }
+    /// The frame of the next cut after this one, if one follows.
+    pub fn next_cut(&self, frame: f64) -> Option<f64> {
+        self.cuts.get(self.shot(frame) + 1).copied()
     }
     /// What shot `i` says at a frame.
     pub fn write(&self, i: usize, frame: f64, specs: &BTreeMap<String, crate::ParamSpec>, shift: [f32; 3], out: &mut Writes) {
@@ -202,6 +236,11 @@ pub(crate) fn blank() -> Lens {
         optics: None,
         arm: None,
     }
+}
+/// Two cameras between which the picture can go without a jump in its blur.
+pub(crate) fn alike(mut a: Lens, b: &Lens) -> Lens {
+    a.optics = a.optics.or(b.optics.map(|o| Optics { aperture: PINHOLE, shutter_angle: 0., ..o }));
+    a
 }
 /// Set the parts of the weather that a sequence has tracks for.
 pub(crate) fn shine(w: &mut Weather, light: &BTreeMap<String, DVec4>) {
@@ -300,7 +339,8 @@ fn check(p: &Project, raw: &Value, actors: &std::collections::BTreeSet<String>, 
         ("cues", s.cues.len(), MAX_CUES),
     ] {
         if n > most {
-            return Err(format!("{n} {what}, at most {most} are allowed in a sequence that a game plays"));
+            let why = if matches!(what, "triggers" | "markers") { ", because a skip brings all of them in one tick" } else { "" };
+            return Err(format!("{n} {what}, at most {most} are allowed in a sequence that a game plays{why}"));
         }
     }
     if s.ticks(program.end()) > MAX_TICKS {
@@ -345,6 +385,14 @@ fn check(p: &Project, raw: &Value, actors: &std::collections::BTreeSet<String>, 
                     "shot {id} needs a camera of the scene, camera \"game\", or tracks for eye and target or rotation"
                 ));
             }
+        }
+        let lens = shot.camera.as_ref().and_then(|cam| program.cameras.get(cam));
+        let blurs = has("aperture") || lens.is_some_and(|l| l.optics.is_some());
+        if has("focusMeters") && !blurs && shot.camera.as_deref() != Some("game") {
+            return Err(format!("shot {id}: focusMeters needs a track for aperture, or a camera with optics"));
+        }
+        if has("aperture") && has("rotation") && !has("focusMeters") {
+            return Err(format!("shot {id}: aperture with rotation needs a track for focusMeters"));
         }
         for (actor, v) in &shot.actors {
             if !actors.contains(actor) && (whole || p.by_id(actor).is_some()) {

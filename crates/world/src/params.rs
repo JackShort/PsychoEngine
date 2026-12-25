@@ -324,6 +324,9 @@ pub struct FiredTrigger {
     pub count: u32,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub detail: Value,
+    /// It lies in a part of a sequence that the player skipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -527,6 +530,7 @@ impl RuntimeParams {
             tick,
             count: entry.count,
             detail,
+            skipped: false,
         })
     }
 

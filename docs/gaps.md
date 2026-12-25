@@ -127,6 +127,17 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
 - **Speed at master quality.** Finding the texture tiles that a frame wants takes 0.9 s of about 8 s in a slow shot of Dreadnaught, and 1.1 s of about 10 s in a very fast one. About two thirds of that goes into choosing the visible models, which happens once for the tiles and again for the picture of each sample. Loading the tiles takes 0.01 s, so carrying them from frame to frame would save nothing. *Small, low priority.*
 
+### Cutscenes in a running game
+
+*A game plays sequences of `game.play.sequences` from its script, `crates/world/src/cutscene.rs` and `arcade/cutscene.rs`. What is left:*
+
+- **Look at it.** Tests cover the state, the events and the camera. Nobody has watched a cutscene in either player yet: cuts, blends, focus and a skip, in the browser and on the desktop. *Check only.*
+- **Dissolves.** A `dissolve` becomes a cut at its middle, because the live player draws one view and keeps one history. A real one needs both views for its length, with a history each, and their blend before the interface. *Medium.*
+- **More of the film format.** `focusOn`, `focusMix`, `follow`, `lookAt`, bindings with `clearance` and damping, `grade` and the poses of actors are refused by the project check. `focusOn` first: today a moving subject needs keys for `focusMeters`. *Medium.*
+- **A far shot in a streamed world.** Cells load around the next shot 180 ticks before its cut, and `prepare` does the same for the first shot. The ground pages and distant forms still follow the camera on screen, so they can appear a moment after such a cut. The renderer would need the places in `Cutscene::places` as well. A shot far away also shares `maxLive` with the player's place. *Small to medium.*
+- **Subtitles.** The captions of cues in `play.audio` show in both players. The caption of a line that was skipped stays for the rest of its `captionMs`, and there is no way to give captions in several languages or without a sound. *Small to medium.*
+- **Skipping by vote.** In a room every seat that has the control for skipping skips for all. While the input is held back, a script can't count votes from controls, only from interface events. *Optional.*
+
 ## Characters, navigation and physics
 
 ### Smaller character items

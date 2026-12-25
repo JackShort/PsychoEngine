@@ -16,7 +16,7 @@ mod reply_tests;
 mod seats;
 pub mod xr;
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
-pub use cutscene::{Cutscene,MAX_BLEND};
+pub use cutscene::{Cutscene,MAX_BLEND,MAX_PLACES};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
 pub use seats::{Cuts,SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
@@ -2067,7 +2067,7 @@ impl State{
         if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}
         if !locks.has("weather"){game.light_cutscene(stage,&due)?}
         changes.sounds.splice(..0,std::mem::take(&mut due.sounds));
-        if let Some(order)=changes.sequence.take(){game.request_cutscene(stage,order)?}
+        if let Some(order)=changes.sequence.take(){game.request_cutscene(stage,tick,order)?}
         if locks.has("audio"){changes.sounds.clear()}
         game.commit_npc(stage,changes.npc.take())?;
         game.commit_gpu_params(stage,std::mem::take(&mut changes.materials),std::mem::take(&mut changes.passes))?;
@@ -2203,6 +2203,7 @@ impl State{
             game.apply_in_stage(stage,&id,change,&mut snapped).map_err(|e|format!("actors.{id}: {e}"))?;
         }
         game.propagate_transforms(stage,&snapped)?;
+        game.cut_actors(&due);
         if !locks.has("physics"){
             for(id,edit)in std::mem::take(&mut changes.joints){game.physics.apply_joint_edit(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
             if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(stage,tick,&locks)?;}

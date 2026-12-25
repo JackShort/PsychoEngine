@@ -192,7 +192,8 @@ pub(crate) fn foci(game: &Arcade, region: &Region) -> Result<Vec<Address>> {
     let size = w.size();
     let primary = match &w.grid.focus {
         Some(id) => game.poses.get(id).ok_or("stream focus actor missing")?.translation,
-        None => game.camera.eye,
+        // A sequence of the game shows other places, but the player stays.
+        None => game.own_camera().eye,
     };
     let mut out = vec![Address::new(region.origin, primary, size)?];
     for id in &w.stream.focus {
@@ -200,6 +201,8 @@ pub(crate) fn foci(game: &Arcade, region: &Region) -> Result<Vec<Address>> {
             out.push(Address::new(region.origin, p.translation, size)?)
         }
     }
+    let places = game.cutscene.iter().flat_map(|c| &c.places);
+    out.extend(places.filter_map(|&at| Address::new(region.origin, at, size).ok()));
     Ok(out)
 }
 
@@ -423,6 +426,7 @@ impl Arcade {
         if live.origin != region.origin {
             return Err("stream frame does not match its stage".into());
         }
+        self.place_cutscene(stage, tick);
         let foci = foci(self, &region)?;
         let held = live.cells();
         let want = rule(&w, live.origin, &foci, &held);

@@ -6,6 +6,8 @@ use crate::cutscene::{MAX_CUES_PER_FRAME,Program,Writes};
 
 /// Ten seconds.
 pub const MAX_BLEND:u32=600;
+/// So many ticks before a cut the streamed world around the next shot starts to load.
+const AHEAD:u32=180;
 /// Sounds of a sequence that can be stopped again. More at once play untracked.
 const VOICES:usize=16;
 
@@ -13,6 +15,9 @@ fn normal()->f64{1.}
 fn is_normal(v:&f64)->bool{*v==1.}
 fn no(v:&bool)->bool{!*v}
 fn none(v:&u32)->bool{*v==0}
+
+/// Of the picture, the next shot and the sequence that starts next.
+pub const MAX_PLACES:usize=3;
 
 /// Whether and how the player may skip.
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -36,11 +41,14 @@ pub struct Options{
     /// Scripts and plugins see no controls while it plays.
     #[serde(default,skip_serializing_if="no")]pub hold_input:bool,
     #[serde(default)]pub skip:Skip,
+    /// Start so many ticks later. A streamed world loads around the first shot meanwhile.
+    #[serde(default,skip_serializing_if="none")]pub prepare:u32,
 }
 impl Options{
     fn validate(&self)->Result<()>{
         if !(0.05..=8.).contains(&self.speed){return Err("sequence speed must be 0.05 to 8".into())}
         if self.blend_in>MAX_BLEND||self.blend_out>MAX_BLEND{return Err(format!("sequence blendIn and blendOut are 0 to {MAX_BLEND} ticks"))}
+        if self.prepare>MAX_BLEND{return Err(format!("sequence prepare is 0 to {MAX_BLEND} ticks"))}
         if let Skip::Control(name)=&self.skip && !valid_id(name){return Err("sequence skip must be true, false or the name of a control".into())}
         Ok(())
     }
@@ -65,7 +73,11 @@ pub struct Leaving{pub since:u32,pub ticks:u32,pub from:Lens}
 pub struct Own{pub camera:Lens,#[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>}
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
-pub enum Request{Play{name:String,options:Options},Skip,Stop}
+pub enum Request{Skip,Stop}
+/// A sequence that starts at the tick `at`.
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct Next{pub name:String,pub at:u32,pub options:Options}
 
 #[derive(Debug,Clone,Default,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -74,13 +86,17 @@ pub struct Cutscene{
     #[serde(default,skip_serializing_if="Option::is_none")]pub leaving:Option<Leaving>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub own:Option<Own>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub request:Option<Request>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub next:Option<Next>,
+    /// Where the pictures of now and of soon stand. A streamed world is loaded there as well.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub places:Vec<[f32;3]>,
 }
 impl Cutscene{
-    fn idle(&self)->bool{self.playing.is_none()&&self.leaving.is_none()&&self.own.is_none()&&self.request.is_none()}
+    fn idle(&self)->bool{self.playing.is_none()&&self.leaving.is_none()&&self.own.is_none()&&self.request.is_none()&&self.next.is_none()}
     pub fn validate(&self)->Result<()>{
         let named=|name:&str,options:&Options|if valid_id(name){options.validate()}else{Err("invalid sequence name".into())};
         if let Some(p)=&self.playing{named(&p.name,&p.options)?}
-        if let Some(Request::Play{name,options})=&self.request{named(name,options)?}
+        if let Some(n)=&self.next{named(&n.name,&n.options)?}
+        if self.places.len()>MAX_PLACES||self.places.iter().flatten().any(|v|!v.is_finite()||v.abs()>200_000.){return Err("invalid places of a sequence".into())}
         if self.leaving.as_ref().is_some_and(|l|l.ticks>MAX_BLEND){return Err("invalid blend out of a sequence".into())}
         let lenses=self.playing.iter().filter_map(|p|p.from.as_ref()).chain(self.leaving.iter().map(|l|&l.from));
         lenses.chain(self.own.iter().map(|o|&o.camera)).try_for_each(Lens::validate)
@@ -104,6 +120,7 @@ impl Cutscene{
                 s[..3].copy_from_slice(&at);
             }
         }
+        for at in &mut self.places{place(at)?}
         for v in self.own.iter_mut().flat_map(|o|&mut o.views){
             place(&mut v.eye)?;
             place(&mut v.target)?;
@@ -117,7 +134,7 @@ impl Cutscene{
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub(super) struct Order{
     play:Option<String>,#[serde(default)]stop:bool,
-    speed:Option<f64>,#[serde(default)]blend_in:u32,#[serde(default)]blend_out:u32,#[serde(default)]hold_input:bool,#[serde(default)]skip:Skip,
+    speed:Option<f64>,#[serde(default)]blend_in:u32,#[serde(default)]blend_out:u32,#[serde(default)]hold_input:bool,#[serde(default)]skip:Skip,#[serde(default)]prepare:u32,
 }
 /// What the sequence does in this tick beside its picture.
 #[derive(Default)]
@@ -129,7 +146,7 @@ pub(super) struct Due{
     pub events:Vec<Value>,
     pub sounds:Vec<Value>,
     writes:Writes,
-    snap:bool,cut:bool,
+    snap:bool,cut:bool,cut_actors:Vec<String>,
 }
 /// The controls as the players hold them, see [`Arcade::hold_input`].
 pub(super) struct Held{flat:BTreeMap<String,i16>,seats:BTreeMap<u8,BTreeMap<String,i16>>}
@@ -162,22 +179,25 @@ impl Arcade{
             // The game stands still, and so does the sequence.
             if let Some(p)=&mut c.playing{p.began+=1;due.holds=p.options.hold_input}
             if let Some(l)=&mut c.leaving{l.since+=1}
+            if let Some(n)=&mut c.next{n.at+=1}
             self.cutscene=Some(c);
             return Ok(due)
         }
         let shift=stage.frame_shift;
         let own=c.own.as_ref().map_or_else(||self.camera.clone(),|o|o.camera.clone());
         let request=c.request.take();
+        if request==Some(Request::Stop){c.next=None}
+        let next=c.next.take_if(|n|n.at<=tick);
         let gone=c.playing.as_ref().is_some_and(|p|!stage.sequences.contains_key(&p.name));
-        if (gone||matches!(request,Some(Request::Stop|Request::Play{..}))) && let Some(p)=c.playing.take(){
+        if (gone||next.is_some()||request==Some(Request::Stop)) && let Some(p)=c.playing.take(){
             let at=stage.sequences.get(&p.name).map(|s|(s,s.frame(tick.saturating_sub(p.began),p.options.speed).min(s.end())));
             note(&mut due,step,tick,"stop",json!({"name":p.name,"frame":at.as_ref().map(|v|v.1)}));
             self.hush_sequence(&mut due);
             leave(&mut c,&mut due,tick,p.options.blend_out,at.map(|(s,t)|s.lens(t,&own,shift)));
         }
-        let mut skip=matches!(request,Some(Request::Skip));
+        let mut skip=request==Some(Request::Skip);
         // A live edit may have taken the sequence away since the command.
-        if let Some(Request::Play{name,options})=request && stage.sequences.contains_key(&name){
+        if let Some(Next{name,options,..})=next && stage.sequences.contains_key(&name){
             let from=c.own.is_some().then(||Lens{cut:false,..self.camera.clone()});
             (c.leaving,due.cut)=(None,false);
             note(&mut due,step,tick,"start",json!({"name":name,"frame":0}));
@@ -206,8 +226,11 @@ impl Arcade{
             let source=crate::params::ParamSource::Sequence;
             for (key,value) in &due.writes.params{self.params.set_typed(&stage.param_specs,key,value.clone(),source,tick)?}
             for t in program.triggers(after,to){
-                let fired=self.params.fire(&stage.trigger_specs,&t.name,t.detail.clone(),source,tick)?;
-                step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
+                let mut fired=self.params.fire(&stage.trigger_specs,&t.name,t.detail.clone(),source,tick)?;
+                fired.skipped=skip&&f64::from(t.frame)>now;
+                let mut row=json!({"source":fired.source,"count":fired.count,"detail":fired.detail});
+                if fired.skipped{row["skipped"]=json!(true)}
+                step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&row.to_string()));
                 due.triggers.push(fired);
             }
             for m in program.markers(after,to){
@@ -229,8 +252,12 @@ impl Arcade{
         Ok(due)
     }
     fn just_pressed(&self,key:&str,before:&BTreeMap<String,i16>,before_xr:Option<&XrState>)->bool{
-        let down=|m:&BTreeMap<String,i16>|m.get(key).is_some_and(|v|*v!=0);
-        if down(&self.controls){return !down(before)}
+        // Each player on a split screen has the same controls, the second one with `P2` and so on.
+        for name in ["","P2","P3","P4"].map(|n|format!("{key}{n}")){
+            let down=|m:&BTreeMap<String,i16>|m.get(&name).is_some_and(|v|*v!=0);
+            if down(&self.controls)&&!down(before){return true}
+        }
+        if self.controls.get(key).is_some_and(|v|*v!=0){return false}
         let mut maps:[serde_json::Map<String,Value>;3]=Default::default();
         let [held,pressed,released]=&mut maps;
         xr::merge_actions(self.xr.as_ref(),before_xr,held,pressed,released);
@@ -291,11 +318,41 @@ impl Arcade{
         for (id,w) in std::mem::take(&mut due.writes.actors){
             // Another level, or a slot of a pool that is free.
             if self.poses.get(&id).is_none()||self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(&id)){continue}
+            if due.snap{due.cut_actors.push(id.clone())}
             let c=actors.entry(id).or_default();
             if w.translation.is_some()||w.rotation.is_some(){c.navigate=None;c.snap|=due.snap}
             macro_rules! lay{($($n:ident),+)=>{$(if w.$n.is_some(){c.$n=w.$n})+};}
             lay!(translation,rotation,scale,tint,emission,opacity,clip,seconds);
         }
+    }
+    /// What a new shot shows of an actor doesn't blend with what the last one showed.
+    pub(super) fn cut_actors(&mut self,due:&Due){
+        for id in &due.cut_actors{
+            if let (Some(now),Some(old))=(self.poses.get(id),self.previous.get_mut(id)){
+                (old.scale,old.tint,old.emission,old.opacity,old.seconds)=(now.scale,now.tint,now.emission,now.opacity,now.seconds);
+                old.clip.clone_from(&now.clip);
+            }
+        }
+    }
+    /// Note where the pictures of now and of soon stand, for a streamed world to load.
+    pub(crate) fn place_cutscene(&mut self,stage:&Stage,tick:u32){
+        let Some(mut c)=self.cutscene.take() else{return};
+        c.places.clear();
+        if c.playing.is_some()||c.leaving.is_some(){c.places.push(self.camera.eye)}
+        let own=c.own.as_ref().map_or(&self.camera,|o|&o.camera);
+        let soon=c.playing.as_ref().and_then(|p|{
+            let s=stage.sequences.get(&p.name)?;
+            let now=tick.saturating_sub(p.began);
+            let cut=s.next_cut(s.frame(now,p.options.speed))?;
+            (s.frame(now+AHEAD,p.options.speed)>=cut).then(||s.place(cut,own,stage.frame_shift))
+        });
+        let first=c.next.as_ref().and_then(|n|Some(stage.sequences.get(&n.name)?.place(0.,own,stage.frame_shift)));
+        c.places.extend(soon.into_iter().chain(first));
+        self.cutscene=Some(c);
+    }
+    /// The game's own camera, whatever is on screen.
+    pub(crate) fn own_camera(&self)->&Lens{
+        self.cutscene.as_ref().and_then(|c|c.own.as_ref()).map_or(&self.camera,|o|&o.camera)
     }
     /// Give the game its own cameras back for the time in which its script changes them.
     pub(super) fn uncover(&mut self)->bool{
@@ -317,15 +374,16 @@ impl Arcade{
             let blend=if self.views.is_empty()||p.from.is_some(){p.options.blend_in}else{0};
             if k<blend{
                 let from=p.from.as_ref().unwrap_or(&self.camera);
-                lens=lens.interpolated(from,ease((k+1) as f32/(blend+1) as f32));
+                let from=&crate::cutscene::alike(from.clone(),&lens);
+                lens=crate::cutscene::alike(lens,from).interpolated(from,ease((k+1) as f32/(blend+1) as f32));
                 lens.cut=changes||p.from.is_none()&&from.cut;
             }else{lens.cut=changes||k==0}
             Some(lens)
         }else{
             c.leaving.as_ref().map(|l|{
                 let k=tick.saturating_sub(l.since);
-                let own=Lens{cut:false,..self.camera.clone()};
-                Lens{cut:self.camera.cut,..own.interpolated(&l.from,ease((k+1) as f32/(l.ticks+1) as f32))}
+                let own=crate::cutscene::alike(Lens{cut:false,..self.camera.clone()},&l.from);
+                Lens{cut:self.camera.cut,..own.interpolated(&crate::cutscene::alike(l.from.clone(),&own),ease((k+1) as f32/(l.ticks+1) as f32))}
             })
         };
         match shown{
@@ -346,20 +404,22 @@ impl Arcade{
         self.camera.cut|=cut||leap;
         for v in &mut self.views{v.cut=true}
     }
-    pub(super) fn request_cutscene(&mut self,stage:&Stage,order:Order)->Result<()>{
+    pub(super) fn request_cutscene(&mut self,stage:&Stage,tick:u32,order:Order)->Result<()>{
         let request=match order{
-            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip}=>{
+            Order{play:Some(name),stop:false,speed,blend_in,blend_out,hold_input,skip,prepare}=>{
                 if !stage.sequences.contains_key(&name){return Err(format!("sequence: play.sequences has no {name}"))}
-                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip};
+                let options=Options{speed:speed.unwrap_or(1.),blend_in,blend_out,hold_input,skip,prepare};
                 options.validate()?;
-                Request::Play{name,options}
+                self.cutscene.get_or_insert_default().next=Some(Next{name,at:tick+1+options.prepare,options});
+                return Ok(())
             }
-            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip)} if stop!=skip=>
+            Order{play:None,stop,speed:None,blend_in:0,blend_out:0,hold_input:false,skip:Skip::Command(skip),prepare:0} if stop!=skip=>
                 if stop{Request::Stop}else{Request::Skip},
-            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip}, {skip:true} or {stop:true}".into()),
+            _=>return Err("sequence takes {play:\"name\",speed,blendIn,blendOut,holdInput,skip,prepare}, {skip:true} or {stop:true}".into()),
         };
         // Nothing plays that a skip or a stop could reach.
-        if !matches!(request,Request::Play{..})&&self.cutscene.as_ref().is_none_or(|c|c.playing.is_none()){return Ok(())}
+        let reached=|c:&Cutscene|c.playing.is_some()||c.next.is_some()&&request==Request::Stop;
+        if !self.cutscene.as_deref().is_some_and(reached){return Ok(())}
         self.cutscene.get_or_insert_default().request=Some(request);
         Ok(())
     }
