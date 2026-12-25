@@ -659,6 +659,10 @@ impl Booth {
         let ring = &shared.ring;
         let pace = shared.pace.load(Acquire);
         let device = pace == Pace::Device as u8;
+        if !device && let Some(cut) = self.cut.take() {
+            // Nothing takes the ring, so nothing has to be in it first.
+            ring.skip.store(cut, Release);
+        }
         let (due, wait) = if pace == Pace::Clock as u8 {
             let (since, from) = *self.clock.get_or_insert((Instant::now(), self.engine.frame));
             let due = (from + (since.elapsed().as_secs_f64() * shared.rate) as u64).saturating_sub(self.engine.frame);
@@ -672,8 +676,8 @@ impl Booth {
             // Behind a cut, the ring fills up before the device goes there.
             let mixed = self.cut.map_or(usize::MAX, |cut| ring.written.load(Relaxed).wrapping_sub(cut));
             let full = ring.len().min(mixed) >= ring.ahead();
-            if self.cut.is_some() && (full || !device) {
-                ring.skip.store(self.cut.take().unwrap_or_default(), Release);
+            if full && let Some(cut) = self.cut.take() {
+                ring.skip.store(cut, Release);
             }
             (device && !full, 50)
         };

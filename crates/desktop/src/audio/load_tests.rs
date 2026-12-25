@@ -517,6 +517,20 @@ fn leaving_a_run_drops_what_was_mixed_for_it() {
     left(&|m| m.jump(&[], 100, &Value::Null), "a jump");
     left(&|m| m.suspend(), "a hidden window");
 }
+#[test]
+fn a_mix_that_nothing_takes_rests_after_a_cut() {
+    for (pace, name) in [(Pace::Clock, "by the clock"), (Pace::Held, "held")] {
+        let (mut desk, mut booth) = tone();
+        booth.shared.pace(Pace::Device);
+        rest(&mut booth);
+        booth.shared.pace(pace);
+        desk.cut();
+        desk.send();
+        // A thread that is never told to wait takes a whole core.
+        assert!((0..1000).any(|_| booth.round().is_some()), "{name}: the mix never rests");
+        assert!(booth.shared.ring.dropped() > 0, "{name}: the old run is still in the ring");
+    }
+}
 /// A mixer without files.
 fn small(name: &str, config: Value) -> (Mixer, Booth) {
     let dir = std::env::temp_dir().join(format!("pe-audio-{name}-{}", std::process::id()));
