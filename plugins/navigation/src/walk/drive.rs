@@ -393,8 +393,8 @@ impl Agent {
         if link.kind.hop() || link.ride.is_some() {
             return false;
         }
-        let a = layer.spans[path.cells[i - 1] as usize].at;
-        let b = layer.spans[path.cells[i] as usize].at;
+        let a = layer.at(path.cells[i - 1]);
+        let b = layer.at(path.cells[i]);
         let offset = horizontal(at) - horizontal(a);
         let edge = horizontal(b) - horizontal(a);
         let t = offset.dot(edge) / edge.length_squared();
@@ -412,10 +412,7 @@ impl Agent {
         let near = from.saturating_sub(1)..(from + 4).min(path.cells.len());
         !path.cells[near].contains(&here)
             && !self.on_crossing(v.layer, &v.mesh.config, at)
-            && !v.layer.spans[here as usize]
-                .edges
-                .iter()
-                .any(|e| e.link.is_none() && e.to == path.cells[from])
+            && !v.layer.edges(here).any(|e| e.link.is_none() && e.to == path.cells[from])
     }
     /// Where a follower that looks ahead goes next: the furthest point of the route in reach of a
     /// straight line, and the route's next point after that. Nothing while a link is in use or its
@@ -963,7 +960,7 @@ impl Agents {
                 && route
                     .cells
                     .iter()
-                    .all(|&k| (k as usize) < view.layer.spans.len())
+                    .all(|&k| (k as usize) < view.layer.len())
             {
                 result["path"] = json!(route.path(&view));
             }

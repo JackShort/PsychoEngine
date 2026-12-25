@@ -1,7 +1,7 @@
 //! Directed span connectivity and greedy convex merging. A portal retains
 //! its exact aperture and constituent span IDs after a coplanar merge.
 use super::*;
-use bake::{Context, Layer, Span};
+use bake::{Context, Layer, Place};
 use world::Body;
 
 /// Metres a walk through the bake moves in one tick: 3 m/s for a person, up to 15 for what is five
@@ -56,15 +56,15 @@ pub(super) fn edges(
     }
     true
 }
-fn height(s: &Span, x: f32, z: f32) -> f32 {
+fn height(s: &Place<'_>, x: f32, z: f32) -> f32 {
     let [u, y, v] = s.at;
     let [i, j, k] = s.normal;
     y - ((x - u) * i + (z - v) * k) / j
 }
 
-impl Span {
+impl Place<'_> {
     /// Whether the way to a neighbour leads over a step, not along one slope.
-    pub(super) fn steps(&self, to: &Span) -> bool {
+    pub(super) fn steps(&self, to: &Place<'_>) -> bool {
         (height(self, to.at[0], to.at[2]) - to.at[1]).abs() > 0.05
     }
 }
@@ -126,7 +126,7 @@ pub(super) fn walk(
 
 impl Context<'_> {
     /// Whether a follower can walk from `a` to the neighbour `b`, and back.
-    pub(super) fn connect(&self, p: &Profile, a: &Span, b: &Span, links: &[Link]) -> Result<[bool; 2]> {
+    pub(super) fn connect(&self, p: &Profile, a: &Place<'_>, b: &Place<'_>, links: &[Link]) -> Result<[bool; 2]> {
         let dy = (a.at[1] - b.at[1]).abs();
         if dy > p.step_height + 0.004 {
             let n = p.floor_normal();
@@ -282,8 +282,8 @@ impl Layer {
                     };
                     let open = c.connect(
                         &self.profile,
-                        &self.spans[i],
-                        &self.spans[b as usize],
+                        &self.span(a),
+                        &self.span(b),
                         &config.links,
                     )?;
                     edges(a, b, self, sides, open);
@@ -298,13 +298,10 @@ impl Layer {
         self.index();
         Ok(())
     }
-    /// Sort every edge list and number the edges in one flat sequence.
+    /// Sort every edge list.
     pub(super) fn index(&mut self) {
-        let mut offset = 0;
         for span in &mut self.spans {
             span.edges.sort_by_key(|e| (e.to, e.link));
-            span.first_edge = offset;
-            offset += span.edges.len() as u32;
         }
     }
     /// Resolve the landings of one authored link and add its edges.
@@ -357,48 +354,41 @@ impl Layer {
         }
     }
 
-    fn compatible_poly(&self, anchor: &Span, other: &Span, other_poly: u32) -> bool {
-        other_poly == u32::MAX
-            && anchor.support == other.support
+    fn compatible_poly(&self, anchor: &Place<'_>, other: &Place<'_>) -> bool {
+        anchor.support == other.support
             && Vec3::from(anchor.normal).dot(Vec3::from(other.normal)) > 0.99999
             && (height(anchor, other.at[0], other.at[2]) - other.at[1]).abs() <= 0.002
     }
     /// Whether a plain passage along the grid leads from one span to another.
     pub(super) fn joined(&self, from: Cell, to: Cell) -> bool {
-        self.spans[from as usize]
-            .edges
-            .iter()
-            .any(|e| e.to == to && e.sides.is_none() && e.link.is_none())
+        self.edges(from).plain().any(|n| n == to)
     }
-    fn extend_poly(&self, anchor: &Span, from: Cell, dx: i32, dz: i32, polys: &[u32]) -> Option<Cell> {
-        let source = &self.spans[from as usize];
-        let column = self.grid.offset(source.column, dx, dz)?;
-        source.edges.iter().find_map(|e| {
-            let v = &self.spans[e.to as usize];
-            (v.column == column && e.link.is_none() && self.compatible_poly(anchor, v, polys[e.to as usize])).then_some(e.to)
+    fn extend_poly(&self, anchor: &Place<'_>, from: Cell, dx: i32, dz: i32, polys: &[u32]) -> Option<Cell> {
+        let column = self.grid.offset(self.column_of(from), dx, dz)?;
+        self.edges(from).plain().find(|&n| {
+            polys[n as usize] == u32::MAX && self.column_of(n) == column && self.compatible_poly(anchor, &self.span(n))
         })
     }
     pub(super) fn compute_merge(&self) -> bake::Merged {
         if !self.profile.medium.is_walk() {
-            return bake::Merged { polygons: vec![], portals: vec![], polys: vec![u32::MAX; self.spans.len()] };
+            return bake::Merged { polygons: vec![], portals: vec![], polys: vec![u32::MAX; self.len()] };
         }
         let [dx, dz] = self.grid.spacing;
         // Column by column, highest floor first: the order the bake numbers
         // its spans in, and one that a repaired mesh still has.
-        let order = self.columns.iter().flatten().copied().collect::<Vec<_>>();
-        let mut place = vec![u32::MAX; self.spans.len()];
+        let order = (0..self.grid.count()).flat_map(|c| self.column(c)).collect::<Vec<_>>();
+        let mut place = vec![u32::MAX; self.len()];
         for (at, &k) in order.iter().enumerate() {
             place[k as usize] = at as u32;
         }
-        let mut polys = vec![u32::MAX; self.spans.len()];
+        let mut polys = vec![u32::MAX; self.len()];
         let mut polygons = vec![];
         for &i in &order {
-            let i = i as usize;
-            let anchor = &self.spans[i];
-            if polys[i] != u32::MAX {
+            if polys[i as usize] != u32::MAX {
                 continue;
             }
-            let mut cells = vec![i as Cell];
+            let anchor = &self.span(i);
+            let mut cells = vec![i];
             while let Some(next) = self.extend_poly(anchor, *cells.last().unwrap(), 1, 0, &polys) {
                 cells.push(next)
             }
@@ -417,11 +407,11 @@ impl Layer {
                 }
                 cells.extend_from_slice(&tail)
             }
-            let last = &self.spans[*cells.last().unwrap() as usize];
+            let last = self.at(*cells.last().unwrap());
             let l = anchor.at[0] - dx * 0.5;
             let n = anchor.at[2] - dz * 0.5;
-            let r = last.at[0] + dx * 0.5;
-            let b = last.at[2] + dz * 0.5;
+            let r = last[0] + dx * 0.5;
+            let b = last[2] + dz * 0.5;
             let corners =
                 [[l, n], [l, b], [r, b], [r, n]].map(|[x, z]| [x, height(anchor, x, z), z]);
             let id = polygons.len() as u32;
@@ -440,31 +430,29 @@ impl Layer {
         let mut portals = vec![];
         let mut pairs = BTreeSet::new();
         for &i in &order {
-            let a = &self.spans[i as usize];
             let a_poly = polys[i as usize];
-            let mut plain = a.edges.iter().filter(|e| e.link.is_none() && e.sides.is_none()).collect::<Vec<_>>();
-            plain.sort_by_key(|e| place[e.to as usize]);
-            for edge in plain {
-                // The earlier cell brings the portal, unless the way is only open
-                // from the later one.
-                let back = self.joined(edge.to, i);
-                if back && place[edge.to as usize] <= place[i as usize] {
-                    continue;
-                }
-                let b = &self.spans[edge.to as usize];
-                let b_poly = polys[edge.to as usize];
+            let mut plain = self.edges(i).plain().collect::<bake::Stack>();
+            plain.sort_by_key(|&to| place[to as usize]);
+            for to in plain {
+                let b_poly = polys[to as usize];
                 if a_poly == b_poly {
                     continue;
                 }
-                let mid = (Vec3::from(a.at) + Vec3::from(b.at)) * 0.5;
-                let side = if a.column % self.grid.width == b.column % self.grid.width {
+                // The earlier cell brings the portal, unless the way is only open
+                // from the later one.
+                let back = self.joined(to, i);
+                if back && place[to as usize] <= place[i as usize] {
+                    continue;
+                }
+                let mid = (Vec3::from(self.at(i)) + Vec3::from(self.at(to))) * 0.5;
+                let side = if self.column_of(i) % self.grid.width == self.column_of(to) % self.grid.width {
                     vec3(dx * 0.5, 0., 0.)
                 } else {
                     vec3(0., 0., dz * 0.5)
                 };
                 portals.push(Portal {
                     polygons: [a_poly, b_poly],
-                    spans: [i, edge.to],
+                    spans: [i, to],
                     points: [(mid - side).to_array(), (mid + side).to_array()],
                 });
                 pairs.insert((a_poly, b_poly));
@@ -492,7 +480,7 @@ impl Layer {
         self.stats.portals = self.portals.len();
     }
     fn lazy_merged(&self) -> Option<&bake::Merged> {
-        if !self.polygons.is_empty() || !self.profile.medium.is_walk() || self.spans.is_empty() {
+        if !self.polygons.is_empty() || !self.profile.medium.is_walk() || self.len() == 0 {
             return None;
         }
         Some(self.lazy.0.get_or_init(|| self.compute_merge()))
@@ -512,12 +500,12 @@ impl Layer {
     pub(super) fn poly_of(&self, id: Cell) -> u32 {
         match self.lazy_merged() {
             Some(m) => m.polys[id as usize],
-            None => self.spans[id as usize].poly,
+            None => self.spans.get(id as usize).map_or(u32::MAX, |s| s.poly),
         }
     }
     pub(super) fn stats_view(&self) -> bake::Stats {
         let mut s = self.stats.clone();
-        if s.portals == 0 && self.profile.medium.is_walk() && !self.spans.is_empty() {
+        if s.portals == 0 && self.profile.medium.is_walk() && self.len() > 0 {
             s.portals = self.portals().len();
         }
         s

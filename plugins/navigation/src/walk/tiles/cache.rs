@@ -1,5 +1,5 @@
-//! Check all indices which tile assembly accesses without bounds checks on
-//! the hot path. A malformed or obsolete cache is a miss, never authority.
+//! Check all indices that a tile looks up while the game runs. A malformed or
+//! obsolete cache is a miss, never authority.
 use super::*;
 
 impl Tile {
@@ -16,7 +16,6 @@ impl Tile {
             && self.grid_min == grid.bounds[0]
             && self.spacing == grid.spacing[0]
             && self.layers.keys().eq(config.profiles.keys())
-            && self.layers.values().all(|layer| layer.valid_cache(k))
             && self.digest
                 == world::fingerprint(&(
                     "tile-4",
@@ -24,7 +23,7 @@ impl Tile {
                     m,
                     self.grid_min.to_bits(),
                     self.spacing.to_bits(),
-                    &self.layers,
+                    self.layers.iter().map(|(name, piece)| (name, &piece.packed)).collect::<BTreeMap<_, _>>(),
                 ))
     }
 }
@@ -50,6 +49,8 @@ impl PackedLayer {
                 .support_idx
                 .iter()
                 .any(|&i| i as usize >= self.supports.len())
+            // The spans of a column lie side by side.
+            || !self.columns.is_sorted()
             || self.xy_overrides.iter().any(|&(i, _)| !span(i))
             || self
                 .xy_overrides

@@ -177,7 +177,6 @@ fn blank() -> Span {
         normal: [0.; 3],
         support: Arc::from(""),
         poly: u32::MAX,
-        first_edge: 0,
         edges: Default::default(),
     }
 }
@@ -298,7 +297,7 @@ impl Layer {
         ) else {
             return Ok(());
         };
-        let open = c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)?;
+        let open = c.connect(&self.profile, &self.span(a), &self.span(b), links)?;
         if graph::edges(a, b, self, Some([x, z]), open) {
             touched.extend([a, b]);
         }
@@ -350,7 +349,7 @@ impl Layer {
                 for slot in 0..self.columns[next].len() {
                     let n = self.columns[next][slot];
                     let (a, b) = if forward { (m, n) } else { (n, m) };
-                    let open = c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)?;
+                    let open = c.connect(&self.profile, &self.span(a), &self.span(b), links)?;
                     if graph::edges(a, b, self, None, open) {
                         touched.insert(n);
                     }
@@ -510,7 +509,7 @@ impl Patch {
         }
         let authored = base.config.links.len();
         for (name, strip) in &self.layers {
-            let Some(layer) = mesh.layers.get_mut(name).map(Arc::make_mut) else {
+            let Some(layer) = mesh.layers.get_mut(name).filter(|l| l.mosaic.is_none()).map(Arc::make_mut) else {
                 continue;
             };
             layer.spans.resize_with(strip.len.max(layer.spans.len()), blank);
@@ -595,7 +594,8 @@ impl Agents {
         water: Option<&dyn world::plugin::services::WaterField>,
     ) -> Result<()> {
         let budget = base.config.rebake_per_tick;
-        if budget == 0 {
+        // Tiles keep no poses of bodies, so a streamed region has nothing to repair.
+        if budget == 0 || base.tiled.is_some() {
             return Ok(());
         }
         let mut moved = Vec::<Moved<'_>>::new();

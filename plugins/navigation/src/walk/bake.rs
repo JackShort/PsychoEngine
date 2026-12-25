@@ -111,17 +111,31 @@ pub(super) struct Span {
     pub normal: Point,
     pub support: Arc<str>,
     pub poly: u32,
-    pub first_edge: u32,
     pub edges: Edges,
 }
-/// The steps out of a span. A region has hundreds of thousands of spans, and nearly all of them
-/// have the eight steps of a flat floor, so these lie in the span itself.
+/// The steps out of a span. Nearly all spans have the eight steps of a flat floor, so these lie in
+/// the span itself.
 pub(super) type Edges = smallvec::SmallVec<[Edge; 8]>;
 impl Span {
     pub fn dead(&self) -> bool {
         self.column == usize::MAX
     }
 }
+/// A span as it is read, wherever its layer keeps it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Place<'a> {
+    pub column: usize,
+    pub at: Point,
+    pub normal: Point,
+    pub support: &'a str,
+}
+impl Place<'_> {
+    pub fn dead(&self) -> bool {
+        self.column == usize::MAX
+    }
+}
+/// The spans of one column, highest first.
+pub(super) type Stack = smallvec::SmallVec<[Cell; 4]>;
 /// Zero-allocation column span list for the common 0- or 1-span floor column.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum ColSpans {
@@ -182,8 +196,12 @@ impl<'a> IntoIterator for &'a ColSpans {
 pub(super) struct Layer {
     pub grid: Grid,
     pub profile: Profile,
+    /// What a bake writes and a repair changes. Both are empty in a streamed region, which keeps its
+    /// floors by cell in `mosaic`. Whoever reads a finished layer asks `span`, `at`, `edges` and
+    /// `column`, which know both.
     pub spans: Vec<Span>,
     pub columns: Vec<ColSpans>,
+    pub mosaic: Option<tiles::Mosaic>,
     pub polygons: Vec<Polygon>,
     pub portals: Vec<Portal>,
     /// Deferred polygon/portal merge for streamed regions (exact same result as `merge()`).
@@ -197,13 +215,66 @@ pub(super) struct Layer {
     pub spare: BTreeSet<u16>,
 }
 impl Layer {
+    pub fn empty(grid: Grid, profile: &Profile) -> Self {
+        Self {
+            grid,
+            profile: profile.clone(),
+            spans: vec![],
+            columns: vec![],
+            mosaic: None,
+            polygons: vec![],
+            portals: vec![],
+            lazy: LazyMerge::default(),
+            links: vec![],
+            hops: vec![],
+            stats: Stats::default(),
+            free: BTreeSet::new(),
+            spare: BTreeSet::new(),
+        }
+    }
+    /// How many IDs there are, with those of removed spans.
+    pub fn len(&self) -> usize {
+        self.mosaic.as_ref().map_or(self.spans.len(), tiles::Mosaic::len)
+    }
+    pub fn span(&self, id: Cell) -> Place<'_> {
+        if let Some(mosaic) = &self.mosaic {
+            return mosaic.span(id);
+        }
+        let s = &self.spans[id as usize];
+        Place { column: s.column, at: s.at, normal: s.normal, support: &s.support }
+    }
+    #[inline]
+    pub fn at(&self, id: Cell) -> Point {
+        match &self.mosaic {
+            Some(mosaic) => mosaic.at(id),
+            None => self.spans[id as usize].at,
+        }
+    }
+    pub fn column_of(&self, id: Cell) -> usize {
+        match &self.mosaic {
+            Some(mosaic) => mosaic.column_of(id),
+            None => self.spans[id as usize].column,
+        }
+    }
+    #[inline]
+    pub fn edges(&self, id: Cell) -> tiles::Steps<'_> {
+        match &self.mosaic {
+            Some(mosaic) => mosaic.edges(id),
+            None => tiles::Steps::whole(&self.spans[id as usize].edges),
+        }
+    }
+    pub fn column(&self, column: usize) -> Stack {
+        match &self.mosaic {
+            Some(mosaic) => mosaic.column(column),
+            None => Stack::from_slice(&self.columns[column]),
+        }
+    }
     pub fn pick(&self, point: Point) -> Option<Cell> {
         let column = self.grid.column(point)?;
-        self.columns[column]
-            .iter()
-            .copied()
+        self.column(column)
+            .into_iter()
             .map(|n| {
-                let dy = (point[1] - self.spans[n as usize].at[1]).abs();
+                let dy = (point[1] - self.at(n)[1]).abs();
                 (n, dy)
             })
             .filter(|(_, dy)| *dy <= self.height_tolerance())
@@ -423,20 +494,7 @@ impl Mesh {
         let mut count = 0;
         for (name, profile) in &config.profiles {
             let grid = Grid::of(config, profile);
-            let mut layer = Layer {
-                grid,
-                profile: profile.clone(),
-                spans: vec![],
-                columns: vec![ColSpans::Empty; grid.count()],
-                polygons: vec![],
-                portals: vec![],
-                lazy: LazyMerge::default(),
-                links: vec![],
-                hops: vec![],
-                stats: Stats::default(),
-                free: BTreeSet::new(),
-                spare: BTreeSet::new(),
-            };
+            let mut layer = Layer { columns: vec![ColSpans::Empty; grid.count()], ..Layer::empty(grid, profile) };
             let context = Context {
                 terrain,
                 index: &index,
@@ -485,7 +543,7 @@ impl Mesh {
     pub(crate) fn snap(&self, profile: &str, point: Point, max_radius: f32) -> Result<Option<Point>> {
         let layer = self.layer(profile)?;
         if let Some(cell) = layer.pick(point) {
-            return Ok(Some(layer.spans[cell as usize].at));
+            return Ok(Some(layer.at(cell)));
         }
         let radius = max_radius.clamp(0., 256.);
         if radius <= 0. {
@@ -518,21 +576,18 @@ impl Mesh {
         for row in min_z..=max_z {
             for col in min_x..=max_x {
                 let idx = row * grid.width + col;
-                for &cell in &layer.columns[idx] {
-                    let span = &layer.spans[cell as usize];
-                    if span.dead() {
-                        continue;
-                    }
-                    let dx = f64::from(span.at[0]) - px;
-                    let dy = f64::from(span.at[1]) - py;
-                    let dz = f64::from(span.at[2]) - pz;
+                for cell in layer.column(idx) {
+                    let at = layer.at(cell);
+                    let dx = f64::from(at[0]) - px;
+                    let dy = f64::from(at[1]) - py;
+                    let dz = f64::from(at[2]) - pz;
                     let h2 = dx * dx + dz * dz;
                     if h2 > r2 || dy.abs() > max_dy {
                         continue;
                     }
                     let d2 = h2 + dy * dy;
                     if best.is_none_or(|(bd, bc, _)| d2 < bd || (d2 == bd && cell < bc)) {
-                        best = Some((d2, cell, span.at));
+                        best = Some((d2, cell, at));
                     }
                 }
             }
@@ -738,7 +793,6 @@ impl Context<'_> {
                     normal,
                     support: Arc::from(support),
                     poly: u32::MAX,
-                    first_edge: 0,
                     edges: Edges::new(),
                 });
                 layer.columns[column].push(slot);

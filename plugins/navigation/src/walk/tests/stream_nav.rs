@@ -124,6 +124,27 @@ fn update(prev: &Mesh, w: &Arc<World>, live: &Live, config: &Config) -> Result<M
     )
 }
 
+/// Two regions that hold the same, bit by bit.
+fn assert_same(a: &Mesh, b: &Mesh, what: &str) {
+    assert_eq!(a.revision, b.revision, "{what}");
+    let (s, t) = (a.tiled.as_ref().unwrap(), b.tiled.as_ref().unwrap());
+    assert_eq!((s.origin, &s.cells, &s.ranges), (t.origin, &t.cells, &t.ranges), "{what}");
+    assert_eq!((&s.joined, &s.once), (&t.joined, &t.once), "{what}");
+    assert!(a.layers.keys().eq(b.layers.keys()), "{what}");
+    for (a, b) in a.layers.values().zip(b.layers.values()) {
+        assert_eq!(a.len(), b.len(), "{what}");
+        assert_eq!(json!([a.stats, a.links]), json!([b.stats, b.links]), "{what}");
+        for n in 0..a.len() as u32 {
+            let (v, w) = (a.span(n), b.span(n));
+            assert_eq!((v.column, v.support), (w.column, w.support), "{what} span {n}");
+            let bits = |p: [f32; 3]| p.map(f32::to_bits);
+            assert_eq!((bits(v.at), bits(v.normal)), (bits(w.at), bits(w.normal)), "{what} span {n}");
+            assert!(a.edges(n).eq(b.edges(n)), "{what} span {n}");
+        }
+        assert!((0..a.grid.count()).all(|c| a.column(c) == b.column(c)), "{what}");
+    }
+}
+
 #[test]
 fn restart_reuses_only_the_matching_catalog_and_reopens_the_original_region() {
     crate::register_sim();
@@ -336,7 +357,7 @@ fn a_focus_that_flies_out_of_reach_of_every_cell_can_come_back() {
         let (w, config) = (r.stream_world().unwrap(), p.game.play.as_ref().unwrap().navigation.clone().unwrap());
         let empty = Live { cells: vec![], ..live(&r).clone() };
         let none = assemble(&w, &empty, &config).unwrap();
-        assert!(none.layers.values().all(|l| l.spans.is_empty()));
+        assert!(none.layers.values().all(|l| l.len() == 0));
         assert_eq!(update(&none, &w, live(&r), &config).unwrap().revision, assemble(&w, live(&r), &config).unwrap().revision);
         let recording = r.recording();
         let mut again = run(&p);
@@ -508,9 +529,9 @@ fn streamed_cells_stamp_nested_scene_graph_prefabs_and_bake_child_colliders() {
 }
 
 #[test]
-fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() {
+fn incremental_region_update_matches_fresh_rebuild_and_works_only_around_new_cells() {
     crate::register_sim();
-    use tiles::UNPACKED;
+    use tiles::RIMS;
     let p = walker(TRAVEL, 40);
     let mut warm = run(&p);
     let mut cold = run(&p);
@@ -574,6 +595,7 @@ fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() 
                     "mesh revision mismatch at tick {tick}"
                 );
                 assert_eq!(inc_mesh.config.bounds, fresh_mesh.config.bounds);
+                assert_same(inc_mesh, fresh_mesh, &format!("tick {tick}"));
                 assert_eq!(
                     inc_mesh.tiled.as_ref().unwrap().cells,
                     fresh_mesh.tiled.as_ref().unwrap().cells
@@ -643,20 +665,21 @@ fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() 
     restored.restore(&rec).unwrap();
     assert_eq!(restored.state.digest(), end);
 
-    // The update from a region without its last cell unpacks that cell alone.
-    // A fresh build unpacks every cell. Counted, since a busy machine can make
-    // either one the slower.
+    // The update from a region without its last cell joins that cell and those
+    // beside it. A fresh build joins every cell. Counted, since a busy machine
+    // can make either one the slower.
     let w = warm.stream_world().unwrap();
     let cur = live(&warm).clone();
     let mut alt = cur.clone();
     let added = alt.cells.pop().unwrap().cell;
-    let spans = |c| w.tile(c).unwrap().unwrap().spans();
-    let all: usize = cur.cells().into_iter().map(spans).sum();
-    let unpacked = |build: &dyn Fn() -> Navigation| {
-        let before = UNPACKED.get();
+    let all = cur.cells.len();
+    let beside = |c: &StreamCell| c[0].abs_diff(added[0]) <= 1 && c[2].abs_diff(added[2]) <= 1;
+    let near = cur.cells().iter().filter(|c| beside(c)).count();
+    let joined = |build: &dyn Fn() -> Navigation| {
+        let before = RIMS.get();
         let nav = build();
         (
-            UNPACKED.get() - before,
+            RIMS.get() - before,
             nav.stage
                 .unwrap()
                 .level
@@ -671,18 +694,14 @@ fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() 
     };
     Region::build_fresh(&w, &alt, None).unwrap();
     assert_eq!(
-        unpacked(&|| Region::navigation(&w, &cur).unwrap()),
-        (spans(added), json!(true))
+        joined(&|| Region::navigation(&w, &cur).unwrap()),
+        (near, json!(true))
     );
     assert_eq!(
-        unpacked(&|| Region::build_fresh(&w, &cur, None).unwrap().1),
+        joined(&|| Region::build_fresh(&w, &cur, None).unwrap().1),
         (all, json!(false))
     );
-    assert!(
-        spans(added) > 0 && spans(added) < all / 4,
-        "{} of {all}",
-        spans(added)
-    );
+    assert!(near > 1 && near < all / 2 + 1, "{near} of {all}");
 }
 
 #[test]
@@ -828,6 +847,59 @@ fn packed_tiles_shrink_memory_and_support_multistratum_nav_links_and_blockers() 
         tiled.joined
     );
 
+    // Whichever cells come and go, and wherever the frame moves, an update gives what a fresh build
+    // does. Some seams are known on one side only, as after bakes that round differently.
+    let w = r.stream_world().unwrap();
+    let config = p.game.play.as_ref().unwrap().navigation.clone().unwrap();
+    let every = (-1..=1).flat_map(|x| (0..=1).flat_map(move |y| (-1..=1).map(move |z| [x, y, z])));
+    let every = every
+        .map(|c| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&w.tile(c).unwrap().unwrap().to_json_bytes().unwrap()).unwrap();
+            for kind in ["seams_ortho", "seams_diag"] {
+                let mut k = c[0] + 3 * c[2];
+                v["layers"]["walk"][kind].as_array_mut().unwrap().retain(|_| {
+                    k += 1;
+                    k % 7 != 0
+                });
+            }
+            (c, Arc::new(serde_json::from_value::<tiles::Tile>(v).unwrap()))
+        })
+        .collect::<Vec<_>>();
+    let exists: Arc<dyn Fn(StreamCell) -> bool + Send + Sync> = Arc::new(|_| true);
+    let mut seed = 5u32;
+    let mut roll = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % n
+    };
+    let mut on = vec![false; every.len()];
+    let mut origin = [0; 3];
+    let mut prev = None::<Mesh>;
+    let mut linked = 0;
+    for round in 0..60 {
+        for _ in 0..=roll(6) {
+            let k = roll(on.len() as u32) as usize;
+            on[k] = !on[k];
+        }
+        if roll(3) == 0 {
+            origin = [roll(3) as i32 - 1, roll(9) as i32 - 4, roll(3) as i32 - 1];
+        }
+        let list = every.iter().zip(&on).filter(|(_, on)| **on).map(|(t, _)| t.clone()).collect::<Vec<_>>();
+        let fresh = tiles::assemble_in(&config, 8, origin, [0; 3], -10., None, &list, exists.clone()).unwrap();
+        if let Some(prev) = &prev {
+            let next =
+                tiles::update_in(prev, &config, 8, origin, [0; 3], -10., None, &list, exists.clone()).unwrap();
+            assert_same(&next, &fresh, &format!("round {round}"));
+        }
+        let l = &fresh.layers["walk"];
+        // A seam that only one side knows still joins both ways.
+        let back = |n: u32, e: &super::super::graph::Edge| l.edges(e.to).any(|b| b.to == n && b.link == e.link);
+        assert!((0..l.len() as u32).all(|n| l.edges(n).all(|e| back(n, &e))), "round {round}");
+        linked += usize::from((0..l.len() as u32).any(|n| l.edges(n).any(|e| e.link.is_some())));
+        prev = Some(fresh);
+    }
+    assert!((10..50).contains(&linked), "{linked}");
+
     // While gate is closed (ticks 1..59), hero cannot climb to stratum 1.
     r.advance(40).unwrap();
     let y_closed = r.state.play.as_ref().unwrap().poses["hero"].translation[1];
@@ -923,6 +995,19 @@ fn package_walk_cache_is_optional_deterministic_and_preserves_replays() {
     let cfg = p.game.play.as_ref().unwrap().navigation.as_ref().unwrap();
     assert!(decoded.valid_cache(cfg, 32));
     assert_eq!(decoded.digest(), expected.digest());
+    // A damaged tile is refused as it is read, before it takes the memory that it asks for.
+    let whole: serde_json::Value = serde_json::from_slice(&raw_tile).unwrap();
+    for (path, bad) in [
+        ("/side", json!(4_000_000_000u32)),
+        ("/margin", json!(4_000_000_000u32)),
+        ("/layers/walk/columns/0", json!(40_000)),
+        ("/layers/walk/mask/0", json!(255)),
+    ] {
+        let mut v = whole.clone();
+        *v.pointer_mut(path).unwrap() = bad;
+        let bytes = serde_json::to_vec(&v).unwrap();
+        assert!(world::navigation::walk::tiles::Tile::from_json_bytes(&bytes).is_err(), "{path}");
+    }
 
     // Run::new_with_navigation installs the archive, matches cold replays, and rejects corrupt/mismatched archives safely.
     let code = cook_rules(&sdk::link(&p, &p.scripts["main"]).unwrap()).unwrap();

@@ -8,16 +8,15 @@ pub(super) fn shape(m: &Mesh) -> Vec<String> {
     let mut rows = vec![];
     for (name, l) in &m.layers {
         let key = |k: Cell| {
-            let s = &l.spans[k as usize];
-            (s.column, l.columns[s.column].iter().position(|&n| n == k).unwrap())
+            let column = l.column_of(k);
+            (column, l.column(column).iter().position(|&n| n == k).unwrap())
         };
-        for (c, list) in l.columns.iter().enumerate() {
-            for (rank, &k) in list.iter().enumerate() {
-                let s = &l.spans[k as usize];
+        for c in 0..l.grid.count() {
+            for (rank, k) in l.column(c).into_iter().enumerate() {
+                let s = l.span(k);
                 assert_eq!(s.column, c);
-                let mut edges = s
-                    .edges
-                    .iter()
+                let mut edges = l
+                    .edges(k)
                     .map(|e| {
                         let link = e.link.map(|i| {
                             let link = l.link(&m.config, i);

@@ -397,10 +397,7 @@ pub(super) fn onto(layer: &Layer, here: Cell, at: Point, step: Vec2) -> bool {
         return false;
     };
     next == here
-        || layer.spans[here as usize]
-            .edges
-            .iter()
-            .any(|e| e.to == next && e.link.is_none())
+        || layer.edges(here).any(|e| e.to == next && e.link.is_none())
 }
 
 #[cfg(test)]

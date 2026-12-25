@@ -84,11 +84,11 @@ impl Mesh {
         let (mut free, mut blocked, mut outside, mut hidden) = (0, 0, 0, 0);
         let mut rows = Vec::with_capacity(grid.height);
         let mut clear_points = Vec::new();
-        for row in layer.columns.chunks_exact(grid.width) {
+        for row in 0..grid.height {
             let mut text = String::with_capacity(grid.width);
-            for column in row {
+            for column in 0..grid.width {
                 let mut state = '-';
-                for &id in column {
+                for id in layer.column(row * grid.width + column) {
                     let at = v.at(id);
                     if !visible(at) {
                         hidden += 1;

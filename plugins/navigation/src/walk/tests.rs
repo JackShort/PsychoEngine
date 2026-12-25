@@ -941,7 +941,7 @@ fn wide_nav_tile_exceeds_u16_span_and_column_limits() {
         Arc::new(|c| c == [0, 0, 0]),
     )
     .unwrap();
-    assert_eq!(assembled.layers["walk"].spans.len(), 65_536);
+    assert_eq!(assembled.layers["walk"].len(), 65_536);
 
     // Verify u32 column & span indices work cleanly even when k >= 256 (column > u16::MAX).
     let wide = tiles::PackedLayer {
