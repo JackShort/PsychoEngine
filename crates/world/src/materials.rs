@@ -19,7 +19,8 @@ pub use shader::{
 };
 #[cfg(feature = "compiler")]
 pub use shader::{
-    is_function_vertex_safe, validate_function, validate_material, validate_project_materials,
+    check_function, is_function_vertex_safe, shader_warnings, validate_function, validate_material,
+    validate_project_materials,
 };
 #[cfg(feature = "compiler")]
 pub use bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material};

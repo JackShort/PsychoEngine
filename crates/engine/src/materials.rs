@@ -18,12 +18,20 @@ use world::{
     materials::{
         BlendMode, MaterialAsset, MaterialFunction, MaterialInstance, ResolvedMaterial,
         bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material},
-        is_function_vertex_safe, layout_params, master_shader_fingerprint,
+        check_function, is_function_vertex_safe, layout_params, master_shader_fingerprint,
         presets::{starter_functions, starter_materials},
-        resolve, surfaces_used_by, valid_wgsl_ident, validate_function, validate_material,
+        resolve, surfaces_used_by, valid_wgsl_ident, validate_material,
         validate_project_materials, validate_structure,
     },
 };
+
+/// A report with the warnings, when there are any.
+fn warned(warnings: Vec<Value>, mut report: Value) -> Value {
+    if !warnings.is_empty() {
+        report["warnings"] = json!(warnings);
+    }
+    report
+}
 
 fn hex32(bytes: &[u8; 32]) -> String {
     use std::fmt::Write;
@@ -303,9 +311,9 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
         return match kind {
             "function" => {
                 let func = &p.material_functions[key];
-                let ops = validate_function(key, func, &all_fns).map_err(anyhow::Error::msg)?;
+                let (ops, warnings) = check_function(key, func, &all_fns).map_err(anyhow::Error::msg)?;
                 let vertex_safe = is_function_vertex_safe(key, func, &all_fns);
-                Ok(json!({
+                Ok(warned(warnings, json!({
                     "valid": true,
                     "kind": "function",
                     "id": key,
@@ -314,7 +322,7 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
                     "paramCount": func.params.len(),
                     "returns": func.returns,
                     "revision": rev,
-                }))
+                })))
             }
             "material" => {
                 let mat = &p.materials[key];
@@ -360,9 +368,9 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
         let name = a.opt("id").unwrap_or("preview_fn");
         let func: MaterialFunction =
             serde_json::from_value(raw_fn.clone()).context("invalid MaterialFunction")?;
-        let ops = validate_function(name, &func, &all_fns).map_err(anyhow::Error::msg)?;
+        let (ops, warnings) = check_function(name, &func, &all_fns).map_err(anyhow::Error::msg)?;
         let vertex_safe = is_function_vertex_safe(name, &func, &all_fns);
-        let mut out = json!({
+        let mut out = warned(warnings, json!({
             "valid": true,
             "kind": "function",
             "id": name,
@@ -370,7 +378,7 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
             "vertexSafe": vertex_safe,
             "paramCount": func.params.len(),
             "returns": func.returns,
-        });
+        }));
         if let Some((_, rev)) = ctx {
             out["revision"] = json!(rev);
         }
@@ -616,8 +624,10 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                     if let Some(d) = mat.max_displacement_m {
                         out["maxDisplacementMeters"] = json!(d);
                     }
-                    if let Some(fp) = report.get("shaderFingerprint").filter(|v| !v.is_null()) {
-                        out["shaderFingerprint"] = fp.clone();
+                    for field in ["shaderFingerprint", "warnings"] {
+                        if let Some(v) = report.get(field).filter(|v| !v.is_null()) {
+                            out[field] = v.clone();
+                        }
                     }
                     Ok(out)
                 }
@@ -680,22 +690,22 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
             )
             .context("invalid MaterialFunction")?;
             let prev = p.material_functions.insert(key.clone(), func.clone());
-            let check = (|| -> Result<(u32, bool)> {
+            let check = (|| -> Result<(u32, Vec<Value>, bool)> {
                 validate_structure(p).map_err(anyhow::Error::msg)?;
-                let ops =
-                    validate_function(&key, &func, &p.material_functions).map_err(anyhow::Error::msg)?;
+                let (ops, warnings) =
+                    check_function(&key, &func, &p.material_functions).map_err(anyhow::Error::msg)?;
                 let vertex_safe = is_function_vertex_safe(&key, &func, &p.material_functions);
                 validate_project_materials(p).map_err(anyhow::Error::msg)?;
-                Ok((ops, vertex_safe))
+                Ok((ops, warnings, vertex_safe))
             })();
             match check {
-                Ok((ops, vertex_safe)) => Ok(json!({
+                Ok((ops, warnings, vertex_safe)) => Ok(warned(warnings, json!({
                     "id": key,
                     "operationsPerPixel": ops,
                     "vertexSafe": vertex_safe,
                     "paramCount": func.params.len(),
                     "returns": func.returns,
-                })),
+                }))),
                 Err(err) => {
                     match prev {
                         Some(old) => {

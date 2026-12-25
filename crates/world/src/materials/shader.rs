@@ -1593,7 +1593,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         Ok(module)
     }
 
-    fn eval_const_int(
+    pub(crate) fn eval_const_int(
         module: &naga::Module,
         exprs: &naga::Arena<E>,
         h: Handle<E>,
@@ -1775,6 +1775,40 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         if step >= 1 { Some(step) } else { None }
     }
 
+    /// The variable that a loop counts, the number where it stops and the rest
+    /// of its body, when it stops at a number.
+    fn loop_bound<'a>(
+        module: &naga::Module,
+        func: &naga::Function,
+        body: &'a naga::Block,
+        break_if: Option<Handle<E>>,
+    ) -> Option<(Handle<LocalVariable>, i64, &'a [S])> {
+        if let Some(cond) = break_if {
+            let (lv, upper) = extract_upper_bound(module, func, cond, true)?;
+            return Some((lv, upper, &body[..]));
+        }
+        let first_idx = body.iter().position(|s| !matches!(s, S::Emit(_)))?;
+        let S::If { condition, accept, reject } = &body[first_idx] else { return None };
+        let break_when_true = if is_empty_block(accept) && is_single_break_block(reject) {
+            false
+        } else if is_empty_block(reject) && is_single_break_block(accept) {
+            true
+        } else {
+            return None;
+        };
+        let (lv, upper) = extract_upper_bound(module, func, *condition, break_when_true)?;
+        Some((lv, upper, &body[first_idx + 1..]))
+    }
+
+    pub(crate) fn loop_counter(
+        module: &naga::Module,
+        func: &naga::Function,
+        body: &naga::Block,
+        break_if: Option<Handle<E>>,
+    ) -> Option<Handle<LocalVariable>> {
+        loop_bound(module, func, body, break_if).map(|(lv, ..)| lv)
+    }
+
     /// Validates that a user `Statement::Loop` matches a constant-bound `for`
     /// loop (`init -> upper_exclusive` with constant positive `step`, counter
     /// unmutated in loop body) and returns `(iterations, remaining_body_slice)`.
@@ -1790,34 +1824,8 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             "unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 64 iterations) or // oe:repeat N var ... // oe:end".to_string()
         };
 
-        let (loop_var, upper_exclusive, body_tail): (Handle<LocalVariable>, i64, &'a [S]) =
-            if let Some(cond) = break_if {
-                let (lv, upper) = extract_upper_bound(module, func, cond, true)
-                    .ok_or_else(err_unbounded)?;
-                (lv, upper, &body[..])
-            } else {
-                let Some(first_idx) = body.iter().position(|s| !matches!(s, S::Emit(_))) else {
-                    return Err(err_unbounded());
-                };
-                let S::If {
-                    condition,
-                    accept,
-                    reject,
-                } = &body[first_idx]
-                else {
-                    return Err(err_unbounded());
-                };
-                let (lv, upper) = if is_empty_block(accept) && is_single_break_block(reject) {
-                    extract_upper_bound(module, func, *condition, false)
-                        .ok_or_else(err_unbounded)?
-                } else if is_empty_block(reject) && is_single_break_block(accept) {
-                    extract_upper_bound(module, func, *condition, true)
-                        .ok_or_else(err_unbounded)?
-                } else {
-                    return Err(err_unbounded());
-                };
-                (lv, upper, &body[first_idx + 1..])
-            };
+        let (loop_var, upper_exclusive, body_tail) =
+            loop_bound(module, func, body, break_if).ok_or_else(err_unbounded)?;
 
         let step = extract_continuing_increment(module, func, continuing, loop_var)
             .ok_or_else(err_unbounded)?;
@@ -2254,7 +2262,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         source: &str,
         allowed_user_fns: &BTreeSet<String>,
         stage: ValidationStage,
-    ) -> crate::Result<BTreeMap<String, u32>> {
+    ) -> crate::Result<(BTreeMap<String, u32>, naga::Module)> {
         let module = compile_naga(source)?;
 
         if !module.global_variables.is_empty() || !module.overrides.is_empty() {
@@ -2366,7 +2374,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             fn_costs.insert(h, cost);
             named_costs.insert(name.to_string(), cost);
         }
-        Ok(named_costs)
+        Ok((named_costs, module))
     }
 
     fn isolated_prelude() -> String {
@@ -2391,7 +2399,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         f: &MaterialFunction,
         all_fns: &BTreeMap<String, MaterialFunction>,
         stage: ValidationStage,
-    ) -> crate::Result<u32> {
+    ) -> crate::Result<(u32, Vec<Value>)> {
         if !valid_wgsl_ident(id) || is_reserved_material_fn_name(id) {
             return Err(format!(
                 "materialFunction {id:?}: invalid or reserved WGSL function identifier"
@@ -2428,8 +2436,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             allowed.insert(fn_name.to_string());
         }
 
-        let costs = validate_isolated_module(&src, &allowed, stage)?;
-        Ok(*costs.get(id).unwrap_or(&0))
+        let (costs, module) = validate_isolated_module(&src, &allowed, stage)?;
+        let warnings = crate::lost_stores::warnings(&module, &src, id, &f.body, &format!("materialFunctions.{id}.body"));
+        Ok((*costs.get(id).unwrap_or(&0), warnings))
     }
 
     /// Validates a single reusable `MaterialFunction` against the stdlib and its
@@ -2439,6 +2448,15 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         f: &MaterialFunction,
         all_fns: &BTreeMap<String, MaterialFunction>,
     ) -> crate::Result<u32> {
+        check_function(id, f, all_fns).map(|(cost, _)| cost)
+    }
+
+    /// The same with what works but may go wrong on some computers.
+    pub fn check_function(
+        id: &str,
+        f: &MaterialFunction,
+        all_fns: &BTreeMap<String, MaterialFunction>,
+    ) -> crate::Result<(u32, Vec<Value>)> {
         validate_function_for_stage(id, f, all_fns, ValidationStage::Fragment)
     }
 
@@ -2508,6 +2526,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         )?;
 
         let mut total_ops = 0u32;
+        let mut warnings = vec![];
         if m.has_fragment() {
             let mut src = isolated_prelude();
             let mut allowed = BTreeSet::new();
@@ -2541,8 +2560,14 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                 allowed.insert("oe_custom_mask_0".to_string());
             }
 
-            let costs = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
+            let (costs, module) = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
                 .map_err(|e| format!("material {id}: {e}"))?;
+            for (hook, body) in [("surface", &m.surface), ("mask", &m.mask)] {
+                if let Some(body) = body {
+                    let (name, path) = (format!("oe_custom_{hook}_0"), format!("materials.{id}.{hook}"));
+                    warnings.extend(crate::lost_stores::warnings(&module, &src, &name, body, &path));
+                }
+            }
             let surface_ops = costs.get("oe_custom_surface_0").copied().unwrap_or(0);
             let mask_ops = costs.get("oe_custom_mask_0").copied().unwrap_or(0);
             total_ops = surface_ops.saturating_add(mask_ops);
@@ -2592,7 +2617,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 "#,
             );
 
-            let v_costs = validate_isolated_module(
+            let (v_costs, module) = validate_isolated_module(
                 &vsrc,
                 &v_allowed,
                 ValidationStage::Vertex {
@@ -2601,6 +2626,8 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             )
             .map_err(|e| format!("material {id} vertex: {e}"))?;
             vertex_ops = v_costs.get("oe_custom_vertex_0").copied().unwrap_or(0);
+            let path = format!("materials.{id}.vertex");
+            warnings.extend(crate::lost_stores::warnings(&module, &vsrc, "oe_custom_vertex_0", vertex_src, &path));
         }
 
         let mut report = json!({
@@ -2619,8 +2646,28 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         if let Some(fp) = master_shader_fingerprint_parts(m, all_fns) {
             report["shaderFingerprint"] = json!(hex32(&fp));
         }
+        if !warnings.is_empty() {
+            report["warnings"] = json!(warnings);
+        }
 
         Ok(report)
+    }
+
+    /// What the shaders of a project may do wrong on some computers. A body that
+    /// does not compile is left to the other checks.
+    pub fn shader_warnings(project: &crate::Project) -> Vec<Value> {
+        let mut out = vec![];
+        for (id, f) in project.material_functions.iter().filter(|(_, f)| f.body.contains('[')) {
+            out.extend(check_function(id, f, &project.material_functions).map(|(_, w)| w).unwrap_or_default());
+        }
+        for (id, m) in &project.materials {
+            if [&m.surface, &m.mask, &m.vertex].into_iter().flatten().any(|body| body.contains('[')) {
+                let mut report = validate_material(id, m, &project.material_functions).unwrap_or_default();
+                out.extend(report["warnings"].as_array_mut().map(std::mem::take).unwrap_or_default());
+            }
+        }
+        out.extend(project.game.gpu.iter().flat_map(|g| g.warnings()));
+        out
     }
 
     /// Validates all `material_functions`, `materials`, and `material_instances` in
@@ -2705,8 +2752,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 
 #[cfg(feature = "compiler")]
 pub use validator::{
-    is_function_vertex_safe, validate_function, validate_material, validate_project_materials,
+    check_function, is_function_vertex_safe, shader_warnings, validate_function, validate_material,
+    validate_project_materials,
 };
+#[cfg(feature = "compiler")]
+pub(crate) use validator::{eval_const_int, loop_counter};
 
 #[cfg(test)]
 mod tests {

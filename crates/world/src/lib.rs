@@ -37,6 +37,8 @@ mod project_text;
 pub mod debug_draw;
 pub mod climate;
 pub mod graphics;
+#[cfg(feature = "compiler")]
+mod lost_stores;
 pub mod particles;
 pub mod illumination;
 pub mod light_profile;
