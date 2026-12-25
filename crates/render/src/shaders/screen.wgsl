@@ -1732,41 +1732,59 @@ struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
     // What hides the particles moved with the jitter; the particles did not.
     let at=v.uv+f.lens.yz*vec2f(.5,-.5);
     let last=vec2i(f.screen.xy)-1;
-    let here=clamp(vec2i(at*f.screen.xy),vec2i(0),last);
-    var least=2.;var most=-1.;
-    var clear=layer;var front=here;
+    let spot=at*f.screen.xy;
+    let here=clamp(vec2i(spot),vec2i(0),last);
+    // Means over three by three texels, whose weights reach zero where those change.
+    // The one most open texel instead showed as squares when upscaled.
+    var weight=0.;var mean=0.;var square=0.;
+    var bare=vec4f(0.);var share=0.;var motion=vec3f(0.);
     for(var y=-1;y<=1;y++){
         for(var x=-1;x<=1;x++){
             let p=clamp(here+vec2i(x,y),vec2i(0),last);
             let hidden=textureLoad(vel_tiles,p,0).r;
             let near=textureLoad(bloom,p,0);
-            let sum=1.-near.w+hidden;
+            let shown=1.-near.w;
+            let sum=shown+hidden;
             if sum<.004{continue;}
-            let open=(1.-near.w)/sum;
-            if open<least{least=open;front=p;}
-            if open>most{most=open;clear=near;}
+            let open=shown/sum;
+            let off=vec2f(here+vec2i(x,y))+.5-spot;
+            let wide=max((1.-off.x*off.x/2.25)*(1.-off.y*off.y/2.25),1e-4);
+            weight+=wide;mean+=wide*open;square+=wide*open*open;
+            // The colour comes from the nearest four, and from the rest where those are hidden.
+            let close=max(vec2f(0.),1.-abs(off));
+            // A trace of opacity is stored too coarsely to divide by.
+            let w=(close.x*close.y+.05*wide)*min(shown*50.,1.);
+            bare+=w*vec4f(near.rgb,shown);share+=w*open;
+            if open<.99{
+                let covers=(1.-open)*(1.-open);
+                motion+=wide*covers*covers*vec3f(textureLoad(vectors,p,0).xy,1.);
+            }
         }
     }
     // Zero marks a place with no particles, so that an outline starts afresh there.
-    if most<0.{return Overlaid(scene,vec4f(0.));}
-    var open=most;
-    let outline=smoothstep(.05,.25,most-least);
+    if weight<=0.{return Overlaid(scene,vec4f(0.));}
+    mean/=weight;
+    let spread=sqrt(max(0.,square/weight-mean*mean));
+    let outline=smoothstep(.05,.25,2.*spread)*smoothstep(0.,.01,share);
+    var open=mean;
     if outline>0.{
         // An outline in front of particles shifts with the jitter. Hold how open it
-        // is, never its colour. One texel further out the neighborhood is even, so
-        // what is held cannot trail behind something that moves.
+        // is, never its colour. What is held stays close to what surrounds it now, or
+        // it would trail behind something that moves.
         let hidden=textureSampleLevel(vel_tiles,interpolate_color,at,0.).r;
         let shown=1.-textureSampleLevel(bloom,interpolate_color,at,0.).w;
         open=sat(shown/max(.004,shown+hidden));
         // Follow what hides them, or its old outline stays on the ground it leaves.
         // Motion runs from this frame's jittered position to the last one's.
-        let was=at-textureLoad(vectors,front,0).xy-f.aux.zw*vec2f(.5,-.5);
+        let was=at-motion.xy/max(motion.z,1e-9)-f.aux.zw*vec2f(.5,-.5);
         if f.settings.y==0u&&all(was>=vec2f(0.))&&all(was<=vec2f(1.)){
             let held=textureSampleLevel(history,interpolate_color,was,0.).r;
-            if held>0.{open=mix(open,held,.92);}
+            let kept=clamp(held,mean-.6*spread,mean+.6*spread);
+            if held>0.{open=mix(open,kept,.92);}
         }
-        let share=min(open/most,1.);
-        layer=mix(layer,vec4f(clear.rgb*share,1.-(1.-clear.w)*share),outline);
+        // The particles as they would be with nothing in front, then as open as here.
+        let whole=bare*(open/max(share,1e-4));
+        layer=mix(layer,vec4f(min(whole.rgb,vec3f(65000.)),1.-sat(whole.a)),outline);
     }
     return Overlaid(vec4f(scene.rgb*layer.w+layer.rgb,scene.w),vec4f(max(open,.004)));
 }

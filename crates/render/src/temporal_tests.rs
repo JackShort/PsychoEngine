@@ -757,3 +757,143 @@ fn a_fence_before_the_sky_keeps_its_bars_while_the_camera_slides() {
         }
     }
 }
+
+/// Smoke with billows a few pixels wide: colour and opacity.
+fn smoke(p: Vec2) -> (Vec3, f32) {
+    let billow = noise(p * 0.21) * 0.6 + noise(p * 0.47 + 9.) * 0.4;
+    (vec3(1., 0.95, 0.88) * (0.15 + 0.9 * billow), 0.35 + 0.6 * noise(p * 0.16 + 31.))
+}
+/// How far a point is from the nearest of five blades that have turned by `angle`.
+fn blade(p: Vec2, angle: f32) -> f32 {
+    let p = p - vec2(120., 48.);
+    (0..5)
+        .map(|k| {
+            let along = Vec2::from_angle(angle + k as f32 * std::f32::consts::TAU / 5.);
+            to_segment(p, along * 4., along * 44.) - 1.1
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+#[test]
+fn smoke_behind_turning_blades_shows_no_squares() {
+    let Some(bench) = Bench::new() else { return };
+    let module = gpu::shader_f16(&bench.d, "particle overlay", &gpu::shader_source::image_formation(), false);
+    let pipe = gpu::raster(&bench.d, &module, "fullscreen", Some("particle_overlay"), &[HDR, w::TextureFormat::R8Unorm], false);
+    let out = vec2(OUT[0] as f32, OUT[1] as f32);
+    let ground = vec3(0.1, 0.12, 0.16);
+    // Of the smoke, a fifth lies in front of the blades on the right and a trace on the left.
+    let front = |p: Vec2| if p.x > 120. { 0.2 } else { 0.0008 };
+    // Below them stands a rough hull, which hides some of it as well.
+    let hull = |p: Vec2| if p.y > 48. { 0.1 + 0.8 * noise(p * 0.3 + 70.) } else { 1. };
+    let open = |p: Vec2, angle: f32| if blade(p, angle) < 0. { front(p) } else { hull(p) };
+    // How far smoke beside the blades and on their edges may be off, and how much an
+    // edge may change from frame to frame, in percent of white.
+    let turning = [(0.6, 0.05, [2.2, 5.1, 3.9]), (1., 0.05, [1., 3.9, 5.2])];
+    let still = [(0.6, 0., [1.6, 3.3, 1.7]), (1., 0., [0.7, 1.4, 1.])];
+    for (scale, turn, limits) in turning.into_iter().chain(still) {
+        let input = (out * scale).round();
+        let size = [input.x as u32, input.y as u32];
+        let source = |name, format| Image::with_usage(&bench.d, name, size[0], size[1], format, w::TextureUsages::COPY_DST);
+        let (layer, motion) = (source("smoke layer", HDR), source("smoke motion", HDR));
+        let hidden = source("smoke hidden", w::TextureFormat::R8Unorm);
+        let scene = Image::with_usage(&bench.d, "smoke scene", OUT[0], OUT[1], HDR, w::TextureUsages::COPY_DST);
+        bench.write(&scene, &vec![[ground.x, ground.y, ground.z, 1.]; (OUT[0] * OUT[1]) as usize]);
+        let result = Image::new(&bench.d, "smoke result", OUT[0], OUT[1], HDR);
+        let held = [0, 1].map(|_| Image::new(&bench.d, "smoke outlines", OUT[0], OUT[1], w::TextureFormat::R8Unorm));
+        let groups = [0, 1].map(|i: usize| {
+            gpu::group(&bench.d, &pipe, &[
+                gpu::buf(0, &bench.uniform),
+                gpu::tex(1, &scene.view),
+                gpu::tex(2, &motion.view),
+                gpu::sample(4, &bench.sampler),
+                gpu::tex(5, &held[1 - i].view),
+                gpu::tex(6, &layer.view),
+                gpu::tex(18, &hidden.view),
+            ])
+        });
+        let flip = vec2(0.5, -0.5);
+        let mut before: Option<Vec<f32>> = None;
+        let (mut edge, mut edges, mut flicker) = (0f64, 0u32, 0f64);
+        let mut last = Vec2::ZERO;
+        let (mut sum, mut count) = (0f64, 0u32);
+        for n in 0..32u32 {
+            let jitter = halton(n % tsr_jitter_phases(scale) + 1) * 2. / input;
+            let angle = 0.2 + turn * n as f32;
+            let (mut light, mut cover, mut vectors) = (vec![], vec![], vec![]);
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let uv = (vec2(x as f32, y as f32) + 0.5) / input;
+                    let (c, a) = smoke(uv * out);
+                    // Blades and ground move with the jitter, smoke does not.
+                    let p = (uv - jitter * flip) * out;
+                    let o = open(p, angle);
+                    light.push([c.x * a * o, c.y * a * o, c.z * a * o, 1. - a * o]);
+                    cover.push((a * (1. - o) * 255.).round() as u8);
+                    let arm = p - vec2(120., 48.);
+                    let own = if blade(p, angle) < 0. { arm - Vec2::from_angle(-turn).rotate(arm) } else { Vec2::ZERO };
+                    let mv = (jitter - last) * flip + own / out;
+                    vectors.push([mv.x, mv.y, 0., 0.]);
+                }
+            }
+            bench.write(&layer, &light);
+            bench.write(&motion, &vectors);
+            bench.q.write_texture(
+                hidden.texture.as_image_copy(),
+                &cover,
+                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0]), rows_per_image: None },
+                hidden.texture.size(),
+            );
+            let frame = Frame {
+                screen: vec4(input.x, input.y, out.x, out.y),
+                lens: vec4(100., jitter.x, jitter.y, scale),
+                aux: vec4(0., 0., last.x, last.y),
+                settings: [0, u32::from(n == 0), 0, 0],
+                ..Default::default()
+            };
+            last = jitter;
+            bench.q.write_buffer(&bench.uniform, 0, bytemuck::bytes_of(&frame));
+            let i = (n % 2) as usize;
+            let mut e = bench.d.create_command_encoder(&Default::default());
+            {
+                let target = |view| {
+                    Some(w::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Default::default() })
+                };
+                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("smoke overlay"),
+                    color_attachments: &[target(&result.view), target(&held[i].view)],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &groups[i], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            bench.q.submit([e.finish()]);
+            if n < 16 {
+                continue;
+            }
+            let got = bench.read(&result);
+            for (at, p) in pixels() {
+                let gap = blade(p, angle);
+                let (c, a) = smoke(p);
+                if (1.5..4.).contains(&gap) {
+                    // Beside the blades.
+                    sum += f64::from(got[at] - shown(ground.lerp(c, a * hull(p)))).powi(2);
+                    count += 1;
+                } else if gap.abs() < 1.5 {
+                    let o = front(p) + (hull(p) - front(p)) * (gap + 0.5).clamp(0., 1.);
+                    edge += f64::from(got[at] - shown(ground.lerp(c, a * o))).powi(2);
+                    edges += 1;
+                    if let Some(before) = &before {
+                        flicker += f64::from(got[at] - before[at]).powi(2);
+                    }
+                }
+            }
+            before = Some(got);
+        }
+        let share = |sum: f64, n: u32| (sum / f64::from(n)).sqrt() * 100.;
+        let found = [share(sum, count), share(edge, edges), share(flicker, edges)];
+        assert!(
+            found.iter().zip(limits).all(|(found, limit)| *found < limit),
+            "smoke beside the blades, on their edges and its flicker at {scale} turning by {turn}: {found:.2?} of {limits:?} %"
+        );
+    }
+}
