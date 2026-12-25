@@ -495,6 +495,15 @@ fn sun_walk(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     }
     return mix(a, next, smoothstep(.88, .985, edge));
 }
+// How surely the cascades hold everything that shades a point: 1 up to where
+// the widest of them fades out.
+fn far_known(p: vec3f) -> f32 {
+    let count = u32(u.sun_more.x);
+    if count == 0u {
+        return 0.;
+    }
+    return 1. - smoothstep(.88, .985, far_edge(count - 1u, p));
+}
 fn far_umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     if u.sun_more.y > 0. {
         let edge = far_edge(4u, p);

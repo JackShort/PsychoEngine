@@ -112,7 +112,19 @@ Streamed ground and the grass on it read the light probes at every pixel, as mod
 
 Distant models and boxes take their bounce light from the edge of the widest probe grid, as live models past the grids do. So the light of the sky and of sunlit ground stays the same when a cell turns live. The tint that something close by gives is missing until then: a wall beside a sunlit red one is less red, and can be darker.
 
-Distant models cast no shadow on the ground. Under each other they are as dark as the models in their cell make it on average.
+Distant models cast sun shadows on the ground and on each other, as far as the [sun's shadow maps](lighting-depth.md#sun-shadow-cascades) reach: 512 m from the focus in the standard profile, 192 m in the compact one. The shadow is drawn from the pictures that are nearest to the sun's direction. A model casts it once its picture has faded in completely. Until then, and as soon as its cell goes live, the model itself casts, so no shadow is missing or there twice. Past the shadow maps the ground is sunlit, and models are as dark as the others in their cell make it on average.
+
+Boxes cast no shadow. In play the shadow of a picture doesn't sway in the wind. The lit foot of a wide model, such as the wall of a house, can show a thin dark strip, because the picture that casts lies across the model there.
+
+These shadows are drawn only when a shadow map takes a new view, when a cell comes or goes, or when new pictures are ready. In a forest with 24 models in each 32 m cell, of which up to 24,000 are in the widest map, they cost this much at 1280 × 720 on an M2 Max in Chrome, in milliseconds per frame:
+
+| | Standard, graphics | Compact, graphics | Processor |
+| --- | --- | --- | --- |
+| Camera and sun still | up to 0.05 | up to 0.05 | 0.1 to 0.2 |
+| Walking at 6 m/s | 0.05 to 0.15 | up to 0.05 | up to 0.3 |
+| Sun that turns in every frame | 0.3 | 0.1 | 0.2 to 0.4 |
+
+One redraw of the 384 m map takes 0.5 ms instead of 0.1, and one of the 1,024 m map 0.8 ms instead of 0.1. `farModels.shadows` in the report counts the models in each map: near, far, the two distant ones and the detail map.
 
 In the wind, the pictures lean with the same gust as a live model in the same place, so a tree keeps its movement when its cell turns live. The flutter of single leaves is left out, and so is sway that moves a tree by less than about a pixel.
 

@@ -9,6 +9,8 @@ use crate::visual::cells::{Beyond, ViewPiece, handover, leaving};
 pub(super) use art::visual::wind::effective_wind;
 use art::visual::wind::Wind;
 use std::collections::HashMap;
+#[path = "far_casts.rs"]
+pub(super) mod casts;
 use world::levels::stream::far::{self, Stand};
 
 /// Pictures along each edge of the sheet. Match far_views.wgsl.
@@ -55,6 +57,8 @@ struct Known {
     rest: Vec<f32>,
     /// How much light its models take per metre, and how high they reach.
     shelter: [f32; 2],
+    /// Around all its models, from the centre of the cell.
+    reach: [Vec3; 2],
 }
 struct Shape {
     pieces: Vec<ViewPiece>,
@@ -64,6 +68,8 @@ struct Shape {
     triangles: usize,
     /// The wind that moves it, and where it counts from.
     sway: Option<(Wind, Vec3)>,
+    /// Most of it casts a shadow.
+    casts: bool,
     picture: Option<Picture>,
 }
 struct Picture {
@@ -88,12 +94,17 @@ struct Shown {
     shelter: [f32; 2],
     /// Metres of its largest texel.
     texel: f32,
+    /// Around its models from its centre, and how many they are.
+    reach: [Vec3; 2],
+    models: u32,
 }
 #[derive(Default)]
 struct Drawn {
     rows: Option<Buffer>,
     /// Row of each stand of a cell.
     at: HashMap<C3, Vec<u32>>,
+    /// Index into `Stands::shown` of the cell of each row.
+    homes: Vec<u32>,
     ranges: Vec<(u64, u32, u32)>,
     count: usize,
     /// The `Stands::version` that the rows hold.
@@ -143,6 +154,12 @@ pub(super) struct Stands {
     /// What the cells of those trees hold.
     held: HashMap<C3, Arc<world::levels::stream::Content>>,
     drawn: Drawn,
+    casts: casts::Casts,
+    /// Counts the pictures that were drawn.
+    painted: u64,
+    /// Cell at the origin of the frame, and metres of a cell.
+    origin: C3,
+    size: i64,
     /// The next frame is for the path tracer: models as far as they go.
     pub(super) all: bool,
 }
@@ -222,7 +239,8 @@ impl Shape {
         let half = [wide.max(1e-3), ((hi.y - lo.y) * 0.5).max(1e-3)];
         let triangles = pieces.iter().map(|p| p.indices.len() / 3).sum();
         let sway = sway(&pieces);
-        (centre.is_finite() && half.iter().all(|v| v.is_finite())).then_some(Self { pieces, centre, half, triangles, sway, picture: None })
+        let casts = pieces.iter().filter(|p| p.casts).map(|p| p.indices.len() / 3).sum::<usize>() * 2 > triangles;
+        (centre.is_finite() && half.iter().all(|v| v.is_finite())).then_some(Self { pieces, centre, half, triangles, sway, casts, picture: None })
     }
     /// What its layers have loaded. `None` until all of them have something.
     fn maps(&self, materials: &crate::materials::Materials) -> Option<u64> {
@@ -474,6 +492,7 @@ impl Stands {
             "looks": self.shapes.values().flatten().filter(|s| s.picture.is_some()).count(),
             "pictureBytes": self.bytes(),
             "near": self.near,
+            "shadows": self.casts.counts,
         })
     }
 
@@ -495,12 +514,14 @@ impl Stands {
                 }
             }
             let mut rows = vec![];
+            own.homes.clear();
             for (look, list) in by_look {
                 own.ranges.push((look, rows.len() as u32, list.len() as u32));
                 for (n, k) in list {
                     let c = self.shown[n].cell;
                     let s = &self.known[&c].stands[k];
                     own.at.get_mut(&c).unwrap()[k] = rows.len() as u32;
+                    own.homes.push(n as u32);
                     rows.push(Row {
                         at: s.at.to_array(),
                         cell: n as u32,
@@ -643,6 +664,7 @@ impl Renderer {
         }
         let size = world.size();
         let origin = live.origin;
+        (own.origin, own.size) = (origin, i64::from(size));
         let eye = views[0].eye;
         let focus = world::levels::cells::Address::new(origin, eye.to_array(), size).map(|a| a.cell).unwrap_or(origin);
         let layer = world.layer_under(origin, eye.to_array());
@@ -684,7 +706,7 @@ impl Renderer {
             if own.known.contains_key(&c) {
                 continue;
             }
-            let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2] };
+            let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2], reach: [Vec3::INFINITY, Vec3::NEG_INFINITY] };
             if let Ok(content) = world.glimpse(c) {
                 let shaded = lamps.learn(&content);
                 known.stands = visuals.map_or(vec![], |_| far::stands(world, &content));
@@ -696,6 +718,11 @@ impl Renderer {
                 });
                 if !known.stands.is_empty() {
                     known.rest = far::standins_of(&content, |i| known.stands.iter().all(|s| s.tree.0 != i));
+                    for s in &known.stands {
+                        let shape = own.shapes[&s.look].as_ref().unwrap();
+                        let (middle, radius) = (s.at + s.rotation * (shape.centre * s.scale), shape.half[0].hypot(shape.half[1]) * s.scale.abs().max_element());
+                        known.reach = [known.reach[0].min(middle - radius), known.reach[1].max(middle + radius)];
+                    }
                     known.shelter = shelter(known.stands.iter().map(|s| (own.shapes[&s.look].as_ref().unwrap().half, s.scale)), size as f32);
                 }
                 if shaded {
@@ -807,6 +834,7 @@ impl Renderer {
             let bind = baker.bake(&self.device, &self.queue, visuals, &self.steady.materials.maps[0], shape, edge);
             stale |= own.copies.contains_key(&look);
             shape.picture = Some(Picture { edge, maps, bind });
+            own.painted += 1;
         }
 
         if stale {
@@ -831,7 +859,7 @@ impl Renderer {
                         2. * shape.half[1] * s.scale.y / shape.picture.as_ref().unwrap().edge as f32
                     };
                     let texel = known.stands.iter().map(texel).fold(0., f32::max);
-                    own.shown.push(Shown { cell, fade: 1., shelter: known.shelter, texel });
+                    own.shown.push(Shown { cell, fade: 1., shelter: known.shelter, texel, reach: known.reach, models: known.stands.len() as u32 });
                 }
             }
             own.index = own.shown.iter().enumerate().map(|(i, s)| (s.cell, i)).collect();

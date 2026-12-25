@@ -16,6 +16,7 @@ mod stream_cells;
 use stream_cells::*;
 #[path = "far_stands.rs"]
 mod stands;
+pub(crate) use stands::casts::View as CastView;
 
 const SKIRT: f32 = 3.0;
 const TERRAIN_BYTES: u64 = 24;
@@ -74,6 +75,8 @@ pub(crate) struct Pipelines {
     proxy_horizon: RenderPipeline,
     stand: RenderPipeline,
     stand_horizon: RenderPipeline,
+    /// The shadows of distant models.
+    cast: RenderPipeline,
     /// Of the attachments they draw into.
     formats: &'static [TextureFormat],
 }
@@ -469,6 +472,7 @@ impl Pipelines {
             proxy_horizon: make("proxy_horizon", &proxy),
             stand: make("stand", &stand),
             stand_horizon: make("stand_horizon", &stand),
+            cast: stands::casts::pipeline(d),
             formats,
         }
     }
@@ -700,6 +704,22 @@ impl Field {
     #[cfg(any(test, feature = "path-tracer"))]
     pub(crate) fn stand_all(&mut self) {
         self.stands.all = true;
+    }
+    /// The shadows of distant models in the sun cascades of this frame, as a
+    /// part of the fingerprints of what stands still there.
+    pub(crate) fn cast(&mut self, d: &Device, q: &w::Queue, visuals: Option<&crate::visual::Visuals>, views: [CastView; crate::cascades::CASCADES], state: &mut ShadowState) {
+        for (k, (found, count)) in self.stands.cast(d, q, visuals, views).into_iter().enumerate().filter(|(_, v)| v.1 > 0) {
+            for hash in [&mut state.static_hashes[k], &mut state.static_places[k]] {
+                *hash = hash.wrapping_mul(0x100000001b3) ^ found;
+            }
+            state.static_counts[k] += count;
+        }
+    }
+    /// Draw them with the still casters of a cascade.
+    pub(crate) fn draw_casts(&self, pass: &mut w::RenderPass<'_>, pipelines: Option<&Pipelines>, cascade: usize) {
+        if let Some(p) = pipelines {
+            self.stands.draw_casts(pass, &p.cast, cascade);
+        }
     }
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera. `frame` holds
@@ -2144,6 +2164,7 @@ mod tests {
             roughness: 1.,
             repeat: 1.,
             wind: wind.map(|(amplitude, frequency)| Wind { amplitude, flutter: 0., frequency }),
+            casts: true,
         };
         assert_eq!(stands::sway(&[piece(900, 0., None)]), None);
         // The trunk does not count, and the strongest of the rest sets the reach.

@@ -2516,7 +2516,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let wind=sways&&f.weather.x!=0.;
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,casters,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
       r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
-      let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
+      let mut shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
+      self.cells.cast(&self.device,&self.queue,r.world.visuals.as_ref(),std::array::from_fn(|k|far_field::CastView{
+          frustum:frustums[k],sun:frustum_plan.suns[k],texel:f32::from_bits(frustum_plan.widths[k])/if k<2{shadows}else{r.distant.image.width} as f32}),&mut shadow_state);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
       let side=self.steady.distant.image.width;
@@ -3413,6 +3415,8 @@ impl Renderer{
         if v.casts_cuts(){journal.add(Pass::Casters);}
         v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
     }
+    let cells=&self.cells;
+    let far_casts=|pass:&mut w::RenderPass<'_>,level:usize|cells.draw_casts(pass,p.ground.as_ref(),level);
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -3421,6 +3425,7 @@ impl Renderer{
             geo.instances.draw_cascade(pass,&geo.source,level);
         }
         draw_models_cascade(pass,level,false);
+        far_casts(pass,level);
     };
     let draw_pair_dynamic=|pass:&mut w::RenderPass<'_>,level:usize|{
         if r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
@@ -3448,6 +3453,7 @@ impl Renderer{
                 }
                 draw_models_cascade(&mut pass,level,false);
                 draw_models_cascade(&mut pass,level,true);
+                far_casts(&mut pass,level);
             }
             Action::BuildStaticAndCompose=>{
                 journal.add(Pass::Shadow(level));
@@ -3479,7 +3485,7 @@ impl Renderer{
     }
     if r.distant.due.contains(&true){
         journal.add(Pass::DistantShadows);
-        r.distant.record(e,geo,p,&b.distant,timer);
+        r.distant.record(e,geo,p,&b.distant,timer,&far_casts);
     }
     if r.local.busy(){
         journal.add(Pass::LocalShadows);

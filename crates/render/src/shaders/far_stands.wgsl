@@ -224,8 +224,9 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     let facing = smoothstep(-.49, .49, ndv);
     let leafy = vec3f(mix(back, front, facing)) + through * mix(front, back, facing);
     let lambert = mix(vec3f(max(ndl, 0.)), leafy, leaf);
-    // Real shadows reach here only from models that stand near the eye.
-    let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), exp(-roof / max(L.y, .2)));
+    // Past the cascades, as dark as the models of the cell make it on average.
+    let known = far_known(v.p);
+    let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), mix(exp(-roof / max(L.y, .2)), 1., known));
     let sun = u.direct.rgb * shade;
     let open = mix(1., exp(-roof), .7);
     let f0 = vec3f(.04);

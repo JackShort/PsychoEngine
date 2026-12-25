@@ -86,6 +86,10 @@ pub fn far_field(lamps: bool) -> String {
 pub fn far_stands(lamps: bool) -> String {
     [far_field(lamps).as_str(), world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_stands.wgsl")].join("\n")
 }
+/// Their shadows. This module needs nothing of the frame.
+pub fn far_casts() -> String {
+    [world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_casts.wgsl")].join("\n")
+}
 pub fn far_bake() -> String {
     link(&[world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_bake.wgsl")].join("\n"), false)
 }
@@ -188,6 +192,7 @@ mod live_shader_tests {
         validate_wgsl("far_field.wgsl with lamps", &far_field(true));
         validate_wgsl("far_stands.wgsl", &far_stands(false));
         validate_wgsl("far_stands.wgsl with lamps", &far_stands(true));
+        validate_wgsl("far_casts.wgsl", &far_casts());
         validate_wgsl("far_bake.wgsl", &far_bake());
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
         #[cfg(feature = "portable-ui")]

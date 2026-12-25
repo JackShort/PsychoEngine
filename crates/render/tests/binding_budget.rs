@@ -140,6 +140,8 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     for (name, lamps) in [("ground", dark), ("ground+lamps", include_str!("../src/shaders/far_lamps.wgsl"))] {
         out.extend(survey(name, &lit(&[&field, lamps, &stands].join("\n"))));
     }
+    let casts = [include_str!("../src/shaders/far_views.wgsl"), include_str!("../src/shaders/far_casts.wgsl")].join("\n");
+    out.extend(survey("ground shadows", &casts));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(
