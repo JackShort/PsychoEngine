@@ -29,15 +29,15 @@ A game script holds the catalog as a constant. [example.json](../kits/inventory/
 
 | Field | Meaning |
 | --- | --- |
-| `items.<id>.stack` | Most of this item in one stack, 1 to 9,999. Defaults to 1. |
-| `items.<id>.weight` | Whole weight units per item, 0 to 10,000. Defaults to 0. |
-| `items.<id>.tags` | Up to eight labels. An equipment slot accepts by tag. |
-| `holders.<id>.slots` | Most stacks the holder carries, 1 to 64. |
+| `items.<id>.stack` | Most of this item in one stack, 1 to 100,000,000. Defaults to 1. |
+| `items.<id>.weight` | Whole weight units per item, 0 to 100,000,000. Defaults to 0. |
+| `items.<id>.tags` | Up to 64 labels. An equipment slot accepts by tag. |
+| `holders.<id>.slots` | Most stacks the holder carries, 1 to 4,096. |
 | `holders.<id>.weight` | Most total weight. Omit or use 0 for no limit. Worn items count. |
 | `holders.<id>.equip` | Equipment slots. Each lists the tags it accepts. An empty list accepts any item. |
 | `holders.<id>.start`, `worn` | Starting stacks and worn items. |
 
-A catalog has up to 96 items and 32 holders with up to 8 equipment slots each. Every holder is declared here. The state has a fixed shape for a given catalog, which lets `schema(book)` return a closed typed-state schema.
+A catalog has up to 4,096 items and 1,024 holders with up to 64 equipment slots each. Every holder is declared here. The state has a fixed shape for a given catalog, which lets `schema(book)` return a closed typed-state schema.
 
 `inspect(book)` returns `{ok,issues}` with a `code` and `path` per fault: `version`, `count`, `identifier`, `item`, `item_bounds`, `tag`, `holder`, `holder_bounds`, `equip`, `quantity`, `slot`, `unfit` and `start`. `start` means the starting contents do not fit. Call it while authoring through `sdk.invoke`. Runtime calls assume an inspected catalog.
 

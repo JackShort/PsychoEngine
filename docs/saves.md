@@ -16,7 +16,7 @@ const store=saves.initial({slots:4,bytes:8192})
 const shape=saves.schema({purse:{type:"object",properties:{coins:{type:"integer"}}}},{slots:4})
 ```
 
-`initial` accepts 1 to 16 slots of 256 to 24,576 bytes each, and defaults to 4 slots of 8,192 bytes. The store counts against the 64 KiB limit on world state, so four full default slots take half of it. `schema` takes one data schema per section ID and returns the closed schema for the whole store.
+`initial` accepts 1 to 4,096 slots of 256 bytes to 64 MiB each, and defaults to 32 slots of 1 MiB. The store is part of the world state. With the budgets of a web page that state may take 64 KiB, times the scale of its script budget, so a game for browsers names smaller numbers, as above. `schema` takes one data schema per section ID and returns the closed schema for the whole store.
 
 ## Write, list, load and remove
 
@@ -30,7 +30,7 @@ Every function takes the store first and edits it in place. A reply is `{ok:true
 | `load(store,name,contract)` | A detached copy of the sections, converted to the versions in `contract`. The stored slot is not changed. |
 | `remove(store,name)` | Deletes the slot. |
 
-Names and section IDs use letters, digits, `.`, `_` and `-`, start with a letter or digit and are at most 64 characters. A slot may hold 16 sections. `serial` rises by one on every write to the store, so the highest serial is the most recent save.
+Names and section IDs use letters, digits, `.`, `_` and `-`, start with a letter or digit and are at most 64 characters. A slot may hold 256 sections. `serial` rises by one on every write to the store, so the highest serial is the most recent save.
 
 Rejection reasons are `name`, `sections`, `section`, `meta`, `full`, `size`, `missing`, `absent`, `newer`, `migration`, `format`, `document`, `damaged`, `exists` and `command`.
 

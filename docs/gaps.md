@@ -13,7 +13,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
-2. The rest in any order. ER-51 only matters for a map with far more distinct content than today's.
+2. The rest in any order. ER-51 only matters for a browser game with far more distinct content than today's.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
@@ -79,16 +79,16 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Streaming and materials
 
-### ER-51 · More than 248 distinct materials in one export
+### ER-51 · More than 256 distinct materials in a browser
 
-*Large, optional.* A model's material slot is one byte, so an export holds 248 distinct texture layers, whether or not they are visible. Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
+*Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`), and the desktop player can use them all. A browser gets a device with the default limit of 256 texture layers (`web_model_limits` in `crates/render/src/render.rs`), so a game with more doesn't start there: `scene needs … material layers, device supports 256`. **Nothing warns about it:** `build.plan` and the build compare with 2,016 only. A warning is *small* and can go first. A higher limit where the browser's graphics card has one is small too. Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
 
 **A start exists** as commit `ecbe9a64` on the branch `claude/er51-material-residency` on `origin`. It was never compiled or run. It holds the layer pool with 6 tests (nothing uses it yet), 12-bit material IDs per instance, linked IDs in `relief.rs`, and the shader side in `main.wgsl`, `material_virtual.wgsl`, `virtual_gather.wgsl` and `material_detail.wgsl`. Its paths are from before the renderer moved to `crates/render`.
 
 **Design**
 
 - A material's slot is its ID in the level and never changes. The array layer with its pixels is a separate number in its table entry, so moving a material is one table write.
-- A level with up to 248 layers works exactly as today. One with more is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
+- A level with up to 256 layers works exactly as today. One with more is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
 - The first layers form an atlas with a 32-texel tile for every material, always resident. A material without a layer draws its tile: right colour and cutout, less detail, never another material's texture.
 - The other layers go to what covers most of the screen. A layer passes on from the material longest out of view, after 30 frames. One on screen loses its layer only to one covering 4 times as much, and not in its first 120 frames.
 - Texels and table are written between frames, and the table names a layer only when all of it is written.
@@ -103,12 +103,11 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 **Traps**
 
-- 255 means "no slot" in `surfaces.rs` and `assets.rs`, so IDs above 254 break it.
 - Paged levels leave 20 bits for entity tags. Placements in streamed cells take tags too and must be counted.
 - An override or a material by slot can name a material that no visible piece uses. It must count as demand.
 - `main.wgsl` is read by several programs, so both variants need the shader tests.
 
-**Check.** Two regions of 150 different materials each, fewer than 200 visible at once: walk, sprint, teleport and turn between them in both players under two memory budgets, with a second view, rain and decals. No wrong or missing texture, a flat layer count, an unchanged replay digest, and a level of 248 or fewer that looks and costs the same as before. Then a view that needs all 300.
+**Check.** Two regions of 150 different materials each, fewer than 200 visible at once: walk, sprint, teleport and turn between them in both players under two memory budgets, with a second view, rain and decals. No wrong or missing texture, a flat layer count, an unchanged replay digest, and a level of 256 or fewer that looks and costs the same as before. Then a view that needs all 300.
 
 ### Smaller streaming items
 
@@ -222,7 +221,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
     - **What is left.** A bridge of 24 planks of 5 kg that hangs straight between its posts carries 120 kg with the default of 4 `substeps` and 4 `iterations`, but from 150 kg on it sways at 5 to 8 m/s without end. With 8 `substeps` it carries 200 kg. The cause is not what the passes leave: with 16 `iterations` it already sways under 40 kg. The pull swings the light planks faster than a substep can follow, as in the tight chain below. Lighter planks make it worse, and it also happens without contacts. Joints of a quarter of the stiffness calm it at 200 kg, but the bridge then hangs two and a half times as deep. *Low priority.*
 - **Heavy loads on light platforms.** A platform of 1 kg on a chain of 17 links, with two boxes of 100 kg lying on it, reaches 9 m/s, against 24 m/s before. With boxes of 20 kg it holds. The contacts between them are left to the passes. *Low priority, medium.*
 - **A tight chain with more than some 300 times the weight of a link.** Pushed from the side, 17 links of 1 kg shake themselves apart at 500 kg with 4 substeps, and at 1,000 kg with 8. At 300 kg they hold. The pull swings a link faster than a substep can follow. The way to cure it is to count that pull as stiffness in the exact solve. *Low priority, small.*
-- **One large island is solved on one thread.** A pile of 2,048 spheres takes 8.6 ms a tick on 16 threads and 12.5 ms on one, on a Windows laptop at 2.3 GHz. About 4 ms of that, and 7 ms once the pile is complete, is the solver, which must keep the order of its constraints. The order leaves room, though: constraints that share no moving body can swap places without changing a bit. For 2,882 constraints and all 8 iterations, the longest chain that depends on itself is only 124 steps, so about 190 constraints could run at once. Two ways use that. Threads need about 500 meeting points a tick, and one that the system interrupts holds up the rest. Packing independent constraints side by side in vector registers has no such risk, also helps one thread, and would work across the small islands of box stacks. Compiling the present loop for wider registers brought nothing. *Medium.*
 - **A tall stack can stay awake without moving.** Of 30 stacks of eight half-metre boxes on `form:"hills"` with 0.1 m of relief every 4 m, one was still awake after 30 s, although nothing in it moved by a hundredth of a millimetre a second. On relief 2 every 45 m, 14 of 30 took more than 10 s to fall asleep. They cost full ticks for that long and look right. Lower stacks sleep within 10 s. `dynamic_stack_remains_stable` in `crates/world/src/physics/tests.rs` sets such stacks down and can take these grounds. *Small, low priority.*
 
 ## Startup and long frames
