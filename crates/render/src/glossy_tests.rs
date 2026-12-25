@@ -13,6 +13,11 @@ fn scene(roughness: f32) -> (Game, String, Vec<u8>) {
 /// The same, with a patch of `skin` out of sight under the floor, which gives
 /// the renderer its skin light, and a material that streams virtual `tiles`.
 fn scene_with(roughness: f32, skin: bool, tiles: bool) -> (Game, String, Vec<u8>) {
+    scene_of(roughness, skin, tiles, None)
+}
+/// The same, with a metal plate close to the camera that is held like a weapon
+/// or stands in the room.
+fn scene_of(roughness: f32, skin: bool, tiles: bool, held: Option<bool>) -> (Game, String, Vec<u8>) {
     let mut stream = art::visual::Stream::default();
     let mut quad = |corners: [Vec3; 4], normal: Vec3, finish| {
         let (v, first) = (stream.vertices.len() as u32, stream.indices.len());
@@ -44,6 +49,13 @@ fn scene_with(roughness: f32, skin: bool, tiles: bool) -> (Game, String, Vec<u8>
             art::visual::Finish { color: [0.8, 0.6, 0.5, 1.], roughness: 0.5, shading: Some(shading), ..Default::default() },
         )
     });
+    let plate = held.map(|_| {
+        quad(
+            [vec3(-1.2, 1.4, 4.9), vec3(1.2, 1.4, 4.9), vec3(1.2, 1.4, 3.), vec3(-1.2, 1.4, 3.)],
+            Vec3::Y,
+            art::visual::Finish { color: [0.7, 0.7, 0.7, 1.], roughness, metallic: 1., ..Default::default() },
+        )
+    });
     let geometry = art::scene::Geometry { visuals: stream, ..Default::default() };
     let (page, base) = geometry.encode(0, "base.bin", 0);
     let mut manifest = art::scene::Manifest { version: 1, ..Default::default() };
@@ -55,6 +67,11 @@ fn scene_with(roughness: f32, skin: bool, tiles: bool) -> (Game, String, Vec<u8>
     manifest.visuals.slots.push(0);
     manifest.labels.insert(2000, "camera".into());
     manifest.labels.insert(2001, "room".into());
+    if let Some(plate) = plate {
+        manifest.visuals.models.push(art::visual::Model { source: "plate".into(), pieces: vec![plate], ..Default::default() });
+        manifest.visuals.slots.push(1);
+        manifest.labels.insert(2002, "plate".into());
+    }
     let mut project = world::fixtures::example();
     project.game.requirements.clear();
     project.kits.clear();
@@ -67,6 +84,12 @@ fn scene_with(roughness: f32, skin: bool, tiles: bool) -> (Game, String, Vec<u8>
         {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room"}}}
     ]}))
     .unwrap();
+    if let Some(held) = held {
+        let asset = json!({"format":"model","digest":"abd","source":"plate.glb","license":"fixture"});
+        project.assets.insert("plate".into(), serde_json::from_value(asset).unwrap());
+        let plate = json!({"id":"plate","name":"Plate","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"plate","viewmodel":held}}});
+        project.scene.entities.push(serde_json::from_value(plate).unwrap());
+    }
     let rules = "return {step(f){return {state:{t:f.tick}}}}";
     project.scripts.insert(project.game.rules.clone(), rules.into());
     let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(rules).unwrap()).unwrap();
@@ -78,7 +101,9 @@ struct Shot {
 }
 /// The picture after `frames` still ones, with `more` options.
 fn shoot(roughness: f32, eye: [f32; 3], target: [f32; 3], frames: u32, more: Value) -> Shot {
-    let (game, manifest, base) = scene(roughness);
+    shoot_in(scene(roughness), eye, target, frames, more)
+}
+fn shoot_in((game, manifest, base): (Game, String, Vec<u8>), eye: [f32; 3], target: [f32; 3], frames: u32, more: Value) -> Shot {
     let level = Level { base, coarse: None };
     let mut r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
     let mut options = json!({"eye":eye,"target":target,"fov":50});
@@ -173,6 +198,20 @@ fn a_reflection_does_not_need_the_wall_on_screen() {
         println!("{target:?}: pass {:?}, no traced scene {:?}", sides(&pass), sides(&bare));
         assert!(contrast(&pass) > 100., "{target:?}: {}", contrast(&pass));
         assert!(seen || contrast(&bare) < 20., "{target:?}: {}", contrast(&bare));
+    }
+}
+#[test]
+fn held_metal_reflects_the_room_as_metal_in_the_room_does() {
+    let look = |held: bool, more: Value| {
+        let (game, manifest, base) = scene_of(0.2, false, false, Some(held));
+        shoot_in((game, manifest, base), EYE, [0., 1.4, 4.1], 24, more)
+    };
+    let (held, placed) = (look(true, json!({})), look(false, json!({})));
+    let blind = look(true, json!({"shading":{"meshTracing":false,"glossyPass":false}}));
+    println!("{}: held {:?}, in the room {:?}, held without the traced scene {:?}", held.report["device"]["backend"], sides(&held), sides(&placed), sides(&blind));
+    assert!(contrast(&placed) > 100. && contrast(&blind) < 20., "{} {}", contrast(&placed), contrast(&blind));
+    for (a, b) in sides(&held).into_iter().zip(sides(&placed)) {
+        assert!((a - b).abs() < 8., "{a} {b}");
     }
 }
 #[test]

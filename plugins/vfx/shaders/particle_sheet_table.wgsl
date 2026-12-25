@@ -9,7 +9,8 @@ struct Sheet{
     form:vec4f,
     // Linear colour of its fire, and its brightness.
     fire:vec4f,
-    // One-based material layer (0 while there is none), flags, bits of the exponent by which the
+    // One-based material layer (0 while there is none), flags with the reach of the motion
+    // in the upper half, bits of the exponent by which the
     // width grows, bits of the exponent by which the film slows down.
     ids:vec4u,
 }
@@ -24,6 +25,8 @@ const SHEET_BLEND:u32=4u;
 const SHEET_MIRROR:u32=8u;
 const SHEET_GAS:u32=16u;
 const SHEET_SUN_RIGHT:u32=32u;
+const SHEET_FIRE_MAP:u32=64u;
+const SHEET_ONE_SIDED:u32=128u;
 fn sheet_flag(s:Sheet,flag:u32)->bool{return (s.ids.y&flag)!=0u;}
 // The frame an age has reached, with the share of the way to the next. `roll` lies in 0..1.
 fn sheet_frame(s:Sheet,age:f32,life:f32,roll:f32)->f32{

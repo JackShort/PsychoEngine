@@ -239,7 +239,7 @@ impl<'a> View<'a> {
         Ok(())
     }
     pub fn at(&self, n: Cell) -> Point {
-        self.layer.spans[n as usize].at
+        self.layer.at(n)
     }
     pub fn profile(&self) -> &Profile {
         &self.layer.profile
@@ -304,10 +304,7 @@ impl<'a> View<'a> {
                 return Ok(false);
             };
             if next != here
-                && !self.layer.spans[here as usize]
-                    .edges
-                    .iter()
-                    .any(|e| e.to == next && e.link.is_none())
+                && !self.layer.edges(here).any(|e| e.to == next && e.link.is_none())
             {
                 return Ok(false);
             }
@@ -343,7 +340,7 @@ impl<'a> View<'a> {
                     let Some(column) = grid.column(at) else {
                         continue;
                     };
-                    for &n in self.layer.columns[column].iter() {
+                    for n in self.layer.column(column) {
                         let at = self.at(n);
                         let score = dist(to, at) + LEAN * dist(from, at) + (at[1] - to[1]).abs();
                         if best.is_none_or(|(s, c)| score < s || score == s && n < c)
@@ -438,9 +435,8 @@ impl<'a> View<'a> {
             }
             return self.link(l);
         }
-        let from = &self.layer.spans[n as usize];
         if self.shared.moved.is_empty()
-            || self.profile().medium.is_walk() && !self.shared.near(self.layer, self.physics, from.column)
+            || self.profile().medium.is_walk() && !self.shared.near(self.layer, self.physics, self.layer.column_of(n))
         {
             return Ok(None);
         }
@@ -451,15 +447,15 @@ impl<'a> View<'a> {
                 }
             }
         }
-        self.passage(from, &self.layer.spans[e.to as usize])
+        self.passage(self.layer.span(n), self.layer.span(e.to))
     }
     /// The way from one floor to the next. On a step a body rises before it or
     /// comes down behind it, so a straight line doesn't tell what its head
     /// meets there. What hangs low over a step can shut it one way only.
-    fn passage(&self, a: &bake::Span, b: &bake::Span) -> Result<Option<Block>> {
+    fn passage(&self, a: bake::Place<'_>, b: bake::Place<'_>) -> Result<Option<Block>> {
         let p = self.profile();
         let straight = self.blocked(a.at, b.at, None)?;
-        if !p.medium.is_walk() || !a.steps(b) {
+        if !p.medium.is_walk() || !a.steps(&b) {
             return Ok(straight);
         }
         let ignore = self.ignore.as_deref();
@@ -549,7 +545,7 @@ impl Mesh {
         let l = v.layer;
         let total = match table {
             "polygons" => l.polygons().len(),
-            "cells" => l.spans.len(),
+            "cells" => l.len(),
             "portals" => l.portals().len(),
             "blockers" => v.moved().len(),
             "traversals" => l.hops.len(),
@@ -573,9 +569,8 @@ impl Mesh {
                     match &l.links[slot] {
                         Ok(pair) if !l.spare.contains(&(k as u16)) => {
                             let hit = v.link(slot as u16)?;
-                            let cost = l.spans[pair[0] as usize]
-                                .edges
-                                .iter()
+                            let cost = l
+                                .edges(pair[0])
                                 .find(|e| e.link == Some(slot as u16))
                                 .map(|e| e.cost as f32 / 1000.);
                             json!({"id":hop.id,"kind":hop.kind,"from":hop.from,"to":hop.to,"cells":pair,
@@ -592,13 +587,13 @@ impl Mesh {
                     "velocity":s.velocity,"layer":b.layer,"mask":b.mask})
                 }
                 _ => {
-                    let cell = &l.spans[k];
+                    let cell = l.span(k as Cell);
                     if cell.dead() {
                         json!({"id":k,"removed":true})
                     } else {
                         json!({"id":k,"polygon":l.poly_of(k as Cell),"foot":cell.at,"normal":cell.normal,
-                       "support":cell.support.as_ref(),"blocked":v.blocked(cell.at,cell.at,None)?,
-                       "edges":cell.edges[..]})
+                       "support":cell.support,"blocked":v.blocked(cell.at,cell.at,None)?,
+                       "edges":l.edges(k as Cell).collect::<Vec<_>>()})
                     }
                 }
             })

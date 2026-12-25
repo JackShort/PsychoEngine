@@ -267,7 +267,8 @@ def mesh(page, raw, layers, bindings, marked):
     vertices carried a tangent."""
     require(len(raw)==page["bytes"] and len(raw)>=20 and digest(page["digest"]), "mesh page size mismatch")
     magic, key, vertices, count, clusters = struct.unpack_from("<5I",raw)
-    require((magic,key,vertices,count,clusters)==(0x41525431,page["id"],page["vertexCount"],
+    # The number of the page is only in the list. Older builds have it here too.
+    require(key in (0,page["id"]) and (magic,vertices,count,clusters)==(0x41525431,page["vertexCount"],
             page["indexCount"],page["clusterCount"]), "mesh header differs from manifest")
     require(field(page["sphere"],4) and page["sphere"][3]>=0,"invalid mesh bounds")
     pos=indices(raw,20+32*vertices,count,vertices)

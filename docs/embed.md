@@ -141,13 +141,15 @@ player.setSpeed(1)
 await player.sequence({op:'play'})
 ```
 
+A shot can [follow and look at things](cutscenes.md#follow-look-at-and-focus-on-things) by the same fields as in a cutscene. `dampingFrames` and the fields for focus have no effect here. It can also have [lights of its own](cutscenes.md#light-a-shot).
+
 A game can play [cutscenes](cutscenes.md) of its own. If the page has a sequence loaded, the page's one has the picture. The game's stays in the state, moves only when the game's ticks do, and shows again after `clear`.
 
 While loaded, the sequence owns the simulation even during a pause or after reaching the end. The worker uses the evaluated camera, lighting, alpha and seconds for each draw. Ordinary gameplay stepping resumes after clearing. Successful worker resets and restores also clear playback.
 
 In a mount, the worker automatically steps a playing sequence once per scheduled draw, using elapsed time multiplied by the host speed. For manual stepping, set `player.setSpeed(0)`, keep the sequence playing, and call `step` with the desired delta. The direct `gameControls(game)` adapter always leaves scheduling to the caller. Use `seek` for exact positioning while paused. Supply either seconds or a frame, never both.
 
-Status contains the current `sample` when loaded. Samples include track values and arrays of `cues`, `markers` and `triggers`. Mounted hosts receive `onEvent({type:'sequence', frame, seconds, cues, markers, triggers, finished})` when a step crosses events or finishes playback. Seeking and reading status do not dispatch these events. The host decides how to present cues.
+Status contains the current `sample` when loaded, and as `subtitle` the [line](cutscenes.md#subtitles) of the frame. It is a text, one for each language, or null. The page draws it. Samples include track values and arrays of `cues`, `markers` and `triggers`. Mounted hosts receive `onEvent({type:'sequence', frame, seconds, cues, markers, triggers, finished})` when a step crosses events or finishes playback. Seeking and reading status do not dispatch these events. The host decides how to present cues.
 
 ## Verification
 

@@ -327,9 +327,8 @@ fn collide_scene_bvh(prev_p:vec3f,next_p:vec3f,radius:f32)->BvhHit{
                     var k=0u;
                     if pen.y<pen.x{k=1u;}
                     if pen.z<pen[k]{k=2u;}
-                    var n=vec3f(0.);
                     let s=select(-1.,1.,d0[k]>d1[k]);
-                    n[k]=s;
+                    let n=select(vec3f(0.),vec3f(s),vec3u(0u,1u,2u)==vec3u(k));
                     res.hit=true;
                     res.t=0.;
                     res.normal=n;

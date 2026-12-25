@@ -316,6 +316,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_output_stays_inside_the_limit_of_the_device() {
+        assert_eq!(rows::roomy(70_000, 1 << 16, 1 << 20), 6 << 14);
+        // A browser grants what the scene asks for, which is no round number.
+        let most = 540_063_232 / 4;
+        assert_eq!(rows::roomy(most, 1 << 16, most), most);
+        assert_eq!(rows::roomy(most - 1, 1 << 16, most), most);
+    }
+    #[test]
     fn cascades_follow_the_camera_once_it_rests_and_seldom_before() {
         let mut p = Pace::default();
         // Every frame looks elsewhere.

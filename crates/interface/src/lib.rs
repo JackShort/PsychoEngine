@@ -2,8 +2,10 @@
 //! The compiler is excluded from the player.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::rc::Rc;
+use world::caption::Caption;
 pub type Result<T> = std::result::Result<T, String>;
 pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
@@ -16,6 +18,7 @@ mod editing;
 #[cfg(feature = "compiler")]
 pub mod jsx;
 pub mod layout;
+mod opening;
 pub mod panel;
 pub mod pick;
 pub mod plane;
@@ -210,12 +213,19 @@ pub struct Surface {
     locale: Option<String>,
     /// How many of the last elements of `root` are overlays.
     shown_overlays: usize,
+    /// Whether the interface has the name `opening` anywhere.
+    names_opening: bool,
+    /// The engine's own panel, which is the last of them.
+    shown_opening: Option<opening::Opening>,
+    /// When the save that opens began to, in the time of the view.
+    opens_since: Option<f32>,
 }
 impl Surface {
     pub fn load(bytes: &[u8]) -> Result<Self> {
         let package = package::Package::open(bytes)?;
         let vm = world::Rules::new(&package.code)?;
         let state = package.config.initial.clone();
+        let names_opening = package.code.windows(7).any(|w| w == b"opening");
         Ok(Self {
             package,
             tree: Default::default(),
@@ -248,6 +258,9 @@ impl Surface {
             strings: Default::default(),
             locale: None,
             shown_overlays: 0,
+            names_opening,
+            shown_opening: None,
+            opens_since: None,
         })
     }
     pub fn revision(&self) -> u32 {
@@ -450,6 +463,7 @@ impl Surface {
                 if self.commands.len() + raised.len() <= MAX_COMMANDS {
                     self.commands.extend(raised)
                 }
+                self.hear_panel();
                 // Focus went to something out of sight. Lay it out where it
                 // scrolls to, because the next key may already press it.
                 if self.tree.get(&self.router.input.focus).is_some_and(|n| !n.visible) {
@@ -536,6 +550,7 @@ impl Surface {
             || view != &self.view
             || view != &self.tree.viewport
             || !self.reads_input_like(vm_input)
+            || self.untold(model.get("opening"), &self.last_read_keys) != self.shown_opening
         {
             return false;
         }
@@ -554,6 +569,7 @@ impl Surface {
             || view != &self.view
             || view != &self.tree.viewport
             || !self.reads_input_like(vm_input)
+            || self.untold(platform.get("opening"), &self.last_read_keys) != self.shown_opening
         {
             return false;
         }
@@ -752,9 +768,12 @@ impl Surface {
                 return Err("UI state must be a record".into());
             }
         }
-        let Value::Array(commands) = reply.commands else {
+        let Value::Array(mut commands) = reply.commands else {
             return Err("expected a command array".into());
         };
+        if self.slip(&self.router.events, time) {
+            commands.retain(|c| c["kind"] != "platform" || c["name"] != "cancelLoad");
+        }
         if commands.len() + self.commands.len() > MAX_COMMANDS {
             return Err("too many UI actions".into());
         }
@@ -797,6 +816,11 @@ impl Surface {
             let old = self.root.get(root.len());
             root.push(world::Piece::of(overlay).kept(old));
         }
+        let opening = self.untold(model_out.get("opening"), if shown { &reply.read[1] } else { &self.last_read_keys });
+        if let Some(panel) = opening {
+            let old = self.root.get(root.len());
+            root.push(world::Piece::of(&panel.piece(&view.locale)).kept(old));
+        }
         let state_mutated = shown && (reply.state != self.state || reply.local != self.local);
         let resolve_input = ResolveInputKey::of(&self.router.input);
         let need_resolve = self.tree.version == 0
@@ -830,7 +854,9 @@ impl Surface {
         if shown {
             (self.state, self.local, self.windows) = (reply.state, reply.local, reply.windows);
         }
-        self.shown_overlays = self.overlays.len();
+        self.shown_overlays = self.overlays.len() + usize::from(opening.is_some());
+        self.shown_opening = opening;
+        self.opens(model_out.get("opening").is_some_and(Value::is_object), time);
         self.strings = strings;
         self.locale = Some(view.locale.clone());
         self.view = view;
@@ -863,6 +889,7 @@ impl Surface {
             self.requested_view = view;
             resolved
         };
+        let model = &*translated(model, &view.locale);
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_model(model, &view, &vm_input) {
             #[cfg(test)]
@@ -897,6 +924,8 @@ impl Surface {
             self.requested_view = view;
             resolved
         };
+        let subtitled = subtitled(platform_model, run);
+        let platform_model = &*translated(&subtitled, &view.locale);
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_world(platform_model, run, &view, &vm_input) {
             if let Some(obj) = self.model.as_object_mut() {
@@ -916,16 +945,37 @@ impl Surface {
             return self.finish_update(time, matrix, false);
         }
         let mut bound = platform_model.clone();
-        bind_world(&mut bound, run);
+        bind_state(&mut bound, run);
         self.eval_and_commit(bound, view, time, matrix)
     }
 }
 pub mod draw;
 #[cfg(all(test, feature = "compiler"))]
 mod tests;
+/// The model with its caption in the language of the reader, if that comes in several.
+fn translated<'a>(model: &'a Value, locale: &str) -> Cow<'a, Value> {
+    let Some(caption) = model.get("caption").filter(|v| v.is_object()) else { return Cow::Borrowed(model) };
+    let text = Caption::deserialize(caption).map_or_else(|_| String::new(), |c| c.read(locale).to_owned());
+    let mut model = model.clone();
+    model["caption"] = json!(text);
+    Cow::Owned(model)
+}
+/// The model with the line of the sequence that the game plays, which goes before the caption of a sound.
+fn subtitled<'a>(model: &'a Value, run: &world::Run) -> Cow<'a, Value> {
+    let Some(line) = run.subtitle() else { return Cow::Borrowed(model) };
+    let mut model = model.clone();
+    model["caption"] = json!(line);
+    Cow::Owned(model)
+}
 /// Write the committed portion of the view model. This intentionally
 /// leaves local platform settings, selection, phase and input intact.
 pub fn bind_world(model: &mut Value, run: &world::Run) {
+    bind_state(model, run);
+    if let Some(line) = run.subtitle() {
+        model["caption"] = json!(line)
+    }
+}
+fn bind_state(model: &mut Value, run: &world::Run) {
     let state = &run.state;
     model["tick"] = json!(state.tick);
     model["outcome"] = json!(state.result);

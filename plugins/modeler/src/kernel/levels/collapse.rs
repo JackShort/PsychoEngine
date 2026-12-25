@@ -15,7 +15,7 @@ use super::{
     quadric::{Quadric, Values, slope},
     spare::{Look, Rest},
 };
-use crate::kernel::{check::tri, mesh::Mesh};
+use crate::kernel::{check::tri, mesh::Mesh, organic::apart::{Room, crossed, slit}};
 use glam::{DVec3, Vec2, Vec3};
 use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
 
@@ -109,6 +109,8 @@ pub struct Web<'a> {
     metres: Vec<f64>,
     middle: DVec3,
     charts: Option<std::sync::Arc<Charts>>,
+    /// Where the triangles are, if none may run through another.
+    room: Option<Room>,
 }
 
 struct Plan {
@@ -158,6 +160,7 @@ impl<'a> Web<'a> {
             costs,
             middle,
             charts: Charts::new(mesh).map(Into::into),
+            room: None,
             points,
             point,
         };
@@ -200,6 +203,51 @@ impl<'a> Web<'a> {
             }
         }
         out
+    }
+
+    /// From now on no step makes triangles run through each other, or turns a
+    /// thin part inside out.
+    pub fn keep_apart(&mut self) {
+        let area: f64 = (0..self.triangles.len() as u32).filter(|&t| self.triangles[t as usize][0] != NONE).map(|t| cross(self.place(t)).length()).sum();
+        let mut room = Room::new((area / self.live.max(1) as f64).sqrt() * 2.);
+        (0..self.triangles.len() as u32).filter(|&t| self.triangles[t as usize][0] != NONE).for_each(|t| room.put(t, &self.place(t)));
+        self.room = Some(room);
+    }
+    fn ids(&self, t: u32) -> [u32; 3] {
+        self.triangles[t as usize].map(|w| self.point[w as usize])
+    }
+    /// Whether more triangles would run through each other than do now, or
+    /// leave a slit between them.
+    fn tangles(&self, plan: &Plan, sides: &[u32]) -> bool {
+        let Some(room) = &self.room else { return false };
+        let (u, v) = (plan.kept, plan.gone);
+        let mut fan: Vec<u32> = [u, v].iter().flat_map(|&p| self.around[p as usize].iter().copied()).filter(|&t| self.triangles[t as usize][0] != NONE).collect();
+        fan.sort_unstable();
+        fan.dedup();
+        let count = |own: &[(u32, [u32; 3], [DVec3; 3])], enough: usize| {
+            let mut n = 0;
+            for (i, (_, ids, place)) in own.iter().enumerate() {
+                n += own[..i].iter().filter(|o| crossed(*ids, place, o.1, &o.2) || slit(*ids, place, o.1, &o.2)).count();
+                n += room.near(place).into_iter().filter(|&o| self.triangles[o as usize][0] != NONE && fan.binary_search(&o).is_err()).filter(|&o| {
+                    let (other, at) = (self.ids(o), self.place(o));
+                    crossed(*ids, place, other, &at) || slit(*ids, place, other, &at)
+                }).count();
+                if n > enough {
+                    break;
+                }
+            }
+            n
+        };
+        let after: Vec<_> = fan.iter().filter(|t| !sides.contains(t)).map(|&t| {
+            let ids = self.ids(t);
+            let place = ids.map(|p| if p == u || p == v { plan.at } else { self.points[p as usize] });
+            (t, ids.map(|p| if p == v { u } else { p }), place)
+        }).collect();
+        if count(&after, 0) == 0 {
+            return false;
+        }
+        let before: Vec<_> = fan.iter().map(|&t| (t, self.ids(t), self.place(t))).collect();
+        count(&after, usize::MAX) > count(&before, usize::MAX)
     }
 
     fn kind(&self, t: u32) -> u32 {
@@ -612,6 +660,10 @@ impl<'a> Web<'a> {
         self.points[u as usize] = plan.at;
         self.stamp[u as usize] += 1;
         self.stamp[v as usize] += 1;
+        if let Some(mut room) = self.room.take() {
+            self.around[u as usize].iter().for_each(|&t| room.put(t, &self.place(t)));
+            self.room = Some(room);
+        }
         for (t, list) in witnesses {
             self.witnesses[t as usize] = list;
         }
@@ -1033,6 +1085,10 @@ impl Queue {
                     // It costs more than it seemed, so others go first.
                     if real > f64::from_bits(key) * 1.0001 && self.open.peek().is_some_and(|n| f64::from_bits(n.0.0) < real) || real > error * error {
                         self.open.push(Reverse((real.to_bits(), item)));
+                        continue;
+                    }
+                    if web.tangles(&plan, &sides) {
+                        self.parked.push((u, v));
                         continue;
                     }
                     self.spent = self.spent.max(real);

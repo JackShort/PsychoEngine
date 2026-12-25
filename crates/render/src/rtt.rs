@@ -1323,7 +1323,7 @@ impl Renderer {
                 pass.set_bind_group(0, &cg.resolve_groups[probe_idx].resolve, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p), &b.plugin_frame[probe_idx], self.ground_lamps());
+            self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p), &b.plugin_frame[probe_idx], p.ground.as_ref(), self.ground_lamps());
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);

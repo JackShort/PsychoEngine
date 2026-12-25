@@ -436,7 +436,8 @@ pub struct SpotsContext<'a> {
     pub physics: &'a Physics,
     pub terrain: &'a Terrain,
     pub poses: &'a Map<String, Presentation>,
-    pub tags: &'a Map<String, Vec<String>>,
+    /// For their tags.
+    pub actors: &'a world::Actors,
     pub plan: Option<&'a NpcPlan>,
     pub storage: Option<&'a NpcStorage>,
     pub mesh: Option<&'a Mesh>,
@@ -458,7 +459,7 @@ impl<'a> SpotsContext<'a> {
             physics: ctx.physics,
             terrain: ctx.terrain,
             poses: ctx.poses,
-            tags: ctx.tags,
+            actors: ctx.actors,
             plan,
             storage,
             mesh: ctx.mesh,
@@ -1084,10 +1085,7 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
                     continue;
                 }
                 if let Some(want_tag) = tag
-                    && !ctx
-                        .tags
-                        .get(id)
-                        .is_some_and(|list| list.iter().any(|x| x == want_tag))
+                    && !ctx.actors.tags(id).contains(want_tag)
                 {
                     continue;
                 }
@@ -1114,7 +1112,7 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
                     owner: None,
                     position: pose.translation,
                     facing: Some(fwd),
-                    tags: ctx.tags.get(id).cloned().unwrap_or_default(),
+                    tags: ctx.actors.tags(id).to_vec(),
                     claimed: None,
                     capacity: None,
                     available: None,
@@ -1511,10 +1509,7 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
                         }
                     }
                     if let Some(want_tag) = tag
-                        && !ctx
-                            .tags
-                            .get(id)
-                            .is_some_and(|list| list.iter().any(|x| x == want_tag))
+                        && !ctx.actors.tags(id).contains(want_tag)
                     {
                         continue;
                     }
@@ -2065,7 +2060,7 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
         .map_or_else(world::PhysicsConfig::default, |h| h.physics.clone());
     let mut physics = Physics::with_body_limit(phys_cfg, p.budgets().world.bodies)?;
     let mut poses = Map::new();
-    let mut tags = Map::new();
+    let actors = world::Actors::of(p);
     for e in &p.scene.entities {
         let c = &e.components;
         if c.driver.is_none() && c.body.is_none() && c.plugin_data.is_empty() {
@@ -2090,7 +2085,6 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
                 ..Default::default()
             },
         );
-        tags.insert(e.id.clone(), e.tags.clone());
     }
     if let Some(host) = p.game.play.as_ref()
         && host.cell_solids != world::levels::window::Solids::default()
@@ -2124,7 +2118,7 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
         physics: &physics,
         terrain,
         poses: &poses,
-        tags: &tags,
+        actors: &actors,
         plan: plan.as_ref(),
         storage: None,
         mesh: mesh.as_ref(),

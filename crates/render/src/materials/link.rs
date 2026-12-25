@@ -22,7 +22,7 @@ pub fn link(source: String, detail: bool) -> String {
         )
         .replace(
             "/*OE_MATERIAL_DETAIL*/",
-            include_str!("../shaders/material_detail.wgsl"),
+            world::wgsl!("../shaders/material_detail.wgsl"),
         )
         .replace(
             "/*OE_DETAIL_COLOR*/",
@@ -38,7 +38,7 @@ pub fn link_virtual(source: String, tiles: bool) -> String {
         return source;
     }
     source
-        .replace("/*OE_MATERIAL_VIRTUAL*/", include_str!("../shaders/material_virtual.wgsl"))
+        .replace("/*OE_MATERIAL_VIRTUAL*/", world::wgsl!("../shaders/material_virtual.wgsl"))
         .replace("/*OE_VIRTUAL_COLOR*/", "if virtual_layer(slot){return virtual_color(slot,p,lod);}")
         .replace("/*OE_VIRTUAL_PAIR*/", "if virtual_layer(slot){return virtual_baked(slot,p,vec2f(span,0.),vec2f(0.,span));}")
         .replace("/*OE_VIRTUAL_GRAD*/", "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}")
@@ -89,7 +89,7 @@ pub fn link_baked(source: String) -> String {
     let entry = |name: &str, more: &str| VERTEX.replace("fn visual(", &format!("fn {name}(")) + &format!("var o=visual_vertex(inst,corner);{more}return o;}}\n");
     source
         .replace(VERTEX, &[entry("visual", ""), entry("visual_lit", "baked_vertex(&o,inst,model_vertex_number(corner));"), "fn visual_vertex(inst:u32,corner:u32)->Varying{".into()].concat())
-        .replace("/*OE_BAKED_DECL*/", include_str!("../shaders/baked.wgsl"))
+        .replace("/*OE_BAKED_DECL*/", world::wgsl!("../shaders/baked.wgsl"))
         .replace(BLEND, "@location(12) blend_light:vec3f,")
         .replace(".blend_v", ".blend_light.x")
         .replace("/*OE_BAKED_READ*/", "baked_read(v);")

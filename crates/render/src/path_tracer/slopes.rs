@@ -21,7 +21,7 @@ var<private> pt_tape:array<vec4f,64>;
 fn pt_slope(k:u32,v:vec4f)->vec4f{
     if pt_axis!=0u&&pt_axis!=k+1u{return vec4f(0.);}
     let i=pt_asked[k];
-    pt_asked[k]=i+1u;
+    if k==0u{pt_asked.x=i+1u;}else{pt_asked.y=i+1u;}
     if i>=32u{return vec4f(0.);}
     if pt_axis==0u{return pt_tape[k*32u+i]-v;}
     pt_tape[k*32u+i]=v;

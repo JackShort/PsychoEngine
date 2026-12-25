@@ -1,12 +1,12 @@
 //! Per-cell walk tiles for streamed worlds. A tile is baked in its cell's
 //! own frame over the cell plus a margin, with the ground and static bodies
 //! of the neighbouring cells, then cropped to the cell into a compact packed
-//! representation. Assembly offsets the tiles of all live cells (across any
-//! live strata) into one region layer, resolves seam edges and authored links,
-//! and supports incremental updates from the previous region mesh that are
-//! bit-identical to a fresh assembly.
+//! representation. A region (across any live strata) holds the tiles of its
+//! cells by reference and adds the seam edges and authored links. An update
+//! from the previous region works out only the seams around cells that came or
+//! went, and is bit-identical to a fresh assembly.
 use super::*;
-use bake::{Edges, Grid, Layer, LazyMerge, Span, Stats};
+use bake::{Edges, Grid, Layer};
 use graph::Edge;
 
 /// Spans in an assembled region, across profiles.
@@ -61,6 +61,11 @@ pub(crate) struct DiagSeam {
 }
 
 mod cache;
+mod mosaic;
+pub(in crate::walk) use mosaic::{Mosaic, Steps};
+#[cfg(test)]
+pub(crate) use mosaic::RIMS;
+use mosaic::Piece;
 
 fn deserialize_supports<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Arc<str>>, D::Error> {
     Ok(Vec::<String>::deserialize(d)?.into_iter().map(Arc::from).collect())
@@ -149,24 +154,62 @@ impl PackedLayer {
 
 /// One cell's walk surface for every profile, in cell-local metres.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(try_from = "Stored")]
 pub struct Tile {
     pub side: u32,
     pub margin: u32,
     pub grid_min: f32,
     pub spacing: f32,
-    layers: BTreeMap<String, PackedLayer>,
+    #[serde(serialize_with = "serialize_layers")]
+    layers: BTreeMap<String, Arc<Piece>>,
     pub digest: String,
+}
+/// A tile as it lies in a file.
+#[derive(Deserialize)]
+struct Stored {
+    side: u32,
+    margin: u32,
+    grid_min: f32,
+    spacing: f32,
+    layers: BTreeMap<String, PackedLayer>,
+    digest: String,
+}
+impl TryFrom<Stored> for Tile {
+    type Error = &'static str;
+    fn try_from(s: Stored) -> std::result::Result<Self, Self::Error> {
+        // A damaged file must not ask for more memory than a tile can need.
+        if !(4..=256).contains(&s.side) || s.margin > s.side {
+            return Err("damaged navigation tile");
+        }
+        let layers = s.layers.into_iter().map(|(name, packed)| {
+            Some((name, Arc::new(Piece::new(packed, s.side, s.margin, s.grid_min, s.spacing)?)))
+        });
+        Ok(Self {
+            layers: layers.collect::<Option<_>>().ok_or("damaged navigation tile")?,
+            side: s.side,
+            margin: s.margin,
+            grid_min: s.grid_min,
+            spacing: s.spacing,
+            digest: s.digest,
+        })
+    }
+}
+fn serialize_layers<S: serde::Serializer>(
+    layers: &BTreeMap<String, Arc<Piece>>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_map(layers.iter().map(|(name, piece)| (name, &piece.packed)))
 }
 impl Tile {
     pub fn spans(&self) -> usize {
-        self.layers.values().map(PackedLayer::len).sum()
+        self.layers.values().map(|p| p.len()).sum()
     }
     /// Approximate heap size in bytes.
     pub fn bytes(&self) -> usize {
-        self.layers.values().map(PackedLayer::bytes).sum()
+        self.layers.values().map(|p| p.bytes()).sum()
     }
     pub fn seams(&self) -> usize {
-        self.layers.values().map(PackedLayer::seams).sum()
+        self.layers.values().map(|p| p.packed.seams()).sum()
     }
 }
 
@@ -413,14 +456,7 @@ pub fn bake_in(
         );
     }
     let digest = world::fingerprint(&("tile-4", k, m, grid_min.to_bits(), spacing.to_bits(), &layers));
-    Ok(Tile {
-        side: k,
-        margin: m,
-        grid_min,
-        spacing,
-        layers,
-        digest,
-    })
+    Ok(Stored { side: k, margin: m, grid_min, spacing, layers, digest }.try_into()?)
 }
 
 /// What the follower needs to know about a tiled region.
@@ -436,8 +472,6 @@ pub struct Tiled {
     pub once: BTreeSet<([i32; 3], [i32; 3])>,
     /// Span ranges of each cell per profile.
     pub ranges: BTreeMap<String, Vec<([i32; 3], u32, u32)>>,
-    /// Per profile and sorted, the only spans that can have steps out of their cell.
-    pub touched: BTreeMap<String, Vec<u32>>,
     pub exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
 }
 impl std::fmt::Debug for Tiled {
@@ -480,141 +514,20 @@ fn cell_offset(c: [i32; 3], origin: [i32; 3], size: u32) -> [f32; 3] {
     std::array::from_fn(|i| ((i64::from(c[i]) - i64::from(origin[i])) * i64::from(size)) as f32)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Spans this thread has unpacked from tiles, to compare the work of two builds.
-    pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Unpack a single tile's local spans and local edges into `layer` starting at `base`.
-fn unpack_tile_local(
-    tile: &Tile,
-    packed: &PackedLayer,
-    c: [i32; 3],
-    origin: [i32; 3],
-    size: u32,
-    x0: i32,
-    z0: i32,
-    grid: &Grid,
-    layer: &mut Layer,
-    base: u32,
-    touched: &mut Vec<u32>,
-) -> Result<()> {
-    let k = tile.side;
-    let width = grid.width as i64;
-    let height = grid.height as i64;
-    let off = cell_offset(c, origin, size);
-    let col_count = (k as usize)
-        .checked_mul(k as usize)
-        .ok_or_else(|| "tile column count overflow".to_string())?;
-    let mut col_first = vec![u32::MAX; col_count];
-    let n = packed.len();
-    #[cfg(test)]
-    UNPACKED.set(UNPACKED.get() + n);
-    let mut local_ats = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let lcol = packed.columns[i];
-        if col_first[lcol as usize] == u32::MAX {
-            col_first[lcol as usize] = i as u32;
-        }
-        let lx = (lcol % k) as i64;
-        let lz = (lcol / k) as i64;
-        let gx = (i64::from(c[0]) - i64::from(x0)) * i64::from(k) + lx;
-        let gz = (i64::from(c[2]) - i64::from(z0)) * i64::from(k) + lz;
-        if gx < 0 || gz < 0 || gx >= width || gz >= height {
-            return Err("tile column outside its region".into());
-        }
-        let column = (gz * width + gx) as usize;
-        let lat = packed.local_at(i, k, tile.margin, tile.grid_min, tile.spacing);
-        local_ats.push(lat);
-        let at = [lat[0] + off[0], lat[1] + off[1], lat[2] + off[2]];
-        let span_id = base + i as u32;
-        layer.columns[column].push(span_id);
-        layer.spans.push(Span {
-            column,
-            at,
-            normal: packed.normals[i],
-            support: packed.supports[packed.support_idx[i] as usize].clone(),
-            poly: u32::MAX,
-            first_edge: 0,
-            edges: Edges::new(),
-        });
-    }
-
-    for i in 0..n {
-        let bits = packed.mask[i];
-        if bits == 0 {
-            continue;
-        }
-        let lcol = packed.columns[i];
-        let ux = (lcol % k) as i32;
-        let uz = (lcol / k) as i32;
-        let a_at = local_ats[i];
-        let edges = &mut layer.spans[(base + i as u32) as usize].edges;
-        for bit in BY_COLUMN {
-            if bits & (1u8 << bit) == 0 {
-                continue;
-            }
-            let (dx, dz) = DIRS[bit];
-            let nx = (ux + dx) as u32;
-            let nz = (uz + dz) as u32;
-            let v_local = col_first[(nz * k + nx) as usize];
-            let cost = graph::mm(a_at, local_ats[v_local as usize]).max(1);
-            let sides = if bit >= 4 {
-                let (sa, sb) = if dz > 0 {
-                    (
-                        col_first[(uz as u32 * k + nx) as usize],
-                        col_first[(nz * k + ux as u32) as usize],
-                    )
-                } else {
-                    (
-                        col_first[(nz * k + ux as u32) as usize],
-                        col_first[(uz as u32 * k + nx) as usize],
-                    )
-                };
-                Some([base + sa, base + sb])
-            } else {
-                None
-            };
-            edges.push(Edge {
-                to: base + v_local,
-                cost,
-                link: None,
-                sides,
-            });
-        }
-        edges.sort_by_key(|e| (e.to, e.link, e.sides));
-    }
-
-    for e in &packed.extra {
-        let from = base + e.from;
-        layer.spans[from as usize].edges.push(Edge {
-            to: base + e.to,
-            cost: e.cost,
-            link: None,
-            sides: e.sides.map(|[a, b]| [base + a, base + b]),
-        });
-        touched.push(from);
-    }
-    Ok(())
-}
-
-/// Attach shifted authored links to an assembled/updated region layer.
+/// Attach shifted authored links to a region layer.
 fn attach_region_links(
     layer: &mut Layer,
     region: &Config,
     terrain: Option<&Terrain>,
-    range: &[([i32; 3], u32, u32)],
     joined: &mut BTreeSet<([i32; 3], [i32; 3])>,
-    touched: &mut Vec<u32>,
-) -> Result<()> {
-    layer.links.clear();
+) {
     if region.links.is_empty() {
-        return Ok(());
+        return;
     }
     let grid = layer.grid;
     let radius = layer.profile.radius;
+    // The spans whose steps the links change, with all of these.
+    let mut changed = BTreeMap::<Cell, Edges>::new();
     // Suppress ordinary floor passages crossing non-hop link apertures.
     for link in region.links.iter().filter(|l| !l.kind.hop()) {
         let pad = link.width * 0.5 + radius + grid.spacing[0].max(grid.spacing[1]) * 2. + 0.5;
@@ -633,29 +546,34 @@ fn attach_region_links(
         let mut to_strip = Vec::new();
         for rz in col_z0..=col_z1 {
             for cx in col_x0..=col_x1 {
-                for &u in &layer.columns[rz * grid.width + cx] {
-                    let a_at = layer.spans[u as usize].at;
-                    for e in &layer.spans[u as usize].edges {
-                        if e.link.is_none() && link.crosses(a_at, layer.spans[e.to as usize].at, radius) {
+                for u in layer.column(rz * grid.width + cx) {
+                    let a_at = layer.at(u);
+                    let mut look = |e: Edge| {
+                        if e.link.is_none() && link.crosses(a_at, layer.at(e.to), radius) {
                             to_strip.push((u, e.to));
                         }
+                    };
+                    match changed.get(&u) {
+                        Some(edges) => edges.iter().copied().for_each(&mut look),
+                        None => layer.edges(u).for_each(&mut look),
                     }
                 }
             }
         }
         for (u, v) in to_strip {
-            layer.spans[u as usize].edges.retain(|e| !(e.link.is_none() && e.to == v));
-            layer.spans[v as usize].edges.retain(|e| !(e.link.is_none() && e.to == u));
-            touched.push(u);
-            touched.push(v);
+            for (from, to) in [(u, v), (v, u)] {
+                let edges = changed.entry(from).or_insert_with(|| layer.edges(from).collect());
+                edges.retain(|e| !(e.link.is_none() && e.to == to));
+            }
         }
     }
 
+    let mut links = Vec::with_capacity(region.links.len());
     for (i, link) in region.links.iter().enumerate() {
         let mut pair = layer.links_in_scope(link);
         if let Ok([a, b]) = pair {
-            let start = layer.spans[a as usize].at;
-            let end = layer.spans[b as usize].at;
+            let start = layer.at(a);
+            let end = layer.at(b);
             let cost_res: std::result::Result<u32, &'static str> = if link.kind.hop() {
                 (|| {
                     let fwd = hop::Course::new(&layer.profile.traversal, link.kind, start, end)?;
@@ -722,167 +640,28 @@ fn attach_region_links(
                         link: Some(i as u16),
                         sides: None,
                     };
-                    layer.spans[a as usize].edges.push(edge);
-                    touched.push(a);
+                    changed.entry(a).or_insert_with(|| layer.edges(a).collect()).push(edge);
                     if link.bidirectional {
-                        layer.spans[b as usize].edges.push(Edge { to: a, ..edge });
-                        touched.push(b);
+                        changed.entry(b).or_insert_with(|| layer.edges(b).collect()).push(Edge { to: a, ..edge });
                     }
-                    let ca = range[range.partition_point(|r| r.2 <= a)].0;
-                    let cb = range[range.partition_point(|r| r.2 <= b)].0;
-                    if ca != cb {
+                    if let Some([ca, cb]) = layer.mosaic.as_ref().map(|m| [a, b].map(|id| m.cell(id)))
+                        && ca != cb
+                    {
                         joined.insert((ca.min(cb), ca.max(cb)));
                     }
                 }
             }
         }
-        layer.links.push(pair);
+        links.push(pair);
     }
-    Ok(())
-}
-
-/// Resolve all tile seams, mirror one-sided seam edges, attach links, and finalize indices.
-fn finish_layer_seams(
-    layer: &mut Layer,
-    name: &str,
-    tiles: &[([i32; 3], Arc<Tile>)],
-    bases: &[u32],
-    range: &[([i32; 3], u32, u32)],
-    origin: [i32; 3],
-    size: u32,
-    k: u32,
-    x0: i32,
-    z0: i32,
-    region: &Config,
-    terrain: Option<&Terrain>,
-    joined: &mut BTreeSet<([i32; 3], [i32; 3])>,
-    once: &mut BTreeSet<([i32; 3], [i32; 3])>,
-    touched: &mut Vec<u32>,
-) -> Result<()> {
-    let width = layer.grid.width as i64;
-    let height = layer.grid.height as i64;
-    let place = |c: [i32; 3], col: [i32; 2]| -> Option<usize> {
-        let x = (i64::from(c[0]) - i64::from(x0)) * i64::from(k) + i64::from(col[0]);
-        let z = (i64::from(c[2]) - i64::from(z0)) * i64::from(k) + i64::from(col[1]);
-        (x >= 0 && z >= 0 && x < width && z < height).then(|| (z * width + x) as usize)
-    };
-
-    let mut resolved_seams: Vec<(u32, Edge)> = Vec::new();
-    for (t, (c, tile)) in tiles.iter().enumerate() {
-        let packed = &tile.layers[name];
-        let base = bases[t];
-        let off_y = ((i64::from(c[1]) - i64::from(origin[1])) * i64::from(size)) as f32;
-        let resolve = |v: PackedTarget, layer: &Layer| -> Option<(u32, [i32; 3])> {
-            match v {
-                PackedTarget::Local(i) => Some((base + i, *c)),
-                PackedTarget::Remote(col, local_y) => {
-                    let column = place(*c, col)?;
-                    let world_y = local_y + off_y;
-                    let n = layer.columns[column]
-                        .iter()
-                        .copied()
-                        .map(|n| (n, (layer.spans[n as usize].at[1] - world_y).abs()))
-                        .filter(|v| v.1 <= SEAM)
-                        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))?
-                        .0;
-                    let at = range.partition_point(|r| r.2 <= n);
-                    Some((n, range[at].0))
-                }
-            }
-        };
-
-        let ortho = packed.seams_ortho.iter().map(|s| (s, true));
-        for (s, both) in ortho.chain(packed.seams_once.iter().map(|s| (s, false))) {
-            let Some((to, cell)) = resolve(PackedTarget::Remote(s.col, s.y), layer) else {
-                continue;
-            };
-            let from = base + s.from;
-            if cell != *c {
-                if both {
-                    joined.insert((*c.min(&cell), *c.max(&cell)));
-                } else {
-                    once.insert((*c, cell));
-                }
-            }
-            let edge = Edge {
-                to,
-                cost: s.cost,
-                link: None,
-                sides: None,
-            };
-            layer.spans[from as usize].edges.push(edge);
-            if both {
-                resolved_seams.push((from, edge));
-            }
-            touched.push(from);
-        }
-        for s in &packed.seams_diag {
-            let Some((to, cell)) = resolve(s.to, layer) else {
-                continue;
-            };
-            let (Some(sa), Some(sb)) = (resolve(s.sides[0], layer), resolve(s.sides[1], layer)) else {
-                continue;
-            };
-            let from = base + s.from;
-            if cell != *c {
-                joined.insert((*c.min(&cell), *c.max(&cell)));
-            }
-            let edge = Edge {
-                to,
-                cost: s.cost,
-                link: None,
-                sides: Some([sa.0, sb.0]),
-            };
-            layer.spans[from as usize].edges.push(edge);
-            resolved_seams.push((from, edge));
-            touched.push(from);
-        }
-    }
-
-    // A seam edge baked on one side only still joins both directions, unless
-    // its bake found the way back closed.
-    let mut extra_rev = Vec::new();
-    for (from, e) in resolved_seams {
-        if !layer.spans[e.to as usize]
-            .edges
-            .iter()
-            .any(|f| f.to == from && f.link.is_none() && f.sides.is_some() == e.sides.is_some())
-        {
-            extra_rev.push((
-                e.to,
-                Edge {
-                    to: from,
-                    cost: e.cost,
-                    link: None,
-                    sides: e.sides,
-                },
-            ));
-        }
-    }
-    for (from, e) in extra_rev {
-        layer.spans[from as usize].edges.push(e);
-        touched.push(from);
-    }
-
-    attach_region_links(layer, region, terrain, range, joined, touched)?;
-
-    // Sort and dedup only spans whose edge lists were mutated by seams, extra local edges, or links.
-    touched.sort_unstable();
-    touched.dedup();
-    for &id in touched.iter() {
-        let edges = &mut layer.spans[id as usize].edges;
+    for edges in changed.values_mut() {
         edges.sort_by_key(|e| (e.to, e.link, e.sides));
         edges.dedup_by_key(|e| (e.to, e.link, e.sides));
     }
-
-    let mut offset = 0u32;
-    for span in &mut layer.spans {
-        span.first_edge = offset;
-        offset += span.edges.len() as u32;
+    layer.links = links;
+    if let Some(mosaic) = &mut layer.mosaic {
+        mosaic.relist(&changed);
     }
-    layer.stats.accepted = layer.spans.len();
-    layer.stats.connections = offset as usize;
-    Ok(())
 }
 
 fn prepare_region_config(
@@ -926,19 +705,6 @@ fn prepare_region_config(
     Ok((region, grid, x0, z0))
 }
 
-fn sort_stacked_columns(layer: &mut Layer) {
-    let spans = &layer.spans;
-    for col in &mut layer.columns {
-        if col.len() > 1 {
-            col.sort_by(|&a, &b| {
-                spans[b as usize].at[1]
-                    .total_cmp(&spans[a as usize].at[1])
-                    .then(a.cmp(&b))
-            });
-        }
-    }
-}
-
 /// Join the tiles of the live cells (across all live strata) into a region mesh.
 pub fn assemble(
     config: &Config,
@@ -962,117 +728,11 @@ pub fn assemble_in(
     tiles: &[([i32; 3], Arc<Tile>)],
     exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
 ) -> Result<Mesh> {
-    let (k, _) = side(config, size)?;
-    let cells = tiles.iter().map(|(c, _)| *c).collect::<Vec<_>>();
-    if cells.windows(2).any(|w| w[0] >= w[1]) || tiles.iter().any(|(_, t)| t.side != k) {
-        return Err("navigation tiles must be sorted, unique and baked for this grid".into());
-    }
-    let (region, grid, x0, z0) = prepare_region_config(config, size, origin, initial, &cells)?;
-    let mut layers = BTreeMap::new();
-    let mut joined = BTreeSet::new();
-    let mut once = BTreeSet::new();
-    let mut ranges = BTreeMap::new();
-    let mut touches = BTreeMap::new();
-    let mut total = 0;
-
-    for (name, profile) in &config.profiles {
-        let expected: usize = tiles
-            .iter()
-            .map(|(_, t)| t.layers.get(name).map_or(0, PackedLayer::len))
-            .sum();
-        total += expected;
-        if total > MAX_TILED {
-            return Err(format!(
-                "a streamed region exceeds {MAX_TILED} walk spans. Lower cells.stream budget.maxLive or raise navigation.cell"
-            ));
-        }
-        let mut layer = Layer {
-            grid,
-            profile: profile.clone(),
-            spans: Vec::with_capacity(expected),
-            columns: vec![bake::ColSpans::Empty; grid.count()],
-            polygons: vec![],
-            portals: vec![],
-            lazy: LazyMerge::default(),
-            links: vec![],
-            hops: vec![],
-            free: BTreeSet::new(),
-            spare: BTreeSet::new(),
-            stats: Stats::default(),
-        };
-        let mut bases = Vec::with_capacity(tiles.len());
-        let mut range = Vec::with_capacity(tiles.len());
-        let mut touched = Vec::new();
-        for (c, tile) in tiles {
-            let packed = tile
-                .layers
-                .get(name)
-                .ok_or("navigation tile lacks a profile")?;
-            let base = layer.spans.len() as u32;
-            bases.push(base);
-            range.push((*c, base, base + packed.len() as u32));
-            unpack_tile_local(
-                tile, packed, *c, origin, size, x0, z0, &grid, &mut layer, base, &mut touched,
-            )?;
-        }
-        sort_stacked_columns(&mut layer);
-        finish_layer_seams(
-            &mut layer,
-            name,
-            tiles,
-            &bases,
-            &range,
-            origin,
-            size,
-            k,
-            x0,
-            z0,
-            &region,
-            terrain,
-            &mut joined,
-            &mut once,
-            &mut touched,
-        )?;
-        layers.insert(name.clone(), Arc::new(layer));
-        ranges.insert(name.clone(), range);
-        touches.insert(name.clone(), touched);
-    }
-
-    let digests = tiles.iter().map(|(c, t)| (c, &t.digest)).collect::<Vec<_>>();
-    let revision = world::fingerprint(&("tiled-1", &region, origin, digests));
-    Ok(Mesh {
-        config: region,
-        revision,
-        layers,
-        fixed: Default::default(),
-        fixed_bounds: Default::default(),
-        water_y,
-        tiled: Some(Arc::new(Tiled {
-            origin,
-            size,
-            side: k,
-            cells,
-            joined,
-            once,
-            ranges,
-            touched: touches,
-            exists,
-        })),
-    })
+    join(None, config, size, origin, initial, water_y, terrain, tiles, exists)
 }
 
-#[inline]
-fn intra_cell_edge(e: &Edge, base: u32, end: u32) -> bool {
-    e.link.is_none()
-        && e.to >= base
-        && e.to < end
-        && e.sides
-            .is_none_or(|[a, b]| a >= base && a < end && b >= base && b < end)
-}
-
-/// Incrementally update a tiled region mesh from `prev`, reusing retained cells'
-/// interior spans and sorted local edges and unpacking only newly added cells.
-/// Produces a mesh bit-identical to `assemble_in`.
+/// Join the same tiles as `assemble_in` into the same mesh, sharing with `prev` what the cells hold
+/// that are live in both. The work is that of the cells that came and went and their neighbours.
 pub fn update_in(
     prev: &Mesh,
     config: &Config,
@@ -1084,165 +744,54 @@ pub fn update_in(
     tiles: &[([i32; 3], Arc<Tile>)],
     exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
 ) -> Result<Mesh> {
-    let Some(prev_tiled) = prev.tiled.as_ref() else {
-        return assemble_in(config, size, origin, initial, water_y, terrain, tiles, exists);
-    };
+    join(Some(prev), config, size, origin, initial, water_y, terrain, tiles, exists)
+}
+
+fn join(
+    prev: Option<&Mesh>,
+    config: &Config,
+    size: u32,
+    origin: [i32; 3],
+    initial: [i32; 3],
+    water_y: f32,
+    terrain: Option<&Terrain>,
+    tiles: &[([i32; 3], Arc<Tile>)],
+    exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
+) -> Result<Mesh> {
     let (k, _) = side(config, size)?;
-    if prev_tiled.size != size || prev_tiled.side != k {
-        return assemble_in(config, size, origin, initial, water_y, terrain, tiles, exists);
-    }
     let cells = tiles.iter().map(|(c, _)| *c).collect::<Vec<_>>();
     if cells.windows(2).any(|w| w[0] >= w[1]) || tiles.iter().any(|(_, t)| t.side != k) {
         return Err("navigation tiles must be sorted, unique and baked for this grid".into());
     }
+    let prev = prev.filter(|p| p.tiled.as_ref().is_some_and(|t| t.size == size && t.side == k));
     let (region, grid, x0, z0) = prepare_region_config(config, size, origin, initial, &cells)?;
-    let same_origin = prev_tiled.origin == origin;
-    let prev_x0 = prev_tiled.cells.iter().map(|c| c[0]).min().unwrap_or(x0);
-    let prev_z0 = prev_tiled.cells.iter().map(|c| c[2]).min().unwrap_or(z0);
-    let col_x_shift = (i64::from(prev_x0) - i64::from(x0)) * i64::from(k);
-    let col_z_shift = (i64::from(prev_z0) - i64::from(z0)) * i64::from(k);
-    let width = grid.width as i64;
-    let height = grid.height as i64;
-
     let mut layers = BTreeMap::new();
     let mut joined = BTreeSet::new();
     let mut once = BTreeSet::new();
     let mut ranges = BTreeMap::new();
-    let mut touches = BTreeMap::new();
     let mut total = 0;
 
     for (name, profile) in &config.profiles {
-        let Some(prev_layer) = prev.layers.get(name) else {
-            return assemble_in(config, size, origin, initial, water_y, terrain, tiles, exists);
-        };
-        let Some(prev_range) = prev_tiled.ranges.get(name) else {
-            return assemble_in(config, size, origin, initial, water_y, terrain, tiles, exists);
-        };
-        let expected: usize = tiles
-            .iter()
-            .map(|(_, t)| t.layers.get(name).map_or(0, PackedLayer::len))
-            .sum();
-        total += expected;
+        let mut pieces = Vec::with_capacity(tiles.len());
+        for (c, tile) in tiles {
+            let piece = tile.layers.get(name).ok_or("navigation tile lacks a profile")?;
+            total += piece.len();
+            pieces.push((*c, piece.clone()));
+        }
         if total > MAX_TILED {
             return Err(format!(
                 "a streamed region exceeds {MAX_TILED} walk spans. Lower cells.stream budget.maxLive or raise navigation.cell"
             ));
         }
-        let prev_touched = prev_tiled.touched.get(name).map_or(&[][..], |v| v);
-        let prev_w = prev_layer.grid.width;
-        let same_grid = prev_x0 == x0 && prev_z0 == z0 && prev_w == grid.width;
-        let mut layer = Layer {
-            grid,
-            profile: profile.clone(),
-            spans: Vec::with_capacity(expected),
-            columns: vec![bake::ColSpans::Empty; grid.count()],
-            polygons: vec![],
-            portals: vec![],
-            lazy: LazyMerge::default(),
-            links: vec![],
-            hops: vec![],
-            free: BTreeSet::new(),
-            spare: BTreeSet::new(),
-            stats: Stats::default(),
-        };
-        let mut bases = Vec::with_capacity(tiles.len());
-        let mut range = Vec::with_capacity(tiles.len());
-        let mut touched = Vec::new();
-
-        for (c, tile) in tiles {
-            let packed = tile
-                .layers
-                .get(name)
-                .ok_or("navigation tile lacks a profile")?;
-            let new_base = layer.spans.len() as u32;
-            let len = packed.len() as u32;
-            bases.push(new_base);
-            range.push((*c, new_base, new_base + len));
-
-            // Check if this cell was present in `prev` and can reuse its interior spans & edges.
-            if let Ok(pi) = prev_range.binary_search_by_key(c, |r| r.0)
-                && prev_range[pi].2 - prev_range[pi].1 == len
-            {
-                let old_base = prev_range[pi].1;
-                let old_end = prev_range[pi].2;
-                let delta = i64::from(new_base) - i64::from(old_base);
-                let off = if same_origin {
-                    [0.; 3]
-                } else {
-                    cell_offset(*c, origin, size)
-                };
-                let moved = |v: u32| (i64::from(v) + delta) as u32;
-                let first = prev_touched.partition_point(|&s| s < old_base);
-                let mut touched = prev_touched[first..].iter().copied().peekable();
-                for i in 0..len as usize {
-                    let prev_s = &prev_layer.spans[old_base as usize + i];
-                    let column = if same_grid {
-                        prev_s.column
-                    } else {
-                        let gx = (prev_s.column % prev_w) as i64 + col_x_shift;
-                        let gz = (prev_s.column / prev_w) as i64 + col_z_shift;
-                        if gx < 0 || gz < 0 || gx >= width || gz >= height {
-                            return Err("tile column outside its region".into());
-                        }
-                        (gz * width + gx) as usize
-                    };
-                    // On rebase, recompute `at` directly from tile-local + new_off so
-                    // binary32 rounding is bit-identical to a fresh `assemble_in`.
-                    let at = if same_origin {
-                        prev_s.at
-                    } else {
-                        let lat = packed.local_at(i, k, tile.margin, tile.grid_min, tile.spacing);
-                        [lat[0] + off[0], lat[1] + off[1], lat[2] + off[2]]
-                    };
-                    let mut edges = Edges::from_slice(&prev_s.edges);
-                    if touched.next_if_eq(&(old_base + i as u32)).is_some() {
-                        edges.retain(|e| intra_cell_edge(e, old_base, old_end));
-                    }
-                    if delta != 0 {
-                        for e in &mut edges {
-                            e.to = moved(e.to);
-                            e.sides = e.sides.map(|v| v.map(moved));
-                        }
-                    }
-                    let span_id = new_base + i as u32;
-                    layer.columns[column].push(span_id);
-                    layer.spans.push(Span {
-                        column,
-                        at,
-                        normal: prev_s.normal,
-                        support: prev_s.support.clone(),
-                        poly: u32::MAX,
-                        first_edge: 0,
-                        edges,
-                    });
-                }
-            } else {
-                unpack_tile_local(
-                    tile, packed, *c, origin, size, x0, z0, &grid, &mut layer, new_base, &mut touched,
-                )?;
-            }
-        }
-        sort_stacked_columns(&mut layer);
-        finish_layer_seams(
-            &mut layer,
-            name,
-            tiles,
-            &bases,
-            &range,
-            origin,
-            size,
-            k,
-            x0,
-            z0,
-            &region,
-            terrain,
-            &mut joined,
-            &mut once,
-            &mut touched,
-        )?;
+        let known = prev.and_then(|p| p.layers.get(name)?.mosaic.as_ref());
+        let mosaic = Mosaic::new(known, pieces, &grid, k, origin, size, [x0, z0]);
+        mosaic.joins(&mut joined, &mut once);
+        ranges.insert(name.clone(), mosaic.ranges());
+        let mut layer = Layer { mosaic: Some(mosaic), ..Layer::empty(grid, profile) };
+        attach_region_links(&mut layer, &region, terrain, &mut joined);
+        layer.stats.accepted = layer.len();
+        layer.stats.connections = layer.mosaic.as_ref().map_or(0, Mosaic::steps);
         layers.insert(name.clone(), Arc::new(layer));
-        ranges.insert(name.clone(), range);
-        touches.insert(name.clone(), touched);
     }
 
     let digests = tiles.iter().map(|(c, t)| (c, &t.digest)).collect::<Vec<_>>();
@@ -1262,7 +811,6 @@ pub fn update_in(
             joined,
             once,
             ranges,
-            touched: touches,
             exists,
         })),
     })

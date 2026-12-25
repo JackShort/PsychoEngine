@@ -9,8 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Historical Phase 1 custom-material count constant (no longer enforced as a hard
 /// project limit since Phase 2 compiles each programmable Master Material individually).
 pub const MAX_CUSTOM_MATERIALS: usize = 64;
-pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048; // 32 KiB uniform buffer
+/// Rows that the materials of a project may take together, and the table that a bake reads. What actors
+/// change at run time comes on top: the renderer's own table grows with it.
+pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048;
 pub const MAX_MATERIAL_FUNCTIONS: usize = 1024;
+/// The parameters of all materials in a frame, as the renderer's `CustomMaterials` packs them. No base points
+/// past the end, so nothing has to be clamped.
+const PARAM_TABLE_WGSL: &str = "struct OEMaterialParamTable { data: array<vec4f> }
+@group(0) @binding(16) var<storage, read> oe_mat_params: OEMaterialParamTable;
+";
 pub const MAX_REPEAT_ITERATIONS: u32 = 1024;
 pub const MATERIAL_STDLIB_WGSL: &str = include_str!("stdlib.wgsl");
 
@@ -445,13 +452,12 @@ fn emit_params_struct_named(
     out.push_str("}\n");
 
     if with_unpacker {
-        let last_idx = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32;
         out.push_str(&format!(
             "fn {unpacker_name}(base: u32) -> {struct_name} {{\n"
         ));
         for row in 0..layout.vec4_count {
             out.push_str(&format!(
-                "    let oe_r{row} = oe_mat_params.data[min(base + {row}u, {last_idx}u)];\n"
+                "    let oe_r{row} = oe_mat_params.data[base + {row}u];\n"
             ));
         }
         out.push_str(&format!("    return {struct_name}(\n"));
@@ -817,10 +823,7 @@ pub fn compile_master_shader(
 
     // 1. Build /*OE_CUSTOM_MATERIAL_DECLS*/
     let mut decls = String::new();
-    decls.push_str(&format!(
-        "struct OEMaterialParamTable {{ data: array<vec4f, {MAX_MATERIAL_PARAMS_VEC4}> }}\n"
-    ));
-    decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
+    decls.push_str(PARAM_TABLE_WGSL);
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
     if has_fragment {
@@ -1096,10 +1099,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
 
     // 1. Build /*OE_CUSTOM_MATERIAL_DECLS*/
     let mut decls = String::new();
-    decls.push_str(&format!(
-        "struct OEMaterialParamTable {{ data: array<vec4f, {MAX_MATERIAL_PARAMS_VEC4}> }}\n"
-    ));
-    decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
+    decls.push_str(PARAM_TABLE_WGSL);
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
     decls.push_str(MAIN_DEPTH_FADE_WGSL);
@@ -1593,7 +1593,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         Ok(module)
     }
 
-    fn eval_const_int(
+    pub(crate) fn eval_const_int(
         module: &naga::Module,
         exprs: &naga::Arena<E>,
         h: Handle<E>,
@@ -1775,6 +1775,40 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         if step >= 1 { Some(step) } else { None }
     }
 
+    /// The variable that a loop counts, the number where it stops and the rest
+    /// of its body, when it stops at a number.
+    fn loop_bound<'a>(
+        module: &naga::Module,
+        func: &naga::Function,
+        body: &'a naga::Block,
+        break_if: Option<Handle<E>>,
+    ) -> Option<(Handle<LocalVariable>, i64, &'a [S])> {
+        if let Some(cond) = break_if {
+            let (lv, upper) = extract_upper_bound(module, func, cond, true)?;
+            return Some((lv, upper, &body[..]));
+        }
+        let first_idx = body.iter().position(|s| !matches!(s, S::Emit(_)))?;
+        let S::If { condition, accept, reject } = &body[first_idx] else { return None };
+        let break_when_true = if is_empty_block(accept) && is_single_break_block(reject) {
+            false
+        } else if is_empty_block(reject) && is_single_break_block(accept) {
+            true
+        } else {
+            return None;
+        };
+        let (lv, upper) = extract_upper_bound(module, func, *condition, break_when_true)?;
+        Some((lv, upper, &body[first_idx + 1..]))
+    }
+
+    pub(crate) fn loop_counter(
+        module: &naga::Module,
+        func: &naga::Function,
+        body: &naga::Block,
+        break_if: Option<Handle<E>>,
+    ) -> Option<Handle<LocalVariable>> {
+        loop_bound(module, func, body, break_if).map(|(lv, ..)| lv)
+    }
+
     /// Validates that a user `Statement::Loop` matches a constant-bound `for`
     /// loop (`init -> upper_exclusive` with constant positive `step`, counter
     /// unmutated in loop body) and returns `(iterations, remaining_body_slice)`.
@@ -1787,37 +1821,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         local_consts: &BTreeMap<Handle<LocalVariable>, Option<i64>>,
     ) -> crate::Result<(u32, &'a [S])> {
         let err_unbounded = || {
-            "unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 64 iterations) or // oe:repeat N var ... // oe:end".to_string()
+            "unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 1024 iterations) or // oe:repeat N var ... // oe:end".to_string()
         };
 
-        let (loop_var, upper_exclusive, body_tail): (Handle<LocalVariable>, i64, &'a [S]) =
-            if let Some(cond) = break_if {
-                let (lv, upper) = extract_upper_bound(module, func, cond, true)
-                    .ok_or_else(err_unbounded)?;
-                (lv, upper, &body[..])
-            } else {
-                let Some(first_idx) = body.iter().position(|s| !matches!(s, S::Emit(_))) else {
-                    return Err(err_unbounded());
-                };
-                let S::If {
-                    condition,
-                    accept,
-                    reject,
-                } = &body[first_idx]
-                else {
-                    return Err(err_unbounded());
-                };
-                let (lv, upper) = if is_empty_block(accept) && is_single_break_block(reject) {
-                    extract_upper_bound(module, func, *condition, false)
-                        .ok_or_else(err_unbounded)?
-                } else if is_empty_block(reject) && is_single_break_block(accept) {
-                    extract_upper_bound(module, func, *condition, true)
-                        .ok_or_else(err_unbounded)?
-                } else {
-                    return Err(err_unbounded());
-                };
-                (lv, upper, &body[first_idx + 1..])
-            };
+        let (loop_var, upper_exclusive, body_tail) =
+            loop_bound(module, func, body, break_if).ok_or_else(err_unbounded)?;
 
         let step = extract_continuing_increment(module, func, continuing, loop_var)
             .ok_or_else(err_unbounded)?;
@@ -1974,6 +1982,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         func: &'a naga::Function,
         trusted_stdlib: bool,
         fn_costs: &'a BTreeMap<Handle<naga::Function>, u32>,
+        expr_costs: &'a [u32],
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1992,7 +2001,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         let mut cost = 0u32;
         for stmt in stmts {
             let c = match stmt {
-                S::Emit(_) => 0,
+                S::Emit(range) => range
+                    .clone()
+                    .fold(0u32, |sum, h| sum.saturating_add(ctx.expr_costs[h.index()])),
                 S::Return { .. } => 1,
                 S::Store { pointer, value } => {
                     let lv = resolve_local_pointer(ctx.func, *pointer).ok_or_else(|| {
@@ -2185,9 +2196,10 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             ));
         }
 
-        let mut expr_cost = 0u32;
-        for (_, expr) in func.expressions.iter() {
-            let c = match expr {
+        // Counted where they are evaluated, so that a loop multiplies them.
+        let mut expr_costs = vec![0u32; func.expressions.len()];
+        for (h, expr) in func.expressions.iter() {
+            expr_costs[h.index()] = match expr {
                 E::Literal(_)
                 | E::Constant(_)
                 | E::ZeroValue(_)
@@ -2220,7 +2232,6 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                     );
                 }
             };
-            expr_cost = expr_cost.saturating_add(c);
         }
 
         let mut local_consts: BTreeMap<Handle<LocalVariable>, Option<i64>> = BTreeMap::new();
@@ -2245,16 +2256,16 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             func,
             trusted_stdlib,
             fn_costs,
+            expr_costs: &expr_costs,
         };
-        let stmt_cost = walk_stmts(&ctx, &func.body, 0, false, false, 1, &mut local_consts)?;
-        Ok(expr_cost.saturating_add(stmt_cost))
+        walk_stmts(&ctx, &func.body, 0, false, false, 1, &mut local_consts)
     }
 
     fn validate_isolated_module(
         source: &str,
         allowed_user_fns: &BTreeSet<String>,
         stage: ValidationStage,
-    ) -> crate::Result<BTreeMap<String, u32>> {
+    ) -> crate::Result<(BTreeMap<String, u32>, naga::Module)> {
         let module = compile_naga(source)?;
 
         if !module.global_variables.is_empty() || !module.overrides.is_empty() {
@@ -2366,7 +2377,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             fn_costs.insert(h, cost);
             named_costs.insert(name.to_string(), cost);
         }
-        Ok(named_costs)
+        Ok((named_costs, module))
     }
 
     fn isolated_prelude() -> String {
@@ -2391,7 +2402,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         f: &MaterialFunction,
         all_fns: &BTreeMap<String, MaterialFunction>,
         stage: ValidationStage,
-    ) -> crate::Result<u32> {
+    ) -> crate::Result<(u32, Vec<Value>)> {
         if !valid_wgsl_ident(id) || is_reserved_material_fn_name(id) {
             return Err(format!(
                 "materialFunction {id:?}: invalid or reserved WGSL function identifier"
@@ -2428,8 +2439,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             allowed.insert(fn_name.to_string());
         }
 
-        let costs = validate_isolated_module(&src, &allowed, stage)?;
-        Ok(*costs.get(id).unwrap_or(&0))
+        let (costs, module) = validate_isolated_module(&src, &allowed, stage)?;
+        let warnings = crate::lost_stores::warnings(&module, &src, id, &f.body, &format!("materialFunctions.{id}.body"));
+        Ok((*costs.get(id).unwrap_or(&0), warnings))
     }
 
     /// Validates a single reusable `MaterialFunction` against the stdlib and its
@@ -2439,6 +2451,15 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         f: &MaterialFunction,
         all_fns: &BTreeMap<String, MaterialFunction>,
     ) -> crate::Result<u32> {
+        check_function(id, f, all_fns).map(|(cost, _)| cost)
+    }
+
+    /// The same with what works but may go wrong on some computers.
+    pub fn check_function(
+        id: &str,
+        f: &MaterialFunction,
+        all_fns: &BTreeMap<String, MaterialFunction>,
+    ) -> crate::Result<(u32, Vec<Value>)> {
         validate_function_for_stage(id, f, all_fns, ValidationStage::Fragment)
     }
 
@@ -2508,6 +2529,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         )?;
 
         let mut total_ops = 0u32;
+        let mut warnings = vec![];
         if m.has_fragment() {
             let mut src = isolated_prelude();
             let mut allowed = BTreeSet::new();
@@ -2541,11 +2563,18 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                 allowed.insert("oe_custom_mask_0".to_string());
             }
 
-            let costs = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
+            let (costs, module) = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
                 .map_err(|e| format!("material {id}: {e}"))?;
+            for (hook, body) in [("surface", &m.surface), ("mask", &m.mask)] {
+                if let Some(body) = body {
+                    let (name, path) = (format!("oe_custom_{hook}_0"), format!("materials.{id}.{hook}"));
+                    warnings.extend(crate::lost_stores::warnings(&module, &src, &name, body, &path));
+                }
+            }
             let surface_ops = costs.get("oe_custom_surface_0").copied().unwrap_or(0);
             let mask_ops = costs.get("oe_custom_mask_0").copied().unwrap_or(0);
             total_ops = surface_ops.saturating_add(mask_ops);
+            warnings.extend(cost_warning(id, surface_ops, mask_ops));
         }
 
         let mut vertex_ops = 0u32;
@@ -2592,7 +2621,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 "#,
             );
 
-            let v_costs = validate_isolated_module(
+            let (v_costs, module) = validate_isolated_module(
                 &vsrc,
                 &v_allowed,
                 ValidationStage::Vertex {
@@ -2601,6 +2630,8 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             )
             .map_err(|e| format!("material {id} vertex: {e}"))?;
             vertex_ops = v_costs.get("oe_custom_vertex_0").copied().unwrap_or(0);
+            let path = format!("materials.{id}.vertex");
+            warnings.extend(crate::lost_stores::warnings(&module, &vsrc, "oe_custom_vertex_0", vertex_src, &path));
         }
 
         let mut report = json!({
@@ -2619,8 +2650,49 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         if let Some(fp) = master_shader_fingerprint_parts(m, all_fns) {
             report["shaderFingerprint"] = json!(hex32(&fp));
         }
+        if !warnings.is_empty() {
+            report["warnings"] = json!(warnings);
+        }
 
         Ok(report)
+    }
+
+    /// Counted operations per pixel from which a material is called out. On an
+    /// RTX 4090 Laptop GPU a million of them took 10 ms over 640x360 pixels, so
+    /// these take about 40 ms over 2560x1440. The loops that the rules allow come
+    /// to more than a hundred million, and a driver resets the card when one
+    /// draw runs for about two seconds.
+    const DEAR_MATERIAL: u32 = 250_000;
+
+    fn cost_warning(id: &str, surface: u32, mask: u32) -> Option<Value> {
+        let total = surface.saturating_add(mask);
+        if total <= DEAR_MATERIAL {
+            return None;
+        }
+        let hook = if mask > surface { "mask" } else { "surface" };
+        let seconds = f64::from(total) * 1.6e-7;
+        let time = if seconds < 1. { format!("{:.0} ms", seconds * 1000.) } else { format!("{seconds:.0} seconds") };
+        Some(json!({"rule":"shader.cost","path":format!("materials.{id}.{hook}"),"operationsPerPixel":total,
+            "message":format!("material {id} counts about {:.1} million operations for each pixel. Where it fills a 2560x1440 picture, a fast laptop card needs roughly {time} a frame, others many times that, and a driver resets the card when one draw runs for about two seconds. Use fewer turns in its loops, or bake it into textures with material.bake", f64::from(total) / 1e6)}))
+    }
+
+    /// What the shaders of a project may do wrong on some computers. A body that
+    /// does not compile is left to the other checks.
+    pub fn shader_warnings(project: &crate::Project) -> Vec<Value> {
+        let mut out = vec![];
+        for (id, f) in project.material_functions.iter().filter(|(_, f)| f.body.contains('[')) {
+            out.extend(check_function(id, f, &project.material_functions).map(|(_, w)| w).unwrap_or_default());
+        }
+        for (id, m) in &project.materials {
+            // Others can neither lose a store nor cost much.
+            let suspect = |body: &String| ["[", "for", "oe:repeat"].iter().any(|sign| body.contains(sign));
+            if !m.functions.is_empty() || [&m.surface, &m.mask, &m.vertex].into_iter().flatten().any(suspect) {
+                let mut report = validate_material(id, m, &project.material_functions).unwrap_or_default();
+                out.extend(report["warnings"].as_array_mut().map(std::mem::take).unwrap_or_default());
+            }
+        }
+        out.extend(project.game.gpu.iter().flat_map(|g| g.warnings()));
+        out
     }
 
     /// Validates all `material_functions`, `materials`, and `material_instances` in
@@ -2705,8 +2777,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 
 #[cfg(feature = "compiler")]
 pub use validator::{
-    is_function_vertex_safe, validate_function, validate_material, validate_project_materials,
+    check_function, is_function_vertex_safe, shader_warnings, validate_function, validate_material,
+    validate_project_materials,
 };
+#[cfg(feature = "compiler")]
+pub(crate) use validator::{eval_const_int, loop_counter};
 
 #[cfg(test)]
 mod tests {
@@ -2714,6 +2789,35 @@ mod tests {
     #[cfg(feature = "compiler")]
     use crate::materials::presets::{starter_functions, starter_materials};
     use crate::materials::{BlendMode, FnParam, MaterialInstance, WgslType};
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn a_very_expensive_material_is_named_with_its_cost() {
+        let costs = |surface: &str| {
+            let mut p = crate::fixtures::example();
+            let m = MaterialAsset { surface: Some(format!("var o = oe_surface(p);\nvar a = 0.0;\n{surface}\no.base = vec3f(a);\nreturn o;")), ..Default::default() };
+            let ops = validate_material("mine", &m, &p.material_functions).unwrap()["operationsPerPixel"].as_u64().unwrap();
+            p.materials.insert("mine".into(), m);
+            (ops, shader_warnings(&p))
+        };
+        let line = "a += oe_voronoi2(p.uv * (f32(i) + 1.7)).x;";
+        let (few, none) = costs(&format!("for (var i = 0u; i < 8u; i++) {{ {line} }}"));
+        assert!(none.is_empty(), "{none:?}");
+        // The maths in a loop counts once a turn.
+        let (more, _) = costs(&format!("for (var i = 0u; i < 80u; i++) {{ {line} }}"));
+        assert!((9 * few..11 * few).contains(&more), "{few} {more}");
+        // As much as the rules allow.
+        let (most, found) = costs(&format!("for (var i = 0u; i < 1024u; i++) {{ for (var k = 0u; k < 64u; k++) {{ {line} }} }}"));
+        assert_eq!((found.len(), &found[0]["rule"], &found[0]["path"], found[0]["operationsPerPixel"].as_u64()), (1, &serde_json::json!("shader.cost"), &serde_json::json!("materials.mine.surface"), Some(most)), "{found:?}");
+        let text = found[0]["message"].as_str().unwrap();
+        assert!(most > 100_000_000 && text.contains("material mine") && text.contains("seconds a frame") && text.contains("material.bake"), "{most} {text}");
+        // Nothing that comes with the engine is near that.
+        let functions = starter_functions();
+        for (id, m) in starter_materials() {
+            let ops = validate_material(&id, &m, &functions).unwrap()["operationsPerPixel"].as_u64().unwrap();
+            assert!(ops < 60_000, "{id} {ops}");
+        }
+    }
 
     #[test]
     fn layout_and_pack_instance_params_are_deterministic_and_packed() {

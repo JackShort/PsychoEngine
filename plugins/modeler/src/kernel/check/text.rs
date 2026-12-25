@@ -50,6 +50,13 @@ pub fn names<S: AsRef<str>>(all: &[S]) -> String {
         }
     }
 }
+/// `a, b and c`.
+pub fn listed(all: &[String]) -> String {
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => all.concat(),
+    }
+}
 /// One length, or the range when a group differs.
 pub fn range(all: impl Iterator<Item = f64> + Clone) -> String {
     let (lo, hi) = all.fold((f64::INFINITY, 0f64), |(a, b), x| (a.min(x), b.max(x)));

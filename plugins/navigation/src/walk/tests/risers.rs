@@ -256,9 +256,81 @@ fn two_tiles(c: &Config, t: &Terrain, p: &Physics) -> Mesh {
     // The second cell may also arrive later.
     let first = join(&tiles[..1]);
     let grown = tiles::update_in(&first, c, 4, [0; 3], [0; 3], -2., None, &tiles, exists.clone()).unwrap();
-    let edges = |m: &Mesh| m.layers["walk"].spans.iter().map(|s| json!(s.edges[..])).collect::<Vec<_>>();
+    let edges = |m: &Mesh| {
+        let l = &m.layers["walk"];
+        (0..l.len() as Cell).map(|k| l.edges(k).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
     assert_eq!(edges(&mesh), edges(&grown));
     mesh
+}
+
+/// Every floor of a mesh within a distance along X and Z, with its steps there, whatever the IDs are.
+fn floors(m: &Mesh, half: f32) -> Vec<String> {
+    let l = &m.layers["walk"];
+    let within = |n: &Cell| l.at(*n)[0].abs() < half && l.at(*n)[2].abs() < half;
+    let foot = |n: Cell| l.at(n);
+    (0..l.grid.count())
+        .flat_map(|column| l.column(column))
+        .filter(within)
+        .map(|n| {
+            let mut steps = l
+                .edges(n)
+                .filter(|e| within(&e.to))
+                .map(|e| format!("{:?} {} {:?}", foot(e.to), e.cost, e.sides.map(|s| s.map(foot))))
+                .collect::<Vec<_>>();
+            steps.sort();
+            let v = l.span(n);
+            format!("{:?} {:?} {} {steps:?}", v.at, v.normal, v.support)
+        })
+        .collect()
+}
+
+#[test]
+fn joined_tiles_hold_the_floors_and_steps_of_a_whole_bake() {
+    // Nine cells of 8 m. The bodies lie on and over the lines between them, at places that a shift
+    // by a cell doesn't round.
+    let mut p = Physics::default();
+    for (name, at, half) in [
+        ("bridge", [4., 3., 4.], [3., 0.125, 3.]),
+        ("deck", [4., 5.5, 4.], [1.5, 0.125, 5.]),
+        ("step", [4., 0.125, -2.], [1.5, 0.125, 1.]),
+        ("wall", [-4., 1., 0.], [0.25, 1., 2.]),
+        // A step that is open only down, as its lintel is lower than a head on it.
+        ("upper", [0., 0.125, -5.75], [1., 0.125, 1.75]),
+        ("lintel", [0., 2.5, -3.5], [1., 0.5625, 0.125]),
+    ] {
+        wall(&mut p, name, BodyKind::Static, at, half);
+    }
+    let c = |half: i32| parse::<Config>(json!({"bounds":[-half,-half,half,half],"avoidance":{"enabled":false}}));
+    let t = flat();
+    // The bake keeps a body clear of its bounds.
+    let whole = floors(&Mesh::bake(&c(14), &t, -20., &p).unwrap(), 12.);
+    let tiles = (-1..=1)
+        .flat_map(|x| (-1..=1).map(move |z| [x, 0, z]))
+        .map(|cell| {
+            let mut own = Physics::default();
+            for (id, pose) in p.poses() {
+                let [x, y, z] = pose.translation;
+                let at = [x - 8. * cell[0] as f32, y, z - 8. * cell[2] as f32];
+                own.insert(id, p.body(id).unwrap(), at, pose.rotation).unwrap();
+            }
+            (cell, Arc::new(tiles::bake(&c(4), 8, &t, -20., &own).unwrap()))
+        })
+        .collect::<Vec<_>>();
+    let exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync> = Arc::new(|_| true);
+    let mut mesh = tiles::assemble(&c(4), 8, [0; 3], -20., &tiles, exists.clone()).unwrap();
+    assert!(!mesh.tiled.as_ref().unwrap().once.is_empty());
+    assert!(whole.len() > 48 * 48);
+    assert_eq!(floors(&mesh, 12.), whole);
+    // Also when any of them goes and comes back.
+    for gone in 0..tiles.len() {
+        let mut some = tiles.clone();
+        some.remove(gone);
+        for live in [&some, &tiles] {
+            mesh = tiles::update_in(&mesh, &c(4), 8, [0; 3], [0; 3], -20., None, live, exists.clone()).unwrap();
+        }
+        assert_eq!(floors(&mesh, 12.), whole, "{gone}");
+    }
 }
 
 #[test]

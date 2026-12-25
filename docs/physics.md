@@ -114,7 +114,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | [Compound body](compound.md) | [Two-part example](compound.md#inspect-the-geometry-before-placing-it) | Use `type:"compound"` and `parts` with 1–16 convex, cylinder or cone solids in the same local frame. Shared boundaries are allowed. Openings remain clear. |
 | Mesh | `{"type":"mesh","vertices":[[0,0,0],[1,0,0],[0,0,1]],"triangles":[[0,1,2]]}` | Two-sided triangles with zero-based indices on a static or kinematic body. Use 3–65,536 vertices and 1–131,072 nondegenerate triangles. A [triangle tree](collision-shapes.md#large-meshes) keeps contacts, sweeps and queries near the triangles they touch. A kinematic mesh can move and turn. Meshes do not collide with each other. |
 
-Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfHeight`. Mesh and solid coordinates stay within ±1,000 m. Measure solid volume, centroid and automatic inertia with `geometry.convex` or `geometry.compound`. The mesh index is built in local space, shared across cloned snapshots and rebuilt on restore.
+Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfHeight`. Mesh and solid coordinates stay within ±1,000 m. Measure solid volume, centroid and automatic inertia with `geometry.convex` or `geometry.compound`. The mesh index is built in local space. Bodies with the same mesh [share it](collision-shapes.md#large-meshes).
 
 ## Motion and contacts
 

@@ -9,7 +9,7 @@ use crate::kernel::{
 use glam::{DVec2, DVec3};
 use std::collections::{BTreeMap, VecDeque};
 
-pub fn mesh(points: &[Point3], faces: &[Vec<u32>], names: &[String]) -> Result<Solid> {
+pub fn mesh(points: &[Point3], faces: &[Vec<u32>], names: &[String], crease: Option<f64>) -> Result<Solid> {
     for (i, p) in points.iter().enumerate() {
         finite(&format!("points[{i}]"), p)?;
     }
@@ -23,6 +23,9 @@ pub fn mesh(points: &[Point3], faces: &[Vec<u32>], names: &[String]) -> Result<S
             format!("There are {} names for {} faces. Give one name for all, or one for each face.", names.len(), faces.len()),
         )
         .fix("repeat a name to put several faces on one surface"));
+    }
+    if let Some(c) = crease.filter(|c| !(0. ..=180.).contains(c)) {
+        return Err(Fault::new("out_of_range", format!("mesh() crease is {c}. It is the angle in degrees above which an edge is hard, from 0 to 180.")).fix("crease: 40"));
     }
     let points: Vec<DVec3> = points.iter().map(|&p| DVec3::from_array(p)).collect();
     let mut faces = joined(&points, faces)?;
@@ -40,10 +43,13 @@ pub fn mesh(points: &[Point3], faces: &[Vec<u32>], names: &[String]) -> Result<S
     if s.volume() < 0. {
         s.turn();
     }
-    // Sharp edges inside one name come from the angle between faces.
-    flatten(&mut s);
+    // Sharp edges inside one name come from the angle between faces. Whoever
+    // gives that angle means every edge.
+    if crease.is_none() {
+        flatten(&mut s);
+    }
     for x in s.surfaces.iter_mut().filter(|x| x.kind == SurfaceKind::Curved) {
-        x.kind = SurfaceKind::Free;
+        (x.kind, x.crease) = (SurfaceKind::Free, crease);
     }
     Ok(s)
 }

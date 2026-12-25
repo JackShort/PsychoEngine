@@ -123,7 +123,8 @@ pub(super) struct Module<'a> {
     pub name: &'a str,
     pub batch: bool,
     pub hooks: &'a Set<String>,
-    pub free: Vec<(&'a str, &'a [Handle])>,
+    /// Whether it may spawn from a pool. Then the kit asks for the free actors, one at a time.
+    pub pooled: bool,
 }
 pub(super) struct Frame<'a> {
     /// Nothing for the world.
@@ -142,7 +143,7 @@ impl Frame<'_> {
             out.put("module", m.name)?;
             out.put("batch", &m.batch)?;
             out.put("hooks", m.hooks)?;
-            out.put("free", &Pools(&m.free))?;
+            out.json("free", &if m.pooled { Value::Null } else { json!({}) })?;
         }
         for (key, v) in &self.shared {
             out.json(key, v)?;
@@ -162,12 +163,6 @@ impl Frame<'_> {
         });
         frame.insert("rows".into(), Value::Array(rows.collect::<Result<_>>()?));
         Ok(Value::Object(frame))
-    }
-}
-struct Pools<'a>(&'a [(&'a str, &'a [Handle])]);
-impl Serialize for Pools<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.collect_map(self.0.iter().copied())
     }
 }
 impl CallFrame for Frame<'_> {
@@ -218,7 +213,7 @@ mod tests {
         let frames = [
             Frame { module: None, shared: shared.clone(), plugins: Map::new(), mode: "step", rows: vec![row(None)] },
             Frame {
-                module: Some(Module { name: "m", batch: true, hooks: &hooks, free: vec![("pool", std::slice::from_ref(&me)), ("none", &[])] }),
+                module: Some(Module { name: "m", batch: true, hooks: &hooks, pooled: true }),
                 shared, plugins: Map::from_iter([("p".to_owned(), json!({"q":"query"}))]), mode: "step", rows: vec![row(Some(bound)), row(None)],
             },
         ];

@@ -479,6 +479,7 @@ async function testSpatialAudioWiring(ctx) {
   let measureCalls = 0
   fs.writeFileSync(path.join(stage, 'audio.mjs'), `
     export const audioConfig = a => a || {};
+    export const words = text => text;
     export class Mixer {
       constructor(cfg, settings, build, caption, mod, plugins) {
         globalThis.__projMixerArgs = {cfg, mod};

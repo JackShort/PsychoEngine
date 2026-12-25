@@ -337,7 +337,7 @@ impl Renderer {
         let started = super::super::super::timestamp();
         let volumes = Volumes::gather(&self.native_plugins, &crate::plugin::TraceCtx { device: d, queue: &self.queue }).map_err(err)?;
         let kernels = self.path_kernels(project, &volumes.code).map_err(err)?;
-        let kernel = kernels.bake.get_or_init(|| cs(d, &shader(d, "light baker", &bake_source(&kernels.code), true), "path_bake"));
+        let kernel = kernels.baker(d, "path_bake");
         let compiled = super::super::super::timestamp();
         let scene = self.path_world(&kernels, &volumes, project, true).await?;
         let visuals = self.steady.world.visuals.as_ref().unwrap();

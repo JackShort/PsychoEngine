@@ -74,8 +74,12 @@ impl Leaves {
     pub fn takes(&self) -> [[u32; 2]; 2] {
         [false, true].map(|split| [self.of(split).len(), self.of(split).iter().filter(|l| l.1.is_some()).count()].map(|n| n as u32))
     }
-    fn of(&self, split: bool) -> &[Leaf] {
-        if split { self.split.as_slice() } else { self.whole.as_slice() }
+    /// Whether there is room for the split ones after `len` boxes.
+    pub fn splits(&self, len: usize, limit: usize) -> bool {
+        self.count.checked_add(len).is_some_and(|n| n <= limit)
+    }
+    pub fn of(&self, split: bool) -> &[Leaf] {
+        if split { &self.split } else { self.whole.as_slice() }
     }
 }
 /// A piece as it is drawn, whether it is in view or not.
@@ -161,6 +165,23 @@ pub(super) struct Fresh {
     pub held: bool,
     pub made: Option<Sent>,
 }
+/// For a material with a program of its own, the epoch of the materials that it
+/// was last compared in and the stamp of what was made from it.
+#[derive(Default)]
+pub(super) struct Stamp(Option<(u64, Option<u64>)>);
+impl Stamp {
+    /// `program`: that of the material, if it has one, by its name.
+    pub fn of(custom: Option<&crate::materials::custom::CustomMaterials>, program: Option<Option<&str>>) -> Self {
+        Self(program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id))))))
+    }
+    /// Whether the material has not changed since.
+    pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
+        let Some((epoch, stamp)) = &mut self.0 else { return true };
+        let Some(custom) = custom else { return false };
+        let before = std::mem::replace(epoch, custom.epoch());
+        before == *epoch || *stamp == id.and_then(|id| custom.stamp(id))
+    }
+}
 pub(super) struct Row {
     /// The box of a piece that sways, in still air.
     still: Option<(Bounds, art::visual::wind::Wind)>,
@@ -171,9 +192,7 @@ pub(super) struct Row {
     pub solid: Bounds,
     /// Whether the rest of the row is known.
     pub ready: bool,
-    /// For a material with a program of its own, the epoch of the materials
-    /// that it was last compared in and the stamp it was made with.
-    pub program: Option<(u64, Option<u64>)>,
+    pub program: Stamp,
     pub leaves: Option<Leaves>,
     /// `None` for a piece that cannot be seen at all.
     pub made: Option<Made>,
@@ -181,13 +200,7 @@ pub(super) struct Row {
 impl Row {
     /// Whether the row is known and its material has not changed since.
     pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
-        if self.ready && let Some((epoch, stamp)) = &mut self.program {
-            let now = custom.map_or(0, |c| c.epoch());
-            if custom.is_none() || *epoch != now && *stamp != custom.zip(id).and_then(|(c, id)| c.stamp(id)) {
-                self.ready = false;
-            }
-            *epoch = now;
-        }
+        self.ready = self.ready && self.program.holds(custom, id);
         self.ready
     }
     /// Its one box in the bounce light, which leans with the wind.
@@ -223,7 +236,7 @@ impl Rest {
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
-            bounds, reach, solid, ready: false, program: None, leaves: None, made: None,
+            bounds, reach, solid, ready: false, program: Stamp::default(), leaves: None, made: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());
         let mut all = Bounds::default();

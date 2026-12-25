@@ -283,10 +283,11 @@ pub(crate) mod cooker{
     let source=grid();
     let mesh=&source.stream;
     let settings=Settings{leaf_triangles:96,..Default::default()};
-    let build=||builder::build(&mesh.vertices,&mesh.indices,200,settings,0,0).unwrap();
-    let tree=build();
-    let again=build();
+    let build=|threads|builder::build_on(threads,&mesh.vertices,&mesh.indices,200,settings,0,0).unwrap();
+    let tree=build(1);
+    let again=build(8);
     assert_eq!(tree.indices,again.indices);
+    assert!(!tree.apex.is_empty()&&tree.apex==again.apex);
     assert_eq!(serde_json::to_value(&tree.group).unwrap(),serde_json::to_value(&again.group).unwrap());
     assert_eq!(tree.group.capacity(),mesh.indices.len());
     let root=tree.group.roots as usize;

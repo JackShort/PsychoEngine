@@ -185,9 +185,9 @@ pub(super) fn index(
         )?)?;
         let mut foundation = vec![file, format!("{folder}scenery/foundation.mesh")];
         let mut detail = vec![];
-        for page in &index.pages {
-            if page.name != "foundation" {
-                detail.push(format!("{folder}scenery/{}.mesh", page.name));
+        for page in index.page_names() {
+            if page != "foundation" {
+                detail.push(format!("{folder}scenery/{page}.mesh"));
             }
         }
         if !index.materials.is_empty() {

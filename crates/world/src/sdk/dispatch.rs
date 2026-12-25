@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize,Ordering::Relaxed};
 use super::*;
+use crate::rules::Again;
 use super::frame::{Bound,Frame,Module,Row};
 use crate::Scratch;
 
@@ -24,7 +25,7 @@ struct Turn<'a>{
     messages:Map<String,Vec<Envelope>>,due:Map<String,Vec<Timer>>,
     /// The keys of the timers that still run, by owner.
     timers:Map<String,Vec<String>>,
-    contacts:Map<String,Vec<Value>>,frozen:Value,free:Map<String,Vec<Handle>>,
+    contacts:Map<String,Vec<Value>>,frozen:Value,free:std::sync::Arc<Map<String,Vec<Handle>>>,
     all_visible:world_view::Visible,markers:Map<String,Value>,
     remaining:u32,bytes:usize,
 }
@@ -41,17 +42,27 @@ pub(super) struct Returned{
     #[serde(skip)]pub checked:bool,
 }
 /// What a script asks for.
-#[derive(Deserialize)]
-#[serde(from="Value")]
 pub(super) enum Command{
-    /// New values for fields of an actor, checked by [`commit::prepare`].
-    Set{write:bool,id:String,fields:serde_json::Map<String,Value>},
+    /// New values for fields of an actor. This and the next ones have passed [`commit::prepare`].
+    Set{op:&'static str,id:String,fields:serde_json::Map<String,Value>},
+    /// The new value of a component that the game declares, or nothing if it goes.
+    Data{op:&'static str,id:String,key:String,value:Option<Value>},
+    Send{op:&'static str,message:Box<commit::Message>},
+    Schedule{slot:String,timer:Timer},
     Other(Value),
 }
-impl From<Value> for Command{fn from(v:Value)->Self{Self::Other(v)}}
+impl<'de> Deserialize<'de> for Command{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{Value::deserialize(d).map(Self::Other)}
+}
 impl Command{
     /// Its name as JSON.
-    pub fn op(&self)->Value{match self{Self::Set{write,..}=>json!(if *write{"write"}else{"change"}),Self::Other(c)=>c["op"].clone()}}
+    pub fn op(&self)->Value{
+        match self{
+            Self::Set{op,..}|Self::Data{op,..}|Self::Send{op,..}=>json!(op),
+            Self::Schedule{..}=>json!("schedule"),
+            Self::Other(c)=>c["op"].clone(),
+        }
+    }
     fn spawn(&self)->Option<&Value>{match self{Self::Other(c) if c["op"]=="spawn"=>Some(c),_=>None}}
 }
 type Answer=(Result<Value>,scene::Meter,world_view::ReadReport);
@@ -63,7 +74,7 @@ struct Call<'a>{
 }
 /// The answer to a call that ran ahead of its turn.
 struct Ahead{
-    reply:Reply,bytes:usize,queries:usize,
+    reply:Reply,bytes:usize,queries:usize,taken:world_view::Taken,
     /// It read what a route search can change.
     mesh:bool,
     seen:Vec<metrics::Seen>,costs:Option<Value>,
@@ -175,9 +186,9 @@ impl<'a> Turn<'a>{
         let sg=plan.config.uses_scene_graph();
         let mut all_visible=Vec::with_capacity(store.members.len());
         let mut marker_actors:Vec<&str>=Vec::new();
-        let mut drivers=crate::shared::Along::new(&stage.actors);
+        let mut driver_of=stage.actors.along();
         for(id,member)in &store.members{
-            let driver=drivers.get(id).ok_or_else(||format!("member {id} has no driver"))?;
+            let driver=driver_of(id).ok_or_else(||format!("member {id} has no driver"))?;
             if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
             all_visible.push(id.clone());
             if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
@@ -218,10 +229,11 @@ impl<'a> Turn<'a>{
                 f["nativePlugins"]=Value::Object(native_plugins);
             }
         }
+        // The world script has always seen the whole list. It is one call in a tick.
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
-        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free,all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
+        Ok(Self{plan,stage,tick,seed,messages,due,timers,contacts,frozen:f,free:std::sync::Arc::new(free),all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
     }
     fn row<'r>(&'r self,store:&'r Storage,owner:&'r str)->Result<Row<'r>>{
         let key=crate::digest(owner.as_bytes());
@@ -265,7 +277,7 @@ impl<'a> Turn<'a>{
             };
             world_view::WorldScope{
                 active:true,is_world:true,scene_graph:sg,mode,readable,
-                visible,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,
+                visible,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,slots:Default::default(),
             }
         }else{
             let spec=&self.plan.config.behaviors[module];
@@ -273,6 +285,7 @@ impl<'a> Turn<'a>{
                 active:true,is_world:false,scene_graph:sg,mode:world_view::ActorMode::Behavior,
                 readable:spec.read.clone(),visible:self.all_visible.clone(),visits:0,matched:0,read_bytes:0,
                 byte_budget:self.bytes,busy:false,fault:None,
+                slots:world_view::Slots{module:if spec.spawn.is_empty(){String::new()}else{module.into()},free:self.free.clone(),taken:Default::default()},
             }
         }
     }
@@ -299,8 +312,7 @@ impl<'a> Turn<'a>{
         shared.extend(["soundParameters","soundCursors","joints","subtick","sequenceState","sequenceEvents"].into_iter().filter_map(view));
         let plugins=self.frozen.get("nativePlugins").and_then(Value::as_object).into_iter().flatten()
             .filter(|(k,_)|spec.plugins.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect();
-        let free=spec.spawn.iter().map(|pool|(pool.as_str(),self.free.get(pool).map_or(&[][..],Vec::as_slice))).collect();
-        Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,free}),shared,plugins,mode,rows})
+        Ok(Frame{module:Some(Module{name:module,batch:spec.batch,hooks:&spec.hooks,pooled:!spec.spawn.is_empty()}),shared,plugins,mode,rows})
     }
     /// One entry into the VM, with what the script may see of the scene and the world.
     fn enter(&self,call:&Call<'_>,steps:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
@@ -325,18 +337,19 @@ impl<'a> Turn<'a>{
         lap("end");
         Ok((answer,timings))
     }
-    /// Make a call again as often as it stops for a library that this VM has not loaded. Nothing
-    /// of the attempts before counts, so the call does the same in any VM.
+    /// Make a call again as often as it stops for a library that this VM has not loaded, or for the
+    /// room that others take in it. Nothing of the attempts before counts, so the call does the
+    /// same in any VM.
     fn settle(&self,call:&Call<'_>,budget:u32,rules:&mut impl OrderPolicy,seen:&mut Vec<metrics::Seen>)->Result<(Answer,Option<crate::rules::ScriptTiming>)>{
         let used=scene::used()?;
         let (before,mut needed)=(seen.len(),vec![]);
         loop{
             let mut answer=self.enter(call,budget,rules,seen)?;
-            let Some(name)=rules.missing()else{return Ok(answer)};
+            let Some(again)=rules.again()else{return Ok(answer)};
             scene::rewind(&used)?;
             seen.truncate(before);
-            needed.push(name);
-            if let Err(e)=rules.load(&needed,self.loading_steps()){
+            let afresh=match again{Again::Load(name)=>{needed.push(name);false}Again::Afresh=>true};
+            if let Err(e)=rules.load(&needed,self.loading_steps(),afresh){
                 answer.0.0=Err(e);
                 return Ok(answer)
             }
@@ -395,19 +408,19 @@ impl<'a> Turn<'a>{
         lap("read reply");
         self.fits(module,owners,&output)?;
         // The tools show a refused command as the script made it.
-        if !temp.profile.capture{for row in &mut output.results{commit::prepare(store,self.plan,self.stage,module,row)}}
+        if !temp.profile.capture{for row in &mut output.results{commit::prepare(store,self.plan,self.stage,module,self.tick,row)}}
         self.reserve(&output)?;
         Ok(output)
     }
-    /// Each invocation receives its own copy of the frozen view. Reserve
-    /// returned handles from a tick-local list before the next call.
+    /// A call gets the free actors that no call before it has spawned, so take
+    /// those that it did from the tick's list before the next one.
     /// The live store and actor view change only in the commit phase.
     fn reserve(&mut self,output:&Reply)->Result<()>{
         for row in &output.results {
             for cmd in row.commands.iter().filter_map(Command::spawn) {
                 let pool=cmd["pool"].as_str().ok_or("expected a pool")?;
                 let h:Handle=serde_json::from_value(cmd["target"].clone()).map_err(|_|"invalid spawn reference")?;
-                let available=self.free.get_mut(pool).ok_or_else(||format!("pool_exhausted {pool}"))?;
+                let available=std::sync::Arc::make_mut(&mut self.free).get_mut(pool).ok_or_else(||format!("pool_exhausted {pool}"))?;
                 let index=available.iter().position(|slot|slot==&h)
                     .ok_or_else(||format!("unavailable pool slot {}",h.id))?;
                 available.remove(index);
@@ -438,9 +451,9 @@ impl<'a> Turn<'a>{
         self.fits(module,owners,&reply).ok()?;
         for row in &mut reply.results{
             commit::check_state(self.plan,self.stage,module,row).ok()?;
-            commit::prepare(store,self.plan,self.stage,module,row);
+            commit::prepare(store,self.plan,self.stage,module,self.tick,row);
         }
-        Some(Ahead{reply,bytes:reads.read_bytes,queries:scene::used().ok()?.0[0]-queries,mesh:turn.mesh.get(),seen,costs})
+        Some(Ahead{reply,bytes:reads.read_bytes,taken:reads.taken,queries:scene::used().ok()?.0[0]-queries,mesh:turn.mesh.get(),seen,costs})
     }
     fn fits(&self,module:&str,owners:&[String],output:&Reply)->Result<()>{
         if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
@@ -483,18 +496,18 @@ impl<'a> Turn<'a>{
     }
     /// Whether a call that ran ahead would do the same in its turn: it got the same free actors, and
     /// no route search came before it that changed what it read.
-    fn holds(&self,module:&str,made:&Ahead)->bool{
+    fn holds(&self,made:&Ahead)->bool{
         if made.mesh&&scene::searched(){return false}
-        let reply=&made.reply;
-        // A script that has no room for another command can use up a free actor without a trace.
-        if !self.plan.config.behaviors[module].spawn.is_empty()&&reply.results.iter().any(|row|row.commands.len()>=256){return false}
+        if made.taken.listed{return false}
         let mut used=Map::<&str,usize>::new();
-        reply.results.iter().flat_map(|row|&row.commands).filter_map(Command::spawn).all(|cmd|{
+        let same=made.reply.results.iter().flat_map(|row|&row.commands).filter_map(Command::spawn).all(|cmd|{
             let Some(pool)=cmd["pool"].as_str()else{return false};
             let n=used.entry(pool).or_default();
             *n+=1;
             self.free.get(pool).and_then(|slots|slots.get(*n-1)).is_some_and(|slot|json!(slot)==cmd["target"])
-        })
+        });
+        // A script can get an actor and then have no room for the command that spawns it.
+        same&&used.into_iter().eq(made.taken.count.iter().map(|(pool,n)|(pool.as_str(),*n)))
     }
     fn invoke(&mut self,store:&Storage,mode:&str,targets:&Set<String>,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<(Value,Vec<Returned>)>{
         let mut out=json!({});let mut replies=vec![];
@@ -524,7 +537,7 @@ impl<'a> Turn<'a>{
         }
         let mut tries=self.run_ahead(store,mode,&calls,rules,temp)?;
         for (name,group) in calls{
-            let made=tries.as_mut().and_then(|t|t.next(name,|made|self.holds(name,made)));
+            let made=tries.as_mut().and_then(|t|t.next(name,|made|self.holds(made)));
             let result=match made{
                 Some(made)=>self.accept(name,made,rules,temp)?,
                 None=>self.execute(store,mode,name,group,rules,temp)?,
@@ -536,7 +549,7 @@ impl<'a> Turn<'a>{
     }
 }
 /// The most owners in one call.
-const BATCH:usize=128;
+pub(super) const BATCH:usize=128;
 /// How many calls a tick makes if all behaviors run.
 pub(crate) fn calls(store:&Storage,config:&Config)->usize{
     let mut owners=Map::<&str,usize>::new();

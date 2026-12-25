@@ -1,7 +1,7 @@
 // Devices feed the game's checked mapping. The server repeats the ownership
 // checks, merges each seat's held levels and assigns a canonical input tick.
 import * as devices from './input.mjs'
-const {ActionQueue,PadHub,Haptics,keyName,pointerName,padName,clamp}=devices
+const {ActionQueue,PadHub,Haptics,keyName,pointerName,padNames,clamp}=devices
 // The network shell can join an older sealed player. Its input module
 // predates cursor policy and has always supplied a free pointer.
 const PlayCursor=devices.PlayCursor??class {
@@ -98,9 +98,11 @@ export class SeatControls{
   }
   get editing(){return !!this.#feedback.editing}
   get modal(){return !!this.#feedback.modal}
+  get controller(){return this.#pad.controller}
   get bindings(){
+    const names=this.controller?.buttons||padNames()
     return this.#map.bindings.map(b=>({
-      ...b,devices:[...(b.keys||[]).map(keyName),pointerName(b.mouse),padName(b.button)&&'Pad '+padName(b.button)].filter(Boolean)
+      ...b,devices:[...(b.keys||[]).map(keyName),pointerName(b.mouse),names[b.button]&&'Pad '+names[b.button]].filter(Boolean)
     }))
   }
   report(){
@@ -215,6 +217,7 @@ export class SeatControls{
     on(document,'visibilitychange',()=>{if(document.hidden)this.reset()})
   }
   #access(packet){
+    if(packet.locale&&document.documentElement.lang!==packet.locale)document.documentElement.lang=packet.locale
     const mirror=this.#mirror
     if(packet.semantics){
       this.#semantics=packet.semantics

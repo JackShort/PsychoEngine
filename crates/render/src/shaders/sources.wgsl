@@ -275,6 +275,11 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     // the map: twice its radius at the receiver. The disk covers up to an
     // eighth of the view, or 16 texels of a small tile.
     let reach=clamp(2.*radius*inverse/view.lens.w,1.5*unit,max(16.*unit,.25));
+    // Where the point itself lies in the atlas. With the whole disk in this view, a
+    // tap is only as far from there as it is from the point.
+    let middle=(ndc*vec2f(.5,-.5)+.5)*view.rect.z+view.rect.xy;
+    let whole=all(abs(ndc)<=vec2f(1.-.5*unit-reach));
+    let stride=vec2f(.5,-.5)*view.rect.z;
     // The faces that the disk reaches past the edges of this one.
     var beside=vec2u(0u);
     if !spot{
@@ -293,27 +298,56 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
     let per_depth=1./depth;
     let per_near=1./view.lens.y;
     var near=0.;var found=0.;var covered=0.;
+    var aside=0.;var passed=0.;
     var turn=start;var per=1./f32(search);var spread=reach;
     // A small blocker can stand between the taps. Four more around the point
     // itself then find it, and it still shades only as much as its size does.
     for(var k=0u;k<search+4u;k++){
         let close=k>=search;
         if k==search{
-            if found>0.{break;}
+            if found+passed>0.{break;}
+            if all(abs(ndc)<=vec2f(1.-2.*unit)){
+                // All at once: the first four turns, in texels, and too close for the
+                // cone to matter.
+                let a=vec4f(.5303301,-.6773166,.1036742,.8537137);
+                let b=vec4f(0.,.6204775,-1.1813136,1.1135184);
+                let x=(a*start.x-b*start.y)*unit;
+                let y=(b*start.x+a*start.y)*unit;
+                let u=vec4i((middle.x+x*stride.x)*side);
+                let v=vec4i((middle.y+y*stride.y)*side);
+                let z=vec4f(textureLoad(local_depth,vec2i(u.x,v.x),0,0),textureLoad(local_depth,vec2i(u.y,v.y),0,0),
+                    textureLoad(local_depth,vec2i(u.z,v.z),0,0),textureLoad(local_depth,vec2i(u.w,v.w),0,0));
+                let blockers=(1.-z*per_depth)*per_near;
+                let surface=dot(plane,vec3f(ndc,1.))+plane.x*x+plane.y*y;
+                let hit=select(vec4f(0.),vec4f(1.),blockers>clamp(surface,vec4f(inverse),vec4f(2.*inverse)));
+                near=dot(hit,blockers);found=dot(hit,vec4f(1.));
+                break;
+            }
+            // Next to the edge of a cube face, four taps that can read the next one.
             turn=start;per=.25;spread=1.5*unit;
         }
-        let o=turn*(disk_reach(select(k,k-search,close),per)*spread);
+        // Closer together in the middle, as the cone holds only the inner taps
+        // where the blocker is near the receiver.
+        let far=(f32(select(k,k-search,close))+.5)*per*spread;
+        let o=turn*far;
         turn=golden_turn(turn);
         let c=ndc+o;
-        let tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);
+        var tap=vec3f(middle+o*stride,1.);
+        if !whole{tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);}
         let blocker=(1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z;
         if blocker>clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse){
             if !close{covered+=1.;}
-            if blocker>inverse+max(0.,length(o)-1.5*unit)*cone{near+=blocker;found+=1.;}
+            let inside=max(0.,far-1.5*unit)*cone;
+            if blocker>inverse+inside{near+=blocker;found+=1.;}
+            else if blocker>inverse+.5*inside{aside+=blocker;passed+=1.;}
         }
     }
-    if found==0.{return 1.;}
-    if covered==f32(search){return 0.;}
+    if found==0.{
+        // Blockers just outside the cone tell how wide a disk to compare. The
+        // comparison keeps to the cone, so they shade nothing themselves.
+        if passed==0.{return 1.;}
+        near=aside;found=passed;
+    }else if covered==f32(search){return 0.;}
     // Penumbra radius at the receiver in metres, then in clip units.
     let width=radius*max(0.,d*near/found-1.);
     let disk=clamp(width*inverse/view.lens.w,unit,reach);
@@ -324,7 +358,8 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
         let o=turn*(disk_reach(k,per)*disk);
         turn=golden_turn(turn);
         let c=ndc+o;
-        let tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);
+        var tap=vec3f(middle+o*stride,1.);
+        if !whole{tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);}
         let edge=max(clamp(dot(plane,vec3f(c,1.)),.5*inverse,2.*inverse),inverse+max(0.,length(o)-1.5*unit)*cone);
         lit+=textureSampleCompareLevel(local_depth,local_filter,tap.xy,0,depth*(1.-view.lens.y*edge/tap.z));
     }

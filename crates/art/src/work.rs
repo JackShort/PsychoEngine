@@ -91,6 +91,12 @@ pub fn each<T: Send>(items: impl ExactSizeIterator<Item = T> + Send, make: impl 
     });
 }
 
+/// Give the memory of large results back while the cook goes on. For the pages of a city that
+/// takes Windows a second each time. Without another thread it happens here.
+pub fn let_go<T: Send + 'static>(done: T) {
+    let _ = std::thread::Builder::new().spawn(move || drop(done));
+}
+
 /// Bytes of a kept result. Numbers take seven bits a byte.
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);

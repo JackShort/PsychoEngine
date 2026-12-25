@@ -7,6 +7,8 @@ mod bake;
 mod film;
 mod guide;
 mod lens;
+mod models;
+mod motion;
 mod sheet;
 mod tool;
 mod views;
@@ -52,12 +54,14 @@ struct Record {
     quality: String,
 }
 impl Record {
-    fn run(&self) -> Result<recipe::Run> {
+    fn run(&self, db: &Db, p: &Project) -> Result<recipe::Run> {
         let Some((_, scale)) = QUALITIES.iter().find(|q| q.0 == self.quality) else {
             let known: Vec<&str> = QUALITIES.iter().map(|q| q.0).collect();
             return Err(explain(crate::fault::unknown("quality", &self.quality, &known)));
         };
-        recipe::scaled(&self.source, &self.params, *scale).map_err(explain)
+        let mut made = recipe::scaled(&self.source, &self.params, *scale).map_err(explain)?;
+        models::resolve(db, p, &mut made.doc)?;
+        Ok(made)
     }
 }
 #[allow(clippy::boxed_local, reason = "faults travel boxed")]
@@ -125,7 +129,7 @@ fn apply(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
     if let Some(q) = a.opt("quality") {
         record.quality = q.to_owned();
     }
-    let made = record.run()?;
+    let made = record.run(db, p)?;
     // A wish for pictures that cannot be is refused before anything is saved.
     views::sheets(&made.doc, a).map_err(explain)?;
     p.documents.insert(id.to_owned(), serde_json::to_value(&record)?);
@@ -144,8 +148,9 @@ fn values(made: &recipe::Run, record: &Record) -> Value {
 pub fn inspect(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let rev = a.opt("revision").unwrap_or(&s.head).to_owned();
     let id = error::id(a.text("id")?)?;
-    let record = stored(&store::read(&db.sql, &rev)?, id)?;
-    let made = record.run()?;
+    let p = store::read(&db.sql, &rev)?;
+    let record = stored(&p, id)?;
+    let made = record.run(db, &p)?;
     let what = a.opt("what").unwrap_or("pictures");
     match what {
         "recipe" => return Ok(json!({"id":id,"revision":rev,"what":what,"source":record.source,"params":values(&made, &record),"quality":record.quality})),
@@ -194,7 +199,8 @@ fn wait_for(db: &Db, s: &Session, a: &Value, job: &Value, about: Value) -> Resul
 fn look(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value> {
     let (id, rev) = (a.text("id")?, a.text("revision")?);
     let what = a.opt("what").unwrap_or("pictures");
-    let made = stored(&store::read(&db.sql, rev)?, id)?.run()?;
+    let p = store::read(&db.sql, rev)?;
+    let made = stored(&p, id)?.run(db, &p)?;
     let doc = &made.doc;
     let place = tool::place(db, doc)?;
     let sheets = if what == "numbers" { vec![] } else { views::sheets(doc, a).map_err(explain)? };
@@ -250,7 +256,7 @@ fn report(doc: &Doc, run: &Run) -> Value {
         "took": round(t.seconds),
         "card": run.card,
     });
-    let mut told = vec![];
+    let mut told = models::notices(doc);
     if let Some(l) = &run.limited {
         let at = f64::from(l.frame) / f64::from(doc.fps);
         out["limited"] = json!({"at":round(at),"bricks":l.bricks,"room":l.room,"needsMiB":l.needs});
@@ -268,6 +274,9 @@ fn report(doc: &Doc, run: &Run) -> Value {
     if t.corrected > 0.03 {
         told.push(format!("A step changed the amount of smoke by {:.1} % before it was corrected. A finer cell keeps thin smoke better.", t.corrected * 100.));
     }
+    if t.swelling_mean > 0.2 {
+        told.push("Gas is pressed into a place that it cannot leave, so it is squeezed. Give a closed room an opening, or its source no pressure and less heat.".into());
+    }
     if let Some(seam) = &run.seam {
         out["seam"] = json!({"difference":round(seam.seam.into()),"betweenFrames":round(seam.step.into())});
         if seam.seam > seam.step {
@@ -280,6 +289,9 @@ fn report(doc: &Doc, run: &Run) -> Value {
         let enough = (r.seconds + r.blend).max(2.);
         if doc.warm < enough && most > 1.4 * least {
             told.push(format!("The loop begins while the gas still grows, so it rises and starts over: {:.0} % more smoke at its height. Leave `warm` out of fluid(…), or give at least {enough:.1} s.", (most / least.max(1e-9) - 1.) * 100.));
+        } else if let Some((begins, reaches)) = climbs(run) {
+            let warm = (doc.warm * 1.5 + r.seconds).min(120.).ceil();
+            told.push(format!("The gas still climbs while the loop plays: it is {begins:.1} m tall at the start and {reaches:.1} m later, so it sinks back each time. fluid({{ warm: {warm} }}) lets it come to rest first, and gas({{ fade: … }}) keeps it lower."));
         }
     }
     if run.range.is_none() {
@@ -289,6 +301,15 @@ fn report(doc: &Doc, run: &Run) -> Value {
         out["notices"] = json!(told);
     }
     out
+}
+
+/// How tall the gas is when a loop begins and at its tallest, if that differs
+/// by more than flames and puffs do.
+fn climbs(run: &Run) -> Option<(f32, f32)> {
+    let mut tall = run.moments.iter().map(|m| m.visible.map_or(0., |(low, high)| high[1] - low[1]));
+    let begins = tall.next()?;
+    let reaches = tall.fold(begins, f32::max);
+    (reaches > 1.3 * begins).then_some((begins, reaches))
 }
 
 fn jpeg(image: &image::RgbaImage) -> Result<Vec<u8>> {
@@ -361,7 +382,7 @@ fn commands() -> [CommandDef; 4] {
             domain: "fluid",
             grant: "stage",
             effect: "edit",
-            signature: "base id as? entity? position?:array view? frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer requestKey",
+            signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer requestKey",
             result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?",
             summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games.",
             handler: Arc::new(|ctx, args| {

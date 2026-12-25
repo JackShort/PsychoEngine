@@ -172,7 +172,7 @@ fn collect_visual_tree(
     out: &mut Vec<VisualRef>,
     assets: &mut Map<String, AssetRef>,
 ) {
-    // Far cells cast no shadows, so a piece that is only a caster has nothing to draw.
+    // The boxes of far cells cast no shadows, so a piece that is only a caster has nothing to draw.
     if !v.visible || v.shadow_only {
         return;
     }

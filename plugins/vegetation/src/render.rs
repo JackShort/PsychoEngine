@@ -73,11 +73,11 @@ const _: () = assert!(size_of::<VegetationUniform>() == 128);
 
 /// Embedded native WGSL sources and linked shader builders for all 5 shaders.
 pub mod shaders {
-    pub const COMMON: &str = include_str!("../shaders/common.wgsl");
-    pub const CLEAR_INDIRECT: &str = include_str!("../shaders/clear_indirect.wgsl");
-    pub const CULL_COMPACT: &str = include_str!("../shaders/cull_compact.wgsl");
-    pub const SHADOW_CAST: &str = include_str!("../shaders/shadow_cast.wgsl");
-    pub const FOLIAGE_DRAW: &str = include_str!("../shaders/foliage_draw.wgsl");
+    pub const COMMON: &str = world::wgsl!("../shaders/common.wgsl");
+    pub const CLEAR_INDIRECT: &str = world::wgsl!("../shaders/clear_indirect.wgsl");
+    pub const CULL_COMPACT: &str = world::wgsl!("../shaders/cull_compact.wgsl");
+    pub const SHADOW_CAST: &str = world::wgsl!("../shaders/shadow_cast.wgsl");
+    pub const FOLIAGE_DRAW: &str = world::wgsl!("../shaders/foliage_draw.wgsl");
 
     pub fn with_common(src: &str) -> String {
         let mut out = String::with_capacity(COMMON.len() + src.len() + 2);

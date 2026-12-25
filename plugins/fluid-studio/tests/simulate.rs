@@ -6,11 +6,13 @@ use pe_fluid_studio::{
     worker,
     gpu::{
         Gpu,
+        draw::{Lamps, Painter},
         solver::{Solver, Stop, Take},
     },
     recipe,
     volume::Volume,
 };
+use half::f16;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// One simulation at a time, on one device. None on a machine without one.
@@ -19,7 +21,12 @@ fn card() -> Option<(&'static Gpu, MutexGuard<'static, ()>)> {
     static TURN: Mutex<()> = Mutex::new(());
     let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     card_turn::take();
-    let gpu = GPU.get_or_init(|| Gpu::open().map_err(|e| eprintln!("skipped, no graphics card: {e}")).ok()).as_ref()?;
+    let without = |why: String| {
+        let need = std::env::var("PSYCHOENGINE_TESTS_NEED_GPU").is_ok_and(|v| v == "1");
+        assert!(!need, "no graphics card for this test, and PSYCHOENGINE_TESTS_NEED_GPU=1 asks for one: {why}");
+        eprintln!("skipped, no graphics card: {why}");
+    };
+    let gpu = GPU.get_or_init(|| Gpu::open().map_err(without).ok()).as_ref()?;
     Some((gpu, turn))
 }
 fn doc(source: &str) -> pe_fluid_studio::doc::Doc {
@@ -38,6 +45,17 @@ fn play<'a>(gpu: &'a Gpu, source: &str, mut see: impl FnMut(&Solver, i64)) -> Ta
 
 const PLUME: &str = "fluid({ cell: 0.04, seconds: 1.5 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\nturbulence({ strength: 2, scale: 0.4 })";
 const BLAST: &str = "fluid({ cell: 0.08, seconds: 1 })\nground()\nburst(\"blast\", sphere(0.5).at(0, 0.5, 0), { fuel: 3, heat: 1500, spread: 6, rough: 1 })\nburning({ rate: 5, soot: 1.2, expand: 3 })\nbreakup({ strength: 20, scale: 0.25 })";
+
+/// A driver can refuse a shader that every check of ours accepts. This says so
+/// within seconds, and simulates nothing.
+#[test]
+fn every_pipeline_opens() {
+    let Some((gpu, _turn)) = card() else { return };
+    println!("{} with {}", gpu.name, gpu.backend);
+    let opened = Solver::new(gpu, &doc(PLUME)).map(drop).and(Painter::new(gpu).map(drop));
+    // The pressure's kernels come last in `Solver::new`, after its own check.
+    opened.and(gpu.finish()).unwrap_or_else(|e| panic!("{} with {}: {e}", gpu.name, gpu.backend));
+}
 
 #[test]
 fn the_same_recipe_gives_the_same_volume() {
@@ -79,6 +97,37 @@ fn a_long_run_does_not_blow_itself_up() {
     }
     println!("fastest {fastest:.2} m/s over {} steps", take.solver.tally.steps);
     assert!(fastest < 6., "{fastest}");
+}
+
+/// Flames that rise straight up once parted into stripes as wide as a cell:
+/// each column of cells had a speed of its own.
+#[test]
+fn rising_flames_do_not_part_into_stripes() {
+    let Some((gpu, _turn)) = card() else { return };
+    let source = "fluid({ cell: 0.025, seconds: 1.5 })\nground()\nsource(\"fire\", cone(0.2, 0.14, 0.08).at(0, 0.09, 0), { fuel: 0.5, heat: 1300, velocity: [0, 0.3, 0], rough: 1, grain: 0.09, flicker: 4 })\nburning({ rate: 5, heat: 2000, soot: 0.08, expand: 0.6 })\ngas({ lift: 0.6, cool: 0.8, fade: 0.3 })\nturbulence({ strength: 2, scale: 0.25, speed: 2 })";
+    let v = play(gpu, source, |_, _| {}).solver.volume().unwrap();
+    let table = v.table();
+    let cell = |c: [i32; 3]| table.get(c.map(|x| x.div_euclid(8))).map(|b| b as usize * 512 + c.iter().rev().fold(0, |i, x| i * 8 + x.rem_euclid(8) as usize));
+    // How much the change from one cell to the next changes itself, beside the
+    // change over two. It is 3 for noise and near 0 for what is smooth.
+    let rough = |of: &dyn Fn(usize) -> f32| {
+        let (mut bends, mut slopes) = (0f64, 0f64);
+        for (b, p) in v.places.iter().enumerate() {
+            for k in (0..512).filter(|k| v.gas[b * 512 + k][1].to_f32() > 150.) {
+                let c = [p[0] * 8 + k as i32 % 8, p[1] * 8 + k as i32 / 8 % 8, p[2] * 8 + k as i32 / 64];
+                for side in [[1, 0, 0], [0, 0, 1]] {
+                    let [Some(l), Some(r)] = [-1, 1].map(|d| cell(std::array::from_fn(|a| c[a] + d * side[a]))) else { continue };
+                    let (l, m, r) = (f64::from(of(l)), f64::from(of(b * 512 + k)), f64::from(of(r)));
+                    bends += (l - 2. * m + r).powi(2);
+                    slopes += (r - l).powi(2);
+                }
+            }
+        }
+        bends / slopes
+    };
+    let (rise, flame) = (rough(&|i| v.motion[i][1].to_f32()), rough(&|i| v.gas[i][3].to_f32()));
+    println!("from column to column: speed {rise:.2}, flame {flame:.2}");
+    assert!(rise < 0.4 && flame < 0.8, "{rise} {flame}");
 }
 
 /// The pressure takes away any push that only points out from or in to a point.
@@ -151,8 +200,8 @@ fn a_full_memory_ends_the_run_and_says_so() {
         assert!(take.frame < 72, "it all went into 64 MiB");
     };
     let Stop::Full { bricks, room } = stop else { panic!("{stop:?}") };
-    println!("frame {} needs {bricks} bricks and has room for {room}, {} MiB", take.frame + 1, Solver::memory(bricks));
-    assert!(bricks > room && Solver::memory(bricks) >= 64 && !before.places.is_empty());
+    println!("frame {} needs {bricks} bricks and has room for {room}, {} MiB", take.frame + 1, take.solver.memory(bricks));
+    assert!(bricks > room && take.solver.memory(bricks) >= 64 && !before.places.is_empty());
     assert!(take.solver.tally.bytes <= 64 << 20, "{} bytes in use", take.solver.tally.bytes);
 }
 
@@ -324,7 +373,7 @@ fn no_comb_stands_in_the_flow() {
 fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
     let Some((gpu, _turn)) = card() else { return };
     let folder = std::env::temp_dir().join(format!("fluid-film-{}", std::process::id()));
-    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0., 0.7, 0.]), span: Some([1.6, 1.6]), width: 96, height: 96 };
+    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0., 0.7, 0.]), span: Some([1.6, 1.6]), hide: false, right: false, width: 96, height: 96 };
     let shots: Vec<Shot> = [8, 24].iter().flat_map(|f| [Channel::Light, Channel::Glow].map(|channel| Shot { frame: *f, channel, camera: camera.clone() })).collect();
     let film = |name: &str, passing: bool| -> Vec<Vec<f32>> {
         let here = folder.join(name);
@@ -340,7 +389,7 @@ fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
         })
         .unwrap();
         assert_eq!(kept, if passing { 0 } else { 2 });
-        let read = |i| std::fs::read(here.join(Order::picture(i))).unwrap().chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
+        let read = |i| std::fs::read(here.join(Order::picture(i))).unwrap().as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b).to_f32()).collect();
         (0..shots.len()).map(read).collect()
     };
     let (kept, passed) = (film("kept", false), film("passed", true));
@@ -350,4 +399,239 @@ fn a_film_drawn_in_passing_is_the_run_that_was_kept() {
     let mean = |p: &[f32], k: usize| p.iter().skip(k).step_by(4).sum::<f32>() / 9216.;
     println!("cover {:.3}, sun {:.3}, sky {:.3}, fire {:.3}", mean(&kept[2], 3), mean(&kept[2], 0), mean(&kept[2], 2), mean(&kept[1], 0));
     assert!(mean(&kept[2], 3) > 0.05 && mean(&kept[2], 0) > 0. && mean(&kept[1], 0) > 0.05);
+}
+
+/// Smoke that the wind carries along and nothing stirs.
+const DRIFT: &str = "fluid({ cell: 0.05, seconds: 1.5, fps: 20 })\nburst(\"puff\", sphere(0.5), { smoke: 3, heat: 0, velocity: [1, 0, 0], rough: 0, seconds: 0.05 })\nwind([1, 0, 0])\ngas({ swirl: 0 })\nlook({ smoke: \"#808080\", density: 30 })";
+const SKIN: &str = "\ndetail({ size: 0.4, depth: 0.7, rough: 0.7 })";
+
+#[test]
+fn detail_leaves_the_simulation_alone() {
+    let Some((gpu, _turn)) = card() else { return };
+    let last = |source: &str| play(gpu, source, |_, _| ()).solver.volume().unwrap();
+    let (plain, fine) = (last(BLAST), last(&format!("{BLAST}{SKIN}")));
+    assert!(plain.places == fine.places && plain.gas == fine.gas && plain.motion == fine.motion);
+    assert_eq!((plain.drift.len(), fine.drift.len()), (0, fine.places.len() * 64));
+    let mut file = vec![];
+    fine.write(&mut file).unwrap();
+    assert!(Volume::read(&file).unwrap() == fine);
+}
+
+/// The marks say how far the gas has come, or its bumps would swim on it.
+#[test]
+fn marks_drift_with_the_gas() {
+    let Some((gpu, _turn)) = card() else { return };
+    let mut far = vec![];
+    play(gpu, &format!("{DRIFT}{SKIN}"), |s, f| {
+        if f == 10 || f == 30 {
+            let v = s.volume().unwrap();
+            let (mut sum, mut all) = ([0f64; 3], 0.);
+            for (block, marks) in v.drift.iter().enumerate() {
+                let c = [block % 4, block / 4 % 4, block / 16 % 4].map(|c| c * 2);
+                let smoke = f64::from(v.gas[block / 64 * 512 + c[0] + 8 * (c[1] + 8 * c[2])][0].to_f32());
+                (0..3).for_each(|k| sum[k] += smoke * f64::from(marks[0][k].to_f32()));
+                all += smoke;
+            }
+            far.push(sum.map(|s| s / all));
+        }
+    });
+    println!("drifted {:.3?} m in 0.5 s and {:.3?} m in 1.5 s, in a wind of 1 m/s", far[0], far[1]);
+    assert!((far[1][0] - far[0][0] - 1.).abs() < 0.05);
+    assert!(far.iter().all(|f| f[1].abs() < 0.02 && f[2].abs() < 0.02));
+}
+
+/// Pictures of what the sky and the sun throw back, with a camera that goes
+/// along with the wind.
+fn follow(gpu: &Gpu, source: &str, frames: &[u32]) -> Vec<Vec<f32>> {
+    pictures(gpu, source, frames, Channel::Light)
+}
+fn pictures(gpu: &Gpu, source: &str, frames: &[u32], channel: Channel) -> Vec<Vec<f32>> {
+    let folder = std::env::temp_dir().join(format!("fluid-detail-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let doc = doc(source);
+    let camera = |f: u32| Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([doc.wind[0] * f as f32 / doc.fps, 0., 0.]), span: Some([1.6, 1.6]), hide: false, right: false, width: 128, height: 128 };
+    let shots: Vec<Shot> = frames.iter().map(|f| Shot { frame: *f, channel, camera: camera(*f) }).collect();
+    let order = Order { doc: doc.clone(), run: folder.join("run"), keep: vec![], shots, passing: true };
+    std::fs::write(folder.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
+    worker::work(gpu, &folder, &mut |_| Ok(())).unwrap();
+    let read = |i| std::fs::read(folder.join(Order::picture(i))).unwrap().as_chunks::<2>().0.iter().map(|b| f16::from_le_bytes(*b).to_f32()).collect();
+    let out = (0..frames.len()).map(read).collect();
+    let _ = std::fs::remove_dir_all(&folder);
+    out
+}
+
+#[test]
+fn bumps_stay_on_the_gas_and_are_finer_than_it() {
+    let Some((gpu, _turn)) = card() else { return };
+    let away = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+    // How far nine pixels in a square lie from the 81 around them, which are
+    // two cells wide, where nothing but smoke is to be seen.
+    let shape = |p: &[f32]| {
+        let mean = |x: usize, y: usize, r: usize, k: usize| (y - r..=y + r).flat_map(|y| (x - r..=x + r).map(move |x| (x, y))).map(|(x, y)| f64::from(p[(x + 128 * y) * 4 + k])).sum::<f64>() / ((2 * r + 1) as f64).powi(2);
+        let all: Vec<f64> = (4..124).flat_map(|y| (4..124).map(move |x| (x, y))).filter(|(x, y)| mean(*x, *y, 4, 3) > 0.98).map(|(x, y)| (mean(x, y, 1, 0) - mean(x, y, 4, 0)).powi(2)).collect();
+        assert!(all.len() > 1000);
+        (all.iter().sum::<f64>() / all.len() as f64).sqrt()
+    };
+    let plain = follow(gpu, DRIFT, &[10, 14]);
+    let fine = follow(gpu, &format!("{DRIFT}{SKIN}"), &[10, 14]);
+    let (bumps, swims, same) = (away(&plain[0], &fine[0]), away(&fine[0], &fine[1]), away(&plain[0], &plain[1]));
+    let cover = |p: &[f32]| p.iter().skip(3).step_by(4).sum::<f32>();
+    println!("bumps change a picture by {bumps:.4}. After 0.2 s in the wind it differs by {swims:.4}, without them by {same:.4}. Finer than two cells {:.4} and {:.4}, cover {:.0} and {:.0}", shape(&plain[0]), shape(&fine[0]), cover(&plain[0]), cover(&fine[0]));
+    assert!(bumps > 0.02 && swims - same < bumps * 0.35);
+    assert!(shape(&fine[0]) > shape(&plain[0]) * 2.);
+    // Bumps are cut out of the gas. Rounding it adds less than a cell.
+    assert!(cover(&fine[0]) < cover(&plain[0]) * 1.05);
+}
+
+#[test]
+fn crisp_narrows_the_edge_and_leaves_the_rest() {
+    let Some((gpu, _turn)) = card() else { return };
+    // Pixels that hide a tenth to nine tenths of what is behind them, and all
+    // that a picture hides.
+    let edge = |p: &[f32]| p.iter().skip(3).step_by(4).filter(|a| (0.1..0.9).contains(*a)).count() as f32;
+    let cover = |p: &[f32]| p.iter().skip(3).step_by(4).sum::<f32>();
+    let of = |recipe: &str, crisp: f32| follow(gpu, &format!("{recipe}\ndetail({{ size: 0.4, depth: 0, crisp: {crisp} }})"), &[14]).remove(0);
+    let (soft, sharp) = (of(DRIFT, 0.), of(DRIFT, 1.));
+    println!("the edge is {} pixels, sharpened {}. Cover {:.0} and {:.0}", edge(&soft), edge(&sharp), cover(&soft), cover(&sharp));
+    assert!(edge(&sharp) < edge(&soft) * 0.6);
+    // The faint rim outside the edge is gone, and it hid a little.
+    assert!((0.8..1.02).contains(&(cover(&sharp) / cover(&soft))));
+}
+
+/// Light of a fire in a picture, and how much it changes from pixel to pixel
+/// sideways and upward.
+fn light(p: &[f32]) -> [f64; 3] {
+    let at = |x: usize, y: usize| f64::from(p[(x + 128 * y) * 4]).min(1.);
+    let mut out = [0.; 3];
+    for (x, y) in (0..127).flat_map(|y| (0..127).map(move |x| (x, y))) {
+        out[0] += at(x, y);
+        out[1] += (at(x + 1, y) - at(x, y)).abs();
+        out[2] += (at(x, y + 1) - at(x, y)).abs();
+    }
+    out
+}
+
+#[test]
+fn licks_draw_flames_out_and_leave_smoke_alone() {
+    let Some((gpu, _turn)) = card() else { return };
+    let with = |recipe: &str, licks: f32| format!("{recipe}\ndetail({{ size: 0.12, depth: 0.7, licks: {licks} }})");
+    let fire = "fluid({ cell: 0.03, seconds: 1.5, fps: 20 })\nground(-0.7)\nsource(\"pan\", cone(0.3, 0.2, 0.1).at(0, -0.6, 0), { fuel: 0.6, heat: 1300, velocity: [0, 1, 0], rough: 1, grain: 0.1 })\nburning({ soot: 0.05 })";
+    // One moment of a fire says little: the change that is asked for below lies between 1.03 and 1.29.
+    let of = |licks: f32| pictures(gpu, &with(fire, licks), &[20, 24, 28], Channel::Glow).iter().map(|p| light(p)).fold([0.; 3], |a, b| [0, 1, 2].map(|k| a[k] + b[k]));
+    let (round, drawn) = (of(0.), of(1.));
+    let across = |l: [f64; 3]| l[1] / l[2];
+    println!("light {:.0} and {:.0}, change sideways for each upward {:.2} and {:.2}", round[0], drawn[0], across(round), across(drawn));
+    // Streaks lie side by side, and what is torn away gives no light.
+    assert!(across(drawn) > across(round) * 1.05);
+    assert!((0.4..1.02).contains(&(drawn[0] / round[0])));
+    let smoke = |licks: f32| follow(gpu, &with(DRIFT, licks), &[14]).remove(0);
+    assert!(smoke(0.) == smoke(1.));
+}
+
+#[test]
+fn cracks_cool_the_creases_of_a_fireball() {
+    let Some((gpu, _turn)) = card() else { return };
+    let of = |cracks: f32| pictures(gpu, &format!("{BALL}\ndetail({{ size: 0.35, depth: 0.7, rough: 0.4, crisp: 1, cracks: {cracks} }})"), &[2], Channel::Glow).remove(0);
+    // In the middle of the ball, the darkest tenth against the brightest.
+    let gaps = |p: &[f32]| {
+        let mut all: Vec<f32> = (44..84).flat_map(|y| (44..84).map(move |x| (x, y))).map(|(x, y)| p[(x + 128 * y) * 4]).collect();
+        all.sort_by(f32::total_cmp);
+        let mean = |part: &[f32]| part.iter().sum::<f32>() / part.len() as f32;
+        (mean(&all[..160]), mean(&all[1440..]))
+    };
+    let (whole, cracked) = (gaps(&of(0.)), gaps(&of(0.8)));
+    println!("light in the gaps and on the heads {whole:.3?}, with cracks {cracked:.3?}");
+    // The gaps go dark, and the heads keep most of their light.
+    assert!(cracked.0 / cracked.1 < 0.5 * whole.0 / whole.1);
+    assert!(cracked.1 > 0.5 * whole.1);
+}
+/// Hot black smoke that stands still. Pale smoke would throw light into the cracks.
+const BALL: &str = "fluid({ cell: 0.03, seconds: 0.5, fps: 20 })\nburst(\"ball\", sphere(0.6), { smoke: 3, heat: 2200, rough: 0, seconds: 0.05 })\ngas({ swirl: 0, lift: 0, cool: 0 })\nlook({ smoke: \"#0a0a0a\", density: 30 })";
+
+#[test]
+fn bumps_come_round_with_a_loop() {
+    let Some((gpu, _turn)) = card() else { return };
+    let source = format!("fluid({{ cell: 0.05, warm: 1.5 }})\nground()\nsource(\"smoke\", sphere(0.25).at(0, 0.3, 0), {{ smoke: 2, heat: 200 }})\nturbulence({{ strength: 3, scale: 0.3, speed: 2 }})\ngas({{ fade: 0.8 }})\nrepeat({{ seconds: 1.5, blend: 0.6 }}){SKIN}");
+    let mut all = vec![];
+    play(gpu, &source, |s, f| if f >= 0 { all.push(s.volume().unwrap()) });
+    // How far apart two moments are in what counts of their marks, in metres.
+    let apart = |a: &Volume, b: &Volume| {
+        let table = b.table();
+        let (mut sum, mut n) = (0f64, 0f64);
+        for (i, p) in a.places.iter().enumerate() {
+            let Some(j) = table.get(*p) else { continue };
+            for k in 0..64 {
+                let (x, y) = (&a.drift[i * 64 + k], &b.drift[j as usize * 64 + k]);
+                let c = [k % 4, k / 4 % 4, k / 16].map(|c| c * 2);
+                let smoke = f64::from(a.gas[i * 512 + c[0] + 8 * (c[1] + 8 * c[2])][0].to_f32());
+                for set in 0..2 {
+                    let way = (0..3).map(|d| f64::from(x[set][d].to_f32() - y[set][d].to_f32()).powi(2)).sum::<f64>().sqrt();
+                    sum += smoke * f64::from(a.turns[set].min(b.turns[set])) * way;
+                }
+                n += smoke;
+            }
+        }
+        sum / n
+    };
+    let last = all.len() - 1;
+    let (seam, step) = (apart(&all[last], &all[0]), apart(&all[0], &all[1]));
+    println!("marks from last to first {seam:.4} m, one frame to the next {step:.4} m; turns {:?} and {:?}", all[last].turns, all[0].turns);
+    assert!((all[last].turns[0] - all[0].turns[0]).abs() < 0.05);
+    assert!(seam < step);
+}
+
+/// Black smoke throws light back only once, so how much comes back from a deep
+/// bank of it follows from the height of the sun alone, however thick it is
+/// (Seeliger 1887). Shade that is known once for each cell makes thick smoke too dark,
+/// which only `detail` mends.
+#[test]
+fn the_sun_reaches_as_deep_into_smoke_as_it_should() {
+    let Some((gpu, _turn)) = card() else { return };
+    const FLAT: &str = "\ndetail({ size: 0.5, depth: 0.001 })";
+    let painter = Painter::new(gpu).unwrap();
+    let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0.; 3]), span: Some([0.4, 0.4]), hide: false, right: false, width: 32, height: 32 };
+    // The sun of a film stands to the left, above and a little before the smoke.
+    let toward = 0.35 / (0.8f32.powi(2) + 0.35f32.powi(2) + 0.5f32.powi(2)).sqrt();
+    let right = toward / (1. + toward) / (4. * std::f32::consts::PI * 0.42);
+    for (density, more) in [(12, ""), (12, FLAT), (40, FLAT), (120, FLAT)] {
+        let doc = doc(&format!("fluid({{ cell: 0.05 }})\nsource(\"none\", sphere(0.5), {{ smoke: 1 }})\nlook({{ smoke: \"#000000\", density: {density} }}){more}"));
+        let mut v = Volume { cell: 0.05, turns: [1., 0.], ..Volume::default() };
+        for n in 0..16 * 16 * 3 {
+            v.places.push([n % 16 - 8, n / 16 % 16 - 8, n / 256]);
+            v.gas.extend((0..512).map(|c| [f16::from_f32(f32::from(u8::from(n / 256 * 8 + c / 64 >= 3))), f16::ZERO, f16::ZERO, f16::ZERO]));
+        }
+        v.motion = vec![[f16::ZERO; 4]; v.gas.len()];
+        v.drift = vec![[[f16::ZERO; 4]; 2]; v.gas.len() / 8];
+        v.bound();
+        let scene = painter.scene(&doc, &v, ([-3.2; 3], [3.2; 3]), Lamps::of(Channel::Light, &camera)).unwrap();
+        let picture = painter.numbers(&scene, &camera, Channel::Light).unwrap();
+        let back = picture.iter().map(|p| p[0]).sum::<f32>() / picture.len() as f32;
+        println!("density {density}{}: {back:.4} of the sun comes back, {:+.1} % from {right:.4}", if more.is_empty() { "" } else { " with detail" }, (back / right - 1.) * 100.);
+        assert!((back / right - 1.).abs() < if density == 12 { 0.03 } else { 0.12 });
+    }
+}
+
+/// A film that is never mirrored can be lit from the right as well. A block of
+/// smoke then looks like its own mirror image.
+#[test]
+fn a_film_is_lit_from_the_side_where_its_sun_stands() {
+    let Some((gpu, _turn)) = card() else { return };
+    let painter = Painter::new(gpu).unwrap();
+    let doc = doc("fluid({ cell: 0.05 })\nsource(\"none\", sphere(0.5), { smoke: 1 })\nlook({ density: 6 })");
+    let mut v = Volume { cell: 0.05, turns: [1., 0.], ..Volume::default() };
+    v.places = (0..8).map(|n| [n % 2 - 1, n / 2 % 2 - 1, n / 4 - 1]).collect();
+    v.gas = vec![[f16::ONE, f16::ZERO, f16::ZERO, f16::ZERO]; 8 * 512];
+    v.motion = vec![[f16::ZERO; 4]; v.gas.len()];
+    v.bound();
+    const EDGE: usize = 32;
+    let film = |right| {
+        let camera = Camera { azimuth: 0., elevation: 0., zoom: 1., at: Some([0.; 3]), span: Some([1., 1.]), hide: false, right, width: EDGE as u32, height: EDGE as u32 };
+        let scene = painter.scene(&doc, &v, ([-0.5; 3], [0.5; 3]), Lamps::of(Channel::Light, &camera)).unwrap();
+        painter.numbers(&scene, &camera, Channel::Light).unwrap()
+    };
+    let (left, right) = (film(false), film(true));
+    let apart = |at: &dyn Fn(usize) -> usize| (0..EDGE * EDGE).map(|i| (right[i][0] - left[at(i)][0]).abs()).sum::<f32>() / left.iter().map(|p| p[0]).sum::<f32>();
+    let (mirrored, same) = (apart(&|i| i / EDGE * EDGE + EDGE - 1 - i % EDGE), apart(&|i| i));
+    println!("beside its mirror image {:.2} %, beside itself {:.1} %", mirrored * 100., same * 100.);
+    assert!(mirrored < 0.03 && same > 0.2);
 }

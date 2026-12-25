@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod aim;
+pub mod lights;
+
 fn one() -> f64 {
     1.
 }
@@ -38,12 +41,26 @@ pub struct Sequence {
     #[serde(default)]
     pub start_tick: f64,
     pub shots: Vec<Shot>,
+    /// Names for points on entities.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, aim::Binding>,
     #[serde(default)]
     pub cues: Vec<Cue>,
     #[serde(default)]
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub triggers: Vec<SequenceTrigger>,
+    /// Lines to read while the frames show, in order and one at a time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<Subtitle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Subtitle {
+    /// The first frame that shows it and the first that doesn't.
+    pub range: [u32; 2],
+    pub text: crate::caption::Caption,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +104,22 @@ pub struct Shot {
     pub range: [u32; 2],
     #[serde(default)]
     pub camera: Option<String>,
+    /// With these, `eye` and `target` count from an entity or a binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_from: Option<String>,
+    #[serde(default)]
+    pub damping_frames: u32,
+    /// `eye` and `target` turn with the thing that they count from.
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::grading::Grade>,
     #[serde(default)]
     pub start_tick: Option<f64>,
     #[serde(default = "one")]
@@ -101,6 +134,9 @@ pub struct Shot {
     pub actors: BTreeMap<String, Actor>,
     #[serde(default)]
     pub params: BTreeMap<String, Track>,
+    /// Lights that only this shot has, and lamps of the scene that it dims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lights: BTreeMap<String, lights::Fixture>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,19 +371,26 @@ impl Shot {
             .get(key)
             .map_or(default, |c| c.value(t).truncate())
     }
-    /// The camera of a frame: the tracks over `base`, which holds what no track sets. Places in
-    /// tracks are `shift` away. The same steps as in offline film.
-    pub(crate) fn lens(&self, seq: &Sequence, t: f64, base: &crate::Lens, shift: DVec3) -> crate::Lens {
-        let mut eye = glam::Vec3::from_array(base.eye).as_dvec3();
-        let mut target = glam::Vec3::from_array(base.target).as_dvec3();
+    /// The camera of a frame: the tracks over `base`, which holds what no track sets. The same steps
+    /// as in offline film. `None` if a thing that it follows or looks at isn't there.
+    pub(crate) fn lens(&self, seq: &Sequence, t: f64, base: &crate::Lens, mounts: &aim::Mounts, see: &aim::Sight) -> Option<crate::Lens> {
+        let place = |v: [f32; 3]| glam::Vec3::from_array(v).as_dvec3();
+        let mark = |of: fn(&aim::Trail) -> Option<&aim::Mark>| see.trail.and_then(of);
+        let scene = (seq, mounts, see);
+        let mut eye = self.point(scene, (&self.follow, mark(|t| t.follow.as_ref())), ("eye", place(base.eye)), t)?;
+        let mut target = self.point(scene, (&self.look_at, mark(|t| t.look_at.as_ref())), ("target", place(base.target)), t)?;
         let mut fov = f64::from(base.fov);
-        if let Some(track) = self.tracks.get("eye") {
-            eye = track.value(t).truncate() + shift;
+        let clearance = self.number("clearance", t, 0.0).clamp(0.0, 20.0);
+        if clearance > 0.0
+            && let Some(ground) = see.ground.filter(|g| g.has_ground())
+        {
+            let [x, _, z] = eye.as_vec3().to_array();
+            if !ground.hole(x, z) {
+                eye.y = eye.y.max(f64::from(ground.height(x, z)) + clearance);
+            }
         }
         if let Some(track) = self.tracks.get("rotation") {
             target = eye + quat(track.value(t)) * DVec3::NEG_Z;
-        } else if let Some(track) = self.tracks.get("target") {
-            target = track.value(t).truncate() + shift;
         }
         if self.tracks.contains_key("focalMm") {
             let aspect = seq.aspect.map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64);
@@ -361,7 +404,7 @@ impl Shot {
             fov = self.number("fov", t, fov);
         }
         let clip = |key: &str, own: Option<f32>| self.tracks.get(key).map_or(own, |track| Some(track.value(t).x as f32));
-        crate::Lens {
+        Some(crate::Lens {
             eye: eye.as_vec3().to_array(),
             target: target.as_vec3().to_array(),
             fov: fov.clamp(5.0, 155.0) as f32,
@@ -370,8 +413,10 @@ impl Shot {
             focus: self.number("focusMeters", t, f64::from(base.focus)).max(0.0) as f32,
             near_meters: clip("nearMeters", base.near_meters),
             far_meters: clip("farMeters", base.far_meters),
+            grade: self.grade(t, base.grade.unwrap_or(see.grade)).or(base.grade),
+            film_lights: base.film_lights.iter().cloned().chain(self.lit(t, scene)).take(lights::MAX_CUES).collect(),
             ..base.clone()
-        }
+        })
     }
     pub fn origin(&self, seq: &Sequence) -> f64 {
         self.start_tick
@@ -406,6 +451,28 @@ impl Sequence {
     pub fn seconds_from_frame(&self, frame: f64) -> f64 {
         frame / self.fps_f64()
     }
+    /// The line of a frame.
+    pub fn subtitle(&self, frame: f64) -> Option<&crate::caption::Caption> {
+        let next = self.subtitles.partition_point(|s| f64::from(s.range[0]) <= frame);
+        let line = &self.subtitles[next.checked_sub(1)?];
+        (frame < f64::from(line.range[1])).then_some(&line.text)
+    }
+    fn check_subtitles(&self) -> Result<()> {
+        let mut free = 0;
+        for line in &self.subtitles {
+            let [from, to] = line.range;
+            let wrong = |why: &str| Err(format!("subtitle at frame {from}: {why}"));
+            if from < free {
+                return wrong("it starts before the one in front of it has ended");
+            }
+            if to <= from || to > self.end_frame() {
+                return wrong("its range needs a frame at least, and ends with the sequence at the latest");
+            }
+            line.text.validate().or_else(|e| wrong(&e))?;
+            free = to;
+        }
+        Ok(())
+    }
     pub fn validate(&self, project: &Project) -> Result<()> {
         if self.version != 1 {
             return Err("expected sequence version 1".into());
@@ -420,6 +487,8 @@ impl Sequence {
         if !(4.0..=120.0).contains(&self.sensor_mm) {
             return Err("sensorMm outside 4–120 mm".into());
         }
+        self.check_bindings()?;
+        self.check_subtitles()?;
         let param_specs = project.game.play.as_ref().map(|h| &h.params);
         let trig_specs = project.game.play.as_ref().map(|h| &h.triggers);
         let mut ids = BTreeSet::new();
@@ -445,6 +514,7 @@ impl Sequence {
             if shot.speed <= 0.0 && !shot.mute_events && !shot.tracks.contains_key("speed") {
                 return Err(format!("shot {} requires muteEvents=true for hold or reverse", shot.id));
             }
+            shot.check_binds().and_then(|()| shot.check_lights()).map_err(|e| format!("shot {}: {e}", shot.id))?;
             if !shot.params.is_empty() {
                 let specs = param_specs.ok_or("parameter tracks require a scripted host")?;
                 for (name, track) in &shot.params {
@@ -625,6 +695,7 @@ impl SequencePlayer {
         let tick = take_tick.floor() as u32;
         let alpha = (take_tick - f64::from(tick)).clamp(0.0, 1.0) as f32;
 
+        let shift = glam::Vec3::from_array(run.frame_shift());
         let mut base = crate::cutscene::blank();
         if let Some(cam_id) = shot.camera.as_deref() {
             if cam_id == "game"
@@ -635,7 +706,6 @@ impl SequencePlayer {
             } else if let Some(ent) = project.by_id(cam_id)
                 && let Some(cam) = &ent.components.camera
             {
-                let shift = glam::Vec3::from_array(run.frame_shift());
                 base = crate::Lens {
                     eye: (glam::Vec3::from_array(project.position(ent)) + shift).to_array(),
                     target: (glam::Vec3::from_array(cam.target) + shift).to_array(),
@@ -649,7 +719,18 @@ impl SequencePlayer {
                 };
             }
         }
-        let camera = shot.lens(&self.sequence, t, &base, DVec3::ZERO);
+        let mounts = aim::Mounts::new(project, &self.sequence, &|id| run.state.presentation(id, alpha).is_some());
+        let see = aim::Sight {
+            pose: &|id| run.state.presentation(id, alpha).map(|p| aim::matrix(p.scale, p.rotation, p.translation)),
+            bone: &|id, node| run.state.play.as_ref()?.bone(run.nav.stage.as_ref()?, run.state.tick, id, node),
+            shift,
+            ground: Some(project.game.terrain()),
+            grade: project.game.environment.grade.unwrap_or_default(),
+            trail: None,
+        };
+        // Without the thing that it follows the picture stays the game's.
+        let game = || run.state.play.as_ref().map(|play| play.camera_across(alpha, run.origin_moved().as_ref()));
+        let camera = shot.lens(&self.sequence, t, &base, &mounts, &see).or_else(game).unwrap_or(base);
         camera.validate()?;
 
         let env = &project.game.environment;
@@ -827,6 +908,7 @@ impl SequencePlayer {
             "fps": self.sequence.fps,
             "rate": self.rate,
             "looping": self.looping,
+            "subtitle": self.sequence.subtitle(self.frame),
             "sample": self.last_sample.as_ref().map(SequenceSample::to_json),
         })
     }

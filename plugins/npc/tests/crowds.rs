@@ -254,8 +254,24 @@ fn a_save_with_other_revisions_opens_by_its_replay() {
     let stale = now.restore_from(&save, &run.saved().unwrap(), vec![], vec![]);
     assert_eq!(stale, Err("recording_mismatch".into()));
     assert_eq!(now.restore(&save), Err("recording_mismatch".into()));
+    // On a thread of its own, with the state of the plugin.
+    let blank = now.blank().unwrap();
+    let there = std::thread::spawn({
+        let save = save.clone();
+        move || {
+            let mut replay = blank.wake().unwrap().replay(&save, &[], "").unwrap();
+            while !replay.advance(|| true).unwrap() {}
+            replay.finish().unwrap().rest()
+        }
+    });
+    let mut there = there.join().unwrap().wake().unwrap();
     now.restore_across(&save).unwrap();
     assert_eq!(now.recording(), run.recording());
+    for tick in 0..100 {
+        assert!(there.saved().unwrap() == now.saved().unwrap(), "{tick} ticks later");
+        there.step().unwrap();
+        now.step().unwrap();
+    }
 }
 
 /// `N`, `SCENE`, `T` (threads) and `TICKS` choose the case. With `VIEW=named` the script gets only

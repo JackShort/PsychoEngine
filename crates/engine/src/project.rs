@@ -39,7 +39,7 @@ pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     Ok(())
 }
 /// An unused name in the folder of `path`, which is made if it doesn't exist.
-fn beside(path:&Path)->Result<PathBuf>{
+pub(crate) fn beside(path:&Path)->Result<PathBuf>{
     if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
     static TEMP_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     Ok(path.with_extension(format!("tmp.{}.{}.{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),TEMP_ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed))))
@@ -98,6 +98,20 @@ pub(crate) fn settle(path:&Path)->Result<()>{
     #[cfg(not(target_os="macos"))]
     let _=path;
     Ok(())
+}
+/// Whether a folder has all these files with these sizes. The list of a folder
+/// names the sizes. Asking for each file alone takes ten times as long on Windows.
+pub(crate) fn has_all<'a>(dir:&Path,files:impl IntoIterator<Item=(&'a str,u64)>)->bool{
+    let mut lists=BTreeMap::<&str,std::collections::HashMap<std::ffi::OsString,u64>>::new();
+    files.into_iter().all(|(name,bytes)|{
+        let (folder,file)=name.rsplit_once('/').unwrap_or(("",name));
+        let list=lists.entry(folder).or_insert_with(||fs::read_dir(dir.join(folder)).into_iter().flatten().flatten()
+            .filter_map(|e|Some((e.file_name(),e.metadata().ok().filter(|m|m.is_file())?.len()))).collect());
+        // The list of a file with several names can be behind.
+        Path::new(name).components().all(|c|matches!(c,std::path::Component::Normal(_)))
+            &&(list.get(std::ffi::OsStr::new(file))==Some(&bytes)
+                ||fs::symlink_metadata(dir.join(name)).is_ok_and(|m|m.is_file()&&m.len()==bytes))
+    })
 }
 pub fn save_json(path:impl AsRef<Path>,data:&impl Serialize)->Result<()>{
     let mut text=serde_json::to_string_pretty(data)?;text.push('\n');atomic(path,text)
@@ -245,13 +259,65 @@ pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,
 pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
     cook_for(p,&std::env::current_dir()?,dir)
 }
+/// Takes the pages of geometry that a cook made, by the path of the file that each would be.
+/// A large scene has tens of thousands. What it leaves goes to the folder of the cook.
+pub(crate) trait Keep:Sync{
+    fn keep(&self,pages:&mut Vec<(PathBuf,Vec<u8>)>)->Result<()>;
+}
+/// Pages that stay in memory for the caller of the cook.
+pub(crate) type Pages=std::sync::Mutex<BTreeMap<PathBuf,Vec<u8>>>;
+impl Keep for Pages{
+    fn keep(&self,pages:&mut Vec<(PathBuf,Vec<u8>)>)->Result<()>{keep(self,pages,MOST_KEPT);Ok(())}
+}
+/// Bytes of them at most. While one level is cooked, those of the levels before it wait here.
+const MOST_KEPT:usize=1<<30;
+/// Move pages to `kept` until it holds `most` bytes. The rest goes to the folder.
+fn keep(kept:&Pages,pages:&mut Vec<(PathBuf,Vec<u8>)>,most:usize){
+    let mut kept=kept.lock().expect("pages of a cook");
+    let mut size=kept.values().map(Vec::len).sum::<usize>();
+    // The index of a world with cells asks for the size of the first one, the foundation.
+    let rest=pages.split_off(pages.len().min(1));
+    for (at,page) in rest{
+        size+=page.len();
+        if size<=most{kept.insert(at,page);}else{pages.push((at,page));}
+    }
+}
+#[test]
+fn pages_beyond_the_limit_go_to_the_folder(){
+    let kept=Pages::default();
+    let made=|k:u8|(0..4).map(|i|(PathBuf::from(format!("{k}/{i}")),vec![k;10])).collect::<Vec<_>>();
+    let left=|k|{let mut pages=made(k);keep(&kept,&mut pages,50);pages.into_iter().map(|p|p.0.to_string_lossy().into_owned()).collect::<Vec<_>>()};
+    assert_eq!(left(1),["1/0"]);
+    assert_eq!(left(2),["2/0","2/3"]);
+    assert_eq!(left(3),["3/0","3/1","3/2","3/3"]);
+    assert_eq!(kept.lock().unwrap().len(),5);
+}
+/// Models with the same contents share the file of a page. Two threads must not write it at once.
+fn one_each(pages:&mut Vec<(PathBuf,Vec<u8>)>){
+    let mut seen=std::collections::HashSet::new();
+    pages.retain(|(at,_)|seen.insert(at.clone()));
+}
+#[test]
+fn a_page_of_several_models_is_written_once()->Result<()>{
+    let dir=std::env::temp_dir().join(format!("engine-shared-pages-{}",std::process::id()));
+    let page=|name:&str|(dir.join(name),name.as_bytes().repeat(1000));
+    let mut pages=vec![page("foundation")];
+    for i in 0..400{pages.push(page(["same","other"][i%2]));}
+    one_each(&mut pages);
+    assert_eq!(pages,["foundation","same","other"].map(page));
+    fresh(&pages)?;
+    for (path,data) in &pages{assert_eq!(&fs::read(path)?,data);}
+    assert_eq!(fs::read_dir(&dir)?.count(),3);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
 /// `level` names the scene among the levels of its project.
-pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path)->Result<()>{
-    cook_scope_with(p,level,None,root,dir)
+pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<()>{
+    cook_scope_with(p,level,None,root,dir,kept)
 }
 /// `looks` names the last entities of `p`, one bare part each. They bring in
 /// what streamed cells draw and are no placements of their own.
-pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
+pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
     let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
@@ -275,8 +341,10 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
         cooked.index.labels.retain(|&tag,_|tag<2000+placed as u32);
     }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
-    let pages=cooked.index.pages.iter().zip(&cooked.pages)
+    let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
         .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+    one_each(&mut pages);
+    if let Some(kept)=kept{kept.keep(&mut pages)?;}
     fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
@@ -354,10 +422,13 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     Ok(c)
 }
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
+    cook_keeping(p,root,dir,None)
+}
+pub(crate) fn cook_keeping(p:&Project,root:&Path,dir:&Path,kept:Option<&dyn Keep>)->Result<Value>{
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
     crate::assets::check_sources(root,p)?;
-    crate::levels::cook(p,root,dir)?;
+    crate::levels::cook(p,root,dir,kept)?;
     let c=strip_world(p,root)?;
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
     atomic(dir.join("orders.psbc"),&bytes)?;
@@ -480,6 +551,40 @@ mod template_tests {
         assert!(line(1.,false,old.clone())?.unwrap().contains("from another version"));
         assert!(line(2.,false,json!([{"slot":"local","reason":"damaged"}]))?.unwrap().contains("damaged"));
         assert_eq!(line(3.,true,old)?,None);
+        Ok(())
+    }
+    #[test]
+    fn a_new_games_menu_shows_a_save_that_opens() -> Result<()> {
+        let p=template("blank")?;
+        for phase in ["menu","paused"]{
+            let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;
+            let mut frame=|time:f32,opening:Value|->Result<Vec<String>>{
+                let model=json!({"phase":phase,"title":"T","description":"D","settings":{"sound":true},"hasSave":true,"persistence":{"mode":"none"},"opening":opening});
+                view.update(&model,Default::default(),time,None).map_err(anyhow::Error::msg)?;
+                if time==2.{view.event(&json!({"type":"key","key":"Escape"})).map_err(anyhow::Error::msg)?;}
+                Ok(view.tree.nodes.iter().filter(|n|n.visible).map(|n|n.id.clone()).collect())
+            };
+            let has=|ids:&[String],id:&str|ids.iter().any(|i|i==id);
+            assert!(!has(&frame(0.,Value::Null)?,"opening-save"));
+            let ids=frame(1.,json!({"kind":"load","slot":"local","tick":600,"ticks":2400}))?;
+            assert!(has(&ids,"opening-save")&&has(&ids,"cancelLoad")&&!has(&ids,"engine-opening"),"{phase}: {ids:?}");
+            frame(2.,json!({"kind":"load","slot":"local","tick":1200,"ticks":2400}))?;
+            assert!(!has(&frame(3.,Value::Null)?,"opening-save"));
+            assert_eq!(view.take_commands().iter().map(|c|c["name"].clone()).collect::<Vec<_>>(),["cancelLoad"],"{phase}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_new_games_message_leaves_room_for_captions() -> Result<()> {
+        let p=template("blank")?;
+        let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;
+        for (i,size) in [[1280.,720.],[960.,540.],[667.,375.],[375.,667.]].into_iter().enumerate(){
+            let model=json!({"phase":"playing","settings":{},"hud":{"message":"Space skips"},"caption":"A line that somebody says"});
+            view.update(&model,interface::Viewport{size,..Default::default()},i as f32*16.,None).map_err(anyhow::Error::msg)?;
+            let at=|text:&str|view.tree.nodes.iter().find(|n|n.text==text).map(|n|n.bounds).unwrap();
+            let (message,caption)=(at("Space skips"),at("A line that somebody says"));
+            assert!(caption.y+caption.height<=message.y&&message.y+message.height<=size[1],"{size:?}: {caption:?} {message:?}");
+        }
         Ok(())
     }
     #[test]

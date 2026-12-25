@@ -1,5 +1,6 @@
 //! Stone, concrete, brick, glaze and bone.
 use super::{
+    motif::{BRICK, CHIP, GROOVE, JOINT, POOL, SAND, SWEEP, TILE},
     noise::{around, cells, cloud, haze, holds, random, smooth},
     surface::{Film, Recipe, Site},
 };
@@ -9,7 +10,7 @@ use glam::{Vec2, Vec3};
 pub fn concrete(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     let cloudy = haze(s.q, 0.28, 5, 0.55, seed + 1, s.texel) - 0.5;
-    let sand = cloud(s.q, 0.0035, 3, 0.75, seed + 2, s.texel);
+    let sand = cloud(s.q, SAND, 3, 0.75, seed + 2, s.texel);
     // Weather leaves clouds and streaks. Fresh concrete is nearly even.
     let old = r.age();
     // Air trapped against the form leaves round holes of many sizes.
@@ -42,7 +43,7 @@ pub fn stone(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // Dressed stone: flat chips in all directions over a slow swell.
     let warp = cloud(s.q, 0.05, 3, 0.55, seed + 1, s.texel) * 0.012;
-    let chip = cells((s.q + warp) / 0.034, 1., seed + 2);
+    let chip = cells((s.q + warp) / CHIP, 1., seed + 2);
     let small = cells((s.q - warp) / 0.012, 1., seed + 3);
     let tilt = |c: &super::noise::Cells, k: u32| c.near * (c.random(k) - 0.2);
     let swell = cloud(s.q, 0.12, 6, 0.55, seed + 4, s.texel);
@@ -66,13 +67,12 @@ pub fn stone(r: &Recipe, s: &Site, base: Film) -> Film {
 
 pub fn brick(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
-    const JOINT: f32 = 0.010;
     let n = s.m.abs();
     // Courses stay level, whichever way the wall faces.
     let (a, b, size, face) = if n.y > n.x && n.y > n.z {
-        (0, 2, Vec2::new(0.215, 0.1025), 0)
+        (0, 2, Vec2::new(BRICK[0], BRICK[2]), 0)
     } else {
-        (if n.x > n.z { 2 } else { 0 }, 1, Vec2::new(0.215, 0.065), 1)
+        (if n.x > n.z { 2 } else { 0 }, 1, Vec2::new(BRICK[0], BRICK[1]), 1)
     };
     let p = Vec2::new(s.q[a], s.q[b]);
     let pitch = size + JOINT;
@@ -113,7 +113,7 @@ pub fn plaster(r: &Recipe, s: &Site, base: Film) -> Film {
     let old = r.age();
     let sand = cloud(s.q, 0.003, 3, 0.75, seed + 1, s.texel);
     // The trowel leaves shallow sweeps with a faint ridge between them.
-    let sweep = cells(s.q / 0.16 + Vec3::splat(cloud(s.q, 0.3, 2, 0.5, seed + 2, s.texel) * 0.4), 1., seed + 3);
+    let sweep = cells(s.q / SWEEP + Vec3::splat(cloud(s.q, 0.3, 2, 0.5, seed + 2, s.texel) * 0.4), 1., seed + 3);
     let ridge = smooth(0.10, 0., sweep.border()) * holds(0.02, s.texel);
     let swell = cloud(s.q, 0.35, 3, 0.5, seed + 4, s.texel);
     let stain = haze(s.q, 0.4, 5, 0.6, seed + 5, s.texel) - 0.5;
@@ -133,8 +133,8 @@ pub fn plaster(r: &Recipe, s: &Site, base: Film) -> Film {
 
 /// Flat clay tiles in courses, each lapping over the one below it.
 pub fn rooftile(r: &Recipe, s: &Site, base: Film) -> Film {
-    const WIDE: f32 = 0.165;
-    const COURSE: f32 = 0.1;
+    const WIDE: f32 = TILE[0];
+    const COURSE: f32 = TILE[1];
     let seed = r.seed;
     let n = s.m.abs();
     // Courses stay level. Up a slope they follow its own length.
@@ -177,7 +177,7 @@ pub fn rooftile(r: &Recipe, s: &Site, base: Film) -> Film {
 
 pub fn ceramic(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
-    let pool = cloud(s.q, 0.03, 3, 0.5, seed + 1, s.texel);
+    let pool = cloud(s.q, POOL, 3, 0.5, seed + 1, s.texel);
     // Glaze runs thin over edges and the clay warms it.
     let thin = s.edge * s.edge;
     let speck = cells(s.q / 0.009, 1., seed + 2);
@@ -198,7 +198,7 @@ pub fn ceramic(r: &Recipe, s: &Site, base: Film) -> Film {
 pub fn bone(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     let own = s.own(seed);
-    let groove = cloud(own * Vec3::new(0.09, 1., 1.), 0.0045, 4, 0.65, seed + 1, s.texel);
+    let groove = cloud(own * Vec3::new(0.09, 1., 1.), GROOVE, 4, 0.65, seed + 1, s.texel);
     let stain = haze(own * Vec3::new(0.5, 1., 1.), 0.06, 5, 0.6, seed + 2, s.texel);
     let pore = cells(own * Vec3::new(1. / 0.0045, 1. / 0.0018, 1. / 0.0018), 1., seed + 3);
     let porous = smooth(0.45, 0.75, haze(s.q, 0.05, 3, 0.5, seed + 4, s.texel));

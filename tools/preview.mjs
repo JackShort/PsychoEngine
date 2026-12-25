@@ -232,7 +232,7 @@ function lensOf(spec){
     throw Error('Use distinct eye and target vectors with three numbers and a field of view in degrees')
   const lens={eye,target,fov,roll}
   // What a camera may set beyond its pose, passed on as the player does.
-  for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics'])
+  for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics','filmLights'])
     if(cam[key]!=null)lens[key]=cam[key]
   return lens
 }

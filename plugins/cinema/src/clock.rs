@@ -556,6 +556,8 @@ pub(super) struct Camera {
     pub target: DVec3,
     pub roll: f64,
     pub steady: Option<stabilize::Axes>,
+    /// Those of a cutscene that the game plays in this take.
+    pub game_lights: Vec<world::sequence::lights::Cue>,
     pub planes: clip::Planes,
     pub fov: f64,
     pub focal: f64,
@@ -775,6 +777,7 @@ impl Director<'_> {
             seq.sensor_mm * (seq.crop[2] - seq.crop[0]) * self.height as f64 / self.width as f64;
         let mut grade = project.game.environment.grade.unwrap_or_default();
         let mut optics = None;
+        let mut game_lights = Vec::new();
         let mut focal = 35.;
         let mut eye = DVec3::ZERO;
         let mut target = DVec3::ZERO;
@@ -788,7 +791,8 @@ impl Director<'_> {
                 let moved = self.take.frames[last as usize] != self.take.frames[tick as usize] && self.take.levels.continuous(last, tick);
                 if moved {
                     let shift = self.take.moved(last, tick).as_vec3();
-                    for place in [&mut old.eye, &mut old.target] {
+                    let lights = old.film_lights.iter_mut().flat_map(|cue| cue.places());
+                    for place in [&mut old.eye, &mut old.target].into_iter().chain(lights) {
                         *place = (Vec3::from_array(*place) + shift).to_array();
                     }
                 }
@@ -800,6 +804,7 @@ impl Director<'_> {
                 roll = lens.roll as f64;
                 grade=lens.grade.unwrap_or(grade);
                 optics=lens.optics;
+                game_lights=lens.film_lights;
                 lens.fov
             } else {
                 let e = project.by_id(id)
@@ -967,6 +972,7 @@ impl Director<'_> {
             target,
             roll: number("roll", roll, -100., 100.)?,
             steady: None,
+            game_lights,
             planes: clip::Planes::sample(shot,frame)?,
             fov,
             focal,

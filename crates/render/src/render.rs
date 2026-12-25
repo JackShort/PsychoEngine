@@ -225,6 +225,8 @@ struct Programs{
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     /// Streamed ground under lamps, from the first lamp on.
+    /// Streamed ground and distant models without lamps, and with them.
+    ground:Option<far_field::Pipelines>,
     lit_ground:Option<far_field::Pipelines>,
     /// Reflections of glossy surfaces. Present with their attachment.
     glossy:Option<crate::glossy::Programs>,
@@ -251,10 +253,10 @@ impl Programs{
  }
  #[inline(never)]
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Box<Self>{
-    let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds,streamed:bool,look:crate::particles::ParticleLook)->Box<Self>{
+    let culling=shader(d,"visibility",world::wgsl!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
-    #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
+    #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",world::wgsl!("shaders/probes.wgsl"),true),"update_probes");
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
@@ -269,7 +271,7 @@ impl Programs{
     Box::new(Self{
        surface,custom,sorters,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
-       particles:crate::particles::ParticlePrograms::new(d),
+       particles:crate::particles::ParticlePrograms::new(d,look),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
@@ -281,6 +283,7 @@ impl Programs{
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),
+       ground:streamed.then(||far_field::Pipelines::new(d,signals.formats(),false)),
        lit_ground:wanted.has(Kind::LitGround).then(||far_field::Pipelines::new(d,signals.formats(),true)),sims:None,
        plugin_frame_layout:crate::plugin::create_plugin_frame_bind_group_layout(d),
        sampler,shadow_filter,tile,
@@ -341,12 +344,14 @@ impl ParticleLayer{
 }
 
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
-struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:custom_pipelines::CustomProjectPlan,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds}
+struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:custom_pipelines::CustomProjectPlan,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds,
+    /// Whether the world is streamed, and what its particles ask of their shader.
+    streamed:bool,look:crate::particles::ParticleLook}
 impl Recipe{
     fn build(&self,d:&Device)->Box<Programs>{
         #[cfg(not(target_arch="wasm32"))]
         if self.broken{cs(d,&module(d,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
-        Programs::new(d,self.format,self.models,self.graph.as_ref(),self.custom.clone(),self.demand,self.forward,self.detail,self.rtt,self.wanted)
+        Programs::new(d,self.format,self.models,self.graph.as_ref(),self.custom.clone(),self.demand,self.forward,self.detail,self.rtt,self.wanted,self.streamed,self.look)
     }
 }
 const WATER_RECORDS_FALLBACK_BYTES:usize=4096;
@@ -358,6 +363,8 @@ struct Persistent{
     /// What `uniform` holds, for the passes that close a picture: see `Renderer::close`.
     closing:Buffer,
     noise:w::TextureView,transport:Transport,world:Resources,
+    /// The streamed world that all of this was made for.
+    stream:Option<Arc<world::levels::stream::World>>,
 }
 struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
@@ -1710,17 +1717,17 @@ struct Basis<'a>{project:&'a world::Project,
    /// Whether a camera draws into a texture in any of them. The surface
    /// pipelines know it from the start.
    rtt:bool,
-   /// Whether a lamp can stand on streamed ground.
-   lamps:bool}
+   /// Whether the world is streamed, and a lamp can stand on its ground.
+   streamed:bool,lamps:bool}
 impl<'a> Basis<'a>{
    fn new(game:&'a Game)->Self{
       let any=|f:fn(&world::Project)->bool|f(&game.project)||f(game.run.whole_project());
-      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),lamps:lit_ground(&game.project,&game.run)}
+      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),streamed:game.run.stream_world().is_some(),lamps:lit_ground(&game.project,&game.run)}
    }
 }
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,lamps}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,streamed,lamps}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1770,7 +1777,7 @@ impl Plan{
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
       wanted.add(Kind::LitGround,lamps);
-      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
+      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted,streamed,look:crate::particles::ParticleLook::of(project,detail)};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
    async fn finish(self,game:&Game,program:Box<Programs>,contents:Box<Contents>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
@@ -1814,7 +1821,7 @@ impl Plan{
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
       let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,closing,materials,custom_materials,shadow,transport,noise,world});
+      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,closing,materials,custom_materials,shadow,transport,noise,world,stream:game.run.stream_world()});
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
@@ -2000,6 +2007,15 @@ impl Renderer{
       self.steady.world.install(&self.queue,id,data).map_err(err)?;
       self.page_ready(id);
       Ok(())
+   }
+   /// Sends the values of all materials to the GPU. When more of them are in the picture than
+   /// ever before, their buffer grows, and all that bound the old one binds the new one.
+   pub(crate) fn upload_material_values(&mut self){
+      if !self.steady.custom_materials.upload(&self.device,&self.queue){return}
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
+      self.rebind_subs();
+      self.invalidate_live_inspector();
    }
    fn page_ready(&mut self,id:u32){
       // A page of clusters shows in the next cut, which the sun's casters
@@ -2188,8 +2204,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
       }
       let offline=self.film.is_some();
-      if !camera.film_lights.is_empty() && (!offline||camera.lights.is_some()) {
-          return Err(err("film lights require an offline scene without presentation overrides"));
+      if offline && !camera.film_lights.is_empty() && camera.lights.is_some() {
+          return Err(err("film lights require a scene without presentation overrides"));
       }
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
@@ -2474,7 +2490,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.lamps.sample_with_preview(&r.world.manifest,posed_state,camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref(),(!preview.is_empty()).then_some(&preview));
       let (own,others)=r.lamps.named();
       r.local.plan.follow(own,others);
-      let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
+      let lights=if offline{r.lamps.direct(&camera.film_lights)}else{r.lamps.direct_live(&camera.film_lights,&cam_view)}.map_err(err)?;
       if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
@@ -2484,7 +2500,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       world::parallel::beside(move||world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom)),||{
           if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
       });
-      r.custom_materials.upload(&self.queue);
+      self.upload_material_values();
+      let r=&mut self.steady;
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
       // neither the mark nor the pass costs anything.
@@ -2600,7 +2617,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           ||r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING)));
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,offline);
       r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
-      let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
+      let mut shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
+      self.cells.cast(&self.device,&self.queue,r.world.visuals.as_ref(),std::array::from_fn(|k|far_field::CastView{
+          frustum:frustums[k],sun:frustum_plan.suns[k],texel:f32::from_bits(frustum_plan.widths[k])/if k<2{shadows}else{r.distant.image.width} as f32}),&mut shadow_state);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
       let side=self.steady.distant.image.width;
@@ -3694,6 +3713,8 @@ impl Renderer{
             }
         }
     };
+    let cells=&self.cells;
+    let far_casts=|pass:&mut w::RenderPass<'_>,level:usize|cells.draw_casts(pass,p.ground.as_ref(),level);
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -3702,6 +3723,7 @@ impl Renderer{
             geo.instances.draw_cascade(pass,&geo.source,level);
         }
         draw_models_cascade(pass,level,false);
+        far_casts(pass,level);
     };
     let draw_pair_dynamic=|pass:&mut w::RenderPass<'_>,level:usize|{
         if r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
@@ -3729,6 +3751,7 @@ impl Renderer{
                 }
                 draw_models_cascade(&mut pass,level,false);
                 draw_models_cascade(&mut pass,level,true);
+                far_casts(&mut pass,level);
             }
             Action::BuildStaticAndCompose=>{
                 journal.add(Pass::Shadow(level));
@@ -3760,7 +3783,7 @@ impl Renderer{
     }
     if r.distant.due.contains(&true){
         journal.add(Pass::DistantShadows);
-        r.distant.record(e,geo,p,&b.distant,timer);
+        r.distant.record(e,geo,p,&b.distant,timer,&far_casts);
     }
     if r.local.busy(){
         journal.add(Pass::LocalShadows);
@@ -3915,7 +3938,7 @@ impl Renderer{
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw_indirect(&vis.resolve_args,0);
         }
-        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),&self.bind.plugin_frame[i],self.ground_lamps());
+        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),&self.bind.plugin_frame[i],p.ground.as_ref(),self.ground_lamps());
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));

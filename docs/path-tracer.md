@@ -43,7 +43,7 @@ Stills come from the preview worker, so `backend:"browser"` does not go with `pa
 | `denoise` | false | Take out the noise that is left. Needs 8 samples, in film for each moment. |
 | `points` | none | Up to 128 places in a still, `[u,v]` from 0 to 1, whose light the report gives as numbers: linear, before exposure, the mean of 5 by 5 pixels, with its standard error. |
 
-The same settings, scene and device give the same picture, to the bit. `timeLimit` is the exception: how many samples fit depends on the machine.
+The same settings, scene and device give the same samples, to the bit, and without `denoise` the same picture. On Vulkan the noise filter gave one of two results on an RTX 4090 Laptop, which differ in the last digit of a float. At most 2 of 1.8 million pixel values were then off by 1 of 255. On Direct3D 12 all 160 passes of the filter gave the same result. `timeLimit` is another exception: how many samples fit depends on the machine. Another graphics backend rounds differently, so a few paths go elsewhere. With 400 balls of glass under 200 lamps, 8 to 512 samples and no `denoise`, up to 3% of the pixel values differed between Vulkan and Direct3D 12 on one card, most of them by 1 of 255, single bright dots by more. Another `seed` changed the picture 14 to 34 times as much.
 
 Each picture has a report in the command's `pathTrace` result:
 
@@ -216,7 +216,7 @@ The filter adds 0.1 s, and 2.4 s at 4K. In a film it runs for each moment of the
 | 2560 by 1440 | 64 | yes | 21 s | 0.9 GB |
 | 3840 by 2160 | 64 | yes | 47 s | 1.6 GB |
 
-The first picture of a project waits for its shader, which holds every material of the project. The system keeps compiled shaders, so later starts do not. The preview worker keeps them too while it stays open.
+The first picture of a project waits for its shader, which holds every material of the project. The system keeps compiled shaders, so later starts do not. The preview worker keeps them too while it stays open. On Windows with Direct3D 12 and an RTX 4090 Laptop GPU, the first start with a new material took 11 s for this and the next one 0.2 s.
 
 ## Checks
 
@@ -229,7 +229,7 @@ python3 tests/e2e/path_tracer_world.py
 python3 tests/e2e/path_tracer_smoke.py
 ```
 
-The first holds pictures against answers known without them: a room of one brightness in which nothing may show, the falloff of a lamp, the edge of a panel's shadow, the light through a pane, metal and part-clear glass beside the real-time picture, which things cast a shadow and what colour glass gives it, what a ball of glass and a mirror show, a skinned pose, and the controls. Bounced light in a coloured room is held against `tests/fixtures/path_tracer_reference.mjs`, a small solver that shares no code with the engine: eleven spots agree within 3 percent, most within 1. The second line runs that and the fall of the noise in under a minute. The third checks film: repeatable frames, moving things, stopping and going on, and a player that ends in the middle of a frame. `surface_views.py` reads every pass of a mesh with a fault of each kind, from both renderers. `path_tracer_world.py` holds a streamed world against the real-time picture. `path_tracer_smoke.py` does the same for detailed smoke and looks for the light of a campfire and the surface of water. The renderer's own tests hold an even box of smoke, one of uneven fire, a slab and a thin rod of one liquid and the shade of smoke against their exact answers, and the plugin's own check its bounds and that its liquids are closed and hold their volume.
+The first holds pictures against answers known without them: a room of one brightness in which nothing may show, the falloff of a lamp, the edge of a panel's shadow, the light through a pane, metal and part-clear glass beside the real-time picture, which things cast a shadow and what colour glass gives it, what a ball of glass and a mirror show, a skinned pose, and the controls. Bounced light in a coloured room is held against `tests/fixtures/path_tracer_reference.mjs`, a small solver that shares no code with the engine: eleven spots agree within 3 percent, most within 1. The second line runs that and the fall of the noise in under a minute. The third checks film: repeatable frames, moving things, stopping and going on, and a player that ends in the middle of a frame. `surface_views.py` reads every pass of a mesh with a fault of each kind, from both renderers. `path_tracer_world.py` holds a streamed world against the real-time picture. The light of its ground agrees within 4 percent on open meadows, in five bands from the horizon to the foot of the picture, and within 10 percent between trees. `path_tracer_smoke.py` does the same for detailed smoke and looks for the light of a campfire and the surface of water. The renderer's own tests hold an even box of smoke, one of uneven fire, a slab and a thin rod of one liquid and the shade of smoke against their exact answers, and the plugin's own check its bounds and that its liquids are closed and hold their volume.
 
 ## Papers
 

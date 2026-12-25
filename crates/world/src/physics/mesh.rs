@@ -4,25 +4,69 @@
 use super::*;
 use serde_json::value::{RawValue, to_raw_value};
 use std::cell::Cell;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[path = "mesh_tree.rs"]
 mod tree;
 pub(super) use tree::{MeshTree, slab};
 
 #[derive(Clone, Debug)]
-pub(super) struct SharedBody(Arc<Definition>);
+pub(crate) struct SharedBody(Arc<Definition>);
 #[allow(dead_code)]
 pub(super) struct Identity(std::sync::Weak<Definition>);
 #[derive(Debug)]
 struct Definition {
     body: Body,
-    index: Option<MeshTree>,
+    index: Option<Arc<MeshTree>>,
     solids: Option<Solids>,
     hull: Option<Box<convex::Hull>>,
     moments: V,
     orientation: Option<[f32; 4]>,
     /// The body as JSON, from the first time that [`text`] needs it.
     json: OnceLock<Box<RawValue>>,
+}
+/// The trees of the meshes in use, by the digest of the mesh. Building one takes
+/// long, and a restart, a cell that comes back and the next copy of a rock have
+/// the same mesh as a body that is there already.
+#[derive(Default)]
+struct Trees {
+    known: HashMap<[u8; 32], Weak<MeshTree>>,
+    /// Look for trees that nobody has any more when there are this many.
+    sweep: usize,
+}
+static TREES: Mutex<Option<Trees>> = Mutex::new(None);
+fn tree_of(vertices: &[[f32; 3]], triangles: &[[u16; 3]]) -> Arc<MeshTree> {
+    let mut mesh = blake3::Hasher::new();
+    mesh.update(&(vertices.len() as u64).to_le_bytes());
+    mesh.update(bytemuck::cast_slice(vertices));
+    mesh.update(bytemuck::cast_slice(triangles));
+    let mesh = *mesh.finalize().as_bytes();
+    let find = || TREES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().known.get(&mesh).and_then(Weak::upgrade);
+    if let Some(tree) = find() {
+        return tree;
+    }
+    // Others may build theirs meanwhile, even the same one.
+    let tree = Arc::new(MeshTree::new(vertices, triangles));
+    let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
+    let trees = trees.get_or_insert_default();
+    trees.known.insert(mesh, Arc::downgrade(&tree));
+    if trees.known.len() >= trees.sweep {
+        trees.known.retain(|_, tree| tree.strong_count() > 0);
+        trees.sweep = (trees.known.len() * 2).max(256);
+    }
+    tree
+}
+/// The tree of a body's mesh, made before the body is. While somebody holds it,
+/// the body need not build its own.
+pub(crate) struct Ready(#[allow(dead_code)] Arc<MeshTree>);
+impl Ready {
+    /// `None` for a body without a mesh, or with one that no body may have.
+    pub fn of(body: &Body) -> Option<Self> {
+        let Shape::Mesh { vertices, triangles } = &body.shape else { return None };
+        body.shape.validate().ok()?;
+        let vertices: Vec<_> = vertices.iter().map(|p| p.map(zero)).collect();
+        Some(Self(tree_of(&vertices, triangles)))
+    }
 }
 thread_local! {
     static TEXT: Cell<bool> = const { Cell::new(false) };
@@ -57,7 +101,7 @@ impl SharedBody {
             triangles,
         } = &body.shape
         {
-            Some(MeshTree::new(vertices, triangles))
+            Some(tree_of(vertices, triangles))
         } else {
             None
         };
@@ -77,7 +121,7 @@ impl SharedBody {
         body.validate_around(None)?;
         checkpoint::body(&mut body);
         Ok(Self(Arc::new(Definition {
-            index: Some(MeshTree::of(solids.iter().map(|(_, s)| s.clone()).collect())),
+            index: Some(Arc::new(MeshTree::of(solids.iter().map(|(_, s)| s.clone()).collect()))),
             solids: Some(solids),
             hull: None,
             moments: motion::inertia(&body),
@@ -92,14 +136,14 @@ impl SharedBody {
     /// Names this definition for as long as the name is held, without keeping
     /// its geometry. Definitions never change, so one name means one shape.
     #[allow(dead_code)]
-    pub fn identity(&self) -> Identity {
+    pub(super) fn identity(&self) -> Identity {
         Identity(Arc::downgrade(&self.0))
     }
     #[allow(dead_code)]
-    pub fn is(&self, known: &Identity) -> bool {
+    pub(super) fn is(&self, known: &Identity) -> bool {
         std::ptr::eq(Arc::as_ptr(&self.0), known.0.as_ptr())
     }
-    pub fn hull(&self) -> Option<&convex::Hull> {
+    pub(super) fn hull(&self) -> Option<&convex::Hull> {
         self.0.hull.as_deref()
     }
     pub fn moments(&self) -> V {
@@ -108,8 +152,8 @@ impl SharedBody {
     pub fn orientation(&self) -> Option<[f32; 4]> {
         self.0.orientation
     }
-    pub fn tree(&self) -> Option<&MeshTree> {
-        self.0.index.as_ref()
+    pub(super) fn tree(&self) -> Option<&MeshTree> {
+        self.0.index.as_deref()
     }
 }
 impl std::ops::Deref for SharedBody {

@@ -27,9 +27,9 @@ Limit: 100 million steps. A turn of a loop or a call of your function takes 1 or
 
 - `material(name, preset?, { color, roughness, metallic, wear=0.15, dirt=0.15, opacity, shadow, glow, strength, scale=1, seed, relief })` Colors are `"#8a5a2b"`, also `glow`; `strength` its brightness. `scale` is the pattern's size. A preset's name uses it. `material(name, { shared: id })` alone uses the project's material `id`.
 - Presets: steel stainless gunmetal iron aluminium titanium chrome silver brass bronze copper gold rust paint plastic rubber carbon wood oak walnut leather fabric glass ceramic concrete stone brick skin bone plaster rooftile foliage. None: a flat color: `color`, else one that a whole word of the name says (`red_door`, `cast_iron`), else grey.
-- Patterns have real size. Grain runs along a piece's longest side, so make each plank a box, or set it: `.paint(oak, { grain: "x" })`. `relief`: `"cast"`, `"sand"` or `"hammered"`, no triangles. `wear` bares edges, `dirt` fills corners. 0 new, 0.4 used, 0.8 derelict.
+- Patterns have real size. Grain runs along a piece's longest side, so make planks boxes, or set it: `.paint(oak, { grain: "x" })`. `relief`: `"cast"`, `"sand"` or `"hammered"`, no triangles. `wear` bares edges, `dirt` fills corners. 0 new, 0.4 used, 0.8 derelict.
 - `layers: [{ preset: "paint", color, except: { edges: mm(8) } }]` lays coats over a material. Masks: `edges corners cavities height slope near`. See `guide "model materials"`.
-- `finish({ wear, dirt, detail: { body: 2 }, atlas, bake=true })` for all. `detail` sharpens a part, `atlas` is texture size. `levels: [2000, { triangles: 300, maps: true }]` sets the versions for far away (chosen if left out).
+- `finish({ wear, dirt, detail: { body: 2 }, atlas, bake=true })` for all. `detail` sharpens a part, `atlas`: texture size. `levels: [2000, { triangles: 300, maps: true }]` sets the versions for far away (chosen if left out).
 - Signs and text: `part("door", shape, { decals: [{ text: "UNIT 07", at: "front", size: 0.1 }] })`, or `image: "logo.png"`, or a `sign`: stripe hazard arrow warning circle panel screw vent. `size`: height or `[width, height]`. Also `offset: [right, up]`, `angle`, `color`, `glow`, `strength`, `depth` engraves (below 0 raises). `at` is a spot.
 
 ## solids
@@ -43,7 +43,7 @@ Centred on the origin. Round shapes take `axis="y"` and `segments`.
 - `revolve(outline, { axis, angle=360 })` Points: `[distance from axis, position along it]`.
 - `sweep(outline or radius, path, { scale: [1, 0.5], twist, segments })` `rect(wide, thick)` lies flat on a level path. `segments`: steps in a bend, a spline span and a turn of `twist`.
 - `loft([[outline, height], ...], { smooth, axis })` at those heights
-- `mesh(points, faces, { names })`
+- `mesh(points, faces, { names, crease })`
 - `union(...)`, `hull(...)`
 
 ## soft forms

@@ -310,3 +310,32 @@ fn a_screw_sunk_to_its_bevel_leaves_no_lines_on_a_bent_panel() {
     println!("normals lean {lean} from the panel, {} points without the screw", plain.positions.len());
     assert!(lean > 0. && lean < 0.12, "{lean}");
 }
+
+/// Whoever writes a solid out face by face says which of its edges are hard.
+#[test]
+fn a_listed_mesh_is_as_hard_as_its_crease_says() {
+    // A column of eight sides, whose edges turn by 45 and by 90 degrees.
+    let ring = |y: f64| (0..8).map(move |i| {
+        let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+        format!("[{c}, {y}, {s}]")
+    });
+    let points: Vec<String> = ring(0.).chain(ring(2.)).collect();
+    let mut faces: Vec<String> = (0..8).map(|i| format!("[{i}, {}, {}, {}]", i + 8, (i + 1) % 8 + 8, (i + 1) % 8)).collect();
+    faces.extend(["[0, 1, 2, 3, 4, 5, 6, 7]".into(), "[15, 14, 13, 12, 11, 10, 9, 8]".into()]);
+    // How many normals meet at each corner.
+    let normals = |more: &str| {
+        let source = format!("part(\"a\", mesh([{}], [{}]{more}))", points.join(", "), faces.join(", "));
+        let doc = crate::kernel::recipe::run(&source, &Default::default()).unwrap();
+        let model = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap().0;
+        let s = shade(&model.parts[0].solid);
+        let all: BTreeSet<usize> = s.positions.iter().map(|&p| normals_at(&s, p)).collect();
+        assert_eq!(all.len(), 1, "{more}");
+        *all.first().unwrap()
+    };
+    assert_eq!(["", ", { crease: 0 }", ", { crease: 40 }", ", { crease: 46 }", ", { crease: 90 }", ", { crease: 180 }"].map(normals), [2, 3, 3, 2, 1, 1]);
+    // Also between faces with names of their own.
+    let names: Vec<String> = (0..10).map(|i| format!("\"f{i}\"")).collect();
+    assert_eq!([0, 46, 180].map(|c| normals(&format!(", {{ names: [{}], crease: {c} }}", names.join(", ")))), [3, 2, 1]);
+    let e = crate::kernel::recipe::run("part(\"a\", mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], { crease: 200 }))", &Default::default());
+    assert!(e.unwrap_err().to_string().contains("crease"));
+}

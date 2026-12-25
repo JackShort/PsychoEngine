@@ -90,6 +90,7 @@ const PAGED:u32=16u; // the level's triangles are those of a page
 const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
 const AHEAD:u32=64u; // so much was clear before the walk, see foresee
 const KEPT:u32=128u; // the level stands unpacked and takes no room
+const UNSURE:u32=0x200000u; // so far, for the cut lacks pages and may turn out smaller
 // A page asked for with this comes only while there is free room for it.
 const SPARE:u32=1u;
 
@@ -456,32 +457,41 @@ fn classification(i:u32,flags:u32)->u32{
   return select(1u,3u,nodes[i].mesh.w==0u);
 }
 // What each node of a block draws in hardware and in software, then what the
-// ones before it do.
+// ones before it do. The software's has a mark at nodes that wait for their
+// children, and so has the sum of a block with such a node.
 var<workgroup> sizes:array<vec2u,64>;
+const WAITS:u32=0x80000000u;
 @compute @workgroup_size(64)
 fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=visited(wg,lane);
   let there=i<arrayLength(&nodes)&&nodes[min(i,arrayLength(&nodes)-1u)].mesh.z!=0u;
   var size=vec2u(0u);
+  var waits=0u;
   if there{
     let flags=choices[i].flags;
     let reason=classification(i,flags);
     choices[i].reason=reason;
+    if reason==2u{waits=WAITS;}
     if reason<=3u{
       let count=nodes[i].mesh.z;
       if is_sw_node(flags,reason){size.y=count;}
       else{size.x=count+select(0u,nodes[i].tree.w>>8u,reason==2u);}
     }
   }
-  sizes[lane]=size;
+  sizes[lane]=vec2u(size.x,size.y|waits);
   workgroupBarrier();
   if lane==0u{
     var sum=vec2u(0u);
-    for(var j=0u;j<64u;j++){let next=sizes[j];sizes[j]=sum;sum+=next;}
+    for(var j=0u;j<64u;j++){
+      let next=sizes[j];
+      sizes[j]=sum;
+      sum+=vec2u(next.x,next.y&~WAITS);
+      waits|=next.y&WAITS;
+    }
     if i<arrayLength(&nodes){
       let at=state_of(i);
       choices[at].projected=sum.x;
-      choices[at].reason=sum.y;
+      choices[at].reason=sum.y|waits;
     }
   }
   workgroupBarrier();
@@ -493,6 +503,9 @@ fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u
 var<workgroup> offsets:array<u32,64>;
 var<workgroup> sw_offsets:array<u32,64>;
 var<workgroup> absent:atomic<u32>;
+// Whether a node in view still waits for its children. The cut is then smaller
+// than it will be.
+var<workgroup> unfinished:atomic<u32>;
 // The priority at which a placement asks for its roots, or 0.
 var<workgroup> asked:u32;
 // A root that comes as a page and that the placement needs to draw its cut.
@@ -575,7 +588,7 @@ fn rank(draw:u32,lane:u32,again:bool){
   let end=place.span.x+place.span.y;
   var local=0u;
   var sw_local=0u;
-  if lane==0u{atomicStore(&absent,0u);}
+  if lane==0u{atomicStore(&absent,0u);atomicStore(&unfinished,0u);}
   workgroupBarrier();
   // The roots are the first nodes.
   for(var i=place.span.x+lane;i<end&&nodes[i].tree.x==0xffffffffu;i+=64u){
@@ -584,7 +597,8 @@ fn rank(draw:u32,lane:u32,again:bool){
   for(var k=a;k<b;k++){
     if choices[k].flags!=0u{
       local+=choices[k].projected;
-      sw_local+=choices[k].reason;
+      sw_local+=choices[k].reason&~WAITS;
+      if (choices[k].reason&WAITS)!=0u{atomicStore(&unfinished,1u);}
     }
   }
   offsets[lane]=local;
@@ -617,7 +631,9 @@ fn rank(draw:u32,lane:u32,again:bool){
     var least=min(total,low.range.y);
     var source=low.range.x;
     // The coarsest apex level whose error is under the limit replaces the
-    // whole cut, unless what is left of the cut in view is smaller.
+    // whole cut, unless what is left of the cut in view is smaller. A cut
+    // that waits for pages is small because its parents are too coarse, so
+    // then a level that is there goes first.
     let first=grants[draw];
     let levels=i32(min(low.range.z,8u));
     let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
@@ -625,7 +641,9 @@ fn rank(draw:u32,lane:u32,again:bool){
     asked=0u;
     if !again&&total>0u&&levels>0&&live{
       var want=level_for(draw,low,box,place,inside,first.mode);
-      if want>=0&&floors[draw].count[want/4][want%4]>total&&(first.mode&AHEAD)==0u{want=-1;}
+      if want>=0&&floors[draw].count[want/4][want%4]>total&&(first.mode&AHEAD)==0u{
+        if atomicLoad(&unfinished)!=0u&&level_there(draw,want){mode|=UNSURE;}else{want=-1;}
+      }
       // Until that is there, the next finer thing that is, so that nothing gets
       // coarser on the way, or else the finest of the coarser levels. The
       // last one is always there.
@@ -656,7 +674,7 @@ fn rank(draw:u32,lane:u32,again:bool){
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
     // What is hidden now still goes by the same choice next frame.
-    if again{mode|=first.mode&(STANDIN|FAR|0xf0000u);}
+    if again{mode|=first.mode&(STANDIN|FAR|UNSURE|0xf0000u);}
     if !kept{grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));}
     // The pages that this takes, and those that should come. The second run
     // of a frame starts from empty counters and says the same again.
@@ -954,7 +972,7 @@ fn settle(i:u32,lane:u32){
           if slot<arrayLength(&sw_queue.items){
             let foliage_bit=select(0u,1u<<24u,(flags&FOLIAGE_DENSE)!=0u);
             let before=select(node.mesh.y/3u,0u,plain);
-            sw_queue.items[slot]=SwCluster(first,node.mesh.z/3u|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
+            sw_queue.items[slot]=SwCluster(first,(node.mesh.z/3u)|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
             count(20u,1u);
             count(21u,node.mesh.z);
           }else{
@@ -985,6 +1003,8 @@ fn settle(i:u32,lane:u32){
         let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
         atomicMax(&feedback[FIELDS+node.mesh.w],priority);
         count(11u,1u);
+      }else if reason==2u&&(grant.mode&UNSURE)!=0u{
+        atomicMax(&feedback[FIELDS+node.mesh.w],SPARE);
       }
     }
   }else{

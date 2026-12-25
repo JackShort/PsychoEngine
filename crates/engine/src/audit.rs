@@ -653,6 +653,7 @@ fn check_reachability(
             to: to_pt,
             budget: Some(budget),
             to_level: None,
+            polygons: false,
             exit: None,
         };
         let route = mesh

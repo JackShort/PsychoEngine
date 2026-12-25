@@ -118,6 +118,19 @@ fn replace(path: &Path, value: &[u8]) -> std::io::Result<()> {
 /// thread. `Run::open` finds out by itself if it does not belong to the recording.
 pub struct StateFile(PathBuf);
 impl StateFile {
+    /// The one of a journal.
+    pub fn beside(journal: &Path) -> Self {
+        Self(journal.with_extension("state"))
+    }
+    /// Go where the recording has gone.
+    pub fn go(&self, to: &Self) {
+        if fs::rename(&self.0, &to.0).is_err() {
+            to.remove();
+        }
+    }
+    pub fn remove(&self) {
+        let _ = fs::remove_file(&self.0);
+    }
     /// Without room there is none. The recording beside it is complete without it.
     pub fn write(&self, state: &[u8]) -> bool {
         let done = state.len() < STATE_LIMIT && replace(&self.0, state).is_ok();
@@ -202,6 +215,9 @@ fn follows(earlier: &Value, later: &Value) -> bool {
         && all.starts_with(first)
         && all[first.len()..].iter().all(|input| input["tick"].as_u64() >= Some(at))
 }
+
+/// What was noted of the recovery before the player took it up.
+pub struct Taken([(String, Option<String>); 2]);
 
 /// One written generation of a slot.
 fn mark(simulation: &str, slot: &str, item: &Value) -> String {
@@ -453,13 +469,24 @@ impl Saves {
     }
     /// The player takes it up. If the game ends twice without a word on the way there, it is offered
     /// no longer.
-    pub fn recovery_taken(&self) {
-        let Some(item) = self.open("recovery") else { return };
+    pub fn recovery_taken(&self) -> Option<Taken> {
+        let item = self.open("recovery")?;
         let (key, generation) = (format!("{}recovery-taken", self.prefix), item["generation"].to_string());
+        let before = Taken([key.clone(), self.seen_key()].map(|key| (key.clone(), self.store.get(&key))));
         if self.store.get(&key).is_some_and(|taken| taken == generation) {
             self.recovery_seen();
         } else {
             let _ = self.store.set(&key, &generation);
+        }
+        Some(before)
+    }
+    /// The player turned back on the way there. That was no try.
+    pub fn recovery_left(&self, before: Taken) {
+        for (key, value) in before.0 {
+            match value {
+                Some(value) => drop(self.store.set(&key, &value)),
+                None => self.store.remove(&key),
+            }
         }
     }
     /// What an error left behind, unless a game was played and closed in order since.
@@ -470,6 +497,13 @@ impl Saves {
         }
         let continues = self.open("local").is_none_or(|local| follows(&local, &item));
         Some(Recovery { item, continues })
+    }
+    /// The game ends in order. `returned` says that it did so on the way to what an error left
+    /// behind, which the player has not seen then.
+    pub fn closed(&self, played: bool, returned: bool) {
+        if played && !returned {
+            self.recovery_seen();
+        }
     }
     /// Offer it no longer. It stays in its slot.
     pub fn recovery_seen(&self) {
@@ -657,9 +691,22 @@ mod tests {
         // The next error leaves a new one.
         saves.keep_recovery(&json!({"tick":4,"record":record(4)}), None).unwrap();
         assert_eq!(saves.recovery().unwrap().tick(), 4);
-        // The game ended on the way there. It gets a second try and no third.
+        // Turning back is no try, however often. The game ended on the way there: it gets a second try
+        // and no third.
+        let turn_back = |saves: &Saves| {
+            for _ in 0..3 {
+                saves.recovery_left(saves.recovery_taken().unwrap());
+                assert!(saves.recovery().is_some());
+            }
+        };
+        turn_back(&saves);
+        // The player had played something before, and closes the game on the way there.
+        saves.recovery_left(saves.recovery_taken().unwrap());
+        saves.closed(true, true);
+        assert!(saves.recovery().is_some());
         saves.recovery_taken();
         assert!(saves.recovery().is_some());
+        turn_back(&saves);
         saves.recovery_taken();
         assert!(saves.recovery().is_none());
         // Another error within a minute of taking it up, and one later.
@@ -667,6 +714,11 @@ mod tests {
         assert!(saves.recovery().is_none());
         saves.keep_recovery(&json!({"tick":3604,"record":record(3604)}), Some(4)).unwrap();
         assert_eq!(saves.recovery().unwrap().tick(), 3604);
+        // A game that closes in order has shown it, if anything was played.
+        saves.closed(false, false);
+        assert!(saves.recovery().is_some());
+        saves.closed(true, false);
+        assert!(saves.recovery().is_none());
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

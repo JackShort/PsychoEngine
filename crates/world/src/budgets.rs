@@ -580,6 +580,13 @@ impl ResolvedBudgets {
         self.target == BudgetTarget::Native
     }
 
+    /// Whether a level may be larger than the limits for browsers: always, unless the project
+    /// asks for them. The cooker and every player go by this one answer, or a build could hold
+    /// what no player takes.
+    pub fn is_unlimited(&self) -> bool {
+        self.target != BudgetTarget::Web
+    }
+
     /// Report any explicitly configured limits or tiers that exceed conservative
     /// browser/WebGPU baseline guidance. Unconstrained defaults (`UNLIMITED_*`)
     /// do not trigger warnings by themselves; use `web_portability_warnings_for_project`

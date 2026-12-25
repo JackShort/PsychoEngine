@@ -276,7 +276,7 @@ fn the_document_on_models() {
         text.split(&format!("```{kind}\n")).skip(1).map(|t| t.split("```").next().unwrap()).collect()
     };
     let (recipes, calls, shell) = (blocks("js"), blocks("json"), blocks("sh"));
-    assert_eq!((recipes.len(), calls.len(), shell.len()), (4, 6, 1), "a new piece of code needs its line here");
+    assert_eq!((recipes.len(), calls.len(), shell.len()), (5, 6, 1), "a new piece of code needs its line here");
     let revision = || lab.service.call("session.attach", json!({"session":lab.session})).unwrap()["revision"].clone();
     let clean = |made: &Value| assert_eq!(made["report"]["ok"], true, "{}", made["report"]);
 
@@ -320,6 +320,10 @@ fn the_document_on_models() {
     // Levels in a recipe, and of a model that was not made by one.
     let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[3],"quality":"draft","views":[]}));
     assert!(made["levels"].as_array().is_some_and(|l| !l.is_empty()), "{made}");
+    let made = lab.call("model.build", json!({"id":"levelled","source":recipe("lamp") + recipes[4],"quality":"draft","views":[]}));
+    let last = made["levels"].as_array().and_then(|l| l.last()).unwrap();
+    assert_eq!(last["way"], "shell", "{made}");
+    assert!(last["maps"]["texels"].is_u64(), "{made}");
     let (rows, sides) = (40usize, 80usize);
     let point = |i: usize| {
         let (v, u) = ((i / sides) as f64 / (rows - 1) as f64 * std::f64::consts::PI, (i % sides) as f64 / sides as f64 * std::f64::consts::TAU);

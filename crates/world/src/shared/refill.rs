@@ -37,7 +37,7 @@ impl<K: Clone + Ord, V: Refill> Refill for BTreeMap<K, V> {
 }
 /// Copy a map over another one, if that has nearly the same keys.
 pub(super) fn over<K: Clone + Ord, V: Refill>(map: &mut BTreeMap<K, V>, from: &BTreeMap<K, V>) -> bool {
-    let few = 8 + from.len() / 8;
+    let few = 8 + from.len() / 4;
     let (mut gone, mut new) = (vec![], vec![]);
     let mut have = map.iter_mut().peekable();
     for (k, v) in from {

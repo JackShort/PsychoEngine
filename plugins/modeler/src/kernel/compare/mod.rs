@@ -15,11 +15,12 @@ pub use uv::{Layout, layout};
 
 use crate::kernel::{
     fault::{Fault, Result},
+    finish::ray::{self, Scene},
     glb,
     mesh::{Mesh, Set},
     solid::Bounds,
 };
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use outline::{Cover, Window};
 use rayon::prelude::*;
 use serde::{Serialize, Serializer};
@@ -313,6 +314,8 @@ pub struct High<'a> {
     side: Side<'a>,
     bounds: Bounds,
     covers: Vec<Cover>,
+    /// To look around from its places, made when it is first needed.
+    rays: std::sync::OnceLock<Scene>,
 }
 fn windows(bounds: Bounds) -> Vec<Window> {
     outline::views().into_iter().map(|(_, d)| Window::new(d, bounds)).collect()
@@ -331,7 +334,34 @@ impl<'a> High<'a> {
     /// `whole` is all of the set in one mesh.
     pub fn new(set: &'a Set, whole: &'a Mesh) -> Result<Self> {
         let bounds = bounds(whole)?;
-        Ok(Self { set, side: Side::new(set, whole), bounds, covers: covers(whole, &windows(bounds)) })
+        Ok(Self { set, side: Side::new(set, whole), bounds, covers: covers(whole, &windows(bounds)), rays: Default::default() })
+    }
+    /// How far below the outside the place lies that is nearest and faces the
+    /// eye. None if one can see it from somewhere.
+    fn under(&self, p: DVec3, way: DVec3) -> Option<f64> {
+        const RAYS: u32 = 24;
+        const OPEN: f32 = 0.1;
+        let mesh = self.side.ground.mesh;
+        let scene = self.rays.get_or_init(|| Scene::new(&mesh.triangles.iter().map(|t| t.map(|i| mesh.positions[i as usize])).collect::<Vec<_>>()));
+        let normal = |t: u32| mesh.cross(t as usize).normalize_or_zero();
+        let size = self.bounds.size().length() as f32;
+        let (_, t, q) = scene.closest(p.as_vec3(), size, |t| normal(t).dot(way) < -0.2)?;
+        let (n, lift) = (normal(t).as_vec3(), size * 1e-5);
+        let open = |q: Vec3, n: Vec3| ray::open(scene, &[(q, n)], RAYS, size * 1e4, lift)[0] >= OPEN;
+        if open(q, n) {
+            return None;
+        }
+        // Straight out through all that lies over it, up to what can be seen.
+        const LAYERS: usize = 6;
+        let mut far = lift;
+        for _ in 0..LAYERS {
+            let Some(h) = scene.first(q + n * far, n, size, |_, front| !front) else { break };
+            far += h.distance + lift;
+            if open(q + n * far, normal(h.triangle).as_vec3()) {
+                return Some(far.into());
+            }
+        }
+        Some(size.into())
     }
     /// The largest distance alone, which is `surface.hausdorff` of the report.
     pub fn off(&self, low: &Set, ask: &Ask) -> Result<f64> {
@@ -405,7 +435,11 @@ fn report(first: &High, low: &Set, ask: &Ask) -> Result<Report> {
         mean: views.iter().map(|v| v.overlap).sum::<f64>() / views.len() as f64,
         least: views.iter().map(|v| v.overlap).fold(1., f64::min),
         off: views.iter().map(|v| v.off).fold(0., f64::max),
-        gap: if worn { 0. } else { seen[0].par_iter().zip(seen[1]).map(|(a, b)| outline::gap(a, b)).reduce(|| 0., f64::max) },
+        gap: if worn { 0. } else {
+            // Without maps the colours that show tell it.
+            let bared = |a, b| if ask.baked { outline::bared(a, b, &|p, way| first.under(p, way)) } else { 0. };
+            seen[0].par_iter().zip(seen[1]).map(|(a, b)| outline::gap(a, b).max(bared(a, b))).reduce(|| 0., f64::max)
+        },
         lost: if worn { 0. } else { lost.into_iter().fold(0., f64::max) },
         views,
     };

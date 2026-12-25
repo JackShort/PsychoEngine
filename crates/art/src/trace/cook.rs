@@ -391,12 +391,16 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
     {
         cooked.coarse = coarse::fit(catalog, &mut base.visuals, &found, MODEL_ROWS, shelf);
     }
-    for Found { slot, imported, pieces, .. } in found {
-        let mut triangles = model_triangles(&catalog.models[slot as usize], &base.visuals, &pieces, imported, cooked.coarse(slot as usize));
+    let size = |f: &Found| catalog.models[f.slot as usize].pieces.iter().map(|p| p.count as usize).sum();
+    let plans = crate::work::spread(&found, size, |f| {
+        let mut triangles = model_triangles(&catalog.models[f.slot as usize], &base.visuals, &f.pieces, f.imported, cooked.coarse(f.slot as usize));
         if triangles.len() > MODEL_TRIANGLES {
             triangles = decimate_for_trace(&triangles, COARSE_FALLBACK_TRIANGLES).0;
         }
-        if let Some(plan) = Model::plan(&triangles) {
+        Model::plan(&triangles)
+    });
+    for (Found { slot, imported, pieces, .. }, plan) in found.into_iter().zip(plans) {
+        if let Some(plan) = plan {
             cooked.models.push(CookedModel { slot, imported, pieces, plan });
         }
     }

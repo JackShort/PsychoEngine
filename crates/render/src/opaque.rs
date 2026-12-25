@@ -233,7 +233,7 @@ impl Demand {
                     .into(),
                 _ => format!("if glossy_note!=0u{{{DITHER}}}"),
             };
-            source = [include_str!("shaders/surface_note.wgsl"), &source].join("\n");
+            source = [world::wgsl!("shaders/surface_note.wgsl"), &source].join("\n");
         }
         let mut indirect = "";
         if self.indirect {

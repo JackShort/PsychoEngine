@@ -1,7 +1,7 @@
 //! The tool in the authoring player: starting it, hearing how far it is, and
 //! the folder where its runs are kept.
 use crate::{
-    doc::Doc,
+    doc::{Detail, Doc},
     order::{ORDER, Order, RUN, Run, Shot, TOOL, Word},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,8 +35,10 @@ pub struct Place {
 }
 pub fn place(db: &Db, doc: &Doc) -> Result<Place> {
     let (player, sha) = desktop::tool(TOOL)?;
-    // How it looks changes only the pictures.
-    let bare = Doc { look: Default::default(), ..doc.clone() };
+    // How it looks changes only the pictures. Of the detail, the simulation
+    // only has to know that there is any.
+    let detail = doc.detail.as_ref().map(|_| Detail { size: 0., depth: 0., rough: 0., crisp: 0., licks: 0., cracks: 0. });
+    let bare = Doc { look: Default::default(), detail, ..doc.clone() };
     let key = blake3::hash(format!("{sha}{}", serde_json::to_string(&bare)?).as_bytes()).to_hex()[..24].to_owned();
     Ok(Place { player, run: project::local(&db.root, &format!("{KEPT}/{key}"))? })
 }
@@ -112,6 +114,7 @@ fn ask(db: &Db, place: &Place, order: Order, watch: Watch) -> Result<(Folder, Ru
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
     let folder = Folder(project::local(&db.root, &format!("{KEPT}/order-{}-{stamp}", std::process::id()))?);
     fs::create_dir_all(&folder.0)?;
+    super::models::write(&order.doc, &order.run)?;
     fs::write(folder.0.join(ORDER), serde_json::to_vec(&order)?)?;
     let (run, tops) = hear(&place.player, &folder.0, watch)?;
     Ok((folder, run, tops))

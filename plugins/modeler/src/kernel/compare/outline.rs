@@ -113,6 +113,13 @@ impl Cover {
     fn covered(&self) -> Vec<bool> {
         self.near.iter().map(|&d| d != NONE).collect()
     }
+    /// The place that shows in a pixel from one end.
+    fn place(&self, end: usize, i: usize) -> DVec3 {
+        let w = &self.window;
+        let at = DVec2::new((i % SIDE) as f64 + 0.5, (i / SIDE) as f64 + 0.5) - SIDE as f64 / 2.;
+        let near = f64::from(self.outer[end][i]) * if end == 0 { 1. } else { -1. };
+        w.middle + (w.right * at.x - w.up * at.y - w.ahead * near) / w.scale
+    }
     /// Whether nothing stands in front of a point, from one end or the other.
     pub fn shows(&self, p: DVec3) -> bool {
         const SLACK: f32 = 3.;
@@ -226,6 +233,43 @@ pub fn gap(a: &Cover, b: &Cover) -> f64 {
         widest
     };
     a.outer.iter().zip(&b.outer).map(one).fold(0., f64::max) / a.window.scale
+}
+
+/// Metres across the widest hole through which the second one shows what is
+/// hidden in the first, whose colour is that of a dark inside. `under` gets a
+/// place and the way it is looked along, and says how far below the outside it
+/// lies, if it is hidden. Up to the size at which that is a pixel a level paints
+/// it over, so it counts for no more than twice that.
+pub fn bared(a: &Cover, b: &Cover, under: &(dyn Fn(DVec3, DVec3) -> Option<f64> + Sync)) -> f64 {
+    let one = |end: usize| {
+        let (x, y) = (&a.outer[end], &b.outer[end]);
+        let way = if end == 0 { a.window.ahead } else { -a.window.ahead };
+        let behind: Vec<f32> = (0..x.len()).into_par_iter().map(|i| {
+            let deep = if x[i] == NONE || y[i] == NONE { 0. } else { x[i] - y[i] };
+            if deep < 1. { return 0. }
+            under(b.place(end, i), way).map_or(0., |d| (d * a.window.scale) as f32)
+        }).collect();
+        let width = |deep: f64| {
+            let whole: Vec<bool> = behind.iter().map(|d| f64::from(*d) < deep).collect();
+            if !whole.contains(&false) {
+                return 0.;
+            }
+            let away = Away::new(&whole);
+            2. * (0..whole.len()).filter(|&i| !whole[i]).map(|i| away.at(i)).fold(0., f64::max).sqrt() - 2.
+        };
+        // What is deeper is no wider, so the most is where the two meet. Steps
+        // of an eighth, up to where the depth is more than any width.
+        let steps: Vec<f64> = std::iter::successors(Some(1f64), |d| Some(d * 1.125)).take_while(|d| *d < SIDE as f64).collect();
+        let (mut low, mut high, mut widest) = (0, steps.len(), 0f64);
+        while low < high {
+            let k = (low + high) / 2;
+            let wide = width(steps[k]);
+            widest = widest.max(wide.min(steps[k] * 2.));
+            if wide > steps[k] * 2. { low = k + 1 } else { high = k }
+        }
+        widest
+    };
+    one(0).max(one(1)) / a.window.scale
 }
 
 /// Squared pixels to the nearest covered one.

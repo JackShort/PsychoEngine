@@ -21,6 +21,7 @@ mod instance;
 mod journal;
 mod levels;
 mod notices;
+mod opening;
 mod pacing;
 mod placement;
 mod play;
@@ -305,7 +306,7 @@ impl Host {
     fn finish(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|_| !self.closed) {
             if let Some(pads) = &mut live.pads {
-                pads.still();
+                pads.close();
             }
             live.place.keep(&live.window, &live.shell.display);
             finish_shell(&mut live.shell);
@@ -492,6 +493,7 @@ impl Host {
                         buttons: list("buttons", 16),
                         axes: list("axes", 4).try_into().unwrap_or([0.; 4]),
                         rumble: state["rumble"] == true,
+                        family: None,
                     }
                 };
                 let list: Vec<Pad> = match (step.get("pad"), step["pads"].as_array()) {

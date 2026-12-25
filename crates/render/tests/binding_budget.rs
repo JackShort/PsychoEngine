@@ -140,6 +140,8 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     for (name, lamps) in [("ground", dark), ("ground+lamps", include_str!("../src/shaders/far_lamps.wgsl"))] {
         out.extend(survey(name, &lit(&[&field, lamps, &stands].join("\n"))));
     }
+    let casts = [include_str!("../src/shaders/far_views.wgsl"), include_str!("../src/shaders/far_casts.wgsl")].join("\n");
+    out.extend(survey("ground shadows", &casts));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(
@@ -531,12 +533,12 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 "{name} uniform exceeds 49,152 B headroom: {c:?}"
             );
         }
-        // Vertex budgets: uniforms <= 2, storage <= 4, one attribute.
+        // Vertex budgets: uniforms <= 2, storage <= 5, one attribute.
         let module = naga::front::wgsl::parse_str(&src).unwrap();
         for v_entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
             let (c, list) = &entries[&format!("{label}/{v_entry}:Vertex")];
             assert!(c.uniforms <= 2, "{label}/{v_entry} vertex uniforms: {c:?}");
-            assert!(c.storage <= 4, "{label}/{v_entry} vertex storage: {c:?}");
+            assert!(c.storage <= 5, "{label}/{v_entry} vertex storage: {c:?}");
             assert_eq!(
                 list.iter().any(|(b, _)| *b == 16),
                 compiled.bindings.vertex_uses_params,
@@ -551,7 +553,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 .sum();
             assert!(loc_count <= 1, "{label}/{v_entry} locations {loc_count} > 1");
         }
-        // Verify exact @binding(16) size (32,768 B) and MasterBindingUsage match.
+        // Verify that @binding(16) is the storage buffer that grows, and MasterBindingUsage match.
         for ep in [
             "surface:Fragment",
             "model_surface:Fragment",
@@ -561,7 +563,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
         ] {
             let (_, list) = &entries[&format!("{label}/{ep}")];
             let entry16 = list.iter().find(|(b, _)| *b == 16).unwrap();
-            assert_eq!(entry16.1, "oe_mat_params uniform 32768 B");
+            assert_eq!(entry16.1, "oe_mat_params storage 16 B+");
         }
         for ep in ["coverage:Fragment", "id_coverage:Fragment", "visual_cutout:Fragment"] {
             let (_, list) = &entries[&format!("{label}/{ep}")];
@@ -774,7 +776,7 @@ fn custom_gbuf_and_custom_resolve_stay_within_phase3_budgets() {
             }
         }
         let (gc, glist) = &entries[&format!("{label}/custom_gbuf_model:Fragment")];
-        assert!(gc.storage <= 2, "{label}/custom_gbuf_model storage: {gc:?}");
+        assert!(gc.storage <= 3, "{label}/custom_gbuf_model storage: {gc:?}");
         assert!(gc.sampled <= 6, "{label}/custom_gbuf_model sampled: {gc:?}");
         assert!(gc.samplers <= 2, "{label}/custom_gbuf_model samplers: {gc:?}");
         assert!(gc.uniforms <= 4, "{label}/custom_gbuf_model uniforms: {gc:?}");

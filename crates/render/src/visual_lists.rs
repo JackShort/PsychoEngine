@@ -64,6 +64,8 @@ pub(super) struct Who<'a> {
     pub breaks: bool,
     /// Whether anything moves it or an animation does.
     pub animated: bool,
+    /// Metres that the actor adds to the distance by which its see-through pieces are sorted.
+    pub sort_offset: f32,
 }
 /// Where a part is seen in this frame and how it is drawn.
 pub(super) struct Now<'a> {
@@ -351,8 +353,8 @@ impl Lists {
         swap(&mut self.cut_casters, &mut p.cut_casters);
         swap(&mut self.keys, &mut p.shadow_keys);
         swap(&mut self.movers, &mut p.shadow_movers);
-        swap(&mut self.proxies, &mut p.proxies);
-        swap(&mut self.planes, &mut p.planes.0);
+        swap(&mut self.proxies, &mut p.proxies.boxes);
+        swap(&mut self.planes, &mut p.proxies.planes);
         swap(&mut self.traced, &mut p.traced_updates);
         #[cfg(any(test, feature = "path-tracer"))]
         swap(&mut self.gathered, &mut p.gathered);
@@ -366,6 +368,7 @@ impl Lists {
     /// Give them back and tell it the rest.
     pub fn close(&mut self, p: &mut Planner) {
         self.swap(p);
+        p.proxies.settle();
         p.has_wind = self.has_wind;
         p.requests.extend(self.requests.drain(..));
         p.pages.finer.extend(self.finer.drain(..));
@@ -563,7 +566,7 @@ impl Lists {
     /// The boxes that stand for a piece in the bounce light: several while there
     /// is room for them, or else one.
     pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
-        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= limit);
+        let split = leaves.splits(self.proxies.len(), limit);
         for (proxy, plane) in leaves.stand(row, split) {
             self.planes.extend(plane.map(|p| (self.proxies.len(), p)));
             self.proxies.push(proxy);
@@ -875,7 +878,7 @@ impl Lists {
                 let item = Pending {
                     start,
                     count,
-                    distance: bc.distance_squared(now.view.eye),
+                    distance: sorted_at(bc.distance_squared(now.view.eye), part.sort_offset + who.sort_offset),
                     object: object_row,
                     frosted: made.family == 2 && made.roughness > 0.,
                     program,
@@ -1357,6 +1360,7 @@ impl Group {
                 driven: root.controller.is_some(),
                 breaks: root.breaks,
                 animated: root.movable,
+                sort_offset: state.sort_offset,
             };
             let mut holds = true;
             for (part_index, part) in root.parts.iter_mut().enumerate() {

@@ -102,7 +102,7 @@ crate::refill!(Instance{module,version,state,enabled,streams,started,active,relo
 pub struct Member{
     pub handle:Handle,pub components:Map<String,Value>,pub bindings:Map<String,Instance>,
 }
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct Timer{
     pub owner:String,pub key:String,pub due:u32,pub interval:u32,pub data:Value,
@@ -122,9 +122,10 @@ pub struct Storage{
 }
 #[derive(Clone,Debug)]
 pub struct Plan{
-    pub world:String,pub config:Config,pub tags:Map<String,Vec<String>>,
+    pub world:String,pub config:crate::Lent<Config>,
     pub(crate) game_script:String,
     pub base_mass:Map<String,crate::physics::MassProperties>,
+    /// Poses of what the pools hold and of its ancestors.
     pub base:Map<String,Presentation>,
     pub base_locals:Map<String,crate::Transform>,
     pub pools:Map<String,Vec<String>>,
@@ -203,92 +204,91 @@ impl Config{
     }
 }
 impl Plan{
-    pub fn new(p:&Project)->Option<Self>{
-        let config=p.game.play.as_ref()?.sdk.clone()?;
-        let actor_ids=crate::arcade::scene_graph_actor_ids(p);
-        let hierarchy=crate::arcade::SceneHierarchy::from_project(p,&actor_ids);
-        let by_id:Map<&str,&crate::Entity>=p.scene.entities.iter().map(|e|(e.id.as_str(),e)).collect();
-        let mut base_mass=Map::new();
-        let mut base=Map::new();let mut base_locals=Map::new();
-        let mut tags=Map::new();let mut pools=Map::<String,Vec<String>>::new();
+    /// The plan for the scene of `p`. Poses are kept only of what a pool can spawn, since nothing
+    /// else starts anew from them.
+    pub(crate) fn new(p:&Project,config:crate::Lent<Config>,hierarchy:&crate::arcade::SceneHierarchy,cast:&crate::arcade::Cast)->Self{
+        let mut pools=Map::<String,Vec<String>>::new();
         let mut subscribers=Map::<String,Vec<String>>::new();
-        for id in &hierarchy.order{
-            let Some(e)=by_id.get(id.as_str()) else {continue};
-            let c=&e.components;
-            let (t,rotation,scale)=if hierarchy.enabled && let Some(pid)=hierarchy.parents.get(id){
-                let local=crate::Transform{
-                    translation:c.transform.translation,
-                    rotation:glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
-                    scale:c.transform.scale,
-                };
-                let world=if let Some(parent_pose)=base.get(pid){
-                    crate::arcade::compose_world_pose(parent_pose,&local)
-                }else{
-                    (local.translation,local.rotation,local.scale)
-                };
-                base_locals.insert(e.id.clone(),local);
-                world
-            }else{
-                let mut t=c.transform.translation;t[1]+=p.game.terrain().height(t[0],t[2]);
-                (t,glam::Quat::from_array(c.transform.rotation).normalize().to_array(),c.transform.scale)
-            };
-            let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,
-                scale,visible:c.visual.as_ref().is_none_or(|v|v.visible),
-                section_mask:c.visual.as_ref().map_or(u32::MAX,|v|v.section_mask),
-                clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
-            base.insert(e.id.clone(),pose);
-            tags.insert(e.id.clone(),e.tags.clone());
-            if let Some(d)=&c.driver{
-                if let Some(name)=&d.pool{
-                    pools.entry(name.clone()).or_default().push(e.id.clone());
-                }
-                for(k,b)in &d.bindings{
-                    if let Some(m)=config.behaviors.get(&b.module){
-                        for ev in &m.subscribe{subscribers.entry(ev.clone()).or_default().push(format!("{}/{k}",e.id));}
-                    }
-                }
+        for e in &cast.actors{
+            let Some(d)=&e.components.driver else{continue};
+            if let Some(name)=&d.pool{
+                pools.entry(name.clone()).or_default().push(e.id.clone());
             }
-        }
-        let mut pool_subtrees=Map::<String,Vec<String>>::new();
-        let mut pool_root_of=Map::<String,String>::new();
-        let mut node_keys=Map::<String,Map<String,String>>::new();
-        for slots in pools.values(){
-            for root_id in slots{
-                if let Some(body)=by_id.get(root_id.as_str()).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
-                    base_mass.insert(root_id.clone(),crate::physics::MassProperties::of(body));
-                }
-                let desc=hierarchy.descendants(root_id,None);
-                if !desc.is_empty(){
-                    let mut sub=Vec::with_capacity(desc.len());
-                    let mut keys=Map::new();
-                    if let Some(inst)=p.scene.instances.get(root_id){
-                        for (path,eid) in &inst.nodes{
-                            if !path.is_empty(){keys.insert(path.clone(),eid.clone());}
-                        }
-                    }
-                    let prefix=format!("{root_id}--");
-                    for (cid,_) in desc{
-                        pool_root_of.insert(cid.clone(),root_id.clone());
-                        if let Some(body)=by_id.get(cid.as_str()).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
-                            base_mass.insert(cid.clone(),crate::physics::MassProperties::of(body));
-                        }
-                        if let Some(tail)=cid.strip_prefix(&prefix){
-                            keys.entry(tail.to_string()).or_insert_with(||cid.clone());
-                            let slash=tail.replace("--","/");
-                            keys.entry(slash).or_insert_with(||cid.clone());
-                        }
-                        if let Some(name)=hierarchy.names.get(&cid){
-                            keys.entry(name.clone()).or_insert_with(||cid.clone());
-                        }
-                        sub.push(cid);
-                    }
-                    pool_subtrees.insert(root_id.clone(),sub);
-                    node_keys.insert(root_id.clone(),keys);
+            for(k,b)in &d.bindings{
+                if let Some(m)=config.behaviors.get(&b.module){
+                    for ev in &m.subscribe{subscribers.entry(ev.clone()).or_default().push(format!("{}/{k}",e.id));}
                 }
             }
         }
         for list in pools.values_mut().chain(subscribers.values_mut()){list.sort()}
-        Some(Self{world:p.game.id.clone(),game_script:p.game.rules.clone(),config,tags,base,base_locals,base_mass,pools,pool_subtrees,pool_root_of,node_keys,subscribers})
+        let mut base_mass=Map::new();
+        let mut base=Map::new();let mut base_locals=Map::new();
+        let mut pool_subtrees=Map::<String,Vec<String>>::new();
+        let mut pool_root_of=Map::<String,String>::new();
+        let mut node_keys=Map::<String,Map<String,String>>::new();
+        for root_id in pools.values().flatten(){
+            let desc=hierarchy.descendants(root_id,None);
+            // Every parent before its children.
+            let above=hierarchy.ancestors(root_id);
+            for id in above.iter().rev().chain([root_id]).chain(desc.iter().map(|(id,_)|id)){
+                if base.contains_key(id){continue}
+                let Some(e)=cast.find(id) else {continue};
+                let c=&e.components;
+                let (t,rotation,scale)=if hierarchy.enabled && let Some(pid)=hierarchy.parent(id){
+                    let local=crate::Transform{
+                        translation:c.transform.translation,
+                        rotation:glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
+                        scale:c.transform.scale,
+                    };
+                    let world=if let Some(parent_pose)=base.get(pid){
+                        crate::arcade::compose_world_pose(parent_pose,&local)
+                    }else{
+                        (local.translation,local.rotation,local.scale)
+                    };
+                    base_locals.insert(e.id.clone(),local);
+                    world
+                }else{
+                    let mut t=c.transform.translation;t[1]+=p.game.terrain().height(t[0],t[2]);
+                    (t,glam::Quat::from_array(c.transform.rotation).normalize().to_array(),c.transform.scale)
+                };
+                let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,
+                    scale,visible:c.visual.as_ref().is_none_or(|v|v.visible),
+                    section_mask:c.visual.as_ref().map_or(u32::MAX,|v|v.section_mask),
+                    clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
+                base.insert(e.id.clone(),pose);
+            }
+            if let Some(body)=cast.find(root_id).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
+                base_mass.insert(root_id.clone(),crate::physics::MassProperties::of(body));
+            }
+            if !desc.is_empty(){
+                let mut sub=Vec::with_capacity(desc.len());
+                let mut keys=Map::new();
+                if let Some(inst)=p.scene.instances.get(root_id){
+                    for (path,eid) in &inst.nodes{
+                        if !path.is_empty(){keys.insert(path.clone(),eid.clone());}
+                    }
+                }
+                let prefix=format!("{root_id}--");
+                for (cid,_) in desc{
+                    pool_root_of.insert(cid.clone(),root_id.clone());
+                    if let Some(body)=cast.find(&cid).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
+                        base_mass.insert(cid.clone(),crate::physics::MassProperties::of(body));
+                    }
+                    if let Some(tail)=cid.strip_prefix(&prefix){
+                        keys.entry(tail.to_string()).or_insert_with(||cid.clone());
+                        let slash=tail.replace("--","/");
+                        keys.entry(slash).or_insert_with(||cid.clone());
+                    }
+                    if let Some(name)=hierarchy.name(&cid){
+                        keys.entry(name.to_string()).or_insert_with(||cid.clone());
+                    }
+                    sub.push(cid);
+                }
+                pool_subtrees.insert(root_id.clone(),sub);
+                node_keys.insert(root_id.clone(),keys);
+            }
+        }
+        Self{world:p.game.id.clone(),game_script:p.game.rules.clone(),config,base,base_locals,base_mass,pools,pool_subtrees,pool_root_of,node_keys,subscribers}
     }
     pub(crate) fn member(&self,id:&str,d:&Driver,generation:u32)->Result<Member>{
         let mut components=Map::new();let mut bindings=Map::new();
@@ -300,133 +300,6 @@ impl Plan{
         }
         Ok(Member{handle:Handle{world:self.world.clone(),id:id.into(),generation},components,bindings})
     }
-    /// Build an SDK plan directly from projected entities and terrain for incremental
-    /// streamed region updates, matching `Plan::new` bit-for-bit without cloning `Project`.
-    pub(crate) fn from_stream_entities(
-        world: &str,
-        game_script: &str,
-        config: Config,
-        entities: &[crate::Entity],
-        terrain: &crate::Terrain,
-        hierarchy: &crate::arcade::SceneHierarchy,
-    ) -> Self {
-        let by_id: Map<&str, &crate::Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
-        let mut base_mass = Map::new();
-        let mut base = Map::new();
-        let mut base_locals = Map::new();
-        let mut tags = Map::new();
-        let mut pools = Map::<String, Vec<String>>::new();
-        let mut subscribers = Map::<String, Vec<String>>::new();
-        for id in &hierarchy.order {
-            let Some(e) = by_id.get(id.as_str()) else { continue };
-            let c = &e.components;
-            let (t, rotation, scale) = if hierarchy.enabled && let Some(pid) = hierarchy.parents.get(id) {
-                let local = crate::Transform {
-                    translation: c.transform.translation,
-                    rotation: glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
-                    scale: c.transform.scale,
-                };
-                let world_pose = if let Some(parent_pose) = base.get(pid) {
-                    crate::arcade::compose_world_pose(parent_pose, &local)
-                } else {
-                    (local.translation, local.rotation, local.scale)
-                };
-                base_locals.insert(e.id.clone(), local);
-                world_pose
-            } else {
-                let mut t = c.transform.translation;
-                t[1] += terrain.height(t[0], t[2]);
-                (
-                    t,
-                    glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
-                    c.transform.scale,
-                )
-            };
-            let pose = Presentation {
-                light: c.light.as_ref().map(|v| v.runtime()),
-                emitter: c.emitter.as_ref().map(Into::into),
-                translation: t,
-                rotation,
-                scale,
-                visible: c.visual.as_ref().is_none_or(|v| v.visible),
-                section_mask: c.visual.as_ref().map_or(u32::MAX, |v| v.section_mask),
-                clip: c.visual.as_ref().and_then(|v| v.clip.clone()),
-                ..Default::default()
-            };
-            base.insert(e.id.clone(), pose);
-            tags.insert(e.id.clone(), e.tags.clone());
-            if let Some(d) = &c.driver {
-                if let Some(name) = &d.pool {
-                    pools.entry(name.clone()).or_default().push(e.id.clone());
-                }
-                for (k, b) in &d.bindings {
-                    if let Some(m) = config.behaviors.get(&b.module) {
-                        for ev in &m.subscribe {
-                            subscribers.entry(ev.clone()).or_default().push(format!("{}/{k}", e.id));
-                        }
-                    }
-                }
-            }
-        }
-        let mut pool_subtrees = Map::<String, Vec<String>>::new();
-        let mut pool_root_of = Map::<String, String>::new();
-        let mut node_keys = Map::<String, Map<String, String>>::new();
-        for slots in pools.values() {
-            for root_id in slots {
-                if let Some(body) = by_id
-                    .get(root_id.as_str())
-                    .and_then(|e| e.components.body.as_ref())
-                    .filter(|b| b.kind == crate::BodyKind::Dynamic)
-                {
-                    base_mass.insert(root_id.clone(), crate::physics::MassProperties::of(body));
-                }
-                let desc = hierarchy.descendants(root_id, None);
-                if !desc.is_empty() {
-                    let mut sub = Vec::with_capacity(desc.len());
-                    let mut keys = Map::new();
-                    let prefix = format!("{root_id}--");
-                    for (cid, _) in desc {
-                        pool_root_of.insert(cid.clone(), root_id.clone());
-                        if let Some(body) = by_id
-                            .get(cid.as_str())
-                            .and_then(|e| e.components.body.as_ref())
-                            .filter(|b| b.kind == crate::BodyKind::Dynamic)
-                        {
-                            base_mass.insert(cid.clone(), crate::physics::MassProperties::of(body));
-                        }
-                        if let Some(tail) = cid.strip_prefix(&prefix) {
-                            keys.entry(tail.to_string()).or_insert_with(|| cid.clone());
-                            let slash = tail.replace("--", "/");
-                            keys.entry(slash).or_insert_with(|| cid.clone());
-                        }
-                        if let Some(name) = hierarchy.names.get(&cid) {
-                            keys.entry(name.clone()).or_insert_with(|| cid.clone());
-                        }
-                        sub.push(cid);
-                    }
-                    pool_subtrees.insert(root_id.clone(), sub);
-                    node_keys.insert(root_id.clone(), keys);
-                }
-            }
-        }
-        for list in pools.values_mut().chain(subscribers.values_mut()) {
-            list.sort();
-        }
-        Self {
-            world: world.into(),
-            game_script: game_script.into(),
-            config,
-            tags,
-            base,
-            base_locals,
-            base_mass,
-            pools,
-            pool_subtrees,
-            pool_root_of,
-            node_keys,
-            subscribers,
-        }
-    }
     pub fn start(&self,game:&mut Arcade,stage:&Stage)->Result<()>{
         if let Some(schema)=&self.config.state_schema{game.state=schema.value("state",&game.state)?}
         let slot_limit=stage.budgets.simulation.sdk_slots;
@@ -435,7 +308,7 @@ impl Plan{
         }
         game.telemetry.record_sdk_slots(stage.actors.len());
         let mut members=Map::new();let mut generations=Map::new();
-        for(id,d)in &stage.actors{
+        for(id,d)in stage.actors.iter(){
             if d.pool.is_some()||self.pool_root_of.contains_key(id){
                 generations.insert(id.clone(),0);
                 if let Some(pose)=game.poses.get_mut(id){pose.visible=false}

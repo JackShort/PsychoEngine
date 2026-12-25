@@ -35,7 +35,7 @@ pub(super) fn forward(
     tiles: bool,
     rtt: bool,
 ) -> String {
-    let src = include_str!("shaders/main.wgsl");
+    let src = world::wgsl!("shaders/main.wgsl");
     let with_graph = graph.map_or_else(|| src.to_owned(), |g| g.apply_materials(src));
     let linked = crate::materials::link(with_graph, detail);
     let linked = crate::materials::link_virtual(linked, tiles);

@@ -140,8 +140,19 @@ impl Run{
     /// locally trusted timeline. Reconstruct on a private cursor so a failed
     /// load never truncates a valid development recording.
     pub fn restore_known(&mut self, r: &Recording) -> Result<()> {
+        match self.before_epochs(r)? {
+            Some(mut previous) => {
+                previous.restore(r)?;
+                *self = previous;
+                Ok(())
+            }
+            None => self.restore(r),
+        }
+    }
+    /// A run at its start that has made only those live edits that `r` knows, if this one made more.
+    pub(super) fn before_epochs(&self, r: &Recording) -> Result<Option<Self>> {
         if r.epochs.len() >= self.transitions.len() {
-            return self.restore(r);
+            return Ok(None);
         }
         if !self
             .transitions
@@ -155,9 +166,7 @@ impl Run{
         previous.rewind_rules(None)?;
         previous.transitions.truncate(r.epochs.len());
         previous.instrument(self.temp.profile.metrics.enabled);
-        previous.restore(r)?;
-        *self = previous;
-        Ok(())
+        Ok(Some(previous))
     }
     fn try_program_edition(&self,e:&Edition)->Result<(State,Rules)>{
         if topology(&self.template)!=topology(&e.template){
@@ -200,7 +209,8 @@ impl Run{
             }
         }
         let effective=Arc::new(effective);
-        let (fresh_initial,next_nav)=crate::levels::start_with_plugins(&effective,self.initial.seed,self.initial.player,None,self.native_plugins.clone())?;
+        let opening=crate::levels::Opening::new(&effective,None,self.native_plugins.clone())?;
+        let (fresh_initial,next_nav)=(opening.state(self.initial.seed,self.initial.player)?,opening.nav);
         let mut candidate=self.state.clone();
         if let (Some(cur_play),Some(fresh_play))=(candidate.play.as_mut(),fresh_initial.play.as_ref()){
             if effective.game.environment!=self.template.game.environment{
@@ -243,6 +253,7 @@ impl Run{
                             || old_authored.map(|e|&e.components.visual)!=new_authored.map(|e|&e.components.visual)
                         {
                             merged.tint=fresh_pose.tint;
+                            merged.sort_offset=fresh_pose.sort_offset;
                             merged.roughness=fresh_pose.roughness;
                             merged.metallic=fresh_pose.metallic;
                             merged.wetness=fresh_pose.wetness;

@@ -4,12 +4,14 @@ mod reload;
 mod numbers;
 mod kept;
 mod parked;
+mod replay;
 mod tape;
 mod seen;
 #[cfg(test)]mod sharing_tests;
 pub use ahead::Ahead;
 pub use kept::Kept;
 pub use parked::Parked;
+pub use replay::Replay;
 pub use tape::Tape;
 pub use numbers::portable_numbers;
 mod hud;
@@ -54,7 +56,8 @@ impl Recording{
 struct Snapshot {state:State,event_count:usize,receipt_count:usize}
 /// Checkpoints accelerate interactive seeking. Durable recordings carry only trusted inputs and
 /// a version-bound checksum. Loading never installs arbitrary caller-provided engine state.
-pub struct Run{
+/// `R` is `Rules`, or `Resting` on the way to another thread.
+pub struct Run<R=Rules>{
  loading:Option<crate::levels::loader::Loader>,
  edits:Vec<Intervention>,
  transitions:Vec<reload::Transition>,applied:usize,
@@ -62,8 +65,10 @@ pub struct Run{
  parted:BTreeMap<String,reload::Parted>,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub nav:Navigation,pub simulation:String,
+ /// The place where the run began, so that it can start there again at once. See `go`.
+ opening:Option<std::sync::Arc<crate::levels::Opening>>,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:Tape,
- pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
+ pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:R,
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
  pub horizon:u32,pub paused_error:Option<String>,
  pub(crate) exchange:crate::progress::Exchange,
@@ -131,10 +136,11 @@ impl Run{
          w.install_navigation(&simulation,tiles);
          Some(std::sync::Arc::new(w))
      }else{None};
-     let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
+     let opening=crate::levels::Opening::new(&template,source,native_plugins.clone())?;
+     let (state,nav)=(opening.state(seed,seat)?,opening.nav.clone());
      let id=fingerprint(&(simulation,digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,opening:Some(std::sync::Arc::new(opening)),simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -145,7 +151,12 @@ impl Run{
     self.rewind_rules(None)?;
     self.loading=None;
     if crate::levels::config(&self.template).is_some(){
-        (self.initial,self.nav)=crate::levels::start_with_plugins(&self.template,seed,seat,self.stream_world(),self.native_plugins.clone())?;
+        let opening=match self.opening.take().filter(|o|std::sync::Arc::ptr_eq(&o.project,&self.template)){
+            Some(opening)=>opening,
+            None=>std::sync::Arc::new(crate::levels::Opening::new(&self.template,self.stream_world(),self.native_plugins.clone())?),
+        };
+        (self.initial,self.nav)=(opening.state(seed,seat)?,opening.nav.clone());
+        self.opening=Some(opening);
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
     self.state=self.initial.clone();
     self.exchange=Default::default();
@@ -390,32 +401,29 @@ impl Run{
  /// identity can't: it changes with every script, and an engine may move bodies in another
  /// way under the same one. A save that does not fit gives `OTHER_VERSION`. What a journal kept
  /// has no digest, so only the version that wrote it takes it.
+ /// `Run::replay` does it in parts.
  pub fn restore_across(&mut self,r:&Recording)->Result<()>{
-    let r=&*r.as_written();
-    if !r.intact(){return Err("damaged_recording".into())}
-    let other=|e:String|format!("{OTHER_VERSION}: {e}");
-    if r.digest.is_empty()||!r.epochs.is_empty()||!self.transitions.is_empty(){return self.restore_known(r).map_err(other)}
-    let here=Recording{simulation:self.simulation.clone(),..r.clone()};
-    let mut fresh=self.loaded(&here).map_err(other)?;
-    while fresh.state.tick<r.ticks.min(fresh.state.limit)&&fresh.state.result.is_none(){fresh.step().map_err(other)?;}
-    fresh.state.invariant().map_err(other)?;
-    let now=fresh.recording();
-    let equal=now.digest==r.digest||(!r.seen.is_empty()&&now.seen==r.seen);
-    if now.ticks!=r.ticks||!equal||now.inputs!=r.inputs||now.seat!=r.seat{
-        return Err(format!("{OTHER_VERSION}: the same inputs lead to another state here"))
-    }
-    fresh.exchange=Default::default();*self=fresh; Ok(())
+    let mut replay=self.replay(r,&[],"")?;
+    while !replay.advance(||false)?{}
+    *self=replay.finish()?;Ok(())
  }
  /// Restore without a replay, from what an earlier run had at the last tick of `r`: what it
  /// `saved`, its events and its receipts. Debug drawing is not there until the next tick.
  pub fn restore_from(&mut self,r:&Recording,saved:&[u8],events:Vec<Event>,receipts:Vec<Receipt>)->Result<()>{
+    *self=self.resumed(r,saved,events,receipts)?;Ok(())
+ }
+ fn resumed(&self,r:&Recording,saved:&[u8],events:Vec<Event>,receipts:Vec<Receipt>)->Result<Self>{
     let r=&*r.as_written();
     let mut fresh=self.loaded(r)?;
     fresh.resume(saved)?;
     if !fresh.recorded(r){return Err("recording_mismatch".into())}
-    fresh.events=events;fresh.receipts=receipts;
-    if let Some(snap)=fresh.cache.back_mut(){(snap.event_count,snap.receipt_count)=(fresh.events.len(),fresh.receipts.len());}
-    *self=fresh; Ok(())
+    fresh.take_over(events,receipts);
+    Ok(fresh)
+ }
+ /// The events and receipts of a run that was just resumed.
+ fn take_over(&mut self,events:Vec<Event>,receipts:Vec<Receipt>){
+    self.events=events;self.receipts=receipts;
+    if let Some(snap)=self.cache.back_mut(){(snap.event_count,snap.receipt_count)=(self.events.len(),self.receipts.len());}
  }
  /// A run at tick 0 with all inputs of `r`.
  fn loaded(&self,r:&Recording)->Result<Self>{
@@ -475,9 +483,11 @@ impl Run{
     if self.state.tick<=tick&&self.paused_error.is_none(){return self.state.tick}
     self.cache.iter().rev().map(|s|s.state.tick).find(|at|*at<=tick).unwrap_or(0)
  }
- fn fork_empty(&self)->Result<Self>{
-    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
-        rules:Rules::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()})
+ fn fork_empty(&self)->Result<Self>{self.blank()?.wake()}
+ /// Another run of the same game at its opening state. It has no VM yet, so it can go to another thread.
+ pub fn blank(&self)->Result<Run<Resting>>{
+    Ok(Run{loading:None,opening:self.opening.clone(),edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+        rules:Resting::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
     if tick>self.horizon{return Err("seek_past_recording".into())}

@@ -625,11 +625,12 @@ fn ragdolls_and_hit_regions_share_one_copy_of_a_bound_model() {
     let mut entity = actor.clone();
     entity.id = "actor2".into();
     p.scene.entities.push(entity);
+    let cast = crate::arcade::Cast::new(p.uses_scene_graph(), &p.scene.entities);
     let mut bound = Default::default();
-    let models = prepare(&p, &p, &mut bound).unwrap();
+    let models = prepare(&p, &p, &cast, &mut bound).unwrap();
     assert_eq!((models.len(), bound.len()), (2, 1));
     assert_eq!(std::sync::Arc::strong_count(&bound["rig"]), 3);
-    let _catalog = Catalog::prepare(&p, &p, bound.clone()).unwrap();
+    let _catalog = Catalog::prepare(&p, &p, &cast, bound.clone()).unwrap();
     // Its own cache, the clone above and at least one posed actor.
     assert!(std::sync::Arc::strong_count(&bound["rig"]) > 4);
 }

@@ -92,7 +92,12 @@ impl Target {
             return format!("Build it with ./scripts/native.sh on a {self} machine at PsychoEngine {VERSION}, then copy its target/native folder to {}", folder.display());
         }
         if !root.join("scripts/native.sh").is_file() {
-            return format!("This installation has no player source. Run ./scripts/native.sh{flag} in a PsychoEngine {VERSION} checkout, then copy that player's folder to {}", folder.display());
+            let script = if host.os == Os::Windows { "python -X utf8 -B scripts/native_player.py" } else { "./scripts/native.sh" };
+            return format!("This installation has no player source. Run {script}{flag} in a PsychoEngine {VERSION} checkout, then copy that player's folder to {}", folder.display());
+        }
+        if host.os == Os::Windows {
+            // Neither cmd nor PowerShell finds a POSIX shell, and all of them find Python.
+            return format!("Build it with: python -X utf8 -B \"{}\"", root.join("scripts/native_player.py").display().to_string().replace('\\', "/"));
         }
         format!("Build it with: (cd '{}' && ./scripts/native.sh{flag})", root.display())
     }
@@ -386,6 +391,26 @@ fn shader_compiler(folder: &Path, target: Target) -> Result<Vec<(String, Vec<u8>
 fn may_distribute(sha256: &str) -> bool {
     let known: Value = serde_json::from_str(include_str!("../../../licenses/shader-compiler.json")).unwrap_or_default();
     known["files"].as_array().is_some_and(|f| f.iter().any(|f| f["sha256"] == sha256 && f["distribute"] == true))
+}
+/// Why a preview may have failed in this player, if it is one that `scripts/native.sh` built
+/// and its source has changed since. It cannot run what a newer engine cooks.
+pub(crate) fn outdated(player: &Path) -> Option<String> {
+    outdated_in(&pack::root(), player)
+}
+/// How to build this machine's player anew.
+pub(crate) fn rebuild() -> String {
+    Target::host().build(&pack::root())
+}
+fn outdated_in(root: &Path, player: &Path) -> Option<String> {
+    let host = Target::host();
+    let folder = host.folder(root);
+    // The authoring player is built with the one that ships and has no receipt of its own.
+    if player.parent().is_none_or(|p| p != folder && p != folder.join("authoring")) {
+        return None;
+    }
+    let now = source_digest(root).ok()??;
+    let receipt: Value = serde_json::from_slice(&fs::read(folder.join("psychoengine-player.json")).ok()?).ok()?;
+    (receipt["sourceSha256"] != now).then(|| format!("{} was built before the player's source last changed, which may be the reason. {}", player.display(), host.build(root)))
 }
 /// What the player is compiled from, as `scripts/native_player.py` digests it.
 /// `None` in an installation without source.

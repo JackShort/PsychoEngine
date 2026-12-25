@@ -464,6 +464,10 @@ pub struct Request {
     pub to_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<Point>,
+    /// Name the polygons on the way. In cells that are new, those of the whole
+    /// region are made for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub polygons: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

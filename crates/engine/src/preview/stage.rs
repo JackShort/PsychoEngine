@@ -4,11 +4,11 @@
 //! directly for `psychoengine-player --preview-worker`, completely bypassing
 //! `player_bg.wasm`, HTML/JS templates, gzip/Brotli compression, `pack::verify`,
 //! and the `jobs` `build.create` queue.
-use super::*;
+use super::{pages::{self, Pages}, *};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU64, Ordering},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::{Mutex, atomic::{AtomicU64, Ordering}},
     time::SystemTime,
 };
 use world::Project;
@@ -17,8 +17,12 @@ const MAX_STAGES: usize = 16;
 const MAX_CACHE_ENTRIES: usize = 16;
 /// Bytes that the cooks of a project may take on disk. The stages share their blocks.
 const MOST_BYTES: u64 = 8 << 30;
+/// Of the manifest of a stage. A player that knows only 1 looks for every page in the stage.
+pub(super) const SCHEMA: u32 = 2;
 const COOK_INDEX: &str = ".cook-files.json";
 const UI_META: &str = ".ui-meta.json";
+/// How the name of an entry begins that is on its way out.
+const OLD: &str = ".old-";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -47,11 +51,58 @@ pub(super) struct PreparedStage {
     #[cfg_attr(not(test), allow(dead_code))]
     pub exact_hit: bool,
 }
+impl PreparedStage {
+    /// A file of the stage. Its folder may be a link, see `link_all`, which `project::local`
+    /// refuses.
+    pub fn read(&self, name: &str) -> Result<Vec<u8>> {
+        ensure!(Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))), "relative file name required");
+        let data = match Pages::name(name) {
+            Some(page) => self.dir.parent().map_or_else(|| Err(io::ErrorKind::NotFound.into()), |stages| Pages::beside(stages).read(page)),
+            None => fs::read(self.dir.join(name)),
+        };
+        data.with_context(|| format!("read {name} of a preview"))
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedFile {
     bytes: u64,
     sha256: String,
+    /// It is in the folder of the pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
+}
+/// Whether the folder of a stage or a cook has its own files, and the project the shared pages.
+fn whole<'a>(dir: &Path, files: impl IntoIterator<Item = (&'a str, u64, bool)>) -> bool {
+    let (shared, own): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.2);
+    project::has_all(dir, own.into_iter().map(|(name, bytes, _)| (name, bytes)))
+        && dir.parent().is_some_and(|all| Pages::beside(all).hold(shared.into_iter().filter_map(|(name, bytes, _)| Some((Pages::name(name)?, bytes)))))
+}
+fn manifest_files(manifest: &Value) -> impl Iterator<Item = (&str, u64, bool)> {
+    let files = manifest["files"].as_object().into_iter().flatten();
+    files.map(|(name, item)| (name.as_str(), item["bytes"].as_u64().unwrap_or(u64::MAX), item["shared"] == true))
+}
+
+/// Puts the pages of a cook into the folder that all cooks of the project share.
+struct Share<'a> {
+    pages: Pages,
+    /// The folder of the cook.
+    dir: &'a Path,
+    files: Mutex<BTreeMap<String, CachedFile>>,
+}
+impl project::Keep for Share<'_> {
+    fn keep(&self, made: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+        let mut shared = vec![];
+        for (path, data) in std::mem::take(made) {
+            let file = project::portable(path.strip_prefix(self.dir)?)?;
+            if Pages::name(&file).is_some() { shared.push((file, data)) } else { made.push((path, data)) }
+        }
+        self.pages.store(&shared.iter().filter_map(|(file, data)| Some((Pages::name(file)?, data))).collect::<Vec<_>>())?;
+        let files = pack::each(&shared, |(file, data)| Ok((file.clone(), CachedFile { bytes: data.len() as u64, sha256: pack::sha(data), shared: true })))?;
+        self.files.lock().expect("pages of a cook").extend(files);
+        art::work::let_go(shared);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,7 +220,8 @@ pub fn clone_folder(from: &Path, to: &Path) -> Result<bool> {
 
 /// Put a cook's files into an empty folder. A large scene has tens of
 /// thousands, and each link takes a quarter of a millisecond on macOS, which
-/// can clone a whole folder at once instead.
+/// can clone a whole folder at once instead. On Windows each takes up to a
+/// millisecond, so there the folders lead to those of the cook, see `leads`.
 fn link_all(from: &Path, files: &BTreeMap<String, CachedFile>, to: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -180,12 +232,67 @@ fn link_all(from: &Path, files: &BTreeMap<String, CachedFile>, to: &Path) -> Res
         }
         fs::create_dir(to)?;
     }
-    for folder in files.keys().filter_map(|rel| Path::new(rel).parent()).collect::<std::collections::BTreeSet<_>>() {
+    let mut files = files.iter().filter(|(_, file)| !file.shared).map(|(rel, _)| rel).collect::<Vec<_>>();
+    #[cfg(windows)]
+    {
+        // A stage puts files of its own into `audio`, and they must not reach the cook.
+        let folders = files.iter().filter_map(|rel| Some(rel.split_once('/')?.0)).filter(|f| *f != "audio").collect::<BTreeSet<_>>();
+        let led = folders.into_iter().filter(|f| crate::junction::make(&from.join(f), &to.join(f)).is_ok()).collect::<BTreeSet<_>>();
+        files.retain(|rel| rel.split_once('/').is_none_or(|(folder, _)| !led.contains(folder)));
+    }
+    for folder in files.iter().filter_map(|rel| Path::new(rel).parent()).collect::<BTreeSet<_>>() {
         fs::create_dir_all(to.join(folder))?;
     }
-    let files = files.keys().collect::<Vec<_>>();
-    pack::each(&files, |rel| link_or_copy(&from.join(rel), &to.join(rel)))?;
+    pack::each_of(&files, pack::NAMING, |rel| link_or_copy(&from.join(rel), &to.join(rel)))?;
     Ok(())
+}
+/// The cook that folders of this stage lead to, if any do.
+fn cook_of(stage: &Path) -> Option<PathBuf> {
+    let led = fs::read_dir(stage).ok()?.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_symlink()))?;
+    Some(fs::read_link(led.path()).ok()?.parent()?.to_owned())
+}
+/// Whether a stage still has its cook, and in its own project. Cooks go whole, see `discard`.
+/// Some programs copy a project with its links, and those lead to the cooks of the original,
+/// which doesn't know that somebody else uses them.
+fn leads(stage: &Path) -> bool {
+    let ours = || stage.parent()?.with_file_name("preview-cache").canonicalize().ok();
+    cook_of(stage).is_none_or(|cook| {
+        cook.join(COOK_INDEX).is_file() && cook.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| Some(p) == ours())
+    })
+}
+/// The names of the cooks that stages lead to, also those of stages that are being made.
+/// `caches` is the folder of the cooks.
+fn cooks_in_use(caches: &Path) -> BTreeSet<String> {
+    let folders = [STAGES, LOOSE].map(|stages| fs::read_dir(caches.with_file_name(stages)));
+    let cooks = folders.into_iter().flatten().flatten().flatten().filter_map(|stage| cook_of(&stage.path()));
+    cooks.filter_map(|cook| Some(cook.file_name()?.to_str()?.to_owned())).collect()
+}
+/// Remove an entry of a cache folder. It loses its name first, so that nobody finds half of
+/// it, also if this process is stopped. False if it is in use, which only Windows says.
+fn discard(path: &Path) -> bool {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if !path.is_dir() {
+        return fs::remove_file(path).is_ok();
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let old = path.with_file_name(format!("{OLD}{name}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    if fs::rename(path, &old).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir_all(&old);
+    true
+}
+/// Remove what a process that was stopped left in a cache folder.
+fn sweep(dir: &Path) {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for item in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        let aged = || item.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
+        if name.starts_with(OLD) || name.starts_with(".tmp-") && aged() {
+            let _ = fs::remove_dir_all(item.path());
+        }
+    }
 }
 
 fn touch_mtime(path: &Path) {
@@ -204,6 +311,7 @@ fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -
             CachedFile {
                 bytes: data.len() as u64,
                 sha256: pack::sha(&data),
+                shared: false,
             },
         ))
     })?);
@@ -533,7 +641,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
     // Raise the number whenever the cooker writes something else for the same
     // project, or previews keep the old files.
     let cook_key_full = world::fingerprint(&(
-        "pe-preview-cook-v5",
+        "pe-preview-cook-v6",
         crate::VERSION,
         planar,
         &fixed_scenery,
@@ -626,7 +734,7 @@ pub(super) fn locate(
     let dir = project::local(&db.root, &format!(".engine/preview-stages/{id}"))?;
     let manifest_path = project::local(&dir, "manifest.json")?;
     ensure!(
-        manifest_path.is_file(),
+        manifest_path.is_file() && leads(&dir),
         "preview stage {id} is no longer on disk; omit build to re-stage"
     );
     let manifest_bytes = fs::read(&manifest_path)?;
@@ -637,10 +745,15 @@ pub(super) fn locate(
     );
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     ensure!(
-        manifest["schema"] == 1
+        manifest["schema"] == SCHEMA
             && manifest["kind"] == "native-preview"
             && manifest["build"] == id,
         "invalid native preview stage manifest for {id}"
+    );
+    // The folder of the pages belongs to nobody alone, so somebody may have emptied it.
+    ensure!(
+        whole(&dir, manifest_files(&manifest).filter(|file| file.2)),
+        "preview stage {id} has lost pages of its geometry; omit build to re-stage"
     );
     let hashes: ComponentHashes = serde_json::from_str(&hashes_raw)?;
     touch_mtime(&manifest_path);
@@ -668,12 +781,8 @@ fn verify_cook_cache(cook_dir: &Path) -> Result<Option<BTreeMap<String, CachedFi
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    for (rel, meta) in &files {
-        let plain = Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-        let whole = |m: fs::Metadata| m.is_file() && m.len() == meta.bytes;
-        if !plain || !fs::symlink_metadata(cook_dir.join(rel)).is_ok_and(whole) {
-            return Ok(None);
-        }
+    if !whole(cook_dir, files.iter().map(|(rel, meta)| (rel.as_str(), meta.bytes, meta.shared))) {
+        return Ok(None);
     }
     touch_mtime(&index_path);
     Ok(Some(files))
@@ -690,12 +799,13 @@ fn ensure_cook_cache(
     if let Some(files) = verify_cook_cache(&cook_dir)? {
         return Ok((cook_dir, files, false));
     }
-    if cook_dir.exists() {
+    if cook_dir.exists() && !discard(&cook_dir) {
         let _ = fs::remove_dir_all(&cook_dir);
     }
     let tmp = unique_temp(cache_root, "cook")?;
-    crate::levels::cook(p, root, &tmp.0)?;
-    let mut files = BTreeMap::new();
+    let share = Share { pages: Pages::beside(cache_root), dir: &tmp.0, files: Default::default() };
+    crate::levels::cook(p, root, &tmp.0, Some(&share))?;
+    let mut files = share.files.into_inner().expect("pages of a cook");
     walk_files(&tmp.0, &tmp.0, &mut files)?;
     project::atomic(tmp.0.join(COOK_INDEX), serde_json::to_vec(&files)?)?;
     install_dir(tmp, &cook_dir, COOK_INDEX)?;
@@ -733,6 +843,7 @@ fn ensure_ui_cache(
     let meta = CachedFile {
         bytes: packed.len() as u64,
         sha256: pack::sha(&packed),
+        shared: false,
     };
     let tmp = unique_temp(cache_root, "ui")?;
     project::atomic(tmp.0.join("interface.pui"), &packed)?;
@@ -815,10 +926,15 @@ fn entry_mtime(path: &Path) -> SystemTime {
 
 /// Bytes of a file, or of all files in a folder. The sizes come with the list of
 /// a folder. Windows takes a hundred times longer to open every file for its own.
-fn weight(path: &Path, meta: std::io::Result<fs::Metadata>) -> u64 {
+/// A folder that several others lead to counts for the first one, see `link_all`.
+fn weight(path: &Path, meta: std::io::Result<fs::Metadata>, led: &mut BTreeSet<PathBuf>) -> u64 {
     match meta {
+        Ok(meta) if meta.is_symlink() => match fs::read_link(path) {
+            Ok(to) if led.insert(to.clone()) => weight(&to, fs::symlink_metadata(&to), led),
+            _ => 0,
+        },
         Ok(meta) if meta.is_dir() => fs::read_dir(path)
-            .map_or(0, |items| items.flatten().map(|item| weight(&item.path(), item.metadata())).sum()),
+            .map_or(0, |items| items.flatten().map(|item| weight(&item.path(), item.metadata(), led)).sum()),
         Ok(meta) => meta.len(),
         Err(_) => 0,
     }
@@ -827,12 +943,18 @@ fn weight(path: &Path, meta: std::io::Result<fs::Metadata>) -> u64 {
 /// Remove the oldest entries of a cache folder until at most `max_keep` are left, and until
 /// they fit in `max_bytes`. Of entries with one time, the last by name go first.
 pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str]) -> Result<Vec<String>> {
+    prune_with(dir, max_keep, max_bytes, keep_names, |_| 0)
+}
+/// `more` says how many bytes an entry needs elsewhere.
+fn prune_with(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str], mut more: impl FnMut(&Path) -> u64) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
+    sweep(dir);
     let mut entries = Vec::new();
     let (mut protected, mut total) = (0usize, 0);
-    let size = |path: &Path| if max_bytes == u64::MAX { 0 } else { weight(path, fs::symlink_metadata(path)) };
+    let mut led = BTreeSet::new();
+    let mut size = |path: &Path| if max_bytes == u64::MAX { 0 } else { weight(path, fs::symlink_metadata(path), &mut led) + more(path) };
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
@@ -857,12 +979,7 @@ pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str
                 continue;
             }
         }
-        let ok = if path.is_dir() {
-            fs::remove_dir_all(&path).is_ok()
-        } else {
-            fs::remove_file(&path).is_ok()
-        };
-        if ok {
+        if discard(&path) {
             removed.push(name);
         }
     }
@@ -964,7 +1081,7 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
     let planar = p.ui["plane"].is_object();
 
     let stage_hex = &world::fingerprint(&(
-        "pe-preview-stage-v2",
+        "pe-preview-stage-v3",
         crate::VERSION,
         &p.game.id,
         planar,
@@ -986,25 +1103,14 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
     if manifest_path.is_file()
         && let Ok(manifest_bytes) = fs::read(&manifest_path)
         && let Ok(manifest) = serde_json::from_slice::<Value>(&manifest_bytes)
-        && manifest["schema"] == 1
+        && manifest["schema"] == SCHEMA
         && manifest["kind"] == "native-preview"
         && manifest["build"] == stage_id
         && manifest["version"] == crate::VERSION
         && manifest["files"]["world.json"]["sha256"] == world_sha
         && manifest["files"]["orders.psbc"]["sha256"] == orders_sha
     {
-        let intact = manifest["files"]
-            .as_object()
-            .is_some_and(|map| {
-                map.iter().all(|(name, item)| {
-                    item["bytes"].as_u64().is_some_and(|len| {
-                        project::local(&stage_dir, name)
-                            .and_then(|p| Ok(fs::metadata(p)?))
-                            .is_ok_and(|m| m.is_file() && m.len() == len)
-                    })
-                })
-            });
-        if intact {
+        if leads(&stage_dir) && whole(&stage_dir, manifest_files(&manifest)) {
             touch_mtime(&manifest_path);
             let prepared = PreparedStage {
                 id: stage_id,
@@ -1018,7 +1124,9 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
             };
             return Ok(prepared);
         }
-        let _ = fs::remove_dir_all(&stage_dir);
+        if !discard(&stage_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
     }
 
     // Cook cache lookup (skips levels::cook completely on script/lighting/camera/env-only edits!).
@@ -1034,14 +1142,15 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
 
     link_all(&cook_dir, &cook_files, &tmp_stage.0)?;
     for (rel, meta) in &cook_files {
-        manifest_files.insert(
-            rel.clone(),
-            json!({
-                "path": rel,
-                "bytes": meta.bytes,
-                "sha256": meta.sha256,
-            }),
-        );
+        let mut item = json!({
+            "path": rel,
+            "bytes": meta.bytes,
+            "sha256": meta.sha256,
+        });
+        if meta.shared {
+            item["shared"] = json!(true);
+        }
+        manifest_files.insert(rel.clone(), item);
     }
 
     if let Some((ref pui_src, ref meta, _)) = ui_cached {
@@ -1113,7 +1222,9 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
     );
 
     let manifest = json!({
-        "schema": 1,
+        "schema": SCHEMA,
+        // Beside the folder of the stages, for the files that are shared.
+        "pages": pages::FOLDER,
         "kind": "native-preview",
         "build": stage_id,
         "project": p.game.id,
@@ -1139,22 +1250,60 @@ pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> 
         exact_hit: false,
     };
 
-    // Keep the latest of each that fit.
     let cook_cache_name = format!("cook-{}", prepared.hashes.cook_key);
     let mut keep_cache = vec![cook_cache_name.as_str(), audio_cache_name.as_str()];
     if let Some((_, _, ref ui_cache_name)) = ui_cached {
         keep_cache.push(ui_cache_name.as_str());
     }
-    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, MOST_BYTES, &keep_cache);
-    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, MOST_BYTES, &[stage_id.as_str()]) {
+    prune(db, &stages_root, &cache_root, &stage_id, &keep_cache);
+    if cooked {
+        Pages::beside(&cache_root).prune(|| listed_pages(&cache_root));
+    }
+    Ok(prepared)
+}
+/// The shared pages that a stage or a cook lists, with their sizes. `None` for a list that can't be read.
+fn pages_of(entry: &Path) -> Option<Vec<(String, u64)>> {
+    #[derive(Deserialize)]
+    struct Item { bytes: u64, #[serde(default)] shared: bool }
+    #[derive(Deserialize)]
+    struct Manifest { files: BTreeMap<String, Item> }
+    let read = |name: &str| match fs::read(entry.join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+        data => data.ok().map(Some),
+    };
+    let files = match (read("manifest.json")?, read(COOK_INDEX)?) {
+        (Some(data), _) => serde_json::from_slice::<Manifest>(&data).ok()?.files,
+        (None, Some(data)) => serde_json::from_slice(&data).ok()?,
+        (None, None) => return Some(vec![]),
+    };
+    Some(files.into_iter().filter(|(_, item)| item.shared).filter_map(|(file, item)| Some((Pages::name(&file)?.to_owned(), item.bytes))).collect())
+}
+/// The names of all pages that a cook or a stage of the project needs.
+fn listed_pages(caches: &Path) -> Option<HashSet<String>> {
+    let folders = [caches.to_owned(), caches.with_file_name(STAGES), caches.with_file_name(LOOSE)];
+    let entries = folders.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect::<Vec<_>>();
+    let lists = pack::each(&entries, |entry| pages_of(entry).context("unreadable list")).ok()?;
+    Some(lists.into_iter().flatten().map(|(name, _)| name).collect())
+}
+/// Keep the latest stages and what they were made from, as far as they fit. A cook stays
+/// while a stage leads to it, which another session may still show.
+fn prune(db: &Db, stages: &Path, caches: &Path, stage: &str, keep: &[&str]) {
+    // A page counts for the first entry that needs it.
+    let counted = || {
+        let mut seen = HashSet::new();
+        move |entry: &Path| pages_of(entry).into_iter().flatten().filter(|(name, _)| seen.insert(name.clone())).map(|(_, bytes)| bytes).sum::<u64>()
+    };
+    if let Ok(pruned) = prune_with(stages, MAX_STAGES, MOST_BYTES, &[stage], counted()) {
         for old in pruned {
             let _ = db
                 .sql
                 .execute("delete from preview_stages where id=?", [&old]);
         }
     }
-
-    Ok(prepared)
+    let used = cooks_in_use(caches);
+    let keep = keep.iter().copied().chain(used.iter().map(String::as_str)).collect::<Vec<_>>();
+    let _ = prune_with(caches, MAX_CACHE_ENTRIES, MOST_BYTES, &keep, counted());
 }
 
 #[cfg(test)]
@@ -1206,6 +1355,174 @@ mod tests {
         let grants = ["read", "stage", "commit", "execute"].map(String::from);
         let opened = db.new_session("ada", &json!({"branch":"main","key":"open/main"}), &grants)?;
         db.session("ada", opened.text("session")?)
+    }
+
+    /// Every file that the manifest of a stage names, as the player reads it.
+    fn files_of(stage: &PreparedStage) -> Result<BTreeMap<String, String>> {
+        let manifest: Value = project::json_file(stage.dir.join("manifest.json"))?;
+        let files = manifest["files"].as_object().context("files")?;
+        files.iter().map(|(name, item)| {
+            let data = stage.read(name)?;
+            assert_eq!((item["sha256"].as_str(), item["bytes"].as_u64()), (Some(pack::sha(&data).as_str()), Some(data.len() as u64)), "{name}");
+            Ok((name.clone(), pack::sha(&data)))
+        }).collect()
+    }
+
+    #[test]
+    fn a_stage_and_its_cook_go_without_leaving_half_of_each_other() -> Result<()> {
+        let tmp = TempDirGuard::empty("stage_and_cook")?;
+        let p = project::template("blank")?;
+        project::write(&tmp.0, &p)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        let first = prepare(&db, &s, &s.head)?;
+        let files = files_of(&first)?;
+        assert_eq!(cook_of(&first.dir).is_some(), cfg!(windows));
+        let caches = tmp.0.join(".engine/preview-cache");
+        let cook = caches.join(format!("cook-{}", first.hashes.cook_key));
+
+        // A stage goes and its cook stays whole.
+        assert!(discard(&first.dir) && !first.dir.exists());
+        assert!(verify_cook_cache(&cook)?.is_some());
+        let again = prepare(&db, &s, &s.head)?;
+        assert!(!again.cooked && !again.exact_hit);
+        assert_eq!(files_of(&again)?, files);
+
+        // A stage that another session shows keeps its cook, however old both are.
+        let stages = tmp.0.join(".engine/preview-stages");
+        let looks = prepare_world(&db, &p, &tmp.0, LOOSE)?;
+        assert_eq!((looks.cooked, &files_of(&looks)?), (false, &files));
+        for i in 0..2 * MAX_CACHE_ENTRIES {
+            let newer = caches.join(format!("cook-{i}"));
+            fs::create_dir(&newer)?;
+            fs::write(newer.join(COOK_INDEX), b"{}")?;
+        }
+        assert!(discard(&again.dir));
+        assert!(weight(&looks.dir, fs::symlink_metadata(&looks.dir), &mut BTreeSet::new()) > fs::metadata(cook.join("scenery/foundation.mesh"))?.len());
+        prune(&db, &stages, &caches, "", &[]);
+        assert_eq!(fs::read_dir(&caches)?.count(), MAX_CACHE_ENTRIES);
+        assert_eq!(cook.is_dir(), cfg!(windows));
+        assert_eq!(files_of(&looks)?, files);
+        let again = prepare(&db, &s, &s.head)?;
+
+        // The cook goes all the same, or the whole cache by hand. The stage is made anew.
+        for by_hand in [false, true] {
+            if by_hand {
+                fs::remove_dir_all(&caches)?;
+            } else {
+                assert!(discard(&cook) || !cfg!(windows));
+            }
+            assert_eq!(locate(&db, &again.id, None).is_err(), cfg!(windows));
+            let anew = prepare(&db, &s, &s.head)?;
+            assert_eq!((anew.cooked, &anew.id), (cfg!(windows), &again.id));
+            assert_eq!(files_of(&anew)?, files);
+        }
+
+        // A page that is cut short is noticed as well.
+        if cfg!(windows) {
+            fs::write(cook.join("scenery/foundation.mesh"), b"cut")?;
+            db.sql.execute("delete from preview_stage_state", [])?;
+            let anew = prepare(&db, &s, &s.head)?;
+            assert!(anew.cooked);
+            assert_eq!(files_of(&anew)?, files);
+        }
+
+        // What a process that was stopped had begun to remove goes with the next cleaning.
+        fs::create_dir_all(caches.join(format!("{OLD}cook-1")))?;
+        fs::create_dir(caches.join(".tmp-cook-of-another"))?;
+        prune_dir(&caches, MAX_CACHE_ENTRIES, MOST_BYTES, &[])?;
+        assert!(!caches.join(format!("{OLD}cook-1")).exists() && caches.join(".tmp-cook-of-another").exists());
+        Ok(())
+    }
+
+    /// Every file below a folder that isn't a link, with its size.
+    #[cfg(windows)]
+    fn sizes(dir: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+        let mut out = BTreeMap::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                out.extend(sizes(&item.path())?);
+            } else if item.file_type()?.is_file() {
+                out.insert(item.path(), item.metadata()?.len());
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_of_a_stage_survive_a_move_a_copy_and_a_disk_without_them() -> Result<()> {
+        let tmp = TempDirGuard::empty("stage_links")?;
+        let p = project::template("blank")?;
+        let show = |root: &Path| -> Result<PreparedStage> {
+            let db = Db::open(root, "ada")?;
+            let s = open_session(&db)?;
+            prepare(&db, &s, &s.head)
+        };
+        let [first, moved, copied] = ["first", "moved", "copied"].map(|n| tmp.0.join(n));
+        fs::create_dir(&first)?;
+        project::write(&first, &p)?;
+        let stage = show(&first)?;
+        let files = files_of(&stage)?;
+        assert!(show(&first)?.exact_hit);
+
+        // In a project that was moved, the links lead nowhere.
+        fs::rename(&first, &moved)?;
+        let stage = show(&moved)?;
+        assert!(!stage.exact_hit && !stage.cooked);
+        assert_eq!(files_of(&stage)?, files);
+        assert!(show(&moved)?.exact_hit);
+
+        // A copy whose links still lead to the original gets its own.
+        fn copy(from: &Path, to: &Path) -> Result<()> {
+            fs::create_dir(to)?;
+            for item in fs::read_dir(from)? {
+                let item = item?;
+                let (at, kind) = (to.join(item.file_name()), item.file_type()?);
+                if kind.is_symlink() {
+                    crate::junction::make(&fs::read_link(item.path())?, &at)?;
+                } else if kind.is_dir() {
+                    copy(&item.path(), &at)?;
+                } else {
+                    fs::copy(item.path(), &at)?;
+                }
+            }
+            Ok(())
+        }
+        copy(&moved, &copied)?;
+        let cooks = moved.join(".engine/preview-cache");
+        let before = sizes(&cooks)?;
+        let stage = show(&copied)?;
+        assert!(!stage.exact_hit && !stage.cooked);
+        assert_eq!(files_of(&stage)?, files);
+
+        // However a stage goes, the cook that it leads to keeps every file.
+        let cook = cook_of(&stage.dir).context("no link")?;
+        assert!(cook.starts_with(copied.canonicalize()?) || cook.starts_with(&copied), "{cook:?}");
+        let ours = sizes(&cook)?;
+        assert!(discard(&stage.dir) && sizes(&cook)? == ours);
+        let stage = show(&copied)?;
+        fs::remove_dir_all(&stage.dir)?;
+        assert_eq!(sizes(&cook)?, ours);
+        let stage = show(&copied)?;
+        fs::rename(&stage.dir, stage.dir.with_file_name(format!("{OLD}{}", stage.id)))?;
+        prune_dir(&copied.join(".engine/preview-stages"), 0, 0, &[])?;
+        assert_eq!((stage.dir.parent().context("parent")?.read_dir()?.count(), sizes(&cook)?), (0, ours));
+        assert_eq!(sizes(&cooks)?, before);
+
+        // Where no link can be made, here because the folder is there already, the files get
+        // names of their own. That is also what happens on a network drive.
+        let whole = verify_cook_cache(&cook)?.context("no cook")?;
+        let plain = tmp.0.join("plain");
+        for folder in whole.keys().filter_map(|rel| Some(rel.split_once('/')?.0)).collect::<BTreeSet<_>>() {
+            fs::create_dir_all(plain.join(folder))?;
+        }
+        link_all(&cook, &whole, &plain)?;
+        assert!(cook_of(&plain).is_none() && sizes(&plain)?.len() == whole.len());
+        fs::remove_dir_all(&plain)?;
+        assert!(verify_cook_cache(&cook)?.is_some());
+        Ok(())
     }
 
     fn add_surface_asset(root: &Path, p: &mut Project, id: &str, slot: u32, rgba: [u8; 4]) -> Result<()> {

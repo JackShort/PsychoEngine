@@ -374,3 +374,45 @@ fn materials_in_a_row_get_what_each_would_get_alone() {
     let tiles = material::tiled::stream_pages(all.first().unwrap()[1].as_slice()).unwrap();
     assert!(!tiles.is_empty(), "the relief has tiles");
 }
+
+/// Images that several materials share are read side by side before the first
+/// one asks. That gives the same model as reading each when it is needed.
+#[test]
+fn shared_images_read_ahead_give_the_same_model() {
+    let file = |edges: [u32; 3], broken: bool| {
+        let (mut doc, mut data) = animated_panel(true);
+        let pictures = edges.map(|n| {
+            let image = RgbaImage::from_fn(n, n, |x, y| Rgba([(x * 255 / n) as u8, (y * 255 / n) as u8, ((x ^ y) / 5) as u8, 255]));
+            let mut png = vec![];
+            image::codecs::png::PngEncoder::new(&mut png).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+            if broken {
+                png.truncate(png.len() / 2);
+            }
+            png
+        });
+        for (i, png) in pictures.iter().enumerate() {
+            let view = doc["images"][i]["bufferView"].as_u64().unwrap() as usize;
+            doc["bufferViews"][view]["byteOffset"] = json!(data.len());
+            doc["bufferViews"][view]["byteLength"] = json!(png.len());
+            data.extend(png);
+        }
+        doc["buffers"][0]["byteLength"] = json!(data.len());
+        // A second material wears the same images in another way.
+        let mut other = doc["materials"][0].clone();
+        other["name"] = json!("worn");
+        other["normalTexture"]["scale"] = json!(0.5);
+        doc["materials"].as_array_mut().unwrap().push(other);
+        let mut again = doc["meshes"][0]["primitives"][0].clone();
+        again["material"] = json!(1);
+        doc["meshes"][0]["primitives"].as_array_mut().unwrap().push(again);
+        glb((doc, data))
+    };
+    for (edge, edges) in [(1024, [1200, 700, 2]), (512, [600, 512, 2])] {
+        let bytes = file(edges, false);
+        let ahead = convert("panel.glb", &bytes, &json!({"textureEdge":edge})).unwrap();
+        // With a setting for one material nothing is read ahead.
+        let each = convert("panel.glb", &bytes, &json!({"textureEdge":edge,"materials":{"alloy":{"textureEdge":edge}}})).unwrap();
+        assert!(ahead.maps.len() > 3 && ahead.maps == each.maps, "{edge} {edges:?}");
+    }
+    assert!(convert("panel.glb", &file([64, 64, 64], true), &json!({})).is_err());
+}

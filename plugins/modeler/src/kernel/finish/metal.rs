@@ -1,5 +1,6 @@
 //! Metals, rust and paint over metal.
 use super::{
+    motif::{self, DENT, FLAKE, PEEL},
     noise::{cells, cloud, haze, holds, scratches, smooth},
     surface::{Family, Film, Recipe, Site},
 };
@@ -48,9 +49,9 @@ pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
     match r.family {
         Family::Iron => {
             // Forged and cast iron: a dark skin with dents and pits.
-            let dent = cells(s.own(seed) / 0.017, 1., seed + 2);
+            let dent = cells(s.own(seed) / DENT, 1., seed + 2);
             let skin = cloud(s.q, 0.008, 4, 0.6, seed + 3, s.texel);
-            f.height = dent.near * dent.near * 1.1e-3 * holds(0.017, s.texel) + skin * 2.2e-4;
+            f.height = dent.near * dent.near * 1.1e-3 * holds(DENT, s.texel) + skin * 2.2e-4;
             let mottle = haze(s.q, 0.03, 4, 0.6, seed + 4, s.texel);
             f.color *= 0.42 + 0.5 * mottle;
             f.rough = (f.rough + 0.12 + (mottle - 0.5) * 0.25).clamp(0.3, 0.95);
@@ -63,7 +64,7 @@ pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
         }
         Family::Gunmetal => {
             // A thin dark oxide on steel. Edges rub through to bright metal.
-            f.rough += (smudge - 0.5) * 0.14 + brushed(s, seed, 0.0006) * 0.03;
+            f.rough += (smudge - 0.5) * 0.14 + brushed(s, seed, motif::brushed(r.family)) * 0.03;
             f.color *= 0.5 + 0.12 * smudge;
             f.height = cloud(s.q, 0.0022, 2, 0.6, seed + 2, s.texel) * 1.5e-5;
             f.mix(Film { color: hex(0xb4b6b8), rough: 0.3, metal: 1., height: f.height }, (worn * 0.9).max(fine(0.35 * r.wear)))
@@ -73,13 +74,13 @@ pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
             f
         }
         Family::Stainless | Family::Aluminium | Family::Steel | Family::Titanium => {
-            let (depth, width) = match r.family {
-                Family::Stainless => (1.1, 0.0005),
-                Family::Aluminium => (0.8, 0.0009),
-                Family::Titanium => (0.35, 0.0006),
-                _ => (0.75, 0.0007),
+            let depth = match r.family {
+                Family::Stainless => 1.1,
+                Family::Aluminium => 0.8,
+                Family::Titanium => 0.35,
+                _ => 0.75,
             };
-            let line = brushed(s, seed, width);
+            let line = brushed(s, seed, motif::brushed(r.family));
             f.color *= 1. + line * 0.14 * depth + (smudge - 0.5) * 0.08;
             f.rough = (f.rough + line * 0.09 * depth + (smudge - 0.5) * 0.12).clamp(0.12, 0.8);
             f.height = line * 2.2e-5 * depth;
@@ -112,7 +113,7 @@ pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
                 Family::Silver => (hex(0x3a342e), 0.65),
                 _ => (hex(0x8a5a1c), 0.3),
             };
-            let line = brushed(s, seed, 0.0007) * 0.6;
+            let line = brushed(s, seed, motif::brushed(r.family)) * 0.6;
             f.rough = (f.rough + line * 0.05 + (smudge - 0.5) * 0.12 + fine(0.18 * (0.3 + r.wear))).clamp(0.08, 0.8);
             f.height = line * 1.2e-5;
             f.color *= 1. + (smudge - 0.5) * 0.12;
@@ -140,7 +141,7 @@ pub fn rust(r: &Recipe, s: &Site, base: Film) -> Film {
     let dark = Vec3::new(0.42, 0.38, 0.42);
     let color = base.color * dark.lerp(bright, smooth(0.25, 0.8, broad * 0.65 + grain * 0.35));
     // Flakes stand off in plates with torn rims.
-    let flake = smooth(0.48, 0.52, haze(s.q, 0.028, 5, 0.6, seed + 4, s.texel));
+    let flake = smooth(0.48, 0.52, haze(s.q, FLAKE, 5, 0.6, seed + 4, s.texel));
     let mut f = Film {
         color: color * (0.8 + 0.25 * flake),
         rough: (base.rough - 0.06 + 0.12 * grain).clamp(0.6, 0.98),
@@ -155,7 +156,7 @@ pub fn rust(r: &Recipe, s: &Site, base: Film) -> Film {
 pub fn paint(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // Sprayed paint dries with a faint orange peel and fades unevenly.
-    let peel = cloud(s.q, 0.0035, 2, 0.5, seed + 1, s.texel);
+    let peel = cloud(s.q, PEEL, 2, 0.5, seed + 1, s.texel);
     let fade = haze(s.q, 0.14, 4, 0.5, seed + 2, s.texel) - 0.5;
     let streak = haze(s.q * Vec3::new(6., 0.7, 6.), 0.12, 3, 0.55, seed + 3, s.texel) - 0.5;
     let old = r.wear.max(r.dirt);

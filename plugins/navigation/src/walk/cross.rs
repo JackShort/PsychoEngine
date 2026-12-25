@@ -163,7 +163,7 @@ impl bake::Layer {
     }
     /// Whether a cell lies on an open side of the loaded space.
     pub(super) fn frontier(&self, cell: Cell, open: [bool; 4], half: Option<f32>) -> bool {
-        let gaps = self.margins(self.spans[cell as usize].at);
+        let gaps = self.margins(self.at(cell));
         (0..4).any(|side| open[side] && gaps[side] < self.fringe(side, half))
     }
 }
@@ -185,7 +185,7 @@ impl Leaving {
         if !layer.frontier(cell, self.open, self.half) {
             return false;
         }
-        let beyond = graph::mm(layer.spans[cell as usize].at, self.toward).saturating_mul(BEYOND);
+        let beyond = graph::mm(layer.at(cell), self.toward).saturating_mul(BEYOND);
         let total = cost.saturating_add(beyond);
         if self.best.is_none_or(|best| (total, cell) < best) {
             self.best = Some((total, cell));

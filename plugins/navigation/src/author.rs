@@ -301,6 +301,7 @@ pub fn schema(op: &str, input: &mut Value) {
             fields["from"] = xyz.clone();
             fields["to"] = xyz;
             fields["budget"] = json!({"type":"integer","minimum":1,"maximum":MAX_EXPANSIONS});
+            fields["polygons"] = json!({"type":"boolean","description":"Also list the polygons on the way, by their number in navigation.inspect"});
             if fields.get("toLevel").is_some() {
                 fields["toLevel"]["description"] = json!(
                     "Level that to belongs to. The result is the part of the route inside the queried level, with handoff naming the level that takes over"
@@ -396,8 +397,8 @@ pub fn navigation_commands() -> Vec<CommandDef> {
             domain: "navigation",
             grant: "read",
             effect: "read",
-            signature: "revision? level? actor? profile? from?:array to:array budget?:integer toLevel? exit?:array",
-            result: "revision navigationRevision status reachable:any path?:array ticket?:object handoff?:object",
+            signature: "revision? level? actor? profile? from?:array to:array budget?:integer toLevel? exit?:array polygons?:boolean",
+            result: "revision navigationRevision status reachable:any path?:array polygons?:array ticket?:object handoff?:object",
             summary: "Plan a bounded path in world metres on baked 3D surfaces or through a volume. Start from an actor or [x,y,z] foot position and pass to:[x,y,z]. With toLevel the path ends where it leaves the queried level and handoff names the next one. A path candidate still needs a controller test.",
             handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
                 let (rev, p) = ctx.read_project(args.opt("revision"))?;

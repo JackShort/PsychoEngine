@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use crate::kernel::{
     check::{self, Level, Report},
     coat::Reader,
+    eval::Painted,
     finish::Quality as Fine,
     glb,
     levels::Want,
@@ -253,6 +254,10 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
             (if drawn { dress(&kitchen, &mut made, fine, level.texture) } else { Ok(()) }, millis(clock))
         },
     );
+    let extra: usize = made.painted.iter().map(added).sum();
+    if let Some(f) = report.findings.iter_mut().find(|f| f.code == "too_many_triangles").filter(|_| extra * 10 > report.triangles) {
+        f.message.push_str(&format!(" {extra} came with painted regions, see `painted`."));
+    }
     if only.is_empty() {
         report.findings.extend(made.notes.iter().cloned());
         report.findings.sort_by_key(|f| f.level);
@@ -284,6 +289,9 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
     }
     if !made.narrowed.is_empty() {
         out["narrowed"] = json!(made.narrowed.iter().take(20).collect::<Vec<_>>());
+    }
+    if !made.painted.is_empty() {
+        out["painted"] = json!(painted(&made.painted));
     }
     if !record.clips.is_empty() {
         out["clips"] = json!(record.clips);
@@ -418,6 +426,21 @@ fn apply(db: &Db, s: &Session, p: &mut Project, a: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// How many triangles a painted region added along its border.
+fn added(p: &Painted) -> usize {
+    p.triangles[1].saturating_sub(p.triangles[0])
+}
+/// The painted regions, those with the most triangles first.
+fn painted(all: &[Painted]) -> Vec<String> {
+    const MOST: usize = 8;
+    let mut out: Vec<String> = all.iter().take(MOST).map(|p| format!("{}`{}` {} triangles more, {} in all", p.line, p.part, added(p), p.triangles[1])).collect();
+    if all.len() > MOST {
+        let rest = &all[MOST..];
+        out.push(format!("{} more regions with {} triangles together", rest.len(), rest.iter().map(added).sum::<usize>()));
+    }
+    out
+}
+
 /// The asset for a model that did not come from a request, with the rights of
 /// the one it takes the place of, and its content.
 #[allow(clippy::too_many_arguments)]
@@ -519,6 +542,7 @@ fn cook(p: &Project, id: &str, made: &Made, record: &Record, mut facts: Value, l
     let clock = Instant::now();
     let mut reused = false;
     if let Some(wants) = wants {
+        let moves = model.parts.iter().filter(|p| p.joint.is_some()).map(|p| p.name.clone()).collect();
         let asset = Asset {
             source: "model.glb".into(),
             license: String::new(),
@@ -529,7 +553,7 @@ fn cook(p: &Project, id: &str, made: &Made, record: &Record, mut facts: Value, l
             bytes: bytes.len(),
             settings: json!({}),
         };
-        if let Some(done) = levels::apply(&asset, &bytes, &wants, stash)? {
+        if let Some(done) = levels::apply(&asset, &bytes, &wants, &moves, stash)? {
             (bytes, notices, reused) = (done.bytes, done.notices, done.kept);
             settings[levels::LEVELS] = json!({"wants":wants,"rows":done.rows});
         }

@@ -5,7 +5,7 @@ use super::*;
 use meshopt::{SimplifyOptions as S, VertexDataAdapter, ffi};
 use std::collections::VecDeque;
 
-pub(super) trait Vertex: Point + bytemuck::Pod {
+pub(super) trait Vertex: Point + bytemuck::Pod + Sync {
     fn attributes(&self) -> [f32; 5];
     /// Vertex colour, 0 to 1.
     fn paint(&self) -> [f32; 3];
@@ -608,7 +608,9 @@ impl<V: Vertex> Builder<'_, V> {
             if kept.is_empty() {
                 break;
             }
-            let reduced = self.collapse(&kept, target, budget, false);
+            let mut remap = std::mem::take(&mut self.remap);
+            let reduced = self.collapse(&mut remap, &kept, target, budget, false);
+            self.remap = remap;
             let (next, error) = reduced.unwrap_or((kept, 0.));
             // The larger of the two, not their sum: a surface seldom strays the
             // same way twice, and a sum over the levels calls for all of the
@@ -632,10 +634,11 @@ impl<V: Vertex> Builder<'_, V> {
     ///
     /// `whole` says that the triangles are all there are, so nothing has to fit
     /// to them but a neighbour at the rim, and only the error limits what goes.
-    fn collapse(&mut self, indices: &[u32], target: usize, limit: f32, whole: bool) -> Option<(Vec<u32>, f32)> {
+    /// `remap` has a free place for every vertex and gets it back that way.
+    fn collapse(&self, remap: &mut [u32], indices: &[u32], target: usize, limit: f32, whole: bool) -> Option<(Vec<u32>, f32)> {
         let whole = whole && !self.cutout;
         if !self.solid {
-            return self.collapse_surface(indices, if whole { 0 } else { target }, limit, whole);
+            return self.collapse_surface(remap, indices, if whole { 0 } else { target }, limit, whole);
         }
         let mut parts = BTreeMap::<u32, Vec<u32>>::new();
         for t in indices.chunks_exact(3) {
@@ -645,7 +648,7 @@ impl<V: Vertex> Builder<'_, V> {
         for ids in parts.into_values() {
             // As much of the target as of the triangles, but enough for a box.
             let share = (target as u64 * ids.len() as u64 / indices.len() as u64) as usize / 3 * 3;
-            match self.collapse_surface(&ids, if whole { 0 } else { share.max(36) }, limit, whole) {
+            match self.collapse_surface(remap, &ids, if whole { 0 } else { share.max(36) }, limit, whole) {
                 Some((next, off)) => {
                     out.extend(next);
                     error = error.max(off);
@@ -656,11 +659,11 @@ impl<V: Vertex> Builder<'_, V> {
         }
         simpler.then_some((out, error))
     }
-    fn collapse_surface(&mut self, indices: &[u32], target: usize, limit: f32, whole: bool) -> Option<(Vec<u32>, f32)> {
+    fn collapse_surface(&self, remap: &mut [u32], indices: &[u32], target: usize, limit: f32, whole: bool) -> Option<(Vec<u32>, f32)> {
         let mut original = Vec::new();
         let mut local = Vec::with_capacity(indices.len());
         for &v in indices {
-            let slot = &mut self.remap[v as usize];
+            let slot = &mut remap[v as usize];
             if *slot == u32::MAX {
                 *slot = original.len() as u32;
                 original.push(v);
@@ -670,7 +673,7 @@ impl<V: Vertex> Builder<'_, V> {
         let mut attrs = Vec::with_capacity(original.len() * 8);
         let mut points = Vec::with_capacity(original.len());
         for &i in &original {
-            self.remap[i as usize] = u32::MAX;
+            remap[i as usize] = u32::MAX;
             let v = &self.vertices[i as usize];
             attrs.extend(v.attributes());
             attrs.extend(v.paint());
@@ -839,20 +842,28 @@ impl<V: Vertex> Builder<'_, V> {
     /// level holds far fewer triangles than the patches together. Each is
     /// simplified from the source, not from the level before, so its error
     /// is its own. Each may lose half as much again as the last, from half of
-    /// the source down to a third of the conventional coarse level.
-    fn apex(&mut self, source: &[u32], coarse: usize) -> Vec<(Vec<u32>, f32)> {
+    /// the source down to a third of the conventional coarse level. One try
+    /// does not depend on another, so several run at once where there are
+    /// `threads` for them.
+    fn apex(&self, source: &[u32], coarse: usize, threads: usize) -> Vec<(Vec<u32>, f32)> {
         let goal = (coarse / 3).max(4) * 3;
         // A cutout's covered area is held against the source.
         let covered = self.cutout.then(|| self.covered(source));
         let mut levels: Vec<(Vec<u32>, f32)> = vec![];
-        let mut limit = self.limit * 0.0625;
-        for _ in 0..24 {
-            let (kept, lost) = self.islands.drop(source, limit, |_| !self.cutout);
-            if kept.is_empty() {
-                break;
-            }
-            let (next, error) = self.collapse(&kept, goal, limit, true).unwrap_or((kept, 0.));
-            limit *= 1.5;
+        let limits = std::iter::successors(Some(self.limit * 0.0625), |l| Some(l * 1.5)).take(24).collect::<Vec<_>>();
+        let tries = limits.chunks(threads.max(1)).flat_map(|some| {
+            crate::work::spread(some, |_| 0, |&limit| {
+                let (kept, lost) = self.islands.drop(source, limit, |_| !self.cutout);
+                if kept.is_empty() {
+                    return None;
+                }
+                let mut remap = vec![u32::MAX; self.vertices.len()];
+                let (next, error) = self.collapse(&mut remap, &kept, goal, limit, true).unwrap_or((kept, 0.));
+                Some((next, error, lost))
+            })
+        });
+        for made in tries {
+            let Some((next, error, lost)) = made else { break };
             if covered.is_some_and(|before| !covers(before, self.covered(&next))) {
                 break;
             }
@@ -989,6 +1000,18 @@ pub(super) fn build<V: Vertex>(
     slot: u32,
     piece: u32,
 ) -> Option<Draft> {
+    build_on(1, vertices, indices, coarse, settings, slot, piece)
+}
+/// The same with `threads` at its disposal, which change nothing in the result.
+pub(super) fn build_on<V: Vertex>(
+    threads: usize,
+    vertices: &[V],
+    indices: &[u32],
+    coarse: usize,
+    settings: Settings,
+    slot: u32,
+    piece: u32,
+) -> Option<Draft> {
     let count = indices.len() / 3;
     if count < settings.leaf_triangles * 2
         || indices.len() % 3 != 0
@@ -1060,7 +1083,7 @@ pub(super) fn build<V: Vertex>(
     let source = faces.iter().flat_map(|f| f.v).collect::<Vec<_>>();
     let mut front = Vec::with_capacity(roots);
     builder.partition(&mut faces, roots, &mut front);
-    let apex = builder.apex(&source, coarse);
+    let apex = builder.apex(&source, coarse, threads);
     drop(source);
     let mut q: VecDeque<_> = front.into();
     let mut group = Group {

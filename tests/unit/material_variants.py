@@ -109,8 +109,8 @@ class Derived(unittest.TestCase):
             self.check_layers()
 
     def test_wrong_marker(self):
-        def make(slot):
-            triangle = struct.pack("<5I",0x41525431,2,3,3,0)
+        def make(slot, number=0):
+            triangle = struct.pack("<5I",0x41525431,number,3,3,0)
             v = bytearray(32)
             v[15], v[22] = 256-slot, 51
             return triangle + v*3 + struct.pack("<3I",0,1,2)
@@ -121,6 +121,10 @@ class Derived(unittest.TestCase):
         self.assertEqual(marked,{29:3})
         with self.assertRaisesRegex(ValueError,"layer marker"):
             audit.mesh(page,make(28),{19,29},{29:19},Counter())
+        # Pages of older builds have their number, and it has to be the right one.
+        audit.mesh(page,make(29,2),{19,29},{29:19},Counter())
+        with self.assertRaisesRegex(ValueError,"header differs"):
+            audit.mesh(page,make(29,3),{19,29},{29:19},Counter())
 
 
 if __name__ == "__main__":

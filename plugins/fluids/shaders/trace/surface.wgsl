@@ -144,9 +144,8 @@ fn cs_drops(@builtin(global_invocation_id) id: vec3u) {
         let way = 1.0 - 2.0 * vec3f(vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u));
         let odd = way.x * way.y * way.z < 0.0;
         for (var c = 0u; c < 3u; c++) {
-            var n = vec3f(0.0);
             let a = select(c, 2u - c, odd);
-            n[a] = way[a];
+            let n = select(vec3f(0.0), way, vec3u(0u, 1u, 2u) == vec3u(a));
             // An octahedron with the volume of the ball.
             corner(3u * (first + k) + c, p + 1.46 * radius * n, n, spec[b + 15u], matte);
         }

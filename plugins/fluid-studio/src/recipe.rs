@@ -33,7 +33,7 @@ pub fn run(source: &str, given: &Map<String, Value>) -> Result<Run> {
     if source.len() > MAX_SOURCE {
         return Err(Fault::new("recipe_too_long", format!("The recipe has {} bytes. It may have {MAX_SOURCE}.", source.len())));
     }
-    let names = "params, random, sphere, box, capsule, ring, cone, fluid, gas, burning, look, source, burst, collider, ground, wind, push, vortex, attract, drag, shock, turbulence, breakup, repeat";
+    let names = "params, random, sphere, box, capsule, ring, cone, model, fluid, gas, burning, look, source, burst, collider, ground, wind, push, vortex, attract, drag, shock, turbulence, breakup, detail, repeat";
     let before = format!("const __kit = (function (host) {{\n{PRELUDE}\nreturn {{ api, said }}\n}})(__host)\nconst {{ {names} }} = __kit.api\n;(function (__kit, __host) {{\n");
     let first = before.lines().count() as u32;
     let last = first + source.lines().count().max(1) as u32;
@@ -197,6 +197,31 @@ impl<'a> Call<'a> {
             }
             "capsule" => Shape::Capsule { radius: size(&mut c, "radius", None, LEAST)?, height: size(&mut c, "height", None, 0.)? },
             "ring" => Shape::Ring { radius: size(&mut c, "radius", None, LEAST)?, thick: size(&mut c, "thick", None, LEAST)? },
+            "model" => {
+                let Some(name) = c.get("id").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+                    return Err(Fault::new("no_model", "model() needs the id of a model of the project.").fix("model(\"log\")").line(c.line));
+                };
+                let mut m = Model { name: name.into(), parts: vec![], scale: [1.; 3], clip: None, pace: 1., once: false, hollow: false, layer: None, file: String::new(), low: [0.; 3], high: [0.; 3], solid: None };
+                match c.get("scale") {
+                    None => {}
+                    Some(v) if v.is_array() => m.scale = c.triple("scale", v)?,
+                    Some(_) => m.scale = [c.some("scale", 0.001, 1000.)?.unwrap_or(1.); 3],
+                }
+                if m.scale.iter().any(|x| *x <= 0.) {
+                    return Err(c.bad("scale", "numbers above 0", &json!(m.scale)));
+                }
+                if let Some(v) = c.get("parts") {
+                    let list: Option<Vec<String>> = v.as_array().and_then(|l| l.iter().map(|x| x.as_str().map(str::to_owned)).collect());
+                    m.parts = list.filter(|l| !l.is_empty()).ok_or_else(|| c.bad("parts", "a list of names", v))?;
+                }
+                if let Some(v) = c.get("clip") {
+                    m.clip = Some(v.as_str().ok_or_else(|| c.bad("clip", "the name of a clip", v))?.to_owned());
+                }
+                c.num("pace", &mut m.pace, 0.01, 100.)?;
+                (m.once, m.hollow) = (c.yes("once")?, c.yes("hollow")?);
+                m.layer = c.some("layer", 0.0001, 100.)?;
+                Shape::Model(Box::new(m))
+            }
             _ => Shape::Cone { radius: size(&mut c, "radius", None, 0.)?, top: size(&mut c, "top", None, 0.)?, height: size(&mut c, "height", None, LEAST)? },
         };
         let mut body = Body { shape, at: [0.; 3], turn: [0.; 3], path: vec![] };
@@ -260,6 +285,8 @@ fn thin(shape: &Shape) -> f32 {
         Shape::Box { size } => size.into_iter().fold(f32::MAX, f32::min),
         Shape::Ring { thick, .. } => thick * 2.,
         Shape::Cone { radius, top, height } => (radius.max(top) * 2.).min(height),
+        // It gives off gas in a layer that is never thinner than the cells.
+        Shape::Model(_) => f32::MAX,
     }
 }
 /// A source as thin as this many cells is the least that works.
@@ -357,7 +384,8 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("pressure", &mut s.pressure, -1000., 1000.)?;
                 c.num("rough", &mut s.rough, 0., 1.)?;
                 c.num("flicker", &mut s.flicker, 0., 100.)?;
-                s.grain = c.some("grain", 0.001, 1000.)?.unwrap_or(s.body.shape.reach() * 0.6);
+                // How large a model is shows only later.
+                s.grain = c.some("grain", 0.001, 1000.)?.unwrap_or(if matches!(s.body.shape, Shape::Model(_)) { 0. } else { s.body.shape.reach() * 0.6 });
                 (s.start, s.stop) = c.span(if burst { 0. } else { ALWAYS })?;
                 if burst && s.stop.is_none() {
                     s.stop = Some(s.start + 0.12);
@@ -389,6 +417,16 @@ fn read(said: &Value) -> Result<Doc> {
                 c.num("scale", &mut n.scale, 0.002, 1000.)?;
                 c.num("speed", &mut n.speed, 0., 100.)?;
                 c.num("settle", &mut n.settle, 0., 1000.)?;
+            }
+            "detail" => {
+                let mut d = Detail { size: 0., depth: 0.5, rough: 0.5, crisp: 0.5, licks: 0.5, cracks: 0. };
+                c.num("size", &mut d.size, 0.001, 1000.)?;
+                c.num("depth", &mut d.depth, 0., 2.)?;
+                c.num("rough", &mut d.rough, 0., 1.)?;
+                c.num("crisp", &mut d.crisp, 0., 1.)?;
+                c.num("licks", &mut d.licks, 0., 1.)?;
+                c.num("cracks", &mut d.cracks, 0., 1.)?;
+                doc.detail = Some(d);
             }
             "repeat" => {
                 let mut r = Repeat { seconds: 2., blend: 0. };
@@ -422,6 +460,11 @@ fn read(said: &Value) -> Result<Doc> {
             }
         }
         c.end()?;
+    }
+    if let Some(d) = &mut doc.detail
+        && d.size == 0.
+    {
+        d.size = 10. * doc.cell;
     }
     if let Some(r) = &doc.repeat {
         if doc.turbulence.settle > 0. || doc.breakup.settle > 0. {
@@ -483,6 +526,14 @@ mod tests {
         assert_eq!(fault("while (true) {}").code, "too_slow");
         let f = run("source(\"a\", sphere(0.2), { smoke: 1 })", json!({"hight":1}).as_object().unwrap()).unwrap_err();
         assert_eq!(f.code, "unknown_param");
+    }
+    #[test]
+    fn detail_follows_the_cells_unless_it_has_a_size() {
+        let detail = |more: &str| run(&format!("fluid({{ cell: 0.125 }})\nsource(\"a\", sphere(1), {{ smoke: 1 }})\n{more}"), &Map::new()).unwrap().doc.detail;
+        assert_eq!(detail(""), None);
+        assert_eq!(detail("detail()"), Some(Detail { size: 1.25, depth: 0.5, rough: 0.5, crisp: 0.5, licks: 0.5, cracks: 0. }));
+        assert_eq!(detail("detail({ size: 0.5, depth: 1, rough: 0, licks: 1, cracks: 0.7 })"), Some(Detail { size: 0.5, depth: 1., rough: 0., crisp: 0.5, licks: 1., cracks: 0.7 }));
+        assert_eq!(fault("source(\"a\", sphere(0.2), { smoke: 1 })\ndetail({ deep: 1 })").code, "unknown_option");
     }
     #[test]
     fn a_path_goes_through_its_keys() {

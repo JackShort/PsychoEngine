@@ -41,8 +41,7 @@ pub(super) trait Extra {
 impl Renderer {
     pub(super) fn bake_desk(&self, kernels: &Kernels, scene: &Scene, volumes: &Volumes, uniform: &Buffer, entry: &str, words: usize) -> Desk {
         let d = &self.device;
-        let slot = if entry == "path_air" { &kernels.air } else { &kernels.mirror };
-        let kernel = slot.get_or_init(|| cs(d, &shader(d, "light baker", &bake_source(&kernels.code), true), entry)).clone();
+        let kernel = kernels.baker(d, entry).clone();
         let sums = empty(d, "light baker rows", Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST, BATCH * words * 16);
         let own = d.create_bind_group(&w::BindGroupDescriptor {
             label: Some("light baker rows"),

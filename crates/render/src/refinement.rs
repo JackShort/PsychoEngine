@@ -232,7 +232,7 @@ impl SkinnedGpu{
         let mut ranges=jobs.rows.iter().flat_map(|j|spans.get(&j.index).cloned().unwrap_or_else(||vec![[0;2];groups[j.index].places()])).collect::<Vec<_>>();
         ranges.resize(records.len(),[0;2]);
         let kept=B::STORAGE|B::COPY_DST|B::COPY_SRC;
-        let module=shader(device,"skinned cluster bounds",include_str!("shaders/vis_raster.wgsl"),false);
+        let module=shader(device,"skinned cluster bounds",world::wgsl!("shaders/vis_raster.wgsl"),false);
         Some(Self{
             spans,
             rest_nodes:upload(device,"skinned rest cluster nodes",kept,records),
@@ -576,7 +576,7 @@ impl Cuts{
         }
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
-        let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
+        let module=shader(device,"static cluster refinement",world::wgsl!("shaders/refinement.wgsl"),false);
         let pipelines=Pipelines{foresee:cs(device,&module,"foresee"),sift:cs(device,&module,"sift"),classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),judge:cs(device,&module,"judge"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
             rank_again:cs(device,&module,"rank_again"),allocate_again:cs(device,&module,"allocate_again"),levels:cs(device,&module,"copy_levels"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         // As much again as the output holds at most.

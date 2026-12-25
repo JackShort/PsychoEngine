@@ -9,6 +9,7 @@ fn intro()->Value{
             "actors":{"mover":{"tracks":{"translation":{"keys":[{"frame":0,"value":[0,1,0]},{"frame":30,"value":[3,1,0]}]},"emission":2}}}},
         {"id":"close","range":[26,60],"dissolve":4,
             "tracks":{"eye":{"keys":[{"frame":26,"value":[2,2,2]},{"frame":60,"value":[4,2,2]}]},"target":[0,1,0],"fov":30},
+            "lights":{"key":{"follow":"mover","lookAt":"mover","tracks":{"position":[1,2,1],"lumens":{"keys":[{"frame":26,"value":90},{"frame":60,"value":500}]}}}},
             "params":{"glow":{"interpolation":"cubic","keys":[{"frame":26,"value":0.5},{"frame":60,"value":1}]}},
             "actors":{"mover":{"clip":"wave","tracks":{"rotation":{"keys":[{"frame":26,"value":[0,0,0,1]},{"frame":60,"value":[0,1,0,0]}]}}},
                 "lamp":{"tracks":{"opacity":0.5}}}}],
@@ -25,7 +26,8 @@ fn project(src:&str)->Project{
         "triggers":{"boom":{},"door":{}},
         "audio":{"graphs":{"hum":{"duration":5,"nodes":[{"id":"o","type":"oscillator","hz":110}],"output":"o"},
             "hit":{"duration":0.05,"nodes":[{"id":"o","type":"oscillator","hz":440}],"output":"o"}}},
-        "sequences":{"intro":intro(),"glide":{"version":1,"fps":[30,1],"shots":[{"id":"only","range":[0,60],"camera":"high"}]}}})).unwrap());
+        "sequences":{"intro":intro(),"tail":{"version":1,"fps":[60,1],"shots":[
+                {"id":"only","range":[0,30],"follow":"mover","lookAt":"lamp","dampingFrames":6,"tracks":{"eye":[0,2,5]}}]},"glide":{"version":1,"fps":[30,1],"shots":[{"id":"only","range":[0,60],"camera":"high"}]}}})).unwrap());
     p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
         {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
         {"id":"high","name":"High","components":{"Transform":{"translation":[0,20,1]},"Camera":{"target":[0,0,0],"fov":60}}},
@@ -224,13 +226,14 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     assert_eq!(rows,["5 sequence.0 play","42 sequence.1 play","46 sequence.0 stop"]);
 }
 #[test]fn saves_seeks_and_recordings_go_on_with_a_sequence(){
-    let body="if(f.tick===3)out.sequence={play:'intro',blendIn:6,blendOut:8,holdInput:true,skip:'menu'};if(f.tick===90)out.sequence={play:'intro',skip:true};if(f.tick===100)out.sequence={skip:true}";
+    let body="if(f.tick===3)out.sequence={play:'intro',blendIn:6,blendOut:8,holdInput:true,skip:'menu'};if(f.tick===90)out.sequence={play:'intro',skip:true};if(f.tick===100)out.sequence={skip:true};\
+        if(f.tick>50)out.actors={mover:{translation:[f.tick*0.1,1,0]}};if(f.tick===55)out.sequence={play:'tail'}";
     let mut r=run(body);
     press(&mut r,8,json!({"right":1}));
     press(&mut r,40,json!({"right":1,"menu":1}));
     let mut digests=vec![r.state.digest()];
     for _ in 0..120{r.step().unwrap();digests.push(r.state.digest());}
-    for tick in [0,3,4,7,12,31,39,40,41,45,95,101]{
+    for tick in [0,3,4,7,12,31,39,40,41,45,56,70,95,101]{
         r.seek(tick).unwrap();
         assert_eq!(r.state.digest(),digests[tick as usize],"tick {tick}");
         let saved=r.saved().unwrap();
@@ -260,15 +263,25 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     let mut p=project("return {}");
     let play=p.game.play.as_mut().unwrap();
     play.sequences=serde_json::from_value(json!({"ride":{"version":1,"fps":[60,1],"shots":[
-        {"id":"a","range":[0,100],"camera":"high"},
+        {"id":"a","range":[0,100],"camera":"high","lights":{"key":{"tracks":{"position":[3,4,5],"target":[1,0,2],"lumens":90}}}},
         {"id":"b","range":[100,200],"tracks":{"eye":{"keys":[{"frame":100,"value":[5,9,9]},{"frame":200,"value":[50,9,9]}]},"target":[0,0,0]},
-            "actors":{"mover":{"tracks":{"translation":{"keys":[{"frame":100,"value":[0,5,0]},{"frame":200,"value":[30,5,0]}]}}}}}]}})).unwrap();
-    let src="return {step(f){const out={state:f.state};if(f.tick===5)out.sequence={play:'ride',blendIn:60,blendOut:40};return out}}";
+            "actors":{"mover":{"tracks":{"translation":{"keys":[{"frame":100,"value":[0,5,0]},{"frame":200,"value":[30,5,0]}]}}}}}]},
+        "tail":{"version":1,"fps":[60,1],"shots":[{"id":"c","range":[0,150],"follow":"mover","lookAt":"high","dampingFrames":9,"tracks":{"eye":[0,1,5],"clearance":2},
+            "lights":{"key":{"follow":"mover","lookAt":"high","tracks":{"position":[1,1,1],"lumens":90}}}}]}})).unwrap();
+    let src="return {step(f){const out={state:f.state};if(f.tick===5)out.sequence={play:TICK5,blendIn:60,blendOut:40};return out}}";
+    // Once with its own path and once behind an actor.
+    for name in ["'ride'","'tail'"]{
+        let src=&src.replace("TICK5",name);
+        let p=p.clone();
     // The script leaves the camera alone, so the blend starts at one that goes along with the origin.
     fixtures::streamed(p,src,crate::plugin::PluginRegistry::default(),230,|r|{
         let g=r.state.play.as_ref().unwrap();
-        vec![g.camera.eye,g.camera.target,g.poses["mover"].translation]
+        let mut lamp=g.camera.film_lights.first().cloned();
+        let mut lit=lamp.iter_mut().flat_map(|cue|cue.places()).map(|at|*at).collect::<Vec<_>>();
+        lit.resize(2,g.camera.eye);
+        [vec![g.camera.eye,g.camera.target,g.poses["mover"].translation],lit].concat()
     });
+    }
 }
 #[test]fn a_sequence_goes_on_in_the_next_level(){
     for carry in [false,true]{
@@ -281,7 +294,9 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         // The first shot looks through a camera that only the yard has.
         game.sequences.insert("trip".into(),json!({"version":1,"fps":[60,1],"markers":[{"frame":25,"label":"arrived"}],"shots":[
             {"id":"yard","range":[0,20],"camera":"high","actors":{"lamp":{"tracks":{"opacity":0.5}}}},
-            {"id":"hall","range":[20,30],"tracks":{"eye":[1,2,3],"target":[0,0,0]},"actors":{"mover":{"tracks":{"opacity":0.25}}}}]}));
+            {"id":"hall","range":[20,30],"tracks":{"eye":[1,2,3],"target":[0,0,0]},"actors":{"mover":{"tracks":{"opacity":0.25}}}},
+            {"id":"with","range":[30,34],"follow":"mover","tracks":{"eye":[1,2,3],"target":[0,0,0]}},
+            {"id":"gone","range":[34,38],"follow":"lamp","tracks":{"eye":[1,2,3],"target":[0,0,0]}}]}));
         for e in p.scene.entities.iter_mut().filter(|e|["high","lamp"].contains(&e.id.as_str())){e.tags.push("outside".into())}
         p.scene.entities.push(serde_json::from_value(json!({"id":"alt","name":"Inside","tags":["inside"],
             "components":{"Transform":{"translation":[0,7,10]},"Camera":{"target":[0,2,0],"fov":62}}})).unwrap());
@@ -294,12 +309,18 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         assert_eq!((play(&r).camera.eye,play(&r).camera.cut),(own,true),"the hall has no such camera");
         while r.state.tick<24{r.step().unwrap();}
         assert_eq!((play(&r).camera.eye,play(&r).poses["mover"].opacity),([1.,2.,3.],0.25));
-        r.advance(14).unwrap();
+        // The hall shares the mover with the yard, but it has no lamp to follow.
+        while r.state.tick<35{r.step().unwrap();}
+        let at=play(&r).poses["mover"].translation;
+        assert_eq!(play(&r).camera.eye,[at[0]+1.,at[1]+2.,at[2]+3.]);
+        while r.state.tick<38{r.step().unwrap();}
+        assert_eq!((play(&r).camera.eye,play(&r).camera.cut),(own,true));
+        while r.state.tick<46{r.step().unwrap();}
         assert_eq!((play(&r).camera.eye,play(&r).cutscene.is_none()),(own,true));
-        assert_eq!(log(&r),["4:start","29:marker=arrived","34:end"]);
+        assert_eq!(log(&r),["4:start","29:marker=arrived","42:end"]);
         let digest=r.state.digest();
         r.seek(15).unwrap();
-        while r.state.tick<38{r.step().unwrap();}
+        while r.state.tick<46{r.step().unwrap();}
         assert_eq!(r.state.digest(),digest);
     }
 }
@@ -400,12 +421,237 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     r.advance(20).unwrap();
     assert!(play(&r).camera.optics.is_none());
     for (tracks,why) in [(json!({"eye":[0,1,4],"target":[0,1,0],"focusMeters":3}),"needs a track for aperture"),
-        (json!({"eye":[0,1,4],"rotation":[0,0,0,1],"aperture":3}),"needs a track for focusMeters"),
+        (json!({"eye":[0,1,4],"rotation":[0,0,0,1],"aperture":3}),"needs focusOn or a track for focusMeters"),
         (json!({"eye":[0,1,4],"target":[0,1,0],"aperture":300}),"aperture")]{
         p.game.play.as_mut().unwrap().sequences.insert("close".into(),json!({"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,30],"tracks":tracks}]}));
         let e=p.validate().unwrap_err();
         assert!(e.contains(why),"{e}");
     }
+}
+/// An actor that walks and turns, a hat on it without a pose of its own, and a post that stands.
+fn walk(shots:Value,options:&str,more:&str)->Project{
+    let mut p=project(&script(&format!("out.actors={{mover:{{translation:[f.tick*0.05,1,0],rotation:[0,Math.sin(f.tick*0.01),0,Math.cos(f.tick*0.01)]}}}};{more};\
+        if(f.tick===1)out.sequence={{play:'walk'{options}}}")));
+    for (id,parent,at) in [("hat",Some("mover"),[0.,0.5,0.1]),("post",None,[3.,0.,-4.])]{
+        p.scene.entities.push(serde_json::from_value(json!({"id":id,"name":id,"parent":parent,"components":{"Transform":{"translation":at}}})).unwrap());
+    }
+    p.scene.entities.push(serde_json::from_value(json!({"id":"bulb","name":"Bulb","components":{"Light":{"color":"#ffffff","lumens":60,"radius":4}}})).unwrap());
+    p.game.play.as_mut().unwrap().sequences.insert("walk".into(),json!({"version":1,"fps":[60,1],
+        "bindings":{"face":{"entity":"mover","offset":[0,0.7,0.2]}},"shots":shots}));
+    p.validate().unwrap();
+    p
+}
+#[test]fn a_camera_follows_and_focuses_on_what_moves(){
+    let p=walk(json!([
+        {"id":"a","range":[0,20],"follow":"mover","lookAt":"mover","focusOn":"post","tracks":{"eye":[0,1,4],"aperture":2}},
+        {"id":"b","range":[20,60],"follow":"hat","local":true,"lookAt":"face","focusOn":"face","focusFrom":"post","tracks":{"eye":[0.1,0.2,2],"target":[0.1,0,0],"aperture":2,
+            "focusOffset":[0,0,0.3],"focusMix":{"keys":[{"frame":20,"value":0},{"frame":50,"value":1}]}}},
+        {"id":"c","range":[60,80],"tracks":{"eye":[0,1,-3],"target":[0,1,-9],"aperture":2},"focusOn":"mover"}]),"","");
+    let mut r=start(&p);
+    let ground=r.nav.stage.as_ref().unwrap().terrain.height(3.,-4.);
+    let post=glam::vec3(3.,ground,-4.);
+    let near=|a:[f32;3],b:Vec3,what:&str|assert!(Vec3::from(a).distance(b)<1e-4,"{what}: {a:?} instead of {b:?}");
+    for tick in 2..=81{
+        while r.state.tick<tick{r.step().unwrap();}
+        let g=play(&r);
+        let m=&g.poses["mover"];
+        let (at,turn)=(Vec3::from(m.translation),glam::Quat::from_array(m.rotation));
+        let (c,frame)=(&g.camera,tick-2);
+        // Where all stands in this tick, not in the last one.
+        assert!((m.translation[0]-tick as f32*0.05).abs()<1e-5);
+        let ahead=(Vec3::from(c.target)-Vec3::from(c.eye)).normalize();
+        let depth=|p:Vec3|(p-Vec3::from(c.eye)).dot(ahead);
+        let focus=c.optics.unwrap().focus_meters;
+        assert_eq!(c.cut,[0,20,60].contains(&frame),"tick {tick}");
+        if frame<20{
+            near(c.eye,at+glam::vec3(0.,1.,4.),"eye");
+            near(c.target,at,"target");
+            assert!((focus-depth(post)).abs()<1e-3,"tick {tick}: {focus}");
+            // Between two ticks both go the same way.
+            if frame>0{
+                let half=Vec3::from(m.sample(&g.previous["mover"],0.5).translation);
+                near(g.camera_across(0.5,None).eye,half+glam::vec3(0.,1.,4.),"halfway");
+            }
+        }else if frame<60{
+            let face=at+turn*glam::vec3(0.,0.7,0.2);
+            near(c.eye,at+turn*(glam::vec3(0.,0.5,0.1)+glam::vec3(0.1,0.2,2.)),"eye");
+            near(c.target,face+turn*glam::vec3(0.1,0.,0.),"target");
+            let u=((frame-20) as f32/30.).min(1.);
+            let wanted=1./((1.-u)/depth(post).max(0.05)+u/depth(face+glam::vec3(0.,0.,0.3)));
+            // A post behind the camera counts as the nearest that the lens can show.
+            if depth(post)>0.1||u==1.{assert!((focus-wanted).abs()<2e-3*wanted,"tick {tick}: {focus} instead of {wanted}");}
+        }else{
+            assert!((0.05..0.1).contains(&focus),"what is behind the camera is as near as can be: {focus}");
+            c.validate().unwrap();
+        }
+    }
+}
+#[test]fn a_shot_brings_its_lights_and_takes_them_away(){
+    use crate::sequence::lights::Cue;
+    let p=walk(json!([{"id":"a","range":[0,20],"tracks":{"eye":[0,2,9],"target":[0,1,0]},"lights":{
+        "key":{"follow":"mover","lookAt":"face","color":"#ff8040","tracks":{"position":[1,2,3],"target":[0,0.1,0],"inner":10,"outer":20,
+            "lumens":{"keys":[{"frame":0,"value":100},{"frame":20,"value":300}]}}},
+        "side":{"follow":"hat","local":true,"tracks":{"position":[0,0,1],"lumens":50}},
+        "eyes":{"cameraRelative":true,"tracks":{"position":[0.2,0.1,1],"lumens":20,"radius":3,"linearRgb":[0.5,0.25,1]}},
+        "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":20,"value":0}]}}}}}]),",blendIn:4,blendOut:4","");
+    let mut r=start(&p);
+    let near=|a:[f32;3],b:Vec3,what:&str|assert!(Vec3::from(a).distance(b)<1e-4,"{what}: {a:?} instead of {b:?}");
+    let power=|cues:&[Cue],name:&str|cues.iter().find(|c|c.id()==name).map(|c|match c{Cue::Add{lumens,..}=>*lumens,Cue::Dim{dimmer,..}=>*dimmer});
+    r.advance(1).unwrap();
+    assert!(play(&r).camera.film_lights.is_empty());
+    let share=|k:u32|{let t=(k+1) as f32/5.;t*t*(3.-2.*t)};
+    for frame in 0..20{
+        r.step().unwrap();
+        let g=play(&r);
+        let m=&g.poses["mover"];
+        let (at,turn)=(Vec3::from(m.translation),glam::Quat::from_array(m.rotation));
+        let cues=&g.camera.film_lights;
+        assert_eq!(cues.len(),4);
+        // On the way in the lights come up, and the lamp of the scene goes down.
+        let there=if frame<4{share(frame)}else{1.};
+        assert!((power(cues,"key").unwrap()-there*(100.+10.*frame as f32)).abs()<1e-2,"frame {frame}");
+        assert!((power(cues,"dusk").unwrap()-(1.-there*frame as f32/20.)).abs()<1e-5,"frame {frame}");
+        for cue in cues{
+            let Cue::Add{id,position,camera_relative,linear_rgb,radius,spot,target,..}=cue else{continue};
+            assert_eq!((*camera_relative,spot.is_some(),target.is_some()),(id=="eyes",id=="key",id=="key"));
+            match id.as_str(){
+                "key"=>{
+                    near(*position,at+glam::vec3(1.,2.,3.),"key");
+                    near(target.unwrap(),at+turn*glam::vec3(0.,0.7,0.2)+glam::vec3(0.,0.1,0.),"face");
+                    near(*linear_rgb,glam::vec3(1.,(128f32/255.).powi(2),(64f32/255.).powi(2)),"color");
+                    assert_eq!((spot.as_ref().unwrap().inner,spot.as_ref().unwrap().outer,*radius),(10.,20.,8.));
+                }
+                "side"=>near(*position,at+turn*glam::vec3(0.,0.5,1.1),"side"),
+                _=>assert_eq!((*position,*linear_rgb,*radius),([0.2,0.1,1.],[0.5,0.25,1.],3.)),
+            }
+        }
+        if frame>0{
+            // Between two ticks a light stays with what it follows.
+            let half=Vec3::from(m.sample(&g.previous["mover"],0.5).translation);
+            let lens=g.camera_across(0.5,None);
+            let Some(Cue::Add{position,..})=lens.film_lights.iter().find(|c|c.id()=="key") else{panic!("no key light")};
+            near(*position,half+glam::vec3(1.,2.,3.),"halfway");
+        }
+    }
+    for k in 0..4{
+        r.step().unwrap();
+        let cues=&play(&r).camera.film_lights;
+        assert!((power(cues,"key").unwrap()-(1.-share(k))*300.).abs()<1e-2,"way back {k}");
+        assert!((power(cues,"dusk").unwrap()-share(k)).abs()<1e-5,"way back {k}");
+    }
+    r.step().unwrap();
+    assert!(play(&r).camera.film_lights.is_empty()&&play(&r).cutscene.is_none());
+}
+#[test]fn a_save_in_the_middle_of_a_shot_with_lights_goes_on_as_the_run_did(){
+    let shots=json!([{"id":"a","range":[0,400],"follow":"mover","lookAt":"face","dampingFrames":9,"tracks":{"eye":[0,1,6]},"lights":{
+        "key":{"follow":"mover","lookAt":"face","tracks":{"position":[1,2,3],"inner":10,"outer":20,"lumens":{"keys":[{"frame":0,"value":100},{"frame":400,"value":300}]}}},
+        "side":{"follow":"hat","local":true,"tracks":{"position":[0,0,1],"lumens":50}},
+        "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":400,"value":0}]}}}}}]);
+    let p=walk(shots,",blendIn:30,blendOut:30","out.actors.mover.translation=[Math.sin(f.tick*0.07)*4,1,f.tick*0.02+(f.input.moveX||0)]");
+    let on=|r:&mut Run,ticks:u32|for _ in 0..ticks{
+        if r.state.tick%17==0{r.control(json!({"moveX":(r.state.tick%9) as f64/9.})).unwrap();}
+        r.advance(1).unwrap();
+    };
+    let mut r=start(&p);
+    // While the shot blends in, in the middle of it, and at the end of the recording.
+    let states=[20,150,100].map(|ticks|{on(&mut r,ticks);r.keep_state().unwrap().pack("build")});
+    let (whole,end)=(r.recording(),r.saved().unwrap());
+    let lights=play(&r).camera.film_lights.clone();
+    assert_eq!(lights.len(),3);
+    let mut after=vec![];
+    for _ in 0..12{on(&mut r,50);after.push(r.saved().unwrap());}
+    assert!(play(&r).cutscene.is_none());
+    for threads in [1,3,16]{
+        crate::parallel::with_threads(threads,||{
+            for (from,state) in [(0,&[][..]),(20,&states[0]),(170,&states[1]),(270,&states[2])]{
+                let mut replay=start(&p).replay(&whole,state,"build").unwrap();
+                assert_eq!(replay.progress(),[from,270]);
+                while !replay.advance(||true).unwrap(){}
+                let mut other=replay.finish().unwrap();
+                assert!(play(&other).camera.film_lights==lights&&other.saved().unwrap()==end,"from {from} on {threads} threads");
+                for want in &after{on(&mut other,50);assert!(&other.saved().unwrap()==want,"after {from} on {threads} threads");}
+            }
+        });
+    }
+}
+#[test]fn a_damped_camera_falls_behind_and_catches_up(){
+    let shots=json!([{"id":"a","range":[0,200],"follow":"mover","dampingFrames":9,"tracks":{"eye":[0,1,4],"target":[0,0,-50]}}]);
+    let p=walk(shots,"","if(f.tick===60)out.actors.mover.translation=[90,1,0];if(f.tick>60)out.actors.mover.translation=[90+Math.min(f.tick-60,60)*0.05,1,0]");
+    let mut r=start(&p);
+    let behind=|r:&Run|play(r).poses["mover"].translation[0]-play(r).camera.eye[0];
+    r.advance(2).unwrap();
+    assert_eq!(behind(&r),0.,"the shot starts at its place");
+    let mut last=0.;
+    while r.state.tick<59{
+        r.step().unwrap();
+        assert!(behind(&r)>=last-1e-4&&!play(&r).camera.cut,"tick {}",r.state.tick);
+        last=behind(&r);
+    }
+    // 0.4 of ten frames, at 5 cm each.
+    assert!((last-0.2).abs()<1e-3,"{last}");
+    r.step().unwrap();
+    assert_eq!((behind(&r),play(&r).camera.cut),(0.,true),"it jumps along");
+    while r.state.tick<119{r.step().unwrap();}
+    assert!((behind(&r)-0.2).abs()<1e-3);
+    while r.state.tick<180{r.step().unwrap();}
+    assert!(behind(&r).abs()<1e-3,"it comes to rest where it belongs");
+}
+#[test]fn a_shot_has_its_own_colours(){
+    let mut p=walk(json!([{"id":"a","range":[0,20],"camera":"high","tracks":{"grade.stops":{"keys":[{"frame":0,"value":1},{"frame":20,"value":2}]}}},
+        {"id":"b","range":[20,40],"camera":"high","grade":{"stops":2,"saturation":0}}]),",blendIn:10,blendOut:10","");
+    p.game.environment.grade=Some(serde_json::from_value(json!({"contrast":1.5})).unwrap());
+    let mut r=start(&p);
+    let grade=|r:&Run|play(r).camera.grade;
+    r.advance(1).unwrap();
+    assert!(grade(&r).is_none());
+    let mut last=0.;
+    while r.state.tick<12{
+        r.step().unwrap();
+        let g=grade(&r).unwrap();
+        assert!(g.stops>last&&g.stops-last<0.35&&g.contrast==1.5,"tick {}: {g:?}",r.state.tick);
+        last=g.stops;
+    }
+    while r.state.tick<30{r.step().unwrap();}
+    let g=grade(&r).unwrap();
+    assert_eq!((g.stops,g.saturation,g.contrast),(2.,0.,1.));
+    while r.state.tick<42{
+        r.step().unwrap();
+        last=grade(&r).unwrap().stops;
+    }
+    // And back without a jump.
+    while grade(&r).is_some(){
+        assert!(last-grade(&r).unwrap().stops<0.35,"tick {}",r.state.tick);
+        last=grade(&r).unwrap().stops;
+        r.step().unwrap();
+    }
+    assert!(last<0.1&&r.state.tick<55,"{last}");
+}
+#[test]fn subtitles_come_with_their_frames_and_go_with_a_skip(){
+    let mut p=project(&script("if(f.tick===3||f.tick===60)out.sequence={play:'talk',skip:true,speed:2};if(f.tick===70)out.sequence={skip:true}"));
+    let lines=json!([{"range":[10,20],"text":"Who's there?"},{"range":[20,30],"text":{"en":"Me.","de":"Ich.","pt-BR":"Eu."}},{"range":[34,40],"text":{"fr":"Moi."}}]);
+    p.game.play.as_mut().unwrap().sequences.insert("talk".into(),json!({"version":1,"fps":[60,1],"subtitles":lines,
+        "shots":[{"id":"a","range":[0,40],"camera":"high"}]}));
+    p.validate().unwrap();
+    let mut r=start(&p);
+    let shown=|r:&Run,locale:&str|r.subtitle().map_or(String::new(),|c|c.read(locale).to_owned());
+    while r.state.tick<80{
+        r.step().unwrap();
+        // Two frames a tick, from the tick after the command on.
+        let first=if r.state.tick<60{4}else{61};
+        let frame=(r.state.tick as i32-first)*2;
+        let skipped=r.state.tick>70;
+        let texts=match frame{_ if skipped=>["";3],10..20=>["Who's there?";3],20..30=>["Me.","Ich.","Me."],34..40=>["Moi.";3],_=>["";3]};
+        assert_eq!(["en-GB","de-AT","ja"].map(|l|shown(&r,l)),texts,"tick {}",r.state.tick);
+        assert_eq!(r.hud()["play"].get("subtitle").is_some(),!texts[0].is_empty());
+    }
+    let eu=crate::caption::Caption::Many([("pt-BR","Eu."),("pt","Eu sou."),("en","Me.")].map(|(k,v)|(k.into(),v.into())).into());
+    assert_eq!(["pt-BR","pt-PT","","de"].map(|l|eu.read(l)),["Eu.","Eu sou.","Me.","Me."]);
+    // A page that plays the same reads it from the status.
+    let own=serde_json::from_value(p.game.play.as_ref().unwrap().sequences["talk"].clone()).unwrap();
+    let mut player=crate::sequence::SequencePlayer::load(&p,own).unwrap();
+    assert!(player.status()["subtitle"].is_null());
+    player.frame=25.;
+    assert_eq!(player.status()["subtitle"]["de"],"Ich.");
 }
 #[test]fn a_turn_never_loses_its_length(){
     let mut p=project(&script("if(f.tick===1)out.sequence={play:'turn',skip:true}"));
@@ -557,7 +803,30 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
     };
     for (path,value,says) in [
         ("/startTick",json!(3),"startTick picks the time"),
-        ("/bindings",json!({}),"bindings"),
+        ("/bindings",json!({"face":{"entity":"mover","socket":"top"}}),"binding face: a running game doesn't read the field socket"),
+        ("/bindings",json!({"face":{"entity":"mover","rig":{"role":"head"}}}),"doesn't read the field role"),
+        ("/bindings",json!({"face":{"entity":"mover","offset":[0,2000,0]}}),"within 1000 m"),
+        ("/shots/0/follow",json!("nobody"),"the scene has no nobody"),
+        ("/shots/0/focusOn",json!("mover"),"focusOn needs a track for aperture"),
+        ("/shots/0/focusFrom",json!("mover"),"a track for focusMix"),
+        ("/shots/0/dampingFrames",json!(25),"up to 24"),
+        ("/shots/0/grade",json!({"stops":99}),"stops"),
+        ("/shots/0/tracks/grade.gamma",json!(0),"gamma"),
+        ("/shots/0/tracks/gain.music",json!(1),"can't show the track gain.music"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a"},{"range":[8,12],"text":"b"}]),"subtitle at frame 8: it starts before the one in front of it has ended"),
+        ("/subtitles",json!([{"range":[9,9],"text":"a"}]),"subtitle at frame 9: its range"),
+        ("/subtitles",json!([{"range":[0,99999],"text":"a"}]),"ends with the sequence"),
+        ("/subtitles",json!([{"range":[0,9],"text":{}}]),"one for each language"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a".repeat(641)}]),"up to 640 bytes"),
+        ("/subtitles",json!([{"range":[0,9],"text":"a","speaker":"b"}]),"speaker"),
+        ("/shots/0/lights",json!({"k":{"tracks":{"position":[0,1,0]}}}),"light k: it needs a track for lumens"),
+        ("/shots/0/lights",json!({"k":{"tracks":{"position":[0,1,0],"lumens":-1}}}),"light k, frame 0: lumens is -1"),
+        ("/shots/0/lights",json!({"k":{"tracks":{"position":[0,1,0],"lumens":1,"size":3}}}),"unknown track size"),
+        ("/shots/0/lights",json!({"k":{"tracks":{"position":[0,1,0],"lumens":1,"inner":3}}}),"inner and outer need lookAt"),
+        ("/shots/0/lights",json!({"k":{"lookAt":"mover","tracks":{"position":[0,1,0],"lumens":1,"inner":30}}}),"at least 0.1 degrees more"),
+        ("/shots/0/lights",json!({"k":{"cameraRelative":true,"follow":"mover","tracks":{"lumens":1}}}),"would both place it"),
+        ("/shots/0/lights",json!({"k":{"follow":"nobody","tracks":{"lumens":1}}}),"the scene has no nobody"),
+        ("/shots/0/lights",json!({"k":{"source":"mover","tracks":{"dimmer":0.5}}}),"the scene has no mover with a Light"),
         ("/shots/0/speed",json!(2),"recorded take"),
         ("/shots/0/camera",json!("nowhere"),"no camera nowhere"),
         ("/shots/0/camera",json!("mover"),"no camera mover"),
@@ -596,7 +865,12 @@ fn words(rows:&[String])->Vec<&str>{rows.iter().map(|v|v.split_once(':').unwrap(
         "tracks":{"eye":{"keys":[{"frame":0,"value":[0,2,5]},{"frame":7200,"value":[9,2,5]}]},"target":[0,1,0],"fog":0.4},"actors":actors}]}));
     let mut playing=waiting.clone();
     playing.scripts.insert(playing.game.rules.clone(),"return {step(f){return f.tick===1?{sequence:{play:'long'}}:{}}}".into());
-    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing)].map(|(name,p)|(name,start(p),Vec::new()));
+    // The same behind an actor that it moves.
+    let mut following=playing.clone();
+    let shot=&mut following.game.play.as_mut().unwrap().sequences.get_mut("long").unwrap()["shots"][0];
+    for (key,value) in [("follow",json!("extra3")),("lookAt",json!("extra4")),("focusOn",json!("extra4")),("dampingFrames",json!(6))]{shot[key]=value}
+    shot["tracks"]["aperture"]=json!(2);
+    let mut runs=[("none",&plain),("waiting",&waiting),("playing",&playing),("following",&following)].map(|(name,p)|(name,start(p),Vec::new()));
     for (_,r,_) in &mut runs{r.advance(60).unwrap();}
     for _ in 0..60{
         for (_,r,times) in &mut runs{

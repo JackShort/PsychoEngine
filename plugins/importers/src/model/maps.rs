@@ -121,11 +121,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<RgbaImage> {
 }
 fn decode_at(bytes: &[u8], n: u32) -> Result<RgbaImage> {
     let image = crate::decode_rgba(bytes)?;
-    if image.width().max(image.height()) > n {
-        Ok(image::imageops::resize(&image, n, n, FilterType::Triangle))
-    } else {
-        Ok(image)
-    }
+    Ok(shrunk(&image, n).unwrap_or(image))
+}
+/// The image at `n` texels a side, if it is larger.
+fn shrunk(image: &RgbaImage, n: u32) -> Option<RgbaImage> {
+    (image.width().max(image.height()) > n).then(|| image::imageops::resize(image, n, n, FilterType::Triangle))
 }
 
 pub(super) use surfaces::average;
@@ -251,12 +251,16 @@ fn joined<T>(thread: std::thread::ScopedJoinHandle<T>) -> T {
 }
 /// Every image with its size, in this order.
 fn digest<const N: usize>(images: [Option<&RgbaImage>; N]) -> blake3::Hash {
-    // Each is up to 256 megabytes.
-    const PART: usize = 16 << 20;
+    // Each is up to 256 megabytes, and a material often has one that is far
+    // larger than the others.
+    const PART: usize = 1 << 20;
     let sizes = images.map(|i| i.map(RgbaImage::dimensions));
+    let parts: Vec<&[u8]> = images.into_iter().flatten().flat_map(|i| i.as_raw().chunks(PART)).collect();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let parts = std::thread::scope(|s| {
-        let parts: Vec<_> = images.into_iter().flatten().flat_map(|i| i.as_raw().chunks(PART)).map(|part| s.spawn(|| blake3::hash(part))).collect();
-        parts.into_iter().map(joined).collect::<Vec<_>>()
+        let work = parts.chunks(parts.len().div_ceil(threads).max(1));
+        let work: Vec<_> = work.map(|some| s.spawn(|| some.iter().map(|part| blake3::hash(part)).collect::<Vec<_>>())).collect();
+        work.into_iter().flat_map(joined).collect::<Vec<_>>()
     });
     blake3::hash(format!("{sizes:?} {parts:?}").as_bytes())
 }
@@ -1119,6 +1123,36 @@ impl Source {
             self.images.insert(key, image.clone());
         }
         Ok(image)
+    }
+    /// Read the images that several materials share side by side, once for
+    /// both sizes, before the first material asks for them. What cannot be
+    /// read is left for the material that uses it, which says so.
+    pub(super) fn read_ahead(&mut self, images: &[&[u8]], limit: u32) {
+        // The rest are read one after the other, as each needs much memory.
+        const LARGEST: u32 = 2048;
+        let small = |bytes: &[u8]| {
+            let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+            size.is_some_and(|(w, h)| w.max(h) <= LARGEST)
+        };
+        if images.len() < 2 || images.len() > KEPT_SET || !images.iter().all(|b| small(b)) {
+            return;
+        }
+        let read = |bytes: &[u8]| {
+            let whole = crate::decode_rgba(bytes).ok()?;
+            let (hash, low) = (world::digest(bytes), shrunk(&whole, 512).unwrap_or_else(|| whole.clone()));
+            let high = (limit > 512).then(|| shrunk(&whole, limit).unwrap_or(whole));
+            Some((hash, low, high))
+        };
+        let done: Vec<_> = std::thread::scope(|s| {
+            let work: Vec<_> = images.iter().map(|bytes| s.spawn(|| read(bytes))).collect();
+            work.into_iter().filter_map(joined).collect()
+        });
+        for (hash, low, high) in done {
+            self.images.insert(format!("512-{hash}"), low);
+            if let Some(high) = high {
+                self.images.insert(format!("{limit}-{hash}"), high);
+            }
+        }
     }
     pub(super) fn texture(&mut self, bytes: Vec<u8>) -> Result<u32> {
         if let Some(i) = self.maps.iter().position(|t| t == &bytes) {

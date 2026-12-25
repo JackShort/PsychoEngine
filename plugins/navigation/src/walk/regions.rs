@@ -14,29 +14,30 @@ struct Network {
 impl Network {
     fn collect(v: &View<'_>) -> Result<Self> {
         let layer = &v.layer;
-        let n = layer.spans.len();
+        let n = layer.len();
         let mut blocked = Vec::with_capacity(n);
-        for span in &layer.spans {
-            blocked.push(v.blocked(span.at, span.at, None)?.is_some());
+        for i in 0..n {
+            let at = v.at(i as Cell);
+            blocked.push(v.blocked(at, at, None)?.is_some());
         }
         let mut incoming = vec![vec![]; n];
         let mut outgoing = vec![vec![]; n];
-        for (i, span) in layer.spans.iter().enumerate() {
+        for i in 0..n {
             if blocked[i] {
                 continue;
             }
-            for edge in &span.edges {
+            for edge in layer.edges(i as Cell) {
                 let j = edge.to as usize;
                 let both = edge.link.is_none() && layer.joined(edge.to, i as Cell);
                 if (both && j < i) || blocked[j] {
                     continue;
                 }
-                if v.edge(i as Cell, edge)?.is_none() {
+                if v.edge(i as Cell, &edge)?.is_none() {
                     outgoing[i].push(j);
                     incoming[j].push(i);
                 }
                 // What hangs over a step can leave one of the two ways open.
-                if both && v.edge(edge.to, &graph::Edge { to: i as Cell, ..*edge })?.is_none() {
+                if both && v.edge(edge.to, &graph::Edge { to: i as Cell, ..edge })?.is_none() {
                     outgoing[j].push(i);
                     incoming[i].push(j);
                 }
@@ -143,7 +144,7 @@ impl Mesh {
                 blocked += 1;
                 continue;
             };
-            let point = v.layer.spans[i].at;
+            let point = v.at(i as Cell);
             let row = regions.entry(id).or_default();
             if row.cells == 0 {
                 row.min = point;

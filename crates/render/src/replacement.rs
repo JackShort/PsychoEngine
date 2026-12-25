@@ -296,7 +296,7 @@ impl Renderer {
         base: &[u8],
         coarse: &[u8],
     ) -> Result<(Option<Visuals>, Option<Box<Materials>>, SteadyBindings), String> {
-        let native = game.project.budgets().is_native();
+        let native = game.project.budgets().is_unlimited();
         check_manifest(next, native)?;
         let world = &self.steady.world;
         let geometry = scene::Geometry::decode_for(&next.pages[0], base, native)?;
@@ -572,7 +572,7 @@ impl Renderer {
         if self.steady.custom_materials.enabled {
             let r = &mut self.steady;
             r.custom_materials.begin_frame(&game.project, &game.run.state, 1.0, &r.materials);
-            r.custom_materials.upload(&self.queue);
+            self.upload_material_values();
         }
         self.generation = 0;
         self.light_frame = 0;
@@ -640,7 +640,7 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
         let staged = (|| -> Result<(Box<Persistent>, SteadyBindings, scene_order::Selection, Option<ParticleGroups>, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
-            check_manifest(&manifest, game.project.budgets().is_native())?;
+            check_manifest(&manifest, game.project.budgets().is_unlimited())?;
             let d = &self.device;
             let q = &self.queue;
             let p = &self.program;
@@ -699,6 +699,7 @@ impl Renderer {
                 closing: self.steady.closing.clone(),
                 exposure: self.steady.exposure.clone(),
                 noise: self.steady.noise.clone(),
+                stream: game.run.stream_world(),
             });
             let gpu_ctx = crate::plugin::GpuCtx {
                 device: d,

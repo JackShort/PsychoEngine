@@ -32,10 +32,13 @@ pub struct Pin {
     pub bytes: u64,
     sha256: String,
     packed: Option<Packed>,
+    /// A preview has it in the folder that it shares with the others of its project.
+    shared: bool,
 }
 #[derive(Clone)]
 pub struct Bundle {
     root: PathBuf,
+    pages: Option<PathBuf>,
     pub manifest: Value,
     files: BTreeMap<String, Pin>,
 }
@@ -80,7 +83,17 @@ impl Bundle {
             .map_err(|e| format!("The game manifest is missing • {} ({e})", path.display()))?;
         let manifest: Value =
             serde_json::from_str(&text).map_err(|e| format!("Invalid game manifest: {e}"))?;
-        if manifest["schema"] != 1 || !manifest["build"].is_string() {
+        // The second kind is that of previews. It names the folder of the pages that they share,
+        // which lies beside the folder that holds this one.
+        let pages = match manifest["schema"].as_u64() {
+            Some(1) => None,
+            Some(2) => {
+                let name = manifest["pages"].as_str().filter(|name| plain(name) && !name.contains('/'));
+                Some(folder.parent().and_then(Path::parent).zip(name).map(|(all, name)| all.join(name)).ok_or("Invalid game manifest: pages")?)
+            }
+            _ => return Err("Unsupported game manifest".into()),
+        };
+        if !manifest["build"].is_string() {
             return Err("Unsupported game manifest".into());
         }
         let mut files = BTreeMap::new();
@@ -110,11 +123,13 @@ impl Bundle {
                     bytes,
                     sha256: sha256.into(),
                     packed,
+                    shared: pages.is_some() && f["shared"] == true,
                 },
             );
         }
         Ok(Self {
             root: folder.to_path_buf(),
+            pages,
             manifest,
             files,
         })
@@ -138,6 +153,7 @@ impl Bundle {
     pub fn reader(&self) -> Reader {
         Reader {
             root: self.root.clone(),
+            pages: self.pages.clone(),
         }
     }
     pub fn read(&self, name: &str) -> Res<Vec<u8>> {
@@ -162,13 +178,17 @@ impl Bundle {
 #[derive(Clone)]
 pub struct Reader {
     root: PathBuf,
+    pages: Option<PathBuf>,
 }
 impl Reader {
     pub fn read(&self, name: &str, pin: &Pin) -> Res<Vec<u8>> {
         if !plain(name) {
             return Err("Invalid content reference".into());
         }
-        let path = self.root.join(name);
+        let path = match &self.pages {
+            Some(pages) if pin.shared => pages.join(name.rsplit('/').next().unwrap_or(name)),
+            _ => self.root.join(name),
+        };
         let only = pin.packed.as_ref().is_some_and(|p| p.only);
         // A static-host export can keep just the standalone Brotli payload.
         if !only && path.is_file() {
@@ -271,5 +291,36 @@ mod page_tests {
         assert_eq!(file(0).as_deref(), Some("cave/scenery/foundation.mesh"));
         assert_eq!(file(33), None);
         assert_eq!(super::page_file(&serde_json::Value::Null, "", 1), None);
+    }
+
+    #[test]
+    fn a_preview_reads_its_pages_from_the_folder_it_shares() {
+        use std::fs;
+        let all = std::env::temp_dir().join(format!("pe-shared-pages-{}", std::process::id()));
+        let stage = all.join("preview-stages/stage-1");
+        fs::create_dir_all(stage.join("scenery")).unwrap();
+        fs::create_dir_all(all.join("preview-pages")).unwrap();
+        fs::write(all.join("preview-pages/aa.mesh"), b"page").unwrap();
+        fs::write(stage.join("scenery/foundation.mesh"), b"base").unwrap();
+        let entry = |data: &[u8], shared: bool| serde_json::json!({"bytes": data.len(), "sha256": super::hex(data), "shared": shared});
+        let open = |schema: u32, pages: serde_json::Value| {
+            let files = serde_json::json!({"scenery/foundation.mesh": entry(b"base", false), "scenery/aa.mesh": entry(b"page", true)});
+            let manifest = serde_json::json!({"schema": schema, "build": "b", "pages": pages, "files": files});
+            fs::write(stage.join("manifest.json"), manifest.to_string()).unwrap();
+            super::Bundle::open(&stage)
+        };
+        let preview = open(2, "preview-pages".into()).unwrap();
+        assert_eq!(preview.read("scenery/aa.mesh").unwrap(), b"page");
+        assert_eq!(preview.read("scenery/foundation.mesh").unwrap(), b"base");
+        // A page with other contents is no page of this preview.
+        fs::write(all.join("preview-pages/aa.mesh"), b"pagf").unwrap();
+        assert!(preview.read("scenery/aa.mesh").unwrap_err().contains("changed"));
+        // A build has all its files itself, whatever its manifest says.
+        assert!(open(1, "preview-pages".into()).unwrap().read("scenery/aa.mesh").is_err());
+        for elsewhere in [serde_json::Value::Null, "..".into(), "../..".into(), "a/b".into(), r"C:\x".into(), "".into()] {
+            assert!(open(2, elsewhere.clone()).is_err(), "{elsewhere}");
+        }
+        assert!(open(3, "preview-pages".into()).is_err_and(|e| e == "Unsupported game manifest"));
+        fs::remove_dir_all(all).unwrap();
     }
 }

@@ -134,3 +134,31 @@ fn a_floor_in_the_ground_is_told_with_what_helps() {
     lab.put("terrain.configure", json!({"base":lab.head(),"value":{"form":"void"}})).unwrap();
     assert!(!told(json!({"at":[0, 0, 0]}), hall).contains("m² in the surface"));
 }
+
+/// A new project looks at its middle from sixteen metres away, where a cup is
+/// three pixels wide.
+#[test]
+fn a_camera_that_nobody_set_is_offered_a_view_of_the_model() {
+    let lab = Lab::new();
+    let told = |lab: &Lab, ask: Value| {
+        let out = place(lab, CAB, ask);
+        let all: Vec<String> = out["notices"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap().to_owned()).collect();
+        all.into_iter().find(|n| n.contains("The scene's camera"))
+    };
+    let offer = told(&lab, json!({"as":"cab1","at":[30, 0, 2],"turn":90})).unwrap();
+    let ops: Value = serde_json::from_str(offer.split("`scene.patch`: ").nth(1).unwrap()).unwrap();
+    edit(&lab, ops["ops"].clone());
+    let p = lab.project();
+    let camera = &p.by_id("camera").unwrap().components;
+    let (eye, lens) = (glam::Vec3::from(camera.transform.translation), camera.camera.as_ref().unwrap());
+    let to = glam::Vec3::from(lens.target) - eye;
+    assert!(near(lens.target, [30., 0.5, 2.]) || glam::Vec3::from(lens.target).distance(glam::vec3(30., 0.5, 2.)) < 0.1, "{lens:?}");
+    // Every corner of it is in the picture, and it fills a good part.
+    let widest = [-1f32, 1.].into_iter().flat_map(|x| [-1f32, 1.].map(|z| glam::vec3(30. + x * 0.28, 0., 2. + z * 0.5))).flat_map(|c| [c, c + glam::Vec3::Y])
+        .map(|c| (c - eye).angle_between(to).to_degrees()).fold(0f32, f32::max);
+    assert!(widest < lens.fov / 2. && widest > lens.fov / 5., "{widest} of {}", lens.fov);
+    // It looks at the front, which was turned from -Z toward -X.
+    assert!(to.x > 0.3 * to.length(), "{to}");
+    // Now the camera is somebody's.
+    assert_eq!(told(&lab, json!({"as":"cab1"})), None);
+}

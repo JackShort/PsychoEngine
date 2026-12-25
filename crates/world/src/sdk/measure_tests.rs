@@ -32,7 +32,7 @@ pub(in crate::sdk) fn vm(t: Option<ScriptTiming>) {
     })
 }
 
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 9] = [
     ("idle", "return {}"),
     (
         "empty",
@@ -49,6 +49,14 @@ const KINDS: [(&str, &str); 7] = [
     (
         "send",
         "function tick(c){c.send(c.me,'ping',c.tick)} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)},onMessage(c,e){c.state.n=e.data}}",
+    ),
+    (
+        "timer",
+        "function tick(c){c.schedule('next',2,{n:c.tick});for(const t of c.due)c.state.n+=t.data.n} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)}}",
+    ),
+    (
+        "count",
+        "function tick(c){c.write(c.me,'counter',{n:c.read(c.me,'counter').n+c.tick})} return {onTick:tick,onBatch(x,rows){rows.forEach(tick)}}",
     ),
     // The mean velocity of up to eight neighbors, as a flock would want it.
     (
@@ -107,15 +115,14 @@ fn scene(count: usize, kind: &str, batch: bool) -> Project {
     p
 }
 
-/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, to run it
-/// in WebAssembly as well.
+/// `CALL_OUT` names a folder that gets a game and its digest after 24 ticks on 16 threads, or the
+/// error that stops it, to run it in WebAssembly as well.
 pub(super) fn keep(name: &str, p: &Project) {
     let Some(out) = std::env::var_os("CALL_OUT").map(std::path::PathBuf::from) else { return };
     let code = cook_rules(&crate::sdk::link(p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
     let digest = crate::parallel::with_threads(16, || {
         let mut run = Run::new(p, &code, 21, 0).unwrap();
-        run.advance(24).unwrap();
-        run.state.digest()
+        run.advance(24).map_or_else(|e| e, |_| run.state.digest())
     });
     for (kind, bytes) in [("json", serde_json::to_vec(p).unwrap()), ("psbc", code), ("digest", digest.into_bytes())] {
         std::fs::write(out.join(format!("{name}.{kind}")), bytes).unwrap();

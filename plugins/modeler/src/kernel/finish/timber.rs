@@ -1,6 +1,7 @@
 //! Wood sawn from a log. Rings, fibres and knots exist in space, so every
 //! face of a plank shows its own cut through the same grain.
 use super::{
+    motif::{BANDS, RINGS},
     noise::{Spot, around, cells, cloud, haze, holds, random, smooth, wave},
     surface::{Family, Film, Recipe, Site},
 };
@@ -21,9 +22,9 @@ struct Kind {
 
 pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
     let kind = match r.family {
-        Family::Oak => Kind { ring: 0.0055, light: Vec3::new(1.12, 1.13, 1.15), dark: Vec3::new(0.68, 0.62, 0.56), sharp: 1.6, pores: 1., knots: 0.25 },
-        Family::Walnut => Kind { ring: 0.0075, light: Vec3::new(1.28, 1.24, 1.20), dark: Vec3::new(0.50, 0.46, 0.44), sharp: 1.2, pores: 0.6, knots: 0.12 },
-        _ => Kind { ring: 0.0085, light: Vec3::new(1.16, 1.18, 1.20), dark: Vec3::new(0.60, 0.50, 0.40), sharp: 2.6, pores: 0., knots: 0.6 },
+        Family::Oak => Kind { ring: RINGS[1], light: Vec3::new(1.12, 1.13, 1.15), dark: Vec3::new(0.68, 0.62, 0.56), sharp: 1.6, pores: 1., knots: 0.25 },
+        Family::Walnut => Kind { ring: RINGS[2], light: Vec3::new(1.28, 1.24, 1.20), dark: Vec3::new(0.50, 0.46, 0.44), sharp: 1.2, pores: 0.6, knots: 0.12 },
+        _ => Kind { ring: RINGS[0], light: Vec3::new(1.16, 1.18, 1.20), dark: Vec3::new(0.60, 0.50, 0.40), sharp: 2.6, pores: 0., knots: 0.6 },
     };
     let mut seed = r.seed + s.piece.seed % 9973;
     let mut size = s.piece.size / r.scale;
@@ -107,7 +108,7 @@ pub fn film(r: &Recipe, s: &Site, base: Film) -> Film {
     let late = part.powf(kind.sharp) * smooth(1., 0.93, part);
     let year = random(year as i32 as u32, seed + 7);
     // Good and poor years come in runs, which still show from far away.
-    let run = wave(Vec3::new(radius / (spacing * 4.5), 0.5, 0.5), seed + 13) * holds(spacing * 4.5, s.texel);
+    let run = wave(Vec3::new(radius / (spacing * BANDS), 0.5, 0.5), seed + 13) * holds(spacing * BANDS, s.texel);
     let late = late * (0.55 + 0.75 * year) * shown + 0.3 * (1. - shown) + run * 0.30;
     let grain = own * Vec3::new(0.035, 1., 1.);
     let fibre = cloud(grain, 0.0035, 4, 0.7, seed + 8, s.texel);

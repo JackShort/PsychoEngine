@@ -18,9 +18,11 @@ A probe keeps its record while a grid moves. A step of one cell replaces one pla
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
-A ray looks for boxes up to 80 m away, and for the ground and everything whose triangles are traced up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
+A ray looks for boxes up to 80 m away. It looks up to 400 m for the ground, also where [boxes stand for mesh terrain](mesh-tracing.md#boxes-that-stand-in-for-a-model), and for everything whose triangles are traced. So a room on a high floor gets light from the street, and a far hill hides the sky behind it. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
-A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground, and beside an object less than a quarter of the grid's step across. Right beside a red post it would see little else, and would tint the ground for a whole cell.
+A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground. It does not stop right at the object, nor does a probe stay right beside something large: half of what it sees would be that surface, and a whole cell would get its shade, with a level line on the wall where the probe's light ends. So it keeps 0.3 of the grid's step from it, or half the way to what comes next.
+
+A probe inside or right beside a small object, such as a person, a post or a shelf, would see little else and would tint a whole cell with it. So its rays start where they leave the box around that object, and the probe holds the light of the room. This holds for solid objects that stand free and are less than half the grid's step across, with everything that touches them sideways. It does not hold for lamps, for hollow or open meshes, or for parts of a wall, since the light behind a wall must stay out.
 
 ## Light from the horizon
 
@@ -159,6 +161,22 @@ A probe inside a wall has no light to give, so it must not count. It is marked a
 
 The same goes for probes below [mesh terrain](terrain.md). They used to count, which drew dark bands where a slope bends. Deep in a mountain the rays of a wide probe end before they meet its slopes. So one more ray goes straight up, and a probe is buried if it meets the ground from below. On Compact the ground is made of [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model), and rays that meet one of them from below count the same way.
 
+An update has only 9 rays on Compact and 12 on Standard. They used to decide alone whether the probe is buried. Below a hill about 4 of 9 meet the ground from below, and now and then only 2 did. Then the probe counted for up to two seconds and lit the hill with the dark under it, so dark patches came and went on the cliffs of highland. Now each probe keeps the mean of that share, as it does for its light, in ten bits that nobody read. Under steep hills many rays end on the upright sides of the boxes, which tell nothing. So a ray that meets a box of the ground from below counts four times: probes in the open come to 0.18 at most, against the limit of 0.25. And a wide probe whose way out of one box ends in the next one counts as missing.
+
+Ground steeper than 45 degrees used to get the boxes of a wall. Such a flank was a flight of steps with light between them, and none was marked as ground, so probes inside counted and stayed dark. From two views of a steep slope in highland, 0.35 and 0.45 percent of the picture had less than half its light on Compact, all the time. Now there are no such spots, with 3,239 boxes instead of 3,468.
+
+This costs no rays. Highland on Compact, 480 to 2,400 frames after a cut, in 30 looks. "Dark" is the share of the picture that has less than 0.7 of its usual light, in the worst look. The error is the one against the true surface, over 8 looks, of which 5 percent is the reference's noise:
+
+| View | Probes that change sides in 16 frames, before | now | Dark, before | now | Error before | now | Standard |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Valley, from high up | 8.7 | 0 | 4.4% | 0 | 6.7% | 6.5% | 6.8% |
+| Meadow | 33 | 0 | 0.7% | 0 | 5.7% | 5.6% | 5.4% |
+| Valley floor | 32 | 0 | 3.3% | 0 | 6.5% | 6.4% | 6.9% |
+| Ground around a sunken room | 35 | 0.1 | 5.3% | 0 | 9.8% | 9.8% | 11.5% |
+| In that room | 107 | 0.9 | 0 | 0 | 7.6% | 7.6% | 6.6% |
+| Steep slope | 147 | 0.1 | 8.0% | 0.1% | 10.6% | 6.3% | 7.4% |
+| Steep slope, from high above | 148 | 0.8 | 7.6% | 0.1% | 17.6% | 6.9% | 7.2% |
+
 In a closed hall with a roof 0.3 m thick, the light by day and by night should be the same. It differed by 1.7 percent on average and by 40 in the worst thousandth of the pixels on Standard. Now that is 0.03 and 0.7 percent. On Compact, whose cells are a third larger, it goes from 1.9 and 64 percent to 1.2 and 24.
 
 Mean light in a room 16 m wide with walls 0.3 m thick, against the [path-traced reference](mesh-tracing.md#path-traced-reference) at 512 paths a pixel. Error is the summed difference over the reference's light, and includes the reference's own noise of 4 to 12 percent.
@@ -247,11 +265,11 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
-* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) instead of mesh terrain. In highland the mean lies 5 to 10 percent above that of the true surface.
+* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) instead of mesh terrain. In highland the mean lies between 3 percent below and 4 percent above that of the true surface.
 * The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
-* Boxes past 80 m block no bounce light, which on Compact is every object. A closed hall longer than that would let sky in.
+* Boxes past 80 m block no bounce light, except those of the ground. On Compact that is every object. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame, and a box of a lorry's size at 14 m/s about 13,000, or 3,600 on Compact.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.

@@ -131,64 +131,69 @@ fn film(x:vec3f)->vec3f{
  let sub=fract(vec2f(.5,.5)+f32(s)*vec2f(.754877669,.569840296));
  let uv=(vec2f(f32(id.x),f32(y))+sub)/vec2f(f32(width),f32(height))*2.-1.;
  let d=normalize(view.ahead.xyz+view.right.xyz*uv.x*view.eye.w*view.right.w-view.up.xyz*uv.y*view.eye.w);
- let o=view.eye.xyz;let channel=u32(view.up.w);let h=view.low.w;
+ let o=view.eye.xyz;let code=u32(view.up.w);let channel=code&31u;let h=view.low.w;
  var color=vec3f(0.);var alpha=1.;
+ // Bumps are finer than cells.
+ let stride=select(1.,.5,view.detail.x>0.);
  let oc=to_cells(o);let span=through(oc,d);
  if channel==0u{
   let back=behind(o,d,r.y);
   let end=min(span.to,back.w/h);
-  var left=vec3f(1.);var t=span.from_+r.x;
+  var left=vec3f(1.);var t=span.from_;
   let cosine=dot(d,view.sun.xyz);
   let ahead=.75*hg(cosine,view.sun.w)+.25*hg(cosine,-.25);
-  for(var n=0;n<1500&&t<end;n++){
-   let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
-   if b==0u{t+=brick_end(p,d);continue;}
-   let g=gas_at(p);let thick=dim(g);
+  for(var n=0;n<3000&&t<end;n++){
+   let start=oc+d*t;
+   if brick_at(vec3i(floor(start/8.)))==0u{t+=brick_end(start,d);continue;}
+   let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);
    if thick>1e-4{
-    let sun=shade_at(p);
-    let light=view.sunlight.rgb*ahead*exp(-sun)+around_at(p);
+    let sun=sun_at(p,fract(r.z+f32(n)*.618034));
+    let light=view.sunlight.rgb*ahead*exp(-sun)+round_at(p);
     let scatter=view.smoke.w*g.x*view.smoke.rgb;
-    let clear=exp(-thick*h);
+    let clear=exp(-thick*h*stride);
     color+=left*(1.-clear)/thick*(scatter*light+glow(g));
     left*=clear;
     if left.x<.003{break;}
    }
-   t+=1.;
+   t+=stride;
   }
   color+=left*back.rgb;
   color=film(color);
  }else if channel==9u{
-  var left=1.;var t=span.from_+r.x;
-  for(var n=0;n<1500&&t<span.to;n++){
-   let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
-   if b==0u{t+=brick_end(p,d);continue;}
-   let g=gas_at(p);let thick=dim(g);
+  var left=1.;var t=span.from_;
+  for(var n=0;n<3000&&t<span.to;n++){
+   let start=oc+d*t;
+   if brick_at(vec3i(floor(start/8.)))==0u{t+=brick_end(start,d);continue;}
+   let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);
    if thick>1e-4{
-    let clear=exp(-thick*h);
-    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*around_at(p)+glow(g));
+    let clear=exp(-thick*h*stride);
+    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*round_at(p)+glow(g));
     left*=clear;
     if left<.003{break;}
    }
-   t+=1.;
+   t+=stride;
   }
   alpha=1.-left;
  }else if channel==7u||channel==8u{
   // What the gas throws back of either light, beside the 0.42 of the sun and
   // the 0.67 of the sky that white gas throws back where a sheet holds 1.
-  var left=1.;var t=span.from_+r.x;var hot=0.;
-  for(var n=0;n<1500&&t<span.to;n++){
-   let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
-   if b==0u{t+=brick_end(p,d);continue;}
-   let g=gas_at(p);let thick=dim(g);
+  var left=1.;var t=span.from_;var hot=0.;
+  // What a collider hides from here, if the film is to fit one side of it.
+  var end=span.to;
+  if code>=32u&&t<end{let from_=max(t*h,0.);end=min(end,(from_+meet(o+d*from_,d,(end-t)*h+h))/h);}
+  for(var n=0;n<3000&&t<end;n++){
+   let start=oc+d*t;
+   if brick_at(vec3i(floor(start/8.)))==0u{t+=brick_end(start,d);continue;}
+   let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);
    if thick>1e-4{
-    let clear=exp(-thick*h);let part=left*(1.-clear);
-    let light=around_at(p);
-    color+=part*vec3f((exp(-shade_at(p))/12.566+light.r)/.42,0.,light.b/.67);
+    let clear=exp(-thick*h*stride);let part=left*(1.-clear);
+    let light=round_at(p);
+    color+=part*vec3f((exp(-sun_at(p,fract(r.z+f32(n)*.618034)))/12.566+light.r)/.42,0.,light.b/.67);
     hot+=part*clamp((g.y-300.)/1700.,0.,1.);
     left*=clear;
     if left<.003{break;}
    }
-   t+=1.;
+   t+=stride;
   }
   alpha=1.-left;
   color=vec3f(color.r,hot,color.b);
@@ -208,8 +213,8 @@ fn film(x:vec3f)->vec3f{
    color=mix(color,vec3f(.2,.5,.75),.35*(1.-smoothstep(.0,.25,edge)));
   }
  }else{
-  var top=0.;var t=span.from_+r.x;
-  for(var n=0;n<1500&&t<span.to;n++){
+  var top=0.;var t=span.from_+r.x*stride;
+  for(var n=0;n<3000&&t<span.to;n++){
    let p=oc+d*t;let b=brick_at(vec3i(floor(p/8.)));
    if b==0u{t+=brick_end(p,d);continue;}
    let v=reading(channel,p);

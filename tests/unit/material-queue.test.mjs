@@ -285,7 +285,7 @@ test('two failed starts blame the graphics settings only where no adapter was of
     const context={
       self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
       performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',lossDelay:0,pause:async()=>{},
-      message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},
+      message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},saveOpening:{leave(){}},
       send:(type,data)=>{if(type==='error')reason=data.reason},connect:async()=>{throw errors[1]}
     }
     const begin=runtime.indexOf('const secondFailure=')

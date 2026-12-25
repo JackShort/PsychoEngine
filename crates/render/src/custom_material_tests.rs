@@ -1,5 +1,5 @@
 //! Unit and live GPU render + readback tests for Phase 1 programmable custom
-//! materials, 32 KiB uniform parameter buffer (`@binding(16)`), tangent-space
+//! materials, growing parameter table (`@binding(16)`), tangent-space
 //! bump normals, `Masked` coverage & shadow cutouts, `Translucent` blending,
 //! procedural stdlib + `MaterialFunction` + multi-texture `oe_sample`, 60 Hz
 //! zero-recompile parameter updates, and headless GPU material baking.
@@ -991,7 +991,7 @@ fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame(
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let size = 120u32;
     let white4 = [255u8; 4 * 4];
@@ -1167,7 +1167,7 @@ return o;"#
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let size = 96u32;
     let white4 = [255u8; 4 * 4];
@@ -1291,7 +1291,7 @@ fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     // Must route exclusively to masked coverage (never solid_depth).
     let solid = collect_draws(&plan.opaque, Some(false));
@@ -1444,7 +1444,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let solid = collect_draws(&plan.opaque, Some(false));
     let trans = collect_draws(&plan.transparent, None);
@@ -1616,7 +1616,7 @@ return o;"#
         Some(&mut custom),
         |_| None,
     );
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let red_px = [255u8, 0, 0, 255].repeat(4);
     let green_px = [0u8, 255, 0, 255].repeat(4);
@@ -1663,7 +1663,7 @@ return o;"#
                 gpu.px(&pixels, size / 2, size / 2),
                 gpu.px(&pixels, 12, 12),
                 plan.instances[0].custom_mat,
-                custom.data()[1],
+                custom.data()[plan.instances[0].custom_mat[1] as usize],
             );
         }
     }
@@ -1858,7 +1858,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
                 }
             },
         );
-        custom.upload(&gpu.q);
+        let _ = custom.upload(&gpu.d, &gpu.q);
         let solid = collect_draws(&plan.opaque, Some(false));
         gpu.render_scene(&cam, Vec3::Z, 7, &plan.instances, &solid, &[], &[])
     };
@@ -2203,7 +2203,7 @@ fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_anim
     let cam = ortho_camera();
     plan.wind_clock = 0.0;
     plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     // Verify WPO flag bit 4 (16), max_displacement in lane 3, and shadow routing.
     let wpo_master_id = custom.master_ids["wpo_lift"];
@@ -2618,7 +2618,7 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
     plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
-    custom.upload(&q);
+    let _ = custom.upload(&d, &q);
 
     let red_id = custom.master_ids["trans_red"];
     let blue_id = custom.master_ids["trans_blue"];
@@ -3818,6 +3818,97 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
     assert!(beyond(0.01) < off.len() / 100 && beyond(0.2) == 0, "{} of {} pixels differ", beyond(0.01), off.len());
 }
 
+/// The pieces of models that stand behind others are left out of a frame, and
+/// no frame may show it: at rest, after a cut, in a fast turn, and with a new
+/// size of the window.
+#[test]
+fn gpu_leaving_out_hidden_pieces_changes_no_pixel() {
+    let plain = MaterialAsset { shading: Some(serde_json::from_value(json!({"family": "standard", "weight": 0., "roughness": 0.5})).unwrap()), ..Default::default() };
+    // One ball of 28,800 triangles stands behind the wall 48 times, and beside it six times.
+    let mut stream = Stream::default();
+    let wall = push_quad(&mut stream, -3., -3., 3., 3., 0.);
+    let (v0, first) = (stream.vertices.len() as u32, stream.indices.len());
+    const N: u32 = 120;
+    for a in 0..=N {
+        for b in 0..=N {
+            let (up, round) = (a as f32 / N as f32 * PI, b as f32 / N as f32 * TAU);
+            let n = vec3(up.sin() * round.cos(), up.cos(), -up.sin() * round.sin());
+            stream.vertices.push(ModelVertex::new(n * 0.4, n, vec2(b as f32, a as f32) / N as f32));
+            if a < N && b < N {
+                let at = v0 + a * (N + 1) + b;
+                stream.indices.extend([at, at + N + 1, at + 1, at + 1, at + N + 1, at + N + 2]);
+            }
+        }
+    }
+    let mut ball = Piece::measure(&stream, first).unwrap();
+    ball.material = Finish { color: [0.8, 0.5, 0.3, 1.0], roughness: 0.5, ..Default::default() };
+    let (mut project, manifest_text, base, code) =
+        headless_piece_fixture(BTreeMap::from([("plain".to_string(), plain)]), BTreeMap::new(), stream, vec![("wall", wall, "plain"), ("ball", ball, "plain")]);
+    project.game.terrain = serde_json::from_value(json!({"form": "void"})).unwrap();
+    let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    let places = (0..47).map(|i| [(i % 4) as f32 - 1.5, (i / 4 % 4) as f32 - 1.5, -1. - (i / 16) as f32]).chain((0..6).map(|i| [if i < 3 { -4. } else { 4. }, (i % 3) as f32 - 1., -1.]));
+    for (i, at) in places.enumerate() {
+        manifest.visuals.slots.push(1);
+        manifest.labels.insert(3000 + i as u32, format!("ball{i}"));
+        let mut entity = serde_json::to_value(project.scene.entities.iter().find(|e| e.id == "ball").unwrap()).unwrap();
+        (entity["id"], entity["name"], entity["components"]["Transform"]) = (json!(format!("ball{i}")), json!(format!("ball{i}")), json!({"translation": at}));
+        project.scene.entities.push(serde_json::from_value(entity).unwrap());
+    }
+    let manifest_text = serde_json::to_string(&manifest).unwrap();
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut shots = vec![];
+    for hide in [false, true] {
+        let level = crate::Level { base: base.clone(), coarse: None };
+        let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 96, 96, 1.0, false, None, None, None, level).expect("open_headless");
+        let (mut frames, mut least, mut late) = (vec![], u64::MAX, 0);
+        for n in 0..120 {
+            let (eye, target) = match n {
+                // Around the side, where the wall hides nothing, and back again.
+                60..70 => ([9., 1., 2.], [0., 0., -2.]),
+                // Once around in 14 frames.
+                80..94 => {
+                    let turn = (n - 80) as f32 / 14. * TAU;
+                    ([0., 0.5, 5.], [5. * turn.sin(), 0.5, 5. - 5. * turn.cos()])
+                }
+                // Close past the wall in long steps, so that whole balls come into sight at once.
+                100..120 => {
+                    let x = (n - 110) as f32 * 1.1;
+                    ([x, 0., 2.], [x, 0., -20.])
+                }
+                _ => ([0., 0.5, 5.], [0., 0., 0.]),
+            };
+            if n == 96 {
+                r.resize(144, 80, 1., None, None);
+            }
+            let view = json!({"eye": eye, "target": target, "fov": 70, "sun": [0.3, 0.5, 0.8], "strength": 3, "jitter": false, "clusterDepth": hide});
+            assert!(r.draw(&game, &view.to_string()).expect("draw"));
+            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+            let report: Value = serde_json::from_str(&r.report()).unwrap();
+            let behind = report.pointer("/geometry/visuals/behind").unwrap_or_else(|| panic!("no report of hidden pieces: {:?}", report.as_object().unwrap().keys())).clone();
+            assert!(hide || behind["active"] == false, "{behind}");
+            if n > 100 {
+                late += behind["late"].as_u64().unwrap();
+            }
+            if (40..60).contains(&n) {
+                least = least.min(behind["triangles"].as_u64().unwrap());
+            }
+            let [width, height] = if n < 96 { [96, 96] } else { [144, 80] };
+            frames.push(crate::render::native::wait(Some(&r.device), r.resolved_pixels(0, 0, width, height)).unwrap());
+        }
+        if hide {
+            assert!(least > 1_000_000, "{least} triangles were left out at rest");
+            assert!(late > 0, "nothing came into sight");
+        }
+        shots.push(frames);
+    }
+    let [all, some] = &shots[..] else { unreachable!() };
+    for (n, (a, b)) in all.iter().zip(some).enumerate() {
+        let wrong = a.chunks(3).zip(b.chunks(3)).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "{wrong} pixels differ in frame {n}");
+        assert!(a.iter().any(|v| *v > 0.01), "frame {n} is black");
+    }
+}
+
 /// Skin and hair ask for the sun in a program of their own. What stands in the
 /// sun must darken them as it darkens a plain wall, on every backend.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3849,6 +3940,53 @@ fn gpu_the_sun_casts_shadows_on_skin_and_hair() {
         println!("{family}: {open} in the sun, {shaded} in the shadow");
         assert!(open > 2. * shaded, "{family}: {open} in the sun, {shaded} in the shadow");
     }
+}
+
+/// The relief of a normal map bends the light on hair, but not the disk whose samples
+/// ask how much hair the sun has to pass. It once took a sixth of the light from hair
+/// that nothing shades.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_the_relief_on_hair_takes_no_sun_from_it() {
+    let [flat, rough] = [0f32, 1.].map(|relief| {
+        let bend = format!("normalize(vec3f({relief:?} * sin(p.uv.x * 300.0), {relief:?} * sin(p.uv.y * 260.0), 1.0))");
+        let hair = MaterialAsset {
+            shading: Some(serde_json::from_value(json!({"family": "hair", "weight": 0.8, "roughness": 0.5})).unwrap()),
+            surface: Some(format!("var o = oe_surface(p); o.base = vec3f(0.05); o.normal_tangent = {bend}; return o;")),
+            ..Default::default()
+        };
+        // The blocker hangs over the picture and its shadow reaches into it.
+        let (mut project, manifest_text, base, code) = headless_quad_fixture(
+            BTreeMap::from([("wall".to_string(), hair), ("plain".to_string(), MaterialAsset::default())]),
+            BTreeMap::new(),
+            &[("blocker", [-0.5, 0.5, 0.5, 0.9], 0.1, "plain"), ("wall", [-1., -1., 1., 1.], 0.0, "wall")],
+        );
+        project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut renderer =
+            crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+                .expect("open_headless hair");
+        for _ in 0..12 {
+            let view = json!({"eye":[0,0,1],"target":[0,0.4,0],"fov":30,"sun":[0,0.6,0.8],"strength":3,"jitter":false});
+            assert!(renderer.draw(&game, &view.to_string()).expect("draw"));
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["shadow"]}"#).unwrap();
+        // Half floats. None of them is negative or too small to matter.
+        let light = |p: &[u8]| {
+            let h = u16::from_le_bytes([p[0], p[1]]);
+            (1. + f32::from(h & 1023) / 1024.) * 2f32.powi(i32::from(h >> 10 & 31) - 15)
+        };
+        shown.buffers["shadow"].chunks_exact(8).map(light).collect::<Vec<_>>()
+    });
+    let lit = flat.iter().zip(&rough).filter(|(a, _)| **a > 0.999).map(|(_, b)| *b).collect::<Vec<_>>();
+    let least = lit.iter().copied().fold(1f32, f32::min);
+    let mean = lit.iter().sum::<f32>() / lit.len() as f32;
+    let shaded = flat.iter().filter(|v| **v < 0.5).count();
+    let off = (flat.iter().zip(&rough).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / flat.len() as f32).sqrt();
+    println!("{} pixels in the sun hold {mean} of the light, the darkest {least}; {shaded} lie in the shadow; all are off by {off}", lit.len());
+    assert!(lit.len() > 4000 && shaded > 1000, "{} pixels in the sun, {shaded} in the shadow", lit.len());
+    assert!(mean > 0.99, "relief takes sunlight from hair: {mean} is left");
 }
 
 /// A clustered model whose coarse root is a closed square and whose detail is
@@ -4372,8 +4510,8 @@ fn gpu_a_conductor_scatters_nothing_on_the_forward_and_the_deferred_path() {
     assert!(lit[1] < lit[0] * 0.95 && lit[3] < lit[2] * 0.95, "{lit:?}");
     assert!((lit[1] - lit[3]).abs() < lit[1] * 0.05, "both paths look alike: {lit:?}");
 }
-/// A piece whose material has a program is kept while its actor rests, and is made again when a
-/// parameter changes or its slot moves in the table.
+/// A piece whose material has a program is kept while its actor rests, and its paint while it
+/// moves. Both are made again when a parameter changes or its slot moves in the table.
 #[test]
 fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
     use crate::visual::tests::{camera, handed_on};
@@ -4410,25 +4548,45 @@ fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
     let mut custom = CustomMaterials::new(&d, &project);
     let [mut kept, mut anew] = [(); 2].map(|_| Planner::new(&project, &manifest, &mut stream).unwrap());
     let mut slots = vec![];
-    for frame in 0..24 {
+    let mut shown = Presentation::default();
+    for frame in 0..56 {
+        // From the 24th frame on both actors move.
+        let moves = frame >= 24;
+        shown.translation[0] = if moves { frame as f32 * 0.001 } else { 0. };
+        // Rows of its own are given out anew in every frame.
+        if frame == 48 {
+            shown.materials = BTreeMap::from([("*".into(), world::MaterialOverride {
+                params: BTreeMap::from([("tint".into(), color_spec("#00ffff").default)]),
+                ..Default::default()
+            })]);
+        }
         match frame {
-            8 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),
+            8 | 32 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),
             // Equal rows share a slot, so the second material moves to that of the first.
-            16 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#ff0000")),
+            16 | 40 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#ff0000")),
             _ => None,
         };
+        // An edit of a material reaches actors that rest and those that move.
+        if frame == 4 || frame == 28 {
+            project.materials.get_mut("first").unwrap().roughness = Some(if moves { 0.2 } else { 0.4 });
+            for plan in [&mut kept, &mut anew] {
+                plan.refresh_materials(&project, &manifest).unwrap();
+            }
+        }
         anew.forget();
         let before = custom.epoch();
         custom.begin_frame_with(&project, &state, 1., |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
-        assert_eq!(custom.epoch() != before, [0, 8, 16].contains(&frame), "frame {frame}");
+        assert_eq!(custom.epoch() != before, [0, 8, 16, 32, 40].contains(&frame), "frame {frame}");
         for plan in [&mut kept, &mut anew] {
             plan.extract_with_custom(&manifest.visuals, &camera(), frame as f32, frame == 0, false, 32, None, Some(&mut custom), |_| {
-                Some(Presentation::default())
+                Some(shown.clone())
             });
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
-        assert_eq!((ready(&kept), ready(&anew)), (if frame == 0 { 0 } else { 2 }, 0), "frame {frame}");
+        assert_eq!((ready(&kept), ready(&anew)), (if [0, 4].contains(&frame) || moves { 0 } else { 2 }, 0), "frame {frame}");
+        let painted = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).map(|p| p.paints.known()).sum::<usize>();
+        assert_eq!((painted(&kept), painted(&anew)), (if moves && frame != 28 && frame < 48 { 2 } else { 0 }, 0), "frame {frame}");
         slots.push(custom.resolve_slot("second", None, |_| 0).unwrap()[1]);
     }
     assert!(slots[8] == slots[0] && slots[16] != slots[8], "{slots:?}");

@@ -2221,3 +2221,147 @@ fn levels_go_between_the_finest_and_the_coarse_one_and_keep_the_paint() {
         assert!(format!("{error:#}").contains("levels"), "{error:#}");
     }
 }
+
+/// Two models from one file, each a clustered square, in a project of their own.
+fn twins(base: &std::path::Path) -> world::Project {
+    crate::register_host();
+    fs::create_dir(base.join("assets")).unwrap();
+    fs::write(base.join("assets/dense.glb"), dense(96)).unwrap();
+    let mut p = project::template("blank").unwrap();
+    let settings = json!({"visual": true, "triangles": 30_000, "clustered": {"pageKiB": 32}});
+    assets::import(base, &mut p, &json!({"id": "left", "path": "assets/dense.glb", "author": "Test", "license": "Test fixture",
+        "distribute": true, "settings": settings})).unwrap();
+    p.assets.insert("right".into(), p.assets["left"].clone());
+    for (id, x) in [("left", -6.), ("right", 6.)] {
+        p.scene.entities.push(serde_json::from_value(json!({"id": format!("at-{id}"), "name": id,
+            "components": {"Transform": {"translation": [x, 0., 0.]}, "Visual": {"kind": "model", "asset": id}}})).unwrap());
+    }
+    p
+}
+
+#[test]
+fn models_with_the_same_contents_share_the_files_of_their_pages() {
+    let base = std::env::temp_dir().join(format!("engine-twins-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let _workspace = Workspace(base.clone());
+    let mut p = twins(&base);
+    // Without an interface a build needs no player that was made for one.
+    p.ui = Value::Null;
+    let build = |p: &world::Project, name: &str| {
+        let out = base.join(name);
+        let page = include_str!("../../../../web/arcade.html");
+        let files = ["arcade.html", "arcade.mjs", "arcade.css", "runtime.mjs", "player.js", "player_bg.wasm", "THIRD-PARTY-NOTICES.txt"];
+        let files = files.map(|name| (name.to_owned(), if name == "arcade.html" { page } else { name }.as_bytes().to_vec())).into();
+        let made = engine::pack::export_with(p, &base, &out, files).unwrap();
+        let app = out.join(format!("app-{}", made["build"].as_str().unwrap()));
+        let index: art::scene::Manifest = project::json_file(app.join("scenery.json")).unwrap();
+        let on_disk = fs::read_dir(app.join("scenery")).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "mesh")).count();
+        let sealed: Value = project::json_file(app.join("manifest.json")).unwrap();
+        let named = sealed["files"].as_object().unwrap().keys().filter(|k| k.starts_with("scenery/")).count();
+        assert_eq!((on_disk, named), (index.page_names().len(), index.page_names().len()));
+        for page in &index.pages {
+            art::scene::Geometry::decode(page, &fs::read(app.join(format!("scenery/{}.mesh", page.name))).unwrap()).unwrap();
+        }
+        index
+    };
+    let names = |index: &art::scene::Manifest| index.pages[1..].iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    // Each has pages with numbers of its own, and both lead to the same files.
+    let both = names(&build(&p, "both"));
+    let half = both.len() / 2;
+    assert!(half > 1 && both[..half] == both[half..], "{both:?}");
+    // When one of them goes, the other keeps every page.
+    let mut one = p.clone();
+    one.scene.entities.retain(|e| e.id != "at-left");
+    assert_eq!(names(&build(&one, "one")), both[half..]);
+    // The same when one changes: its own pages are new.
+    fs::write(base.join("assets/dense.glb"), dense(100)).unwrap();
+    assets::import(&base, &mut p, &json!({"id": "left", "path": "assets/dense.glb", "author": "Test", "license": "Test fixture",
+        "distribute": true, "replace": true, "settings": {"visual": true, "triangles": 30_000, "clustered": {"pageKiB": 32}}})).unwrap();
+    let changed = names(&build(&p, "changed"));
+    assert_eq!(changed[changed.len() - half..], both[half..]);
+    assert!(changed[..changed.len() - half].iter().all(|name| !both.contains(name)));
+}
+
+#[test]
+fn previews_share_one_folder_for_their_pages_and_make_lost_ones_again() {
+    use std::{collections::BTreeSet, path::Path, time::{Duration, SystemTime}};
+    let base = std::env::temp_dir().join(format!("engine-page-folder-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let _workspace = Workspace(base.clone());
+    let p = twins(&base);
+    project::write(&base, &p).unwrap();
+    let db = engine::store::Db::open(&base, "ada").unwrap();
+    let state = base.join(".engine");
+    let folder = state.join("preview-pages");
+    let there = || fs::read_dir(&folder).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
+    // What the manifest of the preview lists as shared. Each has to be whole.
+    let show = |p: &world::Project| {
+        let (dir, cooked) = engine::preview::prepare_files(&db, p).unwrap();
+        let manifest: Value = project::json_file(dir.join("manifest.json")).unwrap();
+        assert_eq!((&manifest["schema"], &manifest["pages"]), (&json!(2), &json!("preview-pages")));
+        let index: art::scene::Manifest = project::json_file(dir.join("scenery.json")).unwrap();
+        for page in &index.pages {
+            let file = &manifest["files"][format!("scenery/{}.mesh", page.name)];
+            let at = if file["shared"] == true { &folder } else { &dir.join("scenery") };
+            assert_eq!(file["shared"] == true, page.id >= 32);
+            let data = fs::read(at.join(format!("{}.mesh", page.name))).unwrap();
+            assert_eq!(file["sha256"], engine::pack::sha(&data));
+            art::scene::Geometry::decode(page, &data).unwrap();
+        }
+        (cooked, index.pages.iter().filter(|p| p.id >= 32).map(|p| format!("{}.mesh", p.name)).collect::<BTreeSet<_>>())
+    };
+    let (cooked, both) = show(&p);
+    assert!(cooked && both.len() > 1);
+    assert_eq!(there(), both);
+    assert!(!show(&p).0, "nothing changed");
+
+    // One of the two models goes. No page is new, and the other shows the ones there are.
+    let when = |name: &str| fs::metadata(folder.join(name)).unwrap().created().ok();
+    let made = both.iter().map(|name| when(name)).collect::<Vec<_>>();
+    let mut one = p.clone();
+    one.scene.entities.retain(|e| e.id != "at-left");
+    assert_eq!(show(&one), (true, both.clone()));
+    assert_eq!(both.iter().map(|name| when(name)).collect::<Vec<_>>(), made);
+
+    // Lost and damaged pages lead to a new cook, also when the preview itself is still there.
+    let page = folder.join(both.first().unwrap());
+    let whole = fs::read(&page).unwrap();
+    let turned = whole.iter().map(|b| !b).collect::<Vec<_>>();
+    let harm: [&dyn Fn(); 4] = [
+        &|| fs::remove_file(&page).unwrap(),
+        &|| fs::write(&page, &whole[..40]).unwrap(),
+        &|| fs::write(&page, &turned).unwrap(),
+        &|| fs::remove_dir_all(&folder).unwrap(),
+    ];
+    for harm in harm {
+        harm();
+        assert_eq!(show(&p), (true, both.clone()));
+        assert_eq!(fs::read(&page).unwrap(), whole);
+    }
+
+    // However previews and cooks go, the pages stay.
+    for gone in ["preview-looks", "preview-cache"] {
+        fs::remove_dir_all(state.join(gone)).unwrap();
+        assert_eq!(there(), both);
+        // Only on Windows do the files of a preview lead to those of its cook.
+        assert_eq!(show(&p), (gone == "preview-cache" && cfg!(windows), both.clone()));
+    }
+
+    // Old pages go once no cook lists them, and only then.
+    let age = |dir: &Path| {
+        for file in fs::read_dir(dir).unwrap().flatten() {
+            let time = SystemTime::now() - Duration::from_secs(48 * 3600);
+            fs::File::options().write(true).open(file.path()).unwrap().set_modified(time).unwrap();
+        }
+    };
+    let mut empty = p.clone();
+    empty.scene.entities.retain(|e| !e.id.starts_with("at-"));
+    age(&folder);
+    assert_eq!(show(&empty), (true, BTreeSet::new()));
+    assert_eq!(there(), both, "the cook from before lists them");
+    for gone in ["preview-looks", "preview-cache"] {
+        fs::remove_dir_all(state.join(gone)).unwrap();
+    }
+    show(&empty);
+    assert!(there().is_empty());
+}

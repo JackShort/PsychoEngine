@@ -16,7 +16,7 @@ fn raw(s: &Solid) -> Value {
     json!({"positions": s.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(), "triangles": s.triangles})
 }
 fn budget(n: usize) -> Want {
-    Want { triangles: Some(n), error: None, maps: None }
+    Want { triangles: Some(n), error: None, maps: None, shell: None }
 }
 /// A sheet of 40 by 40 cells, two metres wide, that bulges by `height`. The
 /// texture runs straight over it, and the material changes at x = 0.
@@ -64,7 +64,7 @@ fn a_flat_sheet_keeps_its_rim_its_border_and_its_values_with_few_triangles() {
 #[test]
 fn no_place_is_further_off_than_a_level_allows() {
     let high = set(vec![("sheet", sheet(0.5))], &["grass", "sand"]);
-    let wants = [0.002, 0.02].map(|e| Want { triangles: None, error: Some(e), maps: None });
+    let wants = [0.002, 0.02].map(|e| Want { triangles: None, error: Some(e), maps: None, shell: None });
     let levels = reduce(&high, &wants).unwrap();
     for (l, w) in levels.iter().zip(&wants) {
         let other = compare::compare(&high, &l.set, &Ask { samples: 60_000, seed: 77, ..Ask::default() }).unwrap();
@@ -73,7 +73,7 @@ fn no_place_is_further_off_than_a_level_allows() {
     let count: Vec<usize> = levels.iter().map(|l| l.set.triangles()).collect();
     assert!(count[0] < 1600 && count[1] < 160 && count[1] > 8, "{count:?}");
     // Whichever is met first.
-    let both = reduce(&high, &[Want { triangles: Some(1000), error: Some(0.02), maps: None }]).unwrap();
+    let both = reduce(&high, &[Want { triangles: Some(1000), error: Some(0.02), maps: None, shell: None }]).unwrap();
     assert!((990..=1000).contains(&both[0].set.triangles()), "{}", both[0].set.triangles());
 }
 
@@ -133,7 +133,7 @@ fn two_runs_give_the_same_level() {
 #[test]
 fn mistakes_in_the_levels_are_explained() {
     let one = set(vec![("block", raw(&block([1.; 3], [0.; 3])))], &["steel"]);
-    let e = |x: f64| Want { triangles: None, error: Some(x), maps: None };
+    let e = |x: f64| Want { triangles: None, error: Some(x), maps: None, shell: None };
     for (wants, code) in [
         (vec![], "levels_count"),
         (vec![Want::default()], "levels_open"),
@@ -258,7 +258,7 @@ fn a_chain_does_not_go_link_by_link() {
     let model = crate::kernel::eval::evaluate(&doc, &mut Default::default()).unwrap().0;
     let high = Set::of(&model, &glb::dressing(&model, "")).unwrap();
     let count = |error: f64| {
-        let level = &reduce(&high, &[Want { triangles: None, error: Some(error), maps: None }]).unwrap()[0];
+        let level = &reduce(&high, &[Want { triangles: None, error: Some(error), maps: None, shell: None }]).unwrap()[0];
         assert!(level.report.surface.hausdorff <= error);
         level.set.triangles()
     };

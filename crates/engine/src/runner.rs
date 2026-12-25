@@ -467,7 +467,10 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
                 "outcome":run.state.result,"hits":game.hits,"digest":run.state.digest()});
-            if let Some(view)=game.sequence_view(stage,tick){report["sequence"]=view}
+            if let Some(view)=game.sequence_view(stage,tick){
+                report["sequence"]=view;
+                if let Some(line)=run.subtitle(){report["sequence"]["subtitle"]=json!(line)}
+            }
             let notices=game.notices(stage);
             if !notices.is_empty(){report["notices"]=json!(notices);}
             return Ok(report)
@@ -553,7 +556,7 @@ pub fn terrain(p:&Project,a:&Value)->Result<Value>{
         let depth=water.map_or(0.,|h|(h-y).max(0.));
         let mut row=json!({"at":[x,z],"height":y,"normal":n.to_array(),"grade":(n.x*n.x+n.z*n.z).sqrt()/n.y,
             "waterDepth":depth,"waterLevel":water,"onPath":t.road(x,z)<1.,
-            "terrainClearance":nav.ground.as_ref().filter(|_|pos.inside()).map(|g|g.distance(pos)as f32*0.01),
+            "terrainClearance":nav.ground.get().filter(|_|pos.inside()).map(|g|g.distance(pos)as f32*0.01),
             "walkable":nav.valid(pos,(r*100.).round()as i32)});
         t.describe(x,z,&mut row);
         rows.push(row);

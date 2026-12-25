@@ -26,10 +26,10 @@ pub(super) fn matching_navigation(
         if region.key == live.key() {
             return Ok(None);
         }
-        let mut nav = levels::stream::Region::navigation(&region.world, live)?;
         let shift = region.world.cell(&active.id).map(|opened| {
             levels::stream::offset(opened, live.origin, region.world.size()).map(|v| v as f32)
         });
+        let mut nav = levels::stream::Region::navigation(&region.world, live)?;
         if let Some(shift) = shift {
             region.world.place_shared_discs(&mut nav, shift);
         }
@@ -174,9 +174,15 @@ impl Run {
         }
     }
 
+    /// Go on in another place. The one where the run began is let go, except in a streamed world.
+    /// There the two share most of what they hold, and freeing the rest would hold up a tick.
+    fn go(&mut self, nav: Navigation) {
+        self.nav = nav;
+        self.opening = self.opening.take().filter(|o| o.streamed() && std::sync::Arc::ptr_eq(&o.project, &self.template));
+    }
     pub(super) fn sync_level(&mut self) -> Result<()> {
         if let Some(nav) = matching_navigation(&self.template, &self.state, &self.nav)? {
-            self.nav = nav;
+            self.go(nav);
         }
         self.prefetch_level();
         Ok(())
@@ -228,7 +234,7 @@ impl Run {
                 let step = staged.step_staged(commands, &self.nav, &mut self.rules, &mut self.temp)?;
                 if let Some(nav) = matching_navigation(&self.template, &staged, &self.nav)? {
                     staged.refresh_plugins(&nav)?;
-                    self.nav = nav;
+                    self.go(nav);
                 }
                 crate::parallel::discard(std::mem::replace(&mut self.state, staged));
                 return Ok(step);
@@ -307,7 +313,7 @@ impl Run {
         entry.receipts = step.receipts;
         entry.progress = step.progress;
         if let Some(nav) = navigation {
-            self.nav = nav
+            self.go(nav)
         }
         crate::parallel::discard(std::mem::replace(&mut self.state, staged));
         Ok(entry)

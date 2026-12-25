@@ -3,9 +3,9 @@ use super::{
     Finding, Level,
     parts::Stats,
     scene::Scene,
-    text::{count, length, names, point, short, size},
+    text::{count, length, listed, names, point, short, size, stem},
 };
-use crate::kernel::{doc::Budget, weight};
+use crate::kernel::{doc::Budget, solid::SurfaceKind, weight};
 use glam::{DVec2, DVec3};
 
 /// A model that is `held` need not stand by itself.
@@ -101,27 +101,57 @@ fn scale(got: DVec3, budget: &Budget) -> Option<Finding> {
     Some(Finding::new(level, "wrong_size", format!("{message} {axis} is {} times what was asked.", short(off))).fix(fix))
 }
 
+/// One thing that takes many triangles: a kind of surface on a part, or on all
+/// parts that share a name.
+struct Cause {
+    family: String,
+    /// The first of those parts.
+    part: usize,
+    /// What the surfaces are, and how a recipe makes fewer triangles of them.
+    kind: (&'static str, &'static str),
+    count: usize,
+}
+/// The largest causes, at most three, the first one first.
+fn causes(scene: &Scene) -> Vec<Cause> {
+    let mut all: Vec<Cause> = vec![];
+    for (part, p) in scene.model.parts.iter().enumerate() {
+        let family = stem(scene.name(part));
+        for &o in &p.solid.owner {
+            let kind = match p.solid.surfaces[o as usize].kind {
+                SurfaceKind::Bevel => ("bevels", "Give bevels fewer `segments`, and leave out those that nobody sees."),
+                SurfaceKind::Curved => ("round surfaces", "Lower `segments` on round shapes."),
+                SurfaceKind::Free => ("free forms", "Give free forms a larger `size` in `even` and `displace`, or `reduce` them, and leave fine roughness to a material's `relief`."),
+                SurfaceKind::Flat => ("flat faces", "Flat faces are divided by what meets them, so make round holes and joints there coarser, or a part of their own."),
+            };
+            match all.iter_mut().rev().find(|c| c.kind.0 == kind.0 && c.family == family) {
+                Some(c) => c.count += 1,
+                None => all.push(Cause { family: family.clone(), part, kind, count: 1 }),
+            }
+        }
+    }
+    all.sort_by_key(|c| (std::cmp::Reverse(c.count), c.part));
+    // What takes little is no cause, however long the list.
+    let least = all.first().map_or(0, |c| c.count / 8);
+    all.retain(|c| c.count >= least);
+    all.truncate(3);
+    all
+}
+
 fn budgets(scene: &Scene, budget: &Budget) -> Vec<Finding> {
     let mut out = vec![];
     let total = scene.model.triangles();
     if let Some(most) = budget.triangles.map(|t| t as usize).filter(|&t| total > t) {
-        let mut parts: Vec<(usize, usize)> =
-            scene.model.parts.iter().enumerate().map(|(i, p)| (p.solid.triangles.len(), i)).collect();
-        parts.sort_by_key(|p| (std::cmp::Reverse(p.0), p.1));
-        parts.truncate(3);
-        let heavy: Vec<String> = parts.iter().map(|p| format!("`{}` ({})", scene.name(p.1), p.0)).collect();
+        let causes = causes(scene);
+        let list: Vec<String> = causes.iter().map(|c| format!("the {} of `{}` ({}, {:.0} %)", c.kind.0, c.family, c.count, 100. * c.count as f64 / total as f64)).collect();
+        let mut ways: Vec<&str> = causes.iter().map(|c| c.kind.1).collect();
+        ways.sort_by_key(|w| causes.iter().position(|c| c.kind.1 == *w));
+        ways.dedup();
+        let mut fix = ways.join(" ");
+        fix.push_str(" Or raise `budget.triangles`.");
         out.push(
-            Finding::new(
-                Level::Warning,
-                "too_many_triangles",
-                format!("{total} triangles is over the budget of {most}. The heaviest parts are {}.", heavy.join(", ")),
-            )
-            .fix(if parts.iter().any(|p| scene.model.parts[p.1].solid.surfaces.iter().any(|s| s.kind == crate::kernel::solid::SurfaceKind::Free)) {
-                "Use larger bumps in `displace`, and a material's `relief` for fine roughness. Or raise `budget.triangles`."
-            } else {
-                "Lower `segments` on their round shapes and bevels, or raise `budget.triangles`."
-            })
-            .parts(parts.iter().map(|p| scene.name(p.1))),
+            Finding::new(Level::Warning, "too_many_triangles", format!("{total} triangles is over the budget of {most}. Most are in {}.", listed(&list)))
+                .fix(fix)
+                .parts(causes.iter().map(|c| scene.name(c.part))),
         );
     }
     let mut used: Vec<u32> = scene

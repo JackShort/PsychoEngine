@@ -29,7 +29,7 @@ pub fn mesh(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         let mut out = json!({"id":id,"triangles":n,"vertices":set.vertices(),"materials":set.materials});
         let size = set.whole().bounds().map_or(0., |b| b.size().length());
         if let Some(wants) = a.get("levels").map(levels::wants).transpose()?.or_else(|| levels::plain(n, size)) {
-            if let Some(made) = levels::apply(&asset, &bytes, &wants, &Stash::of(&db.root))? {
+            if let Some(made) = levels::apply(&asset, &bytes, &wants, &Default::default(), &Stash::of(&db.root))? {
                 bytes = made.bytes;
                 notices.extend(made.notices);
                 out["levels"] = json!(made.rows);

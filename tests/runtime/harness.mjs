@@ -222,7 +222,7 @@ export function installInterface(){
       cursor:{mode:'visible',actual:'visible',supported:false,locked:false,pending:false,attempts:0},
       display:{profile,resolution:'fixed',scale:1,relief:null,output:{requested:'sdr',mode:'sdr'},xr:{supported:false,active:false}},
       settings:prefs,hasSave:false,otherSaves:[],persistence:{mode:'none'},touch:false}
-    let at=-1,seen=0,caption='',until=0,last=new Map()
+    let at=-1,seen=0,caption='',said,until=0,last=new Map()
     // The mixer shows the caption of each cue it is given to play.
     const listen=()=>{
       const rows=JSON.parse(g.events(seen))
@@ -235,9 +235,11 @@ export function installInterface(){
           last.set(e.kind,e.tick)
         }
         const data=e.kind!=='audio'?rule:typeof e.detail==='string'?JSON.parse(e.detail):e.detail
+        const sound=data?.cursor?.instance
+        if(data?.action==='stop'&&sound&&sound===said)until=0
         if(data?.cursor&&data.action!=='play'||data?.parameter||data?.stop||data?.move)continue
         const cue=typeof data?.cue==='string'&&Object.hasOwn(cues,data.cue)&&cues[data.cue]
-        if(cue?.caption){caption=cue.caption;until=e.tick+(cue.captionMs||2000)*.06}
+        if(cue?.caption){caption=cue.caption;said=sound;until=e.tick+(cue.captionMs||2000)*.06}
       }
     }
     const frame=()=>r.interface_frame(JSON.stringify({model:{...model,caption:at<until?caption:''},viewport:view,timeMs:at*1000/60,events:[]}))

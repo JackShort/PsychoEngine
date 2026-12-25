@@ -5,6 +5,7 @@ mod dragging;
 mod example;
 mod groups;
 mod interaction;
+mod opening;
 mod paint;
 mod panels;
 mod reader;
@@ -242,6 +243,44 @@ function view(u){return <><screen id="play"/><Overlay label={u.game.caption}/></
         );
         assert!((box2.center().x - w * 0.5).abs() <= 1.);
         assert!((box2.y + box2.height - h * 0.86).abs() <= 1.);
+    }
+}
+
+#[test]
+fn a_subtitle_shows_in_the_language_of_the_reader() {
+    let source = json!({"jsx":"function view(u){return <screen id=\"play\"><text id=\"line\">{u.game.caption||\"-\"}</text></screen>}","css":""});
+    let mut p: world::Project = serde_json::from_value(json!({
+        "game":{"schema":1,"scene":"stage","id":"talk","name":"Talk","seed":1,"tickLimit":100,"rules":"logic",
+            "environment":{},"terrain":{"form":"void"},"play":{}},
+        "scripts":{"logic":"return {step(f){return f.tick===1?{sequence:{play:'talk'}}:{}}}"},
+        "scene":{"schema":1,"scene":"stage","entities":[
+            {"id":"cam","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}}]}
+    }))
+    .unwrap();
+    p.game.play.as_mut().unwrap().sequences.insert("talk".into(), json!({"version":1,"fps":[60,1],
+        "shots":[{"id":"a","range":[0,30],"camera":"cam"}],
+        "subtitles":[{"range":[10,20],"text":{"en":"Hello.","de":"Hallo."}}]}));
+    p.validate().unwrap();
+    let mut run = world::Run::new(&p, &world::cook_rules(&p.scripts["logic"]).unwrap(), 1, 0).unwrap();
+    let mut surface = Surface::load(&build(&source)).unwrap();
+    let heard = json!({"en":"A bell","de":"Eine Glocke"});
+    for tick in 1..40 {
+        run.step().unwrap();
+        for (i, (locale, said, bell)) in [("de-AT", "Hallo.", "Eine Glocke"), ("", "Hello.", "A bell")].into_iter().enumerate() {
+            let view = Viewport { locale: locale.into(), ..Default::default() };
+            let shows = (12..22).contains(&tick);
+            let at = (tick * 2 + i) as f32 * 8.;
+            for (caption, quiet) in [(json!(""), "-"), (json!("Wind"), "Wind"), (heard.clone(), bell)] {
+                let mut model = json!({"phase":"playing","caption":caption});
+                let wanted = if shows { said } else { quiet };
+                // As the players hand it over, and as a tool that brings the state itself.
+                surface.update_with_world(&model, &run, view.clone(), at, None).unwrap();
+                assert_eq!(surface.tree.get("line").unwrap().text, wanted, "tick {tick} {locale}");
+                bind_world(&mut model, &run);
+                surface.update(&model, view.clone(), at, None).unwrap();
+                assert_eq!(surface.tree.get("line").unwrap().text, wanted, "tick {tick} {locale}");
+            }
+        }
     }
 }
 

@@ -119,7 +119,7 @@ Compact traces no triangles. Its rays, and those of Standard for what is not tra
 - A grid of 16 cells along the longest side finds where the surface is, or one of 8 when the mesh fills more than 640 cells. Each cell shrinks to the surface in it. Triangles that face up or down, to one side or to the other have cells of their own, so a floor and the wall beside it do not become one block.
 - Cells are then joined in pairs, always the two whose common box adds the least. That goes on until 24 are left, and after that only while a join costs next to nothing. A wall stays as thin as it is, and a door or a window stays open.
 - [Mesh terrain](terrain.md) is solid for 1.5 m below its surface. A box may bury as little of the ground as possible and pays for what it covers that is no ground, so the mouth of a cave and a room under a hole stay open.
-- Where a column of that ground is one surface, its boxes follow the slope. The sides stay upright and on the grid, so neighbours meet without a gap, and only the top and bottom slant (`slopes` of the piece, how far each box rises along x and z). Joins count how far the ground is off the plane through it instead of the steps. The top of a box lies one standard deviation above the middle of the ground there. At the highest point it would bury most of that ground, which then gets too little light. Ground that rises less than 10 cm over a box stays level. Rays read a slanted box like one of a turned model, by its planes.
+- Where a column of that ground is one surface, up to a grade of about 70 degrees, its boxes follow the slope. The sides stay upright and on the grid, so neighbours meet without a gap, and only the top and bottom slant (`slopes` of the piece, how far each box rises along x and z). Joins count how far the ground is off the plane through it instead of the steps. The top of a box lies one standard deviation above the middle of the ground there. At the highest point it would bury most of that ground, which then gets too little light. Ground that rises less than 10 cm over a box stays level. Rays read a slanted box like one of a turned model, by its planes.
 - These boxes are marked as ground. A box has no inner side, so without the mark a probe below the ground counted as one in the dark. Rays that meet a marked box from below tell it that it is [buried](bounce-light.md#light-stays-behind-walls). The underside of a table or a roof stays what it is.
 - Ground whose triangles are traced keeps one box a piece, since no ray would read the others. That leaves 273 boxes in highland on Standard and takes a frame of the processor from 2.4 to 1.4 ms.
 
@@ -151,12 +151,14 @@ From high up, where the focus is far above the ground, only the wide probes reac
 
 In highland, 600 frames after a cut:
 
-| View | Level boxes | Slanted | Slanted and marked | Standard |
-| --- | --- | --- | --- | --- |
-| Valley, from high up | −37%, 42% | −35%, 40% | +10%, 13% | +4%, 7% |
-| Meadow | −2%, 12% | −1%, 11% | +5%, 7% | +2%, 5% |
-| Ground around a sunken room | −4%, 15% | +4%, 13% | +8%, 12% | +6%, 12% |
-| In that room | +3%, 7% | +6%, 9% | +6%, 9% | +3%, 7% |
+| View | Level boxes | Slanted | Slanted and marked | The same, met up to 400 m away | Standard |
+| --- | --- | --- | --- | --- | --- |
+| Valley, from high up | −37%, 42% | −35%, 40% | +10%, 13% | −2%, 7% | +4%, 7% |
+| Meadow | −2%, 12% | −1%, 11% | +5%, 7% | −3%, 6% | +2%, 5% |
+| Ground around a sunken room | −4%, 15% | +4%, 13% | +8%, 12% | +1%, 10% | +6%, 12% |
+| In that room | +3%, 7% | +6%, 9% | +6%, 9% | +4%, 8% | +3%, 7% |
+
+Rays used to look for all boxes only up to 80 m away, so hills beyond that shone like the sky. Now they look for those of the ground up to 400 m. Each branch of the tree of boxes says whether it holds any, so a ray skips the others past 80 m. In a made-up world of hills, 800 m wide, a ray visits 11 percent more branches and boxes for that. In one without mesh terrain it visits as many as before.
 
 The boxes are part of the cooked model. A game exported earlier plays as before and keeps its old boxes until it is exported again.
 

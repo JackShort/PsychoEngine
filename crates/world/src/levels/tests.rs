@@ -140,6 +140,26 @@ fn level_switches_only_at_boundary_and_rebuilds_all_systems() {
     r.reset(17, 0).unwrap();
     assert_eq!(r.nav.solids[0].id, "beacon");
     assert_eq!(status(&r).serial, 1);
+    starts_again_at_once(&mut r, &p, 7);
+}
+/// A run that has not left the place where it began starts there again without
+/// opening it anew, and goes on as a new run does. After `ticks` it has left.
+pub(super) fn starts_again_at_once(r: &mut Run, p: &Project, ticks: u32) {
+    let stage = |r: &Run| r.nav.stage.clone().unwrap();
+    let open = stage(r);
+    r.reset(18, 0).unwrap();
+    assert!(Arc::ptr_eq(&open, &stage(r)));
+    r.advance(ticks).unwrap();
+    let went = r.recording();
+    r.reset(18, 0).unwrap();
+    assert!(!Arc::ptr_eq(&open, &stage(r)), "it is not kept while the run is elsewhere");
+    let mut fresh = run(p);
+    fresh.reset(18, 0).unwrap();
+    assert_eq!(r.state.digest(), fresh.state.digest());
+    for run in [r, &mut fresh] {
+        run.advance(ticks).unwrap();
+        assert_eq!(run.recording(), went);
+    }
 }
 
 #[test]

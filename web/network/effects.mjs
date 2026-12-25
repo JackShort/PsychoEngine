@@ -1,7 +1,7 @@
 // One consumer for a peer's committed event cursor. Recovering a baseline,
 // repainting the view and correcting a prediction cannot trigger a second
 // presentation. Transient sounds that are too old follow the mixer's policy.
-import {Mixer,audioConfig} from './audio.mjs'
+import {Mixer,audioConfig,words} from './audio.mjs'
 
 const prefs=()=>({sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true})
 
@@ -55,7 +55,7 @@ export class NetworkEffects{
     }).catch(()=>{})
   }
   caption(text,ms=1800){
-    this.#caption=String(text||'').slice(0,240)
+    this.#caption=words(text||'',document.documentElement.lang).slice(0,240)
     this.#until=performance.now()+ms
   }
   get text(){return performance.now()<this.#until?this.#caption:''}

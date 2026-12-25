@@ -8,16 +8,15 @@ pub(super) fn shape(m: &Mesh) -> Vec<String> {
     let mut rows = vec![];
     for (name, l) in &m.layers {
         let key = |k: Cell| {
-            let s = &l.spans[k as usize];
-            (s.column, l.columns[s.column].iter().position(|&n| n == k).unwrap())
+            let column = l.column_of(k);
+            (column, l.column(column).iter().position(|&n| n == k).unwrap())
         };
-        for (c, list) in l.columns.iter().enumerate() {
-            for (rank, &k) in list.iter().enumerate() {
-                let s = &l.spans[k as usize];
+        for c in 0..l.grid.count() {
+            for (rank, k) in l.column(c).into_iter().enumerate() {
+                let s = l.span(k);
                 assert_eq!(s.column, c);
-                let mut edges = s
-                    .edges
-                    .iter()
+                let mut edges = l
+                    .edges(k)
                     .map(|e| {
                         let link = e.link.map(|i| {
                             let link = l.link(&m.config, i);
@@ -322,6 +321,7 @@ fn breaking_and_restoring_a_static_wall_in_place_rebakes_navigation_automaticall
         exit: None,
         to_level: None,
         budget: Some(2000),
+        polygons: false,
     };
     let blocked = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
     assert_eq!(blocked["reachable"], json!(false), "intact wall must block route: {blocked}");

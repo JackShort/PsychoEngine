@@ -4,7 +4,7 @@ use world::graphics::illumination::{NATIVE_LOCAL, NATIVE_SUN};
 /// Lean material-only thin G-buffer shader for Phase 3 programmable custom
 /// Master Materials (zero local lights, sun shadows, DDGI probes, or ray tracing).
 #[allow(dead_code)]
-pub const CUSTOM_GBUF: &str = include_str!("shaders/custom_gbuf.wgsl");
+pub const CUSTOM_GBUF: &str = world::wgsl!("shaders/custom_gbuf.wgsl");
 
 pub fn link(src: &str, lighting: bool) -> String {
     link_with_f16(src, lighting, false)
@@ -42,11 +42,11 @@ fn link_inner(src: &str, lighting: bool, f16: bool, disable_derivative_uniformit
         format!("{diag}alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;")
     };
     let (local, sun, trace) = if lighting {
-        (NATIVE_LOCAL, NATIVE_SUN, include_str!("shaders/trace.wgsl"))
+        (NATIVE_LOCAL, NATIVE_SUN, world::wgsl!("shaders/trace.wgsl"))
     } else {
         ("", "", "")
     };
-    let whole = [prec.as_str(), include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n");
+    let whole = [prec.as_str(), world::wgsl!("shaders/global.wgsl"), local, sun, trace, src].join("\n");
     if !lighting || !src.contains("fn baked_air(") {
         return whole;
     }
@@ -69,29 +69,33 @@ pub fn link_ray_query_custom(src: &str, disable_derivative_uniformity: bool) -> 
     let walk = "fn mesh_trace(o:vec3f";
     let code = link_custom(src, true, disable_derivative_uniformity);
     assert_eq!(code.matches(walk).count(), 1, "one software walk to replace");
-    ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
+    ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), world::wgsl!("shaders/trace_native.wgsl")].join("\n")
 }
 
 /// Streamed ground. Its own bindings are in group 1. Group 0 holds the frame
 /// and its light, as for a native plugin. `lamps` adds the scene's lamps.
 pub fn far_field(lamps: bool) -> String {
-    let field = include_str!("shaders/far_field.wgsl");
-    let bounce = include_str!("shaders/far_bounce.wgsl");
+    let field = world::wgsl!("shaders/far_field.wgsl");
+    let bounce = world::wgsl!("shaders/far_bounce.wgsl");
     let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}";
-    let lamps = if lamps { include_str!("shaders/far_lamps.wgsl") } else { dark };
+    let lamps = if lamps { world::wgsl!("shaders/far_lamps.wgsl") } else { dark };
     link(&[field, bounce, lamps].join("\n"), true)
 }
 /// The models of cells that are not live, lit as the ground is. Their own
 /// bindings follow those of the field.
 pub fn far_stands(lamps: bool) -> String {
-    [&far_field(lamps), include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_stands.wgsl")].join("\n")
+    [far_field(lamps).as_str(), world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_stands.wgsl")].join("\n")
+}
+/// Their shadows. This module needs nothing of the frame.
+pub fn far_casts() -> String {
+    [world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_casts.wgsl")].join("\n")
 }
 pub fn far_bake() -> String {
-    link(&[include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_bake.wgsl")].join("\n"), false)
+    link(&[world::wgsl!("shaders/far_views.wgsl"), world::wgsl!("shaders/far_bake.wgsl")].join("\n"), false)
 }
 
 pub fn image_formation() -> String {
-    let screen = include_str!("shaders/screen.wgsl");
+    let screen = world::wgsl!("shaders/screen.wgsl");
     #[cfg(fault = "lightning_solid_wash")]
     let screen_owned = screen.replace(
         "if f.storm.y>0. && !solid {",
@@ -101,7 +105,7 @@ pub fn image_formation() -> String {
     let screen = screen_owned.as_str();
     [
         NATIVE_LOCAL,
-        include_str!("shaders/air.wgsl"),
+        world::wgsl!("shaders/air.wgsl"),
         screen,
     ]
     .join("\n")
@@ -110,7 +114,7 @@ pub fn image_formation() -> String {
 /// The player's vertex stages and tests with the entry points for observations.
 /// `surface` adds those that show what a mesh holds.
 pub(crate) fn observed(forward: &str, surface: bool) -> String {
-    let diag = include_str!("shaders/diagnostics.wgsl");
+    let diag = world::wgsl!("shaders/diagnostics.wgsl");
     if !surface {
         return [forward, diag].join("\n");
     }
@@ -118,7 +122,7 @@ pub(crate) fn observed(forward: &str, surface: bool) -> String {
     const PLAIN: &str = "o.custom_mat=instance.custom_mat;";
     debug_assert_eq!(forward.matches(PLAIN).count(), 1);
     let forward = forward.replacen(PLAIN, "o.custom_mat=instance.custom_mat;o.custom_mat.z|=select(0u,DIAGNOSTIC_MIRRORED,mirrored);", 1);
-    [forward.as_str(), diag, include_str!("shaders/surface_views.wgsl"), include_str!("shaders/diagnostic_surface.wgsl")].join("\n")
+    [forward.as_str(), diag, world::wgsl!("shaders/surface_views.wgsl"), world::wgsl!("shaders/diagnostic_surface.wgsl")].join("\n")
 }
 
 #[cfg(test)]
@@ -135,6 +139,21 @@ pub(crate) mod live_shader_tests {
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name} WGSL validation error:\n{}", e.emit_to_string(wgsl)));
+        for ep in module.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Fragment) {
+            let taken: usize = ep.function.arguments.iter().map(|a| handed_over(&module, a.ty, a.binding.as_ref())).sum();
+            assert!(taken <= 16, "{} in {name} takes {taken} values, and browsers promise 16", ep.name);
+        }
+    }
+
+    /// The values that a fragment gets from the vertices, as browsers count them.
+    fn handed_over(module: &naga::Module, ty: naga::Handle<naga::Type>, binding: Option<&naga::Binding>) -> usize {
+        use naga::{Binding, BuiltIn, TypeInner};
+        match (binding, &module.types[ty].inner) {
+            (Some(Binding::Location { .. }), _) => 1,
+            (Some(Binding::BuiltIn(BuiltIn::FrontFacing | BuiltIn::SampleIndex | BuiltIn::SampleMask)), _) => 1,
+            (None, TypeInner::Struct { members, .. }) => members.iter().map(|m| handed_over(module, m.ty, m.binding.as_ref())).sum(),
+            _ => 0,
+        }
     }
 
     #[test]
@@ -185,6 +204,7 @@ pub(crate) mod live_shader_tests {
         validate_wgsl("far_field.wgsl with lamps", &far_field(true));
         validate_wgsl("far_stands.wgsl", &far_stands(false));
         validate_wgsl("far_stands.wgsl with lamps", &far_stands(true));
+        validate_wgsl("far_casts.wgsl", &far_casts());
         validate_wgsl("far_bake.wgsl", &far_bake());
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
         #[cfg(feature = "portable-ui")]
@@ -474,7 +494,7 @@ pub(crate) mod live_shader_tests {
                 assert!(map.contains_key(ep), "{master_id}: missing entry {ep}");
             }
             let cg = &map["custom_gbuf_model:Fragment"];
-            assert!(cg.storage <= 2, "{master_id} custom_gbuf_model storage > 2: {cg:?}");
+            assert!(cg.storage <= 3, "{master_id} custom_gbuf_model storage > 3: {cg:?}");
             assert!(cg.sampled <= 6, "{master_id} custom_gbuf_model sampled > 6: {cg:?}");
             assert_eq!(cg.storage_textures, 0, "{master_id}: {cg:?}");
             for forbidden in [1u32, 2, 3, 6, 13, 22, 23, 28, 32, 33, 34, 37, 39, 44, 45, 46, 47, 50, 51, 52, 53] {

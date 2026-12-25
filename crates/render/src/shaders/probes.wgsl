@@ -66,10 +66,12 @@ fn box_albedo(node:OESceneNode)->vec3f{
     let c=node.reflectance.xyz;
     return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
 }
-// Whether a box stands for the ground: see `flatten` in boxes.rs.
-fn box_ground(node:OESceneNode)->bool{return node.hi.w>1.&&fract(node.hi.w)>.25;}
-// Objects count within `range`. The ground counts within `ground`, so a ray
-// from a high floor meets the street rather than the sky below the horizon.
+// Whether a box stands for the ground, or a branch of the tree has such a box:
+// see `flatten` in boxes.rs.
+fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.w)>.25,node.reflectance.x>0.,node.hi.w==0.);}
+// Objects count within `range`. The ground counts within `ground`, also where
+// boxes stand for it, so a ray from a high floor meets the street and one along
+// a valley meets the far hill rather than the sky.
 // `model` is the rigged model whose box holds the origin, or zero.
 fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
@@ -101,7 +103,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
-        if entry>h.d||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        let near=select(min(h.d,range),far,box_ground(node));
+        if entry>near||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
         if node.hi.w>0.{
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
@@ -114,7 +117,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
            if node.hi.w>=2.{
                let hit=oe_rigid_clip(node,o,d);
-               if hit.near>h.d||hit.far<max(.009,hit.near){i++;continue;}
+               if hit.near>near||hit.far<max(.009,hit.near){i++;continue;}
                h.n=hit.normal;
                h.d=max(.001,hit.near);
            }else{
@@ -139,10 +142,86 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     h.d=max(h.d,far);
     return h;
 }
+// A small thing beside a probe, or around it: a person, a post, a lamp. All that
+// the probe sees would be that thing, yet its light goes to a whole cell. So its
+// rays start where they leave the box around it. Empty where hi is below lo.
+struct Husk{lo:vec3f,hi:vec3f}
+const NO_HUSK=Husk(vec3f(1e9),vec3f(-1e9));
+fn husk_holds(h:Husk,n:OESceneNode)->bool{return all(n.lo.xyz>=h.lo-.001)&&all(n.hi.xyz<=h.hi+.001);}
+// A mesh that is open or hollow, such as a table or a tent: its own light is
+// what the probes in it are for.
+fn hollow(n:OESceneNode)->bool{
+    if !mesh_enabled(MESH_PROBES)||n.reflectance.w>=0.{return false;}
+    // Askew, as straight up it can pass between the triangles of a pole or meet
+    // the surface of what stands on top.
+    let m=mesh_trace(.5*(n.lo.xyz+n.hi.xyz),vec3f(.829,.21,.518),.001,1e4,f.mesh.w,false);
+    return m.t>=1e4||m.front;
+}
+// The thing is smaller than half a cell with all that touches it sideways. One
+// block of a wall is no thing by itself, and past it lies the next room.
+fn husk_around(p:vec3f,step_size:f32)->Husk{
+    var h=NO_HUSK;
+    for(var turn=0u;turn<4u;turn++){
+        let first=turn==0u;
+        let lo=select(h.lo-vec3f(.02,0.,.02),p-.1*step_size,first);
+        let hi=select(h.hi+vec3f(.02,0.,.02),p+.1*step_size,first);
+        var grown=false;
+        var i=0u;
+        loop{
+            if i>=f.counts.y{break;}
+            let a=nodes[i];
+            if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=max(i+1u,u32(a.lo.w));continue;}
+            i++;
+            // Leaves, the boxes of rigged models and the ground don't count.
+            if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||husk_holds(h,a){continue;}
+            let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!hollow(a);
+            if first{
+                if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
+            }else{
+                // A house around it all.
+                if all(a.lo.xyz<h.lo)&&all(a.hi.xyz>h.hi){continue;}
+                // What it stands on, or what stands on it.
+                let both=min(h.hi.y,a.hi.y)-max(h.lo.y,a.lo.y);
+                if both<.5*min(h.hi.y-h.lo.y,a.hi.y-a.lo.y){continue;}
+                if !small{return NO_HUSK;}
+            }
+            h=Husk(min(h.lo,a.lo.xyz),max(h.hi,a.hi.xyz));grown=true;
+        }
+        if !grown{return h;}
+        if any(h.hi.xz-h.lo.xz>vec2f(.5*step_size)){return NO_HUSK;}
+    }
+    return NO_HUSK;
+}
+// How far a ray goes until it has left the husk, or meets a wall in it.
+fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
+    if h.hi.x<h.lo.x{return 0.;}
+    let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+    let a=(h.lo-o)*inv;let b=(h.hi-o)*inv;
+    let c=min(a,b);let e=max(a,b);
+    var way=min(e.x,min(e.y,e.z));
+    if way<=max(0.,max(c.x,max(c.y,c.z))){return 0.;}
+    var i=0u;
+    loop{
+        if i>=f.counts.y{break;}
+        let node=nodes[i];
+        let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
+        let c=min(a,b);let e=max(a,b);
+        let entry=max(c.x,max(c.y,c.z));
+        if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=max(i+1u,u32(node.lo.w));continue;}
+        if node.hi.w>=.999&&entry>0.&&!husk_holds(h,node){way=max(0.,entry-.01);}
+        i++;
+    }
+    return way;
+}
 // Where the rays of a probe start, and in w zero for a probe that is no use,
 // else one more than the rigged model whose box holds it.
-fn relocate(p:vec3f,step_size:f32)->vec4f{
+fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     var q=p;
+    // Right at a surface half of what a probe sees is that surface, and it
+    // would hand that to a whole cell. So a probe keeps this far from what it
+    // has left or stands beside, or half way to what comes next.
+    let apart=.3*step_size;
+    var gap=apart;var away=vec3f(0.);
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
     let traced=mesh_enabled(MESH_PROBES);
@@ -150,7 +229,21 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
-       if any(min(d0,d1)<vec3f(0.)){i=max(i+1u,u32(a.lo.w));continue;}
+       let deep=min(d0,d1);
+       if any(deep<vec3f(-gap)){i=max(i+1u,u32(a.lo.w));continue;}
+       if a.hi.w>0.&&husk_holds(husk,a){i++;continue;}
+       if any(deep<vec3f(0.)){
+          // Something small fills too little of the view to matter.
+          let large=any(a.hi.xz-a.lo.xz>vec2f(.5*step_size));
+          if large&&a.hi.w>=.999&&a.reflectance.x>=0.&&!box_ground(a){
+             var k=0u;
+             if deep.y<deep.x{k=1u;}
+             if deep.z<deep[k]{k=2u;}
+             gap=-deep[k];
+             away=select(vec3f(0.),vec3f(select(-1.,1.,d0[k]>d1[k])),vec3u(0u,1u,2u)==vec3u(k));
+          }
+          i++;continue;
+       }
        // The box of a bone reaches past the surface that moves with it. The
        // probes in a large one light that surface, so they stay.
        if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
@@ -175,9 +268,9 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
               var k=0u;
               if d.y<d.x{k=1u;}
               if d.z<d[k]{k=2u;}
-              way[k]=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+              way=select(way,vec3f(select(-1.,1.,d0[k]>d1[k])*(d[k]+.041)),vec3u(0u,1u,2u)==vec3u(k));
           }
-          q+=way;
+          q+=way;gap=0.;away=normalize(way);
           // The nearest face of what stands on the ground can be its bottom.
           // Under it a probe sees little but that, and no ground.
           let under=q.y<floor_at(q.xz)&&!floor_open(q.xz);
@@ -193,6 +286,16 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
     if traced&&valid>0.&&step_size>15.{
        let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
        if m.t<1e4&&!m.front{valid=0.;}
+    }
+    // The way out of one box of a mountain can end in the next. Such a probe is black,
+    // and past the grid nobody asks what it sees.
+    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.).d<.005{valid=0.;}
+    let stands=valid>0.&&dot(away,away)>0.;
+    // The box of a turned or round thing can end short of its surface.
+    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.).d;}
+    let room=min(apart-gap,.52*step_size-length(q-p));
+    if stands&&room>0.{
+       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.).d);
     }
     return vec4f(q,valid);
 }
@@ -282,6 +385,13 @@ var<workgroup> probe_sums:array<ProbeSum,64>;
 // this frame or none.
 var<workgroup> probe_starts:array<vec4f,4>;
 var<workgroup> probe_rays:array<u32,4>;
+var<workgroup> probe_husks:array<Husk,4>;
+// A probe is buried when more than this share of its rays meet a solid from within.
+const BURIED=.25;
+// A ray that meets a box of the ground from below counts as so many. Under a steep
+// hill most rays end on the upright sides of the boxes, which tell nothing, while
+// one in the open meets hardly any from below.
+const BELOW=4u;
 fn probe_ray(j:u32,total:u32,vertical:f32,azimuth:f32)->vec3f{
     let y=1.-2.*((f32(j)+vertical)/f32(total));
     let t=2.39996323*f32(j)+azimuth;
@@ -325,7 +435,9 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     if lane==0u{
         var rays=0u;
         if probe_thread{
-            probe_starts[group]=relocate(loc,step_size.x);
+            let husk=husk_around(loc,step_size.x);
+            probe_husks[group]=husk;
+            probe_starts[group]=relocate(loc,step_size.x,husk);
             rays=f.trace.y;
             let factor=(entry>>16u)&3u;
             if factor==1u{rays*=4u;}
@@ -341,13 +453,16 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     var sum:ProbeSum;
     for(var j=lane;j<total;j+=PROBE_LANES){
        let ray=probe_ray(j,total,vertical,azimuth);
-       let hit=cast_ray(pos,ray,OBJECT_REACH,GROUND_REACH,model);
-       let c=ray_color(pos,ray,hit,GROUND_REACH);
+       let skip=husk_exit(probe_husks[group],pos,ray);
+       let begin=pos+ray*skip;
+       let hit=cast_ray(begin,ray,OBJECT_REACH,GROUND_REACH,model);
+       let c=ray_color(begin,ray,hit,GROUND_REACH);
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
-       let reach=min(vec3f(hit.d),limit);
+       let reach=min(vec3f(hit.d+skip),limit);
        let depth=select(reach,reach*.2,hit.inside);
-       sum.enclosed+=select(0u,1u,hit.inside);
+       if hit.inside{sum.enclosed+=select(BELOW,1u,hit.mesh);}
+       else if skip>0.&&hit.d<.02{sum.enclosed++;}
        let w=probe_weights(ray);
        sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
@@ -376,8 +491,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // Six bits have no room for the samples that a long quiet time gathers.
     let named=f32((entry>>18u)&63u);
     let held=named+select(0.,(named-56.)*21.,named>56.&&named<62.);
-    let can_reuse=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
-    let blend=select(1.,select(select(4./(held+4.),.157,held==62.),.542,held==63.),can_reuse);
+    let here=f.counts.w>0u&&distance(start.xyz,probe_pos(prev))<.18;
+    let can_reuse=here&&(prev.pos.w&1u)!=0u;
+    let fresh=select(select(4./(held+4.),.157,held==62.),.542,held==63.);
+    let blend=select(1.,fresh,can_reuse);
     // One ray in a few dozen that meets the wall behind a lamp would light a whole
     // street until the mean has grown. It counts for no more than the other rays
     // together at first, and in full once the probe holds enough samples to place it.
@@ -395,13 +512,16 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let plus_n=all.mu/a;let minus_n=all.mv/b;
     let plus2_n=all.su/a;let minus2_n=all.sv/b;
     var probe:Probe;
-    // A probe whose rays mostly start inside a closed surface is buried.
-    let buried=f32(all.enclosed)>.25*f32(total);
+    // An update has few rays. By those alone a buried probe would count now and then,
+    // and light a hill with the dark below it. So their mean tells, which also goes on
+    // while the probe is buried.
+    let enclosed=mix(probe_enclosed(prev),f32(all.enclosed)*inv,select(1.,fresh,here));
+    let buried=enclosed>BURIED;
     // The balance is a share of the mean, so mix the light and divide after.
     let old=luma(vec3f(unpack2x16float(prev.sh0.x),unpack2x16float(prev.sh0.y).x));
     let high=mix(old*probe_balance(prev),all.high*inv,blend);
     let balance=high/max(1e-6,mix(old,luma(rad_n.xyz),blend));
-    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),total,f.counts.w,balance);
+    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),enclosed,f.counts.w,balance);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),

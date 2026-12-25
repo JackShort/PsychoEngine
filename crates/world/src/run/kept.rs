@@ -1,16 +1,19 @@
-//! The state of a run at the last tick of its recording, kept beside it so that a save opens
-//! at once. It is a shortcut and never a source of truth: only the build that wrote it uses
-//! it, only for the recording it belongs to, and anything wrong with it costs the replay.
+//! The state of a run at a tick of its recording, kept beside it. One of the last tick opens a save
+//! at once, and an earlier one spares the replay up to there. It is a shortcut and never a source
+//! of truth: only the build that wrote it uses it, only for a run that it belongs to, and anything
+//! wrong with it costs the replay.
 //!
-//! The bytes are `MAGIC`, a BLAKE3 digest and a zlib stream. The stream holds the length of
-//! what `Run::saved` gives as four bytes, that, and the events of the run as JSON. A player
-//! needs those to go on with music that started long ago. Receipts are left out. The digest covers the stream, the build, and the recording by its own checksum. So nothing is
-//! unpacked that this build did not write for this recording.
+//! The bytes are `MAGIC`, a BLAKE3 digest, the tick as four bytes and a zlib stream. The stream
+//! holds the length of what `Run::saved` gives as four bytes, that, and the events of the run as
+//! JSON. A player needs those to go on with music that started long ago. Receipts are left out.
+//! The digest covers the stream, the tick, the build, and what was played up to the tick. So
+//! nothing is unpacked that this build did not write for this run.
 use super::*;
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
 
-const MAGIC: &[u8; 4] = b"PEK1";
-const HEAD: usize = MAGIC.len() + 32;
+const MAGIC: &[u8; 4] = b"PEK2";
+const SEAL: usize = MAGIC.len() + 32;
+const HEAD: usize = SEAL + 4;
 /// Bytes of a state for the scripts and events of a game, for each entity, and at most.
 const BASE: usize = 32 << 20;
 const ROW: usize = 16 << 10;
@@ -18,10 +21,11 @@ const MOST: usize = 512 << 20;
 
 /// A recording and the state at its end, taken at one tick.
 pub struct Kept {
-    /// As JSON, like `Run::recording_text`.
+    /// As JSON, like `Run::recording_text`. `Run::keep_state` leaves it empty.
     pub recording: String,
-    /// Its checksum.
-    integrity: String,
+    pub tick: u32,
+    /// `Recording::played`.
+    played: blake3::Hash,
     state: Vec<u8>,
     events: Vec<u8>,
     room: usize,
@@ -36,7 +40,8 @@ impl Kept {
         let size = u32::try_from(self.state.len()).unwrap_or(u32::MAX).to_le_bytes();
         let body = compress_to_vec_zlib(&[&size[..], &self.state, &self.events].concat(), 1);
         let mut out = MAGIC.to_vec();
-        out.extend(seal(build, &self.integrity, &body).as_bytes());
+        out.extend(seal(build, &self.played, self.tick, &body).as_bytes());
+        out.extend(self.tick.to_le_bytes());
         out.extend(body);
         out
     }
@@ -44,32 +49,31 @@ impl Kept {
         self.state.len() + self.events.len()
     }
 }
-fn seal(build: &str, integrity: &str, body: &[u8]) -> blake3::Hash {
+fn seal(build: &str, played: &blake3::Hash, tick: u32, body: &[u8]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
-    for part in [build, integrity] {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part.as_bytes());
-    }
-    hash.update(body).finalize()
+    hash.update(&(build.len() as u64).to_le_bytes()).update(build.as_bytes());
+    hash.update(played.as_bytes()).update(&tick.to_le_bytes()).update(body).finalize()
 }
 /// Anybody can compute the seal, so it proves no more than that the bytes are whole. What
 /// they say is up to the digest of the recording here and to the checks of `Run::resume`.
-fn unpack(kept: &[u8], build: &str, r: &Recording, room: usize) -> Option<(Vec<u8>, Vec<Event>)> {
+fn unpack(kept: &[u8], build: &str, r: &Recording, room: usize) -> Option<(u32, Vec<u8>, Vec<Event>)> {
     let (head, body) = kept.split_at_checked(HEAD)?;
-    if &head[..MAGIC.len()] != MAGIC || seal(build, &r.integrity, body).as_bytes() != &head[MAGIC.len()..] {
+    let tick = u32::from_le_bytes(head[SEAL..].try_into().ok()?);
+    if &head[..MAGIC.len()] != MAGIC || tick > r.ticks || seal(build, &r.played(tick), tick, body).as_bytes() != &head[MAGIC.len()..SEAL] {
         return None;
     }
     let body = decompress_to_vec_zlib_with_limit(body, room).ok()?;
     let (size, body) = body.split_first_chunk::<4>()?;
     let (state, events) = body.split_at_checked(u32::from_le_bytes(*size) as usize)?;
-    // Nothing of a state is read that does not lead to the digest of the recording.
+    // Nothing of a state is read that does not lead to the digest of the recording. An earlier one
+    // has that checked at the end. What a journal kept has no digest.
     let cut = state.iter().position(|b| *b == b'\n')?;
-    if crate::digest(&state[..cut]) != r.digest {
+    if tick == r.ticks && !r.digest.is_empty() && crate::digest(&state[..cut]) != r.digest {
         return None;
     }
     let events: Vec<Event> = serde_json::from_slice(events).ok()?;
-    let ordered = events.is_sorted_by_key(|e| e.tick) && events.last().is_none_or(|e| e.tick <= r.ticks);
-    ordered.then(|| (state.to_vec(), events))
+    let ordered = events.is_sorted_by_key(|e| e.tick) && events.last().is_none_or(|e| e.tick <= tick);
+    ordered.then(|| (tick, state.to_vec(), events))
 }
 impl Run {
     /// The most bytes that a state of this project may unpack to. It follows from the project
@@ -83,18 +87,37 @@ impl Run {
     pub fn keep(&self) -> Result<Kept> {
         let state = self.saved()?;
         let cut = state.iter().position(|b| *b == b'\n').unwrap_or(state.len());
-        let (recording, integrity) = self.text(crate::digest(&state[..cut]), self.state.seen());
-        Ok(Kept { recording, integrity, state, events: serde_json::to_vec(&self.events).map_err(|e| e.to_string())?, room: self.room() })
+        let recording = self.text(crate::digest(&state[..cut]), self.state.seen()).0;
+        self.kept(recording, state)
+    }
+    /// The state alone, for a journal that has the recording itself.
+    pub fn keep_state(&self) -> Result<Kept> {
+        self.kept(String::new(), self.saved()?)
+    }
+    fn kept(&self, recording: String, state: Vec<u8>) -> Result<Kept> {
+        let events = serde_json::to_vec(&self.events).map_err(|e| e.to_string())?;
+        Ok(Kept { recording, tick: self.state.tick, played: self.played(), state, events, room: self.room() })
     }
     /// Open a save. With the state that this build kept for it, that takes no replay. Without
-    /// one that fits, `restore_across` decides. Returns whether the state was used.
+    /// one that fits, its replay decides. Returns whether the state was used.
     pub fn open(&mut self, r: &Recording, kept: &[u8], build: &str) -> Result<bool> {
-        if let Some((state, events)) = unpack(kept, build, r, self.room())
-            && self.restore_from(r, &state, events, vec![]).is_ok()
-        {
-            return Ok(true);
+        let mut replay = self.replay(r, kept, build)?;
+        while !replay.advance(|| false)? {}
+        let spared = replay.spared();
+        *self = replay.finish()?;
+        Ok(spared)
+    }
+    /// The run at the end of `r` or on the way there, from the state that `build` kept beside it.
+    pub(super) fn unpacked(&self, r: &Recording, kept: &[u8], build: &str) -> Option<Self> {
+        let r = &*r.as_written();
+        let (tick, state, events) = unpack(kept, build, r, self.room())?;
+        if tick == r.ticks {
+            return self.resumed(r, &state, events, vec![]).ok();
         }
-        self.restore_across(r).map(|()| false)
+        let mut fresh = self.loaded(r).ok().filter(|_| r.intact())?;
+        fresh.resume(&state).ok()?;
+        fresh.take_over(events, vec![]);
+        (fresh.state.tick == tick).then_some(fresh)
     }
 }
 
@@ -250,10 +273,133 @@ mod tests {
         changed.seed += 1;
         assert!(game(1).open(&changed, &bytes, "build").is_err());
     }
+    #[test]
+    fn an_earlier_state_spares_the_way_to_it() {
+        let mut run = game(1);
+        play(&mut run, 247);
+        let mut states = vec![(247, run.keep_state().unwrap().pack("build"))];
+        // What waits for a later tick was not played yet.
+        run.enqueue(Command { input: json!({"moveX":0.5}), id: "late".into(), tick: 250, ..Default::default() }).unwrap();
+        play(&mut run, 1);
+        states.push((248, run.keep_state().unwrap().pack("build")));
+        play(&mut run, 60);
+        let whole = run.recording();
+        let mut journal = run.stretch(0);
+        journal.seal();
+        let end = (run.saved().unwrap(), json!(run.events));
+        play(&mut run, 40);
+        let after = run.saved().unwrap();
+        for threads in [1, 3, 16] {
+            crate::parallel::with_threads(threads, || {
+                for (from, state) in &states {
+                    // With the digest of the end, and as a journal has it.
+                    for r in [&whole, &journal] {
+                        let mut other = game(threads);
+                        let mut replay = other.replay(r, state, "build").unwrap();
+                        assert_eq!((replay.progress(), replay.spared()), ([*from, 308], false));
+                        while !replay.advance(|| true).unwrap() {}
+                        other = replay.finish().unwrap();
+                        assert!((other.saved().unwrap(), json!(other.events)) == end, "from {from} on {threads} threads");
+                        assert_eq!(other.recording(), whole);
+                        play(&mut other, 40);
+                        assert!(other.saved().unwrap() == after);
+                        other.seek(100).unwrap();
+                        other.seek(348).unwrap();
+                        assert!(other.saved().unwrap() == after);
+                    }
+                }
+            });
+        }
+        // Not for another run, however alike, nor for another build or a damaged file.
+        let state = &states[0].1;
+        let begins = |r: &Recording, state: &[u8], build: &str| game(1).replay(r, state, build).unwrap().progress()[0];
+        assert_eq!(begins(&journal, state, "build"), 247);
+        let mut other = game(1);
+        play(&mut other, 100);
+        other.control(json!({"moveX":0.25})).unwrap();
+        play(&mut other, 208);
+        let mut damaged = state.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let mut moved = state.clone();
+        moved[SEAL] ^= 1;
+        let mut short = whole.clone();
+        (short.ticks, short.digest, short.seen) = (246, String::new(), String::new());
+        short.inputs.retain(|c| c.tick <= 246);
+        short.seal();
+        for (what, r, state, build) in [
+            ("another run", &other.recording(), state, "build"),
+            ("a shorter one", &short, state, "build"),
+            ("another build", &whole, state, "next"),
+            ("damaged", &whole, &damaged, "build"),
+            ("another tick", &whole, &moved, "build"),
+        ] {
+            assert_eq!(begins(r, state, build), 0, "{what}");
+        }
+        let mut changed = whole.clone();
+        changed.seed += 1;
+        assert!(game(1).replay(&changed, state, "build").is_err());
+    }
+    /// Another computer or engine may keep other things in its state. What the player sees decides
+    /// then, and an earlier state of this build changes nothing about that.
+    #[test]
+    fn an_earlier_state_refuses_no_save_that_its_replay_opens() {
+        let mut run = game(1);
+        play(&mut run, 100);
+        let state = run.keep_state().unwrap().pack("build");
+        play(&mut run, 50);
+        let end = run.saved().unwrap();
+        for (seen, opens) in [(true, true), (false, false)] {
+            let mut r = run.recording();
+            r.digest = crate::digest(b"elsewhere");
+            if !seen {
+                r.seen = crate::digest(b"something else");
+            }
+            r.seal();
+            let mut ends = vec![];
+            for state in [&[][..], &state] {
+                let mut replay = game(1).replay(&r, state, "build").unwrap();
+                assert_eq!(replay.progress()[0], if state.is_empty() { 0 } else { 100 });
+                let mut turns = 1;
+                while !replay.advance(|| true).unwrap() {
+                    turns += 1;
+                }
+                if opens {
+                    assert_eq!(turns, if state.is_empty() { 150 } else { 50 }, "it does not begin again");
+                }
+                ends.push(replay.finish().map(|run| run.saved().unwrap()));
+            }
+            assert!(ends[0] == ends[1], "with the state as without it");
+            assert_eq!(ends[1].as_ref().ok() == Some(&end), opens);
+        }
+    }
+    #[test]
+    fn a_state_that_leads_elsewhere_costs_only_the_replay() {
+        let mut run = game(1);
+        play(&mut run, 100);
+        let mut kept = run.keep_state().unwrap();
+        play(&mut run, 50);
+        let (r, end) = (run.recording(), run.saved().unwrap());
+        // Whole and sealed, but from a game that went another way.
+        let mut astray = game(1);
+        astray.control(json!({"moveX":0.7})).unwrap();
+        play(&mut astray, 100);
+        kept.state = astray.keep_state().unwrap().state;
+        let state = kept.pack("build");
+        let mut replay = game(1).replay(&r, &state, "build").unwrap();
+        let (mut last, mut again) = (100, 0);
+        assert_eq!(replay.progress()[0], last);
+        while !replay.advance(|| true).unwrap() {
+            let now = replay.progress()[0];
+            again += u32::from(now < last);
+            last = now;
+        }
+        assert_eq!(again, 1, "it began again");
+        assert!(replay.finish().unwrap().saved().unwrap() == end);
+    }
     /// The file that somebody could write who knows the format, for any content.
     fn forged(r: &Recording, content: &[u8]) -> Vec<u8> {
         let body = compress_to_vec_zlib(content, 1);
-        [MAGIC, &seal("build", &r.integrity, &body).as_bytes()[..], &body].concat()
+        [MAGIC, &seal("build", &r.played(r.ticks), r.ticks, &body).as_bytes()[..], &r.ticks.to_le_bytes(), &body].concat()
     }
     fn content(state: &[u8], events: &[u8]) -> Vec<u8> {
         [&(state.len() as u32).to_le_bytes(), state, events].concat()
@@ -282,7 +428,7 @@ mod tests {
             assert!(read(&whole[..at]).is_none(), "{at}");
             let read = read(&flipped);
             assert!(at >= births.start || read.is_none(), "{at}");
-            if let Some((state, events)) = read {
+            if let Some((_, state, events)) = read {
                 let mut other = small();
                 if other.restore_from(r, &state, events, vec![]).is_ok() {
                     other.advance(3).unwrap();
@@ -352,7 +498,7 @@ mod tests {
                     tried += 1;
                     let end = std::panic::catch_unwind(|| {
                         let mut other = scene(1, 3);
-                        let (state, events) = unpack(&file, "build", &r, other.room())?;
+                        let (_, state, events) = unpack(&file, "build", &r, other.room())?;
                         other.restore_from(&r, &state, events, vec![]).ok()?;
                         let _ = other.advance(3);
                         Some(())

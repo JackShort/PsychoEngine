@@ -56,10 +56,10 @@ const _: () = assert!(size_of::<DestructionUniform>() == 32);
 
 /// Embedded native WGSL sources and linked shader builders for all 3 destruction passes.
 pub mod shaders {
-    pub const SHAPES: &str = include_str!("../shaders/shapes.wgsl");
-    pub const FRAGMENT_POSE: &str = include_str!("../shaders/fragmentPose.wgsl");
-    pub const FRAGMENT_SHADE: &str = include_str!("../shaders/fragmentShade.wgsl");
-    pub const FRAGMENT_DRAW: &str = include_str!("../shaders/fragmentDraw.wgsl");
+    pub const SHAPES: &str = world::wgsl!("../shaders/shapes.wgsl");
+    pub const FRAGMENT_POSE: &str = world::wgsl!("../shaders/fragmentPose.wgsl");
+    pub const FRAGMENT_SHADE: &str = world::wgsl!("../shaders/fragmentShade.wgsl");
+    pub const FRAGMENT_DRAW: &str = world::wgsl!("../shaders/fragmentDraw.wgsl");
 
     fn with_shapes(src: &str) -> String {
         let mut out = String::with_capacity(SHAPES.len() + src.len() + 2);

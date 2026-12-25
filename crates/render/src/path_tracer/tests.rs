@@ -43,7 +43,7 @@ fn portable(name: &str, counts: [usize; 3]) {
 fn capture_shaders_bind_what_the_renderer_gives_them() {
     let code = crate::gpu::shader_source::link(&capture_source(&forward(true, true, true)).unwrap(), true);
     let all = survey("capture", &code);
-    let own = |rows: Option<u32>| [1, 2, 3, 4, 6].into_iter().chain(rows).map(|b| (1, b)).collect::<Vec<_>>();
+    let own = |rows: Option<u32>| [1, 3, 4, 6].into_iter().chain(rows).map(|b| (1, b)).collect::<Vec<_>>();
     // Models bring their own vertices at 60, the others theirs at 0.
     let entries = [
         ("capture_models", &[(0, 0), (0, 14), (0, 15), (0, 26), (0, 60)][..], None),
@@ -135,4 +135,57 @@ fn options_are_checked() {
     for bad in [r#"{"samples":0}"#, r#"{"bounces":65}"#, r#"{"timeLimit":0}"#, r#"{"noise":1}"#, r#"{"clamp":-1}"#, r#"{"sample":4}"#] {
         assert!(read(bad).is_err(), "{bad}");
     }
+}
+
+/// Trace `samples` of a picture whose row `y` takes `cost(y)` milliseconds, as
+/// `path_run` does: the longest band, the longest between two waits, and waits.
+fn paced(size: [u32; 2], samples: u32, cost: impl Fn(u32) -> f64) -> (f64, f64, u32) {
+    let mut pace = Pace::new(size);
+    let (mut row, mut done, mut longest, mut between, mut waits) = (0, 0, 0f64, 0f64, 0);
+    while done < samples {
+        let (mut room, mut bands, mut all) = (JOB_MS, vec![], 0.);
+        while bands.len() < 16 && done < samples {
+            let strip = (row / pace.rows) as usize;
+            let (strips, known) = pace.next(strip, room);
+            let left = room - known.unwrap_or(JOB_MS);
+            if left < 0. && !bands.is_empty() {
+                break;
+            }
+            room = left;
+            bands.push(strip..strip + strips);
+            let end = (row + strips as u32 * pace.rows).min(size[1]);
+            let ms: f64 = (row..end).map(&cost).sum();
+            (longest, all) = (longest.max(ms / f64::from(pace.pieces(size[0], strip, known))), all + ms);
+            row = end;
+            if row == size[1] {
+                (row, done) = (0, done + 1);
+            }
+            if room <= 0. {
+                break;
+            }
+        }
+        pace.learn(&bands, all);
+        (between, waits) = (between.max(all), waits + 1);
+    }
+    (longest, between, waits)
+}
+
+#[test]
+fn cheap_sky_does_not_lead_to_a_long_submission_over_dear_ground() {
+    // 4K on a card on which half a picture of glass takes two seconds a sample.
+    let hard = |y: u32| if y < 1080 { 0.002 } else { 2000. / 1080. };
+    let (longest, between, _) = paced([3840, 2160], 8, hard);
+    assert!(longest <= JOB_MS * 1.2 && between <= JOB_MS * 1.2, "{longest} ms in one submission, {between} between waits");
+    // A strip that takes two seconds is cut from then on, and the next starts in as many pieces.
+    let (longest, _, _) = paced([3840, 2160], 1, |y| if y < 2136 { 0.002 } else { 2000. / 24. });
+    assert!((longest - 2000.).abs() < 1e-6, "the first of them comes as a surprise: {longest}");
+    let mut pace = Pace::new([3840, 2160]);
+    for (strip, ms, pieces) in [(5, 150., 1), (6, 2000., 10), (7, 1900., 10), (7, 4100., 30)] {
+        pace.learn(&[strip..strip + 1], ms);
+        assert_eq!(pace.pieces(3840, strip, pace.cost[strip]), pieces, "{strip}");
+    }
+    assert_eq!([pace.pieces(3840, 8, None), pace.pieces(64, 8, None), pace.pieces(3840, 5, Some(150.))], [30, 8, 1]);
+    // A fast picture waits for one strip at a time only once, then every 16 samples.
+    let (_, _, waits) = paced([640, 360], 160, |_| 0.002);
+    assert!(waits <= 360 / 32 + 12, "{waits} waits");
 }

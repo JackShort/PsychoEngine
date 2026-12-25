@@ -198,6 +198,36 @@ pub(crate) fn light_at(made: &Package, atlas: &[u32], layers: usize, p: Vec3, n:
     None
 }
 
+/// A driver can refuse a shader that every check of ours accepts. This opens
+/// all pipelines of the path tracer and of the light baker, and traces nothing.
+#[test]
+fn every_pipeline_opens() {
+    let mut room = Room::default();
+    room.boxes(paint([0.5; 3], [0.; 3]), &shell(vec3(1.5, 1.25, 2.), 0.1));
+    let mut stage = Stage::new(json!({}));
+    stage.add("room", room);
+    let (_, r) = stage.open(&stage.cook(&Ask::default(), None), [64, 48]);
+    let report: Value = serde_json::from_str(&r.report()).unwrap();
+    println!("{} with {}", report["device"]["name"], report["device"]["backend"]);
+    let d = &r.device;
+    let open = |what: &str, make: &dyn Fn()| {
+        let scopes = [w::ErrorFilter::Validation, w::ErrorFilter::Internal, w::ErrorFilter::OutOfMemory].map(|f| d.push_error_scope(f));
+        make();
+        for scope in scopes.into_iter().rev() {
+            if let Some(e) = wait(Some(d), scope.pop()) {
+                panic!("{what} with {}: {e}", report["device"]["backend"]);
+            }
+        }
+    };
+    open("what every trace needs", &|| drop(r.path_kernels(&stage.project, &[]).unwrap()));
+    let kernels = r.path_kernels(&stage.project, &[]).unwrap();
+    open("path_trace", &|| drop(kernels.trace(d).clone()));
+    open("the noise filter", &|| drop(kernels.filter(d)));
+    for entry in ["path_bake", "path_air", "path_mirror"] {
+        open(entry, &|| drop(kernels.baker(d, entry).clone()));
+    }
+}
+
 #[test]
 fn a_furnace_fills_every_texel_with_the_known_light() {
     // Walls that give 1 and reflect about half: the light is their glow over

@@ -77,7 +77,9 @@ fn bakes_convex_floors_refines_portals_and_follows_the_controller() {
         a["reachable"] == true && a["cost"].as_f64().unwrap() > 8.5,
         "{a}"
     );
-    assert!(a["polygons"].as_array().unwrap().len() > 1);
+    assert!(a.get("polygons").is_none());
+    let named = m.route(&t, &p, &parse(json!({"actor":"walker","to":[4.25,0,0.25],"polygons":true})), MAX_EXPANSIONS).unwrap();
+    assert!(named["polygons"].as_array().unwrap().len() > 1 && named["path"] == a["path"]);
     let validation = m
         .check(&t, &p, &parse(json!({"ticket":a["ticket"]})))
         .unwrap();
@@ -941,7 +943,7 @@ fn wide_nav_tile_exceeds_u16_span_and_column_limits() {
         Arc::new(|c| c == [0, 0, 0]),
     )
     .unwrap();
-    assert_eq!(assembled.layers["walk"].spans.len(), 65_536);
+    assert_eq!(assembled.layers["walk"].len(), 65_536);
 
     // Verify u32 column & span indices work cleanly even when k >= 256 (column > u16::MAX).
     let wide = tiles::PackedLayer {

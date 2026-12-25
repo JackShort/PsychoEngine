@@ -29,14 +29,16 @@ fn compile(source: &str) -> Result<naga::Module> {
         .map_err(|e| e.emit_to_string(source))?;
     Ok(module)
 }
-fn body(material: bool, src: &str) -> Result<u32> {
+fn isolated(material: bool, src: &str) -> String {
     let (types, input, result) = if material {
         (SURFACE, "SurfaceInput", "SurfaceOutput")
     } else {
         (PIXEL, "PixelInput", "vec3f")
     };
-    let isolated = format!("{types}\nfn custom(p:{input})->{result}{{\n{src}\n}}\n");
-    let module = compile(&isolated)?;
+    format!("{types}\nfn custom(p:{input})->{result}{{\n{src}\n}}\n")
+}
+fn body(material: bool, src: &str) -> Result<u32> {
+    let module = compile(&isolated(material, src))?;
     if !module.global_variables.is_empty()
         || !module.constants.is_empty()
         || !module.overrides.is_empty()
@@ -132,6 +134,24 @@ impl Graph {
     }
     pub fn report(&self) -> Result<Value> {
         self.structure()?;
-        self.analyze()
+        let mut report = self.analyze()?;
+        let warnings = self.warnings();
+        if !warnings.is_empty() {
+            report["warnings"] = json!(warnings);
+        }
+        Ok(report)
+    }
+    /// What the bodies may do wrong on some computers.
+    pub(crate) fn warnings(&self) -> Vec<Value> {
+        let materials = self.materials.iter().map(|m| (true, &m.source, format!("game.gpu.materials.{}.source", m.id)));
+        let passes = self.passes.iter().map(|p| (false, &p.source, format!("game.gpu.passes.{}.source", p.id)));
+        let mut out = vec![];
+        for (material, source, path) in materials.chain(passes).filter(|(_, source, _)| source.contains('[')) {
+            let text = isolated(material, source);
+            if let Ok(module) = compile(&text) {
+                out.extend(crate::lost_stores::warnings(&module, &text, "custom", source, &path));
+            }
+        }
+        out
     }
 }

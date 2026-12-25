@@ -1,14 +1,37 @@
 //! A new window is black from its first moment. Windows otherwise leaves it white until the graphics device
-//! is ready to draw, which takes a second or more.
+//! is ready to draw, which takes a second or more, and macOS doesn't show it until the game is read.
 use winit::{
     error::OsError,
     event_loop::ActiveEventLoop,
     window::{Window, WindowAttributes},
 };
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open(event_loop: &ActiveEventLoop, attributes: WindowAttributes, _scripted: bool) -> Result<Window, OsError> {
     event_loop.create_window(attributes)
+}
+#[cfg(target_os = "macos")]
+pub fn open(event_loop: &ActiveEventLoop, attributes: WindowAttributes, _scripted: bool) -> Result<Window, OsError> {
+    use objc2::{class, msg_send, msg_send_id, rc::Retained};
+    use objc2_app_kit::{NSColor, NSView};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = event_loop.create_window(attributes)?;
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: The handle is the view of a live window, and winit creates windows on the main thread only.
+        unsafe {
+            let view: &NSView = handle.ns_view.cast().as_ref();
+            let black: Retained<NSColor> = msg_send_id![class!(NSColor), blackColor];
+            if let Some(frame) = view.window() {
+                frame.setBackgroundColor(Some(&black));
+                frame.displayIfNeeded();
+            }
+            // Otherwise it waits for the event loop, which goes on after the game is read.
+            let _: () = msg_send![class!(CATransaction), flush];
+        }
+    }
+    Ok(window)
 }
 /// A script's window keeps the way it was opened, because showing one later would take the focus.
 #[cfg(windows)]

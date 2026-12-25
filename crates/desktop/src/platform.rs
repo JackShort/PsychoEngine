@@ -11,12 +11,13 @@ use crate::closing::{self, Closing};
 use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::journal::Journal;
+use crate::opening::Opening;
 use crate::pacing::{Cadence, Memory, Resolution};
 use crate::progress::{Keeper, Progress};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::saving::{Job, Saving};
 use crate::screen_reader::ScreenReader;
-use crate::storage::{Recovery, Saves, Store, state_build};
+use crate::storage::{Recovery, Saves, Store, Taken, state_build};
 use crate::video::Video;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
@@ -24,6 +25,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 use winit::window::{CursorGrabMode, Window};
 use world::elements::Elements;
@@ -219,9 +221,41 @@ fn session_seed_is_opt_in_stable_and_independent_of_numeric_starts() {
 enum Op {
     Reset { id: &'static str, seed: u32, seat: u8 },
     Save(String),
-    Restore { slot: String, mode: &'static str, item: Value, external: bool },
+    Restore(Load),
     Seek(u32),
     Rebind { reset: bool, remap: Option<Map<String, Value>>, reference: Option<String>, key: Option<Value>, loading: bool },
+}
+/// A save on its way to being the game.
+struct Load {
+    /// The slot that the menu asked for. After an error `slot` can be another one.
+    asked: String,
+    slot: String,
+    mode: &'static str,
+    item: Value,
+    external: bool,
+    /// It is the one that an error left behind.
+    recovery: Option<Taken>,
+}
+/// How long the window waits for a save to open before it says so. One with a state is there by then.
+const AT_ONCE: Duration = Duration::from_millis(50);
+struct Waiting {
+    opening: Opening,
+    load: Load,
+    /// What was asked for after it, which is meant for the run that it brings.
+    after: Vec<Op>,
+}
+/// Take the loads out of what was asked for, and the saves and seeks after them: those were meant
+/// for the run that a load brings, and would write another one over the save.
+fn without_loads(ops: &mut Vec<Op>) -> Vec<Load> {
+    let mut loads = vec![];
+    for op in std::mem::take(ops) {
+        match op {
+            Op::Restore(load) => loads.push(load),
+            Op::Save(_) | Op::Seek(_) if !loads.is_empty() => {}
+            op => ops.push(op),
+        }
+    }
+    loads
 }
 /// The rows that the first scan of the saves fills in.
 fn lock(rows: &Mutex<Vec<Value>>) -> MutexGuard<'_, Vec<Value>> {
@@ -342,7 +376,7 @@ pub struct Platform {
     previous: f64,
     last_tick_time_ms: Option<f64>,
     cut: bool,
-    caption: String,
+    caption: Value,
     caption_until: f64,
     speed: f64,
     next_id: u64,
@@ -383,6 +417,7 @@ pub struct Platform {
     first_menu_at: Option<f64>,
     view: View,
     ops: Vec<Op>,
+    opening: Option<Waiting>,
     last_pointer: Option<[f64; 2]>,
     /// The last press: time, position, button and how many in a row.
     press: (f64, [f64; 2], i64, u8),
@@ -544,7 +579,7 @@ impl Platform {
             previous: 0.,
             last_tick_time_ms: None,
             cut: true,
-            caption: String::new(),
+            caption: json!(""),
             caption_until: 0.,
             speed: 1.,
             next_id: 1,
@@ -583,6 +618,7 @@ impl Platform {
             first_menu_at: None,
             view,
             ops: vec![],
+            opening: None,
             last_pointer: None,
             press: (-1e9, [0.; 2], -1, 0),
             import: None,
@@ -621,7 +657,7 @@ impl Platform {
         sample(&mut self.errors, reason.into(), 24);
     }
     fn in_game(&self) -> bool {
-        self.ready && self.phase == "playing" && !self.display.pending() && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !self.binding_state.get("listening").is_some_and(truthy)
+        self.ready && self.phase == "playing" && self.opening.is_none() && !self.display.pending() && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !self.binding_state.get("listening").is_some_and(truthy)
     }
     fn cursor_sync(&mut self) {
         let active = self.in_game();
@@ -683,7 +719,7 @@ impl Platform {
         }
         self.phase = next.into();
         if next == "result" && let Some(journal) = &mut self.journal {
-            journal.end(&self.saving);
+            journal.end(&self.saving, None);
         }
         self.mixer.scene(next, self.tick);
         // Start already discarded the previous run's input. Preserve only
@@ -766,7 +802,7 @@ impl Platform {
             Err(e) => self.persistence["error"] = json!(e),
         }
     }
-    fn restore(&mut self, slot: &str, item: Option<Value>, mode: &'static str, external: bool) {
+    fn restore(&mut self, asked: &str, slot: &str, item: Option<Value>, mode: &'static str, external: bool, recovery: Option<Taken>) {
         let Some(item) = item else {
             return;
         };
@@ -775,7 +811,7 @@ impl Platform {
             self.cursor.release();
         }
         self.persistence["error"] = Value::Null;
-        self.ops.push(Op::Restore { slot: slot.into(), mode, item, external });
+        self.ops.push(Op::Restore(Load { asked: asked.into(), slot: slot.into(), mode, item, external, recovery }));
     }
     /// A recording dropped on the window stands in for the page's file picker.
     pub fn import(&mut self, path: &std::path::Path) {
@@ -795,7 +831,7 @@ impl Platform {
             .and_then(|_| std::fs::read_to_string(path).map_err(|e| e.to_string()))
             .and_then(|text| self.saving.saves().import_recording(&text));
         match result {
-            Ok(item) => self.restore("", Some(item), if replay { "replay" } else { "load" }, true),
+            Ok(item) => self.restore("", "", Some(item), if replay { "replay" } else { "load" }, true, None),
             Err(e) => self.persistence["error"] = json!(e),
         }
     }
@@ -993,29 +1029,30 @@ impl Platform {
                 }
             }
             "save" => self.ops.push(Op::Save(slot)),
+            // A second press while it opens. Another save takes its place.
+            "load" | "replay" if self.opens(name, &slot) => {}
             "load" => {
                 let continues = self.phase == "menu" && slot == "local";
                 let kept = self.recovery.take_if(|r| slot == "recovery" || continues && r.continues);
-                if kept.is_some() {
-                    self.saving.saves().recovery_taken();
-                }
+                let taken = kept.as_ref().and_then(|_| self.saving.saves().recovery_taken());
                 let item = kept.map(|r| {
                     let mut item = r.item;
                     item["resumes"] = json!(true);
                     item
                 });
                 match item {
-                    Some(item) => self.restore("recovery", Some(item), "load", false),
+                    Some(item) => self.restore(&slot, "recovery", Some(item), "load", false, taken),
                     None => {
                         let item = self.saving.saves().openable(&slot);
-                        self.restore(&slot, item, "load", false);
+                        self.restore(&slot, &slot, item, "load", false, None);
                     }
                 }
             }
             "replay" => {
                 let item = self.saving.saves().openable(&slot);
-                self.restore(&slot, item, "replay", false);
+                self.restore(&slot, &slot, item, "replay", false, None);
             }
+            "cancelLoad" => drop(self.turn_back()),
             "exportRecording" => self.download(&slot),
             "importRecording" => {
                 self.import = Some(d["replay"] == true);
@@ -1103,7 +1140,7 @@ impl Platform {
         if let Some(journal) = &mut self.journal {
             journal.restart();
             if id == "menu" {
-                journal.end(&self.saving);
+                journal.end(&self.saving, None);
             }
         }
         self.sent_controls.clear();
@@ -1151,10 +1188,103 @@ impl Platform {
             self.note(format!("Your progress could not be read. {reason}"));
         }
     }
+    /// Another run begins or the game ends, so nobody waits for the save that is opening. What was
+    /// asked for after it was meant for the run that never came.
+    fn leave(&mut self) -> bool {
+        let Some(Waiting { load, .. }) = self.opening.take() else { return false };
+        self.not_taken(load)
+    }
+    /// It was no try to take up what an error left behind. Returns whether this was about that.
+    fn not_taken(&mut self, load: Load) -> bool {
+        let recovery = load.recovery.is_some();
+        if let Some(taken) = load.recovery {
+            let saves = self.saving.saves();
+            saves.recovery_left(taken);
+            let recovery = saves.recovery();
+            drop(saves);
+            self.recovery = recovery;
+        }
+        recovery
+    }
+    /// Whether this save is on its way already.
+    fn opens(&self, mode: &str, slot: &str) -> bool {
+        let asked = self.ops.iter().rev().find_map(|op| if let Op::Restore(load) = op { Some(load) } else { None });
+        let load = asked.or(self.opening.as_ref().map(|waiting| &waiting.load));
+        load.is_some_and(|load| load.mode == mode && !load.external && (load.asked == slot || load.slot == slot))
+    }
+    /// The player does not want the save that is opening. The game goes on as it stood. Returns
+    /// whether that was what an error left behind.
+    fn turn_back(&mut self) -> bool {
+        let mut recovery = false;
+        // One that was asked for in this frame has not begun.
+        for load in without_loads(&mut self.ops) {
+            recovery |= self.not_taken(load);
+        }
+        recovery |= self.leave();
+        self.reset_input();
+        self.previous = 0.;
+        self.cursor_sync();
+        recovery
+    }
+    /// Go on with the save that was opening, once it is there.
+    fn opened(&mut self, wait: Duration) {
+        let Some(result) = self.opening.as_ref().and_then(|waiting| waiting.opening.result(wait)) else { return };
+        let Some(Waiting { load, after, .. }) = self.opening.take() else { return };
+        match result.and_then(|run| self.take_over(&load, run)) {
+            Ok(()) => after.into_iter().for_each(|op| self.run(op)),
+            Err(reason) => self.not_opened(load, reason),
+        }
+    }
+    fn take_over(&mut self, load: &Load, run: world::Run<world::Resting>) -> Res<()> {
+        let Load { mode, item, external, .. } = load;
+        let loads = *mode == "load";
+        let interface = item["interface"].as_str().filter(|_| loads && item["build"] == self.build.as_str());
+        self.replay_until = self.runtime.restore(run, *mode == "replay", interface)?;
+        let document = self.progress.start(true, *external);
+        self.hand_progress(document);
+        self.drain();
+        let continued = external.then(|| {
+            let inputs = serde_json::from_str::<Value>(item["record"].as_str().unwrap_or_default()).unwrap_or_default();
+            inputs["inputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["id"].as_str()?.strip_prefix("action-")?.parse::<u64>().ok())
+                .fold(1, |n, i| n.max(i + 1))
+        });
+        self.camera = item.get("camera").filter(|c| loads && c.is_object()).cloned().or_else(|| self.base_camera.clone());
+        self.follows_default = !(loads && item["camera"].is_object());
+        self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
+        self.speed = 1.;
+        self.input.menu.clear();
+        self.reset_input();
+        self.entered(mode);
+        self.resumed = item["tick"].as_u64().filter(|_| item["resumes"] == true);
+        Ok(())
+    }
+    fn not_opened(&mut self, load: Load, reason: String) {
+        self.previous = 0.;
+        if !reason.contains(world::OTHER_VERSION) {
+            self.persistence["error"] = json!(reason);
+        } else if load.external {
+            self.persistence["error"] = json!("This recording is from another version of the game and does not fit this one.");
+        } else {
+            let mut saves = self.saving.saves();
+            saves.refuse(&load.slot, &load.item);
+            *lock(&self.other_saves) = saves.others();
+            drop(saves);
+            self.slot_available &= load.slot != "local";
+        }
+    }
     /// Requests the page posts to its worker. They run between frames.
     fn run(&mut self, op: Op) {
-        if matches!(op, Op::Reset { .. } | Op::Restore { .. }) {
+        if matches!(op, Op::Reset { .. } | Op::Restore(_)) {
+            self.leave();
             self.keep_progress(true);
+        }
+        if let (Some(waiting), Op::Save(_) | Op::Seek(_)) = (&mut self.opening, &op) {
+            waiting.after.push(op);
+            return;
         }
         match op {
             Op::Reset { id, seed, seat } => match self.runtime.reset(seed, seat) {
@@ -1176,52 +1306,17 @@ impl Platform {
                 let recovery = slot == "local" && self.recovery.is_some();
                 self.saving.save(Job { slot, data, state, recovery });
             }
-            Op::Restore { slot, mode, item, external } => {
-                let load = mode == "load";
-                let interface = item["interface"].as_str().filter(|_| load && item["build"] == self.build.as_str());
-                let record = item["record"].as_str().unwrap_or_default();
-                let state = if external { vec![] } else { self.saving.saves().state(&slot, &item) };
+            Op::Restore(load) => {
+                let record = load.item["record"].as_str().unwrap_or_default().to_string();
+                let state = if load.external { vec![] } else { self.saving.saves().state(&load.slot, &load.item) };
+                let build = self.build.clone();
                 // Only a state asks for the build, and nothing should wait for that without one.
-                let build = if state.is_empty() { String::new() } else { state_build(&self.build) };
-                match self.runtime.restore(record, &state, &build, mode == "replay", interface) {
-                    Ok(until) => {
-                        let document = self.progress.start(true, external);
-                        self.hand_progress(document);
-                        self.drain();
-                        let continued = external.then(|| {
-                            let inputs = serde_json::from_str::<Value>(record).unwrap_or_default();
-                            inputs["inputs"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|i| i["id"].as_str()?.strip_prefix("action-")?.parse::<u64>().ok())
-                                .fold(1, |n, i| n.max(i + 1))
-                        });
-                        self.replay_until = until;
-                        self.camera = item.get("camera").filter(|c| load && c.is_object()).cloned().or_else(|| self.base_camera.clone());
-                        self.follows_default = !(load && item["camera"].is_object());
-                        self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
-                        self.speed = 1.;
-                        self.input.menu.clear();
-                        self.reset_input();
-                        self.entered(mode);
-                        self.resumed = item["tick"].as_u64().filter(|_| item["resumes"] == true);
-                    }
-                    Err(reason) => {
-                        self.previous = 0.;
-                        if !reason.contains(world::OTHER_VERSION) {
-                            self.persistence["error"] = json!(reason);
-                        } else if external {
-                            self.persistence["error"] = json!("This recording is from another version of the game and does not fit this one.");
-                        } else {
-                            let mut saves = self.saving.saves();
-                            saves.refuse(&slot, &item);
-                            *lock(&self.other_saves) = saves.others();
-                            drop(saves);
-                            self.slot_available &= slot != "local";
-                        }
-                    }
+                let state = move || if state.is_empty() { Default::default() } else { (state, state_build(&build)) };
+                match Opening::begin(&self.runtime.game, record, state) {
+                    Ok(opening) => self.opening = Some(Waiting { opening, load, after: vec![] }),
+                    Err(reason) => self.not_opened(load, reason),
                 }
+                self.opened(AT_ONCE);
             }
             Op::Seek(tick) => {
                 if let Some(journal) = &mut self.journal {
@@ -1256,7 +1351,7 @@ impl Platform {
         // Every connected controller is polled. An unfocused window sees none,
         // which releases whatever they held.
         let list = if self.focused { std::mem::take(&mut self.pads) } else { vec![] };
-        let menu = self.phase != "playing" || truthy(&self.feedback["modal"]) || truthy(&self.feedback["editing"]);
+        let menu = self.phase != "playing" || self.opening.is_some() || truthy(&self.feedback["modal"]) || truthy(&self.feedback["editing"]);
         let keys = self.input.poll(&list, menu);
         if self.focused {
             self.pads = list;
@@ -1264,7 +1359,7 @@ impl Platform {
         for key in keys {
             self.route(json!({"type":"gamepad","key":key}));
         }
-        let playing = self.phase == "playing";
+        let playing = self.phase == "playing" && self.opening.is_none();
         let captured = self.cursor.locked && self.in_game();
         self.input.sample(Moment { playing, menu, focused: self.focused, locked: self.cursor.locked, captured })
     }
@@ -1541,6 +1636,7 @@ impl Platform {
     pub fn finish(&mut self) {
         self.cursor.release();
         self.input.hub.stop();
+        let returned = self.turn_back();
         let ops = std::mem::take(&mut self.ops);
         let kept = ops.iter().rposition(Op::stored).map_or(0, |last| last + 1);
         if kept > 0 {
@@ -1559,11 +1655,9 @@ impl Platform {
             drop(self.saving.saves());
         });
         if self.phase != "failure" {
-            if self.played {
-                self.saving.saves().recovery_seen();
-            }
+            self.saving.saves().closed(self.played, returned);
             if let Some(journal) = &mut self.journal {
-                journal.end(&self.saving);
+                journal.end(&self.saving, None);
             }
         }
         closing::write(|| self.saving.settle());
@@ -1623,6 +1717,7 @@ impl Platform {
     pub fn live_swap(&mut self, folder: &std::path::Path, options: LiveSwapOptions) -> Res<Value> {
         let located = crate::bundle::locate(Some(folder))?;
         let target = Bundle::open(&located)?;
+        self.leave();
         let receipt = self.runtime.live_swap(target, options)?;
         self.sync_after_swap(&receipt);
         Ok(receipt)
@@ -1630,6 +1725,7 @@ impl Platform {
 
     /// Roll back the most recent desktop live swap to its prior build.
     pub fn rollback_live_swap(&mut self) -> Res<Value> {
+        self.leave();
         let receipt = self.runtime.rollback_live_swap()?;
         self.sync_after_swap(&receipt);
         Ok(receipt)
@@ -1637,6 +1733,7 @@ impl Platform {
 
     /// Apply the desktop live swap again that was rolled back last.
     pub fn redo_live_swap(&mut self) -> Res<Value> {
+        self.leave();
         let receipt = self.runtime.redo_live_swap()?;
         self.sync_after_swap(&receipt);
         Ok(receipt)
@@ -1776,9 +1873,13 @@ impl Platform {
             self.caption_until = self.now() + if ms > 0. { ms } else { 2000. };
         }
     }
+    /// Whether ticks go by. The game stands still while a save opens.
+    fn runs(&self) -> bool {
+        self.opening.is_none() && (self.phase == "playing" || self.phase == "replay")
+    }
     /// The time of the next frame on the clock given to [`Self::frame`].
     pub fn wake(&self) -> f64 {
-        let active = self.phase == "playing" || self.phase == "replay";
+        let active = self.runs();
         if !self.ops.is_empty() || self.closing.waiting() || (!active && !self.events.is_empty()) {
             return 0.;
         }
@@ -1811,6 +1912,7 @@ impl Platform {
             if !self.ops.is_empty() {
                 self.runtime.game.settle();
             }
+            self.opened(Duration::ZERO);
             for op in std::mem::take(&mut self.ops) {
                 self.run(op);
             }
@@ -1828,7 +1930,7 @@ impl Platform {
         if !self.ready || self.hidden {
             return Ok(false);
         }
-        let active = self.phase == "playing" || self.phase == "replay";
+        let active = self.runs();
         if !self.cadence.due(time, active, !self.events.is_empty()) {
             return Ok(false);
         }
@@ -1838,7 +1940,7 @@ impl Platform {
         }
         self.previous = time;
         self.input.hub.advance_rumble(ms);
-        let playing = self.phase == "playing";
+        let playing = active && self.phase == "playing";
         let Sample { values, pulse } = self.poll_devices();
         let ui = std::mem::take(&mut self.events);
         self.last_input = values.clone();
@@ -1857,12 +1959,16 @@ impl Platform {
         let others = lock(&self.other_saves).clone();
         // Another version's save may fit. Only opening it shows that.
         let older = others.iter().find(|row| !self.slot_available && row["slot"] == "local" && row["refused"] == false).map(|row| row["tick"].clone());
+        let opening = self.opening.as_ref().map(|Waiting { opening, load, .. }| {
+            let [tick, ticks] = opening.progress();
+            json!({"kind":load.mode,"slot":load.slot,"tick":tick,"ticks":ticks})
+        });
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
-            "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
+            "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),"controller":self.input.hub.controller(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
-            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
-            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"progress":self.progress.progress.status,"touch":false,"quit":self.closing.model()});
+            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.clone()}else{json!("")},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
+            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"opening":opening,"progress":self.progress.progress.status,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }
@@ -1964,8 +2070,7 @@ impl Platform {
         self.camera_arm = camera_arm;
         let arrival = self.now();
         self.tick = tick;
-        let active = self.phase == "playing" || self.phase == "replay";
-        if sent.phase == self.phase && active {
+        if sent.phase == self.phase && self.runs() {
             self.resolution.present(frame, sent.ms, self.cadence.refresh);
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));
@@ -2009,6 +2114,7 @@ impl Platform {
         self.cursor.release();
         self.input.hub.stop();
         self.ready = false;
+        self.opening = None;
         self.phase = "failure".into();
         let _ = crate::storage::last_error(&self.data, reason, &self.build);
         // A failed launch has nothing to recover, and may follow a run that has.
@@ -2021,9 +2127,13 @@ impl Platform {
             return;
         }
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
-        let kept = self.saving.saves().keep_recovery(&data, self.resumed);
+        let mut saves = self.saving.saves();
+        let kept = saves.keep_recovery(&data, self.resumed);
+        // The state that the journal has of this run spares most of the replay.
+        let state = kept.as_ref().ok().and_then(|status| saves.state_file("recovery", status));
+        drop(saves);
         if let Some(journal) = self.journal.as_mut().filter(|_| kept.is_ok_and(|s| s["mode"] == "persistent")) {
-            journal.end(&self.saving);
+            journal.end(&self.saving, state);
         }
     }
     /// Keep what was played on disk, in case the program ends without a word.
@@ -2128,6 +2238,17 @@ mod tests {
         assert_eq!(control.pointer(json!({})),
             json!({"shift":false,"control":true,"ctrl":true,"alt":false,"meta":false}));
         assert_ne!(command.flags(), control.flags());
+    }
+
+    #[test]
+    fn a_save_meant_for_a_run_that_never_came_is_not_written() {
+        let load = |slot: &str| Op::Restore(Load { asked: slot.into(), slot: slot.into(), mode: "load", item: Value::Null, external: false, recovery: None });
+        let save = |slot: &str| Op::Save(slot.into());
+        let key = || Op::Rebind { reset: true, remap: None, reference: None, key: None, loading: false };
+        let mut ops = vec![save("camp"), load("local"), save("local"), key(), Op::Seek(4), load("last"), save("last")];
+        let loads: Vec<_> = without_loads(&mut ops).into_iter().map(|load| load.slot).collect();
+        assert_eq!(loads, ["local", "last"]);
+        assert!(matches!(&ops[..], [Op::Save(slot), Op::Rebind { .. }] if slot == "camp"));
     }
 
     #[test]

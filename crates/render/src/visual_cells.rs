@@ -52,6 +52,8 @@ pub(crate) struct ViewPiece {
     pub repeat: f32,
     /// As the packed instance of a live model holds it.
     pub wind: Option<art::visual::wind::Wind>,
+    /// It casts a shadow, or something unseen that stands for the model does.
+    pub casts: bool,
 }
 #[derive(Default)]
 pub(super) struct Cells {
@@ -458,6 +460,7 @@ impl Planner {
             home: Some(Home { cell: content.cell, rest: anchor.fallback, far: want.far }),
             parts: vec![],
             look: None,
+            dress: None,
             beat: Default::default(),
             hidden: false,
             breaks: false,
@@ -466,7 +469,7 @@ impl Planner {
         };
         let rtt: BTreeMap<&str, u32> = self.rtt_slots.iter().map(|(k, &v)| (k.as_str(), v)).collect();
         let mut slots = |v: &Visual| manifest.visuals.cells.get(&v.geometry_key()).map(|c| c.slot);
-        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, false, true, true, false, false, true, None, "Visual")?;
+        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, false, true, 0., true, false, false, true, None, "Visual")?;
         Ok(root)
     }
 
@@ -496,6 +499,7 @@ impl Planner {
             if !root.visible {
                 continue;
             }
+            let stands_for = root.parts.iter().any(|p| p.shadow_only);
             for part in root.parts.iter().filter(|p| !p.shadow_only) {
                 let model = &manifest.visuals.models[part.slot];
                 if model.morph_rows() > 0 {
@@ -515,7 +519,7 @@ impl Planner {
                     }
                     let place = piece.node.map_or(place, |n| place * pose.world[n]);
                     if let Some(piece) = solid(part, i, piece, place) {
-                        out.push(piece);
+                        out.push(ViewPiece { casts: piece.casts || stands_for, ..piece });
                     }
                 }
             }
@@ -593,5 +597,6 @@ fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece>
         roughness: m.roughness.clamp(0., 1.),
         repeat,
         wind: m.wind.and_then(|w| art::visual::wind::Wind::unpack(shading.packed() << 8 & 0x700 | w.pack())),
+        casts: part.casts && shading.casts_shadow != Some(false),
     })
 }

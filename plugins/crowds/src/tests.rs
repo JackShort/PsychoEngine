@@ -1809,7 +1809,7 @@ fn live_wgpu_pipelines_and_passes_validate_cleanly() {
     }
 
     card_turn::take();
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
         Err(e) => {

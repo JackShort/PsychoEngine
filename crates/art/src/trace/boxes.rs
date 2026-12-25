@@ -86,7 +86,8 @@ struct Bin {
 /// goes on with the next row. A leaf stores its opacity in `max[3]`, or the number of its plane
 /// row among `planes`, either with a half added where it is the ground, and its glow in
 /// `albedo[3]`. An inner row has 0 there, and -1 as its glow if all of its boxes are covered:
-/// triangles replace them, and rays that hit those skip it.
+/// triangles replace them, and rays that hit those skip it. Its red is 1 if one of its boxes is
+/// the ground, which rays look for farther away than for the others.
 pub fn flatten(out: &mut Vec<BoxProxy>, boxes: &[BoxProxy], planes: usize) {
     BoxTree::default().build(out, boxes, planes, None);
 }
@@ -423,7 +424,13 @@ fn fit_row(tree: &mut [BoxProxy], at: usize, first: usize) -> (f32, usize) {
     all.add(b.lo, b.hi);
     tree[at].min[..3].copy_from_slice(&all.lo);
     tree[at].max[..3].copy_from_slice(&all.hi);
+    tree[at].albedo[0] = ground_below(&tree[at + 1], &tree[second]);
     (all.cost(1), second)
+}
+/// The red of an inner row over these two.
+fn ground_below(a: &BoxProxy, b: &BoxProxy) -> f32 {
+    let has = |v: &BoxProxy| if v.max[3] == 0. { v.albedo[0] > 0. } else { v.max[3] > 1. && v.max[3].fract() > 0.25 };
+    f32::from(has(a) || has(b))
 }
 struct Walk<'a> {
     out: &'a mut Vec<BoxProxy>,
@@ -512,10 +519,13 @@ impl Walk<'_> {
         let many = sum.wrapping_sub(few);
         let (p, q) = if a.len() < b.len() { (few, many) } else { (many, few) };
         let p = self.node(a, left, None, depth + 1, p, old.map(|v| v.0));
+        let second = self.out.len();
         let q = self.node(b, right, None, depth + 1, q, old.map(|v| v.1));
         let end = self.out.len() as f32;
+        let red = ground_below(&self.out[start + 1], &self.out[second]);
         let row = &mut self.out[start];
         row.min[3] = end;
+        row.albedo[0] = red;
         if p && q {
             row.albedo[3] = -1.;
         }
@@ -633,6 +643,9 @@ mod tests {
                 let ground = if n.albedo[3] % 3. == 0. { 0.5 } else { 0. };
                 assert_eq!(n.max[3], n.albedo[3] + 2. + ground);
                 leaves += 1
+            } else {
+                let ground = hierarchy[i..end].iter().any(|n| n.max[3] >= 2. && n.max[3].fract() == 0.5);
+                assert_eq!(n.albedo[0], f32::from(ground));
             }
         }
         assert_eq!(leaves, data.len());
@@ -721,6 +734,7 @@ mod tests {
             let (a, b) = (&rows[at + 1], &rows[rows[at + 1].min[3] as usize]);
             assert!((0..3).all(|k| v.min[k] == a.min[k].min(b.min[k]) && v.max[k] == a.max[k].max(b.max[k])));
             assert_eq!(v.albedo[3] < 0., a.albedo[3] < 0. && b.albedo[3] < 0.);
+            assert_eq!(v.albedo[0], f32::from(rows[at + 1..after].iter().any(|v| v.max[3] == 1.5)));
             open.push(after);
         }
         let mut all: Vec<_> = boxes.iter().map(|v| mark(&leaf(v, 0))).collect();
@@ -736,6 +750,8 @@ mod tests {
         data.iter_mut().step_by(4).for_each(|v| v.max[3] = -1. - v.max[3]);
         // Two boxes that are the same.
         data[7] = data[1500];
+        // The ground, in one corner.
+        data.iter_mut().filter(|v| v.min[0] < -8. && v.min[2] < -1.).for_each(|v| *v = v.ground());
         let head = vec![BoxProxy::default(); 9];
         let words = |v: &[BoxProxy]| bytemuck::cast_slice::<_, [u32; 12]>(v).to_vec();
         let (mut tree, mut rows, mut card) = (BoxTree::default(), vec![], vec![]);

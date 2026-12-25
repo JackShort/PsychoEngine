@@ -1,6 +1,6 @@
 // Static player for an authored game. Only the local worker can advance, save,
 // restore or replay the simulation. DOM state never becomes part of a recording.
-import {PlayerInput,keyName,padName} from './dom-input.mjs'
+import {PlayerInput,keyName} from './dom-input.mjs'
 import {afterRules} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
@@ -118,6 +118,8 @@ function wait(heading){
 }
 function menu(){
   const rewind=['paused','replay','result'].includes(mode)
+  // After a lost graphics device its run would come up behind the menu.
+  if(operation?.item)post('leaveSave')
   replay=null;operation=null
   phase('menu')
   if(rewind){
@@ -364,12 +366,28 @@ function start(item,watch=false){
   gesture(!watch)
   if(item)post('restore',{record:item.record,state:item.state,id})
   else post('reset',{id,seed:game.seed,seat:0})
-  progress.start(!!item,item?.slot==='imported')
+  // A save opens in slices, and the run before it is there until `restored` comes.
+  if(!item)progress.start()
+}
+// The game goes on as it stood, unless the save was open before the worker heard of this.
+let left
+let shown=0
+function turnBack(e){
+  // A second press on Continue does not mean the button that came up in between. Escape does.
+  if(!operation?.item||e&&now()-shown<400)return
+  post('leaveSave')
+  left=operation;operation=null
+  comeBack(left)
+}
+function comeBack({previous}){
+  if(previous==='paused'){phase('playing');pause()}
+  else menu()
 }
 function opened(id){
-  if(operation?.id!==id)return
-  const {item,watch}=operation
-  operation=null
+  const one=operation??left
+  if(one?.id!==id)return
+  const {item,watch}=one
+  operation=left=null
   tick=lastAuto=hud.tick
   run++
   cut=true
@@ -482,12 +500,22 @@ function keys(){
       announce('captureHint','Press a key, tap a modifier or hold it with a key or click for '+b.label+'.')
     }
     const other=document.createElement('small')
-    const pad=b.axis==null?padName(b.button):b.axis<2?'Left stick':'Right stick'
+    const pad=b.axis==null?input.padNames[b.button]:b.axis<2?'Left stick':'Right stick'
     const pointer=['Left click','Middle click','Right click'][b.mouse]
     other.textContent=[...b.keys.slice(1).map(keyName),pointer,pad].filter(Boolean).join(' · ')
     row.append(b.label,other,button)
     $('keys').append(row)
   }
+}
+function how(){
+  announce('how',[ui.tips,config.controls?.look?'Drag to look around.':'','Escape or '+input.padNames[9]+' pauses the game.'].filter(Boolean).join(' '))
+}
+// Another controller is in use, and its buttons may have other names.
+function padChanged(){
+  if(!panel.open||$('bindings').hidden||capture)return
+  const ref=document.activeElement?.dataset.ref
+  keys();how()
+  if(ref)[...$('keys').querySelectorAll('button')].find(b=>b.dataset.ref===ref)?.focus()
 }
 function showPanel(page){
   const pages={options:'Settings',bindings:'Controls',records:'Saves & replays'}
@@ -496,7 +524,7 @@ function showPanel(page){
   announce('panelStatus','')
   if(page==='bindings'){
     keys()
-    announce('how',[ui.tips,config.controls?.look?'Drag to look around.':'','Escape or Start pauses the game.'].filter(Boolean).join(' '))
+    how()
   }else if(page==='records')showSlots()
   panel.showModal()
   panel.scrollTop=0
@@ -507,6 +535,7 @@ function back(){
     capture=null
     announce('captureHint','Change cancelled.')
   }else if(panel.open)panel.close()
+  else if(operation)turnBack()
   else if(mode==='replay')menu()
   else if(mode==='paused')$('resume').click()
   else if(mode==='playing')pause()
@@ -566,6 +595,8 @@ function bindPage(){
     else if(resumeSlot())start(resumeSlot())
   }
   $('pause').onclick=pause
+  $('turnBack').onclick=turnBack
+  $('turnBack').onkeydown=e=>{if(e.repeat&&e.key==='Enter')e.preventDefault()} // Held since Continue.
   $('home').onclick=$('leaveReplay').onclick=menu
   $('save').onclick=()=>post('save',{id:'manual'})
   $('audio').onclick=()=>{
@@ -621,7 +652,7 @@ function configure(data){
   const saved=storage.read('arcade.keys.'+game.id)
   if(saved&&typeof saved==='object'&&!Array.isArray(saved))prefs.keys=saved
   readSlots()
-  input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard})
+  input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard,pad:padChanged})
   display=new Display(ui,prefs,input)
   audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule)
   const mixer=audio
@@ -733,17 +764,24 @@ function receive({data:d}){
     case 'frame':receivedFrame(d);break
     case 'state':changed(d);break
     case 'progress':progress.take(d.write);break
-    case 'reset':case 'restored':progress.begun();opened(d.id);break
+    case 'opening':
+      $('load').value=d.tick/d.ticks
+      if(operation&&$('turnBack').hidden){$('actions').hidden=$('turnBack').hidden=false;shown=now();$('turnBack').focus()}
+      break
+    case 'restored':progress.start(true,(operation??left)?.item?.slot==='imported') // And on as after a reset.
+    case 'reset':progress.begun();opened(d.id);break
     case 'snapshot':store(d);break
     case 'seeked':seeked(d);break
     case 'invalid':{
+      if(!operation&&left?.id===d.id)break
       progress.failed()
       const other=operation?.item&&String(d.reason).includes('other_version')
       if(other)refuse(operation.item)
       else if(operation?.item)operation.item.invalid=true
       if(other)foreignTold=true
-      if(operation?.previous==='paused'){phase('playing');pause();operation=null}
-      else menu()
+      const from=operation
+      operation=null
+      comeBack(from??{})
       notice(other?'This save is from another version of the game and does not fit this one. It stays stored.':'This recording could not be restored. '+d.reason,other?8000:4400);break
     }
     case 'statistics':metrics.graphics={frame:d.frame,internal:d.internal,bytes:d.bytes,gi:d.gi,profile:d.profile};break

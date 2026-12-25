@@ -26,7 +26,7 @@ use wgpu::{
 use world::climate::{ResolvedClouds, Weather};
 
 /// Raw WGSL source for planet-scale volumetric clouds.
-pub const CLOUDS_WGSL: &str = include_str!("../shaders/clouds.wgsl");
+pub const CLOUDS_WGSL: &str = world::wgsl!("../shaders/clouds.wgsl");
 
 /// Compiled-in `pe-atmosphere` volumetric cloud backend registered with core `render`.
 #[derive(Clone, Copy, Debug, Default)]

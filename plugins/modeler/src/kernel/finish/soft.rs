@@ -1,5 +1,6 @@
 //! Plastics, rubber, fibres, hides and skin.
 use super::{
+    motif::{BLOOM, GRAIN, LEAF, LINE, PEBBLE, THREAD, TOW},
     noise::{Spot, around, cells, cloud, haze, holds, random, scratches, smooth},
     surface::{Film, Recipe, Site},
 };
@@ -8,7 +9,7 @@ use glam::Vec3;
 pub fn plastic(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // Moulds are etched so that parts look even: a fine, regular grain.
-    let grain = cells(s.q / 0.0011, 0.8, seed + 1);
+    let grain = cells(s.q / GRAIN, 0.8, seed + 1);
     let shown = holds(0.0016, s.texel);
     let hand = haze(s.q, 0.07, 4, 0.55, seed + 2, s.texel) - 0.5;
     let rough = base.rough + hand * 0.10;
@@ -27,7 +28,7 @@ pub fn plastic(r: &Recipe, s: &Site, base: Film) -> Film {
 
 pub fn rubber(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
-    let grain = cloud(s.q, 0.0024, 3, 0.7, seed + 1, s.texel);
+    let grain = cloud(s.q, BLOOM, 3, 0.7, seed + 1, s.texel);
     // Rubber blooms: a grey film that hands and roads rub away.
     let bloom = haze(s.q, 0.05, 5, 0.6, seed + 2, s.texel);
     let f = Film {
@@ -42,7 +43,7 @@ pub fn rubber(r: &Recipe, s: &Site, base: Film) -> Film {
 
 pub fn carbon(r: &Recipe, s: &Site, base: Film) -> Film {
     // A two by two twill of flat tows under clear resin.
-    let tow = 0.0032;
+    let tow = TOW;
     let (p, n) = (s.flat(s.p, s.n) / tow).snap(4);
     let (i, j) = (p.x.floor(), p.y.floor());
     let turn = n.as_vec3();
@@ -64,9 +65,9 @@ pub fn leather(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // Pebbles of two sizes between fine folds.
     let warp = Vec3::splat(cloud(s.q, 0.02, 2, 0.5, seed + 1, s.texel)) * 0.0012;
-    let big = cells((s.q + warp) / 0.0036, 1., seed + 2);
+    let big = cells((s.q + warp) / PEBBLE, 1., seed + 2);
     let small = cells((s.q - warp) / 0.0015, 1., seed + 3);
-    let (a, b) = (holds(0.0036, s.texel), holds(0.0015, s.texel));
+    let (a, b) = (holds(PEBBLE, s.texel), holds(0.0015, s.texel));
     let top = smooth(0.0, 0.32, big.border()) * a + (1. - a) * 0.75;
     let fine = smooth(0.0, 0.35, small.border()) * b + (1. - b) * 0.75;
     // Use presses soft, dark hollows into it.
@@ -91,7 +92,7 @@ pub fn leather(r: &Recipe, s: &Site, base: Film) -> Film {
 pub fn fabric(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // A plain weave: threads pass over and under by turns.
-    let thread = 0.0021;
+    let thread = THREAD;
     let bend = cloud(s.q, 0.05, 2, 0.5, seed + 1, s.texel) * 0.004;
     let (p, turn) = ((s.flat(s.p, s.n) + bend) / thread).snap(2);
     let (i, j) = (p.x.floor(), p.y.floor());
@@ -121,7 +122,7 @@ pub fn fabric(r: &Recipe, s: &Site, base: Film) -> Film {
 pub fn foliage(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     // One leaf grows from each cell. Of those over a point the highest shows.
-    const CELL: f32 = 0.024;
+    const CELL: f32 = LEAF;
     let (p, turn) = (s.q / CELL).snap(1);
     let (i, f) = (p.floor().as_ivec3(), p - p.floor());
     let (u, v) = s.m.any_orthonormal_pair();
@@ -174,7 +175,7 @@ pub fn skin(r: &Recipe, s: &Site, base: Film) -> Film {
     let seed = r.seed;
     let pore = cells(s.q / 0.0013, 1., seed + 1);
     let shown = holds(0.0015, s.texel);
-    let line = cells(s.q * Vec3::new(1., 0.6, 1.) / 0.0032, 1., seed + 2);
+    let line = cells(s.q * Vec3::new(1., 0.6, 1.) / LINE, 1., seed + 2);
     let flush = cloud(s.q, 0.06, 4, 0.55, seed + 3, s.texel);
     let blotch = haze(s.q, 0.012, 4, 0.6, seed + 4, s.texel) - 0.5;
     let spot = cells(s.q / 0.011, 1., seed + 5);
@@ -182,7 +183,7 @@ pub fn skin(r: &Recipe, s: &Site, base: Film) -> Film {
     // Blood shows as less green and blue.
     let red = Vec3::new(1., 1. - 0.10 * flush - 0.10 * blotch - 0.10 * s.edge, 1. - 0.12 * flush - 0.14 * blotch - 0.12 * s.edge);
     let color = base.color * red * (1. + blotch * 0.10) * (Vec3::ONE - Vec3::new(0.30, 0.42, 0.5) * freckle * 0.6);
-    let fold = smooth(0.12, 0., line.border()) * holds(0.0032, s.texel);
+    let fold = smooth(0.12, 0., line.border()) * holds(LINE, s.texel);
     Film {
         color: color * (1. - 0.10 * fold) * Vec3::new(1., 0.9, 0.88).lerp(Vec3::ONE, s.sky),
         rough: (base.rough + blotch * 0.12 + 0.05 * fold).clamp(0.3, 0.8),

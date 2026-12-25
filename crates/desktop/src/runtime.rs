@@ -1531,6 +1531,15 @@ impl DesktopSwapPlan {
             .filter(|k| k.starts_with("scenery/") && k.ends_with(".mesh"))
             .any(|k| current.sha256(k) != next.sha256(k));
         let scenery_changed = current.sha256("scenery.json") != next.sha256("scenery.json");
+        // A page has its contents for a name, so two models that change places leave all files
+        // as they are, and only the list tells which number stands for which.
+        let geometry_changed = geometry_changed || scenery_changed && {
+            let pages = |bundle: &Bundle| -> Option<Vec<(Value, Value)>> {
+                let list: Value = serde_json::from_str(&bundle.text("scenery.json").ok()?).ok()?;
+                Some(list["pages"].as_array().into_iter().flatten().map(|p| (p["id"].clone(), p["digest"].clone())).collect())
+            };
+            pages(current).is_none_or(|list| pages(next) != Some(list))
+        };
         let sky_changed = current.sha256("world.sky") != next.sha256("world.sky");
         let any_material_changed = virtual_pages_changed
             || current
@@ -2075,11 +2084,23 @@ impl Runtime {
         let cache_file = world::levels::stream::cooked::FILE;
         let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
         launch.end("files", render::timestamp());
-        let source = parse(&world);
-        crate::crash::settings(&source["game"]);
-        let virtual_cache_bytes = virtual_cache_limit(&source["game"]["budgets"]);
-        let game = Game::with_navigation(&world, &code, &tiles)?;
+        // Both read the whole world, which takes a tenth of a second or more
+        // each for a large one.
+        let (source, game) = std::thread::scope(|scope| {
+            let source = std::thread::Builder::new()
+                .name("game settings".into())
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    let source = parse(&world);
+                    crate::crash::settings(&source["game"]);
+                    source
+                });
+            let game = Game::with_navigation(&world, &code, &tiles);
+            let source = source.map_err(|e| e.to_string())?.join();
+            Ok::<_, String>((source.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), game?))
+        })?;
         drop(tiles);
+        let virtual_cache_bytes = virtual_cache_limit(&source["game"]["budgets"]);
         let (tx, rx) = channel();
         let mut this = Self {
             window,
@@ -2173,9 +2194,12 @@ impl Runtime {
             {
                 return Err("Level index mismatch".into());
             }
-            for e in this.source["scene"]["entities"].as_array().into_iter().flatten() {
-                if let Some(id) = e["id"].as_str() {
-                    this.level_catalog.insert(id.into(), e.clone());
+            // `select_level` puts back the ones of the level.
+            if let Value::Array(entities) = this.source["scene"]["entities"].take() {
+                for e in entities {
+                    if let Some(id) = e["id"].as_str() {
+                        this.level_catalog.insert(id.into(), e);
+                    }
                 }
             }
             this.level_terrain = this.source["game"]["terrain"].clone();
@@ -2273,10 +2297,6 @@ impl Runtime {
         self.arm = None;
         self.arm_active = false;
         if let Some(bundle) = bundle {
-            self.next_generation();
-            self.held.clear();
-            self.held.insert(0);
-            self.failed.clear();
             self.select_level();
             // Keep the interface's named lens list in step with resident scenery.
             let cameras = lenses(&self.source["scene"]["entities"])
@@ -2287,18 +2307,25 @@ impl Runtime {
                 })
                 .collect();
             self.events.push(Event::LevelCameras(cameras));
-            self.level_prefix = bundle.prefix;
-            self.scenery = bundle.scenery;
-            self.scenery_text = bundle.raw;
-            self.base = bundle.base;
-            self.coarse = bundle.materials;
-            self.sky = bundle.sky;
-            let resident = self
-                .view
-                .as_mut()
-                .and_then(View::spatial)
-                .map(|r| r.resident_materials());
-            self.queue_materials(resident);
+            // What is here and on its way goes on in the same world.
+            if !bundle.kept {
+                self.next_generation();
+                self.held.clear();
+                self.held.insert(0);
+                self.failed.clear();
+                self.level_prefix = bundle.prefix;
+                self.scenery = bundle.scenery;
+                self.scenery_text = bundle.raw;
+                self.base = bundle.base;
+                self.coarse = bundle.materials;
+                self.sky = bundle.sky;
+                let resident = self
+                    .view
+                    .as_mut()
+                    .and_then(View::spatial)
+                    .map(|r| r.resident_materials());
+                self.queue_materials(resident);
+            }
         }
         self.must_refresh = true;
         self.rebuild_level = true;
@@ -3870,10 +3897,9 @@ impl Runtime {
         self.navigate(|next| next.seek(tick).map(|_| ()), None)?;
         Ok(self.game.tick())
     }
-    /// Returns the tick the recording reaches. With `rewind` the game is
-    /// left at tick zero so the recording can be watched. `state` is what `build` kept beside
-    /// the recording. An empty one costs a replay.
-    pub fn restore(&mut self, record: &str, state: &[u8], build: &str, rewind: bool, interface: Option<&str>) -> Res<u32> {
+    /// Go on with the run of a save, which `Opening` gave. Returns its tick. With `rewind` the
+    /// game is left at tick zero so the recording can be watched.
+    pub fn restore(&mut self, run: world::Run<world::Resting>, rewind: bool, interface: Option<&str>) -> Res<u32> {
         let mut until = 0;
         let has_ui = self.interface.is_some();
         let mut commit = |view: &mut View| -> Res<()> {
@@ -3888,7 +3914,7 @@ impl Runtime {
         };
         self.navigate(
             |next| {
-                next.open_save(record, state, build)?;
+                next.take_run(run.wake()?)?;
                 until = next.tick();
                 if rewind {
                     next.seek(0)?;
@@ -4791,6 +4817,34 @@ mod tests {
         let oak = DesktopSwapPlan::between(&p1, &p2, &LiveSwapOptions::default());
         assert_eq!(oak.steps, vec![DesktopSwapStep::ModelSwap { keep_collider: false }]);
         drop((oak1, oak2));
+
+        // Two models that change places have the same files as before. Only the list of pages tells.
+        let placed = |name: &str, build: &str, list: &[u8]| {
+            write_bundle(
+                name,
+                build,
+                Some("spatial"),
+                &[
+                    ("world.json", world_v1.as_bytes()),
+                    ("orders.psbc", b"code-v1"),
+                    ("scenery.json", list),
+                    ("scenery/foundation.mesh", b"mesh-v1"),
+                    ("scenery/aa.mesh", b"mesh-a"),
+                    ("scenery/bb.mesh", b"mesh-b"),
+                    ("interface.pui", b"ui-v1"),
+                ],
+            )
+        };
+        let (before, b_before) = placed("plan-order-1", "b10", br#"{"pages":[{"id":32,"digest":"aa"},{"id":33,"digest":"bb"}]}"#);
+        let (after, b_after) = placed("plan-order-2", "b11", br#"{"pages":[{"id":32,"digest":"bb"},{"id":33,"digest":"aa"}]}"#);
+        let (look, b_look) = placed("plan-order-3", "b12", br#"{"pages":[{"id":32,"digest":"aa"},{"id":33,"digest":"bb"}],"materials":[1]}"#);
+        let order = DesktopSwapPlan::between(&b_before, &b_after, &LiveSwapOptions::default());
+        assert_eq!(order.steps, vec![DesktopSwapStep::ModelSwap { keep_collider: false }]);
+        let order = DesktopSwapPlan::between(&b_before, &b_look, &LiveSwapOptions::default());
+        assert_eq!(order.steps, vec![DesktopSwapStep::MaterialSwap]);
+        for dir in [before, after, look] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         // 3. Combined scene + program + UI + param change plans all four without restart.
         let (d3, b3) = write_bundle(

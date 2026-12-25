@@ -109,11 +109,11 @@ All are optional fields of `game.budgets.rendering`:
 
 Projects written before the pools existed keep working. `gpuBudgetMiB` used to be the number that saved shadows were taken from after everything else. A large value there was the way to get them above 1080p. That is no longer needed, because the shadow pool has its own room. The value now only limits, and can be removed.
 
-## Build ceilings: desktop-only vs web
+## Build ceilings
 
-Projects targeting desktop only (`game.budgets.target = "native"`, or the `"desktop"`, `"native"` or `"ultra"` profiles) are cooked with desktop build ceilings instead of browser/WebGPU minimum limits:
+A project with `game.budgets.target = "web"` keeps to what every browser takes. All others, also with the default `"any"`, have the ceilings of desktop games. The players accept the same as the cooker. What a graphics card can hold is checked when a level loads, and the message names the size.
 
-| Build ceiling | Portable / web (`"any"`, `"web"`) | Desktop-only (`"native"`) |
+| Build ceiling | `"web"` | `"any"`, `"native"` |
 | --- | --- | --- |
 | Detail pages per level | 1,024 (IDs `32..1055`) | 1,048,576 (IDs `32..1048607`) |
 | Clustered placed nodes / groups | 1,048,576 / 16,384 | 4,194,304 / 65,535 |

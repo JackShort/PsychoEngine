@@ -143,7 +143,7 @@ impl Physics {
         self.remove_many(&gone)?;
         for ((entity, body, translation, rotation), change) in all.into_iter().zip(changes) {
             if let Some(body) = body {
-                self.insert_shared(entity, body, translation, rotation)?;
+                self.insert_made(entity, &body, translation, rotation)?;
                 self.0.aside().piece_owners.insert(entity.into(), entity.into());
             }
             let version = self.shape_version(entity) + 1;

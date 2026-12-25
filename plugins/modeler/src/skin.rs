@@ -2,6 +2,7 @@
 //! that baked maps become.
 use crate::kernel::{
     bake::{Baked, Look, Map},
+    finish::ray::{self, Scene},
     mesh::Mesh,
 };
 use anyhow::Result;
@@ -22,6 +23,43 @@ pub fn bound(p: &Piece) -> Option<&'static str> {
         () if m.layer_map.is_some() => Some("it has a second layer"),
         () if m.stretched_map.is_some() || m.compressed_map.is_some() => Some("it has wrinkles"),
         () => None,
+    }
+}
+
+/// Whether light passes through a piece and nothing else keeps it from having
+/// its maps from a baker.
+pub fn clear(p: &Piece) -> bool {
+    let m = &p.material;
+    let plain = m.cutoff <= 0. && m.material_ref.is_none() && m.wind.is_none() && p.tress.is_none() && m.layer_map.is_none();
+    plain && (m.blend || m.shading.is_some_and(|s| s.transmission() > 0.))
+}
+/// All that light does not pass through, to look for behind glass.
+pub struct Behind {
+    scene: Scene,
+    /// The triangle of the mesh that each one is.
+    of: Vec<u32>,
+    lift: f32,
+}
+impl Behind {
+    pub fn new(mesh: &Mesh, solid: impl Fn(u32) -> bool) -> Self {
+        let of: Vec<u32> = (0..mesh.triangles.len() as u32).filter(|&t| solid(mesh.material(t as usize))).collect();
+        let scene = Scene::new(&of.iter().map(|&t| mesh.triangles[t as usize].map(|i| mesh.positions[i as usize])).collect::<Vec<_>>());
+        Self { scene, of, lift: mesh.bounds().map_or(1., |b| b.size().length()) as f32 * 1e-5 }
+    }
+    /// The triangle that a look from `p` meets, where, and how far off.
+    fn look(&self, p: Vec3, way: Vec3) -> Option<(usize, [f32; 2], f32)> {
+        self.scene.first(p + way * self.lift, way, f32::INFINITY, |_, _| true).map(|h| (self.of[h.triangle as usize] as usize, h.at, h.distance))
+    }
+    /// How much of what one sees through a triangle is something. None for one
+    /// that hardly shows from outside, such as the inner side of a pane.
+    pub fn backs(&self, mesh: &Mesh, t: usize) -> Option<f32> {
+        let [a, b, c] = mesh.corners(t).map(|p| p.as_vec3());
+        let (p, n) = ((a + b + c) / 3., mesh.cross(t).normalize_or_zero().as_vec3());
+        (self.open(p, n) > 0.5).then(|| 1. - self.open(p, -n))
+    }
+    /// How much of the sky a place sees.
+    fn open(&self, p: Vec3, n: Vec3) -> f32 {
+        ray::open(&self.scene, &[(p, n)], 24, self.lift * 1e9, self.lift)[0]
     }
 }
 
@@ -87,6 +125,38 @@ impl Skin {
                 out.open = color[0] * color[0];
             }
             out
+        }
+    }
+    /// The same for a surface that takes the place of glass: what lies behind
+    /// it shows through, in the little light that comes in there.
+    pub fn glazed<'a>(&'a self, mesh: &'a Mesh, bright: f32, behind: &'a Behind) -> impl Fn(usize, [f32; 2], f32) -> Look + Sync + 'a {
+        let paint = self.paint(mesh, bright);
+        let none = Finish::default();
+        move |t, at, span| {
+            let mut own = paint(t, at, span);
+            let m = self.list.get(mesh.material(t) as usize).unwrap_or(&none);
+            let through = m.shading.map_or(0., |s| s.transmission()).max(if m.blend { 1. - m.color[3] } else { 0. });
+            if through <= 0. {
+                return own;
+            }
+            let place = |t: usize, at: [f32; 2]| {
+                let [a, b, c] = mesh.corners(t).map(|p| p.as_vec3());
+                a + (b - a) * at[0] + (c - a) * at[1]
+            };
+            let n = mesh.cross(t).normalize_or_zero().as_vec3();
+            let seen = behind.look(place(t, at), -n).map(|(o, w, _)| {
+                let face = mesh.cross(o).normalize_or_zero().as_vec3();
+                let look = paint(o, w, span);
+                (look, behind.open(place(o, w), if face.dot(n) < 0. { -face } else { face }))
+            });
+            let tint = if m.blend { Vec3::ONE } else { own.color };
+            let (color, glow) = seen.map_or((Vec3::ZERO, Vec3::ZERO), |(l, open)| (l.color * tint * open, l.glow * tint));
+            // What part of it is no glass has a colour of its own.
+            let solid = m.shading.filter(|s| s.transmission() > 0.).map_or(1. - through, |s| 1. - s.weight.clamp(0., 1.));
+            own.color = own.color * solid + color * through;
+            own.glow = own.glow * (1. - through) + glow * through;
+            own.metal *= 1. - through;
+            own
         }
     }
 }

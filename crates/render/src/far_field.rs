@@ -16,6 +16,7 @@ mod stream_cells;
 use stream_cells::*;
 #[path = "far_stands.rs"]
 mod stands;
+pub(crate) use stands::casts::View as CastView;
 
 const SKIRT: f32 = 3.0;
 const TERRAIN_BYTES: u64 = 24;
@@ -74,11 +75,12 @@ pub(crate) struct Pipelines {
     proxy_horizon: RenderPipeline,
     stand: RenderPipeline,
     stand_horizon: RenderPipeline,
+    /// The shadows of distant models.
+    cast: RenderPipeline,
     /// Of the attachments they draw into.
     formats: &'static [TextureFormat],
 }
 struct Gpu {
-    plain: Pipelines,
     uniform: Buffer,
     layout: w::BindGroupLayout,
     terrain: Option<(Buffer, Buffer, u32)>,
@@ -289,6 +291,11 @@ impl Field {
     pub(crate) fn awaited_pages(&self) -> &[u32] {
         self.stands.pages()
     }
+    /// Cells around the camera whose models are not known yet.
+    #[cfg(test)]
+    pub(crate) fn unknown(&self) -> usize {
+        self.stands.progress().0.1
+    }
     /// Keep only what the next `cell_wants` asks for.
     pub(crate) fn narrow(&mut self) {
         self.narrow = true;
@@ -465,13 +472,14 @@ impl Pipelines {
             proxy_horizon: make("proxy_horizon", &proxy),
             stand: make("stand", &stand),
             stand_horizon: make("stand_horizon", &stand),
+            cast: stands::casts::pipeline(d),
             formats,
         }
     }
 }
 
 impl Field {
-    fn create(d: &Device, formats: &'static [TextureFormat]) -> Gpu {
+    fn create(d: &Device) -> Gpu {
         let uniform = d.create_buffer(&w::BufferDescriptor {
             label: Some("far field"),
             size: std::mem::size_of::<Uniform>() as u64,
@@ -486,7 +494,6 @@ impl Field {
             )
         });
         Gpu {
-            plain: Pipelines::new(d, formats, false),
             uniform,
             layout: layout(d),
             terrain: None,
@@ -698,11 +705,28 @@ impl Field {
     pub(crate) fn stand_all(&mut self) {
         self.stands.all = true;
     }
+    /// The shadows of distant models in the sun cascades of this frame, as a
+    /// part of the fingerprints of what stands still there.
+    pub(crate) fn cast(&mut self, d: &Device, q: &w::Queue, visuals: Option<&crate::visual::Visuals>, views: [CastView; crate::cascades::CASCADES], state: &mut ShadowState) {
+        for (k, (found, count)) in self.stands.cast(d, q, visuals, views).into_iter().enumerate().filter(|(_, v)| v.1 > 0) {
+            for hash in [&mut state.static_hashes[k], &mut state.static_places[k]] {
+                *hash = hash.wrapping_mul(0x100000001b3) ^ found;
+            }
+            state.static_counts[k] += count;
+        }
+    }
+    /// Draw them with the still casters of a cascade.
+    pub(crate) fn draw_casts(&self, pass: &mut w::RenderPass<'_>, pipelines: Option<&Pipelines>, cascade: usize) {
+        if let Some(p) = pipelines {
+            self.stands.draw_casts(pass, &p.cast, cascade);
+        }
+    }
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera. `frame` holds
     /// the frame and its light, and `lit` also draws the light of its lamps.
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, frame: &w::BindGroup, lit: Option<&Pipelines>) {
-        let Some(g) = &self.gpu else { return };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, frame: &w::BindGroup, plain: Option<&Pipelines>, lit: Option<&Pipelines>) {
+        let (Some(g), Some(plain)) = (&self.gpu, plain) else { return };
         if self.reach == 0. {
             return;
         }
@@ -760,7 +784,7 @@ impl Field {
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
-        let p = lit.filter(|_| f.counts[2] > 0).unwrap_or(&g.plain);
+        let p = lit.filter(|_| f.counts[2] > 0).unwrap_or(plain);
         pass.set_bind_group(0, frame, &[]);
         let layers = [(&p.near, &p.proxy, &p.stand), (&p.horizon, &p.proxy_horizon, &p.stand_horizon)];
         let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
@@ -804,6 +828,17 @@ impl Field {
     }
 }
 
+/// Whether a page can have cells no farther than `reach` from another.
+fn within(page: [i32; 2], focus: C3, reach: i32) -> bool {
+    (0..2).all(|i| (page[i] - focus[i * 2].div_euclid(16)).abs() <= reach / 16 + 1)
+}
+
+/// The cell column that an eye stands over, and the layer that it sees.
+fn place(world: &world::levels::stream::World, origin: C3, eye: [f32; 3]) -> C3 {
+    let focus = world::levels::cells::Address::new(origin, eye, world.size()).map_or(origin, |a| a.cell);
+    [focus[0], world.layer_under(origin, eye), focus[2]]
+}
+
 impl Renderer {
     pub(crate) fn prepare_cells(&mut self, game: &Game, alpha: f32) {
         let (Some(region), Some(live)) = (
@@ -826,11 +861,13 @@ impl Renderer {
         let release_dist = world.stream.release(size) as f32;
         let far_dist = (far.cells * size) as f32;
         let formats = self.program.signals.formats();
-        match &mut self.cells.gpu {
-            None => self.cells.gpu = Some(Field::create(&self.device, formats)),
-            // A later level brought another attachment.
-            Some(g) if !g.plain.fit(formats) => g.plain = Pipelines::new(&self.device, formats, false),
-            _ => {}
+        // The game opened with them, unless a later level brought another
+        // attachment or an edit made this a streamed world.
+        if !self.program.ground.as_ref().is_some_and(|p| p.fit(formats)) {
+            self.program.ground = Some(Pipelines::new(&self.device, formats, false));
+        }
+        if self.cells.gpu.is_none() {
+            self.cells.gpu = Some(Field::create(&self.device));
         }
         self.cells.lamps |= self.frame.counts[2] > 0;
         let f = &self.frame;
@@ -860,19 +897,21 @@ impl Renderer {
         field.sync_asset_gpu_buffers(&self.device);
 
         let live_set = cells.iter().copied().collect::<BTreeSet<_>>();
+        // Other pages wait for a camera that comes to them.
+        let reach = far.cells as i32 + 16;
         let signature = hash(&(
             origin,
             &cells,
-            field.pages.keys().collect::<Vec<_>>(),
+            field.pages.keys().filter(|k| within(k.0, focus, reach)).collect::<Vec<_>>(),
             field.packs.keys().collect::<Vec<_>>(),
             [focus[0], focus[2], layer],
         ));
         if signature != field.signature {
             field.signature = signature;
-            let near = |c: C3| live_set.contains(&c) && field.packs.contains_key(&c);
+            let whole = |c: C3| live_set.contains(&c) && field.packs.contains_key(&c);
             let mut vb = vec![];
             let mut ib = vec![];
-            for ((page, y), p) in &field.pages {
+            for ((page, y), p) in field.pages.iter().filter(|(k, _)| within(k.0, focus, reach)) {
                 if p.size != size {
                     continue;
                 }
@@ -930,8 +969,8 @@ impl Renderer {
                         ((gz + n / 2 + p.stride * lod / 2).div_euclid(n)) as i32,
                     ];
                     shows[(c[2].rem_euclid(16) * 16 + c[0].rem_euclid(16)) as usize]
-                        && !near(c)
-                        && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= far.cells as i32 + 16
+                        && !whole(c)
+                        && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= reach
                 };
                 grid(&mut vb, &mut ib, w, &at, &keep);
             }
@@ -1314,7 +1353,8 @@ impl Renderer {
     #[wasm_bindgen(js_name = cellWants)]
     pub fn cell_wants(&mut self, game: &Game) -> String {
         let eye = self.frame.eye;
-        self.cell_wants_at(game, eye.x, eye.y, eye.z)
+        let ahead = game.run.views_ahead();
+        self.cell_wants_from(game, std::iter::once([eye.x, eye.y, eye.z]).chain(ahead).collect())
     }
 
     /// Geometry pages that the models of the live cells still lack. Needs no draw, so that the
@@ -1332,6 +1372,13 @@ impl Renderer {
     /// Query that eye without changing the renderer history or advancing time.
     #[wasm_bindgen(js_name = cellWantsAt)]
     pub fn cell_wants_at(&mut self, game: &Game, x: f32, y: f32, z: f32) -> String {
+        self.cell_wants_from(game, vec![[x, y, z]])
+    }
+}
+
+impl Renderer {
+    /// What the first of `eyes` still lacks, then the others. Whatever any of them sees stays.
+    fn cell_wants_from(&mut self, game: &Game, eyes: Vec<[f32; 3]>) -> String {
         let (Some(region), Some(live)) = (
             game.run.stream_region(),
             game.run.active_level().and_then(|a| a.stream.as_ref()),
@@ -1340,40 +1387,46 @@ impl Renderer {
         };
         let w = &region.world;
         let origin = live.origin;
-        let focus = world::levels::cells::Address::new(origin, [x, y, z], w.size())
-            .map(|a| a.cell)
-            .unwrap_or(origin);
-        let layer = w.layer_under(origin, [x, y, z]);
+        let mut places = eyes.into_iter().map(|eye| place(w, origin, eye)).collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        places.retain(|p| seen.insert(*p));
         let page = |v: i32| v.div_euclid(16);
         let paged = w.count() > PAGED_MANIFEST_THRESHOLD;
+        let apart = |p: [i32; 2], q: [i32; 2]| (p[0] - q[0]).abs().max((p[1] - q[1]).abs());
 
-        // Only pages that hold at least one cell of the world exist.
-        let pages = w.shown_pages(focus, w.stream.far.cells as i32, layer);
+        // Only pages that hold at least one cell of the world exist. Those of the picture come
+        // first, and of each place the nearest.
+        let mut pages: Vec<([i32; 2], i32)> = vec![];
+        let mut now = 0;
         let mut cells = live.cells();
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let (x, z) = (focus[0] + dx, focus[2] + dz);
-                if let Some(c) = w.shown(x, z, layer).map(|y| [x, y, z])
-                    && !cells.contains(&c)
-                {
-                    cells.push(c);
+        for (i, focus) in places.iter().enumerate() {
+            let mut around = w.shown_pages(*focus, w.stream.far.cells as i32, focus[1]).into_iter().collect::<Vec<_>>();
+            around.sort_by_key(|(p, _)| (apart(*p, [page(focus[0]), page(focus[2])]), *p));
+            around.retain(|p| !pages.contains(p));
+            pages.extend(around);
+            if i == 0 {
+                now = pages.len();
+            }
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let (x, z) = (focus[0] + dx, focus[2] + dz);
+                    if let Some(c) = w.shown(x, z, focus[1]).map(|y| [x, y, z])
+                        && !cells.contains(&c)
+                    {
+                        cells.push(c);
+                    }
                 }
             }
         }
 
         // Forget what is out of reach. Memory stays bounded by the radius.
         let near = i32::from(!std::mem::take(&mut self.cells.narrow));
-        let keep_pages = pages.clone();
-        self.cells.pages.retain(|k, _| {
-            keep_pages
-                .iter()
-                .any(|p| p.1 == k.1 && (p.0[0] - k.0[0]).abs() <= near && (p.0[1] - k.0[1]).abs() <= near)
-        });
+        self.cells.pages.retain(|k, _| pages.iter().any(|p| p.1 == k.1 && apart(p.0, k.0) <= near));
         let keep_page_names: BTreeSet<String> = self
             .cells
             .pages
             .keys()
-            .chain(keep_pages.iter())
+            .chain(pages.iter())
             .map(|&(p, y)| page_name(p, y))
             .collect();
         self.cells.manifests.retain(|name, _| keep_page_names.contains(name));
@@ -1381,28 +1434,24 @@ impl Renderer {
 
         let keep = cells.clone();
         self.cells.packs.retain(|c, _| {
-            keep.contains(c) || near > 0 && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= 3
+            keep.contains(c) || near > 0 && places.iter().any(|p| apart([c[0], c[2]], [p[0], p[2]]) <= 3)
         });
         let live_pack_set: BTreeSet<C3> = self.cells.packs.keys().copied().collect();
         self.cells.asset_cache.retain_cells(&live_pack_set);
 
-        let mut want_pages = pages
-            .into_iter()
-            .filter(|k| !self.cells.pages.contains_key(k))
-            .collect::<Vec<_>>();
-        want_pages.sort_by_key(|(p, _)| {
-            ((p[0] - page(focus[0])).abs().max((p[1] - page(focus[2])).abs()), *p)
-        });
-        let page_paths = want_pages
-            .into_iter()
-            .map(|(p, y)| format!("stream/pages/{}.json", page_name(p, y)))
+        let lacks = |k: &&([i32; 2], i32)| !self.cells.pages.contains_key(*k);
+        let missing_now = pages[..now].iter().filter(lacks).count();
+        let page_paths = pages
+            .iter()
+            .filter(lacks)
+            .map(|&(p, y)| format!("stream/pages/{}.json", page_name(p, y)))
             .collect::<Vec<_>>();
 
         let missing_cells: Vec<C3> = cells
             .into_iter()
             .filter(|c| w.exists(*c) && !self.cells.packs.contains_key(c))
             .collect();
-        self.cells.wanting = Some(page_paths.len() + missing_cells.len());
+        self.cells.wanting = Some(missing_now + missing_cells.len());
         let cell_paths = missing_cells
             .iter()
             .map(|&c| format!("stream/cells/{}.json", cell_key(c)))
@@ -1415,7 +1464,7 @@ impl Renderer {
             .into_iter()
             .collect();
         cell_pages.sort_by_key(|(p, _)| {
-            ((p[0] - page(focus[0])).abs().max((p[1] - page(focus[2])).abs()), *p)
+            (places.iter().map(|f| apart(*p, [page(f[0]), page(f[2])])).min(), *p)
         });
         let manifest_paths = cell_pages
             .iter()
@@ -1441,7 +1490,10 @@ impl Renderer {
         })
         .to_string()
     }
+}
 
+#[wasm_bindgen]
+impl Renderer {
     /// Install a fetched page, page manifest, cell bundle, cell package or asset mesh.
     #[wasm_bindgen(js_name = cellData)]
     pub fn cell_data(&mut self, text: &str) -> JsResult<()> {
@@ -2112,6 +2164,7 @@ mod tests {
             roughness: 1.,
             repeat: 1.,
             wind: wind.map(|(amplitude, frequency)| Wind { amplitude, flutter: 0., frequency }),
+            casts: true,
         };
         assert_eq!(stands::sway(&[piece(900, 0., None)]), None);
         // The trunk does not count, and the strongest of the rest sets the reach.

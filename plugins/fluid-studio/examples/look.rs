@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let doc = recipe::scaled(&fs::read_to_string(path)?, &set, scale)?.doc;
-    let camera = Camera { azimuth: from[0], elevation: from[1], zoom: from[2], at: None, span: None, width: size, height: size };
+    let camera = Camera { azimuth: from[0], elevation: from[1], zoom: from[2], at: None, span: None, hide: false, right: false, width: size, height: size };
     let channels: Vec<_> = show.split(',').filter_map(|n| CHANNELS.iter().find(|c| c.0 == n)).collect();
     let shots = channels.iter().flat_map(|c| at.iter().map(|t| Shot { frame: (t * doc.fps).round() as u32, channel: c.1, camera: camera.clone() })).collect();
     fs::create_dir_all(&out)?;

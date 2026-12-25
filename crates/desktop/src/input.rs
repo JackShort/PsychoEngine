@@ -1,7 +1,7 @@
 //! What the desktop knows about its own devices: key names and whether the
 //! system can drive rumble. The input rules are the player's, in
 //! `render::input`, which the web player uses too.
-pub use render::input::{Pad, RumbleBatch, round3};
+pub use render::input::{Family, Pad, RumbleBatch, round3};
 use serde_json::{Value, json};
 
 /// Platform force-feedback capability and diagnostics reported in `inspect`.

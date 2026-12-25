@@ -105,7 +105,7 @@ fn topics() -> &'static BTreeMap<String, String> {
             ("model materials", join(
                 "Pictures show colors as the player's screen does, in the sun of a new project. Lamps of another color or a dark room change them there, so light the scene better instead of recoloring the model. Metal has no color but what it mirrors: `place` gives an empty scene a reflection probe. Elsewhere add one as large as the room to `environment.reflectionProbes`, or a sky image. What is seen through casts no shadow (glass, or `opacity` under 0.6) unless `shadow: true`.",
                 &["materials"],
-            ) + "\n\n## layers\n\n" + &own("layers") + "\n\n## shared\n\n" + &own("shared")),
+            ) + "\n\n## sizes\n\n" + &crate::kernel::finish::motif::sizes() + "\n\n## layers\n\n" + &own("layers") + "\n\n## shared\n\n" + &own("shared")),
         ];
         written.into_iter().map(|(name, text)| (name.to_owned(), text)).chain(recipes).collect()
     })
@@ -166,7 +166,7 @@ pub fn schema(op: &str, root: &mut Value) {
         say("level", "Write one of the recipe's levels alone. 0 is the model itself.");
         say("levels", "false leaves the cheaper versions out of the file.");
     } else if op == "model.levels" {
-        say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. The last one is always in memory, so make it small.");
+        say("levels", "From fine to coarse, up to 8: a number of triangles, or {triangles, error, maps, shell}, where error is in metres and whichever is met first ends the level, and maps: true bakes the finest level into textures of its own for this one. shell: true wraps the model in one closed surface for it, false keeps its parts, and without it the nearer of the two is taken. The last one is always in memory, so make it small.");
         say("hull", "Also fit simple collision shapes: \"convex\", \"compound\", or the settings of geometry.fit.");
     } else if op == "model.mesh" {
         say("mesh", "{positions, triangles, normals?, tangents?, uvs?, colors?, joints?, weights?, materials?, hard?, crease?}: flat lists or small ones, in metres, Y up. See guide \"model levels\".");

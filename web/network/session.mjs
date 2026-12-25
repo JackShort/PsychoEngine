@@ -415,7 +415,7 @@ function viewModel(mode){
   const net={seat:peer.seat,role:peer.role,spectator:peer.spectator,client:peer.client,name:peer.name,
     ready:peer.ready,roster:peer.roster,generation:peer.generation,status:peer.status,caption,
     confirmed:peer.tick,serverTick:peer.serverTick,slot:peer.slot,events:effects.recent}
-  return {phase:mode,cursor:controls.cursor,title:description.name,description:description.description,
+  return {phase:mode,cursor:controls.cursor,controller:controls.controller,title:description.name,description:description.description,
     cameras:description.cameras,view:camera,network:net,
     display:{profile:'compact',scale:1,frameLimit:'auto',targetHz:60},settings:effects.settings,
     hasSave:false,otherSaves:[],persistence:{mode:'network'},caption:'',

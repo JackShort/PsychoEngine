@@ -34,14 +34,23 @@ A film with its light painted in fits one time of day. With `gas: true` the fram
 | Blue | Light from the sky that reaches it |
 | Alpha | How much it hides |
 | Metallic | Its heat, 0 to 1 |
+| Roughness | With `fireMap`, how bright its fire is |
 
-The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds the lamps nearby. Heat glows by `fire` in `fireColor`: cool gas deep and dark, the hottest nearly white. Film the gas with the sun to its left, or set `sunRight`. The picture is mirrored when the scene's sun stands on the other side.
+The emitter's `color` is the colour of the smoke itself. `sceneLight: true` adds the lamps nearby. Heat glows by `fire` in `fireColor`: cool gas deep and dark, the hottest nearly white. Film the gas with the sun to its left, or set `sunRight`. The picture is mirrored when the scene's sun stands on the other side. `oneSided: true` prevents that for a film that fits one side of a thing beside it, such as smoke from a window.
+
+Heat alone makes thin fire dark red, as each brightness has one colour. With `fireMap: true` heat is only the colour, and the roughness map says how much of the brightness is left: a value of 128 is a quarter, as the square of (value - 4) / 251. Thin yellow fire then stays yellow, and embers in the film of a flash keep their shades. It takes no more memory or reads. Without the field nothing reads that map.
 
 `fluid.bake` makes such a film from a [simulated fire or smoke](fluid-studio.md), with an emitter that fits it. To film gas from elsewhere, render the red and blue passes with one lamp each and a white smoke. The channels are read as colour, so store them with the usual sRGB curve.
 
 ## A lens that pulls back
 
 An explosion starts small and ends large, so a fixed view wastes most of the early frames. Film it with a lens that widens as the gas grows, about the point given by `foot`, and tell the emitter how: with `zoom: [start, power]`, frame `f` of `n` shows `start + (1 - start) * (f / (n - 1)) ^ power` of the full width. The particle then grows by the same amount, and two frames blend at the same scale.
+
+## Motion between the frames
+
+Gas that crosses much of its width from one frame to the next shows twice while they blend. A map of its motion prevents that: the particle moves both frames toward each other as it fades. The surface's normal map holds it. Red is motion to the right and green motion down, on the way from each frame to the next, by where a thing is half way there, with 128 for none. `motion` says what share of the frame's width and height a full value stands for. The motion of the last frame leads to the first one of a loop.
+
+The map takes no more memory on the graphics card, as every surface has one, and the draw reads the surface once more a pixel. `fluid.bake` finds the motion by itself and adds it where it helps.
 
 ## Cost
 

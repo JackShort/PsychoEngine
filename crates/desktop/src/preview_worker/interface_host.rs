@@ -211,20 +211,22 @@ fn overlay(mut base: Value, top: &Value) -> Value {
 struct Captions {
     config: Value,
     seen: usize,
-    caption: String,
+    caption: Value,
+    /// The named sound that it came with.
+    sound: Option<String>,
     until: f64,
     last: HashMap<String, u32>,
 }
 
 impl Captions {
     fn new(config: Value) -> Self {
-        Self { config, seen: 0, caption: String::new(), until: 0., last: HashMap::new() }
+        Self { config, seen: 0, caption: json!(""), sound: None, until: 0., last: HashMap::new() }
     }
     fn restart(&mut self) {
         *self = Self::new(std::mem::take(&mut self.config));
     }
-    fn shown(&self, tick: u32) -> &str {
-        if f64::from(tick) < self.until { &self.caption } else { "" }
+    fn shown(&self, tick: u32) -> Value {
+        if f64::from(tick) < self.until { self.caption.clone() } else { json!("") }
     }
     fn listen(&mut self, game: &Game) -> Res<()> {
         let rows: Vec<Value> =
@@ -249,15 +251,20 @@ impl Captions {
         let detail = &event["detail"];
         let parsed = detail.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
         let data = if kind == "audio" { parsed.as_ref().unwrap_or(detail) } else { rule };
+        let sound = data["cursor"]["instance"].as_str();
+        if data["action"] == "stop" && sound.is_some() && self.sound.as_deref() == sound {
+            self.until = 0.;
+        }
         if truthy(&data["cursor"]) && data["action"] != "play"
             || ["parameter", "stop", "move"].iter().any(|key| truthy(&data[*key]))
         {
             return;
         }
         let Some(cue) = data["cue"].as_str().map(|name| &self.config["cues"][name]) else { return };
-        if let Some(caption) = cue["caption"].as_str().filter(|text| !text.is_empty()) {
+        if truthy(&cue["caption"]) {
             let ms = cue["captionMs"].as_f64().filter(|ms| *ms != 0.).unwrap_or(2000.);
-            self.caption = caption.to_owned();
+            self.caption = cue["caption"].clone();
+            self.sound = sound.map(str::to_owned);
             self.until = f64::from(tick) + ms * 0.06;
         }
     }
@@ -280,13 +287,13 @@ mod tests {
     #[test]
     fn captions_follow_the_cues_that_the_mixer_would_play() {
         let config = json!({
-            "cues":{"bell":{"caption":"A bell","captionMs":1000},"door":{"caption":"A door"},"hush":{}},
+            "cues":{"bell":{"caption":"A bell","captionMs":1000},"door":{"caption":"A door"},"hush":{},"line":{"caption":{"en":"Yes","de":"Ja"},"captionMs":5000}},
             "events":{"knock":{"cue":"door","minTicks":30},"wind":{"cue":"hush"}}
         });
         let mut captions = Captions::new(config);
         let audio = |tick: u32, detail: Value| json!({"kind":"audio","tick":tick,"detail":detail.to_string()});
         captions.hear(&audio(10, json!({"cue":"bell"})));
-        assert_eq!((captions.shown(10), captions.shown(69), captions.shown(70)), ("A bell", "A bell", ""));
+        assert_eq!([10, 69, 70].map(|tick| captions.shown(tick)), ["A bell", "A bell", ""].map(Value::from));
         // Changes to a sound that already plays say nothing.
         for detail in [
             json!({"cue":"door","stop":true}),
@@ -304,9 +311,16 @@ mod tests {
         // A cue without a length shows for two seconds, and a rule keeps its distance.
         captions.hear(&json!({"kind":"knock","tick":20}));
         captions.hear(&json!({"kind":"knock","tick":40}));
-        assert_eq!((captions.shown(139), captions.shown(140)), ("A door", ""));
+        assert_eq!([139, 140].map(|tick| captions.shown(tick)), ["A door", ""].map(Value::from));
         captions.hear(&json!({"kind":"knock","tick":50}));
         assert_eq!(captions.shown(169), "A door");
+        // A line in several languages stays whole, and ends with the voice that says it.
+        captions.hear(&audio(200, json!({"cue":"line","action":"play","cursor":{"instance":"sequence.0"}})));
+        assert_eq!(captions.shown(201), json!({"en":"Yes","de":"Ja"}));
+        captions.hear(&audio(202, json!({"cue":"bell","action":"stop","cursor":{"instance":"other"}})));
+        assert_eq!(captions.shown(203)["de"], "Ja");
+        captions.hear(&audio(204, json!({"cue":"line","action":"stop","cursor":{"instance":"sequence.0"}})));
+        assert_eq!(captions.shown(204), "");
         captions.restart();
         assert_eq!(captions.shown(0), "");
         captions.hear(&json!({"kind":"knock","tick":5}));

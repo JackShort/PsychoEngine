@@ -45,7 +45,7 @@ impl Disc{
 
 /// The static collider field is immutable for a run. A changed field starts a new build.
 #[derive(Clone,Default,Debug)]
-pub struct Navigation {pub stage:Option<std::sync::Arc<crate::Stage>>,pub ground:Option<std::sync::Arc<Clearance>>,pub solids:Vec<Disc>,pub sensors:Vec<Disc>}
+pub struct Navigation {pub stage:Option<std::sync::Arc<crate::Stage>>,pub ground:Ground,pub solids:Vec<Disc>,pub sensors:Vec<Disc>}
 const TILE:i32=150;
 const W:i32=(BOUND*2/TILE)+1;
 const NN:usize=(W*W)as usize;
@@ -59,17 +59,17 @@ impl Navigation {
         let ground=Self::clearance(p,&plugins);
         let stage=p.game.play.as_ref().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
         let mut nav=Self{ground,stage,..Default::default()};
-        nav.add_discs(p.scene.entities.iter().map(|e|(e,p.position(e))));nav
+        nav.add_discs(p.scene.entities.iter().filter(|e|e.components.collider.is_some()).map(|e|(e,p.position(e))));nav
     }
-    fn clearance(p:&Project,plugins:&crate::plugin::PluginRegistry)->Option<std::sync::Arc<Clearance>>{
+    fn clearance(p:&Project,plugins:&crate::plugin::PluginRegistry)->Ground{
         let water=(!p.game.plugin_configs.is_empty()).then(||plugins.build_static_water_field(p,None)).flatten();
-        Clearance::bake(&p.game,water.as_deref()).map(std::sync::Arc::new)
+        Ground::new(p.game.terrain().clone(),p.game.environment.water_y,water)
     }
     /// The discs of another scene, and its clearance if the ground is another one too.
-    pub(crate) fn follow_scene(&mut self,p:&Project,plugins:&crate::plugin::PluginRegistry,moved:bool){
-        if moved{self.ground=Self::clearance(p,plugins)}
+    pub(crate) fn follow_scene(&mut self,p:&Project,moved:bool){
+        if moved{self.ground=Self::clearance(p,&crate::plugin::global_sim_registry())}
         self.solids.clear();self.sensors.clear();
-        self.add_discs(p.scene.entities.iter().map(|e|(e,p.position(e))));
+        self.add_discs(p.scene.entities.iter().filter(|e|e.components.collider.is_some()).map(|e|(e,p.position(e))));
     }
     /// Add the disc of each entity with a `Collider` at the position given with it.
     pub(crate) fn add_discs<'a>(&mut self,entities:impl Iterator<Item=(&'a crate::Entity,[f32;3])>){
@@ -82,13 +82,13 @@ impl Navigation {
         self.solids.sort_by(|a,b|a.id.cmp(&b.id));self.sensors.sort_by(|a,b|a.id.cmp(&b.id));
     }
     pub fn includes(&self,p:Pos,r:i32)->bool{
-        p.inside()&&self.ground.as_ref().is_none_or(|g|g.allows(p,r))
+        p.inside()&&self.ground.get().is_none_or(|g|g.allows(p,r))
     }
     pub fn sight(&self,a:Pos,b:Pos,except:&str)->bool{
         self.solids.iter().all(|d|d.id==except||!d.cuts(a,b,0))
     }
     pub fn clear(&self,a:Pos,b:Pos,r:i32)->bool{
-        self.includes(a,r)&&self.includes(b,r)&&self.ground.as_ref().is_none_or(|g|g.segment(a,b,r))&&self.solids.iter().all(|d|!d.cuts(a,b,r))
+        self.includes(a,r)&&self.includes(b,r)&&self.ground.get().is_none_or(|g|g.segment(a,b,r))&&self.solids.iter().all(|d|!d.cuts(a,b,r))
     }
     pub fn separate(&self,p:Pos,r:i32)->Pos{
         let mut p=p.clamp();
@@ -141,7 +141,7 @@ impl Navigation {
 mod tests{
  use super::*;
  #[test]fn grid(){
-    let n=Navigation{stage:None,ground:None,solids:vec![Disc{id:"rock".into(),center:Pos::ZERO,radius:220}],sensors:vec![]};
+    let n=Navigation{stage:None,ground:Default::default(),solids:vec![Disc{id:"rock".into(),center:Pos::ZERO,radius:220}],sensors:vec![]};
     let a=Pos(-500,0);let b=Pos(500,0);
     assert!(n.path(a,Pos::ZERO,50).is_none());
     let path=n.path(a,b,50).unwrap();assert_eq!(path.last(),Some(&b));assert!(path.len()>=2);
@@ -162,7 +162,7 @@ impl Navigation{
             if self.clear(p,p+part,radius){p=p+part;continue}
             let mut slide=part;
             if !self.includes(p+part,radius){
-                let surface=self.ground.as_ref().is_some_and(|g|!g.allows(p+part,radius));
+                let surface=self.ground.get().is_some_and(|g|!g.allows(p+part,radius));
                 touches.insert(if surface{"terrain"}else{"boundary"}.into());
             }
             for collider in &self.solids{
@@ -180,6 +180,25 @@ impl Navigation{
         (p,touches.into_iter().collect())
     }
 }
+type Water=Option<Box<dyn crate::plugin::services::WaterField>>;
+/// The clearance of a scene's ground, baked when somebody first asks for it. That takes longer than
+/// all else that a streamed world does when its origin moves, and most games never ask.
+#[derive(Clone,Default)]
+pub struct Ground(Option<std::sync::Arc<Source>>);
+struct Source{terrain:crate::Terrain,water_y:f32,water:Water,baked:std::sync::OnceLock<Option<Clearance>>}
+impl Ground{
+    fn new(terrain:crate::Terrain,water_y:f32,water:Water)->Self{
+        Self(Some(std::sync::Arc::new(Source{terrain,water_y,water,baked:Default::default()})))
+    }
+    /// `None` if a walker can stand everywhere.
+    pub fn get(&self)->Option<&Clearance>{
+        let s=self.0.as_deref()?;
+        s.baked.get_or_init(||Clearance::bake(&s.terrain,s.water_y,s.water.as_deref())).as_ref()
+    }
+}
+impl std::fmt::Debug for Ground{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Ground")}
+}
 /// Baked clearance at 25 cm. Quantize elevation first so that collision queries
 /// and pathfinding stay in integer space on both native and WebAssembly.
 #[derive(Debug,Clone)]
@@ -187,14 +206,13 @@ pub struct Clearance{cm:Vec<u16>}
 impl Clearance{
     const STEP:i32=25;
     const N:usize=(2*BOUND/Self::STEP+1)as usize;
-    fn bake(game:&crate::Game,water:Option<&dyn crate::plugin::services::WaterField>)->Option<Self>{
+    fn bake(t:&crate::Terrain,water_y:f32,water:Option<&dyn crate::plugin::services::WaterField>)->Option<Self>{
         use crate::{Landform,Water};
         const N:usize=Clearance::N;
-        let t=game.terrain();
         if t.form==Landform::Void||water.is_none()&&(t.legacy()||(t.form==Landform::Flat&&t.field.is_none()&&t.brushes.is_empty()&&t.water==Water::Dry)){return None}
         // Mean height and static dry boxes determine planning clearance.
         // Moving hulls and passing waves belong to the runtime queries.
-        let level=(game.environment.water_y*100.).round()as i32;
+        let level=(water_y*100.).round()as i32;
         let limit=(t.wade_depth*100.).round()as i32;
         let max=(t.max_grade*50.).round()as i32;
         let mut h=vec![0i32;N*N];

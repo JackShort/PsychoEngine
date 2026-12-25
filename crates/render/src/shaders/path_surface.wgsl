@@ -10,7 +10,7 @@
 @group(1) @binding(2) var<storage,read> pt_mesh:array<u32>;
 struct PathTriangle{a:vec4f,b:vec4f,c:vec4f} // corner and two edges; w: triangle, flags, thickness of a pane
 struct PathRun{
-    size:vec4u,    // width, height, first row, rows of this dispatch
+    size:vec4u,    // width, height, first row, rows of this dispatch and its first column by 8 << 16
     sample:vec4u,  // sample index, most bounces, seed, triangles
     places:vec4u,  // first word of the placement rows, switches, first sample, view. Corners in the actors' own space lie between the triangles and those rows, where the frame has any
     limits:vec4f,  // brightest indirect sample or 0, radians a pixel, lens radius, focus

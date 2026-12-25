@@ -99,11 +99,94 @@ return (await call("render.sweep", {
 | The camera flies through a wall | It goes in a straight line for `blendIn` and `blendOut`. Leave the option out for a cut. |
 | The key doesn't skip | `skip` is `true`, which allows only the command. Give the control's id. |
 
+## Follow, look at and focus on things
+
+A camera can go along with an actor instead of along a path of its own. This shot walks beside the hero, looks at their face and keeps it sharp:
+
+```json
+{
+  "bindings": {"face": {"entity": "hero", "rig": {"node": "head"}, "offset": [0, 0.05, 0.1]}},
+  "shots": [{
+    "id": "beside", "range": [0, 96],
+    "follow": "hero", "lookAt": "face", "focusOn": "face", "dampingFrames": 6,
+    "tracks": {"eye": [1.8, 1.5, 0.6], "fov": 35, "aperture": 2}
+  }]
+}
+```
+
+| Field of a shot | Meaning |
+| --- | --- |
+| `follow` | `eye` counts from this thing instead of from the world. |
+| `lookAt` | The camera looks at this thing. With a track for `target`, at a place that far from it. |
+| `local` | If `true`, both offsets turn with the thing. A chase from behind needs it. If you leave it out, they stay along the axes of the world. |
+| `focusOn` | The focus stays on this thing. It takes the place of `focusMeters` and needs an `aperture` as well. The track `focusOffset` moves the point by metres along the axes of the world. |
+| `focusFrom` | Where a change of focus starts. The track `focusMix` goes from 0, which is there, to 1, which is `focusOn`. |
+| `dampingFrames` | 0 to 24. Smooths the way of a camera that follows, for example over the up and down of steps. |
+
+Each takes the id of an entity or a name from `bindings`. A **binding** is a point on an entity: `offset` counts in metres along its own axes. With `rig` it counts from a bone of its model, by the name that the [`bone` query](hit-regions.md) takes. The model needs a pose binding for that, and `project.validate` says so if it has none. An entity can be an actor, something that rides on one, or a thing that never moves. An actor that isn't drawn works too, so an empty one with a script can carry the camera.
+
+The camera stands where its things are in the same tick, so a followed actor keeps its place in the picture. With `dampingFrames` the camera falls behind by 0.4 × (`dampingFrames` + 1) frames. At 24 frames a second and 6, that is 0.12 s, or 16 cm behind somebody who walks. A film smooths over the frames before and after instead and doesn't fall behind, but a game can't know what comes next. When the thing jumps more than 8 m in a tick, the camera jumps along and the picture has a cut there.
+
+If the thing isn't there, because the level doesn't have it, its cell isn't loaded or its slot of a pool is free, the game's own camera shows. Without the thing in `focusOn` the focus is at `target`. What is in focus never counts as nearer than the lens can show, also behind the camera.
+
+`clearance` is a track in metres that keeps the camera at least so far above the ground of a [terrain](terrain.md). It doesn't see walls or mesh terrain.
+
+## Light a shot
+
+`lights` belong to one shot. They come and go with its picture, so nothing has to stand in the scene for them. This shot lights a face from the side, adds some blue from the camera and turns a lamp of the scene down:
+
+```json
+{
+  "id": "reveal", "range": [0, 96], "lookAt": "face",
+  "tracks": {"eye": [2, 1.6, 3], "fov": 35},
+  "lights": {
+    "key": {"follow": "face", "lookAt": "face", "color": "#ffe3cc", "tracks": {
+      "position": [1.2, 0.6, 1.5], "radius": 4, "inner": 17, "outer": 32,
+      "lumens": {"keys": [{"frame": 0, "value": 30}, {"frame": 96, "value": 90}]}}},
+    "fill": {"cameraRelative": true, "color": "#93baff",
+      "tracks": {"position": [-1.4, 1, 1.8], "lumens": 40, "radius": 4}},
+    "dusk": {"source": "lantern",
+      "tracks": {"dimmer": {"keys": [{"frame": 0, "value": 1}, {"frame": 96, "value": 0.25}]}}}
+  }
+}
+```
+
+| Field of a light | Meaning |
+| --- | --- |
+| `follow` | `position` counts from this thing instead of from the world. With `local: true` the offset turns with it. |
+| `cameraRelative` | `position` counts from the camera: metres to the right, up and forward. |
+| `lookAt` | Makes it a spot that points at this thing, or as far from it as the track `target` says. A track for `target` alone makes a spot that points at a place. |
+| `color` | `#rrggbb`. White if you leave it out. |
+| `source` | Turns a lamp of the scene down instead: the id of an entity with a `Light`. The only track is `dimmer`, from 0 to 1 times what the lamp gives. |
+
+The tracks are `position`, `target`, `lumens`, `radius` (8 m), `scattering` (0), `linearRgb` in place of `color`, and `inner` and `outer` for a spot, the angles in degrees between its middle and where it gets weaker and ends (15 and 30). Only `lumens` is needed, and `position` unless the light follows something.
+
+A blend in or out takes the lights along: they come up and go down with it. Between two shots they change with the cut. They cast the same shadows as a `Light` without `shadow: "map"`, so for a sharp shadow dim or move a lamp of the scene. The game itself doesn't notice them. Characters see no better in their light, and scripts don't find them. If what a light follows or looks at isn't there, neither is the light.
+
+## Subtitles
+
+`subtitles` are lines with the frames that show them. `range` has the first frame with the line and the first without it.
+
+```json
+"subtitles": [
+  {"range": [12, 60], "text": "Who's there?"},
+  {"range": [66, 96], "text": {"en": "Only me.", "de": "Nur ich.", "pt-BR": "Sou eu."}}
+]
+```
+
+`text` is one text for everybody, or one for each language. The player shows the one for the [`locale` of the interface](portable-ui.md#captions), such as `de-AT`. If there is none, it takes the one without the region (`de`), then `en`, then any other.
+
+A line needs no sound, and it follows the sequence: it waits during a pause, comes back with a saved game and is gone after a skip. Lines are in order and one shows at a time, so put two speakers into one text. A text has up to 640 bytes.
+
+The interface gets the line as [`ui.game.caption`](portable-ui.md#captions) and decides how it looks. The display of a browser game without an interface of its own shows it in the language of the browser, unless captions are off in its settings.
+
+For a voice of a few lines you can also give its cue a [`caption`](presentation.md#sound) in `play.audio`. That one shows for `captionMs`, also outside of sequences. While a subtitle shows, it stays hidden.
+
 ## Commands
 
 | Call | What it does |
 | --- | --- |
-| `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name fails the tick. |
+| `c.playSequence(name, options)` | Plays a sequence from its first frame. One that already plays stops. An unknown name or a wrong option fails the tick. |
 | `c.skipSequence()` | Ends the sequence as if it had been watched. Does nothing if it may not be skipped. |
 | `c.stopSequence()` | Stops it where it is. Always works. |
 | `c.sequence()` | What plays at this tick, or `null`: `name`, `shot`, `frame`, `frames`, `seconds`, `duration`, `speed`, `canSkip` and `holdsInput`. |
@@ -116,7 +199,7 @@ return (await call("render.sweep", {
 | `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
 | `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stopSequence` calls it off. |
 
-A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given.
+A command takes effect at the start of the next tick, before the scripts run. Only one counts per tick, the last one given, also if one behavior asks for `playSequence` and another for `stopSequence`. The world script comes first. Behaviors follow by `priority`, then by the name of the behavior and the id of the actor. An order that can't be carried out fails the tick, also if a later one would have replaced it.
 
 The world script of a game with the SDK has the same calls on its `f`, as in `f.sequence()`. In a game without the SDK, `step(f)` returns `sequence:{play:"gate", blendIn:20}`, `{skip:true}` or `{stop:true}` and reads `f.sequenceState` and `f.sequenceEvents`.
 
@@ -154,8 +237,8 @@ Two things differ. The ticks do, so whatever else runs in the game has had less 
 - **Actors and weather.** Tracks are laid over what the scripts set in the same tick. Fields without a track stay with the script. A moved body behaves as if a script had moved it. The values stay after the sequence.
 - **Pause.** The sequence counts in ticks of the world. It stands still while the game is paused, and while `scripts` is frozen.
 - **Cuts.** A cut between two shots is marked as such. No picture lies between the two, and both players start their smoothing over time and motion blur anew. Actors that the new shot sets jump there as well.
-- **Levels.** A sequence goes on in the next level. A camera or actor that the level doesn't have is passed over, and the game's camera shows. Places count from where the level opened, like those of scene cameras.
-- **Streamed worlds.** While a sequence plays, the world is also loaded where the picture is, and around the next shot from 180 ticks before its cut. For a first shot that is far away use `prepare`. The place of the player stays loaded, so raise `stream.budget.maxLive` if both don't fit.
+- **Levels.** A sequence goes on in the next level. An actor that the level doesn't have is passed over. Without the camera of a shot, or the thing that it follows, the game's camera shows. Places count from where the level opened, like those of scene cameras.
+- **Streamed worlds.** While a sequence plays, the world is also loaded where the picture is, and around the next shot from 180 ticks before its cut. The distant ground and [distant models](streaming.md#distant-models) of that shot are fetched and made ready in the same time, after those of the picture. For a first shot that is far away use `prepare`. The place of the player stays loaded in the same way, for the end of the sequence or a skip, so raise `stream.budget.maxLive` if both don't fit.
 - **Several players.** One sequence plays for all. On a split screen every player can skip. In a [room](network.md) every seat that owns the control named in `skip` can, so give it to one seat if only the host should. For a vote, set `skip: true`, count the votes in the script and call `skipSequence`. Votes from controls need `holdInput: false`. Because the sequence is part of the state, a corrected prediction corrects it too. Events and sounds reach a player once, when the host has confirmed them.
 - **A sequence of the page.** If the page that hosts the player loads a sequence, that one has the picture. The game's sequence stays in the state, moves only when the game's ticks do, and shows again after `clear`.
 - **Films.** A shot with `camera: "game"` in an offline film shows the cutscene as the player saw it.
@@ -166,21 +249,23 @@ The format is version 1 of the [film sequences](cinema.md#time-and-tracks), with
 
 | Part | Fields |
 | --- | --- |
-| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `dissolve`, `tracks`, `actors`, `params` |
-| Camera tracks | `eye`, `target`, `rotation`, `focalMm`, `fov`, `roll`, `aperture` (f-number), `focusMeters`, `shutter` (degrees), `nearMeters`, `farMeters` |
-| Light tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
+| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `grade`, `dissolve`, `tracks`, `actors`, `params`, `lights` |
+| Binding | `entity`, `offset`, `rig` with `node` |
+| Camera tracks | `eye`, `target`, `rotation`, `focalMm`, `fov`, `roll`, `aperture` (f-number), `focusMeters`, `focusMix`, `focusOffset`, `shutter` (degrees), `nearMeters`, `farMeters`, `clearance` |
+| Colour tracks | `grade.stops`, `grade.whiteBalance`, `grade.contrast`, `grade.saturation`, `grade.lift`, `grade.gain`, `grade.gamma`, `grade.vignette`, `grade.bloom`, `grade.bloomThreshold`, `grade.sharpen`, `grade.grain` |
+| Weather tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
+| Light | `follow`, `lookAt`, `local`, `cameraRelative`, `color`, `source` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
 | Actor | `clip` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
 | Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
+| Subtitle | `range`, `text` |
 
-`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` says otherwise. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, and lasts up to an hour.
+`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
 
-Subtitles are the [captions of the cues](presentation.md) in `play.audio` (`caption` and `captionMs`). Both players show them when the cue plays.
-
-`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`.
+`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
 
 ## Cost
 
-A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. Repeat it with
+A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. Repeat it with
 
 ```sh
 cargo test --release -p world --lib -- cost_of_a_tick --ignored --nocapture

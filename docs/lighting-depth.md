@@ -34,9 +34,24 @@ The sun settings report under `shading.sunShadows`. Clusters, soft shadows and d
 
 Ambient occlusion replaces the earlier depth comparison in three fixed directions, which darkened the whole pixel, direct light included, by up to 13.8 percent per direction. The new pass integrates the visible part of the hemisphere above each opaque surface from the depth buffer and applies the result to ambient light only.
 
-The trace runs at half resolution in the `contactTrace` compute stage. For each texel it takes a few screen directions, rotated per pixel, and walks outward on both sides. The steps widen with distance and end at the screen footprint of a 1.1 m radius, or at the largest reach in the table below where that is shorter, so a surface close to the camera traces less than 1.1 m. Each side keeps the highest horizon it finds. A sample loses influence as it nears 1.1 m in world space, so a distant wall does not darken an open floor. The visible arc between the two horizons is weighted by the cosine to the surface normal, which comes from depth differences. A flat open surface returns exactly one.
+The trace runs at half resolution in the `contactTrace` compute stage. For each texel it takes a few screen directions, rotated from texel to texel, and walks outward on both sides. The steps widen with distance and end at the screen footprint of a 1.1 m radius, or at the largest reach in the table below where that is shorter, so a surface close to the camera traces less than 1.1 m. Each side keeps the highest horizon it finds. A sample loses influence as it nears 1.1 m in world space, so a distant wall does not darken an open floor. The visible arc between the two horizons is weighted by the cosine to the surface normal, which comes from depth differences. A flat open surface returns exactly one.
 
 The `contactFilter` stage then averages a 5 × 5 neighbourhood. It compares each neighbour with the depth plane of the centre texel, so a wall seen at a grazing angle filters as one surface while a silhouette stops the kernel. The composite upsamples the result with depth weights.
+
+The rotation and the stride of the steps repeat every 3 × 3 texels, with nine different pairs. The filter weighs a row of texels 1, 2, 3, 2, 1, which is a box of three applied twice, so every average holds each pair with the same weight. Every row and every column of the nine covers the whole range of both, so that a strand only a few texels wide sees all of it. Before, the pattern was noise that did not repeat. Its weights differed from place to place, and layers of pale hair showed soft blotches of about eight pixels. The temporal resolve could not settle them, because it compares its history with the 3 × 3 pixels around.
+
+Measured along straight pale hair on Compact, over 14 frames, as a root mean square of 255:
+
+| | Uneven at rest | Uneven in a slow move | Flicker at rest | Flicker in a slow move |
+| --- | --- | --- | --- | --- |
+| Noise | 3.3 | 2.6 | 1.9 | 2.1 |
+| Noise, twice the samples | 2.5 | 1.7 | 1.9 | 1.7 |
+| Repeating pattern | 1.9 | 1.3 | 1.9 | 2.0 |
+| No occlusion | 1.3 | 0.6 | 0.9 | 1.0 |
+
+Twice the samples would have cost 1.2 to 3 percent of a Compact frame at 1920 × 1080. The pattern takes no more samples than the noise. Film frames have no filter and keep the noise.
+
+`render.sweep` leaves the jitter out unless asked. To judge noise as it looks in play, pass `jitter: true`.
 
 The forward pass stores, in the alpha of the opaque color target, the share of each pixel's light that came from indirect diffuse and ambient specular terms after aerial perspective. The composite scales the occlusion by that share. A crease in direct sun or lamp light therefore keeps its direct light, and emissive surfaces are unaffected. A blended surface, glass included, scales the stored share by the light it lets through, so occlusion darkens the opaque surface seen through it and not the blended surface's own light. Particles and water receive no occlusion.
 
@@ -47,7 +62,7 @@ The forward pass stores, in the alpha of the opaque color target, the share of e
 | Largest screen reach | 12% of height | 18% of height | 20% of height |
 | Resolution | half | half | full, inline |
 
-Occlusion fades out between 80 and 112 m from the camera and where the radius covers fewer than two pixels. Live frames change the direction pattern with the temporal jitter so that the temporal resolve integrates more directions. With `jitter: false` the pattern is fixed and the result is deterministic. Film frames have no temporal history, so they trace more directions at full resolution inside the composite.
+Occlusion fades out between 80 and 112 m from the camera and where the radius covers fewer than two pixels. In live frames the pattern stands still. When it turned with the temporal jitter, whole strands of hair flickered in step. Film frames have no temporal history, so they trace more directions at full resolution inside the composite.
 
 The pass also carries the existing short sun contact shadow in the same texture, so `traceMs` with occlusion off is the cost of that shadow alone. On an integrated Radeon 890M at 1280 × 720 the standard profile traced occlusion in about 0.45 ms and filtered it in about 0.07 ms. The compact profile traced it in about 0.29 ms at the same size.
 
@@ -206,6 +221,8 @@ Coloured glass absorbs the scene it shows. Its colour, times the base colour of 
 Where a glass pixel reads the scene in a single tap, the red and blue channels bend with an index lower and higher than `ior` by 0.024 × weight × (1 − roughness). Sharp glass therefore splits colours slightly where it bends the view most, and a flat pane seen head on does not.
 
 Glass whose layer roughness is under 0.35 and that lies within 64 m also reflects the opaque scene. The shader marches along the reflected ray through the scene depth, 12 steps in the standard profile, 6 in compact and 24 in film, and refines the first crossing in 3 halving steps. Closer than 4 m the steps shrink with the distance to the glass, so a lantern in the hand is searched as finely as a window across the room. The hit, weighted by the Fresnel term, replaces up to 78 percent of the lit surface. It fades out with roughness from 0.08 to 0.35, with distance from 44 to 64 m and toward the frame border. A ray that turns back toward the camera or leaves the frame finds nothing, and the glass keeps its probe and sky reflections. Debug views draw glass without refraction, tint or these reflections.
+
+Polished glass at full layer weight scatters no light, whatever its colour: it shows what it lets through and what it reflects. Rough glass also shows light from wider around than its blur reaches. An even pale veil on its surface stands in for that: 12 × roughness² of the full veil, all of it from roughness 0.29. A lower weight lets that share of the surface catch light as paint does.
 
 Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
 

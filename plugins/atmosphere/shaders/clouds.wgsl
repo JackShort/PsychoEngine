@@ -163,33 +163,32 @@ fn cloud_bake_shape(@builtin(global_invocation_id) gid: vec3u) {
     let s = cloud_gen_params.x;
     var perlin_seed = array<u32, 4>(3u, 7u, 13u, 19u);
     var worley_seed = array<u32, 4>(29u, 43u, 61u, 79u);
-    var p: vec4f;
-    var w: vec4f;
+    var p: array<f32, 4>;
+    var w: array<f32, 4>;
     for (var k = 0u; k < cloud_octaves(4u); k++) {
         p[k & 3u] = cloud_perlin3(uvw, 4u << k, s + perlin_seed[k & 3u]);
         w[k & 3u] = cloud_worley3(uvw, 4u << k, s + worley_seed[k & 3u]);
     }
-    let p_fbm = p.x * 0.50 + p.y * 0.25 + p.z * 0.15 + p.w * 0.10;
-    let w_fbm = w.x * 0.625 + w.y * 0.25 + w.z * 0.125;
+    let p_fbm = p[0] * 0.50 + p[1] * 0.25 + p[2] * 0.15 + p[3] * 0.10;
+    let w_fbm = w[0] * 0.625 + w[1] * 0.25 + w[2] * 0.125;
     let pw = sat(cloud_remap(p_fbm, (1.0 - w_fbm) * 0.45, 1.0, 0.0, 1.0));
-    textureStore(cloud_lut_3d_out, vec3i(gid), vec4f(pw, w.y, w.z, w.w));
+    textureStore(cloud_lut_3d_out, vec3i(gid), vec4f(pw, w[1], w[2], w[3]));
 }
 
 // Slopes of a three-part potential, as a central difference `e` to each side:
 // part `part[k]` along axis `axis[k]`.
 fn cloud_curl_slopes(uvw: vec3f, e: f32, axis: vec4u, part: vec4u, seed: u32) -> vec4f {
     var seeds = array<vec2u, 3>(vec2u(101u, 109u), vec2u(131u, 139u), vec2u(163u, 173u));
-    var ends = array<vec4f, 2>();
+    var ends: array<f32, 8>;
     for (var i = 0u; i < cloud_octaves(16u); i++) {
         let k = (i >> 2u) & 3u;
         let side = (i >> 1u) & 1u;
         let octave = i & 1u;
-        var offset = vec3f(0.0);
-        offset[axis[k]] = select(e, -e, side == 1u);
+        let offset = select(vec3f(0.0), vec3f(select(e, -e, side == 1u)), vec3u(0u, 1u, 2u) == vec3u(axis[k]));
         let n = cloud_perlin3(fract(uvw + offset), 4u << octave, seed + seeds[part[k]][octave]);
-        ends[side][k] += n * select(0.65, 0.35, octave == 1u);
+        ends[4u * side + k] += n * select(0.65, 0.35, octave == 1u);
     }
-    return ends[0] - ends[1];
+    return vec4f(ends[0], ends[1], ends[2], ends[3]) - vec4f(ends[4], ends[5], ends[6], ends[7]);
 }
 
 // 3D Detail Erosion + Curl LUT (RGBA8Unorm):
@@ -201,12 +200,12 @@ fn cloud_bake_detail(@builtin(global_invocation_id) gid: vec3u) {
     let uvw = (vec3f(gid) + 0.5) / vec3f(size);
     let s = cloud_gen_params.x;
     var worley_seed = array<u32, 3>(191u, 211u, 229u);
-    var w: vec3f;
+    var w: array<f32, 3>;
     for (var k = 0u; k < cloud_octaves(3u); k++) {
         w[min(k, 2u)] = cloud_worley3(uvw, 4u << k, s + worley_seed[min(k, 2u)]);
     }
-    let d0 = w.x * 0.625 + w.y * 0.25 + w.z * 0.125;
-    let d1 = w.y * 0.65 + w.z * 0.35;
+    let d0 = w[0] * 0.625 + w[1] * 0.25 + w[2] * 0.125;
+    let d1 = w[1] * 0.65 + w[2] * 0.35;
     let e = 1.0 / f32(max(size.x, 8u));
     // Each horizontal part of the curl is a difference of two slopes.
     let slope = cloud_curl_slopes(uvw, e, vec4u(1u, 2u, 0u, 1u), vec4u(2u, 1u, 1u, 0u), s);
@@ -235,18 +234,18 @@ fn cloud_bake_weather(@builtin(global_invocation_id) gid: vec3u) {
         p[k & 7u] = cloud_perlin2(uv, perlin_at[k & 7u].x, s + perlin_at[k & 7u].y);
     }
     var worley_at = array<vec2u, 3>(vec2u(5u, 349u), vec2u(10u, 367u), vec2u(6u, 457u));
-    var w: vec3f;
+    var w: array<f32, 3>;
     for (var k = 0u; k < cloud_octaves(3u); k++) {
         w[min(k, 2u)] = cloud_worley2(uv, worley_at[min(k, 2u)].x, s + worley_at[min(k, 2u)].y);
     }
     let p_cov = p[0] * 0.52 + p[1] * 0.30 + p[2] * 0.18;
-    let w_cov = w.x * 0.62 + w.y * 0.38;
+    let w_cov = w[0] * 0.62 + w[1] * 0.38;
     let raw_cov = p_cov * 0.60 + w_cov * 0.40;
     let cov = sat((raw_cov - 0.18) / 0.64);
     // Cloud type / vertical development variation across weather fronts.
     let ctype = p[3] * 0.60 + p[4] * 0.40;
     // Top-height variation so cloud skylines rise and fall naturally.
-    let top_h = p[5] * 0.55 + w.z * 0.45;
+    let top_h = p[5] * 0.55 + w[2] * 0.45;
     // Anisotropic domain-warped cirrus filaments.
     let warp_x = p[6] - 0.5;
     let warp_y = p[7] - 0.5;

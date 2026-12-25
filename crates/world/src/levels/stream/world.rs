@@ -4,7 +4,7 @@
 //! pure functions of the catalog, so a cold or warm cache yields the same run.
 use super::*;
 use crate::{Entity, Terrain};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use window::Tiles;
 
 #[derive(Clone, Debug)]
@@ -31,9 +31,12 @@ pub struct World {
     pub(super) shared: Vec<usize>,
     /// Shared roots that would have no pose, although their tree holds something that has a place.
     pub(super) scenery: Set<usize>,
-    homes: Map<String, Home>,
+    /// Where each authored actor of the whole world belongs.
+    homes: HashMap<String, Cell>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
+    /// The bodies of the cells nearby, see `bodies`.
+    bodies: Mutex<Map<Cell, Bodies>>,
     /// Shared derived data for every region of this world.
     pub(super) memo: Mutex<content::Memo>,
     pub(super) cooked: cooked::Catalog,
@@ -55,12 +58,6 @@ pub struct World {
 const QUADS: usize = 32;
 /// The first corner and stratum of a quad, with its samples as `World::quad` gives them.
 type Quad = (([i64; 2], i32), [i16; 4]);
-/// Where an authored actor belongs.
-struct Home {
-    cell: Cell,
-    /// The root of a tree that can leave the cell.
-    roams: bool,
-}
 impl std::fmt::Debug for World {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("World")
@@ -129,9 +126,10 @@ impl World {
             roots: Map::new(),
             shared: vec![],
             scenery: Set::new(),
-            homes: Map::new(),
+            homes: HashMap::new(),
             stamped: stream.stamps.iter().map(|s| s.id.clone()).collect(),
             cache: Mutex::new(Map::new()),
+            bodies: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
             cooked: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -181,12 +179,12 @@ impl World {
             let members = tree(i);
             let root_is_actor = actor(e) || (sg && members.len() > 1);
             if root_is_actor {
-                world.homes.insert(e.id.clone(), Home { cell, roams: mobile(&e.components) });
+                world.homes.insert(e.id.clone(), cell);
             }
             for &child_idx in &members[1..] {
                 let child = &entities[child_idx];
                 if sg || actor(child) {
-                    world.homes.insert(child.id.clone(), Home { cell, roams: false });
+                    world.homes.insert(child.id.clone(), cell);
                 }
             }
             world.roots.entry(cell).or_default().push(Root { tree: members, local });
@@ -290,23 +288,14 @@ impl World {
     }
     /// Authored or stamped home cell of a cell-owned actor.
     pub fn home(&self, id: &str) -> Option<Cell> {
-        self.homes.get(id).map(|h| h.cell).or_else(|| self.stamped_home(id))
+        self.homes.get(id).copied().or_else(|| self.stamped_home(id))
     }
     fn stamped_home(&self, id: &str) -> Option<Cell> {
-        let cell = stamp::home(id)?;
-        (self.stamped.contains(id.split('.').next()?) && self.exists(cell)).then_some(cell)
-    }
-    /// Those of `actors` that may have left their home cell, with that cell:
-    /// authored roots that can move, and everything from a stamp.
-    pub(super) fn roaming<'a, V>(&self, actors: &'a Map<String, V>) -> impl Iterator<Item = (&'a String, Cell, &'a V)> {
-        let mut homes = crate::shared::Along::new(&self.homes);
-        actors.iter().filter_map(move |(id, v)| {
-            let cell = match homes.get(id) {
-                Some(h) => h.roams.then_some(h.cell),
-                None => self.stamped_home(id),
-            }?;
-            Some((id, cell, v))
-        })
+        // Reading the cell takes much longer than this look.
+        if !self.stamped.contains(id.split('.').next()?) {
+            return None;
+        }
+        stamp::home(id).filter(|&c| self.exists(c))
     }
     /// Terrain source of a cell: a named scene's override or the base.
     pub fn source(&self, c: Cell) -> Option<(&str, &Terrain)> {
@@ -415,6 +404,24 @@ impl World {
         let held = self.cache.lock().unwrap().get(&c).cloned();
         held.map_or_else(|| Content::new(self, c).map(Arc::new), Ok)
     }
+    /// The bodies of a cell as physics takes them, each at the place of its entity in the content.
+    /// A mesh among them takes long to make. They never change, so every run and every visit shares
+    /// them. `None` stands for an entity without a body and for a body that physics refuses.
+    pub(super) fn bodies(&self, content: &Content) -> Bodies {
+        if let Some(made) = self.bodies.lock().unwrap().get(&content.cell) {
+            return made.clone();
+        }
+        let make = |e: &Entity| crate::physics::SharedBody::new(e.components.body.clone()?).ok();
+        let made = content.entities.iter().map(make).collect::<Bodies>();
+        self.bodies.lock().unwrap().entry(content.cell).or_insert(made).clone()
+    }
+    pub(super) fn has_bodies(&self, c: Cell) -> bool {
+        self.bodies.lock().unwrap().contains_key(&c)
+    }
+    /// Forget the bodies of cells further than `keep` from `around`. Those in use stay with their run.
+    pub(super) fn trim_bodies(&self, around: Cell, keep: u32) {
+        self.bodies.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
+    }
     pub fn cached(&self, c: Cell) -> bool {
         self.cache.lock().unwrap().contains_key(&c)
     }
@@ -422,6 +429,7 @@ impl World {
     pub fn trim(&self, around: Cell, keep: u32) {
         self.cache.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
         self.memo.lock().unwrap().trim(around, keep);
+        self.trim_bodies(around, keep);
         if keep == 0 {
             *self.ground_cache.lock().unwrap() = None;
             *self.region_cache.lock().unwrap() = None;
@@ -436,6 +444,8 @@ impl World {
     }
 }
 
+pub(super) type Bodies = Arc<[Option<crate::physics::SharedBody>]>;
+
 /// Everything a cell contributes, in cell-local metres.
 pub struct Content {
     pub cell: Cell,
@@ -447,6 +457,8 @@ pub struct Content {
     pub trees: Vec<(usize, usize)>,
     /// Root IDs with a Driver, Body, extensions, or Scene Graph children.
     pub actors: Vec<String>,
+    /// Index of each root that can leave the cell.
+    pub(super) movers: Vec<usize>,
     /// A one-cell ground patch with a border, the same lattice as a region.
     pub ground: Terrain,
 }
@@ -492,8 +504,9 @@ impl Content {
                 (actor(root) || (sg && end > start + 1)).then(|| root.id.clone())
             })
             .collect();
+        let movers = trees.iter().map(|t| t.0).filter(|&i| mobile(&entities[i].components)).collect();
         let ground = w.ground(c, 1)?;
-        let out = Self { cell: c, name: w.name(c), entities, trees, actors, ground };
+        let out = Self { cell: c, name: w.name(c), entities, trees, actors, movers, ground };
         Ok(out)
     }
     pub fn root(&self, id: &str) -> Option<&Entity> {

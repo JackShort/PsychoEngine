@@ -162,6 +162,7 @@ fn level_ground_under_a_bright_horizon_gets_the_light_that_falls_on_it() {
     let source = [
         part(light, "struct Probe {", "@group"),
         part(light, "fn probe_balance(", "// `kind` is"),
+        "fn sat(x:f32)->f32{return clamp(x,0.,1.);}\n",
         part(light, "fn grid_dir(", "
 }
 "),
@@ -188,7 +189,7 @@ fn sky(way:u32,r:vec3f)->f32{
             for(var k=0u;k<4u;k++){exact[k]+=4.*c*max(0.,dot(r,normals[k]));}
         }
         var p:Probe;
-        p.pos=probe_pack_pos(vec3f(1.,2.,3.),1.,768u,70000u,high/mean);
+        p.pos=probe_pack_pos(vec3f(1.,2.,3.),1.,.75,70000u,high/mean);
         p.sh0=vec4u(pack2x16float(vec2f(mean)),pack2x16float(vec2f(mean,0.)),pack2x16float(vec2f(PROBE_SLOPE.x*x)),pack2x16float(vec2f(PROBE_SLOPE.x*x,0.)));
         p.sh1=vec4u(pack2x16float(vec2f(PROBE_SLOPE.y*y)),pack2x16float(vec2f(PROBE_SLOPE.y*y,0.)),0u,0u);
         for(var k=0u;k<4u;k++){
@@ -211,7 +212,7 @@ fn sky(way:u32,r:vec3f)->f32{
         assert!(read[3] >= 0. && (way == 2 || read[3] < exact[3] * 1.08), "{way}: {read:?}, exact {exact:?}");
     }
     // The other two fields beside it.
-    assert_eq!(out[24] as u32, 1 | 768 << 1 | (70000 % 512) << 11);
+    assert_eq!(out[24] as u32, 1 | 767 << 1 | (70000 % 512) << 11);
 }
 
 #[test]
@@ -276,6 +277,50 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
 }
 
 #[test]
+fn a_probe_below_a_hill_stays_buried_from_update_to_update() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let light = include_str!("../shaders/light.wgsl");
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        part(light, "struct Probe {", "@group"),
+        part(light, "fn probe_pos(", "// `kind` is"),
+        part(trace, "const BURIED=", "fn probe_weights("),
+        "const TAU=6.2831853;
+fn sat(x:f32)->f32{return clamp(x,0.,1.);}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+// Rays that rise by more than `slope` meet the ground from below.
+fn updates(slope:f32)->vec2f{
+    let start=vec4f(1.,2.,3.,1.);
+    let total=9u;let inv=1./9.;let here=true;
+    var prev:Probe;
+    var counted=0.;var alone=0.;
+    for(var i=0u;i<400u;i++){
+        var all=0u;
+        for(var j=0u;j<total;j++){
+            let r=probe_ray(j,total,fract(f32(i)*.7548777),fract(f32(i)*.5698403)*TAU);
+            all+=select(0u,1u,r.y>slope);
+        }
+        let fresh=4./(min(f32(i),40.)+4.);
+",
+        &part(trace, "    let enclosed=mix(", "    // The balance is").replace("all.enclosed", "all"),
+        "        prev.pos=probe_pack_pos(start.xyz,select(1.,0.,buried),enclosed,i,0.);
+        if i>=20u{counted+=probe_valid(prev);alone+=select(1.,0.,f32(all)*inv>BURIED);}
+    }
+    return vec2f(counted,alone);
+}
+@compute @workgroup_size(1) fn main(){
+    let below=updates(.35);let above=updates(.8);
+    out[0]=below.x;out[1]=below.y;out[2]=above.x;
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 3);
+    assert_eq!(out[0], 0., "a buried probe counts in some updates");
+    assert!(out[1] > 0., "the rays of one update always told, so this tests nothing");
+    assert_eq!(out[2], 380., "a probe in the open counts as buried");
+}
+
+#[test]
 fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
     let Some((d, q)) = crate::test_card::device() else { return };
     let trace = include_str!("../shaders/probes.wgsl");
@@ -284,8 +329,9 @@ fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
 struct Frame{counts:vec4u,mesh:vec4u}
 struct Meeting{t:f32,front:bool}
 const MESH_PROBES=1u;
-const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u));
-var<private> nodes:array<OESceneNode,1>;
+struct Hit{d:f32}
+const f=Frame(vec4u(0u,2u,0u,0u),vec4u(0u));
+var<private> nodes:array<OESceneNode,2>;
 fn mesh_enabled(k:u32)->bool{return false;}
 fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true);}
 fn oe_leaf_basis(n:OESceneNode)->mat3x3f{return mat3x3f(1.,0.,0.,0.,1.,0.,0.,0.,1.);}
@@ -293,39 +339,124 @@ fn oe_leaf_extent(n:OESceneNode)->vec3f{return vec3f(1.);}
 // The ground is at zero, and past x = 50 it has a hole.
 fn floor_at(p:vec2f)->f32{return 0.;}
 fn floor_open(p:vec2f)->bool{return p.x>50.;}
+// The boxes of the case, and another one that stands at x from 82 to 84.
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
+    var h=Hit(range);
+    for(var i=0u;i<2u;i++){
+        let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+        let a=(nodes[i].lo.xyz-o)*inv;let b=(nodes[i].hi.xyz-o)*inv;
+        let c=min(a,b);let e=max(a,b);let entry=max(c.x,max(c.y,c.z));
+        if entry>0.&&entry<=min(e.x,min(e.y,e.z)){h.d=min(h.d,entry);}
+    }
+    if abs(o.x-83.)<1.{h.d=.001;}
+    return h;
+}
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
 ",
         part(trace, "fn box_model(", "fn box_albedo("),
-        part(trace, "fn relocate(", "fn bounce("),
+        part(trace, "fn box_ground(", "\n"),
+        "\n",
+        part(trace, "struct Husk{", "fn bounce("),
         "fn put(k:u32,lo:vec3f,hi:vec3f,p:vec3f,step:f32){
     nodes[0]=OESceneNode(vec4f(lo,1.),vec4f(hi,1.),vec4f(.8,.1,.1,0.));
-    let q=relocate(p,step);
+    // A ceiling, over the last one only.
+    nodes[1]=OESceneNode(vec4f(-9.,select(90.,2.5,k==10u),-9.,2.),vec4f(9.,99.,9.,1.),vec4f(.8,.8,.8,0.));
+    let q=relocate(p,step,husk_around(p,step));
     out[4u*k]=q.x;out[4u*k+1u]=q.y;out[4u*k+2u]=q.z;out[4u*k+3u]=q.w;
 }
 @compute @workgroup_size(1) fn main(){
-    put(0u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // a crate on the ground
-    put(1u,vec3f(-1.,3.,-1.),vec3f(1.,5.,1.),vec3f(0.,3.3,0.),20.);     // one that hangs
+    put(0u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,-.23,0.),5.);     // a crate on the ground
+    put(1u,vec3f(-1.,3.,-1.),vec3f(1.,5.,1.),vec3f(0.,3.3,0.),3.9);     // one that hangs
     put(2u,vec3f(-.15,-.3,-9.),vec3f(.15,3.,9.),vec3f(.05,-.23,0.),20.); // a wall
-    put(3u,vec3f(59.,-1.,-1.),vec3f(61.,1.,1.),vec3f(60.,-.8,0.),20.);  // a crate in a hole
-    put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),5.);      // a pillar
-    put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // and for a wide probe
+    put(3u,vec3f(59.,-1.,-1.),vec3f(61.,1.,1.),vec3f(60.,-.8,0.),3.9);  // a crate in a hole
+    put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),3.9);     // a pillar
+    put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // which a wide probe sees past
+    put(6u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // and so does one in a smaller crate
+    put(7u,vec3f(79.,-9.,-9.),vec3f(82.,20.,9.),vec3f(81.5,6.,0.),20.); // the way out leads into the next box
+    put(8u,vec3f(84.,-9.,-9.),vec3f(87.,20.,9.),vec3f(86.5,6.,0.),20.); // and here into the open
+    put(9u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,2.1,0.),5.);      // right over a crate
+    put(10u,vec3f(-2.,0.,-2.),vec3f(2.,2.,2.),vec3f(0.,2.1,0.),5.);     // and under a low ceiling
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 24);
+    let out = run(&d, &q, source, &[], 44);
     let near = |k: usize, want: [f32; 4]| {
         assert!(out[4 * k..4 * k + 4].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{k}: {:?}, not {want:?}", &out[4 * k..4 * k + 4]);
     };
     assert_eq!(out[3], 0., "a probe under a crate counts");
-    near(1, [0., 2.959, 0., 1.]);
-    near(2, [0.191, 0.191, 0., 1.]);
-    near(3, [60., -1.041, 0., 1.]);
-    near(4, [1.041, 1.4, 0., 1.]);
-    assert_eq!(out[23], 0., "a wide probe beside a pillar counts");
+    // Those that leave go on for three tenths of a step.
+    near(1, [0., 1.789, 0., 1.]);
+    near(2, [6.191, 0.191, 0., 1.]);
+    near(3, [60., -2.211, 0., 1.]);
+    near(4, [2.211, 1.4, 0., 1.]);
+    near(5, [0.6, 1.4, 0., 1.]);
+    near(6, [0., 0.191, 0., 1.]);
+    assert_eq!(out[31], 0., "a probe that ends in another box counts");
+    near(8, [93.041, 6., 0., 1.]);
+    near(9, [0., 3.5, 0., 1.]);
+    near(10, [0., 2.3, 0., 1.]);
+}
+
+/// Rays of a probe pass what is small and stands free. They never pass a part
+/// of a wall, as the light behind it would come into the room.
+#[test]
+fn a_probe_sees_past_a_person_but_not_through_a_wall() {
+    let Some((d, q)) = crate::test_card::device() else { return };
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}
+struct Frame{counts:vec4u,mesh:vec4u}
+struct Meeting{t:f32,front:bool}
+const MESH_PROBES=1u;
+var<private> f:Frame;
+var<private> nodes:array<OESceneNode,8>;
+fn mesh_enabled(k:u32)->bool{return false;}
+fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true);}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+",
+        part(trace, "fn box_ground(", "\n"),
+        "\n",
+        part(trace, "struct Husk{", "// Where the rays of a probe start,"),
+        "fn put(lo:vec3f,hi:vec3f,glow:f32){
+    let i=f.counts.y;f.counts.y=i+1u;
+    nodes[i]=OESceneNode(vec4f(lo,f32(i+1u)),vec4f(hi,1.),vec4f(.5,.5,.5,glow));
+}
+// How far a ray along x goes before it looks for anything.
+fn far(k:u32,p:vec3f){out[k]=husk_exit(husk_around(p,1.2),p,vec3f(1.,0.,0.));f.counts.y=0u;}
+fn floor_(){put(vec3f(-9.,-.2,-9.),vec3f(9.,0.,9.),0.);}
+@compute @workgroup_size(1) fn main(){
+    // Legs on the floor and a body on them. The probe is in the body, then beside it.
+    for(var k=0u;k<2u;k++){
+        floor_();put(vec3f(-.2,0.,-.1),vec3f(-.05,.8,.1),0.);put(vec3f(.05,0.,-.1),vec3f(.2,.8,.1),0.);put(vec3f(-.2,.8,-.1),vec3f(.2,1.5,.1),0.);
+        far(k,vec3f(select(0.,-.3,k==1u),1.,0.));
+    }
+    // A lamp.
+    put(vec3f(-.2,0.,-.1),vec3f(.2,1.5,.1),5.);far(2u,vec3f(0.,1.,0.));
+    // One block of a wall, in it and before it.
+    for(var k=3u;k<5u;k++){
+        for(var i=0u;i<4u;i++){put(vec3f(-.2,0.,f32(i)*.5-1.),vec3f(.2,.5,f32(i)*.5-.5),0.);}
+        far(k,vec3f(select(0.,-.3,k==4u),.3,-.2));
+    }
+    // A short piece between two long ones.
+    put(vec3f(-.1,0.,-4.),vec3f(.1,3.,-.2),0.);put(vec3f(-.1,0.,-.2),vec3f(.1,3.,.2),0.);put(vec3f(-.1,0.,.2),vec3f(.1,3.,4.),0.);
+    far(5u,vec3f(-.2,1.,0.));
+    // Somebody with an arm in the wall, all in the box of a house.
+    put(vec3f(-20.),vec3f(20.),0.);put(vec3f(-.2,0.,-.1),vec3f(.2,1.5,.1),0.);put(vec3f(.5,-1.,-9.),vec3f(.7,3.,9.),0.);
+    far(6u,vec3f(0.,1.,0.));
+    // Nothing near.
+    floor_();far(7u,vec3f(0.,1.,0.));
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 8);
+    for (k, (far, want)) in out.iter().zip([0.2, 0.5, 0., 0., 0., 0., 0.2, 0.]).enumerate() {
+        assert!((far - want).abs() < 1e-3, "{k}: {far}, not {want}");
+    }
 }
 
 /// Boxes have no inner side. So those of the ground carry a mark, and a ray that meets one from
-/// below tells its probe that it is buried. The underside of a table does not.
+/// below tells its probe that it is buried. The underside of a table does not. Rays also meet
+/// the boxes of the ground past the reach that others have.
 #[test]
 fn a_ray_that_meets_the_ground_from_below_is_inside_it() {
     let Some((d, q)) = crate::test_card::device() else { return };
@@ -338,7 +469,7 @@ struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
 struct Meeting{t:f32,front:bool,n:vec3f,albedo:vec3f,emission:f32}
 const MESH_PROBES=1u;
 // No plain ground, only the box.
-const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u),vec4f(1.),array<vec4u,1>(vec4u(0u)));
+var<private> f:Frame=Frame(vec4u(0u,1u,0u,0u),vec4u(0u),vec4f(1.),array<vec4u,1>(vec4u(0u)));
 var<private> nodes:array<OESceneNode,2>;
 fn oe_occluder(i:u32)->OESceneNode{return nodes[i];}
 fn oe_occluder_count()->u32{return 1u;}
@@ -361,16 +492,26 @@ fn ground_reflectance(p:vec2f)->vec3f{return p.xyx;}
     let h=cast_ray(vec3f(0.,y,0.),vec3f(0.,-sign(y),0.),80.,80.,0.);
     out[2u*k]=h.d;out[2u*k+1u]=f32(h.inside);
 }
+// One box under a branch of the tree, `x` away.
+fn far(k:u32,solid:f32,x:f32,red:f32){
+    f.counts.y=2u;
+    nodes[0]=OESceneNode(vec4f(x,-4.,-4.,2.),vec4f(x+8.,4.,4.,0.),vec4f(red,0.,0.,0.));
+    nodes[1]=OESceneNode(vec4f(x,-4.,-4.,2.),vec4f(x+8.,4.,4.,solid),vec4f(.5,.5,.5,0.));
+    out[k]=cast_ray(vec3f(0.),vec3f(1.,0.,0.),80.,400.,0.).d;
+}
 @compute @workgroup_size(1) fn main(){
     put(0u,1.5,-9.);put(1u,1.5,9.); // level ground from below and above
     put(2u,2.5,-9.);put(3u,2.5,9.); // a slope
     put(4u,1.,-9.);put(5u,2.,-9.);  // things that are not ground
+    far(12u,1.5,200.,1.);far(13u,1.,200.,1.);far(14u,1.,40.,0.);
+    far(15u,1.5,200.,0.); // a branch that names no ground is not entered
 }",
     ]
     .concat();
-    let out = run(&d, &q, source, &[], 12);
+    let out = run(&d, &q, source, &[], 16);
     assert_eq!([1, 3, 5, 7, 9, 11].map(|i| out[i]), [1., 0., 1., 0., 0., 0.]);
     assert!([0, 2, 8].iter().all(|&i| (out[i] - 8.).abs() < 1e-3), "{out:?}");
+    assert_eq!(out[12..16], [200., 400., 40., 400.]);
     // The slope is 20 cm thick to either side, along its normal.
     assert!([4, 6, 10].iter().all(|&i| (out[i] - 9. + 0.2 * 1.25f32.sqrt()).abs() < 1e-3), "{out:?}");
 }

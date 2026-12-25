@@ -18,12 +18,20 @@ use world::{
     materials::{
         BlendMode, MaterialAsset, MaterialFunction, MaterialInstance, ResolvedMaterial,
         bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material},
-        is_function_vertex_safe, layout_params, master_shader_fingerprint,
+        check_function, is_function_vertex_safe, layout_params, master_shader_fingerprint,
         presets::{starter_functions, starter_materials},
-        resolve, surfaces_used_by, valid_wgsl_ident, validate_function, validate_material,
+        resolve, surfaces_used_by, valid_wgsl_ident, validate_material,
         validate_project_materials, validate_structure,
     },
 };
+
+/// A report with the warnings, when there are any.
+fn warned(warnings: Vec<Value>, mut report: Value) -> Value {
+    if !warnings.is_empty() {
+        report["warnings"] = json!(warnings);
+    }
+    report
+}
 
 fn hex32(bytes: &[u8; 32]) -> String {
     use std::fmt::Write;
@@ -133,7 +141,7 @@ pub const GUIDE: &str = concat!(
     "- Built-in stdlib: oe_surface, oe_vertex, oe_hash1/2/22/3/33, oe_noise2/3, oe_fbm2/3, oe_ridged_fbm2, oe_voronoi2/3, oe_brick, oe_checker, oe_stripes, oe_sample, oe_triplanar, oe_blend_normals, oe_bump_height, oe_bump_from_grad, oe_fresnel, oe_rotate_uv, oe_remap, oe_depth_fade.\n",
     "- Soft smoke, dust and fire cards: in a translucent surface multiply o.opacity by oe_depth_fade(metres), which falls to 0 where the surface meets the opaque scene behind it.\n",
     "- Shockwaves and heat haze: in a translucent surface call oe_bend_scene(vec2f(right, up)) to shift what lies behind it, smoke and glass included, by that many metres; it works at o.opacity 0.\n",
-    "- Loops must use constant-bound for loops (<= 64 iterations, unmutated counter) or // oe:repeat N i ... // oe:end (nested loop product <= 256). No '@' attributes, globals, recursion, barriers, or discard.\n",
+    "- Loops must use constant-bound for loops (<= 1024 iterations, unmutated counter) or // oe:repeat N i ... // oe:end (nested loop product <= 65536). No '@' attributes, globals, recursion, barriers, or discard.\n",
     "Pipelines, Caching & Hot-Reload:\n",
     "- Decoupled opaque thin G-buffer + unified lighting pass: standard opaque/masked custom Masters compile only a lean lighting-free 32 B/sample G-buffer shader (fast compile, true unlit without specular leak, invariant to lighting/ray-query/RTT toggles) resolved by one shared lighting pass; translucent, Deep/Living (skin/hair/eye/POM), viewmodel, terrain, and lightmapped/RTT surfaces compile forward lazily only when needed.\n",
     "- Per-Master compiled pipelines with BLAKE3 shaderFingerprint caching and selective hot-reload: no 64-material project cap; editing one Master Material never recompiles unrelated masters or base shaders; MaterialInstance parameter and maxDisplacementMeters tweaks are zero-compile uniform uploads.\n",
@@ -303,9 +311,9 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
         return match kind {
             "function" => {
                 let func = &p.material_functions[key];
-                let ops = validate_function(key, func, &all_fns).map_err(anyhow::Error::msg)?;
+                let (ops, warnings) = check_function(key, func, &all_fns).map_err(anyhow::Error::msg)?;
                 let vertex_safe = is_function_vertex_safe(key, func, &all_fns);
-                Ok(json!({
+                Ok(warned(warnings, json!({
                     "valid": true,
                     "kind": "function",
                     "id": key,
@@ -314,7 +322,7 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
                     "paramCount": func.params.len(),
                     "returns": func.returns,
                     "revision": rev,
-                }))
+                })))
             }
             "material" => {
                 let mat = &p.materials[key];
@@ -360,9 +368,9 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
         let name = a.opt("id").unwrap_or("preview_fn");
         let func: MaterialFunction =
             serde_json::from_value(raw_fn.clone()).context("invalid MaterialFunction")?;
-        let ops = validate_function(name, &func, &all_fns).map_err(anyhow::Error::msg)?;
+        let (ops, warnings) = check_function(name, &func, &all_fns).map_err(anyhow::Error::msg)?;
         let vertex_safe = is_function_vertex_safe(name, &func, &all_fns);
-        let mut out = json!({
+        let mut out = warned(warnings, json!({
             "valid": true,
             "kind": "function",
             "id": name,
@@ -370,7 +378,7 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
             "vertexSafe": vertex_safe,
             "paramCount": func.params.len(),
             "returns": func.returns,
-        });
+        }));
         if let Some((_, rev)) = ctx {
             out["revision"] = json!(rev);
         }
@@ -616,8 +624,10 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                     if let Some(d) = mat.max_displacement_m {
                         out["maxDisplacementMeters"] = json!(d);
                     }
-                    if let Some(fp) = report.get("shaderFingerprint").filter(|v| !v.is_null()) {
-                        out["shaderFingerprint"] = fp.clone();
+                    for field in ["shaderFingerprint", "warnings"] {
+                        if let Some(v) = report.get(field).filter(|v| !v.is_null()) {
+                            out[field] = v.clone();
+                        }
                     }
                     Ok(out)
                 }
@@ -680,22 +690,22 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
             )
             .context("invalid MaterialFunction")?;
             let prev = p.material_functions.insert(key.clone(), func.clone());
-            let check = (|| -> Result<(u32, bool)> {
+            let check = (|| -> Result<(u32, Vec<Value>, bool)> {
                 validate_structure(p).map_err(anyhow::Error::msg)?;
-                let ops =
-                    validate_function(&key, &func, &p.material_functions).map_err(anyhow::Error::msg)?;
+                let (ops, warnings) =
+                    check_function(&key, &func, &p.material_functions).map_err(anyhow::Error::msg)?;
                 let vertex_safe = is_function_vertex_safe(&key, &func, &p.material_functions);
                 validate_project_materials(p).map_err(anyhow::Error::msg)?;
-                Ok((ops, vertex_safe))
+                Ok((ops, warnings, vertex_safe))
             })();
             match check {
-                Ok((ops, vertex_safe)) => Ok(json!({
+                Ok((ops, warnings, vertex_safe)) => Ok(warned(warnings, json!({
                     "id": key,
                     "operationsPerPixel": ops,
                     "vertexSafe": vertex_safe,
                     "paramCount": func.params.len(),
                     "returns": func.returns,
-                })),
+                }))),
                 Err(err) => {
                     match prev {
                         Some(old) => {

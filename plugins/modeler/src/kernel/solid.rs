@@ -25,10 +25,13 @@ pub struct Surface {
     pub material: Option<u32>,
     /// The way wood grain runs, when a recipe says so. It turns with the shape.
     pub grain: Option<DVec3>,
+    /// Degrees above which an edge within a free surface is hard, when a recipe
+    /// says so.
+    pub crease: Option<f64>,
 }
 impl Surface {
     pub fn new(name: impl Into<String>, kind: SurfaceKind) -> Self {
-        Self { name: name.into(), kind, material: None, grain: None }
+        Self { name: name.into(), kind, material: None, grain: None, crease: None }
     }
     pub fn answers(&self, query: &str) -> bool {
         self.name == query

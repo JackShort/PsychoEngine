@@ -24,6 +24,12 @@ fn read_levels(text: &str) -> JsResult<Levels> {
     Ok(list.into_iter().map(|(name, v)| (name, v.as_f64().unwrap_or(0.))).collect())
 }
 
+/// The family of a controller by the browser's name for it, and the names of
+/// its buttons, as JSON.
+#[wasm_bindgen(js_name = buttonNames)]
+pub fn button_names(id: &str) -> String {
+    super::Family::of(id).describe().to_string()
+}
 /// A stick or on-screen joystick without its dead zone, as `[x, y]`.
 #[wasm_bindgen]
 pub fn radial(x: f64, y: f64, deadzone: f64) -> Vec<f64> {
@@ -157,7 +163,7 @@ impl InputRules {
 
     /// Read one controller for the next `poll`.
     pub fn pad(&mut self, index: usize, id: String, buttons: Vec<f64>, x: f64, y: f64, look_x: f64, look_y: f64, rumble: bool) {
-        self.pads.push(Pad { index, id, buttons, axes: [x, y, look_x, look_y], rumble });
+        self.pads.push(Pad { index, id, buttons, axes: [x, y, look_x, look_y], rumble, family: None });
     }
     /// Apply the controllers read since the last poll. The rest are gone.
     /// Returns the keys they send to the interface.
@@ -186,6 +192,10 @@ impl InputRules {
     #[wasm_bindgen(getter)]
     pub fn connected(&self) -> bool {
         self.input.hub.connected()
+    }
+    /// The controller used last and its button names as JSON, or `null`.
+    pub fn controller(&self) -> String {
+        self.input.hub.controller().to_string()
     }
     #[wasm_bindgen(js_name = inspectPads)]
     pub fn inspect_pads(&self) -> String {

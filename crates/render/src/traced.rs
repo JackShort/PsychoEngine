@@ -424,6 +424,41 @@ pub struct Mesh {
     pub placed: Vec<Placed>,
     /// Textured triangle metadata with `row` indexed into `model_rows`.
     pub surfaces: Vec<TriangleSurface>,
+    /// Where each slot appears in `surfaces`.
+    pub uses: SlotUses,
+}
+/// The surfaces that use each material slot, so that a map which arrives
+/// finds its own among the hundred thousands of a large world.
+#[derive(Default)]
+pub struct SlotUses(BTreeMap<u32, SlotUse>);
+#[derive(Default)]
+struct SlotUse {
+    surfaces: Vec<u32>,
+    /// How many of them it colours. The others only glow by it.
+    coloured: usize,
+}
+impl SlotUses {
+    fn new(surfaces: &[TriangleSurface]) -> Self {
+        let mut uses: BTreeMap<u32, SlotUse> = BTreeMap::new();
+        for (i, surface) in surfaces.iter().enumerate() {
+            if let Some(slot) = surface.material_slot {
+                let found = uses.entry(slot).or_default();
+                found.surfaces.push(i as u32);
+                found.coloured += 1;
+            }
+            if let Some(slot) = surface.emissive_slot.filter(|_| surface.emissive_slot != surface.material_slot) {
+                uses.entry(slot).or_default().surfaces.push(i as u32);
+            }
+        }
+        Self(uses)
+    }
+    fn of(&self, slot: u32) -> &[u32] {
+        self.0.get(&slot).map_or(&[], |found| &found.surfaces)
+    }
+    /// How many surfaces have the map that colours them.
+    fn textured(&self, cache: &SurfaceAlbedoCache) -> usize {
+        self.0.iter().filter(|(slot, _)| cache.get(**slot).is_some()).map(|(_, found)| found.coloured).sum()
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Placed {
@@ -534,18 +569,10 @@ impl Mesh {
             return (0, shapes);
         }
         let mut updated = 0usize;
-        let mut textured_total = 0usize;
-        for surface in &self.surfaces {
-            if surface.material_slot.is_some_and(|s| cache.get(s).is_some()) {
-                textured_total += 1;
-            }
-            let uses = |slot: Option<u32>| slot.is_some_and(|s| slots.is_none_or(|list| list.contains(&s)));
-            if slots.is_some() && !uses(surface.material_slot) && !uses(surface.emissive_slot) {
-                continue;
-            }
+        let mut one = |surface: &TriangleSurface| {
             let (albedo, emission, _) = surface.resolve(cache);
             let Some(row) = self.model_rows.get_mut(surface.row) else {
-                continue;
+                return;
             };
             let before = (row[3], row[7], row[11]);
             repack_triangle_row(row, albedo, emission, surface.two_sided);
@@ -559,8 +586,12 @@ impl Mesh {
                     shapes.insert(self.shapes.partition_point(|s| s.0 <= at) - 1);
                 }
             }
+        };
+        match slots {
+            None => self.surfaces.iter().for_each(one),
+            Some(slots) => slots.iter().flat_map(|slot| self.uses.of(*slot)).for_each(|i| one(&self.surfaces[*i as usize])),
         }
-        self.textured_triangles = textured_total;
+        self.textured_triangles = self.uses.textured(cache);
         (updated, shapes)
     }
 
@@ -691,6 +722,7 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
     }
     mesh.model_rows = body.clone();
     mesh.rows.extend(body);
+    mesh.uses = SlotUses::new(&mesh.surfaces);
     mesh
 }
 

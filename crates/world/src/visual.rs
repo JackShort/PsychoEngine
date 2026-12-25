@@ -44,6 +44,10 @@ pub struct Visual {
     /// ground, so that a footprint or a scorch mark does not climb its feet. Inherited by nested `parts`.
     #[serde(skip_serializing_if = "yes")]
     pub receives_decals: bool,
+    /// Metres added to the distance by which see-through pieces are sorted. Below 0 it draws later,
+    /// over things that stand nearer. Adds up through nested `parts`.
+    #[serde(skip_serializing_if = "zero")]
+    pub sort_offset: f32,
     #[serde(skip_serializing_if = "yes")]
     pub gi: bool,
     #[serde(skip_serializing_if = "yes")]
@@ -98,6 +102,9 @@ pub struct Visual {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Visual>,
 }
+
+/// The largest `sortOffset`, in metres.
+pub const MAX_SORT_OFFSET: f32 = 10_000.;
 
 fn white(s: &str) -> bool {
     s == "#ffffff"
@@ -157,6 +164,7 @@ impl Default for Visual {
             casts_shadow: true,
             shadow_only: false,
             receives_decals: true,
+            sort_offset: 0.,
             gi: true,
             visible: true,
             viewmodel: false,
@@ -256,6 +264,9 @@ impl Visual {
                 "viewmodelShadow requires viewmodel: true on this Visual or an ancestor group"
                     .into(),
             );
+        }
+        if !(self.sort_offset.abs() <= MAX_SORT_OFFSET) {
+            return Err("sortOffset must be between -10000 and 10000 metres".into());
         }
         if !self.translation.iter().all(|v| v.abs() <= 2000.)
             || !self

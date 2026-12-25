@@ -15,7 +15,7 @@ use wgpu as w;
 /// surfaces have changed over at half as much again: see `opaque::GLOSSY_HELD`.
 pub const SMOOTH: f32 = 0.08;
 
-const NOTE: &str = include_str!("shaders/surface_note.wgsl");
+const NOTE: &str = world::wgsl!("shaders/surface_note.wgsl");
 
 /// Where the forward pass keeps what this one needs of a pixel: a note of its
 /// normal and roughness, and the separated specular light. A sample has no
@@ -51,7 +51,7 @@ fn specular_at(px:vec2i)->Specular{
 }"
     };
     let notes = &[note, light].join("\n");
-    [NOTE, &include_str!("shaders/glossy.wgsl").replace("/*NOTES*/", notes)].join("\n")
+    [NOTE, &world::wgsl!("shaders/glossy.wgsl").replace("/*NOTES*/", notes)].join("\n")
 }
 
 pub struct Programs {

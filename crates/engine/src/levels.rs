@@ -189,16 +189,16 @@ pub fn each_scope(
     }
     Ok(())
 }
-pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
+pub(super) fn cook(p: &Project, root: &Path, dir: &Path, kept: Option<&dyn project::Keep>) -> Result<()> {
     let Some(c) = levels::config(p) else {
-        return project::cook_scope(p, None, root, dir);
+        return project::cook_scope(p, None, root, dir, kept);
     };
     if levels::stream::enabled(p) {
-        return stream::cook(p, c, root, dir);
+        return stream::cook(p, c, root, dir, kept);
     }
     each_scope(p, |name, scene| {
         let name = name.context("missing level")?;
-        project::cook_scope(scene, Some(name), root, &dir.join(prefix(c, name)))
+        project::cook_scope(scene, Some(name), root, &dir.join(prefix(c, name)), kept)
             .with_context(|| format!("cook level {name}"))
     })?;
     let mut index=catalog(c);
@@ -209,12 +209,13 @@ pub(super) fn collect(
     p: &Project,
     dir: &Path,
     files: &mut BTreeMap<String, Vec<u8>>,
+    take: &mut impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let Some(c) = levels::config(p) else {
         return Ok(());
     };
     let mut add = |key: String| -> Result<()> {
-        let data = fs::read(project::local(dir, &key)?)?;
+        let data = take(&key)?;
         ensure!(
             files.insert(key.clone(), data).is_none(),
             "duplicate level resource {key}"
@@ -246,8 +247,8 @@ pub(super) fn collect(
                 }
             }
         }
-        for page in &index.pages {
-            add(format!("{dir_name}scenery/{}.mesh", page.name))?;
+        for page in index.page_names() {
+            add(format!("{dir_name}scenery/{page}.mesh"))?;
         }
     }
     Ok(())

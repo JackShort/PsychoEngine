@@ -155,6 +155,10 @@ fn every_file_that_opens_the_card_takes_a_turn() {
                 if opens && !text.contains("card_turn::take") {
                     found.push(path.file_name().unwrap().to_string_lossy().into_owned());
                 }
+                // The default instance does not read `WGPU_BACKEND`: a run meant
+                // for Direct3D 12 took Vulkan and nobody noticed.
+                let chosen = !text.contains(".request_adapter(") || !text.contains("::Instance::default()") || !text.contains("card_turn::take");
+                assert!(chosen, "{}: open `InstanceDescriptor::new_without_display_handle_from_env()`, so that WGPU_BACKEND counts", path.display());
             }
         }
     }

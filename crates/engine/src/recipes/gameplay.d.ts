@@ -47,7 +47,7 @@ interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, cen
 interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
 interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }
 interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visited:number, blockers:Obstruction[], meshRevision:string, navigationRevision:string, profile:string, actor:string|null, units:"m", controllerVerified:false }
-type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
+type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons?:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
 interface RouteCheck { valid:boolean, changed:boolean, meshRevision:string, navigationRevision?:string, fromIndex?:number, invalidatedAt?:number|null, reason:string|null, blocked?:Obstruction|null }
 interface AtmosphereSample { from:Vec3, to:Vec3, tick:number, sample:{wind:number,clouds:number,rain:number,snow:number}, altitudeM:number, solar:Vec3, lunar:Vec3, primary:"sun"|"moon",shadowDirection:Vec3,direct:Vec3,ambientGain:number,solarVisibility:number,phase:number,moonVisibility:number,solarDepth:Vec3,solarTransmission:Vec3,aerial:[number,number,number,number],clearDepth:number,clearTransmittance:number,transmittance:number }
 type SpotsTargetRef = Vec3 | Target
@@ -87,7 +87,7 @@ type SceneQuery =
   | {type:"terrain", point:[number,number]}
   | {type:"water", point:Vec3}
   | {type:"previewMove", actor:Target, value:CharacterMove}
-  | ({type:"route", to:Vec3, profile?:string, budget?:number} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
+  | ({type:"route", to:Vec3, profile?:string, budget?:number, polygons?:boolean} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
   | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
   | {type:"bone", actor:Target, bone:string}
   | {type:"hitRegions", actor:Target}
@@ -149,10 +149,16 @@ interface EmitterSheet {
   fade?:Vec2,
   /** For a film shot through a lens that pulls back: width of the first frame as a share of radius, and the exponent with which it grows. Default [1,1]. */
   zoom?:Vec2,
+  /** How far a full value of the surface's normal map moves a frame on toward the next while they blend, as a share of the frame. Default 0, no such map. */
+  motion?:number,
   /** Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, metallic its heat, alpha how much it hides. */
   gas?:boolean,
   /** With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun. */
   sunRight?:boolean,
+  /** With gas: the surface's roughness says how bright the fire is at each place, and metallic only which colour it has. */
+  fireMap?:boolean,
+  /** With gas: never mirrored, for a film that fits one side of a thing beside it, such as smoke from a window. */
+  oneSided?:boolean,
   /** With gas: brightness of what is hot, default 5. */
   fire?:number,
   /** With gas: colour of what is hot, default "#ff7e23". */
@@ -214,7 +220,7 @@ interface TransformSnapshot {
   local?:{translation:Vec3,rotation:Quat,scale:Vec3}
 }
 interface VisualSnapshot {
-  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number,
+  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number, sortOffset?:number,
   roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
   layerBlend?:number, layerBlendOffset?:number,
   materials?:Record<string,MaterialOverrideSnapshot>
@@ -350,6 +356,8 @@ interface ActorChange {
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
+  /** Metres added to the distance by which see-through pieces are sorted. Below 0 the actor draws later, over things that stand nearer. */
+  sortOffset?:number,
   roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
   materials?:Record<string,MaterialOverride|null>,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
@@ -436,7 +444,7 @@ interface BehaviorContext extends GameContext {
 type ActorSnapshot = Data & Partial<BodySnapshot> & {
   handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
   translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
-  tint?:Vec3, emission?:number, opacity?:number,
+  tint?:Vec3, emission?:number, opacity?:number, sortOffset?:number,
   roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean, layerBlend?:number, layerBlendOffset?:number,
   materials?:Record<string,MaterialOverrideSnapshot>,
   light?:LightSnapshot, emitter?:EmitterSnapshot,

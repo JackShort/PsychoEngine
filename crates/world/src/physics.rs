@@ -24,7 +24,8 @@ pub(crate) mod animated;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
-use mesh::SharedBody;
+pub(crate) use mesh::SharedBody;
+pub(crate) use mesh::Ready;
 pub(crate) use mesh::text;
 mod motion;
 mod notes;
@@ -1354,9 +1355,26 @@ impl Physics {
         translation: [f32; 3],
         rotation: [f32; 4],
     ) -> Result<()> {
-        self.insert_shared(id, SharedBody::new(body.clone())?, translation, rotation)
+        self.place(id, body, translation, rotation, || SharedBody::new(body.clone()))
     }
-    fn insert_shared(&mut self, id: &str, body: SharedBody, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
+    /// The same as `insert`, for a body that was made ahead of time.
+    pub(crate) fn insert_made(
+        &mut self,
+        id: &str,
+        body: &SharedBody,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    ) -> Result<()> {
+        self.place(id, body, translation, rotation, || Ok(body.clone()))
+    }
+    fn place(
+        &mut self,
+        id: &str,
+        body: &Body,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        made: impl FnOnce() -> Result<SharedBody>,
+    ) -> Result<()> {
         let limit = self.max_bodies();
         if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= limit {
             return Err(format!(
@@ -1382,7 +1400,7 @@ impl Physics {
         };
         let entry = Entry {
             pose,
-            body,
+            body: made()?,
             force: [0.; 3],
             torque: [0.; 3],
             quiet: 0,
@@ -1650,7 +1668,8 @@ fn bounded(a: [f32; 3], limit: f32) -> bool {
 /// of its actor. A run refuses to start without it.
 pub fn check_hit_regions(p: &crate::Project) -> Result<()> {
     if p.game.play.as_ref().is_some_and(|play| !play.physics.hit_regions.is_empty()) {
-        animated::Catalog::prepare(p, p, Default::default())?;
+        let cast = crate::arcade::Cast::new(p.uses_scene_graph(), &p.scene.entities);
+        animated::Catalog::prepare(p, p, &cast, Default::default())?;
     }
     Ok(())
 }

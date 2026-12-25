@@ -51,7 +51,7 @@ impl Reference {
         let module = shader(
             d,
             "path-traced reference",
-            &[include_str!("../shaders/probes.wgsl"), include_str!("../shaders/reference.wgsl")].join("\n"),
+            &[world::wgsl!("../shaders/probes.wgsl"), world::wgsl!("../shaders/reference.wgsl")].join("\n"),
             true,
         );
         let pipeline = cs(d, &module, "reference_trace");

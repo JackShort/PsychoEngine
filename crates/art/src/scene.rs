@@ -185,6 +185,19 @@ pub struct Manifest{
  /// the player builds them at load.
  #[serde(default,skip_serializing_if="crate::trace::Cooked::is_empty")]pub traced:crate::trace::Cooked,
 }
+impl Manifest{
+    /// The names of all pages, each once. Two pages with the same contents have one name.
+    pub fn page_names(&self)->Vec<&str>{
+        let mut seen=std::collections::BTreeSet::new();
+        self.pages.iter().map(|page|page.name.as_str()).filter(|name|seen.insert(*name)).collect()
+    }
+    /// Number and digest of every page that a `scenery.json` lists.
+    pub fn listed(scenery:&[u8])->Option<Vec<(u32,String)>>{
+        #[derive(Deserialize)]struct Row{id:u32,digest:String}
+        #[derive(Deserialize)]struct Rows{#[serde(default)]pages:Vec<Row>}
+        Some(serde_json::from_slice::<Rows>(scenery).ok()?.pages.into_iter().map(|p|(p.id,p.digest)).collect())
+    }
+}
 #[derive(Clone,Debug,Serialize,Deserialize,Default)]
 #[serde(rename_all="camelCase")]
 pub struct Page{
@@ -197,6 +210,9 @@ pub struct Page{
 }
 
 impl Page{
+    /// A page whose name says what is in it. Two pages with the same contents
+    /// share one file, and `scenery.json` tells which numbers stand for it.
+    pub fn by_contents(mut self)->Self{self.name=self.digest[..32].into();self}
     /// Blocks of vertices and words of indices that its models need on the
     /// graphics card. `clustered` for a page of the hierarchy.
     pub fn room(&self,clustered:bool)->[u32;2]{
@@ -235,8 +251,10 @@ impl Geometry{
     }))
  }
  pub fn size(&self)->usize{self.mesh.verts.len()*VERTEX_BYTES+self.mesh.indices.len()*4+self.clusters.len()*std::mem::size_of::<Cluster>()+self.visuals.byte_len()}
+ /// The number of the page is only in the list. In the file it would change with
+ /// every page more or less in the models before it, and the file with it.
  pub fn encode(&self,id:u32,name:&str,priority:u32)->(Page,Vec<u8>){
-    let header=[0x41525431,id,self.mesh.verts.len()as u32,self.mesh.indices.len()as u32,self.clusters.len()as u32];
+    let header=[0x41525431,0,self.mesh.verts.len()as u32,self.mesh.indices.len()as u32,self.clusters.len()as u32];
     let mut buf=Vec::with_capacity(20+self.size());
     buf.extend_from_slice(bytemuck::cast_slice(&header));
     buf.extend_from_slice(bytemuck::cast_slice(&self.mesh.verts));
@@ -259,7 +277,8 @@ impl Geometry{
     if bytes.len()!=page.bytes||world::digest(bytes)!=page.digest{return Err(format!("invalid geometry page {}",page.id))}
     let mut cursor=bytes;
     let header=list::<u32>(&mut cursor,5)?;
-    if header!=[0x41525431,page.id,page.vertex_count,page.index_count,page.cluster_count]{return Err("invalid art header".into())}
+    // The digest says that this is the page of the list. Older builds have its number here too.
+    if header[1]!=0&&header[1]!=page.id||[header[0],header[2],header[3],header[4]]!=[0x41525431,page.vertex_count,page.index_count,page.cluster_count]{return Err("invalid art header".into())}
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
@@ -387,6 +406,27 @@ mod tests{
         g.clusters[0].fine[2]=flags;
         assert!(!valid(&g,0));
     }
+ }
+ #[test]fn a_page_has_no_number_and_older_ones_still_open(){
+    let mut g=Geometry::default();let mut m=Mesh::default();m.cuboid(Vec3::ZERO,Vec3::ONE,0xabcdef);
+    g.add(&m,43,40,CAST,30);
+    let (page,bytes)=g.encode(40,"",40);
+    let page=page.by_contents();
+    assert_eq!((page.name.as_str(),&bytes[4..8]),(&page.digest[..32],&[0;4][..]));
+    assert_eq!(g.encode(41,"",41).1,bytes);
+    assert!(Geometry::decode(&page,&bytes).is_ok());
+    // A page of an older build has its number in it, and only the right one opens.
+    for (number,opens) in [(40u32,true),(41,false)]{
+        let mut older=bytes.clone();older[4..8].copy_from_slice(&number.to_le_bytes());
+        let listed=Page{name:"models-40".into(),digest:world::digest(&older),..page.clone()};
+        assert_eq!(Geometry::decode(&listed,&older).is_ok(),opens,"{number}");
+        assert!(Geometry::decode(&page,&older).is_err(),"the digest is another one");
+    }
+    let two=Manifest{pages:vec![page.clone(),Page{id:41,..page.clone()},Page{name:"foundation".into(),..page.clone()}],..Default::default()};
+    assert_eq!(two.page_names(),[page.name.as_str(),"foundation"]);
+    let listed=Manifest::listed(&serde_json::to_vec(&two).unwrap()).unwrap();
+    assert_eq!(listed,[(40,page.digest.clone()),(41,page.digest.clone()),(40,page.digest)]);
+    assert_eq!((Manifest::listed(b"{}"),Manifest::listed(b"half {")),(Some(vec![]),None));
  }
  #[test]fn packet(){
     assert_eq!(VERTEX_BYTES,32);assert_eq!(std::mem::size_of::<Cluster>(),48);

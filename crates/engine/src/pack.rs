@@ -4,7 +4,7 @@ use std::{borrow::Cow,path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Wr
 use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
 use flate2::{Compression,write::GzEncoder};
-use super::{desktop::{Os,Player},project::{atomic,local,cook_for,put,settle}};
+use super::{desktop::{Os,Player},project::{atomic,local,cook_keeping,put,settle}};
 use world::{Project,Release};
 
 #[path="pack_reuse.rs"]
@@ -18,8 +18,15 @@ pub(crate) const NOTICES:&str="THIRD-PARTY-NOTICES.txt";
 /// the first failure in that order is returned. A streamed world exports many
 /// thousand small files, and on Windows each one waits for the virus scanner.
 pub(crate) fn each<T:Sync,R:Send>(items:&[T],work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
+    each_of(items,usize::MAX,work)
+}
+/// Threads that give new names to files. One folder takes one name at a time, so more
+/// only get in each other's way, and Windows takes twice as long with 24 as with 4.
+pub(crate) const NAMING:usize=4;
+/// `each` on at most `most` threads.
+pub(crate) fn each_of<T:Sync,R:Send>(items:&[T],most:usize,work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
     use std::sync::atomic::{AtomicUsize,Ordering};
-    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(items.len()/2);
+    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(most).min(items.len()/2);
     if threads<2{return items.iter().map(work).collect()}
     let next=AtomicUsize::new(0);
     let mut done=std::thread::scope(|scope|{
@@ -362,8 +369,14 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let folder=cook_folder::CookFolder::new(&std::env::temp_dir())?;
    let temp=folder.path();
-   let scene=cook_for(p,project_dir,temp)?;
-   crate::levels::collect(p,temp,&mut files)?;
+   let kept=super::project::Pages::default();
+   let scene=cook_keeping(p,project_dir,temp,Some(&kept))?;
+   let mut kept=kept.into_inner().expect("pages of a cook");
+   let mut take=|name:&str|->Result<Vec<u8>>{
+       if let Some(page)=kept.remove(&temp.join(name)){return Ok(page)}
+       Ok(fs::read(local(temp,name)?)?)
+   };
+   crate::levels::collect(p,temp,&mut files,&mut take)?;
    for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(temp,name)?)?);}
    if world::levels::stream::cooked::budget(p)>0{
        // Key the cache to the same stripped world the player will deserialize.
@@ -402,9 +415,10 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let audio=crate::audio::preflight_with_budget(&audio,&files,p.budgets().assets)?;
    if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
-   for page in &index.pages{
-      let name=format!("scenery/{}.mesh",page.name);
-      files.insert(name.clone(),fs::read(local(temp,&name)?)?);
+   for page in index.page_names(){
+      let name=format!("scenery/{page}.mesh");
+      let page=take(&name)?;
+      files.insert(name,page);
    }
 
    let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());if options.originals{hash.update(b"originals");}hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
@@ -424,8 +438,8 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
    let adopted=reuse.adopt(dest,&folder,&list,startup)?;
-   // Files that the earlier build has as they are go one by one, as they share a
-   // folder. The rest is made on all threads and reaches the drive together.
+   // What the earlier build has and could not lend is tried once more, one by one.
+   // The rest is made on all threads and reaches the drive together.
    let left:Vec<_>=files.iter().filter(|(name,_)|!adopted.contains_key(*name)).collect();
    let same=each(&left,|(name,data)|Ok(reuse.lends(name,data,startup(name))))?;
    let (lent,fresh):(Vec<_>,Vec<_>)=left.into_iter().zip(same).partition(|(_,same)|*same);

@@ -36,6 +36,17 @@ fn apart(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
     assert_eq!(a.dimensions(), b.dimensions());
     a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.as_raw().len() as f64
 }
+/// Two traced pictures with the same settings. The samples are the same to the
+/// bit, but on Vulkan the noise filter gives one of two results for them, which
+/// differ in the last digit of a float. It changes between them at any moment,
+/// and then one or two of nearly two million values round to the next step.
+fn same_trace(a: &image::RgbaImage, b: &image::RgbaImage, what: &str) {
+    assert_eq!(a.dimensions(), b.dimensions(), "{what}");
+    let off: Vec<_> = a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| a.abs_diff(*b)).filter(|d| *d > 0).collect();
+    let most = off.iter().max().copied().unwrap_or(0);
+    println!("{what}: {} values differ, by {most} at most", off.len());
+    assert!(most <= 1 && off.len() <= 12, "{what}: {} values differ, by up to {most} of 255", off.len());
+}
 
 #[test]
 fn without_a_player_the_quick_pictures_come_and_the_answer_says_so() {
@@ -339,7 +350,7 @@ fn the_traced_look_draws_the_same_views_and_says_what_it_did() {
     let far = apart(&game, &traced);
     println!("against the game's renderer: {far:.2} of 255");
     assert!(far > 0.05 && far < 12., "{far}");
-    assert_eq!(sheet(&ask(json!({"look":"traced","trace":{"samples":64}}))), traced, "the same settings give the same picture");
+    same_trace(&sheet(&ask(json!({"look":"traced","trace":{"samples":64}}))), &traced, "the same settings again");
     let short = ask(json!({"look":"traced","trace":{"samples":65536,"timeLimit":1}}));
     assert!(short["traced"]["stopped"].as_str().unwrap().contains("2 of 2"), "{}", short["traced"]);
 
@@ -365,7 +376,7 @@ fn the_traced_look_draws_the_same_views_and_says_what_it_did() {
     let done = lab.call("job.wait", json!({"job":done["job"],"timeoutMs":120_000})).unwrap();
     println!("the next one came after {:.1?}", clock.elapsed());
     assert_eq!(done["state"], "succeeded", "{done}");
-    assert_eq!(sheet(&done["result"]), traced);
+    same_trace(&sheet(&done["result"]), &traced, "after a cancelled job");
 
     // With a build, and it changes nothing but what was built.
     assert_eq!(lab.head(), before);

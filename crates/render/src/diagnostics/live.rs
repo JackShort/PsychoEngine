@@ -292,7 +292,7 @@ impl LiveInspector {
         if r.program.signals.presentation_sim {
             forward = world::graphics::deformation::link(forward);
         }
-        let diag = include_str!("../shaders/diagnostic_live.wgsl")
+        let diag = world::wgsl!("../shaders/diagnostic_live.wgsl")
             .replace("tags:array<vec4u,16>", "tags:array<vec4u,64>")
             .replace("min(live_filter.params.y,64u)", "min(live_filter.params.y,256u)");
         let diag_module = shader(
@@ -308,7 +308,7 @@ impl LiveInspector {
             let linked = crate::gpu::shader_source::link_custom(&src, true, disable_deriv);
             custom_diag_modules.insert(master_id, module(d, "live diagnostic custom", linked));
         }
-        let present_src = include_str!("../shaders/diagnostic_live_present.wgsl")
+        let present_src = world::wgsl!("../shaders/diagnostic_live_present.wgsl")
             .replace("tags:array<vec4u,16>", "tags:array<vec4u,64>")
             .replace("min(u32(cfg.params.y),64u)", "min(u32(cfg.params.y),256u)");
         let present_module = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -951,7 +951,7 @@ impl Renderer {
                 };
                 WirePipelines {
                     stages: stages(),
-                    expand_static: expand("live wire static expand", include_str!("../shaders/diagnostic_edges.wgsl"), "expand"),
+                    expand_static: expand("live wire static expand", world::wgsl!("../shaders/diagnostic_edges.wgsl"), "expand"),
                     expand_indirect: expand("live wire indirect expand", EXPAND_INDIRECT_WGSL, "expand_indirect"),
                 }
             })
@@ -1113,7 +1113,7 @@ impl Renderer {
         {
             let (d, format) = (self.device.clone(), live.surface_format);
             let stroke_pipe = live.stroke_pipe.get(self.pipelines.as_ref(), move || {
-                let module = shader(&d, "live diagnostic strokes", include_str!("../shaders/diagnostic_overlay.wgsl"), false);
+                let module = shader(&d, "live diagnostic strokes", world::wgsl!("../shaders/diagnostic_overlay.wgsl"), false);
                 alpha_pipeline(&d, &module, "diagnostic_stroke", "paint", format)
             });
             live.complete &= stroke_pipe.is_some();

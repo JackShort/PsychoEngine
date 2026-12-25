@@ -19,6 +19,9 @@ struct View{
  lines:vec4f,     // metres between lines of the floor, height of the picture, round, lamps
  sky:vec4f,       // light from below; w: how much of it the ground throws back
  back:vec4f,      // how bright the sky is behind the stage; w: share of light that spreads as if it went on straight
+ detail:vec4f,    // width of the largest bumps in metres, how deep they go in cells, how much finer ones count, how sharp the edge is
+ turns:vec4f,     // how much either set of marks counts
+ flames:vec4f,    // how far flames are drawn out into streaks, how much cooler a crease is
 }
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<storage,read> table:array<u32>;
@@ -56,6 +59,15 @@ fn gas_at(p:vec3f)->vec4f{
   if b!=0u{sum+=w.x*w.y*w.z*gas_of((b-1u)*512u+inside((c+o)&vec3i(7)));}
  }
  return sum;
+}
+// Cells blur the end of the gas over three or four of them. It lies where the gas
+// is half as thick as it gets around here. No place gets thicker than that.
+fn crisp(g:vec4f,most:f32)->vec4f{
+ let thick=g.x+g.w;
+ if view.detail.w<=0.||thick<1e-4||most<1e-4{return g;}
+ let wide=mix(.5,.1,view.detail.w);
+ let k=most/thick*smoothstep(.5-wide,.5+wide,thick/most);
+ return vec4f(g.x*k,g.y,g.zw*k);
 }
 struct Span{from_:f32,to:f32}
 fn through(o:vec3f,d:vec3f)->Span{

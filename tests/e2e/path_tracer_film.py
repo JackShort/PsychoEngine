@@ -150,7 +150,9 @@ def main():
         shutil.rmtree(film.folder / filtered)
         again = film.plan([frame], samples=64, bounces=2, denoise=True)
         film.render(again)
-        assert film.picture(again, frame) == wanted
+        # On Vulkan the noise filter gives one of two results, a last digit apart.
+        off = [abs(p - q) for r, s in zip(film.picture(again, frame), wanted) for v, w in zip(r, s) for p, q in zip(v, w) if p != q]
+        assert max(off, default=0) <= 1 and len(off) <= 12, f"{len(off)} values differ, by up to {max(off)} of 255"
 
         # The parts of the light add up to the frame, moments, lens and all. Data
         # is what one ray through the middle of each pixel meets.

@@ -15,6 +15,28 @@ A controller that connects while a button is held, or with a stick off centre, s
 
 `inspect().input.pads` in the portable shell and the desktop player lists the connected controllers with their browser index, device name, seat, whether they have been used and whether they expose a rumble motor. `changes` keeps the last 32 connect, join, rejoin and disconnect records.
 
+### Names of the buttons
+
+A game's controls name a button by its number, which goes by place: 0 is the lowest of the four on the right, on every make. What is printed there differs. It is A on an Xbox controller, Cross on a PlayStation controller and B on a Nintendo one. `u.game.controller` has the names of the controller that was used last, in every phase, on a page, in the desktop player and in an online seat:
+
+```jsx
+const pad = u.game.controller
+{near && <text>{"Press " + (pad?.inUse ? pad.buttons[2] : "E") + " to open"}</text>}
+```
+
+| Field | Meaning |
+|---|---|
+| `family` | `xbox`, `playstation`, `nintendo`, or `other` for a maker the player doesn't know. Use it to choose pictures of the buttons. |
+| `buttons` | The names of the 16 buttons in English, by number. A controller of an unknown maker gets those of `xbox`. |
+| `inUse` | False once a key, a button of the mouse or a finger gave the last input. |
+| `seats` | Only with several [seats](#split-screen): the `family` and `buttons` of each seat's controller, or `null`. |
+
+It is `null` without a controller. The first one counts until another is used. As soon as a button is pressed on another controller, or in play its stick is moved, the names are those of that one. The make is known by the numbers of the USB maker and product, or by the device's name where a browser hides them.
+
+Accept in a menu is always button 0 and Back is button 1, so on a Nintendo controller they are B and A.
+
+The make belongs to the player and its screen. The simulation never sees it, so recordings and digests are the same with every controller. Don't send it to a `step`.
+
 ## Rumble
 
 A world `step` can return `rumble` beside `sounds` and `events`.

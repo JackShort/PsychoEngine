@@ -49,6 +49,14 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 - Tabs, selects, multi-line fields, dialogs and rich text are described under [controls for menus, inventories and chat](#controls-for-menus-inventories-and-chat).
 - `view` runs again when something it read has changed, such as `ui.game.tick`, `ui.game.state` or `ui.scroll`. After an event it also runs when `handle` changed something. When `handle` left everything as it was, for example because it does nothing for a scroll, only the elements move. The engine can tell this apart if what the script keeps outside its functions is plain data, such as a table of names. With a `class`, a `Map`, a getter or a function that another call made there, `view` runs after every event. An element that `view` returns the same as before is kept with all that it holds. The style of an element is worked out again only when its own classes, states such as `:hover` or inline `style` changed, when something above it did that its rules or inherited values can depend on, or while its own transition or animation runs. A new window size, scale, theme, language or preference does it for every element. So give a value that changes in every frame to the element that shows it, as text or inline `style`. A class on the screen that changes in every frame costs the most.
 
+## Captions
+
+`ui.game.caption` is the line to read now, or an empty text. It is a [subtitle of a cutscene](cutscenes.md#subtitles) or else the [caption of a sound](presentation.md#sound), in the language of `ui.viewport.locale`. That is `en` unless your configuration sets another `locale`. The players only provide the line, so draw it where it fits, and leave it out if the player has turned captions off:
+
+```jsx
+{ui.state.captions && ui.game.caption && <text id="caption">{ui.game.caption}</text>}
+```
+
 ## Agent authoring and inspection
 
 Call `ui.transform({jsx})` with draft JSX or omit the argument to lower the saved revision. The returned `transformed` string contains the calls and source positions used by the compiler. Both `ui.transform` and `ui.schema` publish the ambient [type declarations](../crates/interface/src/ui.d.ts). Editors can use these declarations. Builds check the executable module, style grammar and packaged resources. `ui/game.jsx` has no size limit of its own. Its compiled code counts towards the size of the interface package. Elements can nest 32 levels deep.
@@ -207,7 +215,7 @@ The offer ends once a game was played and closed in order. If the game that was 
 
 ### Saves of another version
 
-A save is the list of what the player did, and loading plays it again. A save of the same build opens at once, because the state at its last tick lies beside it. After an update of the game, **Continue** also tries a save that another version wrote. It opens if the same input leads to the same place here: the state of the game and of its scripts, and where everything is and which way it faces, must be exactly equal. What else the engine keeps may differ, for example after an update that remembers more about each contact. That is so after a change that this run never met, such as another menu, a new sound or a later level. It is not so once the update changes what happened in the run, for example how fast something moves or how bodies collide.
+A save is the list of what the player did, and loading plays it again. A save of the same build opens at once, because the state at its last tick lies beside it. After an update of the game, **Continue** also tries a save that another version wrote. It opens if the same input leads to the same place here: the state of the game and of its scripts, and where everything is and which way it faces, must be exactly equal. What else the engine keeps may differ, for example after an update that remembers more about each contact. That is so after a change that this run never met, such as another menu, a new sound or a later level. It is not so once the update changes what happened in the run, for example how fast something moves or how bodies collide. So a patch that changes the balance ends a run that is under way, while [progress](progress.md) that is kept apart from it goes on.
 
 A save that does not fit is never deleted, and the version that wrote it still opens it. `u.game.otherSaves` lists each save from another version, so a menu can say why **Continue** is missing. An entry has the `slot` and a `reason`: `version` if another version of the game wrote it, `damaged` if it can't be read. For `version` it also has the `tick`, the `build` that wrote it, and `refused`, which is true once this build tried it and it did not fit. The list holds up to 32 entries with the longest run first.
 
@@ -217,7 +225,32 @@ A save that does not fit is never deleted, and the version that wrote it still o
 {!u.game.hasSave && u.game.otherSaves?.some(s => s.refused) && <text role="status">Your saved game is from another version of this game and cannot be opened here.</text>}
 ```
 
-Listing saves plays nothing, so the menu does not wait for it. The desktop player reads the files beside the running menu, so the list is empty for the first frames. Opening a save takes as long as the engine needs to simulate the run, whichever version wrote it. For ten minutes of play that was 7 to 32 seconds in three example games on a desktop PC, so expect one to three minutes for an hour. The picture stands still meanwhile.
+Listing saves plays nothing, so the menu does not wait for it. The desktop player reads the files beside the running menu, so the list is empty for the first frames. Opening a save takes as long as the engine needs to simulate the run, whichever version wrote it. For ten minutes of play that was 7 to 32 seconds in three example games on a desktop PC, so expect one to three minutes for an hour. [The game goes on drawing meanwhile](#while-a-save-opens).
+
+### While a save opens
+
+A save of the same build is there at once. Any other plays through first, on the desktop on a thread of its own and in the browser in short slices between two pictures. The game that is there stands still, and the menu keeps working. Only the finished run replaces it, so turning back costs nothing: the game goes on as it stood, the save stays as it is, and it does not count as an attempt. The same goes for closing the game.
+
+The engine shows this in a small panel with a bar and a **Cancel** button, which Escape and the controller's back button press as well. Its text follows `viewport.locale` in English, German, Spanish, French, Italian, Dutch and Portuguese, and is English otherwise. The game's style sheet does not reach it, and no handler hears of it.
+
+To show it in the style of your game, read `u.game.opening`. While a view reads that, the engine's panel stays away. It is `null`, or a record with `kind` (`load` or `replay`), `slot`, and how far it is: `tick` of `ticks`. `command("cancelLoad")` turns back. A save that is there in the same moment wins, and the game goes on with it.
+
+```jsx
+{u.game.opening && <dialog id="opening" onDismiss="cancelLoad">
+  <text role="status">Opening your save</text>
+  <panel role="progressbar" min={0} max={u.game.opening.ticks} value={u.game.opening.tick}/>
+  <button id="cancel" onPress="cancelLoad">Cancel</button>
+</dialog>}
+// in handle:
+if(e.action==="cancelLoad")command("cancelLoad")
+```
+
+- A button that is pressed within 0.4 seconds after a save began to open does not turn back, on your own panel either. Whoever presses **Continue** twice does not mean the **Cancel** that came up in between. Escape and the controller's back button count at once.
+- A second `load` of the same save changes nothing. Another `load`, `replay`, `start`, `restart` or `menu` takes its place.
+- A `save` or `seek` that comes after a `load` is meant for the run that opens. It waits for it, and is dropped when the player turns back or the save does not fit.
+- A `load` opens the newest save that the player holds. One asked for just before may not be among them yet. `u.game.lastSaved` changes once it is.
+- In a network session the host decides about the run, so `load` does nothing there but say so.
+- In the browser a single tick can't be interrupted. A cancel is heard after the slice that runs, about 25 ms, or after the tick if that takes longer. If the save is open by then, the game goes on with it.
 
 ### Window modes
 
@@ -496,7 +529,7 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 ### Images and letters in graphics memory
 
-**Images** share one texture. Packaging and the player pack them with a one-pixel border into the smallest size that fits: up to 2048 texels the sides are powers of two, and beyond that they grow in steps of 128 to at most 4096 (16384 for a game with `game.budgets.target:"native"`). An interface without images has a texture of one texel. `draw.atlas` in `ui.test` and in the live report gives the size and `draw.atlasPixels` the texels in use. Changing screens keeps the texture, and replacing a package can change it.
+**Images** share one texture. Packaging and the player pack them with a one-pixel border into the smallest size that fits: up to 2048 texels the sides are powers of two, and beyond that they grow in steps of 128 to at most 16384 (4096 for a game with `game.budgets.target:"web"`). An interface without images has a texture of one texel. `draw.atlas` in `ui.test` and in the live report gives the size and `draw.atlasPixels` the texels in use. Changing screens keeps the texture, and replacing a package can change it.
 
 **Letters** have pages of 2048 × 2048 texels with one byte each (4 MiB), so images take no room from them. A glyph is stored once for each font, size and blur, when a screen first shows it. An ideograph takes about 0.3 KiB at 16 px and 2.3 KiB at 48 px, in physical pixels.
 

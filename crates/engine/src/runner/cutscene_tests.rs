@@ -12,6 +12,7 @@ fn the_cutscene_example_ends_the_same_after_a_skip() -> Result<()> {
     assert_eq!(result["watched"]["end"]["state"], json!({"seen": true, "last": "open"}));
     assert_eq!(result["watched"]["during"]["shot"], "approach");
     assert_eq!(result["watched"]["message"], "Space skips");
+    assert_eq!(result["watched"]["during"]["subtitle"], json!({"en": "It still works?", "de": "Das geht noch?"}));
     assert_eq!(result["watched"]["won"], "You are through the gate.");
     let kinds = |run: &str| -> Vec<String> {
         let rows = result[run]["events"].as_array().unwrap().iter();

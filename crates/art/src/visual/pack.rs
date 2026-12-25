@@ -92,11 +92,12 @@ fn fields<const N: usize>(v: [u32; N], size: usize) -> u32 {
 }
 
 /// Append one group. `first` is the number of its first vertex in the stream.
-fn group(vertices: &[ModelVertex], first: u32, out: &mut Vec<u32>) {
+fn group(vertices: &[ModelVertex], first: u32, rows: &mut Vec<Row>, out: &mut Vec<u32>) {
     debug_assert!((1..=GROUP).contains(&vertices.len()) && out.len() % BLOCK == 0);
     let mut position = above(largest(vertices.iter().flat_map(|v| &v.pos))) - MOST_BITS;
     let mut uv = (above(largest(vertices.iter().flat_map(|v| &v.uv))) - MOST_BITS).max(-UV_BITS);
-    let mut rows: Vec<Row> = vertices.iter().map(|v| row(v, step(position), step(uv))).collect();
+    rows.clear();
+    rows.extend(vertices.iter().map(|v| row(v, step(position), step(uv))));
     // What lies on a coarser grid takes no bits for the finer one.
     for (range, exponent) in [(POSITION, &mut position), (UV, &mut uv)] {
         let spare = rows.iter().flat_map(|r| &r[range.clone()]).fold(0, |a, v| a | v).trailing_zeros();
@@ -134,7 +135,7 @@ fn group(vertices: &[ModelVertex], first: u32, out: &mut Vec<u32>) {
         vertices.len() as u32 | (blocks as u32) << 16,
     ]);
     let mut at = (start + HEAD) * 32;
-    for r in &rows {
+    for r in rows.iter() {
         // A channel without bits can come after the last word.
         for k in (0..CHANNELS).filter(|&k| wide[k] > 0) {
             let v = u64::from((r[k] - low[k]) as u32) << (at % 32);
@@ -265,19 +266,35 @@ pub fn most_blocks(vertices: usize) -> usize {
 
 /// Pack vertices in their order, `GROUP` at a time.
 pub fn vertices(vertices: &[ModelVertex]) -> Vec<u32> {
-    let mut out = vec![];
+    let (mut out, mut rows) = (vec![], vec![]);
     for (k, part) in vertices.chunks(GROUP).enumerate() {
-        group(part, (k * GROUP) as u32, &mut out);
+        group(part, (k * GROUP) as u32, &mut rows, &mut out);
     }
     out
+}
+/// What packing a page needs on the way. A thread keeps it from page to page: with a new one for
+/// each, 24 threads on Windows waited for memory until they were half as fast as one alone.
+#[derive(Default)]
+struct Bench {
+    rows: Vec<Row>,
+    /// Place of each vertex in its group, or MAX.
+    place: Vec<u32>,
+    used: Vec<u32>,
+    words: Vec<u32>,
+    all: Vec<ModelVertex>,
 }
 /// Pack a page of the hierarchy. Every `RUN` triangles get a group of their
 /// own, so that a triangle needs one word. Returns the groups, those words,
 /// and the vertices and indices in their new order.
 pub fn page(source: &[ModelVertex], indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<ModelVertex>, Vec<u32>) {
-    let (mut words, mut triangles, mut all, mut order) = (vec![], Vec::with_capacity(indices.len() / 3), vec![], Vec::with_capacity(indices.len()));
-    let mut place = vec![u32::MAX; source.len()];
-    let mut used = vec![];
+    thread_local!(static BENCH: std::cell::RefCell<Bench> = Default::default());
+    BENCH.with_borrow_mut(|bench| page_on(bench, source, indices))
+}
+fn page_on(bench: &mut Bench, source: &[ModelVertex], indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<ModelVertex>, Vec<u32>) {
+    let Bench { rows, place, used, words, all } = bench;
+    let (mut triangles, mut order) = (Vec::with_capacity(indices.len() / 3), Vec::with_capacity(indices.len()));
+    (words.clear(), all.clear(), place.clear());
+    place.resize(source.len(), u32::MAX);
     for run in indices.chunks(RUN * 3) {
         used.clear();
         for t in run.chunks_exact(3) {
@@ -295,12 +312,12 @@ pub fn page(source: &[ModelVertex], indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec
         }
         let first = all.len();
         all.extend(used.iter().map(|&i| source[i as usize]));
-        group(&all[first..], first as u32, &mut words);
-        for &i in &used {
+        group(&all[first..], first as u32, rows, words);
+        for &i in used.iter() {
             place[i as usize] = u32::MAX;
         }
     }
-    (words, triangles, all, order)
+    (words.clone(), triangles, all.clone(), order)
 }
 /// Words that a page's triangles take on the graphics card: one for each,
 /// after one for the group of every `RUN` of them.

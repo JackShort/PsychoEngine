@@ -7,7 +7,22 @@ function Key(p){
 function Pill(p){
   return <panel class="pill"><text class="number">{p.value}</text><text class="label">{p.label}</text></panel>
 }
+// A save of another version plays through first, which can take a minute.
+function Opening(p,u){
+  const o=u.game.opening
+  const done=Math.min(100,Math.floor(100*o.tick/Math.max(1,o.ticks)))
+  return <screen id="opening" class="veil">
+    <dialog id="opening-save" class="panel" onDismiss="cancelLoad">
+      <heading class="small-head" role="status">{o.kind==="replay"?"Opening the replay":"Opening your save"}</heading>
+      <panel class="bar" id="opening-bar" role="progressbar" aria-label="Done" min={0} max={100} value={done}>
+        <panel class="done" style={{width:done+"%"}}/>
+      </panel>
+      <Key id="cancelLoad" main>Cancel</Key>
+    </dialog>
+  </screen>
+}
 function Menu(p,u){
+  if(u.game.opening)return <Opening/>
   return <screen id="menu" class="landing">
     <panel class="column">
       <panel class="chapter"><panel class="rule"/><text class="eyebrow">{p.chapter}</text></panel>
@@ -29,6 +44,8 @@ function options(e,s,u){
   const action=e.action
   const phase=u.game.phase
   if(action==="exportRecording"||action==="importRecording"){command(action);return}
+  // Not for a press beside the box, which is an easy slip.
+  if(action==="cancelLoad"){if(e.detail?.reason!=="backdrop")command(action);return}
   if(action==="controls"){s.controls=true;return}
   if(action==="restore-keys"){command("rebind",{reset:true});command("cursor",{mode:"default",persist:true});return}
   if(action==="mouse-mode"){
@@ -77,6 +94,7 @@ function Controls(p,u){
 }
 function Overlay(p,u){
   const g=u.game,result=g.outcome
+  if(g.opening)return <Opening/>
   if(g.phase==="paused"&&u.state.controls&&g.input?.bindings?.length)return <Controls/>
   if(g.phase==="paused")return <screen id="pause-screen" class="veil">
     <dialog id="paused" class="panel">

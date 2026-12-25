@@ -25,8 +25,14 @@
   else{
    g=vec4f(max(g.x,gives.x),select(max(g.y,gives.y),min(g.y,gives.y),gives.y<0.),max(g.z,gives.z),g.w);
   }
-  let out=at-t.at.xyz;
-  let want=t.push.xyz+t.push.w*out/max(length(out),step.h);
+  var out=at-t.at.xyz;var moves=vec3f(0.);
+  if t.at.w==5.{
+   // Away from the surface instead of the middle, and along with it.
+   let q=places[b].xyz*8+c;moves=field(t,q).xyz;
+   for(var a=0u;a<3u;a++){out[a]=clamp(field(t,q+AXES[a]).w,-9.,9.)-clamp(field(t,q-AXES[a]).w,-9.,9.);}
+   out*=step.h;
+  }
+  let want=t.push.xyz+moves+t.push.w*out/max(length(out),step.h);
   if t.shift_a.w>0.{v=vec4f(mix(v.xyz,want,m*(1.-exp(-20.*dt))),0.);}
   grow+=m*t.more.x;
  }

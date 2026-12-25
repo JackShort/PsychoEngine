@@ -55,12 +55,12 @@ const _: () = assert!(size_of::<ClothUniform>() == 80);
 
 /// Embedded native WGSL sources and linked shader builders for all 6 cloth shaders.
 pub mod shaders {
-    pub const LIGHTING: &str = include_str!("../shaders/lighting.wgsl");
-    pub const WARDROBE: &str = include_str!("../shaders/wardrobe.wgsl");
-    pub const GARMENTS: &str = include_str!("../shaders/garments.wgsl");
-    pub const WOVEN: &str = include_str!("../shaders/woven.wgsl");
-    pub const INDEXED: &str = include_str!("../shaders/indexed.wgsl");
-    pub const SCATTER: &str = include_str!("../shaders/scatter.wgsl");
+    pub const LIGHTING: &str = world::wgsl!("../shaders/lighting.wgsl");
+    pub const WARDROBE: &str = world::wgsl!("../shaders/wardrobe.wgsl");
+    pub const GARMENTS: &str = world::wgsl!("../shaders/garments.wgsl");
+    pub const WOVEN: &str = world::wgsl!("../shaders/woven.wgsl");
+    pub const INDEXED: &str = world::wgsl!("../shaders/indexed.wgsl");
+    pub const SCATTER: &str = world::wgsl!("../shaders/scatter.wgsl");
 
     pub fn link_draw(src: &str) -> String {
         let mut combined = String::with_capacity(LIGHTING.len() + src.len() + 2);

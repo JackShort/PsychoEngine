@@ -140,6 +140,21 @@ fn a_gap_counts_by_its_width_and_only_where_one_can_look_through() {
 }
 
 #[test]
+fn a_hole_onto_what_nobody_saw_counts_with_maps_of_its_own() {
+    // The same board with a wall 3 cm behind it.
+    let plank = |k: usize| block([0.08, 1., 0.01], [k as f64 * 0.08 - 0.96, 0., 0.]);
+    let planks: Vec<Solid> = (0..25).map(plank).collect();
+    let wall = block([2., 1., 0.01], [0., 0., -0.03]);
+    let with = |gone: &[usize]| set(&planks.iter().enumerate().filter(|(k, _)| !gone.contains(k)).map(|(_, p)| ("plank", p)).chain([("wall", &wall)]).collect::<Vec<_>>());
+    let baked = Ask { baked: true, ..Ask::default() };
+    let gap = |high: &[usize], low: &[usize]| compare(&with(high), &with(low), &baked).unwrap().outline.gap;
+    // As wide as it is, or twice as deep.
+    let found = gap(&[], &[12]);
+    assert!((0.04..0.085).contains(&found), "{found}");
+    assert_eq!(gap(&[12], &[12]), 0.);
+}
+
+#[test]
 fn a_layout_tells_stretch_density_and_mirrors() {
     let quad = |uv: [f64; 8]| Raw::read(&json!({"positions": [0,0,0, 2,0,0, 2,1,0, 0,1,0], "triangles": [0,1,2,0,2,3], "uv": uv})).unwrap().mesh;
     // One side of the texture for two metres, upright.

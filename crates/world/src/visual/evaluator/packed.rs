@@ -141,9 +141,12 @@ fn rotation(x: [f32; 3], y: [f32; 3], drop: u32, f: f32) -> [f32; 4] {
     }
 }
 
+/// Where the components of a rotation begin and how far they reach. As plain
+/// arguments they would be filled in anew for every track.
+const ROTATION: (&[f32; 3], &[f32; 3]) = (&[-1.; 3], &[2.; 3]);
 /// Start, step size and bit count of one track in a segment.
 #[inline(always)]
-fn ranges<const N: usize>(heads: &[u32], at: usize, lo: [f32; N], span: [f32; N]) -> ([f32; N], [f32; N], u32) {
+fn ranges<const N: usize>(heads: &[u32], at: usize, lo: &[f32; N], span: &[f32; N]) -> ([f32; N], [f32; N], u32) {
     let last = half(heads, at + N + N / 2);
     let (count, over) = if N == 3 { (last >> 8 & 31, last & 255) } else { (last & 31, 0) };
     let mut start = [0.; N];
@@ -250,7 +253,7 @@ pub(super) fn read(
     let mut b = a + sample;
     let mut head = 0;
     for &w in block.rotations {
-        let (start, size, count) = ranges(heads, head, [-1.; 3], [2.; 3]);
+        let (start, size, count) = ranges(heads, head, ROTATION.0, ROTATION.1);
         let drop = half(heads, head + NARROW - 1) >> 13;
         let x = components(data, &mut a, start, size, count);
         let y = components(data, &mut b, start, size, count);
@@ -258,7 +261,7 @@ pub(super) fn read(
         head += NARROW;
     }
     for w in block.vectors.chunks_exact(VECTOR) {
-        let (start, size, count) = ranges::<3>(heads, head, floats(&w[1..]), floats(&w[4..]));
+        let (start, size, count) = ranges::<3>(heads, head, &floats(&w[1..]), &floats(&w[4..]));
         let x = components(data, &mut a, start, size, count);
         let y = components(data, &mut b, start, size, count);
         let mix = |i: usize| x[i] + (y[i] - x[i]) * f;
@@ -267,7 +270,7 @@ pub(super) fn read(
         head += NARROW;
     }
     for w in block.weights.chunks_exact(WEIGHTS) {
-        let (start, size, count) = ranges::<4>(heads, head, floats(&w[1..]), floats(&w[5..]));
+        let (start, size, count) = ranges::<4>(heads, head, &floats(&w[1..]), &floats(&w[5..]));
         let x = components(data, &mut a, start, size, count);
         let y = components(data, &mut b, start, size, count);
         let (node, path) = target(w[0]);

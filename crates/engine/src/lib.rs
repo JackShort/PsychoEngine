@@ -1,4 +1,6 @@
 //! Headless authoring, durable history, packaging and local runners.
+// The schema of `Visual` is one `json!` with more than 128 steps.
+#![recursion_limit = "256"]
 /// Effective engine version: `PSYCHOENGINE_BUILD_VERSION` when stamped at build
 /// time, otherwise `CARGO_PKG_VERSION`.
 pub const VERSION: &str = env!("PSYCHOENGINE_VERSION");
@@ -11,6 +13,8 @@ pub mod collection;
 pub mod change;
 pub mod checkpoint;
 mod shelf;
+#[cfg(windows)]
+mod junction;
 pub mod error;
 pub mod source;
 pub mod store;

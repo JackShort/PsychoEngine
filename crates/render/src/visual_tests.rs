@@ -468,6 +468,47 @@ fn translucency_sorts_back_to_front_and_all_light_boxes_are_handed_on() {
 }
 
 #[test]
+fn a_sort_offset_moves_only_the_order_of_what_is_see_through() {
+    // Seen from +z, so without offsets the far end of the row draws first.
+    let mut p = project(json!([
+        {"id":"far","name":"far","components":{"Driver":{},"Visual":{"kind":"box","opacity":0.5,"translation":[0,0,-2]}}},
+        {"id":"middle","name":"middle","components":{"Driver":{},"Visual":{"kind":"box","opacity":0.5}}},
+        {"id":"near","name":"near","components":{"Driver":{},"Visual":{"parts":[
+            {"kind":"box","opacity":0.5,"translation":[0,0,2]},
+            {"kind":"box","opacity":0.5,"translation":[0,0,2.5]}
+        ]}}}
+    ]));
+    let order = |p: &Project, moved: &[(&str, f32)]| {
+        let mut manifest = Manifest::default();
+        let mut stream = Stream::default();
+        triangle(&mut manifest, &mut stream, "box");
+        manifest.visuals.slots = vec![0; 4];
+        let mut plan = Planner::new(p, &manifest, &mut stream).unwrap();
+        plan.extract(&manifest.visuals, &camera(), 0., true, false, 1, None, |id| {
+            let &(_, sort_offset) = moved.iter().find(|m| m.0 == id)?;
+            Some(world::Presentation { sort_offset, ..Default::default() })
+        });
+        plan.instances.iter().take(4).map(|v| v.current[2].w).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&p, &[]), [-2., 0., 2., 2.5]);
+    // A script brings the farthest to the front, and it stays where it is.
+    assert_eq!(order(&p, &[("far", -4.)]), [0., 2., -2., 2.5]);
+    // More than the distance to the eye still sorts.
+    assert_eq!(order(&p, &[("far", -4000.), ("middle", -5000.)]), [2., 2.5, -2., 0.]);
+    // Set in the scene it holds for all parts below and adds to theirs and to the script's.
+    let near = p.scene.entities[2].components.visual.as_mut().unwrap();
+    near.sort_offset = 3.;
+    assert_eq!(order(&p, &[]), [-2., 2., 2.5, 0.]);
+    near_part(&mut p).sort_offset = 6.;
+    assert_eq!(order(&p, &[]), [2.5, -2., 2., 0.]);
+    assert_eq!(order(&p, &[("near", -3.)]), [2.5, -2., 0., 2.]);
+}
+/// The last part of the last entity.
+fn near_part(p: &mut Project) -> &mut Visual {
+    p.scene.entities[2].components.visual.as_mut().unwrap().parts.last_mut().unwrap()
+}
+
+#[test]
 fn animation_previous_pose_script_override_detail_and_camera_seek() {
     let p = project(
         json!([{"id":"rig","name":"Rig","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"move"}}}]),
@@ -726,7 +767,7 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
     plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| None);
     assert_eq!(plan.proxies.len(), 2);
-    for b in &plan.proxies {
+    for b in plan.proxies.iter() {
         assert_eq!(b.albedo, [0.375, 0.1875, 0.09375, 0.]);
     }
 }
@@ -1779,7 +1820,7 @@ pub(super) fn handed_on(plan: &Planner) -> String {
         "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         bytemuck::cast_slice::<_, u32>(&plan.instances),
         plan.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(),
-        plan.planes.0.iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
+        plan.proxies.planes().iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
         [&plan.opaque, &plan.transparent, &plan.shadow].map(batch),
         [&plan.sun_static, &plan.sun_dynamic].map(|b| b.each_ref().map(batch)),
         [plan.sun_static_hash, plan.sun_static_places, plan.sun_dynamic_hash, plan.sun_wind_hash, plan.sun_non_wind_dynamic_hash],
@@ -1843,8 +1884,11 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         size: vec4(1., 0.5, 1., 0.2),
         reach: vec4(4., 1., 0.1, 0.),
     };
+    // The boxes of the last frame, each with its planes, to compare the news with.
+    let mut before = vec![];
+    let mut quiet = 0;
     // Each change lasts for some frames, so that the actors come to rest again.
-    for frame in 0..60 {
+    for frame in 0..70 {
         match frame {
             5 => [&mut kept, &mut anew].map(|p| p.wind = 1.5).iter().for_each(drop),
             10 => [&mut kept, &mut anew].map(|p| p.bends = vec![bend]).iter().for_each(drop),
@@ -1868,7 +1912,7 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             55 => [&mut kept, &mut anew].map(|p| p.set_origin(vec3(64., 0., 0.))).iter().for_each(drop),
             _ => {}
         }
-        let limit = if frame % 2 == 0 { 16 } else { 3 };
+        let limit = if frame % 2 == 0 || frame >= 60 { 16 } else { 3 };
         for plan in [&mut kept, &mut anew] {
             plan.wind_clock = frame as f32;
             if frame > 5 && frame % 3 == 0 {
@@ -1892,6 +1936,23 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             assert_eq!(plan.stats.high, usize::from(frame >= 45 && view.px > 1.), "frame {frame}");
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        // The light hears of every box that differs, and of no other.
+        for plan in [&kept, &anew] {
+            let row = |b: &BoxProxy| bytemuck::cast::<_, [u32; 12]>(*b);
+            let planes: BTreeMap<_, _> = plan.proxies.planes().iter().map(|(at, p)| (*at, row(p))).collect();
+            let now: Vec<_> = plan.proxies.iter().enumerate().map(|(at, b)| (row(b), planes.get(&at).copied())).collect();
+            let news = plan.proxies.news();
+            assert_eq!(news.turn, 2 + frame);
+            if let Some(places) = news.places {
+                let told: Vec<_> = places.into_iter().flatten().collect();
+                let differs: Vec<_> = (0..now.len()).filter(|at| before.get(*at) != Some(&now[*at])).collect();
+                assert_eq!(told, differs, "frame {frame}");
+                quiet += usize::from(told.is_empty());
+            }
+            if std::ptr::eq(plan, &anew) {
+                before = now;
+            }
+        }
         let lit = |p: &Planner| p.objects.iter().filter(|o| o.custom_mat[3] == BAKED).count();
         assert_eq!(lit(&kept), usize::from(frame % 3 != 1 && frame < 15), "frame {frame}");
         // What the path tracer gets, with the shade that no camera sees.
@@ -1918,7 +1979,8 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             assert_eq!(casters, if frame < 20 { 4 } else { 5 }, "frame {frame}");
         }
     }
-    assert!(!kept.planes.0.is_empty());
+    assert!(!kept.proxies.planes().is_empty());
+    assert!(quiet > 20, "{quiet}");
 
     // A picture of a film keeps nothing, and works out no boxes that have no room. It hands on the same ones.
     let mut split = vec![];
@@ -1929,13 +1991,40 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
             plan.extract(&m.visuals, &camera(), 60., true, false, limit, None, |_| Some(state.clone()));
         }
         let boxes = |p: &Planner| {
-            let planes: Vec<_> = p.planes.0.iter().map(|(i, p)| (*i, p.min, p.max, p.albedo)).collect();
+            let planes: Vec<_> = p.proxies.planes().iter().map(|(i, p)| (*i, p.min, p.max, p.albedo)).collect();
             (p.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(), planes, p.stats.omitted_proxies)
         };
         assert_eq!(boxes(&kept), boxes(&anew), "limit {limit}");
         split.push(kept.proxies.len());
     }
     assert_eq!(split, [5, 5, 5, 5, 6, 6], "one box for each piece, or two for the wall");
+
+    // One that moves on in every frame keeps its paint alone.
+    let mut state = Presentation::default();
+    for frame in 0..50 {
+        state.translation = [frame as f32 * 0.01, 0., 0.];
+        match frame {
+            5 => state.tint = [0.9, 0.4, 0.2],
+            10 => state.emission = 2.,
+            15 => drop(state.materials.insert("*".into(), world::MaterialOverride { tint: Some([0.5, 1., 0.5]), roughness: Some(0.3), ..Default::default() })),
+            20 => state.materials.get_mut("*").unwrap().opacity = Some(0.6),
+            25 => state.materials.clear(),
+            30 => (state.roughness, state.metallic, state.wetness) = (Some(0.2), Some(0.9), Some(0.7)),
+            35 => state.opacity = 0.5,
+            40 => state.opacity = 1.,
+            _ => {}
+        }
+        anew.forget();
+        for plan in [&mut kept, &mut anew] {
+            (plan.filming, plan.wind_clock) = (false, frame as f32);
+            // Another material for the simple mesh of the wall, and its detail comes and goes.
+            let px = if (43..46).contains(&frame) { 0.1 } else { 700. };
+            plan.extract(&m.visuals, &View { px, ..camera() }, frame as f32, frame == 0, false, 16, None, |_| Some(state.clone()));
+        }
+        assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        let painted = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).map(|p| p.paints.known()).sum::<usize>();
+        assert_eq!((painted(&kept), painted(&anew)), (if frame % 5 > 0 { 6 } else { painted(&kept) }, 0), "frame {frame}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

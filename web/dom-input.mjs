@@ -1,6 +1,6 @@
 // Compatibility adapter for older, DOM-based projects.
-import {clamp,bindable,bindingSlots,pointerName,bindings,ActionQueue,radial,keyName,padName,Haptics,pulse,still,systemKey} from './input.mjs'
-export {keyName,padName}
+import {clamp,bindable,bindingSlots,pointerName,bindings,ActionQueue,radial,keyName,padNames,Haptics,pulse,still,systemKey} from './input.mjs'
+export {keyName}
 const $=id=>document.getElementById(id)
 const touchCapable=()=>matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0
 function selectMenu(direction){
@@ -83,12 +83,18 @@ export class PlayerInput {
       }
     })
   }
+  // Of the controller in use, or of the first one there is.
+  get padNames(){
+    const id=this.pad?.id||''
+    if(this.names?.id!==id)this.names={id,buttons:padNames(id)}
+    return this.names.buttons
+  }
   prompt(id){
     const b=this.bindings.find(b=>b.id===id&&b.action)
     this.promptBinding=b
     if(!b)return ''
     if(this.device==='touch')return b.label
-    if(this.device==='gamepad')return padName(b.button)
+    if(this.device==='gamepad')return this.padNames[b.button]||''
     return keyName(b.keys[0])||pointerName(b.mouse)
   }
   remap(ref,code){
@@ -261,6 +267,7 @@ export class PlayerInput {
         this.releasePad()
         this.pad=next
         this.padId=next.index
+        this.api.pad?.()
         this.padButtons=next.buttons.map(b=>b.pressed)
         this.padBlocked=[true,true]
         return

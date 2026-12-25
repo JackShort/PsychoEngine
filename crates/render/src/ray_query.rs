@@ -274,7 +274,7 @@ pub(crate) fn caught<T>(d: &w::Device, f: impl FnOnce() -> T) -> (T, Option<Stri
 /// in hardware and the pipeline builds, otherwise the walk. A failed build
 /// moves the device to the walk for the session.
 pub fn probe_pipeline(d: &w::Device) -> w::ComputePipeline {
-    let source = include_str!("shaders/probes.wgsl");
+    let source = world::wgsl!("shaders/probes.wgsl");
     let walk = || crate::gpu::cs(d, &crate::gpu::shader(d, "probe traversal", source, true), "update_probes");
     if !enabled(d) {
         return walk();

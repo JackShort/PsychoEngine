@@ -24,6 +24,7 @@ impl RequestExt for Request {
 pub(super) trait TicketExt {
     fn path(&self, v: &View<'_>) -> Vec<Point>;
     fn inspect(&self, v: &View<'_>, cost: u32) -> Value;
+    fn polygons(&self, v: &View<'_>) -> Vec<u32>;
     fn verify(&self, v: &View<'_>, start: usize) -> Result<Option<(usize, Block)>>;
 }
 impl TicketExt for Ticket {
@@ -51,19 +52,19 @@ impl TicketExt for Ticket {
         path
     }
     fn inspect(&self, v: &View<'_>, cost: u32) -> Value {
-        let mut polygons = self
-            .cells
-            .iter()
-            .map(|&c| v.layer.poly_of(c))
-            .collect::<Vec<_>>();
-        polygons.dedup();
         let via=self.links.iter().map(|(&i,&n)|{
             let l=v.link_at(n);
             let reverse=v.layer.links[n as usize].as_ref().is_ok_and(|p|p[0]!=self.cells[i]);
             json!({"index":i,"id":l.id,"kind":l.kind,"body":l.body,"reverse":reverse,"ride":l.ride})
         }).collect::<Vec<_>>();
         json!({"status":"ready","reachable":true,"path":self.path(v),
-            "polygons":polygons,"via":via,"ticket":self,"cost":cost as f32/1000.})
+            "via":via,"ticket":self,"cost":cost as f32/1000.})
+    }
+    /// The polygons that it crosses, as `navigation.inspect` numbers them.
+    fn polygons(&self, v: &View<'_>) -> Vec<u32> {
+        let mut polygons: Vec<_> = self.cells.iter().map(|&c| v.layer.poly_of(c)).collect();
+        polygons.dedup();
+        polygons
     }
     /// Validate all supplied IDs and edges before using a public ticket.
     fn verify(&self, v: &View<'_>, start: usize) -> Result<Option<(usize, Block)>> {
@@ -77,7 +78,7 @@ impl TicketExt for Ticket {
             || self
                 .cells
                 .iter()
-                .any(|&c| c as usize >= v.layer.spans.len())
+                .any(|&c| c as usize >= v.layer.len())
             || self.links.keys().any(|&i| i >= self.cells.len() - 1)
             || v.layer.pick(self.to) != self.cells.last().copied()
         {
@@ -89,14 +90,10 @@ impl TicketExt for Ticket {
         }
         for (i, pair) in self.cells.windows(2).enumerate().skip(start) {
             let link = self.links.get(&i).copied();
-            let Some(edge) = v.layer.spans[pair[0] as usize]
-                .edges
-                .iter()
-                .find(|e| e.to == pair[1] && e.link == link)
-            else {
+            let Some(edge) = v.layer.edges(pair[0]).find(|e| e.to == pair[1] && e.link == link) else {
                 return Err(format!("invalid navigation edge at corridor index {i}"));
             };
-            if let Some(hit) = v.edge(pair[0], edge)? {
+            if let Some(hit) = v.edge(pair[0], &edge)? {
                 return Ok(Some((i, hit)));
             }
         }
@@ -195,9 +192,11 @@ impl Search {
     }
     // Floor Euclidean lengths to account for the rounding of individual
     // edges to millimetres, including the smallest allowed cell spacing.
-    fn rank(v: &View<'_>, cost: u32, n: Cell, aim: Point) -> Rank {
-        let h = graph::mm(v.at(n), aim) * 99 / 100;
-        (cost.saturating_add(h), h, n)
+    fn left(v: &View<'_>, n: Cell, aim: Point) -> u32 {
+        graph::mm(v.at(n), aim) * 99 / 100
+    }
+    fn rank(cost: u32, left: u32, n: Cell) -> Rank {
+        (cost.saturating_add(left), left, n)
     }
     /// What the estimate measures to: the end cell, or a point off the mesh.
     fn aim(&self, v: &View<'_>) -> Point {
@@ -243,7 +242,7 @@ impl Search {
     // without crossing a gap, a wall or a reserved portal.
     fn recover_start(v: &View<'_>, from: Point, start: Cell) -> Result<Option<Cell>> {
         let p = v.profile();
-        let cell = &v.layer.spans[start as usize];
+        let cell = v.layer.span(start);
         let mut filter = p.filter(v.actor.as_deref());
         filter.terrain = p.terrain;
         // Like the ordinary corridor tests, let local avoidance resolve
@@ -260,12 +259,12 @@ impl Search {
             let Some(column) = v.layer.grid.offset(cell.column, x, z) else {
                 continue;
             };
-            for &n in v.layer.columns[column].iter() {
+            for n in v.layer.column(column) {
                 let next = v.at(n);
                 let distance = dist(from, next);
                 // Compare the source with the supporting plane at that point,
                 // rather than requiring a level landing on a continuous grade.
-                let normal = Vec3::from(v.layer.spans[n as usize].normal);
+                let normal = Vec3::from(v.layer.span(n).normal);
                 let delta = Vec3::from(next) - Vec3::from(from);
                 if delta.dot(normal).abs() > 0.004 * normal.y
                     || distance >= dist(cell.at, next)
@@ -331,7 +330,7 @@ impl Search {
         let mut stood = None;
         if v.actor.is_some()
             && v.profile().medium.is_walk()
-            && v.layer.spans[start as usize].normal[1] >= 0.99999
+            && v.layer.span(start).normal[1] >= 0.99999
             && v.at(start)[1] > from[1] + v.profile().step_height + 0.004
         {
             let Some(next) = Self::recover_start(v, from, start)? else {
@@ -353,7 +352,7 @@ impl Search {
             // A resting body covers the centre of this cell. Leave through
             // the nearest neighbour that can be reached from here.
             let mut way = None::<(f32, Cell)>;
-            for e in &v.layer.spans[start as usize].edges {
+            for e in v.layer.edges(start) {
                 let d = dist(from, v.at(e.to));
                 if e.link.is_none()
                     && way.is_none_or(|(best, n)| d < best || d == best && e.to < n)
@@ -392,7 +391,7 @@ impl Search {
             expansions: 0,
             blockers: vec![],
             labels: Labels([(start, initial)].into_iter().collect()),
-            open: BTreeSet::from([Self::rank(v, 0, start, aim)]),
+            open: BTreeSet::from([Self::rank(0, Self::left(v, start, aim), start)]),
             leave,
             near: None,
             partial: false,
@@ -447,7 +446,7 @@ impl Search {
         capacity: usize,
     ) -> Result<Outcome> {
         // The heuristic dereferences the end before the first expansion.
-        if self.end as usize >= v.layer.spans.len() {
+        if self.end as usize >= v.layer.len() {
             return Err("navigation search belongs to another bake".into());
         }
         let aim = self.aim(v);
@@ -465,7 +464,7 @@ impl Search {
             let Some(current) = self.labels.get_mut(&n) else {
                 return Err("invalid navigation frontier".into());
             };
-            if n as usize >= v.layer.spans.len() {
+            if n as usize >= v.layer.len() {
                 return Err("navigation search belongs to another bake".into());
             }
             current.closed = true;
@@ -478,22 +477,28 @@ impl Search {
             } else if n == self.end {
                 return self.trace(v, profile, to);
             }
-            for edge in &v.layer.spans[n as usize].edges {
-                let prior = self.labels.get(&edge.to);
+            let mut steps = v.layer.edges(n);
+            let mut prior = None;
+            while let Some(edge) = steps.next_to(|to| {
+                prior = self.labels.get(&to).copied();
+                // No step makes a way shorter.
+                prior.is_none_or(|x| !x.closed && x.cost > cost)
+            }) {
                 let Some(next) = cost.checked_add(edge.cost) else {
                     continue;
                 };
-                if prior.is_some_and(|x| x.closed || x.cost <= next) {
+                if prior.is_some_and(|x| x.cost <= next) {
                     continue;
                 }
-                if let Some(hit) = v.edge(n, edge)? {
+                if let Some(hit) = v.edge(n, &edge)? {
                     if self.blockers.len() < 16 && !self.blockers.contains(&hit) {
                         self.blockers.push(hit)
                     }
                     continue;
                 }
+                let left = Self::left(v, edge.to, aim);
                 if let Some(old) = prior {
-                    self.open.remove(&Self::rank(v, old.cost, edge.to, aim));
+                    self.open.remove(&Self::rank(old.cost, left, edge.to));
                 } else if self.labels.len() >= capacity {
                     return Ok(Outcome::Failed(Block::new("frontierLimit", None, None)));
                 }
@@ -506,7 +511,7 @@ impl Search {
                         closed: false,
                     },
                 );
-                self.open.insert(Self::rank(v, next, edge.to, aim));
+                self.open.insert(Self::rank(next, left, edge.to));
             }
         }
         if self.open.is_empty()
@@ -554,7 +559,7 @@ impl Search {
     }
     /// Whether an advance without budget would leave it as it is.
     pub fn waits(&self, v: &View<'_>) -> bool {
-        (self.end as usize) < v.layer.spans.len() && !self.open.is_empty()
+        (self.end as usize) < v.layer.len() && !self.open.is_empty()
     }
     pub fn len(&self) -> usize {
         self.labels.len()
@@ -617,6 +622,9 @@ impl Mesh {
             }
             Outcome::Ready(ticket, cost) => {
                 let mut out = ticket.inspect(&v, cost);
+                if r.polygons {
+                    out["polygons"] = json!(ticket.polygons(&v));
+                }
                 if let Some(leave) = &leave {
                     // The rest of the way is in a level that is not loaded.
                     out["partial"] = json!(true);

@@ -304,7 +304,10 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             if issues.is_empty(){
                 if let Err(e)=project::validate(p){issues.push(json!({"rule":"project.compile","message":format!("{e:#}")}))}
             }
-            Ok(json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"entities":p.scene.entities.len()}))
+            let mut out=json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"entities":p.scene.entities.len()});
+            let warnings=world::materials::shader_warnings(p);
+            if !warnings.is_empty(){out["warnings"]=json!(warnings);}
+            Ok(out)
         }
         "revision.diff"=>{
             let base=a.text("base")?;let before=store::read(&db.sql,base)?;

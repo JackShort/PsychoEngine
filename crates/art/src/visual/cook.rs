@@ -49,7 +49,7 @@ impl Cook<'_> {
     /// Put one mesh into the catalog, and into the resident stream or, with
     /// `cell`, on a page of its own if that is worth it.
     fn add(&mut self, v: &Visual, key: String, mut data: Imported, clusters: bool, cell: bool) -> Result<u32, String> {
-        let native = self.project.budgets().target != world::BudgetTarget::Web;
+        let native = self.project.budgets().is_unlimited();
         // A lit copy is a mesh of its own and leaves the file's to the others.
         let rig_id = match v.asset.as_ref().filter(|_| clusters).and_then(|name| self.rigs.remove(name)) {
             Some(ready) => ready?,
@@ -212,7 +212,7 @@ impl Cook<'_> {
                 }
             }
             self.catalog.slots.push(slot);
-            if self.catalog.slots.len() > max_parts(self.project.budgets().target != world::BudgetTarget::Web) {
+            if self.catalog.slots.len() > max_parts(self.project.budgets().is_unlimited()) {
                 return Err("too many placed visual parts".into());
             }
         }
@@ -261,7 +261,7 @@ pub fn compile_lit(
     shelf: &dyn crate::work::Shelf,
     light: Option<&room::Ask>,
 ) -> Result<(BTreeMap<u32, Stream>, room::Room), String> {
-    let native = project.budgets().target != world::BudgetTarget::Web;
+    let native = project.budgets().is_unlimited();
     let rigs = std::sync::Mutex::new(BTreeMap::new());
     crate::work::each(models.iter_mut().collect::<Vec<_>>().into_iter(), |(name, data)| {
         // A pin names the model file, so its identity comes before the vertices move.

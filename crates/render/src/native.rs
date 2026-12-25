@@ -747,6 +747,10 @@ impl planar::PlanarRenderer {
     }
 }
 
+#[cfg(test)]
+#[path = "corner_tests.rs"]
+mod corner_tests;
+
 #[cfg(all(test, windows))]
 #[path = "opening_tests.rs"]
 mod opening_tests;
@@ -1128,7 +1132,8 @@ mod headless_tests {
                 renderer.cell_data(&pack.to_string()).expect("cell_data");
             }
         }
-        assert!(renderer.program.lit_ground.is_some(), "a world that opens with lamps has them from the first frame");
+        assert!(renderer.program.ground.is_some(), "a streamed world has its ground from the first frame");
+        assert!(renderer.program.lit_ground.is_some(), "and one that opens with lamps their light on it");
         // A lamp that comes later: a picture that nobody follows up waits.
         renderer.program.lit_ground = None;
         look(&mut renderer);
@@ -1159,6 +1164,170 @@ mod headless_tests {
         let again = until(&mut renderer, |r| r.ground_lamps().is_some());
         assert!(again > (dark + lit) / 2., "{again} between {dark} and {lit}");
         assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    #[test]
+    fn another_place_in_a_streamed_world_looks_as_if_the_game_had_opened_there() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        project.game.play = Some(serde_json::from_value(json!({"levels": {
+            "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}, "east": {}}, "references": ["pillar"],
+            "cells": {"size": 32, "origins": {"start": [0, 0, 0], "east": [8, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
+                "stream": {"extent": {"min": [-2, 0, -2], "max": [10, 0, 2]}, "assign": true}}
+        }})).unwrap());
+        // A lamp on the left in the west, and one on the right in the east.
+        for (id, x) in [("west", -3), ("east", 8 * 32 + 3)] {
+            project.scene.entities.push(serde_json::from_value(json!({"id": id, "name": id, "components": {
+                "Transform": {"translation": [x, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20, "shadow": "map"}
+            }})).unwrap());
+        }
+        let source = r#"return {step(f){return f.tick===2?{level:{to:"east"}}:{}}}"#;
+        project.scripts.insert(project.game.rules.clone(), source.into());
+        let code = world::cook_rules(source).unwrap();
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let open = |game: &Game| {
+            let level = Level { base: base.clone(), coarse: None };
+            let mut renderer = Renderer::open_headless(game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+            // As in a window. A still would build the world anew.
+            renderer.exact = false;
+            for (x, z) in (-2..=10).flat_map(|x| (-2..=2).map(move |z| (x, z))) {
+                let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                renderer.cell_data(&pack.to_string()).expect("cell_data");
+            }
+            renderer
+        };
+        let look = |renderer: &mut Renderer, game: &Game| {
+            for _ in 0..40 {
+                assert!(renderer.draw(game, r#"{"eye":[0,6,9],"target":[0,0,0],"fov":60}"#).expect("draw"));
+            }
+            renderer.request_capture();
+            assert!(renderer.draw(game, r#"{"eye":[0,6,9],"target":[0,0,0],"fov":60}"#).expect("draw"));
+            renderer.take_capture().expect("take_capture").expect("image").rgba
+        };
+        let apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
+        let mut renderer = open(&game);
+        let west = look(&mut renderer, &game);
+        game.advance(3).unwrap();
+        let next = renderer.prepare_level_now(&game, "east".into(), manifest.clone(), base.clone(), vec![], vec![]).expect("prepare");
+        game.advance(1).unwrap();
+        assert_eq!(game.run.active_level().unwrap().id, "east");
+        assert!(renderer.commit_level(&game, next).expect("commit"), "the world was built again");
+        let east = look(&mut renderer, &game);
+        let fresh = look(&mut open(&game), &game);
+        assert!(apart(&west, &east) > 4., "the places look alike");
+        assert!(apart(&fresh, &east) < 1., "{} apart from a game that opened there", apart(&fresh, &east));
+        assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    #[test]
+    fn a_far_shot_has_its_ground_at_the_cut_and_the_game_keeps_its_own() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        let shot = |id: &str, range: [u32; 2], x: i32| json!({"id": id, "range": range, "tracks": {"eye": [x, 6, 9], "target": [x, 0, 0], "fov": 60}});
+        // The second shot is 70 cells away, where no page is in reach of the first.
+        project.game.play = Some(serde_json::from_value(json!({
+            "levels": {
+                "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
+                "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
+                    "stream": {"extent": {"min": [-2, 0, -1], "max": [90, 0, 1]}, "assign": true, "far": {"cells": 16, "standins": 64}}}},
+            "sequences": {"trip": {"version": 1, "fps": [60, 1], "shots": [shot("home", [0, 260], 0), shot("away", [260, 330], 70 * 32)]}}
+        })).unwrap());
+        for (id, x) in [("near", 3), ("far", 70 * 32 + 3)] {
+            project.scene.entities.push(serde_json::from_value(json!({"id": id, "name": id, "components": {
+                "Transform": {"translation": [x, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20}
+            }})).unwrap());
+        }
+        let source = r#"return {step(f){return f.tick===1?{sequence:{play:"trip"}}:{}}}"#;
+        project.scripts.insert(project.game.rules.clone(), source.into());
+        let code = world::cook_rules(source).unwrap();
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        let world = game.run.stream_region().unwrap().world.clone();
+        let mut asked = std::collections::BTreeMap::new();
+        // The tick after the command shows frame 0.
+        let (cut, end) = (2 + 260, 2 + 330);
+        for tick in 1..end + 5 {
+            game.advance(1).unwrap();
+            assert_eq!(game.run.state.tick, tick);
+            let x = if (cut..end).contains(&tick) { 70 * 32 } else { 0 };
+            assert!(renderer.draw(&game, &json!({"eye": [x, 6, 9], "target": [x, 0, 0], "fov": 60, "live": true}).to_string()).expect("draw"));
+            let wants: Value = serde_json::from_str(&renderer.cell_wants(&game)).unwrap();
+            let names = |field: &str| wants[field].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            if [cut, end].contains(&tick) {
+                assert_eq!(names("pages"), [""; 0], "at tick {tick}");
+                assert_eq!(names("cells"), [""; 0], "at tick {tick}");
+                assert_eq!(renderer.cells.unknown(), 0, "at tick {tick}");
+            }
+            for (x, z) in (-1..=5).flat_map(|x| (-1..=0).map(move |z| (x, z))) {
+                if names("pages").contains(&format!("stream/pages/p{x}_0_{z}.json")) {
+                    asked.entry(x).or_insert(tick);
+                    let page = world::levels::stream::far::page(&world, [x, z], 0).unwrap();
+                    renderer.cell_data(&page.to_string()).expect("page");
+                }
+            }
+            for (x, z) in (-2..=90).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+                if names("cells").contains(&format!("stream/cells/c{x}_0_{z}.json")) {
+                    let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                    renderer.cell_data(&pack.to_string()).expect("cell");
+                }
+            }
+            if tick == 1 { println!("{wants}"); }
+        }
+        println!("{asked:?}");
+        assert!(asked[&0] == 1 && !asked.contains_key(&2), "{asked:?}");
+        assert!((cut - 185..cut - 170).contains(&asked[&4]), "{asked:?}");
+    }
+
+    #[test]
+    fn every_actor_of_a_crowd_keeps_its_own_material_values() {
+        const CROWD: usize = 200;
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        // Sixteen rows an actor. Blue is what a material shows without values of its own.
+        let pads = (0..15).map(|i| format!(r#""pad{i}": {{"kind": "vec4", "default": [0, 0, 0, 0]}}"#)).collect::<Vec<_>>().join(", ");
+        project.materials.insert("flag".into(), serde_json::from_str(&format!(
+            r##"{{"params": {{{pads}, "tint": {{"kind": "color", "default": "#0000ff"}}}}, "unlit": true,
+               "surface": "var o = oe_surface(p); o.base = vec3f(0.0); o.emission = params.tint + params.pad0.yzw; return o;"}}"##)).unwrap());
+        let mut entities = serde_json::to_value(&project.scene.entities[..1]).unwrap();
+        let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
+        manifest.visuals.slots = vec![0; CROWD];
+        for i in 0..CROWD {
+            // The later ones stand in front.
+            entities.as_array_mut().unwrap().push(json!({"id": format!("a{i:03}"), "name": "One of many", "components": {
+                "Transform": {"translation": [0, 0, i as f32 * 0.01]}, "Driver": {}, "Visual": {"kind": "model", "asset": "pillar", "material": "flag"}}}));
+            manifest.labels.insert(2001 + i as u32, format!("a{i:03}"));
+        }
+        project.scene.entities = serde_json::from_value(entities).unwrap();
+        // From the second tick on each has values of its own, and the last one is green.
+        let rules = format!(r##"return {{step(f){{const actors={{}};if(f.tick>1)for(let i=0;i<{CROWD};i++)
+            actors['a'+String(i).padStart(3,'0')]={{materials:{{'*':{{params:{{pad0:[i+1,0,0,0],tint:i==={CROWD}-1?'#00ff00':'#ff0000'}}}}}}}};
+            return {{actors,state:{{t:f.tick}}}}}}}}"##);
+        project.scripts.insert(project.game.rules.clone(), rules.clone());
+        let mut game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(&rules).unwrap()).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &serde_json::to_string(&manifest).unwrap(), false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        let mut middle = |game: &Game| {
+            let look = r#"{"eye":[0,1.2,7],"target":[0,1.2,0],"fov":30}"#;
+            for _ in 0..3 {
+                assert!(renderer.draw(game, look).expect("draw"));
+            }
+            renderer.request_capture();
+            assert!(renderer.draw(game, look).expect("draw"));
+            let at = (24 * 64 + 32) * 4;
+            let rgb: [u8; 3] = renderer.take_capture().unwrap().unwrap().rgba[at..at + 3].try_into().unwrap();
+            (rgb, renderer.steady.custom_materials.buffer.size())
+        };
+        game.advance(1).unwrap();
+        let ([r, g, b], small) = middle(&game);
+        assert!(b > 150 && r < 90 && g < 90, "without values of its own: {:?}", [r, g, b]);
+        game.advance(2).unwrap();
+        let ([r, g, b], large) = middle(&game);
+        assert!(g > 150 && r < 90 && b < 90, "the last of the crowd is green: {:?}", [r, g, b]);
+        assert!(large > small, "{CROWD} actors with 16 rows each need more than the {small} bytes at the start");
     }
 
     /// Boxes and planes of one colour each, by their quads and normals, on
@@ -1466,6 +1635,48 @@ mod headless_tests {
             if e == 0 { m * 2f32.powi(-24) } else { (1. + m / 1024.) * 2f32.powi(e - 15) }
         };
         (shown.buffers["albedo"].chunks_exact(8).map(|p| [half(p), half(&p[2..]), half(&p[4..])]).collect(), *renderer.frame)
+    }
+    #[test]
+    fn grass_does_not_fray_the_soft_edge_of_a_shadow() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        // The top of the pillar is 2.5 m high and level, and so is the edge of its shadow 2.5 m behind it.
+        project.game.environment = serde_json::from_value(json!({"sun": [0.2, 0.6, 0.6], "clouds": 0, "vegetation": 0})).unwrap();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 128, 128, 1.0, false, None, None, None, level).expect("open_headless");
+        for _ in 0..4 {
+            assert!(renderer.draw(&game, r#"{"eye":[-0.8,3,-2.49],"target":[-0.8,0,-2.5],"fov":40,"jitter":false}"#).expect("draw"));
+        }
+        let half = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+            if e == 0 { m * 2f32.powi(-24) } else { (1. + m / 1024.) * 2f32.powi(e - 15) }
+        };
+        let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["shadow","normals"]}"#).unwrap();
+        let lit = shown.buffers["shadow"].chunks_exact(8).map(half).collect::<Vec<_>>();
+        if let Ok(dir) = std::env::var("GROUND_PICTURES") {
+            let mut out = b"P5 128 128 255\n".to_vec();
+            out.extend(lit.iter().map(|v| (v * 255.) as u8));
+            std::fs::write(format!("{dir}/fray.pgm"), out).unwrap();
+        }
+        // Along a row of the picture the light is the same everywhere.
+        let (mut off, mut far, mut n) = (0., 0, 0);
+        for row in lit.chunks_exact(128) {
+            let mean = row.iter().sum::<f32>() / 128.;
+            if (0.05..0.95).contains(&mean) {
+                off += row.iter().map(|v| (v - mean).powi(2)).sum::<f32>();
+                far += row.iter().filter(|v| (*v - mean).abs() > 0.2).count();
+                n += 128;
+            }
+        }
+        let off = (off / n as f32).sqrt();
+        println!("{n} pixels at the edge are off by {off}, {far} of them by more than a fifth");
+        assert!(n > 128 * 4, "no soft edge in the picture: {n}");
+        // The turned samples alone leave 0.05. When the blades tilted them it was 0.09, and 75 pixels stood out.
+        assert!(off < 0.065 && far < 8, "the edge is off by {off}, and {far} pixels stand out");
     }
     fn mean(colors: impl Iterator<Item = [f32; 3]>) -> Vec3 {
         let (sum, n) = colors.fold((Vec3::ZERO, 0.), |(s, n), c| (s + Vec3::from_array(c), n + 1.));

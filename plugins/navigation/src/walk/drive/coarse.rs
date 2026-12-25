@@ -113,7 +113,7 @@ impl Plan {
             let mut best: Option<(f32, u32)> = None;
             for dz in -2..=2 {
                 for dx in -2..=2 {
-                    for &n in g.offset(column, dx, dz).map_or(&[][..], |c| &v.layer.columns[c][..]) {
+                    for n in g.offset(column, dx, dz).into_iter().flat_map(|c| v.layer.column(c)) {
                         let q = v.at(n);
                         let d = Vec2::new(q[0] - p[0], q[2] - p[2]).length_squared() * 4. + (q[1] - p[1]).abs();
                         if best.is_none_or(|b| d < b.0 || d == b.0 && n < b.1) {

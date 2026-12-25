@@ -96,6 +96,8 @@ Materials become one shared set of textures for the whole model: colour, normal,
 
 On a large model, such as a house, the shared set would be coarse up close. Its large plain faces of brick, wood, plaster, concrete, stone, fabric and the like then repeat an image of their own at full sharpness, in register with their neighbours. Dirt and shade there come from vertex colours, and edges do not wear. Small pieces, signs and bodies with bones stay in the shared set. `finish({ repeat: false })` keeps everything in it.
 
+Every pattern has a real size, which `guide "model materials"` lists in millimetres. When the textures have no room for one, `texture` in the answer says how much larger it is drawn, or that it hardly shows and which `scale` would.
+
 A material can carry up to six layers, such as paint over primer over steel. Each uses a preset or a colour and lies where masks of the finished shape let it: near outer edges or inner corners, in cavities, by height, by slope, or near a named part. The masks are measured on the model, so a changed shape wears in the right places without new numbers. A model uses at most eight different ones. Everything is painted into the shared textures, so layers cost nothing to draw, and materials with layers do not repeat an image of their own on a large model. `finish({ masks: true })` also exports the masks as one linear RGBA texture: edges in red, corners and cavities in green, height from the bottom to the top in blue, and up in alpha. The GLB names it in the material's `extras.modeler.masks`. It is off by default, because it costs a texture.
 
 `anisotropy` stretches highlights as on brushed metal. The recipe's `rotation` counts from the grain of each piece, or from its longest side. The model keeps the direction in one image for all its materials, so it does not turn where the texture is cut, and dirt and paint over the metal are not brushed. The engine puts it in the relief map that the baked shade already uses.
@@ -183,6 +185,8 @@ A model with bones stands as a character: one `kinematic` body with an upright c
 {"place":{"as":"ranger_1","at":[0,0,3],"clip":"wave"}}
 ```
 
+A new project looks at its middle from far away. As long as nobody has touched that camera, the answer has the edit that turns it to the placed model.
+
 Metal shows what is around it. The first model with metal placed in an empty scene brings a reflection probe under its own name, listed as `changes.reflectionProbe`. Reverting the build takes it away again. In a scene that has other things but no probe or sky image, a notice gives the edit to send. See [box-projected reflections](environment.md#box-projected-local-reflections).
 
 Placing under the same name again changes what the recipe changed and keeps what was set in the scene: the position, a door that was left open, whether it is fixed or loose, a clip or none, any field of a body, a picture or a joint, and every other component. The engine makes the model of the last placement again from the history and compares. A value that is no longer what that recipe gave is somebody's, and stays. When the recipe has a new value for it too, `notices` name both. A joint that was taken out stays out. A body that was taken out comes back, and a notice says so. A new `at` is a place in the world, also for a model that hangs on something. A name that belongs to something else is refused as `name_taken`, with a free one. A rebuild that changes a placed model says when its colliders are out of date.
@@ -209,7 +213,7 @@ A level ends at its number of triangles or at its allowed error in metres, which
 
 Edges go in the order of what they cost over the whole model, so a budget is spent where it shows. The cost has the distance to the original surface, the texture coordinates, normals, colours and skin weights after [Hoppe 1999](https://doi.org/10.1109/VISUAL.1999.809869), and the largest distance of any original point, so that thin parts stay. Seams and material borders share their points, so no crack can open. Closed surfaces stay closed. Every material of every part keeps at least one shell, which limits how cheap a model with many small parts can be, and a notice says when that happened.
 
-Taking edges away and judging the result read only shapes, texture coordinates, vertex colours and which face wears which material. What they gave is kept in `.engine/models` of the project, up to 384 MiB, under a digest of all that, so a build that changes a colour finds its levels there, also from another command. The layout of the textures, the light that reaches each place and the masks of layers are kept there in the same way, so only the painting is done again. You can delete the folder at any time. `ms.levels` in the answer is the time for levels, and `ms.reused` ends with `levels` when they were kept.
+Taking edges away and judging the result read only shapes, texture coordinates, vertex colours and which face wears which material. What they gave is kept in `.engine/models` of the project, up to 384 MiB, under a digest of all that, so a build that changes a colour finds its levels there, also from another command. The layout of the textures, the light that reaches each place and the masks of layers are kept there in the same way, so only the painting is done again. Of the light it keeps what the rays found, and works out the rest again in a moment. What another version of the engine wrote goes first when the folder is full, then what was not used for longest. You can delete the folder at any time. `ms.levels` in the answer is the time for levels, and `ms.reused` ends with `levels` when they were kept.
 
 Blend shapes stay with the vertices of the finest mesh. The middle levels of parts that have them use only those vertices. Importing a model again starts without levels.
 
@@ -217,9 +221,28 @@ Blend shapes stay with the vertices of the finest mesh. The middle levels of par
 
 ### Maps of a level's own
 
-`{ triangles: 1500, maps: true }` bakes the finest level into textures for that level alone. The level is made without regard to texture seams and vertex colours, since its maps hold them, and is laid out anew. Of several thin layers within one pixel, at the size that the level is good to, the outermost shows. The size of the image follows from `goodTo`, with about two texels for each pixel, and 512, 1024 or 2048 in place of `true` sets it. One image serves all opaque materials. Glass, cutouts, hair, eyes, plants in the wind, second layers, wrinkles and materials of the project keep the shared textures, and so do middle levels of parts with blend shapes. The limits on sliding textures and lost colours do not apply to such a level, so `goodTo` rises where those were the limit.
+`{ triangles: 1500, maps: true }` bakes the finest level into textures for that level alone. The level is made without regard to texture seams and vertex colours, since its maps hold them, and is laid out anew. Of several thin layers within one pixel, at the size that the level is good to, the outermost shows. The size of the image follows from `goodTo`, with about two texels for each pixel, and 512, 1024 or 2048 in place of `true` sets it. One image serves all opaque materials. Glass, cutouts, hair, eyes, plants in the wind, second layers, wrinkles and materials of the project keep the shared textures, and so do middle levels of parts with blend shapes. The limits on sliding textures and lost colours do not apply to such a level, so `goodTo` rises where those were the limit. Instead, a hole that shows what nobody could see in the finest mesh, such as the dark space under a lost tile, counts as a gap there.
 
 In the asset, each piece has `level_materials` beside `material`: one entry for each level after the finest, empty for those that wear the shared material. The player, the bundle and the path tracer read them. `model.export` leaves them out and says so.
+
+### A closed shell for a far level
+
+A roof of single tiles or a wall of loose stones cannot lose many triangles as it is: whole tiles go, and one looks through the gap. Seen from far away only the outer surface counts. So a level can be a shell: one closed surface around the model, which is reduced, laid out anew and painted with the rays of a level's own maps.
+
+```js
+finish({ levels: [8000, { triangles: 2000, maps: true }, { triangles: 600, shell: true }] })
+```
+
+With `maps`, and for a level without them that would be torn or hardly ever show, both ways are made with the same number of triangles and measured alike. The one with the higher `goodTo` stays. `way` says which it was, `shell` or `reduced`, and `otherGoodTo` how far the other one was good. `shell: true` or `shell: false` decides by hand.
+
+- The surface comes from distances on a sparse grid. The model is grown by one cell and shrunk again ([Nooruddin and Turk 2003](https://doi.org/10.1109/TVCG.2003.1196006)), which closes slits up to about three cells and keeps flat walls and corners where they were. All that lies inside is gone. The grid is as fine as a few hundred thousand triangles allow, about 1/250 of the size of the model.
+- What is thinner than the grid, such as a sheet, a rail or a blade, gets a thin closed skin of its own instead of falling through. `lost` gives the width in metres of the widest bar that a level has no longer.
+- No step may make two triangles run through each other. A closed surface without such places never shows its inner side, from anywhere.
+- Parts on a joint, those that a clip moves and those on a skeleton each have a shell for themselves, so a door still opens. On a skeleton the weights come from the nearest place of the model. What hangs on a bone without weights follows that bone.
+- Glass with something behind most of it becomes part of the surface, and what is behind it is painted on. Glass that stands free, cutouts, hair, eyes, plants in the wind and materials of the project keep a small mesh of their own, named in `keeps`.
+- An imported model says only by its clips and skeleton what moves. Give `shell: false` if a scene hides or moves its parts one by one.
+
+Shapes decide the shell, so a build that only changes colours takes it from `.engine/models` and bakes the maps again.
 
 ## Baking
 

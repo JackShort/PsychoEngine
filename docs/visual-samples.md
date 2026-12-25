@@ -55,12 +55,7 @@ Every character is posed in every frame
 
 The simulation poses on its own. Hits, ragdolls and what a script reads don't notice any of this.
 
-This is what the planner takes on one thread of an M2 Max, as in a browser, for 500 walking characters of 81 joints and 81 boxes, 22 to 58 metres away. A bit more than two in five are posed in a frame.
-
-| Clips per character | Every character posed | In turns |
-|---|---:|---:|
-| One | 6.4 ms | 4.7 ms |
-| Two, blended | 8.9 ms | 5.8 ms |
+For 500 walking characters of 81 joints and 81 boxes, 22 to 58 metres away, this saves the planner 1.7 ms a frame on one thread of an M2 Max, and 3.1 ms if each character blends two clips. A bit more than two in five of them are posed in a frame.
 
 ## Exercise the public route
 

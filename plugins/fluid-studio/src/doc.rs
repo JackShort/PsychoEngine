@@ -33,6 +33,9 @@ pub struct Doc {
     pub colliders: Vec<Collider>,
     pub forces: Vec<Force>,
     pub repeat: Option<Repeat>,
+    /// Shape finer than the cells, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
     pub look: Look,
 }
 impl Default for Doc {
@@ -55,6 +58,7 @@ impl Default for Doc {
             colliders: vec![],
             forces: vec![],
             repeat: None,
+            detail: None,
             look: Look::default(),
         }
     }
@@ -68,6 +72,19 @@ impl Doc {
     }
     pub fn warm_frames(&self) -> u32 {
         (self.warm * self.fps).round() as u32
+    }
+    /// Every body, sources first.
+    pub fn bodies(&self) -> impl Iterator<Item = &Body> {
+        self.sources.iter().map(|s| &s.body).chain(self.colliders.iter().map(|c| &c.body))
+    }
+    pub fn models(&self) -> impl Iterator<Item = &Model> {
+        self.bodies().filter_map(|b| if let Shape::Model(m) = &b.shape { Some(&**m) } else { None })
+    }
+    /// Every model with the name of its source or collider.
+    pub fn models_mut(&mut self) -> impl Iterator<Item = (&str, &mut Model)> {
+        let sources = self.sources.iter_mut().map(|s| (s.name.as_str(), &mut s.body));
+        let all = sources.chain(self.colliders.iter_mut().map(|c| (c.name.as_str(), &mut c.body)));
+        all.filter_map(|(n, b)| if let Shape::Model(m) = &mut b.shape { Some((n, &mut **m)) } else { None })
     }
     pub fn burns(&self) -> bool {
         self.sources.iter().any(|s| s.fuel > 0.)
@@ -139,7 +156,7 @@ pub struct Noise {
     pub settle: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Shape {
     Sphere { radius: f32 },
@@ -151,6 +168,47 @@ pub enum Shape {
     Ring { radius: f32, thick: f32 },
     /// Standing on its base, from `radius` to `top`.
     Cone { radius: f32, top: f32, height: f32 },
+    /// A model of the project, about its own origin.
+    Model(Box<Model>),
+}
+/// Which model, and what the simulator needs of it. The triangles are in a file
+/// beside the run that has the name of what is in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Model {
+    pub name: String,
+    /// Only the parts with these names, or all.
+    pub parts: Vec<String>,
+    pub scale: V3,
+    pub clip: Option<String>,
+    /// How fast the clip runs, and whether it stops at its end.
+    pub pace: f32,
+    pub once: bool,
+    /// Takes it as a skin with air inside, even if it is closed.
+    pub hollow: bool,
+    /// How far from its surface a source reaches, in metres.
+    pub layer: Option<f32>,
+    pub file: String,
+    /// Corners of it before it is scaled, over the whole clip.
+    pub low: V3,
+    pub high: V3,
+    #[serde(skip)]
+    pub solid: Option<std::sync::Arc<crate::mesh::Solid>>,
+}
+impl Model {
+    pub fn size(&self) -> glam::Vec3 {
+        (glam::Vec3::from(self.high) - glam::Vec3::from(self.low)) * glam::Vec3::from(self.scale)
+    }
+    /// How far a source reaches from the surface. Less than two cells would
+    /// leave gaps.
+    pub fn layer(&self, cell: f32) -> f32 {
+        self.layer.unwrap_or(0.).max(2. * cell)
+    }
+    /// How thick its walls are in metres, or nothing for a skin.
+    pub fn thick(&self) -> f32 {
+        let [x, y, z] = self.scale;
+        self.solid.as_ref().and_then(|s| s.thick).map_or(0., |t| t * x.min(y).min(z))
+    }
 }
 impl Shape {
     /// Radius of a ball about its middle that holds it.
@@ -161,11 +219,11 @@ impl Shape {
             Self::Capsule { radius, height } => radius + height * 0.5,
             Self::Ring { radius, thick } => radius + thick,
             Self::Cone { radius, top, height } => (radius.max(top).powi(2) + height * height * 0.25).sqrt(),
+            Self::Model(ref m) => (glam::Vec3::from(m.low).abs().max(glam::Vec3::from(m.high).abs()) * glam::Vec3::from(m.scale)).length(),
         }
     }
 }
-/// A shape and where it is. A triangle mesh with a distance field of its own
-/// will be one more way to fill a `Body`.
+/// A shape and where it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Body {
@@ -208,6 +266,25 @@ impl Body {
         let speed = (p * (6. * t2 - 6. * t) + m * (3. * t2 - 4. * t + 1.) + q * (6. * t - 6. * t2) + n * (3. * t2 - 2. * t)) / span;
         (base + here, speed)
     }
+    /// Least and most of it along a direction, or of a box or ball around it,
+    /// where it stands at the start.
+    pub fn along(&self, d: glam::Vec3) -> (f32, f32) {
+        let at = self.place(0.).0;
+        let (middle, half) = match &self.shape {
+            Shape::Model(m) => {
+                let [low, high] = [m.low, m.high].map(|c| glam::Vec3::from(c) * glam::Vec3::from(m.scale));
+                ((low + high) * 0.5, (high - low) * 0.5)
+            }
+            Shape::Box { size } => (glam::Vec3::ZERO, glam::Vec3::from(*size) * 0.5),
+            _ => {
+                let (m, r) = (at.dot(d), self.shape.reach());
+                return (m - r, m + r);
+            }
+        };
+        let turned = self.rotation().inverse() * d;
+        let (m, r) = (at.dot(d) + middle.dot(turned), half.abs().dot(turned.abs()));
+        (m - r, m + r)
+    }
     pub fn rotation(&self) -> glam::Quat {
         let [x, y, z] = self.turn.map(f32::to_radians);
         glam::Quat::from_euler(glam::EulerRot::ZYX, z, y, x)
@@ -233,7 +310,8 @@ pub struct Source {
     pub pressure: f32,
     pub start: f32,
     pub stop: Option<f32>,
-    /// How ragged the shape is, 0 to 1, and the size of the tatters.
+    /// How ragged the shape is, 0 to 1, and the size of the tatters. A size of
+    /// 0 is a third of the reach of a model.
     pub rough: f32,
     pub grain: f32,
     /// How often the tatters change each second.
@@ -275,6 +353,28 @@ pub struct Repeat {
     pub seconds: f32,
     /// Seconds before the end in which the gas is led back to the start.
     pub blend: f32,
+}
+/// Round bumps of many sizes on the skin of the gas, with creases between them.
+/// They are cut when a picture is drawn, so they can be finer than a cell. The
+/// simulation carries marks along, by which they drift with the gas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Detail {
+    /// Width of the largest bumps in metres.
+    pub size: f32,
+    /// How deep the creases go, as a share of the size.
+    pub depth: f32,
+    /// How much the finer bumps count beside the next larger ones.
+    pub rough: f32,
+    /// How sharply the gas ends, from 0 as the cells have it to 1 within half a
+    /// cell.
+    pub crisp: f32,
+    /// How far flames are drawn out into streaks with torn tips, from 0 for the
+    /// round heads of smoke to 1.
+    pub licks: f32,
+    /// How much cooler a crease is than a head, so that burning smoke shows
+    /// bright cells of any shape between dark cracks.
+    pub cracks: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

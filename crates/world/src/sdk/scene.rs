@@ -313,6 +313,7 @@ pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter, world_view::R
             call.meter,
             world_view::ReadReport {
                 read_bytes: world.read_bytes,
+                taken: world.slots.taken,
             },
         ))
     })
@@ -521,7 +522,7 @@ impl Scene {
                     physics: &self.physics,
                     terrain,
                     poses: &self.poses,
-                    tags: &stage.actor_tags,
+                    actors: &stage.actors,
                     plan: stage.npc.as_ref(),
                     storage: self.npc.as_ref(),
                     mesh,

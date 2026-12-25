@@ -8,7 +8,7 @@ pub(super) struct Survey{
 }
 impl Survey{
     fn new(d:&Device,width:u32,height:u32)->Self{
-        let kernel=shader(d,"subject coverage",include_str!("shaders/survey.wgsl"),false);
+        let kernel=shader(d,"subject coverage",world::wgsl!("shaders/survey.wgsl"),false);
         Self{width,height,ids:Image::new(d,"coverage IDs",width,height,HDR),unused:Image::new(d,"coverage auxiliary",width,height,HDR),
             z:Image::new(d,"coverage depth",width,height,DEPTH),reduce:cs(d,&kernel,"count_pixels")}
     }

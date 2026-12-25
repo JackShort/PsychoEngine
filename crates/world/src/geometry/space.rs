@@ -408,7 +408,7 @@ impl<'a> AuthoredSpace<'a> {
                 row.sand = Some(sand);
                 if p.inside() {
                     row.terrain_clearance =
-                        nav.ground.as_ref().map(|g| g.distance(p) as f32 * 0.01);
+                        nav.ground.get().map(|g| g.distance(p) as f32 * 0.01);
                     row.walkable = Some(nav.valid(p, (request.radius * 100.).round() as i32));
                 }
                 if let (Some(distance), Some(index)) = (request.overhead, index.as_ref()) {

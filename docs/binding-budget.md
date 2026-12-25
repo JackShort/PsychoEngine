@@ -21,7 +21,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
-| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`) | 0 | 2–4 | 8,560 B (32,768 B `+params`) |
+| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
 | Streamed ground `shade`, own bindings in group 1 | 4 (6 under lamps) | 3 (4) | 1 (4) | 0 | 2 (4) | 11,632 B (44,032 B) |
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
@@ -66,6 +66,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 
 The model vertex entry points bind 4 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`, `model_words`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures (and zero RTT bindings); and standalone presentation physics/particle compute passes (`emission`, `particles`, `sim_xpbd`) sit in separate passes with zero impact on forward surface limits.
 
+The shaders of a custom Master with parameters bind one more storage buffer, the parameter table (`@16`), in the vertex stage, the forward surface and the mask, whichever of them reads it. The forward surface of models then uses all 8 in a level with baked light and native ray queries.
+
 A level with [baked light](baked-light.md) adds one storage buffer, the probes of the air (`@63`), to `transparent`, `custom_resolve` and `vis_resolve` too. `vis_resolve` then binds 7, and with native ray queries all 8.
 
 ## What each binding holds
@@ -86,7 +88,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 13 | `nodes` | storage | Proxy hierarchy for traced shadows, rays and stateful particle BVH collision | 48 B a node | probes, compose, medium, live, `emission/simulate_*`, `particles/particle` with `sceneLight` |
 | 14 | `model_joints` | storage | Current and previous model skinning matrices | 128 B a joint | model vertex stages, visbuffer raster/unpack, GPU skinned bounds |
 | 15 | `model_instances` | storage | Per-instance model transforms (current + previous), tint, glow, response, Substrate coat/sheen/blendMask and material refs | 176 B an instance | model vertex stages (`visual`, `visual_depth`, `visual_near`, `visual_far`), `vis_resolve`, live |
-| 16 | `oe_mat_params` | uniform | Packed custom Master Material named parameter table (`2,048` `vec4f` rows) | 32,768 B | programmable custom Masters only (`custom_gbuf_model`, custom vertex/mask/forward); 0 in base `main.wgsl` |
+| 16 | `oe_mat_params` | storage | Packed custom Master Material named parameter table. Grows with what a frame shows | 16 B a row, from 32 KiB | programmable custom Masters only (`custom_gbuf_model`, custom vertex/mask/forward); 0 in base `main.wgsl` |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS) | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |

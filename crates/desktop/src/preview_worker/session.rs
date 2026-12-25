@@ -1449,7 +1449,7 @@ impl PreviewSession {
                 )
                 .and_then(|prepared| r.commit_level(&game, prepared));
             match staged {
-                Ok(()) => Some(Ok(())),
+                Ok(_) => Some(Ok(())),
                 Err(_) => Some(
                     r.replace_scene_now(
                         &game,
@@ -2107,8 +2107,8 @@ fn has_cut(game: &Game, shown: u32) -> bool {
     parse(&game.game_camera(1.0))["cut"] == true || parse(&game.missed_cuts(shown as i32))["camera"] == true
 }
 
-const LENS: [&str; 7] =
-    ["nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel", "grade", "optics"];
+const LENS: [&str; 8] =
+    ["nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel", "grade", "optics", "filmLights"];
 
 fn resolve_lens(world: &Value, game: &Game, spec: &Value, spatial: bool) -> Res<Value> {
     let cameras: Vec<&Value> = world["scene"]["entities"]

@@ -961,5 +961,8 @@ mod tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "occlusion_tests.rs"]
+mod occlusion_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "temporal_tests.rs"]
 mod temporal_tests;

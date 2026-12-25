@@ -490,6 +490,7 @@ impl Distant {
         p: &Programs,
         b: &[local_shadow::Binding],
         timer: Option<&crate::timing::Timer>,
+        far: &dyn Fn(&mut w::RenderPass<'_>, usize),
     ) {
         for layer in 0..LAYERS {
             let cascade = 2 + layer;
@@ -512,6 +513,7 @@ impl Distant {
                         ..Default::default()
                     });
                     b[layer].draw_cascade_full(&mut pass, geo, p, cascade);
+                    far(&mut pass, cascade);
                 }
                 Action::BuildStaticAndCompose => {
                     {
@@ -523,6 +525,7 @@ impl Distant {
                             ..Default::default()
                         });
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
+                        far(&mut pass, cascade);
                     }
                     self.copy_static_to_live(e, cascade, &self.image.texture, layer);
                     if has_dyn {

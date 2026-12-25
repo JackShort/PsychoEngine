@@ -424,7 +424,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
         });
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
         keys += asset.stream.keys.len();
-        check_records(&name, deltas, keys, p.budgets().is_native())?;
+        check_records(&name, deltas, keys, p.budgets().is_unlimited())?;
         models.insert(name.clone(), asset);
     }
     let usage = geometry_report(geom, &contributors);

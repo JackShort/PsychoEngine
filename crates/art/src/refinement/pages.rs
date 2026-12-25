@@ -305,10 +305,10 @@ impl Models {
         }
         Some(first)
     }
-    fn draft(data: &Imported, i: usize, settings: Settings) -> Option<Draft> {
+    fn draft(data: &Imported, i: usize, settings: Settings, threads: usize) -> Option<Draft> {
         let (vertices, input) = Self::piece_source(data, i);
         let (coarse, _, settings) = Self::piece_recipe(data, i, settings);
-        builder::build(vertices, input, coarse, settings, 0, i as u32)
+        builder::build_on(threads, vertices, input, coarse, settings, 0, i as u32)
     }
     /// Building a forest takes nearly all the time of a cook and depends on
     /// its own piece alone, so a model that did not change gets its forests
@@ -339,7 +339,9 @@ impl Models {
             }
             self.drafts.insert(name.clone(), ready.unwrap_or_default());
         }
-        let built = work::spread(&jobs, |&(_, data, i, _)| Self::piece_source(data, i).1.len(), |&(_, data, i, settings)| Self::draft(data, i, settings));
+        // One changed model alone would leave all other threads idle.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) / jobs.len().max(1);
+        let built = work::spread(&jobs, |&(_, data, i, _)| Self::piece_source(data, i).1.len(), |&(_, data, i, settings)| Self::draft(data, i, settings, threads.max(1)));
         for (&(name, ..), draft) in jobs.iter().zip(built) {
             self.drafts.get_mut(name).unwrap().push(draft);
         }
@@ -474,7 +476,7 @@ impl Models {
         for (i, piece) in model.pieces.iter().enumerate() {
             let draft = match &mut drafts {
                 Some(ready) => ready[i].take(),
-                None => Self::draft(data, i, settings_value),
+                None => Self::draft(data, i, settings_value, 1),
             };
             let Some(mut draft) = draft else {
                 ranges.push(foundation.append(vertices, Self::piece_source(data, i).1));

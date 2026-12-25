@@ -4,9 +4,7 @@
 use super::{
     Context, Path, PathBuf, Result, Value, WIRE_FORMAT, ensure, fs, json, local, mime, sha,
 };
-use std::{collections::BTreeMap, io::Read};
-#[cfg(target_os = "macos")]
-use std::collections::BTreeSet;
+use std::{collections::{BTreeMap, BTreeSet}, io::Read};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReuseMode {
@@ -109,6 +107,11 @@ impl Reuse {
         }
         super::emit_with_options(dest, name, data, startup, super::ExportOptions { originals: self.originals, ..Default::default() })
     }
+    /// The entries that the earlier build lends, with the length of each original.
+    fn lent(&self, files: &[(&String, &Vec<u8>)], startup: impl Fn(&str) -> bool + Sync) -> Result<BTreeMap<String, (usize, Value)>> {
+        let same = super::each(files, |(key, data)| Ok(self.entry(key, data, startup(key)).cloned()))?;
+        Ok(files.iter().zip(same).filter_map(|((key, data), item)| Some((key.to_string(), (data.len(), item?)))).collect())
+    }
     /// Take what is the same from an immutable build by cloning its whole
     /// folder. A large scene has tens of thousands of files, and macOS takes
     /// longer to link one of them than to clone them all. Returns the entries
@@ -118,8 +121,7 @@ impl Reuse {
         let Some(p) = self.previous.as_ref().filter(|p| p.mode == ReuseMode::DevImmutable && files.len() >= MANY) else {
             return Ok(BTreeMap::new());
         };
-        let same = super::each(files, |(key, data)| Ok(self.entry(key, data, startup(key)).cloned()))?;
-        let mut lent: BTreeMap<_, _> = files.iter().zip(same).filter_map(|((key, data), item)| Some((key.to_string(), (data.len(), item?)))).collect();
+        let mut lent = self.lent(files, startup)?;
         let old = local(&p.root, &format!("app-{}", p.manifest["build"].as_str().context("missing build id")?))?;
         let new = local(dest, folder)?;
         if lent.len() < MANY || new.exists() || !super::super::preview::clone_folder(&old, &new)? {
@@ -157,9 +159,42 @@ impl Reuse {
         }
         Ok(out)
     }
+    /// The same for other systems, which give each file a second name.
     #[cfg(not(target_os = "macos"))]
-    pub fn adopt(&mut self, _: &Path, _: &str, _: &[(&String, &Vec<u8>)], _: impl Fn(&str) -> bool + Sync) -> Result<BTreeMap<String, Value>> {
-        Ok(BTreeMap::new())
+    pub fn adopt(&mut self, dest: &Path, folder: &str, files: &[(&String, &Vec<u8>)], startup: impl Fn(&str) -> bool + Sync) -> Result<BTreeMap<String, Value>> {
+        let Some(p) = self.previous.as_ref().filter(|p| p.mode == ReuseMode::DevImmutable) else {
+            return Ok(BTreeMap::new());
+        };
+        let old = local(&p.root, &format!("app-{}", p.manifest["build"].as_str().context("missing build id")?))?;
+        let new = local(dest, folder)?;
+        let lent = self.lent(files, startup)?.into_iter().collect::<Vec<_>>();
+        for parent in lent.iter().filter_map(|(key, _)| Path::new(key).parent()).collect::<BTreeSet<_>>() {
+            fs::create_dir_all(new.join(parent))?;
+        }
+        let took = super::each_of(&lent, super::NAMING, |(key, (_, item))| {
+            let names = encodings(item).into_iter().map(|(suffix, bytes)| (format!("{key}{suffix}"), bytes.as_u64())).collect::<Vec<_>>();
+            let linked = names.iter().all(|(name, bytes)| {
+                let to = new.join(name);
+                fs::hard_link(old.join(name), &to).is_ok() && fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && Some(m.len()) == *bytes)
+            });
+            if !linked {
+                for (name, _) in &names {
+                    let _ = fs::remove_file(new.join(name));
+                }
+            }
+            Ok(linked)
+        })?;
+        let mut out = BTreeMap::new();
+        for ((key, (input, mut item)), linked) in lent.into_iter().zip(took) {
+            if !linked {
+                self.misses += 1;
+                continue;
+            }
+            self.count(input, encodings(&item).iter().filter_map(|e| e.1.as_u64()).sum(), true);
+            item["path"] = json!(format!("{folder}/{key}"));
+            out.insert(key, item);
+        }
+        Ok(out)
     }
 }
 
@@ -403,7 +438,7 @@ mod tests {
                         ..Default::default()
                     };
                     let adopted = reuse.adopt(&dst.0, "app-next", &list, |_| false)?;
-                    let whole = cfg!(target_os = "macos") && mode == ReuseMode::DevImmutable && next == originals;
+                    let whole = mode == ReuseMode::DevImmutable && next == originals;
                     assert_eq!(adopted.len(), if whole { 90 } else { 0 });
                     for (key, bytes) in &files {
                         let name = format!("app-next/{key}");
@@ -442,20 +477,18 @@ mod tests {
             ..Default::default()
         };
         let adopted = reuse.adopt(&dst.0, "app-next", &files.iter().collect::<Vec<_>>(), |_| false)?;
-        if cfg!(target_os = "macos") {
-            assert_eq!((adopted.len(), reuse.linked_files, reuse.misses), (87, 87, 2));
-            let mut left = 0;
-            for (key, bytes) in &files {
-                let there = ["", ".gz"].map(|s| dst.0.join(format!("app-next/{key}{s}")).exists());
-                assert_eq!(there, [adopted.contains_key(key); 2], "{key}");
-                left += usize::from(there[0]);
-                if there[0] {
-                    assert_eq!(&fs::read(dst.0.join(format!("app-next/{key}")))?, bytes);
-                }
+        assert_eq!((adopted.len(), reuse.linked_files, reuse.misses), (87, 87, 2));
+        let mut left = 0;
+        for (key, bytes) in &files {
+            let there = ["", ".gz"].map(|s| dst.0.join(format!("app-next/{key}{s}")).exists());
+            assert_eq!(there, [adopted.contains_key(key); 2], "{key}");
+            left += usize::from(there[0]);
+            if there[0] {
+                assert_eq!(&fs::read(dst.0.join(format!("app-next/{key}")))?, bytes);
             }
-            assert_eq!(fs::read_dir(dst.0.join("app-next/scenery"))?.count(), left * 2);
-            assert!(!dst.0.join("app-next/gone").exists());
         }
+        assert_eq!(fs::read_dir(dst.0.join("app-next/scenery"))?.count(), left * 2);
+        assert!(!dst.0.join("app-next/gone").exists());
         for (key, bytes) in &files {
             let name = format!("app-next/{key}");
             let item = match adopted.get(key) {

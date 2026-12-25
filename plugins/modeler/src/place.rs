@@ -17,6 +17,7 @@ mod pose;
 mod screw;
 mod shapes;
 mod shine;
+mod sight;
 mod stand;
 mod ties;
 mod weight;
@@ -326,6 +327,11 @@ pub fn over(olds: &[Old], p: &Project, source: &Source, a: &Value) -> Result<Pla
     notices.extend(screw::notice(&new.screws, linked));
     if play != untouched {
         ops.push(json!({"op":"game.set","field":"play","value":play}));
+    }
+    // A car brings a camera that follows it.
+    let pose = DAffine3::from_scale_rotation_translation(way.scale, rotation, spot);
+    if let Some(ops) = sight::sight(p, model, pose).filter(|_| told.is_none()) {
+        notices.push(format!("The scene's camera still stands where a new project puts it. To see `{}`, send this to `scene.patch`: {}", want.name, json!({"ops":ops})));
     }
     let mut probe = None;
     if let Some(row) = shine::shine(p, &want.name, model, spot) {
