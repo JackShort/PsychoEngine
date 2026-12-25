@@ -716,6 +716,7 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
         "graphs":{
             "hiss":{"duration":0.25,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"noise","seed":9}]},
             "tone":{"duration":0.25,"gain":0.5,"fade":0.01,"bus":"dialogue","nodes":[{"id":"n","type":"oscillator","hz":700}]},
+            "ping":{"duration":0.4,"gain":0.5,"nodes":[{"id":"n","type":"oscillator","hz":900},{"id":"e","type":"gain","input":"n","gain":{"keys":[[0,1],[0.05,0.0002]]}}]},
             "hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}
         },
         "cues":{"low":{"graph":"hiss","pitch":0.8,"gain":0.7,"spatial":{"panning":"pan"}}},
@@ -752,6 +753,29 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
     let live: Vec<Vec2> = live.chunks(2).map(|p| vec2(p[0], p[1])).collect();
     let worst = live.iter().zip(&expected.frames).map(|(a, b)| (*a - *b).abs().max_element()).fold(0., f32::max);
     assert!(expected.report.peak > 0.02 && worst == 0., "peak {}, worst difference {worst}", expected.report.peak);
+
+    // One shot that nobody hears from its start, and one with a tail that
+    // nobody hears. Both mixes leave out the same samples.
+    // A film mixes everything 432 samples later, and hears the same.
+    let far = json!([{"sample":60,"cue":"hiss","at":[9000,1,0]},{"sample":80,"cue":"ping","at":[30,1,0]}]);
+    let expected = render(&mut bank, &request(json!({"samples":20480,"listeners":[listener.clone()],"events":far.clone()}))).unwrap();
+    for guard in [0, 432] {
+        let mut far: Vec<StreamEvent> = serde_json::from_value(far.clone()).unwrap();
+        far.iter_mut().for_each(|e| e.sample += guard);
+        let mut stream = Stream::new(&bank);
+        stream.schedule(&events[..1]).unwrap();
+        stream.schedule(&far).unwrap();
+        if guard > 0 {
+            stream.render(guard as usize, false).unwrap();
+        }
+        let (mut apart, mut asleep) = (vec![], 0);
+        for _ in 0..5 {
+            apart.extend(stream.render(4096, false).unwrap());
+            asleep = asleep.max(stream.report()["active"].as_array().unwrap().iter().filter(|v| v["quiet"] == "asleep").count());
+        }
+        assert!(expected.report.peak > 1e-3 && asleep == 1, "peak {}, {asleep} asleep", expected.report.peak);
+        assert!(bytemuck::cast_slice::<_, f32>(&expected.frames) == apart, "{guard}");
+    }
 
     // The wide form keeps the 3D voices and zone returns apart from the
     // lanes a host sends to its own listener room.

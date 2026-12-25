@@ -3,6 +3,7 @@
 use super::head::Shadow;
 use super::path::{Aim, Path};
 use super::*;
+use crate::audio::quiet::Loudness;
 use std::sync::Arc;
 
 /// Immutable context shared by every voice of one mix or stream. When a room
@@ -84,7 +85,15 @@ impl Ramp {
             self.step = (to - self.now) / frames as f32
         }
     }
+    /// The value `n` samples from now, when `left` are left to its aim.
+    fn ahead(&self, n: u32, left: u32) -> f32 {
+        if n >= left { self.to } else { self.now + self.step * n as f32 }
+    }
 }
+/// How much louder than its input both ears of the head model get, over the
+/// bands of a noise, and how much one side of the stereo fold does.
+const EARS: f32 = 3.;
+const FOLD: f32 = 1.42;
 
 pub struct Renderer {
     scene: Arc<Scene>,
@@ -332,6 +341,47 @@ impl Renderer {
         p.routed = p.routed.max(routed);
         p.rate = [p.rate[0].min(ratio), p.rate[1].max(ratio)];
         self.fresh = false;
+    }
+    /// Greatest amplitudes of a source of amplitude `level` until the next `retarget`.
+    pub fn loudness(&self, level: f32) -> Loudness {
+        let ears = if self.source.panning == Panning::Binaural { EARS } else { FOLD };
+        let paths = self.direct.loudest() + self.bent.as_ref().map_or(0., |p| p.loudest());
+        let sends = self.sends.iter().map(|r| r.now.max(r.to)).sum::<f32>();
+        Loudness { heard: level * ears * paths, sent: level * dsp::WET * sends }
+    }
+    /// The playback-rate ratio `n` samples from now.
+    pub fn rate_ahead(&self, n: u32) -> f32 {
+        self.rate.ahead(n, self.left)
+    }
+    /// Feed the rooms with the sample `n` from now, without the paths to the ears.
+    pub fn feed(&self, x: Vec2, bus: Bus, rooms: Option<&mut Rooms>, n: u32) {
+        let Some(rooms) = rooms else { return };
+        let mono = (x.x + x.y) * 0.5;
+        for (z, ramp) in self.sends.iter().enumerate() {
+            let send = ramp.ahead(n, self.left);
+            if send > 0. {
+                rooms.feed(z, bus, mono * send)
+            }
+        }
+    }
+    /// `n` samples pass that nobody renders.
+    pub fn pass(&mut self, n: u32) {
+        for ramp in self.sends.iter_mut().chain([&mut self.rate]) {
+            ramp.now = ramp.ahead(n, self.left)
+        }
+        self.left = self.left.saturating_sub(n);
+        self.direct.pass(n);
+        if let Some(path) = &mut self.bent {
+            path.pass(n)
+        }
+    }
+    /// Fill the filters after a rest with the samples before this one.
+    pub fn warm(&mut self, past: &[Vec2]) {
+        let (panning, shadow) = (self.source.panning, &self.scene.shadow);
+        self.direct.warm(past, panning, shadow);
+        if let Some(path) = &mut self.bent {
+            path.warm(past, panning, shadow)
+        }
     }
     pub fn frame(&mut self, x: Vec2, bus: Bus, rooms: Option<&mut Rooms>) -> Vec2 {
         let (panning, shadow) = (self.source.panning, &self.scene.shadow);

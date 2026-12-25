@@ -22,6 +22,7 @@ mod lanes;
 mod library;
 pub use library::{DSP_VERSION, dsp_plugins, link_libraries, linked_config};
 mod parameters;
+mod quiet;
 pub use parameters::{MAX_PARAMETERS, Parameter, parameters};
 mod mix;
 mod events;

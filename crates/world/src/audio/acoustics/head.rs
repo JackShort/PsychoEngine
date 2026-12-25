@@ -98,12 +98,22 @@ impl Binaural {
             output: [0.; 2],
         }
     }
+    /// Forget every sample so far.
+    pub fn clear(&mut self) {
+        *self = Self::new()
+    }
+    /// Take a sample without working out the ears.
+    pub fn store(&mut self, x: f32) {
+        self.line[self.cursor] = x;
+        self.cursor = (self.cursor + 1) & (LINE - 1)
+    }
     #[cfg(any(test, not(target_arch = "x86_64")))]
     fn tap(&self, back: usize) -> f32 {
         self.line[(self.cursor + LINE).wrapping_sub(back) & (LINE - 1)]
     }
     /// One ear and one tap after the other. In a browser this is the fast way.
     #[cfg(any(test, not(target_arch = "x86_64")))]
+    #[inline(always)]
     fn each(&mut self, x: f32, e: &Ears, k: &Shadow) -> Vec2 {
         self.line[self.cursor] = x;
         let mut out = [0.; 2];
@@ -119,12 +129,13 @@ impl Binaural {
                 + self.tap(whole) * (a * b * c * 0.5)
                 + self.tap(whole + 1) * (-a * f * c * 0.5)
                 + self.tap(whole + 2) * (a * f * b * (1. / 6.));
-            for (row, extra) in PINNA.iter().zip(e.pinna) {
-                let d = d + extra;
+            // A browser's build is made for size and would call an iterator.
+            for i in 0..TAPS {
+                let d = d + e.pinna[i];
                 let whole = d as usize;
                 let f = d - whole as f32;
                 let near = self.tap(whole);
-                sum += row[0] * (near + (self.tap(whole + 1) - near) * f);
+                sum += PINNA[i][0] * (near + (self.tap(whole + 1) - near) * f);
             }
             let alpha = e.alpha[ear];
             let y = (k.k0 + alpha * k.k1) * sum + (k.k0 - alpha * k.k1) * self.input[ear]
@@ -137,6 +148,7 @@ impl Binaural {
         Vec2::from_array(out)
     }
     #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
     pub fn process(&mut self, x: f32, e: &Ears, k: &Shadow) -> Vec2 {
         self.each(x, e, k)
     }

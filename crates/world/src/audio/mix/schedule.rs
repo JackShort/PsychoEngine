@@ -1,5 +1,6 @@
 use super::*;
 use resample::Reader;
+use quiet::{EARS, Hush, Rest};
 /// Overflow-safe upper bound on total work one mix may ask for, in voice units.
 /// Voices are mixed as they sound and `graphMix.voices` bounds concurrency.
 const WORK: u64 = u64::MAX / 2;
@@ -17,8 +18,46 @@ pub(super) struct Playback {
     pub spatial: Option<Box<Renderer>>,
     velocity: Vec3,
     travelled: f64,
+    hush: Hush,
+    /// Greatest amplitude of the clip until its next look.
+    peak: f32,
+    /// Where the controls of a resting voice stand.
+    stands: u64,
+    /// Gain of the bus.
+    level: f32,
+    /// The amplitude that somebody could hear.
+    floor: f32,
 }
 impl Playback {
+    /// The clip `back` samples before `now`, at Doppler ratio `ratio`.
+    fn read(&self, now: u64, back: u32, moving: bool, ratio: f32) -> Vec2 {
+        if !moving {
+            return self.source.sample(&self.clip, self.origin + (now - self.voice.start) - u64::from(back));
+        }
+        let at = self.travelled - self.source.speed() * f64::from(ratio) * f64::from(back);
+        if at < 0. { Vec2::ZERO } else { self.source.at(&self.clip, at) }
+    }
+    /// Decide whether the voice rests until the next look, as a stream does.
+    #[inline(never)]
+    fn look(&mut self, r: &mut Renderer, now: u64, power: f32) {
+        // The tension may rise until the next look.
+        let most = self.voice.gain * (1. + self.rise.max(0.)) * self.level;
+        let was = self.hush.rest;
+        let age = now - self.voice.start;
+        if self.hush.due(age) {
+            let passed = if r.moving() { self.travelled } else { age as f64 * self.source.speed() };
+            self.peak = if self.source.looping() { self.clip.levels.peak } else { self.clip.after(self.source.offset() + passed) }
+        }
+        match (was, self.hush.look(age, r.loudness(self.peak * most), self.floor, 0, true)) {
+            (Rest::Awake, _) => self.stands = now,
+            (_, Rest::Awake) => {
+                let back = EARS.min((now - self.voice.start).min(u64::from(EARS)) as u32);
+                let past = (1..=back).rev().map(|k| self.read(now, k, r.moving(), r.rate()) * power).collect::<Vec<_>>();
+                r.warm(&past)
+            }
+            _ => (),
+        }
+    }
     /// Rendered in 3D, outside the listener's own room send.
     pub fn placed(&self) -> bool {
         self.spatial.is_some()
@@ -40,34 +79,17 @@ impl Playback {
         keys: &[Key],
         rooms: Option<&mut Rooms>,
     ) -> Vec2 {
-        let s = &mut self.voice;
         let now = u64::from(i);
-        let power = s.gain * (1. + tension * self.rise);
-        if let Some(r) = &mut self.spatial {
-            if now == s.start || i % BLOCK == 0 {
-                let (origin, velocity, start) = (Vec3::from(s.at.unwrap_or_default()), self.velocity, s.start);
-                let place = |t: u64| origin + velocity * (t.saturating_sub(start) as f32 / HZ);
-                if now == start {
-                    r.retarget(&Key::at(keys, now), place(now), velocity, now, 0);
-                    s.initial_pan = Vec2::from_angle(r.placed.azimuth.to_radians()).y;
-                    s.initial_attenuation = r.placed.attenuation;
-                }
-                let next = u64::from((i / BLOCK + 1) * BLOCK);
-                r.retarget(&Key::at(keys, next), place(next), velocity, now, (next - now) as u32);
-            }
-            let dry = if r.moving() {
-                let dry = self.source.at(&self.clip, self.travelled);
-                self.travelled += self.source.speed() * f64::from(r.rate());
-                dry
-            } else {
-                self.source.sample(&self.clip, self.origin + (now - s.start))
-            };
-            let frame = r.frame(dry * power, s.bus, rooms);
+        let power = self.voice.gain * (1. + tension * self.rise);
+        if let Some(mut r) = self.spatial.take() {
+            let frame = self.place(&mut r, now, power, keys, rooms);
+            self.spatial = Some(r);
             if metered {
                 self.meter.measure(frame)
             }
             return frame;
         }
+        let s = &mut self.voice;
         let mut frame = self.source.sample(&self.clip, self.origin + (now - s.start)) * power;
         if s.at.is_some() {
             let location = self.keys[0].interpolate(self.keys[1], alpha);
@@ -81,6 +103,46 @@ impl Playback {
             self.meter.measure(frame)
         }
         frame
+    }
+    /// One sample of the 3D renderer.
+    fn place(&mut self, r: &mut Renderer, now: u64, power: f32, keys: &[Key], rooms: Option<&mut Rooms>) -> Vec2 {
+        let s = &mut self.voice;
+        let block = u64::from(BLOCK);
+        let edge = now == s.start || now % block == 0;
+        let resting = self.hush.rest != Rest::Awake;
+        let look = resting && edge || self.hush.due(now - s.start);
+        if look && resting {
+            r.pass((now - self.stands) as u32);
+            self.stands = now;
+        }
+        if edge {
+            let (origin, velocity, start) = (Vec3::from(s.at.unwrap_or_default()), self.velocity, s.start);
+            let place = |t: u64| origin + velocity * (t.saturating_sub(start) as f32 / HZ);
+            if now == start {
+                r.retarget(&Key::at(keys, now), place(now), velocity, now, 0);
+                s.initial_pan = Vec2::from_angle(r.placed.azimuth.to_radians()).y;
+                s.initial_attenuation = r.placed.attenuation;
+            }
+            let next = (now / block + 1) * block;
+            r.retarget(&Key::at(keys, next), place(next), velocity, now, (next - now) as u32);
+        }
+        if look {
+            self.look(r, now, power)
+        }
+        let n = if self.hush.rest == Rest::Awake { 0 } else { (now - self.stands) as u32 };
+        let ratio = if n == 0 { r.rate() } else { r.rate_ahead(n) };
+        let moving = r.moving();
+        let dry = if self.hush.rest == Rest::Asleep { Vec2::ZERO } else { self.read(now, 0, moving, ratio) * power };
+        if moving {
+            self.travelled += self.source.speed() * f64::from(ratio);
+        }
+        let bus = self.voice.bus;
+        match self.hush.rest {
+            Rest::Awake => return r.frame(dry, bus, rooms),
+            Rest::Unplaced => r.feed(dry, bus, rooms, n),
+            Rest::Asleep => (),
+        }
+        Vec2::ZERO
     }
 }
 
@@ -317,6 +379,11 @@ pub(super) fn schedule(
             spatial,
             velocity: next.velocity,
             travelled: 0.,
+            hush: Hush::default(),
+            peak: 0.,
+            stands: next.start,
+            level: bank.routing.gains.at(cue.bus) * bank.routing.gains.master,
+            floor: quiet::floor(bank.routing.voices),
         });
     }
     let work: u64 = jobs

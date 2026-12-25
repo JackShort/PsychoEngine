@@ -60,6 +60,8 @@ pub struct Busy {
     pub mixer: Mixer,
     pub booth: Option<Booth>,
     pub tick: u32,
+    /// Metres that five of six sounds are further away.
+    away: f64,
     dir: PathBuf,
 }
 impl Busy {
@@ -108,7 +110,7 @@ impl Busy {
         let (desk, booth) = desk::open(Engine::new(48000., 0.19));
         let mut mixer = Mixer::new(config, Value::Null, desk, library, &Value::Null);
         mixer.preload();
-        Self { mixer, booth: Some(booth), tick: 1, dir }
+        Self { mixer, booth: Some(booth), tick: 1, away: 0., dir }
     }
     /// One tick of the game.
     pub fn step(&mut self) {
@@ -119,7 +121,8 @@ impl Busy {
     fn next(&mut self) -> (Value, Vec<Value>) {
         self.tick += 1;
         let (t, turn) = (self.tick, f64::from(self.tick) * 0.02);
-        let place = |i: u32| json!([f64::from(i * 7 % 30) - 15., 1.5, f64::from(i * 5 % 12) - 6.]);
+        let away = |i: u32| if i % 6 == 0 { 0. } else { self.away };
+        let place = |i: u32| json!([f64::from(i * 7 % 30) - 15. + away(i), 1.5, f64::from(i * 5 % 12) - 6.]);
         let mut events = vec![];
         let mut say = |detail: Value| events.push(json!({"kind":"audio","tick":t,"id":format!("{t}/{}", events.len()),"detail":detail}));
         if t <= 25 {
@@ -165,8 +168,15 @@ pub fn spread(mut of: Vec<f64>) -> String {
 #[test]
 #[ignore = "figures, not a check"]
 fn what_a_busy_scene_costs() {
+    for away in [0., 3000.] {
+        println!("five of six sounds {away} m further away");
+        cost(away)
+    }
+}
+fn cost(away: f64) {
     use sha2::{Digest, Sha256};
     let mut busy = Busy::new("costs");
+    busy.away = away;
     let (mut held, mut hash) = (vec![], Sha256::new());
     for size in [144usize, 240, 480] {
         let (mut took, mut touched, mut most, mut calls) = (vec![], 0u64, [0; 2], 0u64);

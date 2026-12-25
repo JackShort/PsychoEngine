@@ -4,6 +4,7 @@ use super::acoustics::{BLOCK, Head, Renderer, Rooms, Scene};
 use super::graph::Plan;
 use super::mix::Reader;
 use super::mix::spatial::{Key, Location};
+use super::quiet::{CATCH_UP, EARS, Hush, Loudness, Rest};
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -163,9 +164,195 @@ struct Playing {
     spatial: Option<Box<Renderer>>,
     origin: Vec3,
     moved: u64,
+    hush: Hush,
+    /// Greatest amplitude of the source until its next look, and how long it rings.
+    peak: (f32, u32),
+    /// Where the clock and the controls of a resting voice stand.
+    stands: u64,
+    /// The latest input of the renderer while only the graph runs.
+    recent: Vec<Vec2>,
 }
 
+impl Shot {
+    /// `ratio` is the Doppler ratio.
+    fn read(&self, at: f64, ratio: f32) -> Vec2 {
+        let reader = match &self.moving {
+            Some(moving) if ratio != 1. || !self.still.reads(at) => moving,
+            _ => &self.still,
+        };
+        reader.read(&self.clip, at)
+    }
+    fn step(&self, ratio: f32) -> f64 {
+        self.still.speed() * f64::from(ratio)
+    }
+}
 impl Playing {
+    fn age(&self, at: u64) -> u32 {
+        (at - self.since).min(u64::from(u32::MAX - 1)) as u32
+    }
+    /// The graph's own sample number.
+    fn index(&self, at: u64) -> u32 {
+        self.age(at).saturating_add(self.start.elapsed).min(u32::MAX - 1)
+    }
+    /// Fade in and release. None once the release is over.
+    #[inline(always)]
+    fn gate(&self, age: u32, at: u64) -> Option<f32> {
+        let rise = if self.shot.is_none() && age < self.fade { age as f32 / self.fade as f32 } else { 1. };
+        let Some(stop) = self.release.filter(|stop| *stop <= at) else {
+            return Some(rise);
+        };
+        let elapsed = at - stop;
+        (elapsed < u64::from(self.fade)).then(|| rise * (1. - elapsed as f32 / self.fade as f32))
+    }
+    /// Move the clock and the controls of a resting voice up to `at`.
+    #[inline(never)]
+    fn pass(&mut self, at: u64, ramps: &[Ramp]) {
+        let n = (at - self.stands) as u32;
+        if self.hush.rest == Rest::Awake || n == 0 {
+            return;
+        }
+        let asleep = self.hush.rest == Rest::Asleep;
+        if let Some(mut dsp) = self.dsp.take_if(|_| asleep) {
+            self.elapse(&mut dsp, at, ramps);
+            self.dsp = Some(dsp)
+        }
+        if let Some(r) = &mut self.spatial {
+            r.pass(n)
+        }
+        self.stands = at
+    }
+    /// Move the clocks of a graph from where this voice stands up to `at`.
+    fn elapse(&self, dsp: &mut dsp::VoiceDsp, at: u64, ramps: &[Ramp]) {
+        let (from, n) = (self.stands, (at - self.stands) as u32);
+        if n == 0 {
+            return;
+        }
+        let rate = |n: u32| self.spatial.as_ref().map_or(1., |r| r.rate_ahead(n));
+        let pitch = self.start.binding.pitch;
+        // What ends as it began was constant all the way.
+        let still = rate(0) == rate(n - 1) && ramps.iter().all(|r| r.at(from) == r.at(at - 1));
+        dsp.pass(self.index(from), n, still, |slot, k| ramps[slot].at(from + u64::from(k)), |k| pitch * rate(k))
+    }
+    /// Where the file readers of the graph are.
+    fn readers(&self, at: u64, ramps: &[Ramp]) -> Option<Value> {
+        let dsp = self.dsp.as_ref()?;
+        if self.hush.rest != Rest::Asleep {
+            return dsp.readers(&self.start.plan);
+        }
+        let mut clocks = dsp.clocks();
+        self.elapse(&mut clocks, at, ramps);
+        clocks.readers(&self.start.plan)
+    }
+    /// Decide whether the voice rests from this sample on. `values` and
+    /// `targets` are the parameters now and at the end of their ramps, `before`
+    /// those of the last sample. `level` is the gain of the bus
+    /// and `floor` the amplitude that somebody could hear. `anew` says that
+    /// the graph has to be asked again. Apart from the loop over all samples,
+    /// which a browser runs slower the longer it is.
+    #[inline(never)]
+    fn look(&mut self, at: u64, [before, values, targets]: [&[f32]; 3], level: f32, floor: f32, anew: bool) -> Result<()> {
+        let was = self.hush.rest;
+        let index = self.index(at);
+        match (&self.shot, &mut self.dsp) {
+            _ if !anew => (),
+            (Some(shot), _) => self.peak.0 = shot.clip.after(shot.travelled),
+            (None, Some(dsp)) => self.peak = dsp.estimate(&self.start.plan, index, values, targets),
+            _ => return Ok(()),
+        }
+        let ((peak, ring), steady) = (self.peak, self.shot.is_some() || self.start.plan.steady);
+        let release = if self.release.is_some() { self.gate(self.age(at), at).unwrap_or(0.) } else { 1. };
+        let level = level * peak * self.start.binding.gain * release;
+        let loudness = match &self.spatial {
+            Some(r) => r.loudness(level),
+            None if self.start.at.is_some() => {
+                Loudness { heard: level * self.position(at).gain.max(self.to.gain) * 2., sent: 0. }
+            }
+            None => Loudness { heard: level, sent: 0. },
+        };
+        let rest = self.hush.look(at - self.since, loudness, floor, ring, steady);
+        if rest == was {
+            return Ok(());
+        }
+        if was == Rest::Awake {
+            self.stands = at;
+            self.recent.clear();
+        }
+        if was == Rest::Asleep {
+            self.rouse(at, before, ring)?
+        }
+        if rest == Rest::Awake {
+            let first = self.recent.len().saturating_sub(EARS as usize);
+            let past = &self.recent[first..];
+            if let Some(r) = &mut self.spatial {
+                r.warm(past)
+            } else if self.start.at.is_some() {
+                let here = self.position(at);
+                self.filter.clear();
+                past.iter().for_each(|x| {
+                    here.apply(*x, &mut self.filter);
+                })
+            }
+        }
+        Ok(())
+    }
+    /// Render again what the filters of the graph and the ears still know at
+    /// `at`. The ears take it from `recent`.
+    fn rouse(&mut self, at: u64, params: &[f32], ring: u32) -> Result<()> {
+        let age = self.age(at);
+        let ratio = self.spatial.as_ref().map_or(1., |r| r.rate_ahead(0));
+        self.recent.clear();
+        let gain = self.start.binding.gain;
+        if let Some(shot) = &self.shot {
+            for k in (1..=EARS.min(age)).rev() {
+                let from = shot.travelled - shot.step(ratio) * f64::from(k);
+                self.recent.push(if from >= 0. { shot.read(from, ratio) * gain } else { Vec2::ZERO })
+            }
+            return Ok(());
+        }
+        let index = self.index(at);
+        // `ring` is the time to fall by 80 dB. When a voice comes back 60 are enough.
+        let n = (ring.min(CATCH_UP) / 4 * 3 + EARS).min(age).min(index);
+        let Some(mut dsp) = self.dsp.take() else { return Ok(()) };
+        let mut recent = std::mem::take(&mut self.recent);
+        let done = dsp.rouse(&self.start.plan, [index, n, age], params, self.start.binding.pitch * ratio, |k, x| {
+            if k + EARS >= n {
+                recent.push(x * (gain * self.gate(age - (n - k), at - u64::from(n - k)).unwrap_or(0.)))
+            }
+        });
+        (self.dsp, self.recent) = (Some(dsp), recent);
+        done
+    }
+    /// One sample of a resting voice.
+    #[inline(never)]
+    fn idle(&mut self, at: u64, values: &[f32], gate: f32, rooms: Option<&mut Rooms>) -> Result<()> {
+        let n = (at - self.stands) as u32;
+        let ratio = self.spatial.as_ref().map_or(1., |r| r.rate_ahead(n));
+        let (bus, gain) = (self.start.binding.bus, self.start.binding.gain);
+        let asleep = self.hush.rest == Rest::Asleep;
+        let position = self.index(at);
+        let mut dry = Vec2::ZERO;
+        if let Some(shot) = &mut self.shot {
+            if !asleep {
+                dry = shot.read(shot.travelled, ratio) * (gain * gate)
+            }
+            shot.travelled += shot.step(ratio);
+        } else if let Some(dsp) = self.dsp.as_mut().filter(|_| !asleep) {
+            dry = dsp.frame(&self.start.plan, position, values, self.start.binding.pitch * ratio, gate)? * gain
+        }
+        if asleep {
+            return Ok(());
+        }
+        if let Some(r) = &self.spatial {
+            r.feed(dry, bus, rooms, n)
+        }
+        // The ears take it from here when they are needed again.
+        if self.recent.len() >= 2 * EARS as usize {
+            self.recent.drain(..EARS as usize);
+        }
+        self.recent.push(dry);
+        Ok(())
+    }
+
     fn place(&self, sample: u64) -> Vec3 {
         self.origin + self.start.velocity * (sample.saturating_sub(self.moved) as f32 / HZ)
     }
@@ -184,6 +371,13 @@ pub struct Stream {
     params: BTreeMap<String, Parameter>,
     ramps: Vec<Ramp>,
     values: Vec<f32>,
+    /// The values of the last sample, and where the ramps go.
+    before: Vec<f32>,
+    targets: Vec<f32>,
+    /// A parameter or the listener changed in this sample.
+    stirred: bool,
+    /// Voices that nobody hears rest. A test compares with a mix without that.
+    pub(super) rests: bool,
     limit: usize,
     pending: VecDeque<(u64, Command)>,
     voices: Vec<Playing>,
@@ -210,7 +404,7 @@ impl Stream {
         let params = bank.parameters.clone();
         let listener = Key::new(&Listener::default(), &[]).unwrap();
         let scene = Scene::new(&bank.routing);
-        let values = params.values().map(|p| p.default).collect();
+        let values = params.values().map(|p| p.default).collect::<Vec<_>>();
         let pick = |continuous: bool| {
             bank.bindings
                 .iter()
@@ -235,7 +429,11 @@ impl Stream {
             shots: if scene.is_some() { pick(false) } else { BTreeMap::new() },
             params,
             ramps,
+            before: values.clone(),
+            targets: values.clone(),
             values,
+            stirred: false,
+            rests: true,
             limit: bank.routing.voices,
             pending: VecDeque::new(),
             voices: Vec::with_capacity(bank.routing.voices),
@@ -602,6 +800,10 @@ impl Stream {
             turn: self.cursor,
             from: to,
             to,
+            hush: Hush::default(),
+            peak: (0., 0),
+            stands: self.cursor,
+            recent: vec![],
         });
         self.starts += 1;
         self.stolen += steals;
@@ -648,6 +850,7 @@ impl Stream {
             v.turn = self.cursor;
         }
         self.listener = key;
+        self.stirred = true;
     }
     /// The rooms stand elsewhere from now on. The caller tells its `Rooms`.
     pub(super) fn enter(&mut self, scene: &Arc<Scene>) {
@@ -711,6 +914,9 @@ impl Stream {
                     }
                 }
                 Command::Set(slot, target, elapsed) => {
+                    for v in self.voices.iter_mut().filter(|v| v.hush.rest == Rest::Asleep) {
+                        v.pass(self.cursor, &self.ramps)
+                    }
                     let spec = self.params.values().nth(slot).unwrap();
                     let length = (spec.smooth_ms * 48.).round() as u32;
                     self.ramps[slot] = Ramp {
@@ -719,6 +925,8 @@ impl Stream {
                         start: self.cursor,
                         length: length - elapsed.min(u64::from(length)) as u32,
                     };
+                    self.targets[slot] = target;
+                    self.stirred = true;
                     self.edits += 1;
                 }
             }
@@ -775,6 +983,9 @@ impl Stream {
         self.apply();
         let at = self.cursor;
         let head = self.head;
+        let edge = at % u64::from(BLOCK) == 0;
+        let stirred = std::mem::take(&mut self.stirred);
+        self.before.copy_from_slice(&self.values);
         for (r, value) in self.ramps.iter().zip(&mut self.values) {
             *value = r.at(at)
         }
@@ -782,27 +993,29 @@ impl Stream {
         let mut i = 0;
         while i < self.voices.len() {
             let voice = &mut self.voices[i];
-            let age = (at - voice.since).min(u64::from(u32::MAX - 1)) as u32;
+            let due = voice.hush.due(at - voice.since);
+            let resting = voice.hush.rest != Rest::Awake;
+            // Nothing but the places changes how loud a clip can be.
+            let look = due || resting && (edge || stirred && voice.shot.is_none());
+            if resting {
+                if look {
+                    voice.pass(at, &self.ramps)
+                } else if voice.hush.rest == Rest::Asleep && voice.release.is_none() && voice.shot.is_none() {
+                    // Nothing but the clock runs until the next look.
+                    i += 1;
+                    continue;
+                }
+            }
+            let age = voice.age(at);
             if voice.shot.as_ref().is_some_and(|s| s.travelled >= s.clip.samples.len() as f64) {
                 self.voices.remove(i);
                 continue;
             }
-            let mut gate = if voice.shot.is_some() {
-                1.
-            } else if age < voice.fade {
-                age as f32 / voice.fade as f32
-            } else {
-                1.
+            let Some(gate) = voice.gate(age, at) else {
+                self.voices.remove(i);
+                continue;
             };
-            if let Some(stop) = voice.release {
-                let elapsed = at - stop;
-                if elapsed >= u64::from(voice.fade) {
-                    self.voices.remove(i);
-                    continue;
-                }
-                gate *= 1. - elapsed as f32 / voice.fade as f32;
-            }
-            if voice.spatial.is_some() && (age == 0 || at % u64::from(BLOCK) == 0) {
+            if voice.spatial.is_some() && (age == 0 || edge) {
                 let next = (at / u64::from(BLOCK) + 1) * u64::from(BLOCK);
                 let (here, there, velocity) = (voice.place(at), voice.place(next), voice.start.velocity);
                 let r = voice.spatial.as_mut().unwrap();
@@ -811,17 +1024,23 @@ impl Stream {
                 }
                 r.retarget(&head.at(next), there, velocity, at, (next - at) as u32)
             }
+            if look && self.rests {
+                let level = self.gains.at(voice.start.binding.bus) * self.gains.master;
+                let floor = quiet::floor(self.limit);
+                voice.look(at, [&self.before, &self.values, &self.targets], level, floor, due || stirred)?
+            }
+            if (look || resting) && voice.hush.rest != Rest::Awake {
+                voice.idle(at, &self.values, gate, rooms.as_deref_mut())?;
+                i += 1;
+                continue;
+            }
             let b = &voice.start.binding;
             if let (Some(shot), Some(r)) = (&mut voice.shot, &mut voice.spatial) {
                 // As the offline mixer reads it: the source position advances
                 // by the pitch and the Doppler ratio of each sample.
                 let ratio = r.rate();
-                let reader = match &shot.moving {
-                    Some(moving) if ratio != 1. || !shot.still.reads(shot.travelled) => moving,
-                    _ => &shot.still,
-                };
-                let dry = reader.read(&shot.clip, shot.travelled);
-                shot.travelled += shot.still.speed() * f64::from(ratio);
+                let dry = shot.read(shot.travelled, ratio);
+                shot.travelled += shot.step(ratio);
                 placed[b.bus as usize] += r.frame(dry * (b.gain * gate), b.bus, rooms.as_deref_mut());
                 i += 1;
                 continue;
@@ -911,7 +1130,8 @@ impl Stream {
         if v.shot.is_some(){row["once"]=json!(true)}
         if let Some(name)=&v.start.voice{row["voice"]=json!(name)}
         if let Some(r)=&v.spatial{row["obstruction"]=json!(r.heard())}
-        if let Some(readers)=v.dsp.as_ref().and_then(|d|d.readers(&v.start.plan)){row["readers"]=readers}
+        match v.hush.rest{Rest::Awake=>(),Rest::Unplaced=>row["quiet"]=json!("unplaced"),Rest::Asleep=>row["quiet"]=json!("asleep")}
+        if let Some(readers)=v.readers(self.cursor,&self.ramps){row["readers"]=readers}
         row}).collect::<Vec<_>>();
         json!({"rate":RATE,"sample":self.cursor,"starts":self.starts,"stops":self.stops,
              "edits":self.edits,"pending":self.pending.len(),"maxActive":self.high_water,
@@ -1084,5 +1304,198 @@ mod tests {
         for bad in [json!([{"sample":400,"stop":"bed","voice":"x"}]), json!([{"sample":400,"voice":"x","instance":"bed","obstruction":[1,900,1,900]}])] {
             assert!(s.schedule(&events(bad)).is_err());
         }
+    }
+
+    fn wild() -> Bank {
+        let wav = {
+            let data: Vec<u8> = (0..30000u32).flat_map(|i| (((crate::mix(i / 3) >> 17) as f32 * (i as f32 / 9000.).sin().abs()) as i16).to_le_bytes()).collect();
+            let mut b = b"RIFF".to_vec();
+            b.extend((36 + data.len() as u32).to_le_bytes());
+            b.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data");
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend(data);
+            b
+        };
+        let mut bank = Bank::compile(&json!({
+         "parameters":{"rpm":{"default":0.2,"min":0,"max":1,"smoothMs":10},"open":{"default":0,"min":0,"max":1,"smoothMs":0}},
+         "graphs":{
+          "motor":{"continuous":true,"gain":0.1,"fade":0.02,"nodes":[
+           {"id":"tone","type":"oscillator","wave":"sawtooth","hz":{"parameter":"rpm","scale":320,"bias":110}},
+           {"id":"low","type":"filter","input":"tone","hz":{"parameter":"rpm","scale":950,"bias":190}}]},
+          "fire":{"continuous":true,"gain":0.3,"fade":0.02,"nodes":[
+           {"id":"n","type":"noise","color":"pink","seed":4},
+           {"id":"band","type":"filter","mode":"bandpass","input":"n","hz":700,"q":2}]},
+          "radio":{"continuous":true,"gain":0.3,"fade":0.02,"nodes":[{"id":"r","type":"sample","file":"raw","loop":true}]},
+          "hall":{"continuous":true,"gain":0.1,"nodes":[
+           {"id":"n","type":"noise","seed":4},{"id":"space","type":"reverb","input":"n","room":0.7}]},
+          "leak":{"continuous":true,"gain":0.3,"nodes":[
+           {"id":"n","type":"noise","seed":9},{"id":"low","type":"filter","input":"n","hz":300},
+           {"id":"valve","type":"gain","input":"low","gain":{"parameter":"open"}}]},
+          "shot":{"duration":0.6,"gain":0.2,"nodes":[{"id":"n","type":"noise","seed":3},{"id":"f","type":"filter","input":"n","hz":1800},
+           {"id":"e","type":"envelope","input":"f","sustain":0.2}]}
+         },
+         "graphMix":{"voices":64,"spatial":{},"zones":[{"id":"vault","center":[0,1.5,0],"halfExtents":[6,3,8],"fade":1,"send":0.6,"room":0.95,"damping":0.15}]}
+        }))
+        .unwrap();
+        bank.bind_sample("raw", &wav).unwrap();
+        bank
+    }
+    /// The same events with and without rest, and how many voices rested.
+    fn both(bank: &Bank, rows: Value, seconds: f32) -> ([Vec<f32>; 2], usize) {
+        let (mut rested, mut frames) = (0, vec![]);
+        let out = [true, false].map(|rests| {
+            let mut s = Stream::new(bank);
+            s.rests = rests;
+            s.schedule(&events(rows.clone())).unwrap();
+            let mut out = vec![];
+            for _ in 0..(seconds * HZ) as usize / 1024 {
+                out.extend(s.render(1024, false).unwrap());
+                rested += s.voices.iter().filter(|v| v.hush.rest != Rest::Awake).count()
+            }
+            out.extend(s.render(500, false).unwrap());
+            let report = s.report();
+            frames.push(report["active"].as_array().unwrap().iter().filter_map(|v| v["readers"]["r"]["frame"].as_i64()).collect::<Vec<_>>());
+            out
+        });
+        assert!(frames[0].iter().zip(&frames[1]).all(|(a, b)| (a - b).abs() < 2), "a file is read elsewhere: {frames:?}");
+        (out, rested)
+    }
+    fn db(v: f32) -> f32 {
+        20. * v.max(1e-9).log10()
+    }
+    fn loud(x: &[f32]) -> [f32; 2] {
+        [x.iter().fold(0f32, |m, v| m.max(v.abs())), (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()]
+    }
+    #[test]
+    fn a_voice_that_rests_is_missed_by_nobody() {
+        let bank = wild();
+        let at = |x: f32, z: f32| json!([x, 40, z]);
+        let ear = |sample: u64, x: f32, turn: f32, cut: bool| json!({"sample":sample,"listener":{"eye":[x,40,0],"target":[x + turn.sin(),40,-turn.cos()],"cut":cut}});
+        let mut turning: Vec<Value> = (0..180).map(|t| ear(t * 800, 0., t as f32 * 0.4, false)).collect();
+        let mut swinging = vec![ear(0, 0., 0., true), json!({"sample":0,"cue":"motor","at":at(0., -4.)})];
+        for (i, cue) in ["motor", "fire", "radio", "hall"].iter().enumerate() {
+            turning.push(json!({"sample":0,"cue":cue,"at":at(1800. + 200. * i as f32, 0.)}));
+        }
+        for t in 0..240u64 {
+            for (i, cue) in ["motor", "fire", "radio"].iter().enumerate() {
+                if t == 0 {
+                    swinging.push(json!({"sample":0,"cue":cue,"instance":format!("s{i}"),"at":at(2000., 0.)}))
+                }
+                let far = 1100. * (1. + 0.9 * (t as f32 * 0.11 + i as f32).sin()) * (1. + i as f32);
+                swinging.push(json!({"sample":t * 800,"move":format!("s{i}"),"at":at(far, 0.)}))
+            }
+        }
+        turning.sort_by_key(|e| e["sample"].as_u64());
+        swinging.sort_by_key(|e| e["sample"].as_u64());
+        let cues = ["motor", "fire", "radio", "hall"];
+        // Where a voice may just rest.
+        let near = ["motor", "fire", "radio"].map(|cue| {
+            let rests = |away: &f32| {
+                let mut s = Stream::new(&bank);
+                s.schedule(&events(json!([{"sample":0,"cue":cue,"at":at(*away, 0.)}]))).unwrap();
+                s.render(1, false).unwrap();
+                s.voices[0].hush.rest == Rest::Asleep
+            };
+            (0..).map(|i| 100. * 1.01f32.powi(i)).find(rests).unwrap()
+        });
+        println!("a motor, a fire and a radio rest from {near:.0?} m on");
+        let cases: Vec<(&str, Vec<Value>, f32)> = vec![
+            ("the loudest that rest", (0..63).map(|i| json!({"sample":i * 100,"cue":cues[i % 3],"instance":format!("v{i}"),"at":at(near[i % 3] + i as f32, 0.)})).collect(), 3.),
+            ("all far", (0..24).map(|i| json!({"sample":i * 100,"cue":cues[i % 3],"instance":format!("v{i}"),"at":at(2500. + 60. * i as f32, 0.),"velocity":[i,0,3]})).collect(), 3.),
+            ("a crowd at the threshold", (0..63).map(|i| json!({"sample":i * 100,"cue":cues[i % 3],"instance":format!("v{i}"),"at":at(1000. + 25. * i as f32, 0.)})).collect(), 3.),
+            ("approach at 1000 m/s", cues.iter().enumerate().map(|(i, cue)| json!({"sample":0,"cue":cue,"at":at(3000. + 5. * i as f32, 3.),"velocity":[-1000,0,0]})).collect(), 4.),
+            ("turning", turning, 3.),
+            ("jump to it", vec![
+                ear(0, 5000., 0., true), json!({"sample":0,"cue":"motor","at":at(0., -4.)}), json!({"sample":0,"cue":"fire","at":at(1., -4.)}),
+                json!({"sample":0,"cue":"radio","at":at(2., -4.),"pitch":1.3}), json!({"sample":0,"cue":"hall","at":at(3., -4.)}), ear(48123, 0., 0., true),
+                json!({"sample":38000,"cue":"shot","at":at(0., -3.)})], 2.),
+            ("jump into a room", vec![
+                ear(0, 5000., 0., true), json!({"sample":0,"cue":"motor","at":[2,1.5,0]}), json!({"sample":0,"cue":"radio","at":[-2,1.5,0]}),
+                json!({"sample":70000,"listener":{"eye":[0,1.5,3],"target":[0,1.5,0],"cut":true}})], 3.),
+            ("a sound leaves its room", vec![
+                json!({"sample":0,"listener":{"eye":[0,1.5,3],"target":[0,1.5,0],"cut":true}}), json!({"sample":0,"cue":"fire","instance":"f","at":[2,1.5,0]}),
+                json!({"sample":48000,"move":"f","at":[9000,1.5,0]})], 4.),
+            ("around the threshold", swinging, 4.),
+            ("a valve opens", vec![json!({"sample":0,"cue":"leak"}), json!({"sample":0,"cue":"leak","instance":"b","at":at(3., 0.)}), json!({"sample":50001,"parameter":"open","value":1}),
+                json!({"sample":70000,"parameter":"open","value":0}), json!({"sample":90001,"parameter":"open","value":0.7})], 3.),
+        ];
+        for (name, rows, seconds) in cases {
+            let ([quiet, full], rested) = both(&bank, json!(rows), seconds);
+            let diff = quiet.iter().zip(&full).map(|(a, b)| a - b).collect::<Vec<_>>();
+            let ([peak, rms], [most, mean]) = (loud(&full), loud(&diff));
+            let mut split = Stream::new(&bank);
+            split.schedule(&events(json!(rows))).unwrap();
+            let mut parts = vec![];
+            for size in [1, 37, 256, 4096, 777, 128, 128].into_iter().cycle() {
+                let left = quiet.len() / 2 - split.position() as usize;
+                if left == 0 {
+                    break;
+                }
+                parts.extend(split.render(size.min(left), false).unwrap())
+            }
+            assert!(parts == quiet, "{name}: the size of the blocks changes the mix");
+            // Where nothing is near, a whole crowd may fall silent together.
+            let (peaks, power) = if peak < 1e-3 { (3e-4, 1.6e-4) } else { (1e-4, 4e-5) };
+            assert!(rested > 0 && most < peaks && mean < power, "{name}: {rested} at rest, {most} apart at most and {mean} on average");
+            println!("{name:<25} mix peak {:6.1} rms {:6.1} dBFS, difference peak {:6.1} rms {:6.1}, voices at rest per look {:.1}", db(peak), db(rms), db(most), db(mean), rested as f32 / (seconds * HZ / 1024.));
+        }
+    }
+
+    /// `cargo test --release -p world --features compiler --lib -- --ignored --nocapture what_rest_saves`
+    #[test]
+    #[ignore = "figures, not a check"]
+    fn what_rest_saves() {
+        let bank = wild();
+        let cues = ["motor", "fire", "radio"];
+        for (name, far) in [("all near", 0), ("half far", 24), ("most far", 40), ("all far", 48)] {
+            let mut took = [vec![], vec![]];
+            for _ in 0..6 {
+                // Both mixes go side by side, so that a busy computer slows both.
+                let mut streams = [false, true].map(|rests| {
+                    let mut s = Stream::new(&bank);
+                    s.rests = rests;
+                    let start = |i: usize| {
+                        let away = if i < far { 3000. } else { 15. };
+                        json!({"sample":0,"cue":cues[i % 3],"instance":format!("v{i}"),"at":[away + i as f32, 40, i % 7],"velocity":[1,0,0]})
+                    };
+                    s.schedule(&events(json!((0..48).map(start).collect::<Vec<_>>()))).unwrap();
+                    let ticks = (0..120).map(|t| json!({"sample":t * 800,"parameter":"rpm","value":0.3 + 0.004 * (t % 50) as f32})).collect::<Vec<_>>();
+                    s.schedule(&events(json!(ticks))).unwrap();
+                    s.render(4096, false).unwrap();
+                    s
+                });
+                for i in 0..320 {
+                    for k in [i % 2, 1 - i % 2] {
+                        let from = std::time::Instant::now();
+                        std::hint::black_box(streams[k].render(256, false).unwrap());
+                        took[k].push(from.elapsed().as_secs_f64() * 1e9 / 256.);
+                    }
+                }
+            }
+            let [full, rest] = took.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                [t[t.len() / 100], t[t.len() / 10], t[t.len() / 4], t[t.len() / 2]]
+            });
+            println!("{name:<9} 48 voices, ns a sample (1, 10, 25, 50 % of the parts): all computed {full:.0?}, with rest {rest:.0?}, {:+.1} and {:+.1} % at 10 and 25", 100. * (rest[1] / full[1] - 1.), 100. * (rest[2] / full[2] - 1.));
+        }
+        // All of them come back at once, when the listener jumps to them.
+        let mut took = [vec![], vec![]];
+        for _ in 0..12 {
+            for k in 0..2 {
+                let mut s = Stream::new(&bank);
+                s.rests = k == 1;
+                let ear = |sample: u64, x: f32| json!({"sample":sample,"listener":{"eye":[x,40,0],"target":[x,40,-1],"cut":true}});
+                let start = |i: usize| json!({"sample":0,"cue":cues[i % 3],"instance":format!("v{i}"),"at":[15 + i, 40, i % 7]});
+                s.schedule(&events(json!((0..48).map(start).chain([ear(0, 5000.), ear(12700, 0.)]).collect::<Vec<_>>()))).unwrap();
+                let parts = (0..110).map(|_| {
+                    let from = std::time::Instant::now();
+                    std::hint::black_box(s.render(128, false).unwrap());
+                    from.elapsed().as_secs_f64() * 1000.
+                });
+                took[k].push(parts.skip(98).fold(0., f64::max))
+            }
+        }
+        let [full, rest] = took.map(|t| t.into_iter().fold(f64::MAX, f64::min));
+        println!("the longest part of 128 samples around a jump to 48 voices: {full:.2} ms, with rest {rest:.2} ms");
     }
 }

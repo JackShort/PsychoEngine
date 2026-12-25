@@ -10,15 +10,29 @@ pub struct Clip {
     pub samples: Vec<Vec2>,
     pub levels: Levels,
     pub digest: String,
+    /// Greatest amplitude from each `STRIDE` frames to the end.
+    rest: Vec<f32>,
 }
+const STRIDE: usize = 1024;
 impl Clip {
     pub(super) fn new(samples: Vec<Vec2>, levels: Levels) -> Self {
         let digest = crate::digest(bytemuck::cast_slice(&samples));
+        let peaks = samples.chunks(STRIDE).map(|c| c.iter().fold(0f32, |m, v| m.max(v.abs().max_element())));
+        let mut rest = peaks.collect::<Vec<_>>();
+        for i in (1..rest.len()).rev() {
+            rest[i - 1] = rest[i - 1].max(rest[i])
+        }
         Self {
+            rest,
             samples,
             levels,
             digest,
         }
+    }
+    /// The greatest amplitude still to come at a position. A resampler
+    /// reads a few frames before it.
+    pub(super) fn after(&self, frame: f64) -> f32 {
+        self.rest.get((frame as usize).saturating_sub(16) / STRIDE).copied().unwrap_or(0.)
     }
     pub fn interleaved(&self) -> &[f32] {
         bytemuck::cast_slice(&self.samples)

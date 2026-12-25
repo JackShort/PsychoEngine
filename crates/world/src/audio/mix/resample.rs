@@ -71,6 +71,12 @@ impl Reader {
             looping,
         }
     }
+    pub fn looping(&self) -> bool {
+        self.looping
+    }
+    pub fn offset(&self) -> f64 {
+        self.offset
+    }
     pub fn speed(&self) -> f64 {
         self.speed
     }
