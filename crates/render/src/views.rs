@@ -224,7 +224,8 @@ impl Renderer{
             let mut journal=Journal::default();
             self.enter(sub,&mut f);
             self.prepare_native_plugins(game,camera.seconds,0.,game.run.state.tick,alpha,reset,shared.cut,false,false,&[]);
-            self.record(&mut commands,shared.history,Some(display),shared.cluster_depth,&mut journal,n+1);
+            self.record(&mut commands,shared.history,true,Some(display),shared.cluster_depth,&mut journal,n+1);
+            if self.frame.settings[2]==0{self.finish(&mut commands,shared.history,display,&mut journal,n+1);}
             self.enter(sub,&mut f);
             *sub.frame=f;sub.generation+=1;
         }

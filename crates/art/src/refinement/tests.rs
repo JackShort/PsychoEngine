@@ -727,6 +727,7 @@ pub(crate) mod cooker{
         let kept=g.kept().collect::<Vec<_>>();
         let piece=&m.visuals.models[0].pieces[0];
         assert_eq!((piece.first,piece.count),(kept[0].first,kept[0].count));
+        assert_eq!(piece.one_joint,skin,"a joint carries whole triangles of what has joints");
         let size=(Vec3::from(piece.max)-Vec3::from(piece.min)).length();
         if skin{
             // Nothing else is drawn from it, so its size alone counts.

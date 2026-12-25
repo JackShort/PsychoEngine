@@ -63,6 +63,12 @@ impl Reel {
         }
     }
 
+    /// The lists that have ended so far, in order. The rest of the picture goes on.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn so_far(&mut self) -> Vec<w::CommandBuffer> {
+        self.ended.drain(..).map(|list| list.wait()).collect()
+    }
+
     /// All lists of the picture in order, with `last`.
     pub fn end(&mut self, last: w::CommandEncoder) -> Vec<w::CommandBuffer> {
         let last = last.finish();

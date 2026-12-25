@@ -2203,8 +2203,20 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let tex=if offline||camera.tiles_only||self.lead.advancing()||self.plugin_lead.advancing(){None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
-      let display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
+      let hidden=offline||camera.tiles_only||self.lead.advancing()||self.plugin_lead.advancing();
+      // A window has few images and gives one back only once it has left the screen, which is long
+      // into the picture before this. So a picture asks for it last, when all else is handed over.
+      // Else the graphics card would run out of work while the image is still shown.
+      #[cfg(target_arch="wasm32")]
+      let late=false;
+      #[cfg(not(target_arch="wasm32"))]
+      let late=!hidden&&camera.debug==0&&lenses.len()<2&&self.ports.is_empty()&&self.output.is_some()&&self.presentation.late();
+      #[cfg(not(target_arch="wasm32"))]
+      if late&&!self.presentation.begin(&self.device,&self.config){return Ok(false)}
+      #[allow(unused_mut)]
+      let mut tex=if hidden||late{None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
+      #[allow(unused_mut)]
+      let mut display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       let eye=Vec3::from_array(camera.eye);let focus=Vec3::from_array(camera.target);
       let size=self.targets.dimensions();let width=size[0]as f32;let height=size[1]as f32;
       let dir=(focus-eye).normalize_or(Vec3::NEG_Z);
@@ -2465,7 +2477,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
       // The interface needs nothing of the picture, so it runs beside the models.
-      let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&tex.is_some()&&self.ports.is_empty());
+      let interface=self.overlay.as_mut().filter(|l|!offline&&!l.apart&&(tex.is_some()||late)&&self.ports.is_empty());
       let (queue,world,custom,boxes)=(&self.queue,&mut r.world,&mut r.custom_materials,camera.boxes.len());
       world::parallel::beside(move||world.update(queue,sight,posed_state,ground,alpha,reset,camera.audit,boxes,Some(custom)),||{
           if let Some(layer)=interface{layer.hidden=false;layer.ready(game,interface_clip.to_cols_array(),camera.alpha);}
@@ -2723,9 +2735,18 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.steady.materials.tiles.encode(&self.device,&self.queue,&mut commands,gather,&requests.view,[requests.width,requests.height],1,None,true,true);
           }
       }else{
-          encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+          encoded|=self.record(&mut commands,i,display.is_some()||late,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       }
       self.steady.transport.settle(&self.queue);
+      #[cfg(not(target_arch="wasm32"))]
+      if late&&let Some(output)=&self.output{
+          // Whatever the scene reads is written by now.
+          let lists=self.reel.so_far();
+          self.presentation.submit(||self.queue.submit(lists));
+          tex=self.presentation.ask(output,&self.device,&self.config)?;
+          display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
+      }
+      if camera.debug==0&&!tiles_only&&let Some(display)=&display{encoded|=self.finish(&mut commands,i,display,&mut journal,0);}
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:*self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
@@ -2772,10 +2793,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
       if offline||!tiles_only{self.light_frame=self.light_frame.saturating_add(1);}
+      let shown=tex.is_some();
       if let Some(tex)=tex{self.presentation.finish(tex,&self.queue,submission)?;}
       self.frames=self.frames.wrapping_add(1);self.last_tick=ticks;self.generation+=1;
       #[cfg(not(target_arch="wasm32"))]self.compile_later(tiles_only)?;
-      Ok(true)
+      Ok(shown||!late)
    }
 }
 impl Renderer{
@@ -3760,7 +3782,10 @@ impl Renderer{
   /// `k` is the display view being drawn (`0` carries pass timers). Shared
   /// shadow and probe passes run once via `record_shared` before any view.
   /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
-  fn record(&mut self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
+  /// What closes the picture is recorded by `finish`, if `shown`. Only a
+  /// diagnostic view goes to `display` from here.
+  #[allow(clippy::too_many_arguments)]
+  fn record(&mut self,e:&mut w::CommandEncoder,i:usize,shown:bool,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
     let unlit=std::mem::take(&mut self.unlit);
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
@@ -3980,7 +4005,7 @@ impl Renderer{
             journal.add(Pass::Clouds);
             v.clouds.record(e,&p.clouds,i,timer);
         }
-        let layer=v.particles.as_ref().and_then(|v|v.drawn(display.is_some()&&self.quality.anti_aliasing.temporal()&&r.fx.airborne()));
+        let layer=self.particle_layer(shown);
         {
             journal.add(Pass::Compose);
             encoded|=1<<6;
@@ -4006,10 +4031,28 @@ impl Renderer{
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
         self.reel.turn(&self.device,e);
-        // Offline samples stay in scene-linear HDR. Never apply the player
-        // reconstruction filter, auto-upscaling or approximate lens blur.
-        let Some(display)=display else{return encoded};
-        encoded|=1<<7;
+    }else{
+        self.record_viewmodel(e,i,&v.color.view,ids);
+        self.close(e);
+        if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
+    }
+    encoded
+  }
+  /// The particles in the air, if this picture draws them after it is resolved.
+  fn particle_layer(&self,shown:bool)->Option<&ParticleLayer>{
+    self.targets.particles.as_ref().and_then(|v|v.drawn(shown&&self.quality.anti_aliasing.temporal()&&self.steady.fx.airborne()))
+  }
+  /// Make a picture for the display of what `record` drew: put it together over
+  /// time, blur, grade. Offline samples stay in scene-linear HDR. Never apply
+  /// the player reconstruction filter, auto-upscaling or approximate lens blur
+  /// to them. Returns the passes with a timer, like `record`.
+  fn finish(&mut self,e:&mut w::CommandEncoder,i:usize,display:&w::TextureView,journal:&mut Journal,k:usize)->u32{
+        let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
+        let timer=self.clock.as_ref().filter(|c|c.measures()&&k==0);
+        let render=|i|timer.map(|clock|clock.render(i));
+        let compute=|i|timer.map(|clock|clock.compute(i));
+        let layer=self.particle_layer(true);
+        let mut encoded=1<<7;
         if self.path_resolve(e,&v.resolved().view,&v.history[i].view){
             // A traced picture has no motion to follow and no edges to smooth.
         }else if self.quality.anti_aliasing.temporal(){
@@ -4058,12 +4101,7 @@ impl Renderer{
         journal.add(Pass::Present);
         encoded|=1<<9;
         self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
-    }else{
-        self.record_viewmodel(e,i,&v.color.view,ids);
-        self.close(e);
-        if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
-    }
-    encoded
+        encoded
   }
   /// From here on a picture only works on its own pixels. The next one may
   /// already write what the passes before this read, and with that begin.

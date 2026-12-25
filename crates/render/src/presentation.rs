@@ -12,6 +12,9 @@ pub(super) struct Presentation {
     in_flight: InFlight,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) handoff: Handoff,
+    /// The window gave its image last time, so it can be asked late.
+    #[cfg(not(target_arch = "wasm32"))]
+    prompt: bool,
 }
 
 /// Milliseconds the calling thread spent in each display step of one draw.
@@ -58,7 +61,37 @@ impl Presentation {
         self.covered.enabled = enabled;
     }
 
-    /// Every live draw starts here, so this also starts its [`Handoff`].
+    /// Whether a picture may ask for the image of the window when all else of
+    /// it is handed over. A window that gave none last time is asked first, as
+    /// the picture would be drawn for nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn late(&self) -> bool {
+        self.prompt
+    }
+
+    /// Start a draw that asks late: wait until the graphics card has room for
+    /// one more picture. False if it takes too long.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn begin(&mut self, device: &Device, config: &w::SurfaceConfiguration) -> bool {
+        let start = std::time::Instant::now();
+        let room = self.in_flight.wait(device, config, Some(std::time::Duration::from_secs(1)));
+        self.handoff = Handoff { acquire: Some(since(start)), ..Default::default() };
+        // What is wrong with the device, the window says later.
+        !matches!(room, Err(w::PollError::Timeout))
+    }
+
+    /// Ask for the image of the window after `begin`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn ask(&mut self, output: &w::Surface<'static>, device: &Device, config: &w::SurfaceConfiguration) -> JsResult<Option<DisplayFrame>> {
+        let start = std::time::Instant::now();
+        let frame = self.target(Some(output), device, config);
+        let offscreen = matches!(frame, Ok(Some(DisplayFrame::Covered(_) | DisplayFrame::Headless(_))));
+        self.handoff = Handoff { acquire: Some(self.handoff.acquire.unwrap_or(0.) + since(start)), offscreen, ..self.handoff };
+        self.prompt = matches!(frame, Ok(Some(DisplayFrame::Window(_))));
+        frame
+    }
+
+    /// Every other live draw starts here, so this also starts its [`Handoff`].
     pub(super) fn acquire(
         &mut self,
         output: Option<&w::Surface<'static>>,
@@ -78,6 +111,7 @@ impl Presentation {
                 ),
                 ..Default::default()
             };
+            self.prompt = matches!(frame, Ok(Some(DisplayFrame::Window(_))));
         }
         frame
     }

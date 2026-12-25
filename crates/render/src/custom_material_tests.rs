@@ -3714,7 +3714,8 @@ fn gpu_material_programs_shade_clustered_models() {
 
 /// Geometry that draws once, with a note per pixel, gives the picture that drawing it twice gives:
 /// at an angle, with slopes of all that a material may take slopes of, for whole pieces, for
-/// triangles smaller than a pixel, for a cut, and beside pieces with holes, which draw twice.
+/// triangles smaller than a pixel, for a cut, for parts that each follow one joint, and beside
+/// pieces with holes, which draw twice.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_geometry_that_draws_once_looks_the_same() {
@@ -3747,16 +3748,35 @@ fn gpu_geometry_that_draws_once_looks_the_same() {
         piece.material = Finish { color: [1.; 4], roughness: 0.7, metallic: 0., ..Default::default() };
         piece
     };
-    let pieces = vec![
+    let mut pieces = vec![
         ("cut", wave(-0.4, 0.3, 1.2, 8, 0.5), "bumps"),
         ("floor", wave(-3., -3., 6., 6, 0.), "lines"),
         ("fine", wave(-1.7, -0.9, 1.2, 90, 0.4), "bumps"),
         ("coarse", wave(0.3, -1.2, 1.3, 1, 0.7), "plain"),
         ("open", wave(-1.5, 0.4, 0.9, 1, 0.6), "holes"),
     ];
+    // Two halves, a joint each.
+    let mut hinge = wave(0.9, 0.7, 0.5, 5, 0.);
+    let half = wave(0.9, 0.2, 0.5, 5, 0.);
+    hinge.count += half.count;
+    hinge.min = Vec3::from(hinge.min).min(half.min.into()).to_array();
+    hinge.max = Vec3::from(hinge.max).max(half.max.into()).to_array();
+    (hinge.skin, hinge.one_joint) = (Some(0), true);
+    let second = half.first;
+    pieces.push(("hinge", hinge, "bumps"));
+    for &i in &stream.indices[second as usize..] {
+        stream.vertices[i as usize].joints[0] = 1;
+    }
     let (mut project, manifest_text, base, code) = headless_piece_fixture(mats, BTreeMap::new(), stream, pieces);
     project.game.terrain = serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
     let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    let turned = |x: f32, z: f32| art::visual::Node {
+        matrix: Some(Mat4::from_rotation_translation(Quat::from_rotation_x(x), vec3(0.1, 0., z)).to_cols_array()),
+        ..Default::default()
+    };
+    let rig = &mut manifest.visuals.models[5].rig;
+    rig.nodes = vec![turned(0.3, 0.6), turned(-0.2, 0.9)];
+    rig.skins.push(art::visual::Skin { joints: vec![0, 1], inverse: vec![Mat4::IDENTITY.to_cols_array(); 2] });
     let piece = &manifest.visuals.models[0].pieces[0];
     manifest.pages.push(art::scene::Page { id: 32, visual_vertices: 81, visual_indices: piece.count, ..Default::default() });
     let node = |error, geometry, children| art::refinement::Node { min: piece.min, max: piece.max, error, geometry, children };
