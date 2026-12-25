@@ -14,8 +14,12 @@ const SOURCE: usize = 4096;
 /// One root over four leaves, a finer level in a page and the last one in the
 /// foundation.
 fn group() -> Group {
+    group_from(300, 0.01)
+}
+/// The same with `count` indices in its root, which is `error` off.
+fn group_from(count: u32, error: f32) -> Group {
     let whole = Node { min: [-1.; 3], max: [1.; 3], ..Default::default() };
-    let root = Node { geometry: [ROOT, 0, 300], children: [1, 4], error: 0.01, ..whole };
+    let root = Node { geometry: [ROOT, 0, count], children: [1, 4], error, ..whole };
     let leaves = (0..4).map(|i| Node { geometry: [LEAVES, i * 150, 150], ..whole });
     let apex = vec![Apex { page: FINE, first: 0, count: 240, error: 0.02 }, Apex { page: 0, first: 6, count: 30, error: 0.4 }];
     Group { nodes: std::iter::once(root).chain(leaves).collect(), roots: 1, pixels: 1., apex, ..Default::default() }
@@ -56,11 +60,14 @@ impl Look {
 }
 impl Rig {
     fn new() -> Option<Self> {
+        Self::of(group())
+    }
+    fn of(group: Group) -> Option<Self> {
         let (d, q) = gpu()?;
         let mut jobs = Jobs::default();
         let index = jobs.add(0, 0);
         jobs.submit(index, 0, Mat4::IDENTITY);
-        let cuts = Cuts::new(&d, &[group()], &jobs, &[], false, 6000, false).unwrap().unwrap();
+        let cuts = Cuts::new(&d, &[group], &jobs, &[], false, 6000, false).unwrap().unwrap();
         let mut words = (0..SOURCE as u32).collect::<Vec<_>>();
         page(&mut words, 1000, 200, 7);
         page(&mut words, 2000, 100, 8);
@@ -178,6 +185,37 @@ fn a_level_that_is_not_there_leaves_the_finer_picture_as_it_is() {
     // Out of sight nothing is due, and what would be handy is asked for.
     let l = r.look(-30., true);
     assert_eq!((l.drawn.len(), l.asked(ROOT)), (0, SPARE));
+}
+
+#[test]
+fn a_level_that_is_exact_enough_shows_while_the_cut_waits_for_pages() {
+    // The root is far coarser than the finer level, and smaller.
+    let Some(mut r) = Rig::of(group_from(150, 0.1)) else { return };
+    for again in [false, true] {
+        for p in [LEAVES, ROOT, FINE] {
+            r.cuts.evict(&r.q, p);
+        }
+        r.load(ROOT);
+        let l = r.look(30., again);
+        assert_eq!(l.drawn, corners(8, 50));
+        assert!(l.asked(LEAVES) >= MISSING);
+        r.load(FINE);
+        let l = r.look(30., again);
+        assert_eq!(l.drawn, corners(9, 80));
+        assert!(l.held(FINE) && !l.held(ROOT) && l.feedback[7] == 0);
+        // Whether the cut is smaller shows once the leaves are there. Nothing
+        // has to leave for that.
+        assert_eq!(l.asked(LEAVES), SPARE);
+        r.load(LEAVES);
+        let l = r.look(30., again);
+        assert_eq!(l.drawn, corners(9, 80));
+        assert!(l.held(FINE) && !l.held(LEAVES));
+        // From close by the level is too coarse as well.
+        r.cuts.evict(&r.q, LEAVES);
+        let l = r.look(4., again);
+        assert_eq!(l.drawn, corners(8, 50));
+        assert!(l.asked(LEAVES) >= MISSING);
+    }
 }
 
 /// The ranges that the path tracer takes of the placement: page, first index

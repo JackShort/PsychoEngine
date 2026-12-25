@@ -4,7 +4,9 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
   const ready=await page.evaluate(async({entity,view,overview})=>{
     if(!r.clusterSnapshot)throw Error('Rebuild the player to run the clustered residency check')
     const hierarchy=[...(meta.prototypeHierarchy??[]),...(meta.visuals?.hierarchy??[])]
-    const pages=new Set(hierarchy.flatMap(g=>g.nodes.map(n=>n.geometry[0])).filter(Boolean))
+    // The nodes' pages, and those of whole levels, which come and go as well.
+    const pages=new Set(hierarchy.flatMap(g=>[...g.nodes.map(n=>n.geometry[0]),...(g.apex??[]).map(a=>a.page)]).filter(Boolean))
+    const roots=[...new Set(hierarchy.flatMap(g=>g.nodes.slice(0,g.roots).map(n=>n.geometry[0])).filter(Boolean))]
     if(!pages.size)throw Error('No eligible static hierarchy in the current scene')
     const near={...view,debug:0,jitter:false,cut:true,audit:true,seconds:view.seconds??1.5}
     if(!near.eye||!near.target)throw Error('Choose a camera with an eye and target')
@@ -77,7 +79,7 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
       return {tag,width,height,radius,final:count,protectedPixels,missing,mixedMissing,silhouetteChanges}
     }
     const full={...near,clusterError:0}
-    window.cutTest={pages:[...pages].sort((a,b)=>a-b),near,far,full,tag,rows,sample,measure,digest}
+    window.cutTest={pages:[...pages].sort((a,b)=>a-b),roots,near,far,full,tag,rows,sample,measure,digest}
     await sample('overview',far)
     await sample('approach',near)
     return {digest,tag,pages:pages.size}
@@ -107,7 +109,11 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
       await load(outside)
       await t.sample('out-of-order',t.full)
     }
-    if(t.pages.length>1&&requested.length)await load(requested[0])
+    // The roots of a large model are pages too, and a whole level stands in
+    // until they are there. The page asked for first then opens some of them.
+    for(const id of requested.filter(id=>t.roots.includes(id)))await load(id)
+    const opens=requested.find(id=>!t.roots.includes(id))
+    if(t.pages.length>1&&opens)await load(opens)
     const pixels=await t.measure('mixed')
     const mixed=await t.sample('partial',t.full,true)
     return {mixed,corruptionRejected,outside,pixels}
@@ -210,21 +216,33 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     // Return with the ceiling still low. The cut asks again for what it
     // misses as far as room allows, then settles on parents for the rest.
     const asked=new Set()
-    let quiet=0
-    for(let round=0;round<24&&quiet<3;round++){
-      await t.sample('evict-return',t.full)
-      const wanted=[...r.requests()].filter(id=>t.pages.includes(id))
-      for(const id of r.released())released.push(id)
-      quiet=wanted.length?0:quiet+1
-      for(const id of wanted){asked.add(id);await load(id)}
+    const settle=async name=>{
+      let quiet=0
+      for(let round=0;round<24&&quiet<3;round++){
+        await t.sample(name,t.full)
+        const wanted=[...r.requests()].filter(id=>t.pages.includes(id))
+        for(const id of r.released())released.push(id)
+        quiet=wanted.length?0:quiet+1
+        for(const id of wanted){asked.add(id);await load(id)}
+      }
     }
+    await settle('evict-return')
     const back=await watch('evict-settled',t.full,4)
+    // The pages that stayed may all be in use and fill the ceiling, and then
+    // nothing can come. A little more room lets the next ones in.
+    const wider=r.geometryBudget(limit+Math.ceil(before.residentBytes/10))
+    await settle('evict-wider')
+    const more=await watch('evict-wider',t.full,4)
     r.geometryBudget()
-    const resident=new Set(JSON.parse(r.report()).geometry.resident)
-    for(const id of t.pages)if(!resident.has(id))await load(id)
+    // A page that finds only scattered room may push out one that no view needs.
+    const missing=()=>{
+      const resident=new Set(JSON.parse(r.report()).geometry.resident)
+      return t.pages.filter(id=>!resident.has(id))
+    }
+    for(let round=0;round<8&&missing().length;round++)for(const id of missing())await load(id)
     for(let i=0;i<10;i++)await t.sample('evict-restored',t.full)
     const restored=t.rows.at(-1)
-    return {limit,before,held,away,back,restored:state(),released,asked:[...asked],trace,
+    return {limit,wider,before,held,away,back,more,restored:state(),released,asked:[...asked],trace,
       leaves:{indices:leaves.indices},final:{indices:restored.indices,substitutions:restored.substitutions,misses:restored.misses},
       rows:t.rows.slice(mark),digest:g.digest()}
   })
@@ -276,8 +294,8 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     check('eviction.bounded',e.away.residentBytes<=e.limit&&e.away.evictions>e.held.evictions,
       {limit:e.limit,away:e.away.residentBytes,evictions:e.away.evictions})
     check('eviction.released',e.away.evictedPages.every(id=>e.released.includes(id)),e.released)
-    check('eviction.return',e.asked.length>0&&e.back.returns>0&&e.back.residentBytes<=e.limit,
-      {asked:e.asked,returns:e.back.returns,resident:e.back.residentBytes})
+    check('eviction.return',e.asked.length>0&&e.more.returns>0&&e.back.residentBytes<=e.limit&&e.more.residentBytes<=e.wider,
+      {asked:e.asked,returns:[e.back.returns,e.more.returns],resident:[e.back.residentBytes,e.more.residentBytes],limits:[e.limit,e.wider]})
     check('eviction.partition',e.rows.every(v=>v.cutValid),e.rows.length)
     check('eviction.authoritative',e.rows.every(v=>v.digest===ready.digest&&v.proxies.digest===held.proxies.digest)&&
       e.digest===ready.digest,e.digest)
@@ -303,7 +321,7 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     peakCutBufferBytes:peak('cutBufferBytes'),peakRendererBytes:peak('rendererBytes'),peakWasmBytes:peak('wasmBytes'),
     digest:post.digest,coverage,depth:post.depth,albedo:post.albedo,repeated:post.repeated,
     residency:eviction.skipped?eviction:{limit:eviction.limit,before:eviction.before,held:eviction.held,away:eviction.away,
-      settled:eviction.back,restored:eviction.restored,asked:eviction.asked,released:eviction.released,trace:eviction.trace},
+      settled:eviction.back,wider:eviction.more,restored:eviction.restored,asked:eviction.asked,released:eviction.released,trace:eviction.trace},
     output:{limits:output.limits,shed:output.shed,adapted:output.adapted,trace:output.trace}
   }
   return {checks,geometry:summary,samples:outcomes.concat(eviction.rows??[],output.rows),verdict:checks.every(c=>c.pass)?'pass':'fail'}

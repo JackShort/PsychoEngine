@@ -68,6 +68,7 @@ const IDLE:u32=4u;   // see PLACE_IDLE
 const STANDIN:u32=8u; // the level stands in for the cut or another level
 const PAGED:u32=16u; // the level's triangles are those of a page
 const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
+const UNSURE:u32=64u; // so far, for the cut lacks pages and may turn out smaller
 // A page asked for with this comes only while there is free room for it.
 const SPARE:u32=1u;
 
@@ -371,6 +372,9 @@ fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u
 var<workgroup> offsets:array<u32,64>;
 var<workgroup> sw_offsets:array<u32,64>;
 var<workgroup> absent:atomic<u32>;
+// Whether a node in view still waits for its children. The cut is then smaller
+// than it will be.
+var<workgroup> unfinished:atomic<u32>;
 // The priority at which a placement asks for its roots, or 0.
 var<workgroup> asked:u32;
 // A root that comes as a page and that the placement needs to draw its cut.
@@ -414,13 +418,14 @@ fn rank(draw:u32,lane:u32,again:bool){
   let b=min(a+block,place.span.x+place.span.y);
   var local=0u;
   var sw_local=0u;
-  if lane==0u{atomicStore(&absent,0u);}
+  if lane==0u{atomicStore(&absent,0u);atomicStore(&unfinished,0u);}
   workgroupBarrier();
   for(var i=a;i<b;i++){
     let flags=choices[i].flags;
     let reason=choices[i].reason;
     // Most nodes lie below a closed one and are no roots.
     if reason!=7u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
+    if reason==2u{atomicStore(&unfinished,1u);}
     if reason<=3u{
       if is_sw_node(flags,reason){
         choices[i].destination=0u;
@@ -461,7 +466,9 @@ fn rank(draw:u32,lane:u32,again:bool){
     var least=min(total,low.range.y);
     var source=low.range.x;
     // The coarsest apex level whose error is under the limit replaces the
-    // whole cut, unless what is left of the cut in view is smaller. A level
+    // whole cut, unless what is left of the cut in view is smaller. A cut
+    // that waits for pages is small because its parents are too coarse, so
+    // then a level that is there goes first. A level
     // as coarse as last frame's holds until its error passes the full
     // limit; a coarser one needs 80%.
     let first=grants[draw];
@@ -477,7 +484,9 @@ fn rank(draw:u32,lane:u32,again:bool){
       var want=-1;
       for(var k=levels-1;k>=0;k--){
         if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){
-          if floors[draw].count[k/4][k%4]<=total{want=k;}
+          let smaller=floors[draw].count[k/4][k%4]<=total;
+          if smaller||(atomicLoad(&unfinished)!=0u&&level_there(draw,k)){want=k;}
+          if want>=0&&!smaller{mode|=UNSURE;}
           break;
         }
       }
@@ -505,7 +514,7 @@ fn rank(draw:u32,lane:u32,again:bool){
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
     // What is hidden now still goes by the same choice next frame.
-    if again{mode|=first.mode&(STANDIN|FAR|0xf0000u);}
+    if again{mode|=first.mode&(STANDIN|FAR|UNSURE|0xf0000u);}
     if !kept{grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));}
     // The pages that this takes, and those that should come. The second run
     // of a frame starts from empty counters and says the same again.
@@ -775,6 +784,8 @@ fn settle(i:u32,lane:u32){
         let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
         atomicMax(&feedback[FIELDS+node.mesh.w],priority);
         count(11u,1u);
+      }else if reason==2u&&(grant.mode&UNSURE)!=0u{
+        atomicMax(&feedback[FIELDS+node.mesh.w],SPARE);
       }
     }
   }else{
