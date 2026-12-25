@@ -304,6 +304,8 @@ impl Stream {
             if next != h[1] || held != blocks as usize {
                 return Err("incomplete vertex groups".into());
             }
+            // In one piece. Growing it group by group costs many threads at once dearly.
+            out.vertices.reserve_exact(next as usize);
             out.unpack();
         }
         let vertices = if grouped {
