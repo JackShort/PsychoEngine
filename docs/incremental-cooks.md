@@ -25,7 +25,7 @@ A plugin or a new step can keep its own through `art::work::Shelf`. The names ha
 
 `build.create` takes the files that didn't change from the last build of the project, with their compressed copies. On macOS it clones the whole folder and removes what differs, because linking one file there takes longer than cloning thousands. Other systems give each file a second name in the new folder. A file that can't have one is copied.
 
-The pages of a build stay in memory until they are packed.
+The pages of a build stay in memory until they are packed, up to 1 GiB. Beyond that they go through a folder.
 
 ## Many files on Windows
 

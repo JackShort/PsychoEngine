@@ -262,6 +262,29 @@ pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
 /// The pages of geometry that a cook leaves in memory for its caller, by the path of
 /// the file that each would be. A large scene has tens of thousands.
 pub(crate) type Pages=std::sync::Mutex<BTreeMap<PathBuf,Vec<u8>>>;
+/// Bytes of them at most. While one level is cooked, those of the levels before it wait here.
+const MOST_KEPT:usize=1<<30;
+/// Move pages to `kept` until it holds `most` bytes. The rest goes to the folder.
+fn keep(kept:&Pages,pages:&mut Vec<(PathBuf,Vec<u8>)>,most:usize){
+    let mut kept=kept.lock().expect("pages of a cook");
+    let mut size=kept.values().map(Vec::len).sum::<usize>();
+    // The index of a world with cells asks for the size of the first one, the foundation.
+    let rest=pages.split_off(pages.len().min(1));
+    for (at,page) in rest{
+        size+=page.len();
+        if size<=most{kept.insert(at,page);}else{pages.push((at,page));}
+    }
+}
+#[test]
+fn pages_beyond_the_limit_go_to_the_folder(){
+    let kept=Pages::default();
+    let made=|k:u8|(0..4).map(|i|(PathBuf::from(format!("{k}/{i}")),vec![k;10])).collect::<Vec<_>>();
+    let left=|k|{let mut pages=made(k);keep(&kept,&mut pages,50);pages.into_iter().map(|p|p.0.to_string_lossy().into_owned()).collect::<Vec<_>>()};
+    assert_eq!(left(1),["1/0"]);
+    assert_eq!(left(2),["2/0","2/3"]);
+    assert_eq!(left(3),["3/0","3/1","3/2","3/3"]);
+    assert_eq!(kept.lock().unwrap().len(),5);
+}
 /// `level` names the scene among the levels of its project.
 pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path,kept:Option<&Pages>)->Result<()>{
     cook_scope_with(p,level,None,root,dir,kept)
@@ -294,11 +317,7 @@ pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world:
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
     let mut pages=cooked.index.pages.iter().zip(std::mem::take(&mut cooked.pages))
         .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
-    if let Some(kept)=kept{
-        // The index of a world with cells asks for the size of the first one, the foundation.
-        let rest=pages.split_off(pages.len().min(1));
-        kept.lock().expect("pages of a cook").extend(rest);
-    }
+    if let Some(kept)=kept{keep(kept,&mut pages,MOST_KEPT);}
     fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
