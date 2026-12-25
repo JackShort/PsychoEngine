@@ -87,14 +87,18 @@ impl Run {
         Ok(Kept { recording, integrity, state, events: serde_json::to_vec(&self.events).map_err(|e| e.to_string())?, room: self.room() })
     }
     /// Open a save. With the state that this build kept for it, that takes no replay. Without
-    /// one that fits, `restore_across` decides. Returns whether the state was used.
+    /// one that fits, its replay decides. Returns whether the state was used.
     pub fn open(&mut self, r: &Recording, kept: &[u8], build: &str) -> Result<bool> {
-        if let Some((state, events)) = unpack(kept, build, r, self.room())
-            && self.restore_from(r, &state, events, vec![]).is_ok()
-        {
-            return Ok(true);
-        }
-        self.restore_across(r).map(|()| false)
+        let mut replay = self.replay(r, kept, build)?;
+        while !replay.advance(|| false)? {}
+        let spared = replay.spared();
+        *self = replay.finish()?;
+        Ok(spared)
+    }
+    /// The run at the end of `r`, from the state that `build` kept beside it.
+    pub(super) fn unpacked(&self, r: &Recording, kept: &[u8], build: &str) -> Option<Self> {
+        let (state, events) = unpack(kept, build, r, self.room())?;
+        self.resumed(r, &state, events, vec![]).ok()
     }
 }
 

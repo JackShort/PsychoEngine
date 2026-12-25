@@ -30,6 +30,16 @@ pub struct Rules {
     pub invocations:u64,
     pub evaluated:u64
 }
+/// The rules of a run without their VM, which can't go to another thread.
+pub struct Resting{crew:Arc<Crew>,invocations:u64,evaluated:u64}
+impl Resting{
+    pub(crate) fn new(code:&[u8])->Result<Self>{Ok(Self{crew:Crew::of(code)?,invocations:0,evaluated:0})}
+    /// With a new VM. It does the same as the old one, since nothing of a run stays in any.
+    pub(crate) fn wake(self)->Result<Rules>{
+        let Self{crew,invocations,evaluated}=self;
+        Ok(Rules{machine:Some(Machine::start(&crew.module)?),crew,again:None,invocations,evaluated})
+    }
+}
 /// A VM with a script in it. It stays on its thread.
 struct Machine{
     vm:LiveSession,
@@ -242,8 +252,7 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
 }
 impl Rules{
     pub fn new(code:&[u8])->Result<Self>{
-        let crew=Crew::of(code)?;
-        Ok(Self{machine:Some(Machine::start(&crew.module)?),crew,again:None,invocations:0,evaluated:0})
+        Resting::new(code)?.wake()
     }
     fn vm(&mut self)->Result<&mut LiveSession>{
         self.machine.as_mut().map(|m|&mut m.vm).ok_or("invalidated gameplay VM, restore a committed checkpoint".into())
@@ -289,6 +298,7 @@ impl Rules{
         if let Some(m)=&mut self.machine{m.vm.with_data_mut(|l:&mut Loading|l.apart=on);}
     }
     pub(crate) fn invalidate(&mut self){self.machine=None;}
+    pub(crate) fn rest(self)->Resting{Resting{crew:self.crew,invocations:self.invocations,evaluated:self.evaluated}}
     fn limits(&self,steps:u32)->Limits{self.crew.limits(steps,self.machine.as_ref().is_some_and(|m|m.large))}
     /// Make a call. Without the SDK nothing outside the VM has to be put back if it must be made again.
     fn transfer<T>(&mut self,frame:&dyn CallFrame,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>,

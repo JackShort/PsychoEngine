@@ -140,8 +140,19 @@ impl Run{
     /// locally trusted timeline. Reconstruct on a private cursor so a failed
     /// load never truncates a valid development recording.
     pub fn restore_known(&mut self, r: &Recording) -> Result<()> {
+        match self.before_epochs(r)? {
+            Some(mut previous) => {
+                previous.restore(r)?;
+                *self = previous;
+                Ok(())
+            }
+            None => self.restore(r),
+        }
+    }
+    /// A run at its start that has made only those live edits that `r` knows, if this one made more.
+    pub(super) fn before_epochs(&self, r: &Recording) -> Result<Option<Self>> {
         if r.epochs.len() >= self.transitions.len() {
-            return self.restore(r);
+            return Ok(None);
         }
         if !self
             .transitions
@@ -155,9 +166,7 @@ impl Run{
         previous.rewind_rules(None)?;
         previous.transitions.truncate(r.epochs.len());
         previous.instrument(self.temp.profile.metrics.enabled);
-        previous.restore(r)?;
-        *self = previous;
-        Ok(())
+        Ok(Some(previous))
     }
     fn try_program_edition(&self,e:&Edition)->Result<(State,Rules)>{
         if topology(&self.template)!=topology(&e.template){
