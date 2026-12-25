@@ -121,6 +121,8 @@ A mapped light with a source casts shadows that are sharp where the caster meets
 
 The pattern rotates per pixel, and live frames turn it with the temporal jitter.
 
+Hair takes the width of the disk from here, and measures how deep it lies behind the first surface instead of comparing: see [hair](materials.md#hair). It takes 4 blocker taps and 8 to measure, or 12 and more like other surfaces where the soft edge is wider than two centimetres. The compact and mobile profiles compare once, as for other surfaces.
+
 | | Compact and mobile | Standard | Film |
 | --- | --- | --- | --- |
 | With a source | single comparison | 8 blocker taps, 12 comparison taps | 16 blocker taps, 24 comparison taps |

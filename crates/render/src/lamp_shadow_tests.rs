@@ -140,3 +140,53 @@ fn a_soft_edge_is_as_wide_as_its_lamp_makes_it() {
     println!("{width:.2} cm");
     assert!((11. ..13.).contains(&width), "{width:.2} cm");
 }
+
+/// Blocks of hair before a lamp, seen from behind. The deeper a block, the less light
+/// comes through, and black hair holds more of it than pale hair. A panel in the way
+/// far from the hair still shades it whole.
+#[test]
+fn hair_shades_itself_by_its_thickness_under_a_lamp() {
+    const DEPTHS: [f32; 4] = [0.004, 0.012, 0.024, 0.024];
+    const DYES: [[f32; 3]; 2] = [[0.; 3], [0.72, 0.5, 0.26]];
+    let (w, h) = (640, 360);
+    let at = |dye: usize, block: usize| vec3((block as f32 - 1.5) * 0.2, 1.6 + (dye as f32 - 0.5) * 0.24, 0.);
+    let options = json!({"eye":[0,1.6,-1.2],"target":[0,1.6,0],"fov":34,"strength":0,"exposure":1,"jitter":false,"effects":false}).to_string();
+    let light = |shadow: &str, lumens: f32| {
+        let mut room = Room::default();
+        for (d, dye) in DYES.iter().enumerate() {
+            let shading = serde_json::from_value(json!({"family":"hair","weight":1,"roughness":0.5})).unwrap();
+            let hair = art::visual::Finish { shading: Some(shading), ..paint(*dye, [0.; 3]) };
+            let blocks: Vec<_> = DEPTHS.iter().enumerate().map(|(k, deep)| (at(d, k) + vec3(0., 0., deep / 2.), vec3(0.09, 0.11, deep / 2.))).collect();
+            room.boxes(hair, &blocks);
+        }
+        // Before the last column, halfway to the lamp.
+        room.boxes(paint([0.3; 3], [0.; 3]), &[(vec3(0.16, 1.6, 0.8), vec3(0.09, 0.2, 0.01))]);
+        room.lamp = Some(json!({"Transform":{"translation":[0,1.6,1.6]},"Light":{"color":"#ffffff","lumens":lumens,"radius":4,"shadow":shadow,
+            "source":{"kind":"sphere","radius":0.02},"spot":{"direction":[0,0,-1],"inner":24,"outer":30}}}));
+        let (game, mut r) = room.open_in([w, h], None);
+        for _ in 0..40 {
+            assert!(r.draw(&game, &options).unwrap());
+        }
+        crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, w, h)).unwrap()
+    };
+    let (shaded, bare, dark) = (light("map", 300.), light("none", 300.), light("none", 0.01));
+    let metre = h as f32 / 2. / (1.2 * 17f32.to_radians().tan());
+    let mut worst = 0f32;
+    for (d, dye) in DYES.iter().enumerate() {
+        for (k, deep) in DEPTHS.iter().enumerate() {
+            // The camera looks along +Z, so +X lies to its left.
+            let p = at(d, k);
+            let (x, y) = ((w as f32 / 2. - p.x * metre) as u32, (h as f32 / 2. - (p.y - 1.6) * metre) as u32);
+            let mean = |picture: &[f32], c: usize| (0..441).map(|i| picture[(((y + i / 21 - 10) * w + x + i % 21 - 10) * 3) as usize + c]).sum::<f32>() / 441.;
+            for c in 0..3 {
+                let all = mean(&bare, c) - mean(&dark, c);
+                let share = (mean(&shaded, c) - mean(&dark, c)) / all;
+                let want = if k == 3 { 0. } else { (-150. * (1. - 0.75 * dye[c].sqrt()) * deep).exp() };
+                println!("dye {d}, block {k}, channel {c}: {share:.3} of {all:.4}, {want:.3} for {:.0} mm", deep * 1000.);
+                assert!(all > 1e-4, "nothing comes through to measure");
+                worst = worst.max((share - want).abs());
+            }
+        }
+    }
+    assert!(worst < 0.08, "off by {worst}");
+}

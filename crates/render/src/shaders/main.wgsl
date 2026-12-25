@@ -847,7 +847,7 @@ fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
 // number is the share of this in the light. The ordinary shadow holds the rest,
 // where the texels are too wide to measure a lock.
 const HAIR_STOP:f32=150.; // black hair lets 1/e of the light through 1/150 of a metre
-const HAIR_SPREAD:f32=.02; // metres to each side that a point's light comes from
+fn hair_takes(dye:vec3f)->vec3f{return HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));}
 fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     // The finest cascade that holds the point, like umbra().
     var i=SUN_DETAIL;var edge=1.;var next=f.cascade_pitch[0];
@@ -883,7 +883,7 @@ fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
     let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
-    let stop=HAIR_STOP*(vec3f(1.)-.75*sqrt(clamp(dye,vec3f(0.),vec3f(1.))));
+    let stop=hair_takes(dye);
     var through=vec3f(0.);
     var turn=vec2f(cos(spin),sin(spin));
     let per=1./f32(count);
@@ -1012,6 +1012,8 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let list=lamp_list(p);
    let flesh=family==3u;
    let hair=family==4u;
+   // Compact and mobile compare once for each lamp, as for other surfaces.
+   if hair&&f.settings.x==0u{hair_stop=hair_takes(pigment);}
    let mode=select(select(0u,1u,hair),2u,flesh);
    // Stochastic 2-reservoir RIS for crowded proxy-shadowed cells (>2 active
    // proxy lights) on interactive Standard non-diagnostic surfaces. Evaluates
@@ -1072,8 +1074,10 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          let tdn=dot(td,s.back);
          if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
       }
-      let sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
+      if hair{hair_tint=vec3f(1.);}
+      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
+      if hair{sample.radiance*=hair_tint;}
       if behind{
          lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
          continue;
@@ -1096,6 +1100,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          lit.body+=sample.radiance*strand.body*sat((facing+.35)/1.35);
       }
    }
+   hair_stop=vec3f(0.);
    return lit;
 }
 fn encode_id(i:u32)->vec3f{
