@@ -247,7 +247,7 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
   const lens=look(),{eye}=lens,past=pastRun()
   const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
-    if(!r.draw(g,JSON.stringify({...lens,...extra,...past,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    if(!r.draw(g,JSON.stringify({...lens,...past,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset,...extra})))throw Error('No frame presented')
     await previewStep()
   }
   if(first)r.freshCapture?.(clip)
@@ -274,7 +274,18 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
   // varies and nothing is gained from whole dither periods. The later frames
   // of a clip are drawn once each and take their tiles as the player does.
   const tiles=first?await settleTiles(present,{period:1,prefix:levelPrefix}):null
-  for(let i=0;i<count;i++)await present(first&&i===0,observed)
+  // With 8 warmup frames or more the bounce light of a still comes to rest first,
+  // in frames without a picture, and the still goes on until its level of detail
+  // has too, as in the desktop's preview worker.
+  const settle=first&&count>8
+  if(settle&&r.lightSettling){
+    for(let i=0;i<120;i++){await present(i===0,{...observed,settle});if(!r.lightSettling())break}
+    observed.clearGi=false
+  }
+  for(let i=0,calm=0;i<count||settle&&calm<8&&i<count+120;i++){
+    await present(first&&i===0,observed)
+    calm=r.settling?.()?0:calm+1
+  }
   if(!first)await serveTiles(levelPrefix)
   let layer=null
   if(interfaceMode==='layer'){

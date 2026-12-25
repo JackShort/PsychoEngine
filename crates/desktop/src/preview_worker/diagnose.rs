@@ -8,7 +8,7 @@ use super::{
     history::{self, Lens, Way},
     image_io::encode_png,
     session::{
-        Active, CELL_SETTLE_LIMIT, DETAIL_SETTLE_CALM, DETAIL_SETTLE_LIMIT, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
+        Active, CELL_SETTLE_LIMIT, DETAIL_SETTLE_CALM, DETAIL_SETTLE_LIMIT, LIGHT_SETTLE_LIMIT, LIGHT_SETTLE_WARMUP, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
         upload_mesh_pages, upload_scene_streams, virtual_status,
     },
 };
@@ -551,14 +551,33 @@ fn draw_sequence(
     progress: &ProgressTracker,
 ) -> Res<()> {
     let mut rest_cam = with_history(camera, way);
-    let first_text = Value::Object(rest_cam.clone()).to_string();
-    rest_cam.insert("cut".into(), json!(false));
-    rest_cam.insert("clearGi".into(), json!(false));
-    let rest_text = Value::Object(rest_cam).to_string();
     let r = active
         .view
         .spatial_mut()
         .ok_or("view.diagnose requires a spatial 3D scene")?;
+    if count >= LIGHT_SETTLE_WARMUP {
+        // The bounce light comes to rest first, in frames without a picture.
+        let mut light = rest_cam.clone();
+        light.insert("settle".into(), json!(true));
+        for _ in 0..LIGHT_SETTLE_LIMIT {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Capture cancelled".into());
+            }
+            r.draw(&active.game, &Value::Object(light.clone()).to_string())?;
+            r.pump();
+            progress.step_tick();
+            if !r.light_settling() {
+                break;
+            }
+            light.insert("cut".into(), json!(false));
+            light.insert("clearGi".into(), json!(false));
+        }
+        rest_cam.insert("clearGi".into(), json!(false));
+    }
+    let first_text = Value::Object(rest_cam.clone()).to_string();
+    rest_cam.insert("cut".into(), json!(false));
+    rest_cam.insert("clearGi".into(), json!(false));
+    let rest_text = Value::Object(rest_cam).to_string();
     let (mut i, mut calm) = (0, 0);
     // Go on until the level of detail and its shadows have settled.
     while i < count || calm < DETAIL_SETTLE_CALM.min(count) && i < count + DETAIL_SETTLE_LIMIT {

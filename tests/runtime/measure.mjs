@@ -90,7 +90,7 @@ async function capture(){
     await follow(null,()=>config,restBefore(tick))
     await settlePages(first=>draw({...config,debug:0,cut:first}))
     const tiles=await settleTiles(first=>draw({...config,debug:0,cut:first}))
-    const intervals=await draw({...config,cut:true,clearGi:!!tiles},warmup)
+    const intervals=await drawStill({...config,clearGi:!!tiles},warmup)
     const frame=JSON.parse(r.report())
     return {tick:g.tick(),frameGraph:r.frame_graph?JSON.parse(r.frame_graph()):null,summary:{digest:g.digest(),unchanged:g.digest()===start,
         memoryEstimate:frame.memoryEstimate,wasm:wasm.memory.buffer.byteLength,
