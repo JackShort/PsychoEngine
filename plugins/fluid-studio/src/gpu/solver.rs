@@ -391,10 +391,14 @@ impl<'a> Solver<'a> {
         each.extend([&b.kinds, &b.flow[0], &b.swell, &b.pressure, &b.want]);
         w.bricks(&k.before, &each, self.solved);
         w.go();
-        let mut w = gpu.work();
+        // Each on its own: eight of them over a full memory take long, and a
+        // driver resets the card when one submission runs for two seconds.
         for _ in 0..self.cycles {
+            let mut w = gpu.work();
             self.grid.cycle(&mut w, &fine);
+            w.go();
         }
+        let mut w = gpu.work();
         run(&mut w, &k.after, &[&b.kinds, &b.flow[0], &b.swell, &b.pressure, &b.want], count);
         w.go();
         let mut w = gpu.work();
