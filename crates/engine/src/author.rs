@@ -553,7 +553,19 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
     p.scene.recipes.insert(layer.into(),json!({"spec":spec,"originals":next,"status":report}));
     Ok(report)
 }
+/// Controls are plain data, so a wrong word would go unnoticed until a key
+/// does nothing.
+/// Check the controls when an edit changed them. `before` is what they were.
+pub fn check_controls(p:&Project,before:&Value)->Result<()>{
+    let now=interface::controls::source(p);
+    if now!=before&&let Err(e)=interface::controls::check(now){
+        return fault("invalid_controls",&e,json!({"fix":"See schema.describe play.controls"}))
+    }
+    Ok(())
+}
 fn apply(p:&mut Project,op:&Value)->Result<Value>{
+    let checked=crate::ops::check(op)?;
+    let op=checked.as_ref();
     let key=op.text("op")?;
     let terrain_before=crate::plugin::global_author_registry().before_terrain_edit(p,key,op);
     match key{
@@ -651,7 +663,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             sync_instance_override(p,&target_id);
         },
         "terrain.configure"=>{
-            let value=op.get("value").context("provide a terrain value")?;
+            let value=op.get("value").context("terrain.configure needs value, for example {\"form\":\"flat\"}")?;
             let mut t:world::Terrain=serde_json::from_value(value.clone())?;
             if t.legacy()&&value.get("water").is_none(){t.water=world::Water::River}
             t.validate().map_err(anyhow::Error::msg)?;
@@ -661,7 +673,9 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             ensure!(!matches!(op.text("field")?,"id"|"schema"),"project identity and schema need explicit migration");
             let mut next=serde_json::to_value(&p.game)?;
             assign(&mut next,op)?;
+            let before=interface::controls::source(p).clone();
             p.game=serde_json::from_value(next)?;
+            check_controls(p,&before)?;
         },
         "script.set"=>{
             let source=op.text("source")?;
@@ -679,8 +693,8 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         "prefab.detach"=>ensure!(p.scene.instances.remove(op.text("entity")?).is_some(),"unknown instance"),
         "prefab.define"|"prefab.remove"|"prefab.instantiate"|"prefab.pool"=>return prefab(p,op),
         "scatter"=>return generate(p,op),
-        _ if key.starts_with("audio.")=>return crate::audio::edit(p,key,op),
-        _ if key.starts_with("animation.")=>return crate::animation::edit(p,key,op),
+        "audio.set"|"audio.remove"=>return crate::audio::edit(p,key,op),
+        "animation.set"|"animation.remove"=>return crate::animation::edit(p,key,op),
         _ if key.starts_with("level.")=>return crate::levels::edit(p,key,op),
         "material.set"|"material.instance"|"material.function"|"material.remove"=>return crate::materials::edit(p,key,op),
         "asset.remove"=>ensure!(p.assets.remove(op.text("id")?).is_some(),"unknown asset"),
@@ -711,7 +725,10 @@ pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
     for (i,item) in ops.iter().enumerate(){
         match apply(p,item){
             Ok(data)=>if reports.len()<16{reports.push(data)},
-            Err(e)=>return fault("invalid_patch","Failed to apply an operation to the overlay",json!({"index":i,"op":item["op"],"entity":item["entity"],"detail":format!("{e:#}")}))
+            Err(e)=>return fault("invalid_patch","Failed to apply an operation to the overlay",{
+                let known=item["op"].as_str().and_then(crate::ops::get).map(|o|o.describe()).unwrap_or_default();
+                json!({"index":i,"op":item["op"],"entity":item.get("entity").or(item.get("id")),"detail":format!("{e:#}"),"fields":known["fields"],"example":known["example"]})
+            })
         }
     }
     Ok(json!({"applied":ops.len(),"results":reports,"truncated":ops.len()>16}))

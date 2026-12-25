@@ -217,6 +217,9 @@ fn register_all_plugins() {
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_modeler::register_all();
+    pe_fluid_studio::register_all();
+    pe_light_baker::register_all();
     pe_terrain::register_all();
 }
 

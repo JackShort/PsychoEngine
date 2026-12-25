@@ -123,7 +123,9 @@ pub(super) fn inspect(c: &Camera, limit: f64, subjects: &mut [Value]) -> Value {
 }
 
 pub(super) fn sampling(settings: &Settings, integrated: bool) -> Value {
-    let count = if integrated {
+    let count = if let Some(o) = settings.path_trace.as_ref().filter(|_| integrated) {
+        o.samples.max(settings.temporal)
+    } else if integrated {
         settings.temporal * settings.spatial
     } else {
         1

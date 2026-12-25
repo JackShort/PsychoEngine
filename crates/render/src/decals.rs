@@ -490,6 +490,11 @@ impl Decals {
         self.enabled = enabled;
         true
     }
+    /// Whether a decal in force lies in the own space of an actor.
+    #[allow(dead_code)] // for the path tracer
+    pub(crate) fn sticks(&self) -> bool {
+        self.enabled && self.rows.chunks(ROW_WORDS).any(|r| r[16] & PACKED_FLAG != 0 && r[16] & PACKED_LOCAL != 0 && f32::from_bits(r[15]) > 0.)
+    }
     /// Levels, first grid word, first row word and row count, with both
     /// offsets counted in words from the start of the cluster buffer.
     pub fn header(&self) -> [u32; 4] {

@@ -255,39 +255,10 @@ impl Bridge {
             json!({"content":[{"type":"text","text":value.to_string()}],"isError":failed});
         if !failed {
             let args = &params["arguments"];
-            let op = if tool == "call" {
-                args.opt("name").unwrap_or("")
-            } else {
-                tool
-            };
-            if matches!(
-                op,
-                "film.direct"
-                    | "film_direct"
-                    | "film.preview"
-                    | "film_preview"
-                    | "film.encode"
-                    | "film_encode"
-                    | "render.capture"
-                    | "render_capture"
-                    | "render.sweep"
-                    | "render_sweep"
-                    | "runtime.capture"
-                    | "runtime_capture"
-                    | "runtime.selection"
-                    | "runtime_selection"
-                    | "script.run"
-                    | "script_run"
-                    | "job.wait"
-                    | "job_wait"
-                    | "terrain.inspect"
-                    | "terrain_inspect"
-            ) {
-                let source = if matches!(op, "job.wait" | "job_wait") {
-                    &value["result"]
-                } else {
-                    &value
-                };
+            let op = if tool == "call" { args.opt("name").unwrap_or("") } else { tool };
+            let command = registry::all_commands().into_iter().find(|c| c.name == op || name(c) == op);
+            if let Some(op) = command.map(|c| c.name).filter(|op| registry::pictures(op)) {
+                let source = if op == "job.wait" { &value["result"] } else { &value };
                 if let Some(ids) = source["thumbnails"].as_array() {
                     for id in ids.iter().rev().take(4).rev() {
                         let request = json!({"session":args["session"],"id":id,"bytes":262144});

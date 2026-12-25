@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
 };
 
 pub mod archive;
@@ -173,7 +175,102 @@ fn named() -> Option<PathBuf> {
 fn player_bin_override() -> Option<PathBuf> {
     std::env::var_os("PSYCHOENGINE_PLAYER_BIN").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
+/// Part of the path tracer's own shader, which only an authoring player holds.
+const TRACER: &[u8] = b"fn path_trace(";
+/// Begins a line in the code or the shaders of every tool that is for
+/// authoring only, with the tool's name after it: `// pe-authoring-only: NAME`.
+const MARK: &[u8] = b"pe-authoring-only: ";
+/// What a compiled player holds that is for authoring.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Authoring {
+    /// The path tracer.
+    pub tracer: bool,
+    /// Tools that `--tool` starts, by name.
+    pub tools: Vec<String>,
+}
+impl Authoring {
+    /// Look through a player for the web or the desktop. No game ships with
+    /// one that holds any of this.
+    pub fn of(program: &[u8]) -> Self {
+        let mut tools: Vec<String> = after(program, MARK)
+            .map(|rest| rest.iter().take(64).take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || **b == b'-').map(|b| char::from(*b)).collect())
+            .filter(|name: &String| !name.is_empty())
+            .collect();
+        tools.sort();
+        tools.dedup();
+        Self { tracer: after(program, TRACER).next().is_some(), tools }
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.tracer && self.tools.is_empty()
+    }
+}
+impl fmt::Display for Authoring {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let tracer = self.tracer.then(|| "the path tracer".to_string());
+        let all: Vec<String> = tracer.into_iter().chain(self.tools.iter().map(|t| format!("the authoring tool {t}"))).collect();
+        f.write_str(&all.join(" and "))
+    }
+}
+/// What follows each place where `text` occurs.
+fn after<'a>(program: &'a [u8], text: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let mut rest = program;
+    std::iter::from_fn(move || {
+        // Most places are ruled out by one byte, in a file of some 70 MB.
+        while let Some(at) = rest.iter().position(|&b| b == text[0]) {
+            rest = &rest[at..];
+            if let Some(found) = rest.strip_prefix(text) {
+                rest = found;
+                return Some(found);
+            }
+            rest = &rest[1..];
+        }
+        None
+    })
+}
+/// The player that draws path-traced pictures and films, and its SHA-256.
+pub fn tracer() -> Result<(PathBuf, String)> {
+    tracer_in(&pack::root(), local())
+}
+fn tracer_in(root: &Path, found: Result<PathBuf>) -> Result<(PathBuf, String)> {
+    let path = found.context("pathTrace draws with the native player and never in the browser")?;
+    let (held, sha) = held(&path)?;
+    ensure!(held.tracer, "pathTrace needs the authoring player, and {} has no path tracer. {}", path.display(), authoring_build(root));
+    Ok((path, sha))
+}
+/// The player that holds an authoring tool, and its SHA-256. It runs the tool
+/// in a process of its own with `--tool NAME FOLDER`.
+pub fn tool(name: &str) -> Result<(PathBuf, String)> {
+    tool_in(&pack::root(), local(), name)
+}
+fn tool_in(root: &Path, found: Result<PathBuf>, name: &str) -> Result<(PathBuf, String)> {
+    let path = found.with_context(|| format!("{name} runs in the native authoring player"))?;
+    let (held, sha) = held(&path)?;
+    ensure!(held.tools.iter().any(|t| t == name), "{name} runs in the authoring player, and {} does not have it. {}", path.display(), authoring_build(root));
+    Ok((path, sha))
+}
+fn authoring_build(root: &Path) -> String {
+    format!("{}. That makes the authoring player beside the one that ships. PSYCHOENGINE_PLAYER_BIN can name another", Target::host().build(root))
+}
+/// What a player holds and its SHA-256.
+fn held(path: &Path) -> Result<(Authoring, String)> {
+    let read = || format!("cannot read the native player {}", path.display());
+    // Reading the file takes a moment, and a model's pictures ask often.
+    static LAST: Mutex<Option<((PathBuf, SystemTime, u64), (Authoring, String))>> = Mutex::new(None);
+    let info = fs::metadata(path).with_context(read)?;
+    let key = (path.to_owned(), info.modified().with_context(read)?, info.len());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(match last.as_ref().filter(|(k, _)| *k == key) {
+        Some((_, known)) => known.clone(),
+        None => {
+            let bytes = fs::read(path).with_context(read)?;
+            let known = (Authoring::of(&bytes), pack::sha(&bytes));
+            *last = Some((key, known.clone()));
+            known
+        }
+    })
+}
 /// The player this machine can start, for a route or preview worker in its own process.
+/// The authoring player comes first. It draws everything that the shipped one does.
 pub fn local() -> Result<PathBuf> {
     let exe = std::env::current_exe().ok();
     local_in(
@@ -192,11 +289,15 @@ pub(crate) fn local_in(
     if let Some(path) = player_bin.filter(|p| p.is_file()) {
         return Ok(path);
     }
+    let host = Target::host();
+    let bin = host.player();
+    let authoring = host.folder(root).join("authoring").join(bin);
+    if authoring.is_file() {
+        return Ok(authoring);
+    }
     if let Some(path) = native_player {
         return Ok(path);
     }
-    let host = Target::host();
-    let bin = host.player();
     let mut candidates = vec![host.folder(root).join(bin)];
     if let Some(dir) = exe.and_then(Path::parent) {
         candidates.push(dir.join(bin));
@@ -234,6 +335,8 @@ fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Play
         Some((found, false)) => bail!("{shown} is a {found} program, not {target}. {}", again()),
         _ => bail!("{shown} is not a {target} program. {}", again()),
     }
+    let held = Authoring::of(&bytes);
+    ensure!(held.is_empty(), "{shown} is an authoring player. It holds {held}, which no game ships with. {}", again());
     let file = path.with_file_name("psychoengine-player.json");
     let receipt: Value = fs::read(&file)
         .ok()

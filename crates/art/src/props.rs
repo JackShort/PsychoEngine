@@ -13,7 +13,46 @@ const IRON:Surface=mat(0x494645,METAL);
 const BRASS:Surface=mat(0xe6b459,METAL);
 const AMBER:Surface=mat(0xffad48,GLOW);
 const MOSS:Surface=mat(0x758432,LEAF);
-pub struct Package{pub index:Manifest,pub pages:Vec<Vec<u8>>}
+pub struct Package{pub index:Manifest,pub pages:Vec<Vec<u8>>,
+ /// What a level with baked light keeps where, for `Package::fill`.
+ pub room:crate::visual::room::Room}
+impl Package{
+ /// Add the page of baked light, last. It counts one vertex, as pages of
+ /// models must, so that no room is kept for more. Without texels a level has the room
+ /// and no light yet.
+ pub fn fill(&mut self,texels:Vec<u32>,layers:u32,sun:[f32;4],more:crate::visual::light::More)->Result<(),String>{
+    let light=self.index.visuals.light.as_mut().ok_or("this level has no room for baked light")?;
+    (light.layers,light.sun)=(if texels.is_empty(){0}else{layers},sun);
+    if texels.len()!=light.texels(){return Err("baked light has the wrong size".into())}
+    let coordinates=std::mem::take(&mut self.room.coordinates);
+    let air=more.air.map_or(vec![],|(air,probes)|{light.air=Some(air);probes});
+    if air.len()!=light.air.map_or(0,|a|a.count())*crate::visual::light::PROBE{return Err("baked light has the wrong number of probes".into())}
+    let mirror=more.mirror.map_or(vec![],|(mirror,texels)|{light.mirror=Some(mirror);texels});
+    if mirror.len()!=light.mirror.as_ref().map_or(0,|m|m.texels()){return Err("the reflections of baked light have the wrong size".into())}
+    let bytes=light.write(&crate::visual::light::Sheet{coordinates,texels,air,mirror});
+    self.index.pages.push(Page{id:light.page,name:"baked-light".into(),visual_vertices:1,digest:world::digest(&bytes),bytes:bytes.len(),priority:0,..Default::default()});
+    self.pages.push(bytes);
+    Ok(())
+ }
+ /// The same with a bake that the project keeps. A part that the bake does not
+ /// know gets the live light. Returns the entity and number of each such part.
+ pub fn lay(&mut self,kept:&crate::visual::kept::Kept)->Result<Vec<(String,u32)>,String>{
+    let light=self.index.visuals.light.as_mut().ok_or("this level has no room for baked light")?;
+    light.layers=kept.layers;
+    let known=kept.parts().map(|(b,texels)|(b.digest.as_str(),(b.size,texels))).collect::<BTreeMap<_,_>>();
+    let mut atlas=vec![0;light.texels()];
+    let mut unknown=vec![];
+    for b in &self.room.blocks{
+        // The block has a margin around the part.
+        match known.get(b.digest.as_str()).filter(|(size,_)|size[0]<=b.size[0]&&size[1]<=b.size[1]){
+            Some((size,texels))=>light.put(&mut atlas,b.place,*size,texels),
+            None=>{light.places[b.slot as usize]=0;unknown.push((b.entity.clone(),b.part));}
+        }
+    }
+    self.fill(atlas,kept.layers,kept.sun,crate::visual::light::More{air:kept.air.map(|a|(a,kept.probes.clone())),mirror:kept.mirror.clone().map(|m|(m,kept.cubes.clone()))})?;
+    Ok(unknown)
+ }
+}
 pub fn cook(project:&Project,meshes:&BTreeMap<String,Mesh>)->Result<Package,String>{
  cook_with_models(project,meshes,BTreeMap::new())
 }
@@ -25,6 +64,11 @@ pub fn cook_with_models(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BT
 /// What takes long and depends on one model alone goes to the shelf.
 pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<String,crate::visual::Imported>,
  source:Option<&dyn Fn(&world::Asset)->Result<Vec<u8>,String>>,placed:usize,shelf:&dyn crate::work::Shelf)->Result<Package,String>{
+ cook_lit(project,meshes,models,source,placed,shelf,None)
+}
+/// The same, with room for baked light. `Package::fill` must follow it.
+pub fn cook_lit(project:&Project,meshes:&BTreeMap<String,Mesh>,models:BTreeMap<String,crate::visual::Imported>,
+ source:Option<&dyn Fn(&world::Asset)->Result<Vec<u8>,String>>,placed:usize,shelf:&dyn crate::work::Shelf,light:Option<&crate::visual::room::Ask>)->Result<Package,String>{
  let mut index=Manifest{version:1,..Default::default()};
  let mut base=Geometry::default();
  let mut details:BTreeMap<u32,Geometry>=BTreeMap::new();
@@ -245,7 +289,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=scenery_vertices.saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
- let mut model_pages=crate::visual::compile_with(project,meshes,models,&mut index.visuals,&mut base.visuals,placed,shelf)?;
+ let (mut model_pages,room)=crate::visual::compile_lit(project,meshes,models,&mut index.visuals,&mut base.visuals,placed,shelf,light)?;
  index.traced=crate::trace::cook_with(project,&index.visuals,&mut base,shelf);
  let clustered=index.visuals.hierarchy.iter().flat_map(|g|g.spans()).map(|s|s[0]).collect::<std::collections::BTreeSet<_>>();
  let packing=std::iter::once((None,&mut base.visuals)).chain(model_pages.iter_mut().map(|(id,page)|(Some(id),page))).collect::<Vec<_>>();
@@ -260,7 +304,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  for(page,bytes)in crate::work::spread(&model_pages,|(_,g)|g.size(),|(id,g)|g.encode(*id,&format!("models-{id}"),*id)){
     index.pages.push(page);pages.push(bytes);
  }
- Ok(Package{index,pages})
+ Ok(Package{index,pages,room})
 }
 fn proxies(out:&mut Vec<BoxProxy>,m:Mat4,p:&Prop,id:u32,mesh:&Mesh){
  let mut put=|x:f32,y:f32,z:f32,w:f32,h:f32,d:f32,c:u32|{

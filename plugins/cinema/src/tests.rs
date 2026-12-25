@@ -124,7 +124,7 @@ fn settings_validate_structure_and_allow_high_end_mastering() {
     let phases = |temporal, spatial, own_times| {
         let args = json!({"temporal":temporal,"spatial":spatial});
         let settings = Settings { own_times, ..Settings::new(&args, &seq, false).unwrap() };
-        settings.phases().collect::<Vec<_>>()
+        settings.phases(settings.spatial).collect::<Vec<_>>()
     };
     assert_eq!(phases(2, 2, Some(1)), [-0.375, -0.125, 0.125, 0.375], "one copy per sample");
     assert_eq!(phases(2, 2, Some(1)), phases(4, 1, None));

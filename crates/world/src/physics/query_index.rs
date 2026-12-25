@@ -275,11 +275,7 @@ impl QueryIndex<'_> {
         }
         .grow(CAST_EPS);
         self.visit(bounds, &mut |id, e| {
-            if e.body.layer & filter.mask == 0
-                || e.body.mask & filter.layer == 0
-                || (!filter.sensors && e.body.sensor)
-                || filter.ignore.as_deref() == Some(id)
-            {
+            if !filter.admits(id, &e.body) {
                 return;
             }
             Collider::from_entry(e).vertical(bounds, |p, n| visit(id, arr(p), arr(n)))
@@ -325,6 +321,64 @@ impl QueryIndex<'_> {
     }
     fn config_plane(&self) -> bool {
         self.physics.config().plane.is_some()
+    }
+}
+
+/// The bodies near a few places, for a look at the world between two ticks. The tree over what
+/// rests is the one that the tick keeps. The others are few, or cost the tick far more than this.
+pub struct Nearby<'a> {
+    physics: &'a Physics,
+    still: Option<super::solver::Resting>,
+    others: Vec<(Bounds, &'a str, &'a Entry)>,
+}
+impl Physics {
+    pub fn nearby(&self) -> Nearby<'_> {
+        let plane = self.config().plane;
+        let groups = self.0.groups();
+        let still = groups.as_ref().map(|g| g.rest());
+        let moving: Vec<(&String, &Entry)> = match &groups {
+            Some(groups) => groups.movers(&self.0.bodies).into_iter().filter(|(_, e)| e.body.kind != BodyKind::Static).collect(),
+            None => self.0.bodies.iter().collect(),
+        };
+        let enabled = moving.into_iter().filter(|(_, e)| e.pose.enabled);
+        let others = enabled.map(|(id, e)| (Collider::from_entry(e).bounds_in(plane), id.as_str(), e)).collect();
+        Nearby { physics: self, still, others }
+    }
+}
+impl<'a> Nearby<'a> {
+    /// The enabled bodies whose bounds touch the box from `min` to `max`, in no fixed order.
+    pub fn within(&self, min: [f32; 3], max: [f32; 3], filter: &QueryFilter, mut visit: impl FnMut(&'a str, &'a Body, &'a Pose)) {
+        let region = Bounds { min: vec(min), max: vec(max) };
+        let mut near = |id: &'a str, e: &'a Entry| {
+            if filter.admits(id, &e.body) {
+                visit(id, &e.body, &e.pose);
+            }
+        };
+        if let Some(still) = &self.still {
+            let plane = self.physics.config().plane;
+            still.visit(region, &mut |id| {
+                let Some((id, e)) = self.physics.0.bodies.get_key_value(id) else { return };
+                if e.pose.enabled && Collider::from_entry(e).bounds_in(plane).intersects(region) {
+                    near(id, e);
+                }
+            });
+        }
+        for &(_, id, e) in self.others.iter().filter(|(bounds, ..)| bounds.intersects(region)) {
+            near(id, e);
+        }
+    }
+    /// Where the vertical line through each of `lines` meets the faces of the body `id`: the
+    /// number of the line, the place and the normal.
+    pub fn faces_below(&self, id: &str, lines: impl Iterator<Item = [f32; 2]>, mut visit: impl FnMut(usize, [f32; 3], [f32; 3])) {
+        let Some(e) = self.physics.0.bodies.get(id).filter(|e| e.pose.enabled) else { return };
+        let collider = Collider::from_entry(e);
+        let all = collider.bounds_in(self.physics.config().plane);
+        for (k, [x, z]) in lines.enumerate() {
+            let line = Bounds { min: dvec3(f64::from(x), all.min.y, f64::from(z)), max: dvec3(f64::from(x), all.max.y, f64::from(z)) }.grow(CAST_EPS);
+            if line.intersects(all) {
+                collider.vertical(line, |p, n| visit(k, arr(p), arr(n)));
+            }
+        }
     }
 }
 

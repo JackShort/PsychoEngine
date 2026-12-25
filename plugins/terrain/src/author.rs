@@ -524,7 +524,8 @@ impl AuthorPlugin for TerrainPlugin {
         for cmd in command_defs() {
             reg.register(cmd)?;
         }
-        Ok(())
+        reg.in_patch(&["terrain.build", "terrain.remove"])?;
+        reg.with_pictures(&["terrain.inspect"])
     }
 
     fn validate_project(&self, project: &Project, issues: &mut Vec<Value>) {

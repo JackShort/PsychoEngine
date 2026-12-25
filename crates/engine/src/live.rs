@@ -610,6 +610,66 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
     Ok(result)
 }
 
+/// The game's picture size, made smaller in its own shape where a still may
+/// not be that large.
+fn still_size(width: Option<f64>, height: Option<f64>) -> [u64; 2] {
+    let (w, h) = width.zip(height).filter(|&(w, h)| w >= 1. && h >= 1.).unwrap_or((1280., 720.));
+    let scale = (3840. / w).min(2160. / h).min(1.);
+    [w, h].map(|n| ((n * scale).round() as u64).max(64) & !1)
+}
+
+/// A long render would freeze the game, so another worker replays the game's
+/// inputs to the frame's tick and traces the picture there.
+fn path_traced(
+    db: &Db,
+    s: &Session,
+    h: &Host,
+    a: &Value,
+    options: &crate::path_trace::Options,
+) -> Result<Value> {
+    for key in a.as_object().into_iter().flat_map(|o| o.keys()) {
+        ensure!(
+            matches!(key.as_str(), "session" | "requestKey" | "attachment" | "pathTrace"),
+            "{key} does not combine with pathTrace"
+        );
+    }
+    let mut seen = h.request("query", &json!({"parts":["camera"],"recording":true}))?;
+    let stamp = seen["stamp"].take();
+    let camera = &seen["camera"];
+    ensure!(
+        camera["eye"].is_array() && camera["projection"].is_null(),
+        "pathTrace needs a scene with a perspective camera"
+    );
+    let recording: Value = serde_json::from_str(
+        seen.opt("recording")
+            .context("this development host is older than pathTrace. Open the game again")?,
+    )?;
+    let size = still_size(stamp["width"].as_f64(), stamp["height"].as_f64());
+    // The game's own camera rows carry a clock in a fourth number.
+    let place = |k: &str| camera[k].as_array().map(|v| &v[..v.len().min(3)]);
+    let mut lens = json!({"eye":place("eye"),"target":place("target")});
+    for key in ["fov", "roll"] {
+        if camera[key].is_number() {
+            lens[key] = camera[key].clone();
+        }
+    }
+    let mut result = crate::preview::path_traced(
+        db,
+        s,
+        &json!({
+            "session":a["session"],"requestKey":a["requestKey"],
+            "build":stamp.opt("inputBuild").unwrap_or(&h.build),
+            "revision":stamp.opt("inputRevision").unwrap_or(&h.revision),
+            "recording":recording,"tick":stamp["tick"],"camera":lens,
+            "resolution":size,
+            "pathTrace":options}),
+    )?;
+    result["artifact"] = result["image"].clone();
+    result["instance"] = json!(h.instance);
+    result["stamp"] = stamp;
+    Ok(result)
+}
+
 fn validate_graphics_request(a: &Value) -> Result<(bool, serde_json::Map<String, Value>)> {
     let mut patch = serde_json::Map::new();
     let check_level = |name: &str, v: &Value| -> Result<Value> {
@@ -745,7 +805,7 @@ fn validate_graphics_request(a: &Value) -> Result<(bool, serde_json::Map<String,
     Ok((mutating, patch))
 }
 
-fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
+fn inspect(db: &Db, s: &Session, h: &Host, op: &str, a: &Value) -> Result<Value> {
     if a.get("limit").is_some() {
         ensure!(
             (1..=2048).contains(&a.int("limit", 32)?),
@@ -804,6 +864,9 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             |r| r.get(0),
         )?;
         ensure!(watching, "call runtime.subscribe before polling");
+    }
+    if op == "capture" && let Some(options) = crate::path_trace::Options::parse(a)? {
+        return path_traced(db, s, h, a, &options);
     }
     if op == "capture"
         && let Some(clip) = clip_request(a)?
@@ -1126,9 +1189,9 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                 Ok(result)
             }
         }
-        "query" | "ui" | "poll" | "feel" | "window" => inspect(db, &h, op, a),
+        "query" | "ui" | "poll" | "feel" | "window" => inspect(db, s, &h, op, a),
         "capture" | "trace" => {
-            let result = inspect(db, &h, op, a)?;
+            let result = inspect(db, s, &h, op, a)?;
             store::once(&db.sql, &s.actor, name, a, |_| Ok(result))
         }
         "subscribe" => store::once(&db.sql, &s.actor, name, a, |sql| {
@@ -1406,6 +1469,19 @@ fn studio_launch_config_gates_broker_ops_on_editable_and_controls() {
     assert!(cfg_ro["session"].is_null());
 }
 
+#[cfg(test)]
+#[test]
+fn a_traced_still_keeps_the_shape_of_the_window() {
+    let size = |w: f64, h: f64| still_size(Some(w), Some(h));
+    assert_eq!(size(1280., 720.), [1280, 720]);
+    assert_eq!(size(2560., 1440.), [2560, 1440]);
+    assert_eq!(size(5120., 2880.), [3840, 2160]);
+    assert_eq!(size(1200., 2600.), [996, 2160]);
+    assert_eq!(size(1279., 721.), [1278, 720]);
+    assert_eq!(still_size(None, Some(720.)), [1280, 720]);
+}
+
+#[cfg(test)]
 #[test]
 fn runtime_graphics_validation_checks_all_knobs_and_read_vs_write() {
     let (mutating, patch) = validate_graphics_request(&json!({"attachment": "watch_1"})).unwrap();

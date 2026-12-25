@@ -815,6 +815,10 @@ impl PreviewSession {
         if req["mode"].as_str() == Some("diagnose") {
             return super::diagnose::handle(self, req, cancelled, progress);
         }
+        #[cfg(feature = "path-tracer")]
+        if req["mode"].as_str() == Some("bake") {
+            return super::bake::handle(self, req, cancelled, progress);
+        }
         if req["mode"].as_str() == Some("terrain_erode") {
             return self.handle_terrain_erode(req, cancelled, progress);
         }
@@ -891,6 +895,9 @@ impl PreviewSession {
         let mut virtual_tiles: Vec<Value> = Vec::new();
         let mut geometry_pages = Vec::new();
         let mut streamed_cells: Vec<Value> = Vec::new();
+        let mut traces: Vec<Value> = Vec::new();
+        let mut frames_kept: Vec<Value> = Vec::new();
+        let trace = req.get("pathTrace").filter(|v| v.is_object());
         let mut notices = Vec::new();
         let mut done = 0u64;
 
@@ -919,9 +926,24 @@ impl PreviewSession {
                     frames > 1,
                     jitter,
                     debug,
+                    trace.map(|options| Trace { options, done, of: total_draws, keep: (&work, done) }),
                     cancelled,
                     progress,
                 )?;
+                traces.extend(settled.trace);
+                let layers = req["layers"].as_array().filter(|_| first);
+                if layers.is_some() || trace.is_some_and(|t| t["passes"].is_array()) {
+                    let r = active.view.spatial().ok_or("passes need a scene with a perspective camera")?;
+                    let frame = parse(&r.report());
+                    if let Some(names) = layers {
+                        let names: Vec<&str> = names.iter().filter_map(Value::as_str).filter(|n| *n != "sight").collect();
+                        let shown = r.diagnostic_frame_now(&active.game, &json!({"passes": names}).to_string())?;
+                        for (name, bytes) in &shown.buffers {
+                            keep_layer(&work, done, name, bytes)?;
+                        }
+                    }
+                    frames_kept.push(layer_frame(&frame));
+                }
                 if first
                     && let Some(host) = interface.as_ref().filter(|host| host.apart)
                     && let Some(r) = active.view.spatial_mut()
@@ -1016,6 +1038,12 @@ impl PreviewSession {
         }
         if !streamed_cells.is_empty() {
             out["streamedCells"] = Value::Array(streamed_cells);
+        }
+        if !traces.is_empty() {
+            out["pathTrace"] = Value::Array(traces);
+        }
+        if !frames_kept.is_empty() {
+            out["layers"] = Value::Array(frames_kept);
         }
         if !notices.is_empty() {
             out["notices"] = Value::Array(notices);
@@ -1797,14 +1825,15 @@ pub(super) fn upload_mesh_pages(
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<()> {
-    // Whole detail levels have a place of their own beside the pool, unless only cells place
-    // their model.
+    // Whole detail levels and baked light have a place of their own beside the pool, unless only
+    // cells place their model.
     let whole: HashSet<u32> = scenery_val["visuals"]["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|m| m["page"].is_null())
         .filter_map(|m| m["detail"]["page"].as_u64())
+        .chain(scenery_val["visuals"]["light"]["page"].as_u64())
         .map(|id| id as u32)
         .collect();
     let page = |p: &Value| {
@@ -1861,7 +1890,7 @@ fn read_pages<'a>(
 }
 
 /// Whether the scene has mesh pages that its pool doesn't hold.
-fn more_pages(scenery: &Value, loaded_pages: &HashSet<u32>) -> bool {
+pub(super) fn more_pages(scenery: &Value, loaded_pages: &HashSet<u32>) -> bool {
     scenery["pages"].as_array().is_some_and(|p| loaded_pages.len() < p.len())
 }
 
@@ -1877,7 +1906,7 @@ fn install_page(renderer: &mut Renderer, id: u32, page: render::ReadyPage, loade
 }
 
 /// Load the pages that the last frames missed. Returns how many found room.
-fn serve_pages(
+pub(super) fn serve_pages(
     renderer: &mut Renderer,
     store: &BuildStore,
     scenery: &Value,
@@ -1907,7 +1936,7 @@ fn serve_pages(
 
 /// Synchronize multi-level scene assets when `levels.json` is active and the
 /// simulation moved to another level.
-fn sync_active_level(
+pub(super) fn sync_active_level(
     active: &mut Active,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
@@ -2050,7 +2079,7 @@ fn replay_to(
     Ok(())
 }
 
-fn pose(
+pub(super) fn pose(
     game: &mut Game,
     opening: &str,
     recording: Option<&Value>,
@@ -2207,10 +2236,84 @@ pub(super) fn serve_tiles(
 
 /// What a view waited for before its picture. Absent when nothing streams.
 #[derive(Default)]
-struct Settled {
+pub(super) struct Settled {
     tiles: Option<Value>,
     pages: Option<Value>,
     cells: Option<Value>,
+    /// The report of a path-traced picture.
+    trace: Option<Value>,
+}
+
+/// One path-traced picture of a capture: its settings, and how many of the
+/// capture's pictures are finished.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "path-tracer"), allow(dead_code))]
+pub(super) struct Trace<'a> {
+    options: &'a Value,
+    done: u64,
+    of: u64,
+    /// Where the buffers go that `passes` asks for, and the view's number.
+    keep: (&'a Path, u64),
+}
+/// Leave one buffer of a view in the request's folder.
+fn keep_layer(work: &Path, view: u64, name: &str, bytes: &[u8]) -> Res<()> {
+    let path = work.join(format!("view-{view}-{name}.raw"));
+    fs::write(&path, bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+/// How the numbers of a view's buffers are to be read: the camera's matrix
+/// and the exposure of its picture.
+fn layer_frame(report: &Value) -> Value {
+    json!({"exposure": report["exposure"], "matrix": report["matrix"]})
+}
+/// A shipped player has no path tracer. The engine asks one that has.
+#[cfg(not(feature = "path-tracer"))]
+fn trace_view(_: &mut Renderer, _: &Game, _: Trace<'_>, _: &dyn Fn(&mut Renderer, bool) -> Res<()>, _: &AtomicBool, _: &ProgressTracker) -> Res<Value> {
+    Err("this native player has no path tracer. Build the authoring player with ./scripts/native.sh, or set PSYCHOENGINE_PLAYER_BIN to one that has it".into())
+}
+/// Draw the frame at hand once more, sample it in short steps, each of which
+/// may be the last, and draw it with the traced light. `present` draws, and
+/// keeps the picture when its second argument is set.
+#[cfg(feature = "path-tracer")]
+fn trace_view(r: &mut Renderer, game: &Game, trace: Trace<'_>, present: &dyn Fn(&mut Renderer, bool) -> Res<()>, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
+    r.path_arm();
+    present(r, false)?;
+    let shown = sample_view(r, game, trace, cancelled, progress).and_then(|report| {
+        r.path_show()?;
+        present(r, true)?;
+        Ok(report)
+    });
+    // The picture is in the capture by now.
+    r.path_stop();
+    shown
+}
+#[cfg(feature = "path-tracer")]
+fn sample_view(r: &Renderer, game: &Game, trace: Trace<'_>, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
+    use super::diagnose::wait_on;
+    let read = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
+    let mut report = read(wait_on(r, r.path_start(game, &trace.options.to_string()))?)?;
+    while report["done"].is_null() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Capture cancelled".into());
+        }
+        report = read(wait_on(r, r.path_step(400.))?)?;
+        let rows = report["size"][1].as_u64().unwrap_or(1);
+        let wanted = report["wanted"].as_u64().unwrap_or(1);
+        let at = report["samples"].as_u64().unwrap_or(0) * rows + report["row"].as_u64().unwrap_or(0);
+        // Rows, so that a slow sample still counts as getting on.
+        progress.step_phase("trace", Some(trace.done * wanted * rows + at), Some(trace.of * wanted * rows));
+    }
+    if let Some(o) = report.as_object_mut() {
+        o.remove("row");
+    }
+    // The light first: a view of the surface is written over it.
+    let names = || trace.options["passes"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let light = |name: &&str| matches!(*name, "color" | "direct" | "indirect" | "emission");
+    for name in names().filter(light).chain(names().filter(|n| !light(n))) {
+        let data = wait_on(r, r.path_pass(name))?;
+        keep_layer(trace.keep.0, trace.keep.1, name, &data)?;
+        progress.step_tick();
+    }
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2232,6 +2335,7 @@ fn draw_view_with_game(
     clip: bool,
     jitter: bool,
     debug: u32,
+    trace: Option<Trace<'_>>,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<(Image8, Value, Settled)> {
@@ -2358,6 +2462,7 @@ fn draw_view_with_game(
 
     // A still that is warmed up at all also waits for its detail to settle.
     let draws = count.max(1);
+    let traced = trace.is_some();
     let (mut i, mut calm, mut is_last) = (0, 0, false);
     while !is_last {
         if cancelled.load(Ordering::Acquire) {
@@ -2368,7 +2473,7 @@ fn draw_view_with_game(
         let reset = first && i == 0;
         match view {
             HeadlessView::Spatial(r) => {
-                present_spatial(r, game, reset, is_last, debug)?;
+                present_spatial(r, game, reset, is_last && !traced, debug)?;
                 calm = if r.settling() { 0 } else { calm + 1 };
             }
             HeadlessView::Planar(r) => {
@@ -2386,6 +2491,13 @@ fn draw_view_with_game(
         i += 1;
     }
 
+    // Trace the frame just drawn, then draw it once more with that light.
+    if let Some(trace) = trace {
+        let r = view.spatial_mut().ok_or("pathTrace needs a scene with a perspective camera")?;
+        let present = |r: &mut Renderer, keep: bool| present_spatial(r, game, false, keep, 0);
+        settled.trace = Some(trace_view(r, game, trace, &present, cancelled, progress)?);
+    }
+
     let image = view
         .take_capture()?
         .ok_or("No captured frame available after draw")?;
@@ -2399,7 +2511,7 @@ fn draw_view_with_game(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_view(
+pub(super) fn draw_view(
     active: &mut Active,
     way: &mut Option<Way>,
     spec: &Value,
@@ -2409,6 +2521,7 @@ fn draw_view(
     clip: bool,
     jitter: bool,
     debug: u32,
+    trace: Option<Trace<'_>>,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<(Image8, Value, Settled)> {
@@ -2432,6 +2545,7 @@ fn draw_view(
         clip,
         jitter,
         debug,
+        trace,
         cancelled,
         progress,
     )
@@ -2575,6 +2689,7 @@ fn run_sweep(
                 false,
                 jitter,
                 0,
+                None,
                 cancelled,
                 progress,
             )?;

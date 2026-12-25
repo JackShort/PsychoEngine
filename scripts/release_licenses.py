@@ -28,10 +28,14 @@ WORKSPACE_MANIFESTS = {
     "render": "crates/render/Cargo.toml",
     "desktop": "crates/desktop/Cargo.toml",
     "pe-macros": "crates/pe-macros/Cargo.toml",
+    "unwrap": "crates/unwrap/Cargo.toml",
+    "pe-modeler": "plugins/modeler/Cargo.toml",
+    "pe-fluid-studio": "plugins/fluid-studio/Cargo.toml",
     "pe-ocean": "plugins/ocean/Cargo.toml",
     "pe-atmosphere": "plugins/atmosphere/Cargo.toml",
     "pe-vfx": "plugins/vfx/Cargo.toml",
     "pe-cloth": "plugins/cloth/Cargo.toml",
+    "pe-light-baker": "plugins/light-baker/Cargo.toml",
     "pe-fluids": "plugins/fluids/Cargo.toml",
     "pe-vegetation": "plugins/vegetation/Cargo.toml",
     "pe-audio": "plugins/audio/Cargo.toml",
@@ -70,7 +74,7 @@ ISSUES = {
     "embeddedNotice": "Review the bundled native library notice in the indicated crate.",
 }
 # This is a filter for unfamiliar declarations, never a choice of license.
-KNOWN = set("""MIT MIT-0 Apache-2.0 ISC BSD-2-Clause BSD-3-Clause 0BSD Zlib
+KNOWN = set("""MIT MIT-0 Apache-2.0 ISC BSD-2-Clause BSD-3-Clause 0BSD BSL-1.0 Zlib
 Unicode-3.0 Unlicense LLVM-exception CC0-1.0 OFL-1.1 Ubuntu-font-1.0
 CDLA-Permissive-2.0 AND OR WITH""".split())
 
@@ -734,7 +738,7 @@ def bundled_notices(book, root):
     directory = root / "licenses"
     catalog = read_local(directory / "third-party.json")
     require(not directory.is_symlink() and
-            digest(catalog) == "42ccc34084aec9e2ad441909a67647ec833f5f6667ad7f9b382facfd72a02dd6",
+            digest(catalog) == "51552a241b68fc83a500d0b446a0bcc71ecdb7416628cd1e62acd4a1d40314eb",
             "review third-party.json and its source pins")
     inputs = exact(document(catalog), "schema", "records", "related")
     book.put("third-party.json", catalog)

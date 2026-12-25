@@ -1,0 +1,297 @@
+//! What a recipe describes, as plain data. Metres, seconds, Y up. Heat is in
+//! kelvin above the air, and one unit of smoke or fuel is as thick as the
+//! recipe's source makes it.
+use serde::{Deserialize, Serialize};
+
+pub type V3 = [f32; 3];
+
+/// Everything that decides a simulation. The same document, engine and
+/// graphics card give the same volume, to the bit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Doc {
+    /// Edge of a cell in metres.
+    pub cell: f32,
+    /// How long the simulation is, after `warm`.
+    pub seconds: f32,
+    pub fps: f32,
+    pub seed: u32,
+    /// Seconds that run before the first picture.
+    pub warm: f32,
+    /// Bytes on the graphics card, in MiB.
+    pub memory: Option<u32>,
+    /// Temperature of the air in kelvin.
+    pub air: f32,
+    /// Height of a floor that nothing passes.
+    pub ground: Option<f32>,
+    pub wind: V3,
+    pub gas: Gas,
+    pub burning: Burning,
+    pub turbulence: Noise,
+    pub breakup: Noise,
+    pub sources: Vec<Source>,
+    pub colliders: Vec<Collider>,
+    pub forces: Vec<Force>,
+    pub repeat: Option<Repeat>,
+    pub look: Look,
+}
+impl Default for Doc {
+    fn default() -> Self {
+        Self {
+            cell: 0.02,
+            seconds: 4.,
+            fps: 24.,
+            seed: 1,
+            warm: 0.,
+            memory: None,
+            air: 293.,
+            ground: None,
+            wind: [0.; 3],
+            gas: Gas::default(),
+            burning: Burning::default(),
+            turbulence: Noise { strength: 0., scale: 0.2, speed: 1. },
+            breakup: Noise { strength: 0., scale: 0.05, speed: 2. },
+            sources: vec![],
+            colliders: vec![],
+            forces: vec![],
+            repeat: None,
+            look: Look::default(),
+        }
+    }
+}
+impl Doc {
+    /// Frames of the finished piece. A loop ends one frame before it starts
+    /// again.
+    pub fn frames(&self) -> u32 {
+        let seconds = self.repeat.as_ref().map_or(self.seconds, |r| r.seconds);
+        ((seconds * self.fps).round() as u32).max(1)
+    }
+    pub fn warm_frames(&self) -> u32 {
+        (self.warm * self.fps).round() as u32
+    }
+    pub fn burns(&self) -> bool {
+        self.sources.iter().any(|s| s.fuel > 0.)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Gas {
+    /// 1 is the lift that hot air has.
+    pub lift: f32,
+    /// How much smoke pulls down, as a share of gravity for each unit.
+    pub weight: f32,
+    /// Share of the smoke that goes each second.
+    pub fade: f32,
+    /// Share of the heat lost to the air each second, apart from glowing.
+    pub cool: f32,
+    /// Strength that is given back to small whirls, by vorticity confinement.
+    pub swirl: f32,
+    /// Share of the speed lost each second.
+    pub drag: f32,
+}
+impl Default for Gas {
+    fn default() -> Self {
+        Self { lift: 1., weight: 0., fade: 0., cool: 0.1, swirl: 1., drag: 0. }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Burning {
+    /// Share of the fuel that burns each second once it is hot.
+    pub rate: f32,
+    /// Kelvin above the air at which fuel catches fire.
+    pub ignition: f32,
+    /// Kelvin that a unit of fuel adds.
+    pub heat: f32,
+    /// Smoke that a unit of fuel leaves.
+    pub soot: f32,
+    /// Volume that a unit of fuel becomes, beyond its own.
+    pub expand: f32,
+    /// Seconds that young soot goes on glowing.
+    pub flame: f32,
+    /// How fast glowing gas cools, in kelvin a second at 2000 K.
+    pub glow: f32,
+    /// How much fuel waits for air: 0 burns all through, 1 only at its edge.
+    pub smother: f32,
+}
+impl Default for Burning {
+    fn default() -> Self {
+        Self { rate: 6., ignition: 300., heat: 1700., soot: 0.2, expand: 1., flame: 0.25, glow: 2500., smother: 0.7 }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Noise {
+    /// Metres per second each second.
+    pub strength: f32,
+    /// Size of the largest whirls in metres.
+    pub scale: f32,
+    /// How often the pattern changes each second.
+    pub speed: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Shape {
+    Sphere { radius: f32 },
+    /// Whole edge lengths.
+    Box { size: V3 },
+    /// Along y. `height` is between the ends of its middle line.
+    Capsule { radius: f32, height: f32 },
+    /// Flat on the ground, about y.
+    Ring { radius: f32, thick: f32 },
+    /// Standing on its base, from `radius` to `top`.
+    Cone { radius: f32, top: f32, height: f32 },
+}
+impl Shape {
+    /// Radius of a ball about its middle that holds it.
+    pub fn reach(&self) -> f32 {
+        match *self {
+            Self::Sphere { radius } => radius,
+            Self::Box { size } => glam::Vec3::from(size).length() * 0.5,
+            Self::Capsule { radius, height } => radius + height * 0.5,
+            Self::Ring { radius, thick } => radius + thick,
+            Self::Cone { radius, top, height } => (radius.max(top).powi(2) + height * height * 0.25).sqrt(),
+        }
+    }
+}
+/// A shape and where it is. A triangle mesh with a distance field of its own
+/// will be one more way to fill a `Body`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Body {
+    pub shape: Shape,
+    pub at: V3,
+    /// Degrees about x, then y, then z.
+    pub turn: V3,
+    /// Places by time, which `at` is added to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<Key>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Key {
+    pub time: f32,
+    pub at: V3,
+}
+impl Body {
+    /// Place and speed at a time. The way between keys is a smooth curve.
+    pub fn place(&self, time: f32) -> (glam::Vec3, glam::Vec3) {
+        let base = glam::Vec3::from(self.at);
+        let k = &self.path;
+        let Some((first, last)) = k.first().zip(k.last()) else { return (base, glam::Vec3::ZERO) };
+        if time <= first.time || k.len() == 1 {
+            return (base + glam::Vec3::from(first.at), glam::Vec3::ZERO);
+        }
+        if time >= last.time {
+            return (base + glam::Vec3::from(last.at), glam::Vec3::ZERO);
+        }
+        let i = k.iter().rposition(|k| k.time <= time).unwrap_or(0).min(k.len() - 2);
+        let at = |j: usize| glam::Vec3::from(k[j].at);
+        let slope = |j: usize| {
+            let (a, b) = (j.saturating_sub(1), (j + 1).min(k.len() - 1));
+            (at(b) - at(a)) / (k[b].time - k[a].time).max(1e-6)
+        };
+        let span = (k[i + 1].time - k[i].time).max(1e-6);
+        let t = (time - k[i].time) / span;
+        let (p, q, m, n) = (at(i), at(i + 1), slope(i) * span, slope(i + 1) * span);
+        let (t2, t3) = (t * t, t * t * t);
+        let here = p * (2. * t3 - 3. * t2 + 1.) + m * (t3 - 2. * t2 + t) + q * (3. * t2 - 2. * t3) + n * (t3 - t2);
+        let speed = (p * (6. * t2 - 6. * t) + m * (3. * t2 - 4. * t + 1.) + q * (6. * t - 6. * t2) + n * (3. * t2 - 2. * t)) / span;
+        (base + here, speed)
+    }
+    pub fn rotation(&self) -> glam::Quat {
+        let [x, y, z] = self.turn.map(f32::to_radians);
+        glam::Quat::from_euler(glam::EulerRot::ZYX, z, y, x)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Source {
+    pub name: String,
+    pub body: Body,
+    /// What the gas inside the shape is kept at, or, with `add`, what it gets
+    /// each second.
+    pub smoke: f32,
+    pub heat: f32,
+    pub fuel: f32,
+    pub add: bool,
+    /// Speed given to the gas in metres per second.
+    pub velocity: V3,
+    /// Speed away from the middle of the shape.
+    pub spread: f32,
+    /// Volume pushed out each second, as a share of the shape's own.
+    pub pressure: f32,
+    pub start: f32,
+    pub stop: Option<f32>,
+    /// How ragged the shape is, 0 to 1, and the size of the tatters.
+    pub rough: f32,
+    pub grain: f32,
+    /// How often the tatters change each second.
+    pub flicker: f32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Collider {
+    pub name: String,
+    pub body: Body,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Force {
+    pub kind: ForceKind,
+    pub at: V3,
+    /// The axis of a vortex, or the way of a push.
+    pub axis: V3,
+    /// Metres per second each second, or for `drag` the share each second.
+    pub strength: f32,
+    pub radius: f32,
+    pub start: f32,
+    pub stop: Option<f32>,
+    /// How fast a shock runs in metres per second.
+    pub speed: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForceKind {
+    Push,
+    Vortex,
+    Attract,
+    Drag,
+    Shock,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Repeat {
+    pub seconds: f32,
+    /// Seconds before the end in which the gas is led back to the start.
+    pub blend: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Day,
+    Dusk,
+    Night,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Look {
+    /// Share of light that smoke scatters on, linear.
+    pub smoke: V3,
+    /// Optical depth of a metre of smoke of thickness 1.
+    pub density: f32,
+    /// Brightness of the fire. 1 is a wood fire.
+    pub glow: f32,
+    /// Added to the temperature of the gas when its color is found.
+    pub warmer: f32,
+    /// None picks one for what the recipe makes.
+    pub stage: Option<Stage>,
+    pub exposure: f32,
+}
+impl Default for Look {
+    fn default() -> Self {
+        Self { smoke: [0.82; 3], density: 12., glow: 1., warmer: 0., stage: None, exposure: 1. }
+    }
+}

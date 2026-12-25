@@ -1,7 +1,7 @@
 use super::*;
 #[path = "query_index.rs"]
 mod index;
-pub use index::QueryIndex;
+pub use index::{Nearby, QueryIndex};
 pub(crate) use index::{FrameQueries, ScanStats};
 pub(super) use index::{FixedCache, FrameTree, Numbered};
 
@@ -60,6 +60,14 @@ pub struct QueryFilter {
     /// hit evaluation across bodies and animated hit regions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtick: Option<f32>,
+}
+impl QueryFilter {
+    pub(super) fn admits(&self, id: &str, body: &Body) -> bool {
+        body.layer & self.mask != 0
+            && body.mask & self.layer != 0
+            && (self.sensors || !body.sensor)
+            && self.ignore.as_deref() != Some(id)
+    }
 }
 impl Default for QueryFilter {
     fn default() -> Self {

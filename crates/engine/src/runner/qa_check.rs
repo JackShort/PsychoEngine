@@ -1372,6 +1372,10 @@ fn audit_controls(p: &Project, audit: &mut Audit) -> Value {
         }
     };
 
+    if let Err(err) = interface::controls::check(controls_src) {
+        audit.push("warning", "unread_control_field", "controls", err, "See schema.describe play.controls for the fields.");
+    }
+
     let bindings = resolved["bindings"].as_array().cloned().unwrap_or_default();
     let mut declared_ids = BTreeSet::new();
     let mut declared_actions = BTreeSet::new();

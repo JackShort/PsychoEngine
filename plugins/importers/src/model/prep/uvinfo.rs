@@ -318,7 +318,7 @@ pub(super) struct Analysis {
 impl Analysis {
     pub fn read(data: &Imported, fine: bool) -> Result<Self> {
         let triangles = if fine && data.model.detail.is_some() {
-            data.detail.indices.len() / 3
+            data.model.fine_triangles()
         } else {
             data.stream.indices.len() / 3
         };

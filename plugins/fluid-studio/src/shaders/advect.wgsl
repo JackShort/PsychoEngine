@@ -1,0 +1,108 @@
+// Gas and speed drift with the flow. A step there, the same step back, and the
+// difference between the two halves the error (Selle, Fedkiw, Kim, Liu and
+// Rossignac 2008). The result stays between the values it came from.
+@group(0) @binding(4) var<storage,read> flow:array<vec4f>;
+@group(0) @binding(5) var<storage,read> from_:array<vec4f>;
+@group(0) @binding(6) var<storage,read> there:array<vec4f>;
+@group(0) @binding(7) var<storage,read_write> to:array<vec4f>;
+@group(0) @binding(8) var<storage,read> kinds:array<u32>;
+
+// Positions are in cells from the corner of a brick.
+struct Corner{base:vec3i,f:vec3f}
+fn corner(p:vec3f)->Corner{let q=floor(p);return Corner(vec3i(q),p-q);}
+fn weight(f:vec3f,k:i32)->f32{
+ let w=select(1.-f,f,vec3<bool>((k&1)!=0,(k&2)!=0,(k&4)!=0));return w.x*w.y*w.z;
+}
+fn offset(k:i32)->vec3i{return vec3i(k&1,(k>>1u)&1,k>>2u);}
+fn speed_of(i:u32,a:u32)->f32{return select(flow[i][a],step.wind[a],i<512u);}
+fn along(b:u32,p:vec3f,a:u32)->f32{
+ var q=p-.5;q[a]+=.5;
+ let c=corner(q);var sum=0.;
+ for(var k=0;k<8;k++){sum+=weight(c.f,k)*speed_of(cell(b,c.base+offset(k)),a);}
+ return sum;
+}
+fn speed(b:u32,p:vec3f)->vec3f{return vec3f(along(b,p,0u),along(b,p,1u),along(b,p,2u));}
+// Where what is at `p` after `way` steps was, by the midpoint rule. Steps are
+// chosen so that nothing crosses a whole brick.
+fn trace(b:u32,p:vec3f,own:vec3f,way:f32)->vec3f{
+ let k=way*step.dt/step.h;
+ let half_way=clamp(.5*k*own,vec3f(-3.5),vec3f(3.5));
+ // The air outside is taken to stand still. Asked for its speed, a draught
+ // would seem to come from where it is, and keep its strength for ever.
+ var v=own;
+ if kinds[cell(b,vec3i(floor(p-half_way)))]!=AIR{v=speed(b,p-half_way);}
+ return p-clamp(k*v,vec3f(-7.),vec3f(7.));
+}
+struct Mix{value:vec4f,low:vec4f,high:vec4f}
+// Solid cells hold no gas, and must not take any from their neighbors.
+fn gas_at(b:u32,p:vec3f,back:bool)->Mix{
+ let c=corner(p-.5);var sum=vec4f(0.);var all_of=0.;var low=vec4f(1e30);var high=vec4f(-1e30);
+ for(var k=0;k<8;k++){
+  let i=cell(b,c.base+offset(k));
+  if kinds[i]>=SOLID{continue;}
+  var v:vec4f;
+  if back{v=there[i];}else{v=from_[i];}
+  let w=weight(c.f,k);sum+=w*v;all_of+=w;
+  low=min(low,v);high=max(high,v);
+ }
+ if all_of<1e-4{return Mix(vec4f(0.),vec4f(0.),vec4f(0.));}
+ return Mix(sum/all_of,low,high);
+}
+fn own_speed(b:u32,c:vec3i)->vec3f{
+ var v=flow[cell(b,c)].xyz;
+ for(var a=0u;a<3u;a++){v[a]=.5*(v[a]+speed_of(cell(b,c+AXES[a]),a));}
+ return v;
+}
+@compute @workgroup_size(8,8,4) fn gas_there(id:Id){
+ let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);
+ if kinds[i]>=SOLID{to[i]=vec4f(0.);return;}
+ let p=vec3f(c)+.5;
+ to[i]=gas_at(b,trace(b,p,own_speed(b,c),1.),false).value;
+}
+@compute @workgroup_size(8,8,4) fn gas_back(id:Id){
+ let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);
+ if kinds[i]>=SOLID{to[i]=vec4f(0.);return;}
+ let p=vec3f(c)+.5;let own=own_speed(b,c);
+ let came=gas_at(b,trace(b,p,own,1.),false);
+ let again=gas_at(b,trace(b,p,own,-1.),true).value;
+ to[i]=clamp(there[i]+.5*(from_[i]-again),came.low,came.high);
+}
+fn flow_at(b:u32,p:vec3f,a:u32,back:bool)->vec3f{
+ var q=p-.5;q[a]+=.5;
+ let c=corner(q);var sum=0.;var low=1e30;var high=-1e30;
+ for(var k=0;k<8;k++){
+  let i=cell(b,c.base+offset(k));
+  var v=step.wind[a];
+  if i>=512u{if back{v=there[i][a];}else{v=from_[i][a];}}
+  sum+=weight(c.f,k)*v;low=min(low,v);high=max(high,v);
+ }
+ return vec3f(sum,low,high);
+}
+// The whole speed at the middle of a low side.
+fn side_speed(b:u32,c:vec3i,a:u32)->vec3f{
+ var v=vec3f(0.);
+ for(var k=0u;k<3u;k++){
+  if k==a{v[k]=flow[cell(b,c)][k];continue;}
+  let d=c-AXES[a];
+  v[k]=.25*(speed_of(cell(b,c),k)+speed_of(cell(b,c+AXES[k]),k)+speed_of(cell(b,d),k)+speed_of(cell(b,d+AXES[k]),k));
+ }
+ return v;
+}
+@compute @workgroup_size(8,8,4) fn flow_there(id:Id){
+ let b=brick(id);if b<2u{return;}let c=spot(id);var out=vec4f(0.);
+ for(var a=0u;a<3u;a++){
+  var p=vec3f(c)+.5;p[a]-=.5;
+  out[a]=flow_at(b,trace(b,p,side_speed(b,c,a),1.),a,false).x;
+ }
+ to[b*512u+inside(c)]=out;
+}
+@compute @workgroup_size(8,8,4) fn flow_back(id:Id){
+ let b=brick(id);if b<2u{return;}let c=spot(id);let i=b*512u+inside(c);var out=vec4f(0.);
+ for(var a=0u;a<3u;a++){
+  var p=vec3f(c)+.5;p[a]-=.5;let own=side_speed(b,c,a);
+  let came=flow_at(b,trace(b,p,own,1.),a,false);
+  let again=flow_at(b,trace(b,p,own,-1.),a,true).x;
+  out[a]=clamp(there[i][a]+.5*(from_[i][a]-again),came.y,came.z);
+ }
+ to[i]=out;
+}

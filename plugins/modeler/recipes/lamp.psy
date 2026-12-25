@@ -1,0 +1,60 @@
+// A sprung desk lamp. Joints are plain points, and rods run between them.
+const { reach } = params({ reach: { value: 0.36, min: 0.28, max: 0.6, about: "length of each arm in metres" } })
+const paint = material("enamel", "paint", { color: "#2f5d50", roughness: 0.35, wear: 0.2 })
+const steel = material("steel", { roughness: 0.3 })
+const black = material("rubber")
+const light = material("bulb", "plastic", { color: "#fff3d6", glow: "#ffd9a0", strength: 2 })
+
+const shoulder = [0, 0.085, 0.03]
+const elbow = vec.add(shoulder, [0, reach * 0.94, reach * 0.34])
+const wrist = vec.add(elbow, [0, reach * 0.5, -reach * 0.87])
+
+// A pivot across the lamp, with a cap on each end.
+function knuckle(at, width) {
+  const pin = cylinder({ radius: mm(9), height: width, axis: "x" }).bevel("all", mm(1.5))
+  const cap = cylinder({ radius: mm(13), height: mm(6), axis: "x" }).bevel("all", mm(2))
+  return union(pin, cap.against(pin, "right"), cap.against(pin, "left")).at(at).paint(steel)
+}
+// Two parallel rods with a spring stretched between cross pins.
+function arm(from, to) {
+  const rod = sweep(mm(4), [from, to]).move({ x: mm(13) }).mirror("x")
+  const along = vec.sub(to, from)
+  const coils = vec.length(along) * 0.42
+  const spring = sweep(mm(1), helix(mm(5), coils / 22, 22)).at([0, 0, 0]).facing(along, "top").at(vec.mix(from, to, 0.32))
+  const clamp = box(mm(34), mm(10), mm(12)).bevel("all", mm(2)).facing(along, "top").at(vec.mix(from, to, 0.6))
+  const pin = (t) => cylinder({ radius: mm(2.5), height: mm(28), axis: "x" }).at(vec.mix(from, to, t))
+  return union(rod, spring, pin(0.12), pin(0.52)).paint(steel).add(clamp.paint(paint))
+}
+
+const foot = revolve(outline([
+  [0, 0], [0.095, 0], arc([0.1, 0.004], [0.097, 0.012]), curve([[0.07, 0.03], [0.03, 0.03]], [0.022, 0.045]), [0, 0.045],
+])).paint(paint)
+const pad = cylinder({ radius: 0.09, height: mm(4) }).under(foot, { gap: -mm(2) }).paint(black)
+const fork = box(mm(46), mm(74), mm(20)).cut(box(mm(34), mm(60), mm(40)).move({ y: mm(26) }), "slot").bevel("vertical", mm(2.5)).at([0, shoulder[1] - mm(24), shoulder[2]]).paint(paint)
+const button = cylinder({ radius: mm(9), height: mm(8) }).bevel("top", mm(2)).on(foot, { align: "front", inset: cm(3), gap: -mm(4) }).paint(black)
+const cable = sweep(mm(3), spline([[0, 0.008, 0.085], [0, 0.008, 0.13], [0.03, 0.004, 0.17], [0.09, 0.004, 0.19]])).paint(black)
+// The foot hides a weight, so that the lamp stands with its arm out.
+const base = part("base", [foot, pad, fork, button, cable], { collider: "box", mass: 1.8 })
+
+const lower = part("lower_arm", [arm(shoulder, elbow), knuckle(shoulder, mm(50))],
+  { parent: base, joint: hinge({ axis: "x", at: shoulder, limits: [-40, 60] }), touches: [base] })
+const upper = part("upper_arm", [arm(elbow, wrist), knuckle(elbow, mm(34))],
+  { parent: lower, joint: hinge({ axis: "x", at: elbow, limits: [-60, 60] }), touches: [lower] })
+
+// The shade is drawn around its own pivot at [0, 0, 0], then aimed and moved.
+const wall = mm(2)
+const bell = revolve(outline([
+  [0, -0.02], [0.028, -0.02], curve([[0.034, -0.06], [0.045, -0.075]], [0.085, -0.14]), [0.085 - wall, -0.14],
+  curve([[0.043, -0.077], [0.032, -0.062]], [0.026, -0.024]), [0, -0.024],
+])).bevel("convex", mm(0.6))
+const collar = cylinder({ radius: mm(20), height: mm(26) }).bevel("top", mm(4)).move({ y: -mm(14) })
+const bulb = union(sphere(0.026).move({ y: -0.085 }), cylinder({ radius: 0.013, height: 0.05 }).move({ y: -0.048 }))
+const head = union(bell.paint(paint), collar.paint(paint), bulb.paint(light)).facing([0, -1, -0.55], "bottom").move(wrist)
+part("shade", [head, knuckle(wrist, mm(34))],
+  { parent: upper, joint: hinge({ axis: "x", at: wrist, limits: [-60, 60] }), touches: [upper], sockets: { light: { at: wrist, accepts: ["light"] } } })
+
+clip("nod", { seconds: 2, loop: true, tracks: {
+  upper_arm: [[0, 0, "smooth"], [1, -12, "smooth"], [2, 0]],
+  shade: [[0, 0, "smooth"], [0.6, 20, "smooth"], [2, 0]],
+} })
+budget({ triangles: 30000, size: [0.25, 0.7, 0.5] })

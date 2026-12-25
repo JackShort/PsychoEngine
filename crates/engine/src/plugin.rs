@@ -6,12 +6,13 @@
 //! declarations, and transactional store without secondary VMs or ABI marshalling.
 use crate::{
     error::fault,
-    registry::Command,
+    jobs::JobKind,
+    registry::{Command, GUIDE_SECTIONS},
     service::{GRANTS, Service},
     store::{Db, Session},
 };
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -190,6 +191,8 @@ impl SchemaDef {
 #[derive(Default, Clone, Debug)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, CommandDef>,
+    patches: BTreeSet<&'static str>,
+    pictures: BTreeSet<&'static str>,
 }
 
 impl CommandRegistry {
@@ -268,6 +271,40 @@ impl CommandRegistry {
 
         self.commands.insert(cmd.name.to_string(), cmd);
         Ok(())
+    }
+
+    /// These commands also work as operations of `scene.patch`, where
+    /// [`AuthorPlugin::patch_op`] or [`AuthorPlugin::patch_op_value`] handles
+    /// them. A command that builds, imports or cooks only runs on its own.
+    pub fn in_patch(&mut self, names: &[&'static str]) -> Result<()> {
+        for &name in names {
+            ensure!(
+                self.get(name).is_some_and(|c| c.effect == "edit"),
+                "{name} cannot be an operation of scene.patch, because no edit command has that name"
+            );
+            self.patches.insert(name);
+        }
+        Ok(())
+    }
+
+    /// The answers of these commands can hold `thumbnails` and `previews`,
+    /// which a host shows beside the text.
+    pub fn with_pictures(&mut self, names: &[&'static str]) -> Result<()> {
+        for &name in names {
+            ensure!(self.get(name).is_some(), "{name} cannot give pictures, because no command has that name");
+            self.pictures.insert(name);
+        }
+        Ok(())
+    }
+
+    /// Whether `scene.patch` takes `name`.
+    pub fn patches(&self, name: &str) -> bool {
+        self.patches.contains(name)
+    }
+
+    /// Whether the answer of `name` can hold pictures.
+    pub fn pictures(&self, name: &str) -> bool {
+        self.pictures.contains(name)
     }
 
     pub fn get(&self, name: &str) -> Option<&CommandDef> {
@@ -363,9 +400,34 @@ impl SchemaRegistry {
     }
 }
 
+/// One side of a three-way merge.
+#[derive(Clone, Copy)]
+pub struct Point<'a> {
+    pub project: &'a Project,
+    pub revision: &'a str,
+}
+/// What a plugin sees of a merge or a revert.
+#[derive(Clone, Copy)]
+pub struct Merge<'a> {
+    pub db: &'a Db,
+    pub session: &'a Session,
+    /// What the caller gave. A revert has `undo`, the revision before the one
+    /// that is taken back.
+    pub args: &'a Value,
+    pub base: Point<'a>,
+    pub ours: Point<'a>,
+    pub theirs: Point<'a>,
+}
+/// Both sides after a plugin made them agree about what it owns.
+pub struct Joined<'a> {
+    pub ours: Project,
+    pub theirs: Project,
+    /// Runs on the project that comes out, and returns fields for the answer.
+    pub finish: Box<dyn FnOnce(&mut Project) -> Result<Map<String, Value>> + 'a>,
+}
 /// The plugins of this repository and the families that their commands and
-/// patch operations begin with. An engine built without one of them can still
-/// name it.
+/// patch operations begin with, or whole commands of a family that is not theirs
+/// alone. An engine built without one of them can still name it.
 const FAMILIES: &[(PluginId, &[&str])] = &[
     ("atmosphere", &["atmosphere"]),
     ("audio", &["audio"]),
@@ -374,8 +436,12 @@ const FAMILIES: &[(PluginId, &[&str])] = &[
     ("cloth", &["cloth"]),
     ("crowds", &["crowds"]),
     ("destruction", &["destruction"]),
+    ("fluid-studio", &["fluid"]),
     ("fluids", &["fluids"]),
     ("importers", &["fab", "models"]),
+    // The rest of this family belongs to the engine.
+    ("light-baker", &["scene.bake", "scene.bakes"]),
+    ("modeler", &["model"]),
     ("navigation", &["navigation"]),
     ("network", &["network"]),
     ("npc", &["npc"]),
@@ -391,6 +457,12 @@ const FAMILIES: &[(PluginId, &[&str])] = &[
 /// Authoring-side trait implemented by Tier 1 compiled plugin crates.
 pub trait AuthorPlugin: Send + Sync + 'static {
     fn id(&self) -> PluginId;
+
+    /// Plugins that this one cannot work without. The host registers them
+    /// first, and registration fails if one is missing.
+    fn requires(&self) -> &'static [PluginId] {
+        &[]
+    }
 
     fn register_commands(&self, _reg: &mut CommandRegistry) -> Result<()> {
         Ok(())
@@ -479,6 +551,63 @@ pub trait AuthorPlugin: Send + Sync + 'static {
 
     /// Optional hook to enrich a command's example payload in `describe`.
     fn enrich_example(&self, _name: &str, _example: &mut Value) {}
+
+    /// Fill in what follows from the arguments of one of its own commands,
+    /// before they are checked.
+    fn complete_args(&self, _name: &str, _args: &mut Value) {}
+
+    /// Topics of `guide`. The first is the way in, and every guide lists it.
+    /// Topics that share a first word are a family, such as `sails` and
+    /// `sails knots`, of which a search puts no more than three first.
+    fn topics(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The text of a topic. It may also know topics and spellings that
+    /// `topics` leaves out.
+    fn guide(&self, _topic: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Words to look for too when somebody searches for `phrase`, which is in
+    /// lower case. `words` are its words without the small ones.
+    fn search_words(&self, _phrase: &str, _words: &[&str]) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// How jobs of `operation` run, for one of its own commands that queues
+    /// them with [`crate::jobs::submit`].
+    fn job(&self, _operation: &str) -> Option<JobKind> {
+        None
+    }
+
+    /// Merge what the plugin owns by its own rules. The rest merges field by
+    /// field, and so does everything when this returns `None`.
+    fn merge<'a>(&self, _merge: Merge<'a>) -> Result<Option<Joined<'a>>> {
+        Ok(None)
+    }
+
+    /// Make a kit of a file that is not a manifest. `None` if the file is not
+    /// for this plugin.
+    fn read_kit(&self, _root: &Path, _project: &Project, _path: &str) -> Option<Result<Value>> {
+        None
+    }
+
+    /// Check its part of a kit, with every check of the project.
+    fn verify_kit(&self, _project: &Project, _kit: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// A longer trial, once, when `kit.apply` has added the kit. Returns
+    /// fields for the answer. An error keeps the kit out.
+    fn try_kit(&self, _project: &Project, _kit: &Value) -> Result<Map<String, Value>> {
+        Ok(Map::new())
+    }
+
+    /// Fields for the kit's row in `kit.list`.
+    fn describe_kit(&self, _id: &str, _kit: &Value) -> Map<String, Value> {
+        Map::new()
+    }
 }
 
 /// Returns `true` when `plugin_id` is enabled in `project.game.plugin_configs`.
@@ -516,6 +645,17 @@ impl AuthorPluginRegistry {
             !self.plugins.contains_key(id),
             "duplicate author plugin registration: {id}"
         );
+
+        for need in plugin.requires() {
+            ensure!(
+                self.plugins.contains_key(need),
+                "the plugin {id} needs the plugin {need}. Link it and register it first"
+            );
+        }
+        let topics = self.topics().chain(GUIDE_SECTIONS).copied().collect::<BTreeSet<_>>();
+        for topic in plugin.topics() {
+            ensure!(!topics.contains(topic), "the plugin {id} offers the guide topic {topic:?}, which exists");
+        }
 
         let mut next_commands = self.commands.clone();
         let mut next_schemas = self.schemas.clone();
@@ -568,7 +708,7 @@ impl AuthorPluginRegistry {
     /// engine was built without it.
     pub fn left_out(&self, operation: &str) -> Option<PluginId> {
         let family = operation.split('.').next().unwrap_or_default();
-        let (plugin, _) = FAMILIES.iter().find(|(_, families)| families.contains(&family))?;
+        let (plugin, _) = FAMILIES.iter().find(|(_, families)| families.contains(&family) || families.contains(&operation))?;
         (!self.contains(plugin)).then_some(*plugin)
     }
 
@@ -737,6 +877,75 @@ impl AuthorPluginRegistry {
             plugin.enrich_example(name, example);
         }
     }
+
+    pub fn complete_args(&self, name: &str, args: &mut Value) {
+        for plugin in self.plugins.values() {
+            plugin.complete_args(name, args);
+        }
+    }
+
+    /// The guide topics of all plugins.
+    pub fn topics(&self) -> impl Iterator<Item = &'static &'static str> {
+        self.plugins.values().flat_map(|p| p.topics())
+    }
+
+    /// The first topic of each plugin that has some.
+    pub fn first_topics(&self) -> impl Iterator<Item = &'static &'static str> {
+        self.plugins.values().filter_map(|p| p.topics().first())
+    }
+
+    pub fn guide(&self, topic: &str) -> Option<&'static str> {
+        self.plugins.values().find_map(|p| p.guide(topic))
+    }
+
+    pub fn search_words(&self, phrase: &str, words: &[&str]) -> Vec<&'static str> {
+        self.plugins.values().flat_map(|p| p.search_words(phrase, words)).copied().collect()
+    }
+
+    pub fn job(&self, operation: &str) -> Option<JobKind> {
+        self.plugins.values().find_map(|p| p.job(operation))
+    }
+
+    /// Merge two branches: first what plugins own, by their rules, then the
+    /// rest by field. Returns the project and fields for the answer.
+    pub fn merge(&self, merge: Merge<'_>) -> Result<(Project, Map<String, Value>)> {
+        self.merge_from(&mut self.plugins.values(), merge)
+    }
+
+    fn merge_from(&self, rest: &mut dyn Iterator<Item = &Arc<dyn AuthorPlugin>>, merge: Merge<'_>) -> Result<(Project, Map<String, Value>)> {
+        while let Some(plugin) = rest.next() {
+            let Some(Joined { ours, theirs, finish }) = plugin.merge(merge)? else { continue };
+            let next = Merge {
+                ours: Point { project: &ours, ..merge.ours },
+                theirs: Point { project: &theirs, ..merge.theirs },
+                ..merge
+            };
+            let (mut project, mut answer) = self.merge_from(rest, next)?;
+            answer.extend(finish(&mut project)?);
+            return Ok((project, answer));
+        }
+        Ok((crate::change::merge(merge.base.project, merge.ours.project, merge.theirs.project)?, Map::new()))
+    }
+
+    pub fn read_kit(&self, root: &Path, project: &Project, path: &str) -> Option<Result<Value>> {
+        self.plugins.values().find_map(|p| p.read_kit(root, project, path))
+    }
+
+    pub fn verify_kit(&self, project: &Project, kit: &Value) -> Result<()> {
+        self.plugins.values().try_for_each(|p| p.verify_kit(project, kit))
+    }
+
+    pub fn try_kit(&self, project: &Project, kit: &Value) -> Result<Map<String, Value>> {
+        let mut out = Map::new();
+        for plugin in self.plugins.values() {
+            out.extend(plugin.try_kit(project, kit)?);
+        }
+        Ok(out)
+    }
+
+    pub fn describe_kit(&self, id: &str, kit: &Value) -> Map<String, Value> {
+        self.plugins.values().flat_map(|p| p.describe_kit(id, kit)).collect()
+    }
 }
 
 fn global_store() -> &'static RwLock<Arc<AuthorPluginRegistry>> {
@@ -750,7 +959,7 @@ pub fn register_global_author_plugin<P: AuthorPlugin>(plugin: P) {
     if reg.get(plugin.id()).is_none() {
         Arc::make_mut(&mut reg)
             .register(plugin)
-            .expect("valid compiled author plugin registration");
+            .unwrap_or_else(|e| panic!("cannot register an author plugin: {e}"));
     }
 }
 

@@ -36,6 +36,12 @@ pe --session "$SID" render.capture --camera '$game' --duration 22 --audio true -
 pe --session "$SID" job.status "$JOB"
 ```
 
+For a picture with exact light, soft shadows, reflections of everything and real refraction, add `pathTrace:true` or its settings to a still. It is slow and never what players see. Read `pathTrace[0].notTraced` in the result before you trust it: it names what the picture leaves out. The first picture of a project compiles its shader, 10 to 30 seconds. `film.*` and `runtime.capture` take the same setting. It needs the native authoring player: run `./scripts/native.sh` once. See `docs/path-tracer.md`.
+
+```sh
+pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[1280,720]' --path-trace '{"samples":256,"denoise":true}' --key traced-1
+```
+
 Use `await render.compare(before,after)` for equal-size images. A fail verdict reports visible differences, which may be intended. Check `conditionsMatch`, `mismatches` and `difference.changed`. CLI preview paths point to project-local evidence (`previews`, `videoPath`, `audioPath`). MCP includes up to four recent JPEG thumbnails for image-only models plus `resource_link` references (`video/mp4`, `video/webm`, `audio/wav`) on MCP 2025-06-18+ so native video/audio models can consume clips directly. Use `artifact.read` for original bytes. Direct CLI examples follow.
 
 ```sh
@@ -79,7 +85,23 @@ return {capture: frame.data, pixel, region, files}
 
 Use `passes:"all"` for the complete renderer set, including cost, velocity, wireframe and `skin`, which shows how thin skin is and how much of its scattering the screen pass takes. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. For frame comparison call `await frame.compare(previousFrame, "beauty", {threshold:2})` and inspect both differences and mismatched conditions. Return `frame.data` for JSON without methods.
 
-The PNGs are under `captures`. Read the raw `buffers` handles with `view.buffer`. Top-left pixel coordinates are zero based. Object IDs, material IDs and depths share the sight buffer. Geometry samples refer to the front surface. Particles and postprocessing can affect the displayed beauty image independently. The 96 MiB readback limit applies to all requested channels together. Reduce resolution or request fewer passes if necessary. Optional `previewStops` adjusts only the PNG displays of selected direct, indirect, specular, localRadiance, bounce, emission and fog channels by up to 12 stops in either direction.
+`previews` lists the PNG files with the beauty picture first, and `paths` gives the file of each pass by name. `captures` holds their evidence IDs. Read the raw `buffers` handles with `view.buffer`. Top-left pixel coordinates are zero based. Object IDs, material IDs and depths share the sight buffer. Geometry samples refer to the front surface. Particles and postprocessing can affect the displayed beauty image independently. The 128 MiB readback limit applies to all requested channels together. Reduce resolution or request fewer passes if necessary. Optional `previewStops` adjusts only the PNG displays of selected direct, indirect, specular, localRadiance, bounce, emission and fog channels by up to 12 stops in either direction.
+
+Look at the mesh itself when the light looks wrong. One `pass` or several `passes`, by problem:
+
+| Problem | Pass and what the fault looks like |
+|---|---|
+| Dark seams, bumps lit from the wrong side | `tangentSign`: magenta |
+| Texture mirrored, stretched, upside down | `uvChecker`: digits backwards, long squares, arrows down |
+| Texture repeats or shows a neighbour's part | `uv`: blue |
+| Faces missing, black or lit from behind | `backfaces`: red |
+| Dents, pinches, facets | `matcap`, `geomNormals`: a break in the shading |
+| Bent normal or bad normal map | `geomNormals` against `normals` |
+| Wrong shine | `roughness`, `metallic`, `ao`: 0 black, 1 white |
+| Wrong place | `position`, `depth`, `ids` |
+| Wrong light | `direct`, `indirect`, `emission` |
+
+With `pathTrace` a still gives the same passes from the path tracer. `direct`, `indirect` and `emission` then add up to the picture.
 
 CLI and MCP use `render.capture` and `render.export` with a session and unique request keys. Export takes the returned `manifest` ID and a fresh single folder name. It writes PNGs, zlib-compressed numeric buffers and frame.json with channel layouts and checksums under the project's private .engine/captures directory.
 

@@ -1116,3 +1116,66 @@ fn identical_meshes_keep_distinct_credits_after_repeated_preparation() {
         assert_eq!(credits.matches(&format!(" · {name} · ")).count(), 1, "{credits}");
     }
 }
+
+#[test]
+fn a_level_may_bring_maps_of_its_own() {
+    let root = Workspace::new();
+    let mut p = engine::project::template("blank").unwrap();
+    let geometry = json!({"parts":[{"kind":"box","color":"#d09552"},{"kind":"box","translation":[1,0,0],"color":"#205090"}]});
+    prepare(&root.0, &mut p, &args("crate", geometry, json!({"uv":{"mode":"atlas","padding":4,"bake":true}}))).unwrap();
+    let asset = p.assets["crate"].clone();
+    let bytes = assets::bytes(&root.0, &asset).unwrap();
+    let plain = decode(&asset, &bytes).unwrap();
+    let before = plain.maps.len();
+    let count = plain.imported.model.pieces.len();
+    assert!(before == 1 && count == 2);
+    let sheet = |color: [u8; 4], glow: bool| {
+        let all = |c: [u8; 4]| c.repeat(512 * 512);
+        levels::Sheet { edge: 512, color: all(color), normal: all([128, 128, 255, 255]), response: all([255, 51, 204, 255]), glow: glow.then(|| (all([80, 40, 0, 255]), 2.)) }
+    };
+    let level = |below: f32, own: &[bool], sheet: Option<levels::Sheet>| {
+        let (stream, list) = levels::finest(&plain.imported);
+        let low = |(i, own): (usize, &bool)| {
+            let some = &list[i][..6];
+            Some(levels::Low { vertices: some.iter().map(|&v| stream.vertices[v as usize]).collect(), indices: (0..6).collect(), from: some.to_vec(), sheet: own.then_some(0), finish: None })
+        };
+        levels::Level { below, pieces: own.iter().enumerate().map(low).collect(), sheets: sheet.into_iter().collect() }
+    };
+    let made = levels::with_levels(&asset, &bytes, &[level(300., &[false; 2], None), level(80., &[true, false], Some(sheet([200, 30, 30, 255], true)))]).unwrap();
+    let package = decode(&asset, &made).unwrap();
+    assert_eq!(package.maps.len(), before + 2);
+    let [a, b] = [0, 1].map(|i| &package.imported.model.pieces[i]);
+    assert_eq!((a.level_materials.len(), b.level_materials.len()), (2, 0));
+    let own = a.coarse_material();
+    assert_eq!((a.material_at(1), a.material.texture), (&a.material, Some(0)));
+    assert_eq!((own.texture, own.emissive_map, own.roughness, own.metallic, own.glow), (Some(1), Some(2), 1., 1., [2.; 3]));
+    let (color, response) = Swatches::read(&asset, &made).unwrap().unwrap().at(own.texture.unwrap(), [0.5; 2]);
+    for (got, want) in color.iter().chain(&response).zip([200, 30, 30, 255, 128, 128, 51, 204]) {
+        assert!(got.abs_diff(want) <= 3, "{color:?} {response:?}");
+    }
+    // The level alone wears its maps and brings no others.
+    let alone = decode(&asset, &levels::only(&asset, &made, 2).unwrap()).unwrap();
+    assert_eq!((alone.imported.model.pieces[0].material.texture, alone.maps.len()), (Some(1), 3));
+    assert_eq!(alone.imported.model.pieces[1].material.texture, Some(0));
+    let fine = decode(&asset, &levels::only(&asset, &made, 0).unwrap()).unwrap();
+    assert_eq!(fine.maps, plain.maps);
+    // New levels take the place of the old ones, and so do their maps.
+    let again = levels::with_levels(&asset, &made, &[level(50., &[true; 2], Some(sheet([9, 9, 200, 255], false)))]).unwrap();
+    let package = decode(&asset, &again).unwrap();
+    assert_eq!(package.maps.len(), before + 1);
+    assert!(package.imported.model.pieces.iter().all(|p| p.level_materials.len() == 1 && p.coarse_material().texture == Some(1)));
+    let none = levels::with_levels(&asset, &again, &[level(50., &[false; 2], None)]).unwrap();
+    assert_eq!(decode(&asset, &none).unwrap().maps, plain.maps);
+    // A model of one level can change all that it wears.
+    let whole = levels::only(&asset, &bytes, 0).unwrap();
+    let worn = decode(&asset, &levels::worn(&asset, &whole, &level(1., &[true, false], Some(sheet([9, 200, 9, 255], false)))).unwrap()).unwrap();
+    let pieces = &worn.imported.model.pieces;
+    assert_eq!((pieces[0].count, pieces[0].material.texture, pieces[1].material.texture, worn.maps.len()), (6, Some(1), Some(0), 2));
+    let all = levels::worn(&asset, &whole, &level(1., &[true, true], Some(sheet([9, 200, 9, 255], false)))).unwrap();
+    assert_eq!(decode(&asset, &all).unwrap().maps.len(), 1);
+    let mut painted = level(1., &[false, false], None);
+    painted.pieces[1].as_mut().unwrap().finish = Some(Finish { roughness: 0.3, ..Finish::default() });
+    let painted = decode(&asset, &levels::worn(&asset, &whole, &painted).unwrap()).unwrap();
+    let [a, b] = [0, 1].map(|i| &painted.imported.model.pieces[i].material);
+    assert_eq!((a.texture, b.texture, b.roughness), (Some(0), None, 0.3));
+}

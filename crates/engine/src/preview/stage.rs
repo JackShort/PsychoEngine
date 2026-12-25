@@ -432,7 +432,11 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         })
         .map(|(id, a)| (id.as_str(), (&a.format, &a.digest, a.bytes, &a.settings)))
         .collect();
-    let visuals = sha_json(&(&geom_budget, &visual_entities, &visual_assets))?;
+    let mut visuals = sha_json(&(&geom_budget, &visual_entities, &visual_assets))?;
+    // Whether baked light still holds depends on far more than the visuals.
+    if let Some(light) = crate::baked_light::key(p)? {
+        visuals = sha_json(&(&visuals, light))?;
+    }
 
     // 3. Materials: separate cooked `.mat`/`scenery.json` inputs from live
     // MaterialAsset / MaterialInstance / MaterialFunction data stored in world.json.
@@ -938,11 +942,23 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     }
 
     let p = store::read(&db.sql, rev)?;
-    crate::assets::validate(&p)?;
-    let hashes = component_hashes(&p)?;
-    let orders_bytes = project::compile(&p)?;
+    let prepared = prepare_world(db, &p, &db.root, STAGES)?;
+    record_state(db, s, rev, &prepared)?;
+    Ok(prepared)
+}
+
+const STAGES: &str = "preview-stages";
+/// Stages of worlds that are no revision, so they never push out one that is.
+pub(super) const LOOSE: &str = "preview-looks";
+
+/// The stage for a world, whether or not a revision holds it. `home` is the
+/// folder its assets are stored under. The caches are those of the project.
+pub(super) fn prepare_world(db: &Db, p: &Project, home: &Path, stages: &str) -> Result<PreparedStage> {
+    crate::assets::validate(p)?;
+    let hashes = component_hashes(p)?;
+    let orders_bytes = project::compile(p)?;
     let orders_sha = pack::sha(&orders_bytes);
-    let stripped = project::strip_world(&p, &db.root)?;
+    let stripped = project::strip_world(p, home)?;
     let world_bytes = serde_json::to_vec(&stripped)?;
     let world_sha = pack::sha(&world_bytes);
     let planar = p.ui["plane"].is_object();
@@ -960,7 +976,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     ))[..20];
     let stage_id = format!("stage-{stage_hex}");
 
-    let stages_root = project::local(&db.root, ".engine/preview-stages")?;
+    let stages_root = project::local(&db.root, &format!(".engine/{stages}"))?;
     let cache_root = project::local(&db.root, ".engine/preview-cache")?;
     store::private_dir(&stages_root)?;
     store::private_dir(&cache_root)?;
@@ -1000,7 +1016,6 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
                 cooked: false,
                 exact_hit: true,
             };
-            record_state(db, s, rev, &prepared)?;
             return Ok(prepared);
         }
         let _ = fs::remove_dir_all(&stage_dir);
@@ -1008,10 +1023,10 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
 
     // Cook cache lookup (skips levels::cook completely on script/lighting/camera/env-only edits!).
     let (cook_dir, cook_files, cooked) =
-        ensure_cook_cache(&p, &db.root, &cache_root, &hashes.cook_key)?;
-    let ui_cached = ensure_ui_cache(&p, &db.root, &cache_root, &hashes.ui)?;
+        ensure_cook_cache(p, home, &cache_root, &hashes.cook_key)?;
+    let ui_cached = ensure_ui_cache(p, home, &cache_root, &hashes.ui)?;
     let (audio_cached, audio_cache_name) =
-        ensure_audio_cache(&p, &db.root, &cache_root, &hashes.audio)?;
+        ensure_audio_cache(p, home, &cache_root, &hashes.audio)?;
 
     // Assemble stage directory atomically via hardlinks + fresh world.json / orders.psbc.
     let tmp_stage = unique_temp(&stages_root, "stage")?;
@@ -1048,7 +1063,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
             .and_then(|s| s.strip_suffix(".wav"))
             .context("invalid audio stage path")?;
         let asset = p.assets.get(name).context("missing referenced audio asset")?;
-        let src = crate::assets::path(&db.root, asset)?;
+        let src = crate::assets::path(home, asset)?;
         let dst = tmp_stage.0.join(rel);
         link_or_copy(&src, &dst)?;
         manifest_files.insert(
@@ -1061,7 +1076,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
         );
     }
 
-    if world::levels::stream::cooked::budget(&p) > 0
+    if world::levels::stream::cooked::budget(p) > 0
         && let Some(nav_bytes) =
             world::levels::stream::cooked::bake(&stripped).map_err(anyhow::Error::msg)?
     {
@@ -1123,7 +1138,6 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
         cooked,
         exact_hit: false,
     };
-    record_state(db, s, rev, &prepared)?;
 
     // Keep the latest of each that fit.
     let cook_cache_name = format!("cook-{}", prepared.hashes.cook_key);

@@ -206,6 +206,7 @@ pub fn validate(p: &Project) -> Result<()> {
         manifest(v)?;
         check_required_plugins(p, v)?;
         content::verify(p, v)?;
+        crate::plugin::global_author_registry().verify_kit(p, v)?;
         ensure!(k == v.text("id")?, "kit ID mismatch");
         visit(p, k, &mut BTreeSet::new(), &mut picked)?;
         for component in strings(v, "components")? {
@@ -307,9 +308,16 @@ pub fn edit(root: &Path, p: &mut Project, op: &str, a: &Value) -> Result<Value> 
         validate(p)?;
         return Ok(json!({"removed":name}));
     }
+    let plugins = crate::plugin::global_author_registry();
     let v: Value = match (a.get("manifest"), a.opt("path")) {
         (Some(data), None) => data.clone(),
-        (None, Some(path)) => project::json_file(project::local(root, path)?)?,
+        (None, Some(path)) => match plugins.read_kit(root, p, path) {
+            Some(kit) => kit?,
+            None => {
+                let kit = project::json_file(project::local(root, path)?);
+                if path.ends_with(".json") { kit? } else { kit.with_context(|| format!("{path} is no kit manifest, and no plugin of this build makes a kit of it"))? }
+            }
+        },
         _ => bail!("choose manifest or path"),
     };
     manifest(&v)?;
@@ -317,7 +325,9 @@ pub fn edit(root: &Path, p: &mut Project, op: &str, a: &Value) -> Result<Value> 
     if let Some(pin) = a.opt("digest") {
         ensure!(digest == pin, "kit digest mismatch")
     }
-    resolve::install(p, v, a.get("dependencies"))
+    let mut out = resolve::install(p, v.clone(), a.get("dependencies"))?;
+    out.as_object_mut().context("kit result")?.extend(plugins.try_kit(p, &v)?);
+    Ok(out)
 }
 fn install(p: &mut Project, v: Value) -> Result<Value> {
     check_required_plugins(p, &v)?;
@@ -383,10 +393,14 @@ fn install(p: &mut Project, v: Value) -> Result<Value> {
 }
 pub fn inspect(p: &Project, op: &str, a: &Value) -> Result<Value> {
     if op == "kit.list" {
-        let list=p.kits.iter().map(|(k,v)|json!({"id":k,"version":v["version"],"targets":v["targets"],"components":v["components"],"permissions":v["permissions"],"requires":v["requires"],"requiresPlugins":v["requiresPlugins"],
+        let mut list=p.kits.iter().map(|(k,v)|json!({"id":k,"version":v["version"],"targets":v["targets"],"components":v["components"],"permissions":v["permissions"],"requires":v["requires"],"requiresPlugins":v["requiresPlugins"],
             "generators":v["generators"].as_object().map(|m|m.keys().collect::<Vec<_>>()),
             "libraries":v["sdk"]["libraries"].as_object().map(|m|m.keys().collect::<Vec<_>>()),
             "behaviors":v["sdk"]["behaviors"].as_object().map(|m|m.keys().collect::<Vec<_>>()),"digest":world::fingerprint(v)})).collect::<Vec<_>>();
+        let plugins = crate::plugin::global_author_registry();
+        for (row, (id, kit)) in list.iter_mut().zip(&p.kits) {
+            row.as_object_mut().unwrap().extend(plugins.describe_kit(id, kit));
+        }
         Ok(json!({"kits":list}))
     } else {
         let v = p.kits.get(a.text("id")?).context("unknown kit")?;

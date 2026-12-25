@@ -369,6 +369,34 @@ fn keep_output_from_workers(){
     }
 }
 
+/// Register all compiled-in Tier 1 plugins (`SimPlugin`, `AuthorPlugin`, etc.)
+/// once at CLI startup before command discovery or dispatch.
+#[cfg(feature = "stock")]
+pub fn register_plugins() {
+    pe_atmosphere::register_all();
+    pe_ocean::register_all();
+    pe_vfx::register_all();
+    pe_animation::register_all();
+    pe_cloth::register_all();
+    pe_fluids::register_all();
+    pe_vegetation::register_all();
+    pe_audio::register_all();
+    pe_vehicles::register_all();
+    pe_destruction::register_all();
+    pe_crowds::register_all();
+    pe_network::register_all();
+    pe_cinema::register_all();
+    pe_navigation::register_all();
+    pe_npc::register_all();
+    pe_pcg::register_all();
+    pe_ui::register_all();
+    pe_importers::register_all();
+    pe_modeler::register_all();
+    pe_fluid_studio::register_all();
+    pe_light_baker::register_all();
+    pe_terrain::register_all();
+}
+
 /// Runs one command of the command line, with the plugins that `register` adds. A custom
 /// build gives the name of its package, and answers `--plugins`, `--version` and a call
 /// without a command with what it links.

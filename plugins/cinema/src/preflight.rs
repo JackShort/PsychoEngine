@@ -208,8 +208,8 @@ pub(super) fn read(db: &Db, session: &Session, args: &Value) -> Result<Value> {
         } else {
             blockers.push("rightsUnavailable")
         }
-        let runner = plan::client(app, &plan.build);
-        if let Ok((_, data)) = &runner {
+        let runner = plan::runners(app, &plan.build, plan.settings.path_trace.is_some());
+        if let Ok(plan::Runners { renderer: data, .. }) = &runner {
             dependencies["runtime"] = runtime(data, &plan.renderer);
             if data != &plan.renderer {
                 blockers.push("runtimeChanged")
@@ -223,11 +223,10 @@ pub(super) fn read(db: &Db, session: &Session, args: &Value) -> Result<Value> {
             if probe && blockers.is_empty() {
                 let now = Instant::now();
                 let run = || -> Result<Value> {
-                    let (client, _) = runner?;
-                    let mut worker = worker::Worker::new(db, app, &client, &plan)?;
-                    render::attest(&mut worker, &plan, &take, &mut || {
-                        store::check_active(&db.sql, session)
-                    })
+                    let mut check = || store::check_active(&db.sql, session);
+                    let mut crew = render::Crew::new(db, app, runner?, &plan, &take, None);
+                    crew.painter(&mut check)?;
+                    Ok(crew.device)
                 };
                 match run() {
                     Ok(result) => {
@@ -276,7 +275,7 @@ pub(super) fn read(db: &Db, session: &Session, args: &Value) -> Result<Value> {
             "origin":plan.sequence.sample(settings.range[0]),"samples":plan.sequence.sample(settings.range[1])-plan.sequence.sample(settings.range[0])})
     };
     let summary = inventory(&dir, id, &plan, director.as_ref(), args)?;
-    let busy = jobs::film_busy(&db.sql, id)?;
+    let busy = super::busy(&db.sql, id)?;
     let at_capacity = jobs::queue_full(&db.sql, session)?;
     let recommendation = if settings.preview {
         "Preview only. Use film.preview for a new preview or film.plan for a master."

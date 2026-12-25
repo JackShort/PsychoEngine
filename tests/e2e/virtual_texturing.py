@@ -26,7 +26,9 @@ runtime.apply replaces as a material swap. It writes swap.json.
 
 --film renders a flag of live cloth with a 4096 texture. A frame that is
 rendered alone matches the same frame of a longer film, the cloth hangs as it
-does with a 512 texture, and it has moved between the frames.
+does with a 512 texture, and it has moved between the frames. The native
+authoring player (scripts/native.sh) then traces the same frame: the cloth hangs
+in the same place and has its tiles.
 
 --desktop exports the same build natively and plays it in the desktop player
 (built by scripts/native.sh), then writes what its renderer reports about
@@ -572,8 +574,9 @@ def film(engine, out):
         source = dict(build=build_, recording=c("run.recording", run=run)["recording"], width=640, height=360, preset="review",
                       temporal=2, spatial=1, warmup=1, outputs=["png"], passes=["objectId"],
                       sequence=dict(version=1, title="Flag", sensorMm=36, aspect=[16, 9], fps=[60, 1], shots=[shot]))
-        for key, frames in ("both", [20, 80]), ("alone", [80]):
-            plan = c("film.plan", **source, frames=frames, requestKey="plan-" + key)["id"]
+        for key, frames in ("both", [20, 80]), ("alone", [80]), ("traced", [80]):
+            trace = dict(pathTrace=dict(samples=16, bounces=2, denoise=True)) if key == "traced" else {}
+            plan = c("film.plan", **source, **trace, frames=frames, requestKey="plan-" + key)["id"]
             job = c("film.render", plan=plan, requestKey="render-" + key)["id"]
             result = c("job.wait", job=job, timeoutMs=300000)
             assert result["state"] == "succeeded", str(result)[:1300]
@@ -587,6 +590,11 @@ def film(engine, out):
     for edge in (EDGE, 512):
         assert shots[edge, "both", 80]["png"] == shots[edge, "alone", 80]["png"], ("alone", edge)
         assert shots[edge, "both", 20]["shape"] != shots[edge, "both", 80]["shape"], ("the cloth hangs still", edge)
+        traced = shots[edge, "traced", 80]
+        assert traced["shape"] == shots[edge, "both", 80]["shape"], ("the traced cloth hangs elsewhere", edge)
+        assert traced["report"]["simulation"]["ticks"], traced["report"]
+    tiles = shots[EDGE, "traced", 80]["report"]["virtualTiles"]
+    assert all(t["settled"] and t["tiles"] and not t["blurredLayers"] for t in tiles), tiles
     for frame in (20, 80):
         large, small = shots[EDGE, "both", frame], shots[512, "both", frame]
         assert large["shape"] == small["shape"], ("tiles changed the cloth", frame)

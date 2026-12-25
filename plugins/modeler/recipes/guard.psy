@@ -1,0 +1,166 @@
+// A castle guard in plate over a quilted coat, with bones and a salute. Arms hang at 40 degrees.
+// Cloth and gloves bend. Every plate is carried whole by one bone.
+const { stout } = params({ stout: { value: 1, min: 0.9, max: 1.12, about: "width of the body, 1 is average" } })
+const steel = material("steel", { color: "#aeb4bb", roughness: 0.34, wear: 0.25, dirt: 0.2 })
+const trim = material("trim", "brass", { color: "#c79a45", roughness: 0.35, wear: 0.2 })
+const cloth = material("cloth", "fabric", { color: "#8c2430", roughness: 0.9, dirt: 0.15, shading: { family: "fabric", weight: 0.7, roughness: 0.6 } })
+const dark = material("trousers", "fabric", { color: "#3b3532", shading: { family: "fabric", weight: 0.5, roughness: 0.6 } })
+const feathers = material("plume", { color: "#8c2430", roughness: 0.6, shading: { family: "hair", weight: 0.7, roughness: 0.4 } })
+const hide = material("hide", "leather", { color: "#54341f" })
+const black = material("shadow", { color: "#0c0b0b", roughness: 1 })
+const cream = material("cream", "paint", { color: "#e6d9ba", wear: 0.25 })
+const red = material("shield_red", "paint", { color: "#8c2430", roughness: 0.5, wear: 0.35 })
+const both = (s) => s.mirror("x")
+const w = stout
+
+// Cross-section of a breastplate or a helmet: round behind, with a keel in front (-Z).
+const keeled = (x, z, keel = 1.14) => outline([[0, -z * keel],
+  curve([[x * 0.62, -z * 1.02], [x, -z * 0.62]], [x, 0]), curve([[x, z * 0.6], [x * 0.6, z]], [0, z]),
+  curve([[-x * 0.6, z], [-x, z * 0.6]], [-x, 0]), curve([[-x, -z * 0.62], [-x * 0.62, -z * 1.02]], [0, -z * keel])])
+// Sections from [height, half width, half depth], drawn at their real height. `grow` makes a layer over it.
+const form = (rows, grow = 0, keel) => loft(rows.map(([y, x, z]) => [keeled(x + grow, z + grow, keel), y]), { smooth: true })
+const band = (shape, y, h) => shape.intersect(box(2, h, 2).at([0, y, 0]))
+
+
+// Joints, in metres. Everything on an arm is drawn hanging down from the shoulder, then swung out.
+const swing = 40, shoulder = [0.215 * w, 1.415, 0.01]
+const elbow = 0.29, wrist = 0.55                                   // distances down the arm
+const onArm = (s) => s.turn("z", swing).move(shoulder)
+const down = (d) => [shoulder[0] + d * Math.sin(swing * Math.PI / 180), shoulder[1] - d * Math.cos(swing * Math.PI / 180), shoulder[2]]
+const hip = [0.098 * w, 0.92, 0], knee = [0.108 * w, 0.5, -0.012], ankle = [0.115 * w, 0.1, 0.02]
+
+// Cloth. The quilting of the coat is a sleeve that swells and narrows every few centimetres.
+const puffs = range(17).map((i) => i / 16)
+const sleeve = onArm(limb(puffs.map((t) => [0, -t * 0.47, 0]), puffs.map((t, i) => (0.075 - t * 0.024) * (i % 2 ? 0.94 : 1.03))))
+const coat = blend([ellipsoid(0.36 * w, 0.42, 0.25).at([0, 1.27, 0.01]), ellipsoid(0.3 * w, 0.3, 0.22).at([0, 1.04, 0]), both(sleeve)], 0.03).paint(cloth)
+// The skirt of the coat hangs in pleats and is open at the front.
+const pleats = extrude(star(24, 0.252, 0.232).round(0.006), 0.28, { taper: 0.7 }).scale([w, 1, 0.76]).at([0, 0.838, 0.005])
+  .cut(wedge(0.12, 0.3, 0.3).turn("x", -90).at([0, 0.712, -0.2])).paint(cloth)
+const leg = limb([[hip[0], 0.93, 0], [knee[0], knee[1], knee[2] + 0.004], [ankle[0], 0.12, 0.018]], [0.088, 0.062, 0.045])
+const trousers = blend([both(leg), ellipsoid(0.3 * w, 0.18, 0.2).at([0, 0.92, 0])], 0.03).paint(dark)
+const neck = limb([[0, 1.42, 0.01], [0, 1.6, 0]], 0.062).paint(dark)
+// Plates are drawn thick, and nobody is drawn inside the coat. So each part says
+// what the real thing weighs, together with the body in it: 116 kg in all.
+part("coat", [coat, pleats, neck], { mass: 46 })
+part("trousers", trousers, { touches: ["coat"], mass: 26 })
+
+// Breastplate: one smooth form, cut out at the arms, with brass borders laid over the same form.
+const chest = [[1.03, 0.172 * w, 0.132], [1.08, 0.158 * w, 0.124], [1.2, 0.196 * w, 0.156], [1.33, 0.226 * w, 0.172], [1.43, 0.188 * w, 0.136], [1.49, 0.105, 0.092]]
+const arms = both(ellipsoid(0.17, 0.27, 0.36).turn("z", 12).at([0.262 * w, 1.42, 0]))
+const plate = form(chest).cut(arms, "arm").paint(steel)
+const border = union(band(form(chest, mm(5)), 1.045, 0.024), band(form(chest, mm(5)), 1.475, 0.026)).paint(trim)
+const gorget = form([[1.47, 0.125, 0.115], [1.5, 0.092, 0.092], [1.535, 0.088, 0.09]]).bevel("top", mm(3)).paint(steel)
+part("breastplate", [plate, border, gorget], { bone: "chest", touches: ["coat"], mass: 8 })
+
+// Faulds: three hoops that overlap like tiles, each a little wider, and a belt over the first.
+const hoop = (i) => form([[0.97 - i * 0.05, 0.204 * w + i * 0.01, 0.16 + i * 0.009], [1.035 - i * 0.05, 0.176 * w + i * 0.01, 0.136 + i * 0.009]]).bevel(["top", "bottom"], mm(4))
+const belt = band(form([[0.99, 0.186 * w, 0.146], [1.045, 0.182 * w, 0.142]], mm(4)), 1.018, 0.046).bevel(["top", "bottom"], mm(4)).paint(hide)
+const buckle = box(0.062, 0.058, 0.014).cut(box(0.036, 0.032, 1), "eye").bevel("convex", mm(3)).at([0, 1.018, -0.174]).paint(trim)
+
+// A cloth tab in front, with the tower of the shield.
+const towerAt = (scale) => polygon([[-0.05, -0.1], [0.05, -0.1], [0.05, 0.05], [0.066, 0.05], [0.066, 0.11], [0.036, 0.11], [0.036, 0.086], [0.015, 0.086], [0.015, 0.11], [-0.015, 0.11], [-0.015, 0.086], [-0.036, 0.086], [-0.036, 0.11], [-0.066, 0.11], [-0.066, 0.05], [-0.05, 0.05]])
+  .cut(rect(0.03, 0.06).move([0, -0.075])).scale(scale)
+const flat = (o, h, z) => extrude(o, h, { axis: "z" }).move({ z })
+const cut = [[-0.085, 0.17], [0.085, 0.17], [0.095, -0.2], [0, -0.145], [-0.095, -0.2]]
+const tab = union(flat(polygon(cut), 0.008, 0).paint(red), flat(polygon(cut).cut(polygon(cut).offset(-mm(9))), 0.012, 0).paint(cream), flat(towerAt(0.62).move([0, -0.02]), 0.012, -0.001).paint(cream))
+const tabard = tab.turn("x", 6).at([0, 0.845, -0.198])
+
+// Helmet: a keeled skull, a visor laid over it, an eye slit, breaths and a plume.
+const skull = [[1.5, 0.142, 0.156], [1.545, 0.118, 0.134], [1.61, 0.121, 0.142], [1.72, 0.129, 0.153], [1.81, 0.113, 0.134], [1.865, 0.074, 0.088], [1.89, 0.02, 0.024]]
+const front = (y, h) => box(0.4, h, 0.4).at([0, y, -0.2 - 0.02])
+const visor = form(skull, mm(7), 1.24).intersect(front(1.648, 0.17)).bevel({ between: ["side", ["top", "bottom"]] }, mm(2), { fit: true })
+const slit = box(0.19, 0.015, 0.14).at([0, 1.705, -0.165]).paint(black)
+const breaths = both(cylinder({ radius: mm(3.4), height: 0.14, axis: "z", segments: 10 }).grid([3, 3, 1], [0.019, 0.022, 0], { centered: true }).at([0.052, 1.625, -0.165])).paint(black)
+const brow = band(form(skull, mm(9), 1.24), 1.745, 0.026).paint(trim)
+const hem = band(form(skull, mm(4)), 1.512, 0.02).paint(trim)
+const pins = both(cylinder({ radius: 0.017, height: 0.02, axis: "x" }).bevel("all", mm(4)).at([0.138, 1.705, 0.0])).paint(trim)
+const holder = cylinder({ radius: 0.016, top: 0.012, height: 0.05 }).at([0, 1.9, 0.02]).paint(trim)
+// Feathers are strands that fan out and curl over. Bumps on one thick tail look like crumpled paper.
+const feather = (i) => {
+  const out = i * 0.016, lift = -Math.abs(i) * 0.011
+  return limb([[out * 0.3, 1.905, 0.02], [out, 1.99 + lift, 0.05], [out * 1.5, 1.995 + lift, 0.15], [out * 1.7, 1.895 + lift, 0.235 - Math.abs(i) * 0.008], [out * 1.3, 1.76 + Math.abs(i) * 0.03, 0.262 - Math.abs(i) * 0.01]],
+    [0.012, 0.02, 0.025, 0.022, 0.006], { flat: 0.8 })
+}
+const plume = blend(range(-3, 4).map(feather), 0.006, { cell: 0.005 }).reduce(4200).paint(feathers)
+const helm = form(skull).paint(steel).add(visor.paint(steel)).cut(slit, "slit").cut(breaths, "breath")
+part("helmet", [helm, brow, hem, pins, holder, plume], { bone: "head", touches: ["coat", "breastplate"], mass: 8 })
+
+// Arms. Shoulder domes over two lames, an elbow cup with a wing, a forearm tube and a cuff.
+const dome = (r, y, cut) => ellipsoid(r * 2, r * 1.9, r * 2.05, { segments: 32 }).cut(ellipsoid(r * 2 - 0.02, r * 1.9 - 0.02, r * 2.05 - 0.02, { segments: 32 }), "inside").move({ y }).slice([0, y + cut, 0], "top")
+const pauldron = union(dome(0.116, 0.0, -0.005), dome(0.107, -0.038, -0.026), dome(0.098, -0.078, -0.036)).paint(steel)
+const edge = tube({ radius: 0.118, wall: 0.006, height: 0.012 }).scale([1, 1, 1.03]).at([0, 0.0, 0]).paint(trim)
+part("pauldrons", both(onArm(union(pauldron, edge).turn("z", 14))), { bone: "arm", touches: ["coat", "breastplate"], mass: 3 })
+const cup = ellipsoid(0.14, 0.14, 0.146).at([0, -elbow, 0.004])
+const wing = ellipsoid(0.034, 0.104, 0.124, { segments: 32 }).paint(steel).at([0.068, -elbow, 0.004]).add(ellipsoid(0.03, 0.03, 0.03).at([0.08, -elbow, 0.004]).paint(trim))
+const tubeOf = (rows) => loft(rows.map(([d, r]) => [ellipse(r, r * 1.04), -d]).reverse(), { smooth: true, segments: 3 })
+const vambrace = tubeOf([[elbow + 0.045, 0.067], [elbow + 0.08, 0.068], [elbow + 0.16, 0.06], [wrist - 0.02, 0.047]]).bevel(["top", "bottom"], mm(3))
+const ringAt = (d, r) => tube({ radius: r, wall: 0.008, height: 0.012 }).bevel("all", mm(2)).at([0, -d, 0]).paint(trim)
+part("vambraces", both(onArm(union(union(cup, vambrace).paint(steel), wing, ringAt(elbow + 0.052, 0.072)))), { bone: "forearm", touches: ["coat", "pauldrons"], mass: 2 })
+
+// Hands: leather gloves with four fingers, and a flared steel cuff with a plate on the back.
+const finger = (z, long, out) => limb([[0, -wrist - 0.09, z], [out, -wrist - 0.09 - long * 0.5, z * 1.12], [out - 0.012, -wrist - 0.09 - long, z * 1.1]], [0.0148, 0.0138, 0.0115])
+const palm = limb([[0, -wrist + 0.03, 0], [0, -wrist - 0.04, 0], [0, -wrist - 0.09, 0]], [0.032, 0.04, 0.04], { flat: 0.62 }).turn("y", 0)
+const hand = blend([palm.turn("y", 90, { pivot: [0, 0, 0] }), finger(-0.036, 0.075, 0.004), finger(-0.012, 0.085, 0.004), finger(0.012, 0.08, 0.004), finger(0.035, 0.065, 0.004),
+  limb([[0, -wrist - 0.03, -0.03], [-0.012, -wrist - 0.07, -0.062], [-0.018, -wrist - 0.105, -0.066]], [0.017, 0.0145, 0.012])], 0.007, { cell: 0.004 }).reduce(3200)
+part("gloves", both(onArm(hand)).paint(hide), { touches: ["coat", "vambraces"], mass: 1 })
+const flare = tubeOf([[wrist - 0.055, 0.066], [wrist - 0.02, 0.055], [wrist + 0.015, 0.047]]).bevel(["top", "bottom"], mm(3))
+const back = box(0.012, 0.075, 0.09).bevel("all", mm(5)).at([0.026, -wrist - 0.05, 0])
+part("cuffs", both(onArm(union(union(flare, back).paint(steel), ringAt(wrist - 0.05, 0.069)))), { bone: "hand", touches: ["coat", "vambraces", "gloves"], mass: 1.2 })
+
+// Legs: thigh plates, knee cups, greaves with a calf, and shoes of overlapping lames.
+const legForm = (rows) => loft(rows.map(([y, x, z, r, d]) => [keeled(r, d ?? r, 1.12).move([x, z]), y]), { smooth: true, segments: 3 })
+const cuisse = legForm([[0.56, 0.107 * w, -0.008, 0.08], [0.66, 0.106 * w, -0.004, 0.092], [0.8, 0.103 * w, 0, 0.102]]).bevel(["top", "bottom"], mm(3))
+part("cuisses", both(cuisse).paint(steel), { bone: "thigh", touches: ["trousers", "coat", "faulds"], mass: 3.5 })
+const kneeCup = ellipsoid(0.154, 0.14, 0.164).at([knee[0], knee[1] + 0.012, knee[2] - 0.008])
+const kneeWing = ellipsoid(0.034, 0.1, 0.12, { segments: 32 }).paint(steel).at([knee[0] + 0.078, knee[1] + 0.012, knee[2]]).add(ellipsoid(0.03, 0.03, 0.03).at([knee[0] + 0.09, knee[1] + 0.012, knee[2]]).paint(trim))
+const greave = legForm([[0.085, 0.118 * w, 0.02, 0.064], [0.15, 0.116 * w, 0.02, 0.057], [0.31, 0.113 * w, 0.024, 0.08, 0.084], [0.4, 0.111 * w, 0.013, 0.077, 0.08], [0.46, 0.109 * w, -0.004, 0.07]]).bevel(["top", "bottom"], mm(3))
+const garter = band(legForm([[0.4, 0.11 * w, 0.013, 0.084, 0.087], [0.46, 0.109 * w, -0.004, 0.077]]), 0.432, 0.016).paint(trim)
+part("greaves", both(union(union(kneeCup, greave).paint(steel), kneeWing, garter)), { bone: "shin", touches: ["trousers", "cuisses"], mass: 3 })
+const shoe = blend([ellipsoid(0.128, 0.12, 0.16).at([0, 0.06, 0.02]), ellipsoid(0.134, 0.1, 0.22).at([0, 0.044, -0.09])], 0.03).slice([0, 0.012, 0], "top")
+const lame = (z) => box(0.2, 0.2, 0.004).turn("x", 24).at([0, 0.09, z])
+const sabaton = shoe.cut(union(range(4).map((i) => lame(-0.036 - i * 0.036))), "seam").paint(steel)
+const sole = extrude(outline([[-0.052, 0.08], curve([[-0.07, -0.05], [-0.068, -0.19]], [0, -0.212]), curve([[0.068, -0.19], [0.07, -0.05]], [0.052, 0.08]), curve([[0.047, 0.112], [-0.047, 0.112]], [-0.052, 0.08])]), 0.02).bevel("top", mm(3)).move({ y: 0.01 }).paint(hide)
+part("shoes", both(union(sabaton, sole).turn("y", -7).move({ x: 0.121 * w })), { bone: "foot", touches: ["trousers", "greaves"], mass: 4 })
+
+// A heater shield on the left forearm, curved, with a brass rim, a cream pale and a tower.
+const heater = (grow = 0) => outline([[-0.21, 0.24], [0.21, 0.24], [0.21, 0.02], curve([[0.2, -0.17], [0.09, -0.27]], [0, -0.33]), curve([[-0.09, -0.27], [-0.2, -0.17]], [-0.21, 0.02])]).offset(grow)
+const shield = union(flat(heater(-mm(4)), 0.014, 0).paint(red), flat(heater().cut(heater(-mm(16))), 0.022, 0).bevel("convex", mm(3), { fit: true }).paint(trim),
+  flat(towerAt(1.25).move([0, 0.01]), 0.02, -0.004).paint(cream)).bend("x", 60, { toward: "back" })
+const strapBar = box(0.05, 0.03, 0.055).move({ z: 0.034 }).paint(hide)
+part("shield", union(shield, strapBar).turn("y", -90).move([0.118, -elbow - 0.12, 0]).turn("z", swing).move(shoulder).mirror("x", { both: false }), { bone: "forearm_left", touches: ["vambraces", "coat", "cuffs", "gloves"], mass: 5 })
+
+// Sword in its scabbard, hung from the belt on the left hip.
+const blade = extrude(ellipse(0.026, 0.012), 0.72, { taper: 0.6 }).turn("x", 180).move({ y: -0.36 }).paint(hide)
+const chape = extrude(ellipse(0.019, 0.011), 0.07, { taper: 0.6 }).turn("x", 180).move({ y: -0.7 }).paint(trim)
+const guardBar = sweep(ellipse(0.009, 0.009), spline([[-0.095, -0.012, 0], [0, 0.006, 0], [0.095, -0.012, 0]])).paint(trim)
+const grip = cylinder({ radius: 0.0145, height: 0.12 }).scale({ z: 0.8 }).move({ y: 0.065 }).paint(hide)
+const pommel = sphere(0.023).scale({ z: 0.7 }).move({ y: 0.14 }).paint(trim)
+const sword = union(blade, chape, guardBar, grip, pommel).turn("y", 90).turn("x", -24).turn("z", -5)
+const frog = box(0.03, 0.09, 0.05).bevel("all", mm(5)).turn("x", -24).move({ y: -0.03, x: 0.02 }).paint(hide)
+const hung = union(sword, frog).move([-0.222 * w - 0.01, 1.0, -0.03])
+// What one bone carries is one part, whatever it is made of.
+part("faulds", [union(hoop(0), hoop(1), hoop(2)).paint(steel), belt, buckle, tabard, hung], { bone: "hips", touches: ["coat", "trousers", "breastplate", "cuisses"], mass: 5 })
+
+rig([
+  { name: "hips", head: [0, 0.94, 0], tail: [0, 1.04, 0] },
+  { name: "spine", parent: "hips", tail: [0, 1.2, 0] },
+  { name: "chest", parent: "spine", tail: [0, 1.46, 0] },
+  { name: "head", parent: "chest", head: [0, 1.52, 0], tail: [0, 1.82, 0] },
+  { name: "arm", parent: "chest", head: shoulder, tail: down(elbow), mirror: true },
+  { name: "forearm", parent: "arm", tail: down(wrist) },
+  { name: "hand", parent: "forearm", tail: down(wrist + 0.16) },
+  { name: "thigh", parent: "hips", head: hip, tail: knee, mirror: true },
+  { name: "shin", parent: "thigh", tail: ankle },
+  { name: "foot", parent: "shin", tail: [0.12 * w, 0.035, -0.12] },
+])
+// Salute: the fist to the breastplate, held, and down again. The left arm and the shield hang.
+// The wrist goes to a place in the model, and the pole keeps the elbow out and low. The head looks up a little.
+const fist = [0.06, 1.3, -0.24], heart = [-0.14, 1.41, -0.215], out = [1, -0.7, 0.2]
+clip("salute", { seconds: 2.4, tracks: {
+  arm_left: [{ time: 0, rotate: [0, 0, 26] }], forearm_left: [{ time: 0, rotate: [12, 0, 0] }],
+  arm_right: [{ time: 0, rotate: [0, 0, -26], ease: "smooth" }, { time: 2.4, rotate: [0, 0, -26] }],
+  forearm_right: [{ time: 0, rotate: [12, 0, 0], ease: "smooth" }, { time: 0.6, reach: fist, pole: out }, { time: 1.7, reach: fist, pole: out, ease: "smooth" }, { time: 2.4, rotate: [12, 0, 0] }],
+  hand_right: [{ time: 0, rotate: [0, 0, 0], ease: "smooth" }, { time: 0.6, aim: heart }, { time: 1.7, aim: heart, ease: "smooth" }, { time: 2.4, rotate: [0, 0, 0] }],
+  head: [{ time: 0, look: [0, 1.52, -3], ease: "smooth" }, { time: 0.6, look: [0, 1.84, -3] }, { time: 1.7, look: [0, 1.84, -3], ease: "smooth" }, { time: 2.4, look: [0, 1.52, -3] }],
+} })
+budget({ triangles: 80000, materials: 9, size: [1.45, 2.06, 0.55] })

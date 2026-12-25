@@ -152,7 +152,7 @@ Set `game.play.levels.cells.stream.budget.navigationCacheKib` to a positive inte
 
 Export visits named cells in increasing distance from the initial cell, breaking ties by grid address. It skips tiles that individually need more scratch bytes than the budget and stops before exceeding the package allowance. Implicit cells outside that selection still derive navigation on demand. Scenes with only a few named cells may have a small speedup.
 
-The standard desktop and web players use the archive automatically. Its version, payload, tile indices and the simulation ID of its project are checked. Missing, obsolete or invalid cached tiles are rebuilt from the catalogue. As with all packaged assets, file delivery and integrity checks still apply. Standalone `Game::new`, replay and CLI simulation do not require a cache. The setting is excluded from the simulation ID, so an identical recording works at any budget.
+The standard desktop and web players and the peers of a [network game](network.md) use the archive automatically. Its version, payload, tile indices and the simulation ID of its project are checked. Missing, obsolete or invalid cached tiles are rebuilt from the catalogue. As with all packaged assets, file delivery and integrity checks still apply. Standalone `Game::new`, replay and CLI simulation do not require a cache. The setting is excluded from the simulation ID, so an identical recording works at any budget.
 
 ## Restrictions
 

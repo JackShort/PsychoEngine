@@ -149,6 +149,11 @@ pub static INDEX: LazyLock<Vec<Value>>=LazyLock::new(||{
             entries.push(row);
         }
     }
+    if let Ok(controls)=reference::component("play.controls"){
+        let mut row=definition("gameplay","controls","Keys, buttons, mouse and touch for a game: the fields of play.controls, its actions and axes.");
+        for (to,from) in [("inputSchema","schema"),("example","example"),("script","script")]{row[to]=controls[from].clone()}
+        entries.push(row);
+    }
     let mut lib=definition("gameplay","useLibrary","Load a fresh instance of a registered helper module in the calling gameplay sandbox. Return JSON from methods exercised with sdk.invoke.");
     lib["declaration"]=json!("useLibrary(name: string): Record<string, Function>");
     lib["fragment"]=json!("const actions=useLibrary('actions.rules')");
@@ -195,6 +200,12 @@ pub fn describe(name:&str)->Result<Value>{
         if let Some(def)=crate::plugin::global_author_registry().schema(comp){
             let mut item=def.topic_entry();item["schemaDigest"]=json!(&*registry::DIGEST);return Ok(item)
         }
+    }
+    if registry::get(name).is_err()&&let Some(op)=crate::ops::get(name){
+        let mut row=op.describe();
+        row["name"]=json!(name);row["kind"]=json!("operation");
+        row["summary"]=json!("An entry of the ops array of scene.patch and scene.plan");
+        return Ok(row)
     }
     registry::get(name).map(|c|c.describe())
 }

@@ -1490,7 +1490,7 @@ fn coarse_gpu_presentation_packs_above_320_cells_and_96_parcels() {
 /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so
 /// this writes past it. `PSYCHOENGINE_TESTS_NEED_GPU=1` makes the missing card a failure.
 #[cfg(all(feature = "render", not(target_arch = "wasm32")))]
-fn without_gpu(why: impl std::fmt::Display) {
+pub(crate) fn without_gpu(why: impl std::fmt::Display) {
     let need = std::env::var("PSYCHOENGINE_TESTS_NEED_GPU").is_ok_and(|v| v == "1");
     assert!(!need, "no graphics card for this test, and PSYCHOENGINE_TESTS_NEED_GPU=1 asks for one: {why}");
     let thread = std::thread::current();

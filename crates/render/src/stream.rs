@@ -50,17 +50,21 @@ pub struct Resources{
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
 /// Checks and decodes the file of one page, on any thread.
-#[cfg(not(target_arch="wasm32"))]
-pub struct PageReader{page:art::scene::Page,native:bool}
-#[cfg(not(target_arch="wasm32"))]
+pub struct PageReader{page:art::scene::Page,native:bool,light:bool}
 impl PageReader{
  pub fn read(&self,file:&[u8])->Result<ReadyPage,String>{
-    Ok(ReadyPage{id:self.page.id,digest:self.page.digest.clone(),data:Geometry::decode_for(&self.page,file,self.native)?})
+    let data=if self.light{
+        if file.len()!=self.page.bytes||world::digest(file)!=self.page.digest{return Err("invalid page of baked light".into())}
+        Body::Light(file.to_vec())
+    }else{Body::Mesh(Geometry::decode_for(&self.page,file,self.native)?)};
+    Ok(ReadyPage{id:self.page.id,digest:self.page.digest.clone(),data})
  }
 }
+/// What a page holds: geometry, or the light that was baked for its level.
+enum Body{Mesh(Geometry),Light(Vec<u8>)}
 /// A decoded page. Only its upload is left for the renderer.
-#[cfg(not(target_arch="wasm32"))]
-pub struct ReadyPage{id:u32,digest:String,data:Geometry}
+#[cfg_attr(target_arch="wasm32",allow(dead_code))]
+pub struct ReadyPage{id:u32,digest:String,data:Body}
 #[cfg(not(target_arch="wasm32"))]
 impl ReadyPage{
  pub(crate) fn id(&self)->u32{self.id}
@@ -145,8 +149,10 @@ impl Resources{
  fn page(&self,id:u32)->Result<&art::scene::Page,String>{
     self.manifest.pages.binary_search_by_key(&id,|p|p.id).map(|i|&self.manifest.pages[i]).map_err(|_|"unknown page".into())
  }
- #[cfg(not(target_arch="wasm32"))]
- pub fn reader(&self,id:u32)->Result<PageReader,String>{Ok(PageReader{page:self.page(id)?.clone(),native:self.native})}
+ pub fn reader(&self,id:u32)->Result<PageReader,String>{
+    let light=self.visuals.as_ref().and_then(|v|v.baked.as_ref()).is_some_and(|b|b.light.page==id);
+    Ok(PageReader{page:self.page(id)?.clone(),native:self.native,light})
+ }
  #[cfg(not(target_arch="wasm32"))]
  pub fn install_ready(&mut self,q:&w::Queue,ready:ReadyPage)->Result<(),String>{
     if self.page(ready.id)?.digest!=ready.digest{return Err(format!("geometry page {} is from another build",ready.id))}
@@ -154,11 +160,19 @@ impl Resources{
  }
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
-    let data=Geometry::decode_for(self.page(id)?,blob,self.native)?;
+    let data=self.reader(id)?.read(blob)?.data;
     self.place(q,id,data)
  }
- fn place(&mut self,q:&w::Queue,id:u32,mut data:Geometry)->Result<(),String>{
+ fn place(&mut self,q:&w::Queue,id:u32,data:Body)->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
+    let mut data=match data{
+        Body::Mesh(data)=>data,
+        Body::Light(blob)=>{
+            self.visuals.as_mut().and_then(|v|v.baked.as_mut()).ok_or("no baked light")?.install(q,&blob)?;
+            self.resident.insert(id);
+            return Ok(())
+        }
+    };
     if id>=32{
         let installed=self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;
         self.release();
@@ -343,7 +357,7 @@ impl Resources{
     ShadowAttribution::build(frame,tick,wind.contains(&true),actions,reasons,timings,subs,renderer_totals)
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
+ pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,terrain:&world::Terrain,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
     self.rewind(q);
     self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;
@@ -362,7 +376,7 @@ impl Resources{
     }
     if let Some(visuals)=&mut self.visuals{
         let budget=crate::lighting::dynamic_proxy_budget(self.manifest.proxies.len(),extra);
-        visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget,custom);
+        visuals.update(q,&self.manifest.visuals,state,Some(terrain),sight,alpha,reset,audit,budget,custom);
         self.requests.extend(visuals.requests());
     }
     self.misses+=self.pending as u32;

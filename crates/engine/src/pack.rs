@@ -365,6 +365,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    let index:art::scene::Manifest=super::project::cooked(temp,"scenery.json")?;
    let conventional=crate::importers::clusters_warning(p,&files)?;
+   let unlit=crate::baked_light::warning(p,project_dir)?;
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
       for layer in &index.materials{for name in layer.streamed_files(){
@@ -470,7 +471,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        out["compressedOnlyFiles"]=json!(compressed_only_files);
        if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
    }
-   let warnings=crowded.map(|report|report.warning()).into_iter().chain(conventional).collect::<Vec<_>>();
+   let warnings=crowded.map(|report|report.warning()).into_iter().chain(conventional).chain(unlit).collect::<Vec<_>>();
    if !warnings.is_empty(){out["warnings"]=json!(warnings);}
    Ok(out)
 }

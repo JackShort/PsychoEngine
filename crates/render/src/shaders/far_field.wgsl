@@ -85,6 +85,7 @@ fn srgb(c: vec3f) -> vec3f {
     return pow(max(c, vec3f(0.)), vec3f(2.2));
 }
 
+// ---- Shared with the path tracer, which finds these two lines by their text ----
 // Periodic integer hash over a power-of-two torus of period `per` cells.
 // Because every octave period divides WORLD_PERIOD_M (1024 m), floating-origin
 // rebases leave every surface noise evaluation bit-for-bit invariant.
@@ -111,6 +112,55 @@ fn pnoise(xz: vec2f, cell_m: f32, per_cells: i32) -> f32 {
     let d = hash2p(ix + 1, iz + 1, per_cells);
     return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
 }
+
+// What the ground is made of, before any light reaches it.
+struct FarGround {
+    n: vec3f,
+    albedo: vec3f,
+    roughness: f32,
+}
+// Layered rebase-invariant terrain materials and micro-normals. `wxz` is in
+// wrapped world metres, `wy` in metres above the world's origin, `curv` as
+// normal8_curv() in far_field.rs packs it, and `d` the distance to the eye.
+fn far_ground(wxz: vec2f, wy: f32, curv: f32, d: f32, normal: vec3f, albedo: vec3f) -> FarGround {
+    var n = normal;
+    let n_macro = pnoise(wxz, 32.0, 32);
+    let n_med = pnoise(wxz, 8.0, 128);
+    let n_fine = pnoise(wxz, 2.0, 512);
+    let fbm = n_macro * 0.50 + n_med * 0.32 + n_fine * 0.18;
+
+    // Distance-faded micro-normal variation so close ground has rich detail without horizon shimmer.
+    let micro_fade = exp(-d * 0.022);
+    if micro_fade > 0.02 {
+        let eps = 0.35;
+        let h0 = pnoise(wxz, 0.5, 2048);
+        let hx = pnoise(wxz + vec2f(eps, 0.0), 0.5, 2048);
+        let hz = pnoise(wxz + vec2f(0.0, eps), 0.5, 2048);
+        let grad = vec2f(hx - h0, hz - h0) * (0.28 * micro_fade);
+        n = normalize(vec3f(n.x - grad.x, n.y, n.z - grad.y));
+    }
+
+    // 1) Meadow / turf base modulated subtly in linear space (preserves green meadow chroma).
+    let meadow_tint = mix(vec3f(0.88, 0.94, 0.84), vec3f(1.08, 1.08, 0.96), fbm);
+    var surf = albedo * meadow_tint;
+
+    // 2) Valley sediment / shoreline dirt in low elevations or concave crevices.
+    let low_mask = smoothstep(-0.10, -1.15, wy - (n_macro - 0.5) * 0.5);
+    let valley_mask = clamp(-curv * 0.85, 0.0, 0.45);
+    let dirt_w = clamp(max(low_mask * 0.65, valley_mask * (0.5 + 0.5 * n_med)), 0.0, 0.72);
+    let dirt_col = mix(vec3f(0.15, 0.115, 0.072), vec3f(0.24, 0.19, 0.125), n_fine);
+    surf = mix(surf, dirt_col, dirt_w);
+
+    // 3) Stratified rock on steep slopes.
+    let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+    let rock_w = smoothstep(0.14, 0.40, slope + (n_med - 0.5) * 0.10);
+    let strata = 0.5 + 0.5 * sin(wy * 4.8 + n_med * 3.4);
+    let rock_col = mix(vec3f(0.17, 0.165, 0.155), vec3f(0.26, 0.23, 0.195), strata * 0.7 + n_fine * 0.3);
+    surf = mix(surf, rock_col, rock_w);
+
+    return FarGround(n, surf, mix(mix(0.86, 0.92, dirt_w), 0.68, rock_w));
+}
+// ---- End of what is shared ----
 
 fn bayer4(px: vec2u) -> f32 {
     let x = px.x & 3u;
@@ -554,47 +604,15 @@ struct Matter {
     var translucency = 0.0;
 
     if v.surf.x < 0.5 {
-        // Layered rebase-invariant terrain materials + micro-normals + horizon self-shadowing.
+        // The ground's own material, and horizon self-shadowing.
         let wxz = v.p.xz + u.world_phase.xz;
         let wy = v.p.y + f32(u.origin_cell.y * u.origin_cell.w);
         let curv = v.surf.y;
 
-        let n_macro = pnoise(wxz, 32.0, 32);
-        let n_med = pnoise(wxz, 8.0, 128);
-        let n_fine = pnoise(wxz, 2.0, 512);
-        let fbm = n_macro * 0.50 + n_med * 0.32 + n_fine * 0.18;
-
-        // Distance-faded micro-normal variation so close ground has rich detail without horizon shimmer.
-        let micro_fade = exp(-d * 0.022);
-        if micro_fade > 0.02 {
-            let eps = 0.35;
-            let h0 = pnoise(wxz, 0.5, 2048);
-            let hx = pnoise(wxz + vec2f(eps, 0.0), 0.5, 2048);
-            let hz = pnoise(wxz + vec2f(0.0, eps), 0.5, 2048);
-            let grad = vec2f(hx - h0, hz - h0) * (0.28 * micro_fade);
-            n = normalize(vec3f(n.x - grad.x, n.y, n.z - grad.y));
-        }
-
-        // 1) Meadow / turf base modulated subtly in linear space (preserves green meadow chroma).
-        let meadow_tint = mix(vec3f(0.88, 0.94, 0.84), vec3f(1.08, 1.08, 0.96), fbm);
-        var surf = albedo * meadow_tint;
-
-        // 2) Valley sediment / shoreline dirt in low elevations or concave crevices.
-        let low_mask = smoothstep(-0.10, -1.15, wy - (n_macro - 0.5) * 0.5);
-        let valley_mask = clamp(-curv * 0.85, 0.0, 0.45);
-        let dirt_w = clamp(max(low_mask * 0.65, valley_mask * (0.5 + 0.5 * n_med)), 0.0, 0.72);
-        let dirt_col = mix(vec3f(0.15, 0.115, 0.072), vec3f(0.24, 0.19, 0.125), n_fine);
-        surf = mix(surf, dirt_col, dirt_w);
-
-        // 3) Stratified rock on steep slopes.
-        let slope = 1.0 - clamp(n.y, 0.0, 1.0);
-        let rock_w = smoothstep(0.14, 0.40, slope + (n_med - 0.5) * 0.10);
-        let strata = 0.5 + 0.5 * sin(wy * 4.8 + n_med * 3.4);
-        let rock_col = mix(vec3f(0.17, 0.165, 0.155), vec3f(0.26, 0.23, 0.195), strata * 0.7 + n_fine * 0.3);
-        surf = mix(surf, rock_col, rock_w);
-
-        albedo = surf;
-        roughness = mix(mix(0.86, 0.92, dirt_w), 0.68, rock_w);
+        let ground = far_ground(wxz, wy, curv, d, n, albedo);
+        n = ground.n;
+        albedo = ground.albedo;
+        roughness = ground.roughness;
 
         let hs = terrain_horizon_shadow(v.aux, L);
         shadow = hs.x;

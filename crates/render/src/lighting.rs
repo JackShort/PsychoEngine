@@ -522,7 +522,7 @@ pub struct Transport{
  pub statics:Vec<BoxProxy>,statics_all:Vec<BoxProxy>,statics_focus:Vec3,pub nodes:Vec<BoxProxy>,tree:BoxTree,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub tile_origin:[f32;2],pub bytes:usize,
- pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,dirty_probe_slots:Vec<u32>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
+ pub reflection_map:Image,pub reflection_write:w::TextureView,baked_reflections:Option<w::TextureView>,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,dirty_probe_slots:Vec<u32>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
  water_field:Option<Box<dyn world::plugin::services::WaterField>>,
  /// The traced rows as ray-query structures, where the device traces in hardware.
  #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
@@ -623,7 +623,7 @@ impl Transport{
        let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
        (pipeline,bind,by)
    };
-   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   Self{origin:Vec3::ZERO,carry,carried:false,baked_reflections:None,rigid:rigid::Records::default(),going:Going::default(),chosen:Chosen::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,cells:None,drift:Default::default(),skipped:false.into(),quiet:0,clouds:Vec2::ZERO,reach_tables:None,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),tree:BoxTree::default(),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -757,6 +757,16 @@ impl Transport{
     let (lights,traced,skipped)=(self.bright.clone(),self.traced.active,*self.skipped.get_mut());
     self.update(q,f,focus,t,water_y,actors,extra,&lights,false,0,(0,planes),traced);
     *self.skipped.get_mut()=skipped;
+ }
+ /// What reflection volumes show: the live pictures, or those of a bake.
+ pub fn reflections(&self)->&w::TextureView{self.baked_reflections.as_ref().unwrap_or(&self.reflection_map.view)}
+ pub fn volumes(&self)->&[world::reflections::ReflectionProbe]{&self.all_probes}
+ /// Returns whether bindings must follow. The live pictures start afresh.
+ pub fn show_baked(&mut self,view:Option<w::TextureView>)->bool{
+    if view.is_some()==self.baked_reflections.is_some(){return false}
+    self.baked_reflections=view;
+    self.probe_initialized=false;
+    true
  }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
@@ -903,7 +913,7 @@ impl Transport{
     let side=self.reflection_map.width;
     let n=self.probes.len()as u32;
     let batch=if self.compact{4u32}else{8u32};
-    let (reflection_rays,first_layer)=if n==0||f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){
+    let (reflection_rays,first_layer)=if self.baked_reflections.is_some()||n==0||f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){
         (0,0)
     }else if changed||high_rays>0||f.counts[3]==0||first_probes||(n<=4&&self.quiet<=REFLECTION_SETTLE){
         self.probe_cursor=0;
@@ -1110,7 +1120,7 @@ impl Transport{
  pub fn summary(&self)->Value{
     let mut report=json!({"reflections":{"probes":self.probes,"totalProbes":self.all_probes.len(),"culled":self.all_probes.len().saturating_sub(self.probes.len()),
            "capacity":self.probe_capacity,"maxProbes":world::reflections::MAX_PROBES,"viewDimension":"cube-array",
-           "raysScheduled":self.reflection_rays,"bytes":self.reflection_map.bytes,
+           "raysScheduled":self.reflection_rays,"baked":self.baked_reflections.is_some(),"bytes":self.reflection_map.bytes,
            "resolution":if self.probes.is_empty(){0}else{self.reflection_map.width},"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
            "source":"box-projected scene proxies, terrain and live lighting","timing":"included in indirect"},
         "grids":self.field.levels.each_ref().map(|l|l.dims),"probesUpdated":self.field.list.len(),"probesAwake":self.field.awake(),"probeStride":PROBE_SIZE,"probes":self.count,"raysScheduled":self.rays,"dynamicBounds":self.last.len(),

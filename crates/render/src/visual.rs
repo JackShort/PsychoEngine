@@ -47,7 +47,7 @@ pub(crate) use diagnostics::{MeasuredBatch, PosedJoint, VertexPayload};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Object {
+pub(crate) struct Object {
     current: [Vec4; 3],
     previous: [Vec4; 3],
     tint: Vec4,
@@ -55,7 +55,7 @@ struct Object {
     response: Vec4,
     meta: [u32; 4],
     uv_xform: Vec4,
-    custom_mat: [u32; 4],
+    pub(crate) custom_mat: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -686,6 +686,10 @@ struct Part {
     primary: bool,
     imported: bool,
     local: Mat4,
+    /// Its place in the atlas of baked light, or 0, and where each of its
+    /// pieces stood when that was made.
+    place: u32,
+    baked_at: Vec<Mat4>,
     casts: bool,
     shadow_only: bool,
     decals: bool,
@@ -715,6 +719,8 @@ struct Part {
     glow: Vec<GlowWatch>,
     drawn: bool,
     high: bool,
+    /// The level on the detail page that is drawn while `high`.
+    step: u8,
     /// How far hair that has both forms has turned from cards to strands.
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
@@ -1014,6 +1020,8 @@ impl Root {
                 primary: root,
                 imported: v.kind == "model",
                 local,
+                place: 0,
+                baked_at: vec![],
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
                 shadow_only,
                 decals,
@@ -1045,6 +1053,7 @@ impl Root {
                 glow: vec![GlowWatch::default(); model.pieces.len()],
                 drawn: false,
                 high: false,
+                step: 0,
                 tress: 0.,
                 traced: vec![],
                 traced_slot: None,
@@ -1455,7 +1464,34 @@ enum ViewmodelSight {
     Inherit,
     Explicit([crate::rig::View; crate::lens::MAX_VIEWS], usize),
 }
+/// A piece as the path tracer needs it: drawn wherever it is, in view or not.
+#[cfg(any(test, feature = "path-tracer"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Gathered {
+    pub object: Object,
+    pub matrix: Mat4,
+    pub start: u32,
+    pub count: u32,
+    /// Its row in the cluster hierarchy, which then replaces the range.
+    pub job: Option<usize>,
+    pub casts: bool,
+    pub blend: bool,
+    pub opacity: f32,
+    pub cutoff: f32,
+    pub family: u32,
+    pub weight: f32,
+    /// Where its baked light lies, or 0, and whether something moves it.
+    pub place: u32,
+    pub moves: bool,
+}
 struct Planner {
+    /// Whether baked light holds as the frame is lit.
+    lit: bool,
+    /// Collects every piece of the next frame for the path tracer.
+    #[cfg(any(test, feature = "path-tracer"))]
+    gathered: Option<Vec<Gathered>>,
+    #[cfg(any(test, feature = "path-tracer"))]
+    gather_next: bool,
     demand: demand::Demand,
     jobs:Jobs,
     /// The looks of clustered placements that material programs shade.
@@ -1532,6 +1568,8 @@ struct Planner {
     sim_reset: bool,
     /// Particles collide with the boxes of the scene, which an advancing draw then collects.
     sim_obstacles: bool,
+    /// What the last picture showed of each root that a step poses.
+    shown: Vec<(usize, Vec<Shown>)>,
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
@@ -1634,6 +1672,20 @@ impl Planner {
         if slots.next().is_some() {
             return Err("unbound visual slot".into());
         }
+        if let Some(light) = &catalog.light {
+            light.check(catalog.slots.len())?;
+            let mut places = light.places.iter();
+            for root in &mut roots {
+                for part in &mut root.parts {
+                    part.place = places.next().copied().unwrap_or(0);
+                    if part.place != 0 {
+                        let (model, world) = (&catalog.models[part.slot], root.fallback * part.local);
+                        let rest = model.rig.rest();
+                        part.baked_at = model.pieces.iter().map(|p| world * p.node.and_then(|n| rest.get(n).copied()).unwrap_or(Mat4::IDENTITY)).collect();
+                    }
+                }
+            }
+        }
         let has_viewmodels = roots.iter().any(|r| r.parts.iter().any(|p| p.viewmodel));
         let mut jobs=Jobs::default();
         if !catalog.hierarchy.is_empty(){
@@ -1669,10 +1721,7 @@ impl Planner {
                 }
             }
             for piece in &m.pieces {
-                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map, piece.material.layer_map, piece.material.stretched_map, piece.material.compressed_map]
-                    .into_iter()
-                    .flatten()
-                {
+                for layer in piece.materials().flat_map(art::visual::Finish::layers) {
                     if !manifest.materials.iter().any(|m| m.slot == layer) {
                         return Err(format!("missing material layer {layer}"));
                     }
@@ -1759,11 +1808,13 @@ impl Planner {
                     .iter()
                     .enumerate()
                     .map(move |(part_index, part)| crate::gpu_sim::PartDiscovery {
+                        id: &root.id,
                         root_index,
                         part_index,
                         model_slot: part.slot,
                         viewmodel: part.viewmodel,
                         part_shading: part.finish.shading,
+                        local: part.local,
                     })
             })
             .collect();
@@ -1839,6 +1890,7 @@ impl Planner {
             filming: false,
             sim_reset: true,
             sim_obstacles: false,
+            shown: vec![],
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
@@ -1848,6 +1900,11 @@ impl Planner {
             shadow_keys: has_local_shadow_maps(p).then(Vec::new),
             shadow_movers: vec![],
             requests: BTreeSet::new(),
+            lit: false,
+            #[cfg(any(test, feature = "path-tracer"))]
+            gathered: None,
+            #[cfg(any(test, feature = "path-tracer"))]
+            gather_next: false,
             ahead: ahead::Ahead::new(catalog, &breaks),
             demand: demand::Demand::default(),
             wind: 0.,
@@ -1923,6 +1980,10 @@ impl Planner {
         mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
     ) {
         let sight = sight.into();
+        #[cfg(any(test, feature = "path-tracer"))]
+        {
+            self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
+        }
         // Beyond this a piece is one box, so that all who come later find room for theirs.
         let split_limit = proxy_limit.min(crate::lighting::SPLIT_PROXIES);
         self.jobs.reset();
@@ -1982,16 +2043,21 @@ impl Planner {
         // Between the pictures of a film only the simulation runs. It needs
         // the actors that wear cloth and hair, and whatever sparks can hit.
         let advancing = self.pres_sim.advancing();
+        // The path tracer wants the pieces that nothing sees, too.
+        #[cfg(any(test, feature = "path-tracer"))]
+        let gathers = self.gathered.is_some();
+        #[cfg(not(any(test, feature = "path-tracer")))]
+        let gathers = false;
         let skipped = {
             let (sim, all) = (&self.pres_sim, !advancing || self.sim_obstacles);
-            move |root: usize| !all && !sim.moves_root(root)
+            move |root: usize| !all && !sim.needs_pose(root)
         };
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
-        let shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
+        self.shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
-            if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
+            if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
             let stand = self.ready.stand(root_index).unwrap_or_else(|| root.stand(seconds, &mut lookup));
@@ -2253,12 +2319,12 @@ impl Planner {
                 } else {
                     (sight.first(), false, 0.)
                 };
-                let last_high=part.high;
+                let last_high=(part.high,part.step);
                 // Neither a film's picture nor the boxes that sparks hit on the way to it may
                 // follow the form that the picture before it chose.
-                let drawn=(part.high,part.tress);
+                let drawn=(part.high,part.step,part.tress);
                 if advancing || reset && self.filming {
-                    (part.high,part.tress)=(false,0.);
+                    (part.high,part.step,part.tress)=(false,0,0.);
                 }
                 let away = center.distance(self.focus);
                 let pad = 0.02;
@@ -2278,7 +2344,8 @@ impl Planner {
                         None => sight.distance(center) <= 140. + r || self.pair > 0. && away <= self.pair + r,
                     };
                 if let Some(detail) = &model.detail {
-                    let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
+                    let compact = if view.compact { 1.23 } else { 1. };
+                    let limit = detail.threshold * compact;
                     if visible && px >= limit * 0.65 && gpu.loaded.is_none() {
                         self.requests.insert(detail.page);
                     }
@@ -2288,6 +2355,7 @@ impl Planner {
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
                     if !advancing {
+                        part.step=model.step(px/compact,if part.high {part.step} else {u8::MAX});
                         part.high=loaded&&wanted;
                     }
                 }
@@ -2300,7 +2368,7 @@ impl Planner {
                     true
                 } else if root.controller.is_some() && any_sun {
                     use std::hash::Hasher;
-                    let (non_lod_stamp, stamp) = if part.stamped && part.high == last_high {
+                    let (non_lod_stamp, stamp) = if part.stamped && (part.high,part.step) == last_high {
                         (part.last_non_lod_stamp, part.last_shadow_stamp)
                     } else {
                         let mut h = samples::Fold::default();
@@ -2309,7 +2377,7 @@ impl Planner {
                         h.write_u32(section_mask);
                         h.write_u64(broken.map_or(0, |p| p.version));
                         let non_lod_stamp = h.finish().max(1);
-                        h.write_u8(part.high as u8);
+                        h.write_u8(if part.high {1+part.step} else {0});
                         (non_lod_stamp, h.finish().max(1))
                     };
                     part.stamped = true;
@@ -2324,7 +2392,7 @@ impl Planner {
                         if part.last_non_lod_stamp != 0 && part.last_non_lod_stamp != non_lod_stamp {
                             reason.insert(crate::shadow_attribution::CasterReasons::MOVED);
                         }
-                        if part.high != last_high {
+                        if (part.high,part.step) != last_high {
                             reason.insert(crate::shadow_attribution::CasterReasons::LOD_CHANGED);
                         }
                         if reason.is_empty() {
@@ -2416,7 +2484,7 @@ impl Planner {
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
                 if let Some(k) = &mut kept {
-                    k.fit(base, if part.high { gpu.loaded } else { None }, part_traced_active);
+                    k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, part_traced_active);
                 }
                 let in_view = |b: Bounds| visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04));
                 let in_shadow = |b: Bounds, reach: Bounds| {
@@ -2461,7 +2529,8 @@ impl Planner {
                         Some(Tress::Cards) | None => (true, true),
                     };
                     let mut response = if part.imported {
-                        piece.material.clone()
+                        // Read together with the range that is drawn below.
+                        if part.high { piece.material_at(part.step.into()) } else { piece.coarse_material() }.clone()
                     } else {
                         part.finish.clone()
                     };
@@ -2678,6 +2747,11 @@ impl Planner {
                             }
                         }
                     }
+                    // Traced light crosses glass and takes its colour, so a
+                    // traced picture keeps the shadow that a map cannot hold.
+                    #[cfg(any(test, feature = "path-tracer"))]
+                    let traced_casts = casts && (shading.casts_shadow != Some(false) || shading.transmission() > 0.);
+                    let shadowless = shading.casts_shadow == Some(false);
                     let transmission=shading.transmission();
                     let piece_tint = piece_override
                         .as_ref()
@@ -2761,7 +2835,7 @@ impl Planner {
                     let coverage = coverage * shading.blocked(average);
                     // The one comparison of the compact profile would show the
                     // dots of a part shadow, so glass casts a full one or none.
-                    let shade = shading.shade(average);
+                    let shade = if shadowless { 0. } else { shading.shade(average) };
                     let shade = if view.compact { shade.round() } else { shade };
                     let casts = casts && shade > 0.;
                     let mut leaves = None;
@@ -2884,7 +2958,7 @@ impl Planner {
                         let (near, cascades) = if casts { in_shadow(b, reach) } else { Default::default() };
                         rest::Hits { visible: show && in_view(reach), near, cascades }
                     };
-                    if row.is_none() && !hits.any() {
+                    if row.is_none() && !hits.any() && !gathers {
                         self.stats.culled += 1;
                         fresh.push(rest::Fresh { index: i, leaves, made: None });
                         continue;
@@ -3044,7 +3118,7 @@ impl Planner {
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
                             // An opaque model below zero casts no shadow.
-                            if !part.casts && !response.blend && transmission <= 0. { -1. } else if response.blend { 1. } else { 0. } + glass,
+                            if (!part.casts || shadowless) && !response.blend && transmission <= 0. { -1. } else if response.blend { 1. } else { 0. } + glass,
                         ),
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),
@@ -3056,7 +3130,7 @@ impl Planner {
                         custom_mat,
                     };
                     let (start, count) = if part.high {
-                        let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
+                        let [idx, n] = model.range(part.step, i);
                         (gpu.loaded.unwrap() + idx, n)
                     } else {
                         (base + piece.first, piece.count)
@@ -3138,8 +3212,18 @@ impl Planner {
                     } else {
                         (0, 0)
                     };
+                    // Baked light holds where the part stands as it stood
+                    // then, and as solid. Everything else reads live light.
+                    let baked = part.place != 0
+                        && !has_wpo
+                        && !response.blend
+                        && opacity >= 0.9999
+                        && transmission <= 0.
+                        && eff_rtt_slot.is_none()
+                        && part.baked_at.get(i).is_some_and(|m| m.abs_diff_eq(matrix, 1e-3));
                     let made = rest::Made {
                         object,
+                        light: if baked { part.place } else { 0 },
                         start,
                         count,
                         program,
@@ -3154,6 +3238,10 @@ impl Planner {
                         custom_masked: custom_masked_prog,
                         shadow_masked,
                         shadow_master,
+                        #[cfg(any(test, feature = "path-tracer"))]
+                        traced: part.casts && traced_casts,
+                        #[cfg(any(test, feature = "path-tracer"))]
+                        blend: response.blend,
                         family: shading.family as usize,
                         weight: shading.weight,
                         roughness: shading.roughness,
@@ -3195,7 +3283,7 @@ impl Planner {
                         (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
                             let (near, cascades) = if made.shade > 0. { in_shadow(bounds, reach) } else { Default::default() };
                             let hits = rest::Hits { visible: in_view(reach), near, cascades };
-                            if !hits.any() {
+                            if !hits.any() && !gathers {
                                 self.stats.culled += 1;
                                 continue;
                             }
@@ -3241,6 +3329,30 @@ impl Planner {
                         object.response.y += LIVE_GLOW;
                     }
                     object.previous = rows(old);
+                    let lit = self.lit && made.light != 0;
+                    if lit {
+                        object.custom_mat[3] = made.light;
+                    }
+                    #[cfg(any(test, feature = "path-tracer"))]
+                    if let Some(all) = &mut self.gathered
+                        && !part.viewmodel
+                    {
+                        all.push(Gathered {
+                            object,
+                            matrix,
+                            start,
+                            count,
+                            job: part.cluster_jobs.get(i).copied().flatten().filter(|_| !made.clear),
+                            casts: made.traced,
+                            blend: made.blend,
+                            opacity: object.tint.w,
+                            cutoff: object.glow.w,
+                            family: made.family as u32,
+                            weight: made.weight,
+                            place: made.light,
+                            moves: root.movable || selected.is_some() || piece.skin.is_some() || morph != 0,
+                        });
+                    }
                     let object_row = self.objects.len() as u32;
                     self.objects.push(object);
                     // Tinted glass covers a share of the texels of a shadow map.
@@ -3257,7 +3369,7 @@ impl Planner {
                             object: object_row,
                             program,
                             masked: made.masked,
-                            deferred: made.deferred,
+                            deferred: made.deferred && !lit,
                             custom_master: object.custom_mat[0],
                             reach: Vec4::ZERO,
                         };
@@ -3594,7 +3706,7 @@ impl Planner {
                 part.rest = kept;
                 part.drawn = visible;
                 if advancing {
-                    (part.high,part.tress)=drawn;
+                    (part.high,part.step,part.tress)=drawn;
                 }
             }
             if self.stats.submitted != before {
@@ -3615,11 +3727,6 @@ impl Planner {
                 self.marks.push(mark);
             }
         }
-        for (root, parts) in shown {
-            for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
-                shown.restore(part);
-            }
-        }
         // The light picks from all of them: see `Chosen` in lighting.rs. Cut short
         // here, the list would differ with every step of the camera, and light
         // probes would start over for boxes that never moved.
@@ -3632,6 +3739,14 @@ impl Planner {
         // Those of lamps wait until it is known which of them draw.
         if sun_frustums.is_none() {
             self.shadow.compile(&self.objects, &mut self.instances, false);
+        }
+    }
+    /// After a step between two pictures, once cloth has met the limbs in their new pose.
+    fn restore_shown(&mut self) {
+        for (root, parts) in std::mem::take(&mut self.shown) {
+            for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
+                shown.restore(part);
+            }
         }
     }
     /// Compile only the per-cascade sun shadow batches that will actually draw
@@ -3802,6 +3917,7 @@ impl Relocation {
 type Starts = BTreeMap<u32, Vec<u32>>;
 
 pub struct Visuals {
+    pub(crate) baked: Option<crate::baked::Baked>,
     pub(crate) cuts:Option<Cuts>,
     /// Model trees of the parts that the traced scene holds.
     pub traced: crate::traced::Library,
@@ -3887,6 +4003,20 @@ pub(crate) fn fit_residency_budget(requested: usize, fixed: [usize; 2], clustere
     requested.min(crate::residency::Residency::room(BLOCK, total, largest, most.map(|n| n as u64)))
 }
 
+/// For the path tracer.
+#[cfg(any(test, feature = "path-tracer"))]
+impl Visuals {
+    /// Collect every piece of the next `update`.
+    pub(crate) fn gather(&mut self) {
+        self.planner.gather_next = true;
+    }
+    pub(crate) fn is_gathered(&self) -> bool {
+        self.planner.gathered.is_some()
+    }
+    pub(crate) fn gathered(&self) -> &[Gathered] {
+        self.planner.gathered.as_deref().unwrap_or_default()
+    }
+}
 /// Validates the resident model geometry floor (geometry that stays plus the
 /// largest page of a cluster or of a cell's model) against the project's
 /// geometry budget, allowing scenes whose sum of non-resident streamed pages
@@ -4070,15 +4200,22 @@ impl Visuals {
             planner.pres_sim.share_programs(sims);
         }
         planner.pres_sim.attach_gpu(d, &deltas);
+        let starts = pack::starts(&stream.groups);
+        #[allow(unused_mut)]
+        let mut baked = manifest.visuals.light.as_ref().map(|l| crate::baked::Baked::new(d, l)).transpose()?;
+        #[cfg(any(test, feature = "path-tracer"))]
+        baked.iter_mut().for_each(|b| b.starts.clone_from(&starts));
         let bytes = [&vertices, &indices, &instances, &instance_ids, &joints, &deltas]
             .into_iter()
             .map(|b| b.size() as usize)
             .sum::<usize>()
             + cuts.as_ref().map_or(0, |c| c.bytes)
-            + planner.pres_sim.gpu_bytes();
+            + planner.pres_sim.gpu_bytes()
+            + baked.as_ref().map_or(0, |b| b.bytes());
         q.write_buffer(&vertices, 0, bytemuck::cast_slice(&stream.groups));
-        q.write_buffer(&indices, 0, bytemuck::cast_slice(&pack::card_indices(&pack::starts(&stream.groups), &stream.indices, 0)));
+        q.write_buffer(&indices, 0, bytemuck::cast_slice(&pack::card_indices(&starts, &stream.indices, 0)));
         Ok(Some(Self {
+            baked,
             advice: crate::refinement::advice(&manifest.visuals),
             page_nodes: art::refinement::Contents::new(&manifest.visuals.hierarchy),
             page_models: manifest.visuals.hierarchy.iter().flat_map(|g| g.spans().map(|s| (s[0], g.slot))).filter(|p| p.0 != 0).collect(),
@@ -4268,7 +4405,7 @@ impl Visuals {
         audit: bool,
         limit: usize,
     ) {
-        self.update(q, catalog, state, sight, alpha, reset, audit, limit, None);
+        self.update(q, catalog, state, None, sight, alpha, reset, audit, limit, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4277,6 +4414,7 @@ impl Visuals {
         q: &Queue,
         catalog: &Catalog,
         state: &world::State,
+        terrain: Option<&world::Terrain>,
         sight: Sight<'_>,
         alpha: f32,
         reset: bool,
@@ -4306,14 +4444,24 @@ impl Visuals {
         }
         if frame.pres_sim.active_draws() > 0 {
             let dt = if frame.sim_reset { 0.0 } else { frame.sim_dt };
+            let roots = &frame.roots;
+            let owners = |i: usize| roots.get(i).map_or([None; 2], |r| [Some(&*r.id), r.controller.as_deref()]);
+            let bones = |root: usize, part: usize, skin: usize, joint: usize| {
+                let root = roots.get(root).filter(|r| !r.hidden)?;
+                let part = root.parts.get(part)?;
+                let skinned = part.pose.joints.get(part.pose.starts.get(skin)? + joint)?;
+                Some(root.last_parent * part.local * *skinned)
+            };
             frame.pres_sim.prepare_and_upload(
                 q,
                 &self.deltas,
                 frame.wind,
                 dt,
                 frame.sim_offline,
+                &crate::gpu_sim::Surroundings { state, alpha, terrain, owners: &owners, bones: &bones },
             );
         }
+        frame.restore_shown();
     }
     /// Temporarily aliases visual instances whose entity tag appears in
     /// `hide_tags[2..]` onto `hide_tags[0]` (already bound in `f.rtt.z`) for a
@@ -4700,6 +4848,17 @@ impl Visuals {
         }
     }
     /// Take the frame's bend volumes, after `bends::load` and `bends::carry`.
+    /// Baked light holds for one sun. Under any other, and in programs that
+    /// cannot read it, its parts take the live light.
+    pub fn set_sun(&mut self, q: &wgpu::Queue, f: &crate::lighting::Frame, known: bool) {
+        self.planner.lit = known && self.baked.as_ref().is_some_and(|b| b.fits(crate::baked::sun(f)));
+        if let Some(b) = &mut self.baked {
+            b.hold(q, self.planner.lit);
+        }
+    }
+    pub fn baked_reflections(&self, volumes: &[world::reflections::ReflectionProbe]) -> Option<wgpu::TextureView> {
+        self.baked.as_ref().filter(|_| self.planner.lit)?.reflections(volumes)
+    }
     pub fn set_bends(&mut self, f: &crate::lighting::Frame) {
         self.planner.bends.clear();
         self.planner.bends.extend_from_slice(crate::bends::now(f));
@@ -4741,7 +4900,7 @@ impl Visuals {
         &self.planner.demand.translucent_scores
     }
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
-        self.planner.requests.iter().copied()
+        self.planner.requests.iter().copied().chain(self.baked.as_ref().and_then(|b| b.wants()))
     }
     /// Pages that would only be handy to have. See `ahead::Ahead`.
     pub fn handy(&self) -> impl Iterator<Item = u32> + '_ {
@@ -5042,6 +5201,9 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
+        if let Some(b)=self.baked.as_ref().filter(|b|b.light.layers>0) {
+            report["bakedLight"]=json!({"shown":p.lit,"arrived":b.ready,"bytes":b.bytes(),"size":b.light.size,"pages":b.light.pages,"layers":b.light.layers,"probes":b.light.air.map_or(0,|a|a.count()),"sun":b.light.sun});
+        }
         report["cells"]=p.cells.report(p.roots.len());
         report["opaqueTriangles"]=json!(opaque_triangles);
         report["transparentTriangles"]=json!(s.transparent_triangles);

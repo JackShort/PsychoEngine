@@ -49,7 +49,7 @@ impl AuthorPlugin for AtmospherePlugin {
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         register_cooker_commands(reg)?;
         register_project_commands(reg)?;
-        Ok(())
+        reg.in_patch(&["atmosphere.configure", "atmosphere.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {

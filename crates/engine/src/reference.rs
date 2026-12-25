@@ -13,7 +13,37 @@ pub fn rule(r:&str)->Value{
 }
 pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Custom"];
 
+/// The one part of `game.play` that a player touches directly.
+fn controls()->Value{
+    let code=json!({"type":["string","array"],"description":"Physical key code such as KeyE, Space or ArrowUp, or up to eight that do the same"});
+    let button=json!({"type":"integer","minimum":0,"maximum":31,"description":"Standard gamepad button"});
+    let share=|text:&str,min:f64,max:f64,default:f64|json!({"type":"number","minimum":min,"maximum":max,"default":default,"description":text});
+    let id=json!({"type":"string","description":"The name a script reads in f.input, f.pressed and f.released"});
+    json!({"name":"play.controls","class":"gameplay","fields":{"set":"game.set","field":"play.controls"},"schema":{"type":"object","additionalProperties":false,"properties":{
+        "move":{"type":"boolean","default":true,"description":"WASD, arrows and the left stick as moveX and moveY. On unless false once controls is an object"},
+        "look":{"type":"boolean","default":false,"description":"Arrows, drag and the right stick as lookX and lookY"},
+        "lookDelta":{"type":"boolean","default":false,"description":"Captured mouse motion as lookDX and lookDY. Needs look"},
+        "cursor":{"enum":["visible","hidden","captured"],"default":"visible"},
+        "actions":{"type":"array","maxItems":24,"items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
+            "id":id,"label":{"type":"string","description":"Shown in the controls sheet and on the touch button"},
+            "key":code,"keys":{"description":"Another word for key"},"button":button,
+            "mouse":{"type":"integer","minimum":0,"maximum":4,"description":"0 left, 1 middle, 2 right"},
+            "touch":{"type":"boolean","default":true}}},
+            "description":"Without key, the first six get Space, KeyE, ShiftLeft, KeyR, KeyF and KeyQ"},
+        "axes":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
+            "id":id,"label":{"type":"string"},"labels":{"type":"array","description":"[negative, positive]"},
+            "negative":code,"positive":code,"buttons":{"type":"array","items":button,"description":"[negative, positive]"},
+            "touch":{"type":"boolean","default":true}}}},
+        "invertY":{"type":"boolean","default":false},
+        "deadzone":share("Both sticks",0.,0.95,0.17),"moveDeadzone":share("Left stick",0.,0.95,0.17),"lookDeadzone":share("Right stick",0.,0.95,0.17),
+        "sensitivity":share("Look speed",0.05,8.,1.),"trigger":share("How far a trigger counts as pressed",0.05,1.,0.45),
+        "players":{"type":"integer","minimum":1,"maximum":4,"description":"Players on one screen. Further seats add P2, P3 and P4 to each name"}
+    }},
+    "example":{"op":"game.set","field":"play.controls","value":{"move":false,"actions":[{"id":"crank","label":"Turn the crank","key":"Space"},{"id":"drawer","label":"Drawer","key":"KeyE"}]}},
+    "script":"if (f.input.crank) { /* held */ } if (f.pressed.drawer) { /* just pressed */ }"})
+}
 pub fn component(name:&str)->Result<Value>{
+    if matches!(name,"play.controls"|"controls"){return Ok(controls())}
     let point=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
     let color=json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$","description":"sRGB"});
     let range=|min:f64,max:f64,unit:&str|json!({"type":"number","minimum":min,"maximum":max,"description":unit});

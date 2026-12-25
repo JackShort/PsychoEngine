@@ -20,7 +20,7 @@ fn traceable(part: &Part, i: usize, piece: &Piece) -> bool {
     if !rigid_piece(piece) || material.is_some_and(|m| m.sheer() || m.opacity.is_some_and(|o| o < 1.)) {
         return false;
     }
-    let mut response = if part.imported { piece.material.clone() } else { part.finish.clone() };
+    let mut response = if part.imported { piece.coarse_material().clone() } else { part.finish.clone() };
     if part.override_layer.is_some() {
         response.cutoff = part.finish.cutoff;
     }
@@ -178,7 +178,7 @@ fn model_surfaces(
         let Some((indices, _)) = piece_indices(model, k, stream, coarse) else {
             continue;
         };
-        let m = &piece.material;
+        let m = piece.coarse_material();
         let repeat = finish.repeat * if imported { m.repeat } else { 1. };
         // The vertex colours choose between layers, whose means they carry.
         let weights = imported && override_layer.is_none() && m.vertex_layers.is_some();

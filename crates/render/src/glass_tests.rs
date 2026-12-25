@@ -6,7 +6,7 @@ use world::shading::{Family, Shading};
 const SIZE: [u32; 2] = [480, 360];
 
 #[derive(Default)]
-struct Room {
+pub(crate) struct Room {
     stream: art::visual::Stream,
     pieces: Vec<art::visual::Piece>,
     /// How many of the pieces, from the last, fly along X at a metre a second.
@@ -27,7 +27,7 @@ struct Room {
 }
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
-    fn boxes(&mut self, finish: art::visual::Finish, boxes: &[(Vec3, Vec3)]) {
+    pub(crate) fn boxes(&mut self, finish: art::visual::Finish, boxes: &[(Vec3, Vec3)]) {
         if boxes.is_empty() {
             return;
         }
@@ -58,7 +58,16 @@ impl Room {
         piece.material = finish;
         self.pieces.push(piece);
     }
-    fn open(mut self) -> (Game, Renderer) {
+    /// As an asset for the cook.
+    pub(crate) fn imported(self) -> art::visual::Imported {
+        let model = art::visual::Model { source: "room".into(), pieces: self.pieces, ..Default::default() };
+        art::visual::Imported { model, stream: self.stream, ..Default::default() }
+    }
+    fn open(self) -> (Game, Renderer) {
+        self.open_in(SIZE, None)
+    }
+    /// At a size, and under a sky of its own.
+    pub(crate) fn open_in(mut self, size: [u32; 2], environment: Option<Value>) -> (Game, Renderer) {
         let panes = self.panes.map(|(first, casts)| (self.pieces.split_off(first), casts));
         let geometry = art::scene::Geometry { visuals: self.stream, ..Default::default() };
         let (page, base) = geometry.encode(0, "base.bin", 0);
@@ -73,6 +82,9 @@ impl Room {
         project.kits.clear();
         project.game.terrain = Some(world::Terrain::default());
         project.game.play = Some(world::Play::default());
+        if let Some(sky) = environment {
+            project.game.environment = serde_json::from_value(sky).unwrap();
+        }
         let asset = json!({"format":"model","digest":"abc","source":"room.glb","license":"fixture"});
         project.assets.insert("room".into(), serde_json::from_value(asset).unwrap());
         let mut entities = json!([
@@ -117,11 +129,11 @@ impl Room {
         let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(&rules).unwrap()).unwrap();
         let level = Level { base, coarse: None };
         let manifest = serde_json::to_string(&manifest).unwrap();
-        let r = Renderer::open_headless(&game, &manifest, self.compact, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
+        let r = Renderer::open_headless(&game, &manifest, self.compact, size[0], size[1], 1., false, None, None, None, level).expect("open_headless");
         (game, r)
     }
 }
-fn paint(color: [f32; 3], glow: [f32; 3]) -> art::visual::Finish {
+pub(crate) fn paint(color: [f32; 3], glow: [f32; 3]) -> art::visual::Finish {
     art::visual::Finish { color: [color[0], color[1], color[2], 1.], roughness: 0.9, glow, ..Default::default() }
 }
 fn glass(color: [f32; 3], roughness: f32) -> art::visual::Finish {

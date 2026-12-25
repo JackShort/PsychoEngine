@@ -54,7 +54,7 @@ impl AuthorPlugin for OceanPlugin {
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         register_ocean_commands(reg)?;
         register_water_commands(reg)?;
-        Ok(())
+        reg.in_patch(&["water.configure", "water.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {
@@ -101,6 +101,17 @@ impl AuthorPlugin for OceanPlugin {
                 Some(apply_water_edit(project, op, step).map(|_| ()))
             }
             _ => None,
+        }
+    }
+
+    fn enrich_example(&self, name: &str, example: &mut Value) {
+        match name {
+            "water.configure" => {
+                example["value"] = json!({"bodies":[{"id":"bay","kind":"lake","center":[0,0],"radius":[8,6],"height":1,
+                    "flow":[0.7,0],"waves":[{"direction":[1,0],"amplitude":0.1,"wavelength":6}]}]});
+            }
+            "water.sample" | "water.query" => example["points"] = json!([[0, 0.5, 0], [4, 1, 0]]),
+            _ => {}
         }
     }
 }

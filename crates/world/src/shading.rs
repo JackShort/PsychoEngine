@@ -368,6 +368,14 @@ pub struct Shading {
     /// Spatial frequency (cycles per metre) for procedural micro-displacement `[0.5, 32]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub displacement_frequency: Option<f32>,
+    /// Standard only: metal reflects and scatters nothing, as real metal
+    /// does. Unset, a full metal keeps 30 percent of a matte surface's light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor: Option<bool>,
+    /// False keeps the pieces of this material out of every shadow map, for
+    /// clear glass and the like. A piece of an object that casts none stays so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casts_shadow: Option<bool>,
 }
 const fn full() -> f32 {
     1.
@@ -393,6 +401,8 @@ impl Default for Shading {
             blend_mask: None,
             displacement_scale: None,
             displacement_frequency: None,
+            conductor: None,
+            casts_shadow: None,
         }
     }
 }
@@ -407,6 +417,7 @@ impl Shading {
             && self
                 .skin_specular
                 .is_none_or(|v| self.family == Family::Skin && (0.0..=1.).contains(&v))
+            && self.conductor.is_none_or(|v| !v || self.family == Family::Standard)
             && self.coat.is_none_or(CoatSlab::valid)
             && self.sheen.is_none_or(SheenSlab::valid)
             && self.blend_mask.is_none_or(BlendMask::valid)
@@ -542,7 +553,12 @@ impl Shading {
     /// material identity survives the flat integer varying. Zero leaves the
     /// original shader path unchanged.
     pub fn packed(self) -> u32 {
-        if self.family == Family::Standard || self.weight <= 0. {
+        if self.family == Family::Standard {
+            // The standard family has no layer, so one step of its weight
+            // marks a conductor. Wind packs the bits above.
+            return u32::from(self.conductor == Some(true)) << 3;
+        }
+        if self.weight <= 0. {
             return 0;
         }
         let q = |v: f32| (v.clamp(0., 1.) * 127.).round() as u32;
@@ -893,5 +909,17 @@ mod tests {
         assert!(nm.evaluate(0.0, 0.5, 0.0, 0.0, 0.9, None) > nm.evaluate(0.0, 0.5, 0.0, 0.0, 0.1, None));
         assert_eq!(nm.evaluate(0.0, 0.5, 0.0, 0.0, 0.5, Some((0.0, true))), 0.0);
         assert_eq!(nm.evaluate(0.0, 0.5, 0.0, 0.0, 0.5, Some((1.0, true))), 1.0);
+    }
+    #[test]
+    fn a_conductor_is_marked_in_the_standard_family_alone() {
+        let conductor = Shading { conductor: Some(true), ..Default::default() };
+        assert!(conductor.valid());
+        // The family stays zero, and wind keeps the bits from 18 up.
+        assert_eq!((conductor.packed() & 7, conductor.packed() >> 10), (0, 0));
+        assert_ne!(conductor.packed(), 0);
+        assert_eq!(Shading { conductor: Some(false), ..Default::default() }.packed(), 0);
+        assert!(!Shading { family: Family::Glass, ..conductor }.valid());
+        // A shadow is no matter of the shader's.
+        assert_eq!(Shading { casts_shadow: Some(false), ..Default::default() }.packed(), 0);
     }
 }

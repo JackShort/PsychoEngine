@@ -34,13 +34,75 @@ pub(super) fn pinned_take(db:&Db, app:&Path, plan: &Plan, p: &Project, code: &[u
     );
     Ok(take)
 }
-pub(super) fn attest(
+/// The workers that draw a film, each started when it is first needed: the
+/// native player for the frames of a path-traced film, the browser for all the
+/// rest.
+pub(super) struct Crew<'a> {
+    db: &'a Db,
+    app: &'a Path,
+    runners: plan::Runners,
+    plan: &'a Plan,
+    take: &'a Take,
+    /// A browser that nobody has asked for anything yet.
+    opened: Option<worker::Worker>,
+    browser: Option<worker::Worker>,
+    tracer: Option<worker::Worker>,
+    /// What the worker that draws the frames said about itself.
+    pub device: Value,
+    /// The browser that made the sound, masks or interface of a traced film.
+    pub helper: Value,
+}
+impl<'a> Crew<'a> {
+    /// `opened` is a browser that loads the build already.
+    pub fn new(
+        db: &'a Db,
+        app: &'a Path,
+        runners: plan::Runners,
+        plan: &'a Plan,
+        take: &'a Take,
+        opened: Option<worker::Worker>,
+    ) -> Self {
+        Self { db, app, runners, plan, take, opened, browser: None, tracer: None, device: Value::Null, helper: Value::Null }
+    }
+    pub fn browser(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<&mut worker::Worker> {
+        if self.browser.is_none() {
+            let mut worker = match self.opened.take() {
+                Some(worker) => worker,
+                None => worker::Worker::new(self.db, self.app, &worker::Host::Browser(self.runners.client.clone()), self.plan)?,
+            };
+            let about = attest(&mut worker, self.plan, self.take, check)?;
+            *if self.runners.tracer.is_some() { &mut self.helper } else { &mut self.device } = about;
+            self.browser = Some(worker);
+        }
+        self.browser.as_mut().context("no film worker")
+    }
+    /// The worker for beauty and the passes that go with it.
+    pub fn painter(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<&mut worker::Worker> {
+        let Some(player) = &self.runners.tracer else { return self.browser(check) };
+        if self.tracer.is_none() {
+            let mut worker = worker::Worker::new(self.db, self.app, &worker::Host::Player(player.clone()), self.plan)?;
+            self.device = attest(&mut worker, self.plan, self.take, check)?;
+            self.tracer = Some(worker);
+        }
+        self.tracer.as_mut().context("no film worker")
+    }
+    fn profile(&self) -> Value {
+        let all = || self.browser.iter().chain(&self.tracer);
+        let mut out = json!({"readbackBytes":all().map(|w| w.readback_bytes).sum::<u64>(),
+            "browserBatches":self.browser.as_ref().map_or(0, |w| w.batches)});
+        if let Some(tracer) = &self.tracer {
+            out["playerRestarts"] = json!(tracer.restarts);
+        }
+        out
+    }
+}
+fn attest(
     worker: &mut worker::Worker,
     plan: &Plan,
     take: &Take,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
-    // Preserve exact command number tokens across the browser bridge. The
+    // Preserve exact command number tokens on the way to the worker. The
     // replay integrity covers the serialized input, including 1.0 versus 1.
     let input_text = plan
         .recording
@@ -53,7 +115,7 @@ pub(super) fn attest(
     let device=worker.request(&request,check)?;
     ensure!(
         device["finalState"] == take.recording.digest,
-        "WebAssembly did not reach the end of the take"
+        "the film worker did not reach the end of the take"
     );
     Ok(device)
 }
@@ -61,7 +123,7 @@ pub(super) fn mix_identity(input: &Value, director: &Director, settings: &Settin
     world::fingerprint(&(input, &director.seq.markers, settings.sound()))
 }
 fn mix(
-    worker: &mut worker::Worker,
+    crew: &mut Crew,
     dir: &Path,
     id: &str,
     director: &Director,
@@ -83,6 +145,7 @@ fn mix(
     }
     let mut audio_files = json!({});
     let mut mix = json!({});
+    let worker = crew.browser(check)?;
     for name in settings.sound() {
         let stem = name
             .strip_prefix("stems/")
@@ -159,13 +222,16 @@ pub(super) fn execute_detailed(
         seal == plan.seal && version() == plan.engine,
         "build or cinema implementation changed, make a fresh plan"
     );
-    let (client, runner) = plan::client(&app, &plan.build)?;
+    let runners = plan::runners(&app, &plan.build, s.path_trace.is_some())?;
     ensure!(
-        runner == plan.renderer,
+        runners.renderer == plan.renderer,
         "renderer or mixer changed, make a fresh plan"
     );
     // The browser opens and loads the build while the take is replayed here.
-    let mut worker = worker::Worker::new(db, &app, &client, plan)?;
+    let opened = match &runners.tracer {
+        Some(_) => None,
+        None => Some(worker::Worker::new(db, &app, &worker::Host::Browser(runners.client.clone()), plan)?),
+    };
     let take = pinned_take(db, &app, plan, &p, &code)?;
     let seq = &plan.sequence;
     let director = Director {
@@ -180,7 +246,8 @@ pub(super) fn execute_detailed(
     let mut files = json!({});
     let mut receipts = json!({});
     progress.stage("start")?;
-    let device = attest(&mut worker, plan, &take, &mut || progress.pulse())?;
+    let mut crew = Crew::new(db, &app, runners, plan, &take, opened);
+    crew.painter(&mut || progress.pulse())?;
     let ids = records::ids(&p, &app, &plan.build, &take)?;
     files["ids.json"] = json_file(&dir, "ids.json", &ids)?;
     files["states.json"] = json_file(
@@ -198,12 +265,13 @@ pub(super) fn execute_detailed(
     }
     // Fail a missing cue before a long image run.
     progress.stage("mix")?;
-    let (audio, reused_audio) = mix(&mut worker, &dir, id, &director, s, &mut files, &mut || {
+    let (audio, reused_audio) = mix(&mut crew, &dir, id, &director, s, &mut files, &mut || {
         progress.pulse()
     })?;
     let mut reused = 0;
     let mut rendered = 0;
     let mut recovered_frames = 0;
+    let mut not_traced = Vec::new();
     let mut peak_wasm = 0u64;
     let mut peak_gpu = 0u64;
     for (index, &frame) in s.frames.iter().enumerate() {
@@ -227,7 +295,7 @@ pub(super) fn execute_detailed(
             } else {
                 progress.stage("masks")?;
                 inspection::visibility(
-                    &mut worker,
+                    crew.browser(&mut || progress.pulse())?,
                     &dir,
                     &director,
                     frame,
@@ -263,11 +331,20 @@ pub(super) fn execute_detailed(
                 name,
                 cmd["samples"].as_array().map_or(0, Vec::len),
             )?;
+            let worker = if name == "interface" {
+                crew.browser(&mut || progress.pulse())
+            } else {
+                crew.painter(&mut || progress.pulse())
+            }?;
+            let traced = worker.traced.clone();
             let &(shot, _) = seq.views(frame).iter()
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .context("uncovered frame")?;
             let mut report = worker
-                .draw(&director, shot, frame, &cmd, &mut || progress.pulse())
+                .draw(&director, shot, frame, &cmd, &mut || {
+                    progress.traced(traced.get());
+                    progress.pulse()
+                })
                 .with_context(|| format!("frame {frame:06}, pass {name}"))?;
             ensure!(
                 report["samples"].as_u64() == cmd["samples"].as_array().map(|v| v.len() as u64),
@@ -320,6 +397,11 @@ pub(super) fn execute_detailed(
         }
         recovered_frames += u32::from(recovered);
         let report = &work.row["reports"]["beauty"];
+        for gap in report["pathTrace"]["notTraced"].as_array().into_iter().flatten() {
+            if !not_traced.contains(gap) {
+                not_traced.push(gap.clone());
+            }
+        }
         peak_gpu = peak_gpu.max(report["gpuBytes"].as_u64().unwrap_or_default());
         peak_wasm = peak_wasm.max(report["wasmBytes"].as_u64().unwrap_or_default());
         let path = records::frame_path(frame);
@@ -340,9 +422,12 @@ pub(super) fn execute_detailed(
         receipts[frame.to_string()] = receipt;
         progress.committed(index + 1)?;
     }
-    let profile = json!({"readbackBytes":worker.readback_bytes,"browserBatches":worker.batches,
-        "peakGpuBytesEstimate":peak_gpu,"peakWasmBytes":peak_wasm,"seconds":start.elapsed().as_secs_f64()});
-    drop(worker);
+    let mut profile = crew.profile();
+    profile["peakGpuBytesEstimate"] = json!(peak_gpu);
+    profile["peakWasmBytes"] = json!(peak_wasm);
+    profile["seconds"] = json!(start.elapsed().as_secs_f64());
+    let (device, helper) = (crew.device.take(), crew.helper.take());
+    drop(crew);
     progress.finalize()?;
     let mut review = inspection::report(
         db,
@@ -376,7 +461,7 @@ pub(super) fn execute_detailed(
         contact = Some(format!("{}/contact.png", plan::root(id)));
         tiles = Some(index);
     }
-    let manifest = json!({"version":1,"plan":id,"build":plan.build,"buildSeal":plan.seal,"revision":plan.revision,"film":seq.title,
+    let mut manifest = json!({"version":1,"plan":id,"build":plan.build,"buildSeal":plan.seal,"revision":plan.revision,"film":seq.title,
         "engine":plan.engine,"renderer":plan.renderer,"settings":s,"frames":total,"receipts":receipts,"files":files,"device":device,
         "samplingSeed":s.sampling_seed,"sampling":sampling::source(s.sampling_seed),
         "profile":profile,
@@ -387,6 +472,9 @@ pub(super) fn execute_detailed(
         "graph":["validate","verify take","pin media","mix","warm GI","accumulate","resolve passes","verify"],
         "comparison":plan.renderer["comparison"],
         "tilePolicy":"full-frame optics, lighting and filters; tiled GPU readback only"});
+    if !helper.is_null() {
+        manifest["helperDevice"] = helper;
+    }
     progress.stage("manifest")?;
     json_file(&dir, "manifest.json", &manifest)?;
     progress.stage("verify")?;
@@ -406,6 +494,9 @@ pub(super) fn execute_detailed(
     progress.summarize(&mut result);
     result["audio"] = audio;
     result["reusedAudio"] = json!(reused_audio);
+    if s.path_trace.is_some() {
+        result["pathTrace"]["notTraced"] = json!(not_traced);
+    }
     result["artifact"] = json!(artifact);
     result["contact"] = json!(contact);
     result["tiles"] = json!(tiles);

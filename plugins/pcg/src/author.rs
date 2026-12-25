@@ -271,7 +271,15 @@ impl AuthorPlugin for PcgPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_pcg_commands(reg)
+        register_pcg_commands(reg)?;
+        reg.in_patch(&[
+            "geometry.layer",
+            "geometry.generate",
+            "geometry.instance",
+            "geometry.pcg",
+            "geometry.interior",
+            "geometry.remove",
+        ])
     }
 
     fn patch_op_value(

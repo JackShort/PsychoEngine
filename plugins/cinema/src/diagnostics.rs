@@ -5,6 +5,7 @@ use super::*;
 use exr::prelude::{
     AnyChannels, FlatSamples, Image, Layer, MetaData, read_first_flat_layer_from_file,
 };
+use engine::image::measure;
 use std::collections::BTreeSet;
 type Flat = Image<Layer<AnyChannels<FlatSamples>>>;
 
@@ -43,10 +44,12 @@ impl Film {
             return None;
         }
         let info = &manifest["device"];
-        if info["device"].is_null() || info["browser"].is_null() {
+        // A traced film was drawn by the native player.
+        let host = ["browser", "player"].into_iter().find(|k| !info[k].is_null())?;
+        if info["device"].is_null() {
             return None;
         }
-        Some(json!({"browser":info["browser"],"adapter":info["device"]}))
+        Some(json!({host:info[host],"adapter":info["device"]}))
     }
     fn files(&self) -> Vec<String> {
         let s = &self.plan.settings;
@@ -184,37 +187,26 @@ impl Film {
 
 fn compare_png(a: &engine::image::Image, b: &engine::image::Image, profile: &Value) -> Result<Value> {
     ensure!((a.w, a.h) == (b.w, b.h), "display extents differ");
-    let mut histogram = [0_u64; 256];
-    let mut sum = 0u64;
-    for (l, r) in a.pixels.iter().zip(&b.pixels) {
-        for i in 0..3 {
-            let d = l[i].abs_diff(r[i]);
-            histogram[d as usize] += 1;
-            sum += u64::from(d);
-        }
-    }
-    let count = a.pixels.len() as u64 * 3;
-    let avg = sum as f64 / count as f64;
-    let mut n = 0;
-    let p99 = histogram
-        .iter()
-        .position(|k| {
-            n += *k;
-            n * 100 >= count * 99
-        })
-        .unwrap_or(255);
-    let pass = avg
+    let whole = measure::all(a);
+    let d = measure::codes(a, b, whole);
+    let pass = d.mean
         <= profile["displayRgbMeanAbsolute8"]
             .as_f64()
             .context("missing display comparison rule")?
-        && p99
+        && u64::from(d.p99)
             <= profile["displayRgbP99Absolute8"]
                 .as_u64()
-                .context("missing display percentile rule")? as usize;
-    Ok(
-        json!({"compared":"display RGB8","match":pass,"equalPixels":sum==0,"meanAbsolute8":avg,"p99Absolute8":p99,
-        "maxAbsolute8":histogram.iter().rposition(|&x|x!=0),"samples":count}),
-    )
+                .context("missing display percentile rule")?;
+    let mut out = json!({"compared":"display RGB8","match":pass,"equalPixels":d.max==0,"meanAbsolute8":d.mean,"p99Absolute8":d.p99,
+        "maxAbsolute8":d.max,"samples":d.samples});
+    if d.max > 0 {
+        // In words too, so that a shift is not taken for a change of light.
+        let analysis = measure::difference(a, b, whole);
+        for key in ["summary", "psnr", "ssim", "exposureStops", "contrastRatio", "colorCast", "shift"] {
+            out[key] = analysis[key].clone();
+        }
+    }
+    Ok(out)
 }
 fn compare_linear(a: &Flat, b: &Flat, kind: &str, profile: &Value) -> Result<Value> {
     let mut squared = 0f64;
@@ -711,4 +703,23 @@ fn paired(
     let path = format!("inspections/{artifact}.png");
     records::put(&right.dir, &path, &png)?;
     Ok(json!({"artifact":artifact,"path":format!("{}/{path}",plan::root(&right.id)),"pairs":pairs}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_that_differs_says_how_and_the_plan_says_whether_it_matters() {
+        let flat = |code: u8| engine::image::Image { w: 32, h: 32, pixels: vec![[code, code, code, 255]; 1024] };
+        let rule = |mean: f64| json!({"displayRgbMeanAbsolute8":mean,"displayRgbP99Absolute8":8});
+        let same = compare_png(&flat(90), &flat(90), &rule(0.5)).unwrap();
+        assert_eq!((&same["match"], &same["equalPixels"], &same["maxAbsolute8"]), (&json!(true), &json!(true), &json!(0)));
+        assert!(same.get("summary").is_none());
+        let off = compare_png(&flat(96), &flat(90), &rule(0.5)).unwrap();
+        assert_eq!((&off["match"], &off["meanAbsolute8"], &off["p99Absolute8"], &off["samples"]), (&json!(false), &json!(6.), &json!(6), &json!(3072)));
+        assert!(off["summary"].as_str().unwrap().starts_with("Brighter by 0.19 stops"), "{off}");
+        assert_eq!(compare_png(&flat(96), &flat(90), &rule(7.)).unwrap()["match"], true);
+        assert!(compare_png(&flat(1), &engine::image::Image { w: 1, h: 1, pixels: vec![[0; 4]] }, &rule(1.)).is_err());
+    }
 }

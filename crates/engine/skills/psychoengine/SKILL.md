@@ -23,7 +23,7 @@ For existing work use `pe session.list` and attach. Connect the `psychoengine` M
 
 ## Decide what to load
 
-Use `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D Mesh Terrain (GPU erosion, caves/arches/overhangs, pads, switchback roads, rivers, 3D PCG coupling & topo maps), `pe guide materials` for custom programmable materials, WPO vertex displacement and texture baking, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide plugins` to inspect compiled plugins (`plugins/*`) and kits (`kits/*`). Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
+Use `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D Mesh Terrain (GPU erosion, caves/arches/overhangs, pads, switchback roads, rivers, 3D PCG coupling & topo maps), `pe guide materials` for custom programmable materials, WPO vertex displacement and texture baking, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide model` to make your own 3D models, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide plugins` to inspect compiled plugins (`plugins/*`) and kits (`kits/*`). Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
 
 **Architecture rule:** Keep authoritative gameplay (physics, AI, navigation, audio cues, inventory, UI state) inside PsychoScript `game.play`, not external browser JS over `embed.mjs`.
 
@@ -56,12 +56,25 @@ Use `pe guide gameplay` to add mechanics, `pe guide terrain` for Partitioned 3D 
 | Runtime controls | `game.play` `params`/`controls`/`uiEvents`, `soundParameter` |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose` (native headless default), `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `terrain.inspect` (`topo:true`), `scene.audit`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
+| Path-traced pictures | `pathTrace` on `render.capture`, `runtime.capture` and `film.*` for slow, exact light, with `denoise` and a list of what was left out. Needs `./scripts/native.sh` once (`docs/path-tracer.md`, [preview](references/preview.md)) |
+| Baked bounce light for a finished level | `scene.bake` once the level stands, `scene.bakes` for what made a bake old (`pe guide "baked light"`, `docs/baked-light.md`). Needs `./scripts/native.sh` once |
 | 3D terrain, erosion, caves, roads & rivers | `terrain.plan`, `terrain.build`, `terrain.inspect` (`topo:true`, sightlines, profiles, audits), `terrain.sample3d`, `terrain.remove`, plus `geometry.scatter`/`geometry.pcg` 3D `surfaceMode` & erosion mask filters (`pe guide terrain`, `docs/terrain.md`, `plugins/terrain/README.md`) |
 | Video & audio clip capture | `render.capture` (`frames` or `duration`, `fps`, `audio: true`, `format: "mp4" \| "webm"`, optional `pass`), `runtime.capture` / `render.capture({source:"live"})` live video+audio clips, `film.direct` (see [preview](references/preview.md)) |
+| Make a 3D model yourself | `model.build` from a recipe, `model.inspect` to measure, compare and look (`pe guide model`, `docs/modeler.md`) |
+| Simulate smoke, fire or an explosion | `fluid.build` from a recipe, `fluid.inspect` for views, moments and numbers (`pe guide fluid`, `docs/fluid-studio.md`). For authoring only: a running game uses `fluids` |
 | Custom materials, WPO, instances & baking | `material.validate`, `material.set`, `material.instance`, `material.function`, `material.presets`, `material.bake`, `material.inspect`, `material.remove` (`pe guide materials`, `docs/custom-materials.md`) |
 | Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
 | First-party compiled plugins | Tier-1 Rust plugin crates under `plugins/*` (zero runtime cost when disabled; stripped players via `pe build --custom`): `<plugin>.describe`/`configure` for `atmosphere`, `audio`, `cloth`, `crowds`, `destruction`, `fluids`, `vegetation`, `vehicles`, `vfx`; `water.configure`/`ocean.*` for `ocean`; `animation.configure` for characters; `terrain.*` for `pe-terrain`; `navigation.*`, `npc.*`, `geometry.*`, `ui.*`, `models.*`/`fab.*`, `sequence.*`/`film.*`, `network.*`. In gameplay use `c.plugin("<id>").methods`. See `pe guide plugins`, `PLUGINS.md`, and `plugins/*/README.md` |
 | Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
+
+## Make 3D models
+
+For a prop, vehicle, building, machine or piece of furniture that is not in the project, write a recipe instead of stacking primitive entities. Read `pe guide model`, then `pe guide "model api"` once. `model.build` returns pictures, measured problems and what changed. Work in this order: real dimensions, big shapes, outline against a reference, secondary shapes, bevels, small detail, materials. Look at every picture and name what is wrong before the next change. If two rounds of fixes do not help a part, build that part a different way. `restore` brings one part back from an earlier revision. `place` adds the model to the scene with colliders and working joints.
+
+```sh
+pe --session "$SID" model.build --base "$REV" --id crate --path recipes/crate.js --key crate-1
+pe --session "$SID" model.inspect --id crate --part lid --what surfaces
+```
 
 ## Iterate visually
 
@@ -78,6 +91,8 @@ await scene.undo()
 return {diff, revision:scene.snapshot()}
 ```
 
+`scene.update(ops)` belongs to `studio()` and exists only inside a script. It sends the same operations as the `scene.patch` command and keeps track of the revision for you. `pe describe scene.patch` lists the fields of every operation with an example.
+
 Inspect the returned preview images or clips. Check the tick, lens and changes before keeping an edit. CLI results list PNG paths in `previews`, plus `videoPath` (`.webm` / `.mp4`) and `audioPath` (`.wav`) when capturing multi-frame clips with `audio: true`. MCP includes JPEG thumbnails plus `resource_link` entries for video and audio files (on MCP 2025-06-18+). For multimodal video/audio models, capture short `mp4`/`webm` clips with `audio: true` to review motion, animation, VFX, camera timing and audio sync natively; use single frames with `passes` and `view.buffer` when you need exact pixel-level float measurements. Use [preview and job details](references/preview.md) for named cameras, contact sheets, clips, live clips, large generators, checkpoints and retries. The same reference is available through `pe guide preview`.
 
 ## Direct a film
@@ -87,8 +102,8 @@ Use `const {film}=studio()` for offline stills, previews and verified movies. St
 ## Extend and verify
 
 - Use `await call("scene.query",{limit:8})` for reads. Stage uncertain changes with scene.plan. Each committed edit advances the revision. On a conflict reattach, inspect the head and reapply intentionally with a new key.
-- Read `guide gameplay` and `sdk.types`. Gameplay is a separate fixed-step module installed with script.set. Return a step function and use the simulation tick and seeded input. The authoring host is unavailable inside gameplay.
-- Use `guide terrain`, `guide geometry`, `guide water`, `guide lighting` and `guide models` when building a scene. For local models inspect asset.import. Cluster hierarchies are off unless a model's settings ask with `clustered:true`. Ask for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera, and leave small or distant props, light scenes and download-limited games conventional. `renderer.report().geometry.visuals.clusterAdvice` says per model whether clusters would likely pay; the numbers come from one Mac. Check provenance and permissions before acquiring assets. Use `guide fab` for Fab..
+- Read `guide gameplay` and `sdk.types`. Gameplay is a separate fixed-step module installed with the `script.set` operation of `scene.patch`. Return a step function and use the simulation tick and seeded input. The authoring host is unavailable inside gameplay.
+- Use `guide terrain`, `guide geometry`, `guide water`, `guide lighting` and `guide models` when building a scene. For local models inspect asset.import. Cluster hierarchies are off unless a model's settings ask with `clustered:true`. Ask for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera, and leave small or distant props, light scenes and download-limited games conventional. `renderer.report().geometry.visuals.clusterAdvice` says per model whether clusters would likely pay; the numbers come from one Mac. Check provenance and permissions before acquiring assets. Use `guide fab` for Fab.
 - Check a run with play.inspect, physics.query or view.diagnose. Use runtime.attach with read access to inspect an existing instance. Use a recording to reproduce time-dependent problems. Use `guide cinema` for timelines and final delivery.
 - Keep the chosen revision and evidence IDs. Review branch.merge and workspace.sync before updating shared files. workspace.compact shrinks the journal of a large project that an older engine saved, and older engines can't open it afterwards. Use render.close to release a warm preview. Close only your own session after jobs finish.
 

@@ -26,6 +26,13 @@ fn forward(tiles: bool) -> String {
     let main = detail::link_virtual(main, tiles);
     lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"))
 }
+fn baked() -> String {
+    let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), true);
+    let main = detail::link_baked(detail::link_rtt(detail::link_virtual(main, true), true));
+    lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"))
+        // As shader_source::link does.
+        .replace("/*OE_BAKED_AIR*/", "sum=baked_air(p,n,n).n;")
+}
 fn image_formation() -> String {
     [
         PRECISION,
@@ -107,6 +114,7 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let mut out = BTreeMap::new();
     out.extend(survey("forward", &forward(false)));
     out.extend(survey("forward+tiles", &forward(true)));
+    out.extend(survey("forward+tiles+targets+baked", &baked()));
     out.extend(survey("probes", &lit(include_str!("../src/shaders/probes.wgsl"))));
     // Native probe updates and forward passes trace through the adapter's ray
     // queries (shader_source::link_ray_query), which add two bindings (58, 59).
@@ -295,6 +303,35 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
 /// With RTT (`@binding(52)` + `@binding(53)`) linked on top of detail + virtual
 /// tiles, opaque forward stays at <= 14/16 sampled textures, transparent and
 /// `vis_resolve` stay at <= 16/16, and non-forward entry points add zero RTT bindings.
+/// WebGPU guarantees 16 variables between the stages, at locations below 16.
+#[test]
+fn what_travels_between_the_stages_fits() {
+    for (name, source) in [("forward", forward(true)), ("baked", baked())] {
+        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+        let (_, varying) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("Varying")).unwrap();
+        let naga::TypeInner::Struct { members, .. } = &varying.inner else { panic!("{name}") };
+        let places: Vec<u32> = members.iter().filter_map(|m| match m.binding { Some(naga::Binding::Location { location, .. }) => Some(location), _ => None }).collect();
+        assert!(places.len() <= 16 && places.iter().all(|l| *l < 16), "{name}: {places:?}");
+    }
+}
+/// A level with baked light: its atlas and the probes of the air come on top.
+#[test]
+fn a_level_with_baked_light_stays_within_portable_limits() {
+    let walk = "fn mesh_trace(o:vec3f";
+    let traced = ["enable wgpu_ray_query;", &baked().replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
+    for (source, rays) in [(baked(), 0), (traced, 1)] {
+        let entries = survey("baked", &source);
+        for (name, (c, _)) in &entries {
+            assert!(c.sampled <= 16 && c.samplers <= 16 && c.storage <= 8 && c.uniforms <= 12, "{name}: {c:?}");
+        }
+        let storage = |entry: &str| {
+            let (c, list) = &entries[&format!("baked/{entry}:Fragment")];
+            assert!(list.iter().any(|(b, _)| *b == 63), "{entry} reads the probes of the air");
+            c.storage
+        };
+        assert_eq!((storage("model_surface"), storage("transparent"), storage("custom_resolve"), storage("vis_resolve")), (6 + rays, 6 + rays, 5 + rays, 7 + rays));
+    }
+}
 #[test]
 fn forward_with_rtt_stays_within_portable_limits() {
     let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), true);

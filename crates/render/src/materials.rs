@@ -9,7 +9,7 @@ mod link;
 mod pool;
 pub(crate) mod tiles;
 pub(crate) use custom::CustomMaterials;
-pub(crate) use link::{link, link_rtt, link_virtual};
+pub(crate) use link::{link, link_baked, link_rtt, link_virtual};
 pub struct Materials{
     detail: detail::Detail,
     /// Virtual layers: tile cache, page table and feedback.

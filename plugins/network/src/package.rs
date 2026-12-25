@@ -39,6 +39,8 @@ const SHELL: &[(&str, &str)] = &[
     ("network/index.html", "index.html"),
 ];
 const CORE: &[&str] = &["player.js", "player_bg.wasm", "world.json", "orders.psbc"];
+/// Finished path tiles, which only a streamed world with a budget for them has.
+const TILES: &str = world::levels::stream::cooked::FILE;
 
 pub(super) fn gpu_file(name: &str) -> bool {
     if name == "levels.json" {
@@ -81,6 +83,7 @@ pub(super) fn gpu_file(name: &str) -> bool {
 }
 fn cooked(name: &str) -> bool {
     CORE.contains(&name)
+        || name == TILES
         || gpu_file(name)
         || matches!(
             name,
@@ -438,7 +441,7 @@ impl Media {
         {
             if presentation && (gpu_file(name) || package.is_some() && name == "interface.pui") {
                 private.insert(name.clone(), entry.clone());
-            } else if CORE.contains(&name.as_str()) || name == NOTICES || package.is_some() {
+            } else if CORE.contains(&name.as_str()) || name == NOTICES || name == TILES || package.is_some() {
                 let data = read_exact(&directory, name, entry)?;
                 public.insert(name.clone(), (pack::mime(name), data.into()));
             }
@@ -500,7 +503,8 @@ mod tests {
     }
     #[test]
     fn only_cooked_render_assets() {
-        assert!(cooked(NOTICES));
+        assert!(cooked(NOTICES) && cooked("navigation.tiles"));
+        assert!(!gpu_file("navigation.tiles"));
         assert!(!cooked("unrelated.txt"));
         for f in [
             "scenery.json",

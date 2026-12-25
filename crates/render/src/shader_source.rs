@@ -46,7 +46,14 @@ fn link_inner(src: &str, lighting: bool, f16: bool, disable_derivative_uniformit
     } else {
         ("", "", "")
     };
-    [prec.as_str(), include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n")
+    let whole = [prec.as_str(), include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n");
+    if !lighting || !src.contains("fn baked_air(") {
+        return whole;
+    }
+    // Probes that a bake left through the air come before the live ones.
+    whole
+        .replace("/*OE_BAKED_AIR_PAIR*/", "let own=baked_air(p,n,r);sum=LightPair(own.n*own.weight,own.r*own.weight,own.weight);rest-=own.weight;")
+        .replace("/*OE_BAKED_AIR*/", "let own=baked_air(p,n,n);sum=own.n*own.weight;rest-=own.weight;")
 }
 
 /// `link(src, true)` with traced rays through the adapter's ray queries in
@@ -98,6 +105,20 @@ pub fn image_formation() -> String {
         screen,
     ]
     .join("\n")
+}
+
+/// The player's vertex stages and tests with the entry points for observations.
+/// `surface` adds those that show what a mesh holds.
+pub(crate) fn observed(forward: &str, surface: bool) -> String {
+    let diag = include_str!("shaders/diagnostics.wgsl");
+    if !surface {
+        return [forward, diag].join("\n");
+    }
+    // Winding means nothing without knowing that a placement mirrors.
+    const PLAIN: &str = "o.custom_mat=instance.custom_mat;";
+    debug_assert_eq!(forward.matches(PLAIN).count(), 1);
+    let forward = forward.replacen(PLAIN, "o.custom_mat=instance.custom_mat;o.custom_mat.z|=select(0u,DIAGNOSTIC_MIRRORED,mirrored);", 1);
+    [forward.as_str(), diag, include_str!("shaders/surface_views.wgsl"), include_str!("shaders/diagnostic_surface.wgsl")].join("\n")
 }
 
 #[cfg(test)]
@@ -161,6 +182,8 @@ mod live_shader_tests {
         }
         let diag = [include_str!("shaders/main.wgsl"), include_str!("shaders/diagnostics.wgsl")].join("\n");
         validate_wgsl("diagnostics.wgsl", &link(&diag, true));
+        let surface = observed(include_str!("shaders/main.wgsl"), true);
+        validate_wgsl("diagnostic_surface.wgsl", &link(&surface, true));
     }
 
     #[derive(Default, Debug)]

@@ -160,6 +160,6 @@ fn every_file_that_opens_the_card_takes_a_turn() {
     for folder in ["crates", "plugins"] {
         walk(&root.join(folder), &mut found);
     }
-    // Only backend.rs calls it, and that takes the turn.
-    assert_eq!(found, ["render.rs"]);
+    // Only backend.rs calls the first, and simulate.rs the second. Both take the turn.
+    assert_eq!(found, ["render.rs", "device.rs"]);
 }

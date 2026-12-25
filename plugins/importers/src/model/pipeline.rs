@@ -54,7 +54,7 @@ mod obj_scene;
 #[path = "usd_scene.rs"]
 mod usd_scene;
 pub use bundle::{
-    describe, for_project, from_fab, geometry_usage, import_local, import_local_with_limit,
+    describe, for_project, from_fab, geometry_usage, import_local, import_local_with_limit, unpack,
 };
 pub use layers::texture_usage;
 /// True for a GLB or glTF with Draco, meshopt or quantized geometry.

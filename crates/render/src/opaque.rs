@@ -30,6 +30,9 @@ pub(super) struct Demand {
     /// signed, because the pipelines take every unsigned word for a tag of
     /// the coverage test.
     pub glossy: bool,
+    /// Light that a bake left on still parts (baked.rs). Without attachments
+    /// of its own, like `presentation_sim`.
+    pub baked: bool,
 }
 
 /// Attachment formats for every combination of the optional signals, in the
@@ -100,6 +103,11 @@ impl Demand {
         self.presentation_sim = enabled;
         self
     }
+    /// The vertex stage of opaque models, which also says where their baked
+    /// light lies.
+    pub fn lit_vertex(&self) -> &'static str {
+        if self.baked { "visual_lit" } else { "visual" }
+    }
     /// Adds the attachment for light on skin to a world that holds any.
     /// Normals together with either ID signal leave no room for it. Skin then
     /// scatters on the surface alone, as it does at a distance.
@@ -165,6 +173,7 @@ impl Demand {
         } else {
             source
         };
+        let source = if self.baked { crate::materials::link_baked(source) } else { source };
         if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback && !self.indirect && !self.glossy {
             return source;
         }
@@ -641,6 +650,8 @@ mod tests {
             Demand { feedback: true, scatter: true, presentation_sim: true, ..Demand::default() },
             Demand { normals: true, ids: true, material_ids: true, feedback: true, presentation_sim: true, ..Demand::default() },
             Demand::default().with_presentation_sim(true).with_indirect(true),
+            Demand { baked: true, ..Demand::default() }.with_indirect(true),
+            Demand { baked: true, presentation_sim: true, scatter: true, feedback: true, ..Demand::default() },
         ];
         for demand in cases {
             for rtt in [false, true] {
@@ -673,6 +684,19 @@ mod tests {
                     expected.extend([(0, 29), (0, 42)]);
                 }
                 assert_eq!(solid_cov_bindings, expected);
+                // Only opaque models read baked light.
+                let light = [(0, 61), (0, 62)];
+                for entry in ["surface", "transparent", "transparent_held", "vis_resolve", "visual"] {
+                    assert!(light.iter().all(|b| !analyze(&module, entry).1.contains(b)), "{entry}");
+                }
+                for entry in ["model_surface", "deep_surface", "living_surface"] {
+                    assert_eq!(analyze(&module, entry).1.contains(&light[1]), demand.baked, "{entry}");
+                }
+                assert_eq!(analyze(&module, demand.lit_vertex()).1.contains(&light[0]), demand.baked);
+                // Whatever takes live probes reads those of the bake first.
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "transparent", "transparent_held", "vis_resolve", "custom_resolve"] {
+                    assert_eq!(analyze(&module, entry).1.contains(&(0, 63)), demand.baked, "{entry}");
+                }
             }
         }
     }

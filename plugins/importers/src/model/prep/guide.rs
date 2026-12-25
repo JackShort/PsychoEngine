@@ -210,6 +210,7 @@ fn live_cloth() -> Value {
             "friction":range(0.,1.,0.35),"thickness":range(0.,0.25,0.004),
             "substeps":count,"iterations":count,
             "maxStretchRatio":{"type":"number","exclusiveMinimum":1,"exclusiveMaximum":10,"description":"Edges stretched past this ratio tear. Omit for cloth that never tears."},
+            "limbs":{"type":"boolean","default":true,"description":"Whether capsules around the limbs of the wearer push the cloth. They are fitted to the skin."},
             "colliders":colliders()
         }}]})
 }

@@ -122,7 +122,7 @@ One pool holds up to 512 bricks of 8 × 8 × 8 cells, or 128 bricks on Compact. 
 
 **Agreement.** Each brick compares its mean velocity with the committed velocity there and is pulled towards it at the rate `follow`. This follows the idea of guided fluid simulation [12]: large motion from the coarse solver, detail from the fine one. Liquid volume follows the committed ledger. The tests allow a 3% difference, and measured 0.5% or less.
 
-**Drawing.** Rays march through each region at up to 512 × 288 on Standard and 320 × 180 on Compact. A full-resolution pass then adds the scene's shadows and blends by depth. Flame colour is a softened black-body curve. Hot bricks light the smoke around them. A liquid is blurred into a smooth surface field, then traced with refraction, reflection, absorption and foam. Loose particles are drawn as drops.
+**Drawing.** Rays march through each region at up to 512 × 288 on Standard and 320 × 180 on Compact. A full-resolution pass then adds the scene's shadows and blends by depth. Flame colour is a softened black-body curve. Hot bricks light the smoke around them. A liquid is blurred into a smooth surface field, then traced with refraction, reflection, absorption and foam. Loose particles are drawn as drops. [Path-traced pictures](../../docs/path-tracer.md) follow light through the smoke, fire and liquids of the same grid.
 
 **Shade on the scene.** The layer is projected along the sun into a small map that stores how much light is lost with depth. A pass then darkens only the estimated sunlit part of each pixel. This works through the existing plugin interface, so the engine renderer needed no change.
 

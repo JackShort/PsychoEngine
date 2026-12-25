@@ -720,3 +720,35 @@ console.log('PASS lifted datagram fragments/reassembly, network-render extent/sc
   assert.ok(Math.abs(vFlat.at[0] - 1.05) < 1e-6, 'collision:false must not block at wall')
 }
 console.log('PASS collision-aware ProjectedPredictor (wall slide, stair step-up, ceiling cancel, fallback)')
+
+// ---------------------------------------------------------------------------
+// 8. A streamed world takes the finished path tiles of its host, if there are any
+// ---------------------------------------------------------------------------
+for (const [kib, served] of [[1024, true], [1024, false], [0, true], [undefined, true]]) {
+  const asked = [], opened = []
+  const {default: init, Game: StubGame} = makeStubPlayer()
+  class Game extends StubGame {
+    constructor(world, code, tiles = null) { super(); opened.push(tiles) }
+    static with_navigation(world, code, tiles) { return new Game(world, code, tiles) }
+  }
+  const world = JSON.parse(STUB_WORLD)
+  world.game.play.levels = {cells: {stream: {budget: {navigationCacheKib: kib}}}}
+  const files = {'world.json': JSON.stringify(world), 'orders.psbc': new Uint8Array(), ...(served ? {'navigation.tiles': new Uint8Array([7])} : {})}
+  await NetworkPeer.connect({
+    async exchange() {
+      return {
+        protocol: 'engine-local-v1', mode: 'lockstep', role: 'spectator', client: 'eve', seat: null, network: 'n', handshake: STUB_HANDSHAKE,
+        from: 0, to: 0, serverTick: 0, frames: [], status: 'connected', digest: 'stub-digest', maxPrediction: 0,
+      }
+    },
+    async asset(name) {
+      asked.push(name)
+      if (!files[name]) throw Error('Missing ' + name)
+      return files[name]
+    },
+    close() {},
+  }, STUB_HANDSHAKE, {player: {default: init, Game}, remoteAssets: true})
+  assert.equal(asked.includes('navigation.tiles'), kib > 0, 'only a world with a budget for tiles asks for them')
+  assert.deepEqual(opened, Array(2).fill(kib > 0 && served ? files['navigation.tiles'] : null))
+}
+console.log('PASS a peer opens its worlds with the finished path tiles of the host')

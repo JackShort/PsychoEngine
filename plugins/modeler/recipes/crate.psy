@@ -1,0 +1,63 @@
+// A shipping crate: framed panels around a core, with a lid that lifts off.
+const { width, height, depth } = params({
+  width: { value: 0.9, min: 0.4, max: 2, about: "side to side" },
+  height: { value: 0.7, min: 0.3, max: 2, about: "floor to lid" },
+  depth: { value: 0.7, min: 0.4, max: 2, about: "front to back" },
+})
+// Dirt that no broom reaches: in the corners between boards and by the floor.
+const grime = { name: "grime", color: "#2e261c", roughness: 1, amount: 0.65, uneven: 0.7, on: { corners: { width: mm(20), strength: 0.9 }, height: { below: 0.03, width: 0.12, strength: 0.7 } } }
+const planks = material("planks", "wood", { color: "#a98457", wear: 0.4, layers: [grime] })
+const frame = material("frame", "wood", { color: "#7d5c3a", wear: 0.5, layers: [grime] })
+const iron = material("nails", "iron", { roughness: 0.6 })
+
+const board = cm(2)      // plank thickness
+const rail = cm(8)       // width of the frame boards
+const proud = cm(2.5)    // how far the frame stands off the planks
+
+// One face of the crate, looking to the front. Reused for all four sides.
+function panel(w, h) {
+  const count = Math.max(3, Math.round(h / 0.14))
+  const step = h / count
+  const wall = box(w, step - mm(4), board).bevel("all", mm(3)).row(count, [0, step, 0]).at([0, 0, 0]).paint(planks)
+  const across = box(w, rail, proud).bevel("all", mm(5))
+  const upright = box(rail, h - rail * 2, proud).bevel("all", mm(5))
+  const nail = sphere(mm(7)).scale({ z: 0.5 })
+  const inside = [w - rail * 2, h - rail * 2]
+  // The brace is a slanted board trimmed to the opening of the frame.
+  const [x, y] = [inside[0] / 2, inside[1] / 2]
+  const brace = extrude(polygon([[-x - rail, -y], [-x, -y - rail], [x + rail, y], [x, y + rail]]).intersect(rect(...inside)), proud * 0.8, { axis: "z" })
+    .bevel("all", mm(4))
+  const boards = [
+    across.against(wall, "front", { align: "top" }),
+    across.against(wall, "front", { align: "bottom" }),
+    upright.against(wall, "front", { align: "left" }),
+    upright.against(wall, "front", { align: "right" }),
+    brace.against(wall, "front"),
+  ]
+  const nails = nail.grid([2, 2, 1], [w - rail, h - rail, 0], { centered: true }).move([0, 0, -board / 2 - proud])
+  return union(wall, union(boards).paint(frame), nails.paint(iron))
+}
+
+const foot = box(rail, cm(5), depth).bevel("all", mm(6)).row(2, [width - rail, 0, 0]).at([0, 0, 0]).on([0, 0, 0]).paint(frame)
+const skin = board + proud
+const core = box(width - skin * 2, height, depth - skin * 2).on(foot).paint(planks)
+const front = panel(width, height)
+const side = panel(depth - skin * 2, height)
+const walls = [
+  front.against(core, "front"),
+  front.facing("back").against(core, "back"),
+  side.facing("left").against(core, "left"),
+  side.facing("right").against(core, "right"),
+]
+// Drawn as one block, but hollow in truth: boards of 20 mm.
+const body = part("body", [foot, core, walls], { collider: "box", mass: 14 * (2 * (width + depth) * height + width * depth) })
+
+const slats = 5
+const slat = box(width / slats - mm(5), board, depth + cm(2)).bevel("all", mm(3)).row(slats, [width / slats, 0, 0]).at([0, 0, 0])
+const batten = box(width - cm(4), proud, rail).bevel("all", mm(5))
+part("lid", union(
+  slat.paint(planks),
+  batten.on(slat, { align: "front", inset: cm(6) }).paint(frame),
+  batten.on(slat, { align: "back", inset: cm(6) }).paint(frame),
+).on(body), { joint: slider({ axis: "y", limits: [0, 0.5] }), collider: "box" })
+budget({ triangles: 20000, size: [1, 0.8, 0.8] })

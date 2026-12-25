@@ -333,6 +333,39 @@ pub const PLUGIN_CATALOG: &[PluginCatalogEntry] = &[
         optional_deps: &[],
     },
     PluginCatalogEntry {
+        id: "modeler",
+        aliases: &[],
+        crate_name: "pe-modeler",
+        rust_ident: "pe_modeler",
+        rel_path: "plugins/modeler",
+        supports_render: false,
+        supports_author: true,
+        required_deps: &["importers", "pcg"],
+        optional_deps: &[],
+    },
+    PluginCatalogEntry {
+        id: "fluid-studio",
+        aliases: &[],
+        crate_name: "pe-fluid-studio",
+        rust_ident: "pe_fluid_studio",
+        rel_path: "plugins/fluid-studio",
+        supports_render: false,
+        supports_author: true,
+        required_deps: &[],
+        optional_deps: &[],
+    },
+    PluginCatalogEntry {
+        id: "light-baker",
+        aliases: &[],
+        crate_name: "pe-light-baker",
+        rust_ident: "pe_light_baker",
+        rel_path: "plugins/light-baker",
+        supports_render: false,
+        supports_author: true,
+        required_deps: &[],
+        optional_deps: &[],
+    },
+    PluginCatalogEntry {
         id: "terrain",
         aliases: &["mesh-terrain"],
         crate_name: "pe-terrain",
@@ -1939,6 +1972,15 @@ fn compile_custom_target(
     );
     let artifact_bytes = fs::metadata(&artifact_path)?.len();
     let artifact_sha256 = sha256_file(&artifact_path)?;
+    // A plugin's manifest can turn on a feature for every crate of the build.
+    if target != BuildTarget::Pe {
+        let held = engine::desktop::Authoring::of(&fs::read(&artifact_path)?);
+        ensure!(
+            held.is_empty(),
+            "{} holds {held}, which is for authoring and no game ships with. Remove the feature that brings it from the plugins of this build",
+            artifact_path.display()
+        );
+    }
 
     Ok(json!({
         "profile": profile,
@@ -2470,6 +2512,36 @@ mod tests {
         );
     }
 
+    /// The plugins themselves say what they need and what they come after.
+    #[cfg(feature = "stock")]
+    #[test]
+    fn the_catalog_says_what_every_plugin_and_its_manifest_say() {
+        crate::register_plugins();
+        let (sims, authors) = (world::plugin::global_sim_registry(), engine::plugin::global_author_registry());
+        let set = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for entry in PLUGIN_CATALOG {
+            let (sim, author) = (sims.get(entry.id), authors.get(entry.id));
+            assert!(sim.is_some() || author.is_some(), "{} is in the catalog, but no plugin has that ID", entry.id);
+            let mut needs = set(sim.map_or(&[], |p| p.dependencies()));
+            needs.extend(set(author.map_or(&[], |p| p.requires())));
+            assert_eq!(set(entry.required_deps), needs, "required_deps of {}", entry.id);
+            // Only a plugin that runs in games can name what it comes after.
+            if let Some(sim) = sim {
+                assert_eq!(set(entry.optional_deps), set(sim.optional_dependencies()), "optional_deps of {}", entry.id);
+            }
+
+            let manifest = fs::read_to_string(root.join(entry.rel_path).join("Cargo.toml")).unwrap();
+            let linked = manifest.split("\n[").filter(|s| s.starts_with("dependencies]"));
+            let linked = linked.flat_map(str::lines).filter_map(|l| l.split(['.', ' ', '=']).next());
+            let linked: Vec<&str> = PLUGIN_CATALOG.iter().filter(|e| linked.clone().any(|l| l == e.crate_name)).map(|e| e.id).collect();
+            assert!(set(&linked).is_subset(&needs), "the manifest of {} links {linked:?}", entry.id);
+        }
+        for id in authors.ids().iter().chain(sims.ids()) {
+            assert!(lookup_catalog(id).is_some_and(|e| e.id == *id), "{id} is missing from the catalog");
+        }
+    }
+
     #[test]
     fn catalog_filtering_respects_target_capabilities_and_required_deps() {
         const SYNTHETIC: &[PluginCatalogEntry] = &[
@@ -2711,6 +2783,21 @@ mod tests {
         assert!(pe_toml.contains("features = [\"author\"]"));
         assert!(!pe_toml.contains("crates/render"));
         assert!(!pe_toml.contains("wgpu"));
+
+        // The modeler with its bakers only makes assets. A game that asks for
+        // it by mistake is built without it.
+        for target in [BuildTarget::Web, BuildTarget::Desktop] {
+            let mut told = vec![];
+            let ids = ["ocean", "modeler", "importers"].map(str::to_owned);
+            let chosen = resolve_first_party_plugins(PLUGIN_CATALOG, &ids, target, true, &mut told).unwrap();
+            let toml = render_cargo_toml("pe-custom-game", target, &root, &chosen, &[]);
+            assert!(toml.contains("pe-ocean = {") && !toml.contains("pe-modeler") && !toml.contains("pe-importers"), "{toml}");
+            assert!(told.iter().any(|t| t.contains("'modeler' does not support")), "{told:?}");
+        }
+        // Authoring only. No game has it.
+        for toml in [web_toml, web_ui_toml, desktop_toml, pe_toml] {
+            assert!(!toml.contains("\"path-tracer\""));
+        }
     }
 
     #[test]

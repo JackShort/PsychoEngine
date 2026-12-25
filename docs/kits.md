@@ -20,6 +20,10 @@ A generator receives only its checked `params`, `seed` and the entities explicit
 
 Use `kit.describe` to find the parameter schemas and examples. `kit.bundle` returns the manifest, digest and pinned transitive dependencies for a kit. Pass that object along with the target revision and a fresh key to `kit.apply` in a second project. The resolver accepts an exact version or a major range in `requires`. It rejects cycles, conflicts, unrelated entries and changed digests. `game.lock` pins installed content when a main branch syncs. Bundles include package JSON and embedded script sources. Acquire licensed assets separately in the receiving project. A bundle carries no account grant or publishing permission.
 
+## Model parts
+
+A kit can hold a parts library for [modeler recipes](modeler.md#parts-libraries) in its `models` field. `kit.apply` also takes the library file itself, `path: "parts/fence.psy"`, and makes the manifest from its `library(…)` line. It builds every entry once and refuses the kit if one fails. `kit.list` shows such a kit with the `model.parts` call that draws it. Exported games carry neither the library nor its source.
+
 ## Gameplay, migration and rollback
 
 Use `sdk.components`, `sdk.events`, `sdk.queries`, `sdk.behaviors`, [shared gameplay libraries](libraries.md), `sdk.scripts`, `sdk.routes` and `sdk.prefabs`. Prefix these names with the kit ID and a dot. Behaviors use the standard [Psychoscript gameplay contracts](sdk.md). The installer checks its ownership of project declarations on later edits. A component override on a prefab instance belongs to that instance. A change to inherited fields propagates to existing instances when their prefab updates.

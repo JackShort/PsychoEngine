@@ -11,6 +11,8 @@ pub(super) enum Kind {
     Sight,
     Cost,
     Float,
+    /// Four full floats: places, texture coordinates and all that is traced.
+    Exact,
     Stroke,
 }
 impl Kind {
@@ -20,13 +22,26 @@ impl Kind {
             "cost" => Ok(Self::Cost),
             "wireframe" => Ok(Self::Stroke),
             _ if OVERLAYS.contains(&key) => Ok(Self::Stroke),
+            "uv" | "position" => Ok(Self::Exact),
             _ if FLOATS.contains(&key) => Ok(Self::Float),
             _ => bail!("unknown diagnostic buffer {key}"),
         }
     }
+    /// The kind of a retained buffer. Traced ones are never half floats.
+    fn stored(m: &Value) -> Result<Self> {
+        if m["pixelFormat"] == Self::Exact.format() {
+            return Ok(Self::Exact);
+        }
+        Self::of(m.text("label")?)
+    }
+    /// Four numbers of a pixel that holds floats.
+    #[inline]
+    pub(super) fn float(self, b: &[u8]) -> [f32; 4] {
+        if self == Self::Exact { std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())) } else { half(b) }
+    }
     pub(super) fn stride(self) -> usize {
         match self {
-            Self::Sight | Self::Cost => 16,
+            Self::Sight | Self::Cost | Self::Exact => 16,
             Self::Float => 8,
             Self::Stroke => 4,
         }
@@ -36,6 +51,7 @@ impl Kind {
             Self::Sight => "u32,u32,f32,f32",
             Self::Cost => "4xu32",
             Self::Float => "4xf16",
+            Self::Exact => "4xf32",
             Self::Stroke => "4xu8",
         }
     }
@@ -44,11 +60,14 @@ impl Kind {
             Self::Sight => ["tag", "kindPlusOne", "axialMetres", "deviceDepth"],
             Self::Cost => ["raster", "covered", "front", "mapped"],
             Self::Stroke => ["red", "green", "blue", "alpha"],
-            Self::Float => match key {
+            Self::Float | Self::Exact => match key {
                 "airVisibility" => ["shadow", "cloud", "clearAir", "coverage"],
                 "cloud" => ["radiance", "transmittance", "depthKm", "opacity"],
                 "skin" => ["thinness", "filterShare", "reach", "coverage"],
-                "normals" => ["x", "y", "z", "coverage"],
+                "normals" | "geomNormals" | "tangents" | "bitangents" | "position" => ["x", "y", "z", "coverage"],
+                "uv" => ["u", "v", "uvPerPixel", "coverage"],
+                "backfaces" => ["front", "front2", "front3", "coverage"],
+                "tangentSign" => ["sign", "uvSign", "stored", "coverage"],
                 "material" => ["roughness", "metallic", "ao", "coverage"],
                 "velocity" => ["xPixels", "yPixels", "reserved", "coverage"],
                 _ => ["red", "green", "blue", "coverage"],
@@ -68,7 +87,7 @@ impl Kind {
             }
             Self::Cost => counts(b).map(f64::from),
             Self::Stroke => std::array::from_fn(|i| f64::from(b[i])),
-            Self::Float => half(b).map(f64::from),
+            Self::Float | Self::Exact => self.float(b).map(f64::from),
         }
     }
 }
@@ -115,6 +134,14 @@ pub(super) fn source(key: &str) -> &'static str {
         "material" => {
             "WebGPU surface parameters after texture and weather evaluation. Roughness, metallic, ambient occlusion."
         }
+        "geomNormals" => "World-space unit normal of the mesh, interpolated between its vertices, before normal mapping",
+        "tangents" => "World-space unit direction of +U in the plane of the mesh's normal: the mesh's own tangent, or from its texture coordinates where it has none",
+        "bitangents" => "World-space unit direction of −V, up the image: cross(normal, tangent) times the handedness",
+        "tangentSign" => "sign: +1 or −1, the handedness that shading uses. uvSign: the one that the texture coordinates of the face ask for, 0 without area. stored: 1 where the mesh brings tangents.",
+        "uv" => "Texture coordinates as the material reads them, V down the image, and how far they move across one pixel",
+        "position" => "World-space metres of the surface",
+        "backfaces" => "1 where the camera sees the front of the face by its winding, 0 at its back. A mirroring placement is taken out.",
+        "matcap" => "Matte clay from the camera's upper left, linear",
         "normals" => "WebGPU shaded world-space unit normal after normal mapping",
         "velocity" => "WebGPU current minus prior projected pixel position, +X right, +Y down",
         "shadow" => "WebGPU scalar direct light visibility replicated in RGB",
@@ -139,7 +166,7 @@ fn load(db: &Db, item: &Value) -> Result<Vec<u8>> {
     let m = &item["metadata"];
     let w = m.int("width", 0)?;
     let h = m.int("height", 0)?;
-    let stride = Kind::of(m.text("label")?)?.stride();
+    let stride = Kind::stored(m)?.stride();
     ensure!(
         (1..=MAX_DIM).contains(&w) && (1..=MAX_DIM).contains(&h),
         "bad readback dimensions"
@@ -221,7 +248,7 @@ pub(super) fn read(db: &Db, a: &Value) -> Result<Value> {
     let h = m.int("height", 0)?;
     let [x, y, rw, rh] = bounds(a, w, h)?;
     let key = m.text("label")?;
-    let kind = Kind::of(key)?;
+    let kind = Kind::stored(m)?;
     let stride = kind.stride();
     let subject = Selection::new(&m["subject"]);
     let selection =
@@ -314,7 +341,7 @@ pub(super) fn read(db: &Db, a: &Value) -> Result<Value> {
         let [object, surface, z, depth] = sight.map_or([0; 4], |s| counts(&s[i * 16..]));
         let covered = match kind {
             Kind::Cost | Kind::Sight => surface > 0,
-            Kind::Float | Kind::Stroke => values[3] > 0.,
+            Kind::Float | Kind::Exact | Kind::Stroke => values[3] > 0.,
         };
         let matched = tag.is_none_or(|t| object == t && surface > 0)
             && match selection {

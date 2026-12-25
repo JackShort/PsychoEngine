@@ -34,6 +34,9 @@ struct DistanceConstraintGpu {
     pad1: u32,
 }
 
+// A row for each collider of the settings. Behind them, cloth has what is around it in the world,
+// as surroundings.rs writes it: a head whose a_back.w names its form and whose a_radius.w is the
+// number of rows that follow it.
 struct ColliderGpu {
     a_radius: vec4f, // xyz = endpoint A (or sphere center), w = radius
     b_margin: vec4f, // xyz = endpoint B (== A for sphere), w = extra margin
@@ -99,6 +102,150 @@ fn push_out_collider(pos: vec3f, col: ColliderGpu, back: f32, thickness: f32) ->
     let normal = select(vec3f(0.0, 0.0, -1.0), delta / d, d > 1e-6);
     let depth = target_r - d;
     return ColliderPush(true, spine + normal * target_r, normal, depth);
+}
+
+// The world around a cloth, as in surroundings.rs.
+const WORLD_CAPSULE: f32 = 1.0;
+const WORLD_PLANES: f32 = 2.0;
+const WORLD_SUNK: f32 = 0.25;
+const WORLD_EASE: f32 = 0.02;
+const WORLD_ON: f32 = 5e-4;
+const WORLD_NONE: f32 = -1e9;
+
+struct WorldHit {
+    push: ColliderPush,
+    // How far the surface itself has moved there in the substep.
+    carried: vec3f,
+}
+
+fn turned(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn ground_at(row: u32, i: u32) -> f32 {
+    let r = colliders[row + i / 16u];
+    let four = array<vec4f, 4>(r.a_radius, r.b_margin, r.a_back, r.b_back);
+    return four[(i / 4u) % 4u][i % 4u];
+}
+
+fn meet_ground(row: u32, head: ColliderGpu, pos: vec3f, start: vec3f, thickness: f32) -> ColliderPush {
+    let none = ColliderPush(false, pos, vec3f(0.0, 1.0, 0.0), 0.0);
+    let spacing = head.b_margin.x;
+    let side = u32(head.b_margin.y);
+    let g = (pos.xz - head.a_radius.xz) / spacing;
+    let cell = floor(g);
+    if (min(cell.x, cell.y) < 0.0 || max(cell.x, cell.y) > f32(side) - 2.0) {
+        return none;
+    }
+    let i = u32(cell.y) * side + u32(cell.x);
+    let f = g - cell;
+    let a = ground_at(row, i);
+    let b = ground_at(row, i + 1u);
+    let c = ground_at(row, i + side);
+    let d = ground_at(row, i + side + 1u);
+    if (min(min(a, b), min(c, d)) <= WORLD_NONE) {
+        return none;
+    }
+    let low = a + (b - a) * f.x;
+    let high = c + (d - c) * f.x;
+    let height = low + (high - low) * f.y;
+    let slope = vec2f((b - a) + ((d - c) - (b - a)) * f.y, high - low) / spacing;
+    let normal = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    let depth = thickness - (pos.y - height) * normal.y;
+    if (depth <= 0.0 || start.y < height - WORLD_SUNK) {
+        return none;
+    }
+    return ColliderPush(true, pos + normal * depth, normal, depth);
+}
+
+fn meet_capsule(row: u32, thickness: f32, p: vec3f) -> ColliderPush {
+    let form = colliders[row].a_radius;
+    let spine = vec3f(0.0, clamp(p.y, -form.x, form.x), 0.0);
+    let reach = max(form.y + thickness, 1e-4);
+    let d = distance(p, spine);
+    if (d >= reach) {
+        return ColliderPush(false, p, vec3f(0.0, 1.0, 0.0), 0.0);
+    }
+    let normal = select(vec3f(0.0, 0.0, -1.0), (p - spine) / d, d > 1e-6);
+    return ColliderPush(true, spine + normal * reach, normal, reach - d);
+}
+
+// `p` is where a point has come to and `q` where it was, both in the frame of the body at that
+// moment. The way between them says where it came in.
+fn meet_planes(row: u32, rows: u32, thickness: f32, p: vec3f, q: vec3f) -> ColliderPush {
+    let none = ColliderPush(false, p, vec3f(0.0, 1.0, 0.0), 0.0);
+    var enter = -1.0;
+    var leave = 2.0;
+    var nearest = -1e9;
+    var outside = false;
+    var inside = true;
+    var by = vec4f(0.0);
+    var by_nearest = vec4f(0.0);
+    for (var k = 0u; k < rows; k = k + 1u) {
+        let r = colliders[row + k];
+        var four = array<vec4f, 4>(r.a_radius, r.b_margin, r.a_back, r.b_back);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let s = four[j];
+            let end = dot(s.xyz, p) - s.w - thickness;
+            let start = dot(s.xyz, q) - s.w - thickness;
+            inside = inside && end < 0.0;
+            if (start >= -WORLD_ON) {
+                if (end >= 0.0) {
+                    return none;
+                }
+                outside = true;
+                let t = max(start, 0.0) / max(start - end, 1e-9);
+                if (t > enter) {
+                    enter = t;
+                    by = vec4f(s.xyz, -end);
+                }
+            } else {
+                if (end > 0.0) {
+                    leave = min(leave, start / (start - end));
+                }
+                if (start > nearest) {
+                    nearest = start;
+                    by_nearest = vec4f(s.xyz, -end);
+                }
+            }
+        }
+    }
+    if (outside) {
+        if (enter > leave) {
+            return none;
+        }
+        return ColliderPush(true, p + by.xyz * by.w, by.xyz, by.w);
+    }
+    if (!inside) {
+        return none;
+    }
+    let depth = min(by_nearest.w, WORLD_EASE);
+    return ColliderPush(true, p + by_nearest.xyz * depth, by_nearest.xyz, depth);
+}
+
+// `back` is how much of the frame is still to come after the substep, which takes `step` of it.
+fn meet_world(at: u32, head: ColliderGpu, pos: vec3f, start: vec3f, back: f32, step: f32, thickness: f32) -> WorldHit {
+    if (head.a_back.w > WORLD_PLANES) {
+        return WorldHit(meet_ground(at + 1u, head, pos, start, thickness), vec3f(0.0));
+    }
+    let now_at = head.a_radius.xyz + head.a_back.xyz * back;
+    let now_turn = normalize(mix(head.b_margin, head.b_back, back));
+    let was_at = head.a_radius.xyz + head.a_back.xyz * (back + step);
+    let was_turn = normalize(mix(head.b_margin, head.b_back, back + step));
+    let flip = vec4f(-1.0, -1.0, -1.0, 1.0);
+    let p = turned(now_turn * flip, pos - now_at);
+    var push: ColliderPush;
+    if (head.a_back.w == WORLD_CAPSULE) {
+        push = meet_capsule(at + 1u, thickness, p);
+    } else {
+        let q = turned(was_turn * flip, start - was_at);
+        push = meet_planes(at + 1u, u32(head.a_radius.w), thickness, p, q);
+    }
+    let local = push.pos;
+    push.pos = now_at + turned(now_turn, local);
+    push.normal = turned(now_turn, push.normal);
+    return WorldHit(push, push.pos - (was_at + turned(was_turn, local)));
 }
 
 fn clamp_vec_len(v: vec3f, max_len: f32) -> vec3f {
@@ -269,7 +416,7 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
             }
         }
         for (var i = lane; i < own.counts.x; i += LANES) {
-            collide_and_finalize(first + i, f32(substeps - s - 1u) / f32(substeps), first_collider);
+            collide_and_finalize(first + i, f32(substeps - s - 1u) / f32(substeps), 1.0 / f32(substeps), first_collider);
         }
         storageBarrier();
     }
@@ -448,11 +595,11 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
 fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
     params = params_now;
     if (gid.x < params.counts.x) {
-        collide_and_finalize(gid.x, way_back(), 0u);
+        collide_and_finalize(gid.x, way_back(), 1.0 / f32(max(params.counts.z, 1u)), 0u);
     }
 }
 
-fn collide_and_finalize(i: u32, back: f32, first_collider: u32) {
+fn collide_and_finalize(i: u32, back: f32, step: f32, first_collider: u32) {
     var n = nodes[i];
     if (n.pos_inv_mass.w <= 0.0) {
         return; // Predict has placed it.
@@ -464,21 +611,34 @@ fn collide_and_finalize(i: u32, back: f32, first_collider: u32) {
     var prev_pos = n.prev_pos_t.xyz;
     var contact_depth = n.vel_contact.w;
 
+    let start = prev_pos;
     for (var c = 0u; c < params.counts.w; c = c + 1u) {
-        let hit = push_out_collider(pos, colliders[first_collider + c], back, thickness);
+        let at = first_collider + c;
+        let col = colliders[at];
+        var hit: ColliderPush;
+        var carried = vec3f(0.0);
+        if (col.a_back.w > 0.0) {
+            let met = meet_world(at, col, pos, start, back, step, thickness);
+            hit = met.push;
+            carried = met.carried;
+            c += u32(col.a_radius.w);
+        } else {
+            hit = push_out_collider(pos, col, back, thickness);
+        }
         if (hit.hit) {
             pos = hit.pos;
             contact_depth = max(contact_depth, hit.depth);
             let disp = pos - prev_pos;
             let disp_n = hit.normal * dot(disp, hit.normal);
-            let disp_t = disp - disp_n;
+            let along = carried - hit.normal * dot(carried, hit.normal);
+            let disp_t = disp - disp_n - along;
             let t_len = length(disp_t);
             let damp_t = select(
                 0.0,
                 max(0.0, 1.0 - min(1.0, friction * (0.5 + hit.depth / max(t_len, 1e-4)))),
                 t_len > 1e-6,
             );
-            prev_pos = pos - (disp_n + disp_t * damp_t);
+            prev_pos = pos - (disp_n + along + disp_t * damp_t);
         }
     }
     let vel = clamp_vec_len((pos - prev_pos) / dt, 40.0);

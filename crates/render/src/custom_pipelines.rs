@@ -69,6 +69,7 @@ impl GbufEnvKey {
             feedback: self.feedback,
             glossy: false,
             indirect: false,
+            baked: false,
         }
     }
 
@@ -147,7 +148,8 @@ impl ForwardEnvKey {
             | (u16::from(s.scatter) << 4)
             | (u16::from(s.feedback) << 5)
             | (u16::from(s.indirect) << 6)
-            | (u16::from(s.glossy) << 7);
+            | (u16::from(s.glossy) << 7)
+            | (u16::from(s.baked) << 8);
         let env_bits: u8 = u8::from(self.detail)
             | (u8::from(self.rtt) << 1)
             | (u8::from(self.ray_queries) << 2);
@@ -865,19 +867,19 @@ fn build_forward_pipelines(
 
     let solid = need.solid.then(|| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "model_surface", attachments, env.forward);
+            forward_surface_timed(d, module, env.signals.lit_vertex(), "model_surface", attachments, env.forward);
         telemetry.add_record(rec);
         p
     });
     let deep = need.deep.then(|| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "deep_surface", attachments, env.forward);
+            forward_surface_timed(d, module, env.signals.lit_vertex(), "deep_surface", attachments, env.forward);
         telemetry.add_record(rec);
         p
     });
     let living = need.living.then(|| {
         let (p, rec) =
-            forward_surface_timed(d, module, "visual", "living_surface", attachments, env.forward);
+            forward_surface_timed(d, module, env.signals.lit_vertex(), "living_surface", attachments, env.forward);
         telemetry.add_record(rec);
         p
     });

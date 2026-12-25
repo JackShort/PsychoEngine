@@ -154,7 +154,7 @@ pub(super) fn cook_with_threshold(
     if let Some(e) = shell.scene.entities.iter().find(|e| e.components.prop.is_some()) {
         bail!("{}: every cell shares this Prop, but a Prop is part of the level's fixed mesh and would jump when the frame origin moves. Give the entity a Visual instead", e.id)
     }
-    project::cook_scope_with(&shell, Some(&looks), root, dir).context("cook streamed shell")?;
+    project::cook_scope_with(&shell, None, Some(&looks), root, dir).context("cook streamed shell")?;
     fs::create_dir_all(dir.join("stream/pages"))?;
     fs::create_dir_all(dir.join("stream/manifests"))?;
     if paged {

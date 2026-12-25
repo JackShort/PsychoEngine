@@ -465,6 +465,31 @@ fn casts_find_what_rests_and_what_moves() {
                 found.extend(hits.into_iter().map(|h| h.id));
             }
         }
+        // So does the look at the world between two ticks.
+        let (near, index) = (w.nearby(), w.query_index());
+        for k in 0..42 * 21 {
+            let at = [(k % 42) as f32 * 0.5 - 10., 0., (k / 42) as f32 * 0.5 - 5.];
+            let filter = QueryFilter { sensors: k % 2 == 0, ..Default::default() };
+            let (min, max) = ([at[0] - 0.4, 0.2, at[2] - 0.4], [at[0] + 0.4, 1.5, at[2] + 0.4]);
+            let region = geometry::Bounds { min: vec(min), max: vec(max) };
+            let touches = |(id, e): &(&String, &Entry)| {
+                filter.admits(id, &e.body) && e.pose.enabled && geometry::Collider::from_entry(e).bounds_in(None).intersects(region)
+            };
+            let mut seen = vec![];
+            near.within(min, max, &filter, |id, _, _| seen.push(id.to_owned()));
+            seen.sort();
+            assert_eq!(seen, w.0.bodies.iter().filter(touches).map(|(id, _)| id.clone()).collect::<Vec<_>>(), "{what}");
+            let (mut one, mut all) = (vec![], vec![]);
+            for id in &seen {
+                near.faces_below(id, [[at[0], at[2]]].into_iter(), |k, p, n| one.push((id.clone(), k, p, n)));
+            }
+            index.vertical_faces(at[0], at[2], &filter, |id, p, n| all.push((id.to_owned(), 0, p, n)));
+            all.retain(|f| seen.contains(&f.0));
+            let key = |f: &(String, usize, [f32; 3], [f32; 3])| (f.0.clone(), f.2.map(f32::to_bits), f.3.map(f32::to_bits));
+            one.sort_by_key(key);
+            all.sort_by_key(key);
+            assert_eq!(one, all, "{what}");
+        }
         // A walk also asks where bodies will be at the end of the tick.
         for angle in 0..16 {
             let (z, x) = (f32::from(angle as u8) * 0.4).sin_cos();

@@ -1,0 +1,95 @@
+// Outlines in two dimensions, and paths to sweep them along.
+const outlineOf = (data) => guarded("outline", outlineMethods, { data, site }, (self, key) =>
+  noMethod("Outlines", key, named(outlineMethods), "extrude(circle(0.2).cut(circle(0.1)), 0.5)"))
+const pathOf = (data) => Object.freeze({ [TAG]: "path", data })
+const pick = (o, keys) => {
+  const out = {}
+  for (const k of keys) if (o[k] !== undefined) out[k] = o[k]
+  return out
+}
+const ring2 = list(point2, "at least 3 points [x, y]", 3)
+const outlineKind = kind("an outline such as rect(1, 2) or a list of points [x, y]", (v, at) => {
+  if (kindOf(v) === "outline") return v.data
+  // Points with a named edge or a curve among them are an outline.
+  if (Array.isArray(v) && v.some((p) => kindOf(p) === "segment")) return outlineData(OUTLINE.keys.steps.read(v, at))
+  if (Array.isArray(v)) return { kind: "polygon", points: ring2.read(v, at) }
+  return refuse(v, "an outline such as rect(1, 2) or a list of points [x, y]", at)
+})
+const outlines = kind("outlines", (v, at) => some(outlineKind).read(Array.isArray(v) && kindOf(v[0]) !== "outline" && typeof v[0]?.[0] === "number" ? [v] : v, at))
+const pathKind = kind("a list of points [x, y, z], or line(), spline() or helix()", (v, at) => {
+  if (kindOf(v) === "path") return v.data
+  if (Array.isArray(v)) return { kind: "line", points: list(point, "at least 2 points [x, y, z]", 2).read(v, at) }
+  return refuse(v, "a list of points [x, y, z], or line(), spline() or helix()", at)
+})
+
+const RECT = form("rect", ["width", "height"], { width: above, height: above, round: least }, ["width", "height"], "rect(0.4, 0.2, { round: 0.02 })")
+const CIRCLE = form("circle", ["radius"], { radius: above, segments }, ["radius"], "circle(0.2)")
+const ELLIPSE = form("ellipse", ["x", "y"], { x: above, y: above, segments }, ["x", "y"], "ellipse(0.3, 0.2)")
+const NGON = form("ngon", ["sides", "radius"], { sides: number({ whole: true, least: 3, most: 256 }), radius: above, round: least }, ["sides", "radius"], "ngon(6, 0.2)")
+const STAR = form("star", ["points", "outer", "inner"], { points: number({ whole: true, least: 2, most: 256 }), outer: above, inner: above }, ["points", "outer", "inner"], "star(5, 0.3, 0.15)")
+const SLOT = form("slot", ["length", "width"], { length: above, width: above }, ["length", "width"], "slot(0.4, 0.1)")
+const GEAR = form("gear", ["teeth", "radius", "depth"], { teeth: number({ whole: true, least: 3, most: 512 }), radius: above, depth: above, bore: least }, ["teeth", "radius", "depth"], "gear(16, 0.3, 0.05, { bore: 0.08 })")
+const POLYGON = form("polygon", ["points"], { points: ring2, holes: list(ring2, "a list of holes, each a list of points", 0) }, ["points"], "polygon([[0, 0], [1, 0], [0, 1]])")
+const ARC = form("arc", ["through", "end"], { through: point2, end: point2 }, ["through", "end"], "arc([0.5, 0.2], [1, 0])")
+const CURVE = form("curve", ["controls", "end"], { controls: list(point2, "one or two control points"), end: point2 }, ["controls", "end"], "curve([[0.2, 0.5], [0.8, 0.5]], [1, 0])")
+const corner = kind("a point [x, y], arc(through, end), curve(controls, end) or edge(name, point)", (v, at) => {
+  if (kindOf(v) === "segment") return v.data
+  if (Array.isArray(v)) return { to: "line", end: point2.read(v, at) }
+  return refuse(v, "a point [x, y], arc(through, end), curve(controls, end) or edge(name, point)", at)
+})
+// Names that solids already give to faces of their own.
+const FACES = ["top", "bottom", "side", "hole", "start", "end"]
+const EDGE = form("edge", ["name", "to"], { name: label, to: corner }, ["name", "to"], "edge(\"fuller\", [0.1, 0.2])")
+const OUTLINE = form("outline", ["steps"], { steps: list(corner, "a start point and at least 2 steps", 3) }, ["steps"], "outline([[0, 0], [1, 0], arc([1.2, 0.5], [1, 1]), [0, 1]])")
+const LINE = form("line", ["points"], { points: list(point, "at least 2 points [x, y, z]", 2), closed: bool, round: least }, ["points"], "line([[0, 0, 0], [0, 1, 0], [0.5, 1, 0]], { round: 0.1 })")
+const SPLINE = form("spline", ["points"], { points: list(point, "at least 2 points [x, y, z]", 2), closed: bool }, ["points"], "spline([[0, 0, 0], [0, 1, 0], [0.5, 1.5, 0]])")
+const HELIX = form("helix", ["radius", "pitch", "turns"], { radius: above, pitch: any, turns: above, axis }, ["radius", "pitch", "turns"], "helix(0.1, 0.03, 6)")
+const O_OFFSET = form("offset", ["by"], { by: any, round: bool }, ["by"], "outline.offset(-0.02)")
+const O_ROUND = form("round", ["radius"], { radius: above }, ["radius"], "outline.round(0.02)")
+const O_MOVE = form("move", ["by"], { by: point2 }, ["by"], "outline.move([0.1, 0])")
+const O_TURN = form("turn", ["angle"], { angle: degrees }, ["angle"], "outline.turn(45)")
+const O_SCALE = form("scale", ["by"], { by: above }, ["by"], "outline.scale(0.5)")
+
+const make2 = (f, build) => (...args) => { enter(f.name); return outlineOf(build(read(f, args))) }
+const rect = make2(RECT, (o) => ({ kind: "rect", size: [o.width, o.height], ...pick(o, ["round"]) }))
+const circle = make2(CIRCLE, (o) => ({ kind: "circle", ...o }))
+const ellipse = make2(ELLIPSE, (o) => ({ kind: "ellipse", radii: [o.x, o.y], ...pick(o, ["segments"]) }))
+const ngon = make2(NGON, (o) => ({ kind: "ngon", ...o }))
+const star = make2(STAR, (o) => o.inner < o.outer ? { kind: "star", ...o }
+  : fail("out_of_range", `star() inner is ${o.inner}. It must be less than outer, which is ${o.outer}.`, { fix: STAR.eg }))
+const slot = make2(SLOT, (o) => o.length >= o.width ? { kind: "slot", ...o }
+  : fail("out_of_range", `slot() length ${o.length} is shorter than its width ${o.width}. Length includes the round ends.`, { fix: `slot(${o.width}, ${o.length}).turn(90)` }))
+const gear = make2(GEAR, (o) => o.depth < o.radius && (o.bore ?? 0) < o.radius - o.depth ? { kind: "gear", ...o }
+  : fail("out_of_range", `gear() teeth and bore do not fit: radius ${o.radius}, depth ${o.depth}, bore ${o.bore ?? 0}. Depth plus bore must stay below radius.`, { fix: GEAR.eg }))
+const polygon = make2(POLYGON, (o) => ({ kind: "polygon", ...o }))
+const outlineData = ([first, ...rest]) => {
+  if (first.to !== "line" || first.name) fail("wrong_type", "outline() starts with a plain point [x, y], then lines, arcs and curves.", { fix: OUTLINE.eg })
+  return { kind: "outline", start: first.end, segments: rest }
+}
+const outline = make2(OUTLINE, (o) => outlineData(o.steps))
+const segment = (f, data) => (...args) => { enter(f.name); return Object.freeze({ [TAG]: "segment", data: data(read(f, args)) }) }
+const arc = segment(ARC, (o) => ({ to: "arc", ...o }))
+const curve = segment(CURVE, (o) => o.controls.length <= 2 ? { to: "curve", ...o }
+  : fail("out_of_range", `curve() takes one or two control points, not ${o.controls.length}.`, { fix: CURVE.eg }))
+const edge = segment(EDGE, ({ name, to }) => FACES.includes(name)
+  ? fail("bad_name", `edge() cannot be called "${name}", because solids already use that name for a face of their own.`, { fix: `edge("${name}_face", [0.1, 0.2])` })
+  : { ...to, name })
+const outlineMethods = {
+  offset(...a) { enter("offset", this); return outlineOf({ kind: "offset", of: this.data, ...read(O_OFFSET, a) }) },
+  round(...a) { enter("round", this); return outlineOf({ kind: "rounded", of: this.data, ...read(O_ROUND, a) }) },
+  move(...a) { enter("move", this); return outlineOf({ kind: "moved", of: this.data, by: read(O_MOVE, a).by }) },
+  turn(...a) { enter("turn", this); return outlineOf({ kind: "moved", of: this.data, rotate: read(O_TURN, a).angle }) },
+  scale(...a) { enter("scale", this); return outlineOf({ kind: "moved", of: this.data, scale: read(O_SCALE, a).by }) },
+  add(...a) { enter("add", this); return outlineOf({ kind: "union", items: [this.data, ...many("add", a)] }) },
+  cut(...a) { enter("cut", this); return outlineOf({ kind: "cut", from: this.data, tools: many("cut", a) }) },
+  intersect(...a) { enter("intersect", this); return outlineOf({ kind: "intersect", items: [this.data, ...many("intersect", a)] }) },
+  toString() { return "[outline]" },
+}
+const many = (fn, args) => {
+  const eg = `rect(0.4, 0.4).${fn}(circle(0.1))`
+  if (!args.length) fail("missing_argument", `${fn}() needs at least one outline.`, { fix: eg })
+  return args.flatMap((v) => outlines.read(v, { fn, eg }))
+}
+const line = (...args) => { enter("line"); return pathOf({ kind: "line", ...read(LINE, args) }) }
+const spline = (...args) => { enter("spline"); return pathOf({ kind: "spline", ...read(SPLINE, args) }) }
+const helix = (...args) => { enter("helix"); return pathOf({ kind: "helix", ...read(HELIX, args) }) }

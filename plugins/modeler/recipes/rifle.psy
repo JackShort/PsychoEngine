@@ -1,0 +1,175 @@
+// A compact service rifle with a moving bolt, magazine, trigger, charging
+// handle, selector and folding sights. Millimetres are read off two lines: the
+// bore, which runs along Z, and the trigger, which hangs at z = 0.
+const { furniture, accentColor, sights } = params({
+  furniture: { value: "#a98d68", about: "colour of the stock, grip and handguard" },
+  accentColor: { value: "#e8641b", about: "colour of the controls" },
+  sights: { value: true, about: "iron sights on the rail" },
+})
+const polymer = material("polymer", "plastic", { color: furniture, roughness: 0.65, wear: 0.12 })
+const metal = material("receiver", "paint", { color: "#4a5159", roughness: 0.45, metallic: 0.3, wear: 0.15 })
+const black = material("black", "plastic", { color: "#303338", roughness: 0.6 })
+const dark = material("barrel", "gunmetal", { color: "#4a4e54", roughness: 0.4, wear: 0.15 })
+const steel = material("steel", { color: "#a3a8ae", roughness: 0.3 })
+const rubber = material("rubber", { color: "#232427" })
+const accent = material("accent", "paint", { color: accentColor, roughness: 0.5, wear: 0.1 })
+
+// The bore is 214 mm up, so the magazine stands on the ground.
+const BORE = 214
+const pt = (list) => list.map(([a, b]) => [mm(a), mm(b + BORE)])
+const at = (x, y, z) => [mm(x), mm(y + BORE), mm(z)]
+// A plate seen from the side: [z, y] points and a width across.
+const side = (points, width, round = 0) => extrude(round ? polygon(pt(points)).round(mm(round)) : polygon(pt(points)), mm(width), { axis: "x" })
+// A bar with one section, given as [x, y], from z = a (front) back to z = b.
+const along = (points, a, b) => extrude(polygon(pt(points)), mm(b - a), { axis: "z" }).move({ z: mm((a + b) / 2) })
+const rod = (r, a, b, o = {}) => cylinder({ radius: mm(r), height: mm(b - a), axis: "z", ...o }).at(at(0, 0, (a + b) / 2))
+const block = (w, h, d, x, y, z) => box(mm(w), mm(h), mm(d)).at(at(x, y, z))
+const both = (s) => s.mirror("x")
+
+// --- Receiver -------------------------------------------------------------
+const SIDE = 18                                   // half the width of the receiver
+const cavity = rod(11, -128, 135, { segments: 24 })
+const well = block(23.6, 80, 63, 0, -50, -91.5)
+const upper = along([[-14, -18], [14, -18], [SIDE, -12], [SIDE, 14], [11, 27], [-11, 27], [-SIDE, 14], [-SIDE, -12]], -138, 80)
+  .slice(at(0, 27, 66), [0, -1, -1]).bevel("all", mm(1.6))
+const lower = side([[-138, -14], [80, -14], [80, -32], [62, -47], [-48, -47], [-58, -82], [-130, -74], [-130, -36], [-138, -28]], 31)
+  .bevel("all", mm(2.5))
+const flare = side([[-134, -64], [-52, -70], [-54, -84], [-134, -76]], 36).bevel({ angle: [60, 180] }, mm(3))
+const panel = side([[-122, -26], [-64, -26], [-66, -58], [-122, -52]], 4, 5).move({ x: mm(16.5) })
+const deflector = along([[15, -8], [22, -2], [22, 8], [15, 14]], 0, 26).slice(at(22, 0, 2), [-0.5, 0, 1]).slice(at(22, 0, 14), [-0.5, 0, -1]).bevel("convex", mm(1), { fit: true })
+const port = block(20, 16, 62, 16, 5, -34)
+const track = block(20, 5, 78, -16, 6, -95)       // the charging handle runs in it
+const pin = cylinder({ radius: mm(4), height: mm(38), axis: "x", segments: 16 }).bevel("all", mm(0.8)).cut(cylinder({ radius: mm(1.8), height: 1, axis: "x", segments: 6 }), "socket")
+const pins = union(pin.at(at(0, -24, 66)), pin.at(at(0, -21, -130)))
+const receiver = union(upper, both(deflector), lower, flare)
+  .cut(cavity.paint(black), "bore").cut(well.paint(black), "well")
+  .cut(both(block(4, 1.2, 214, 18, -13.4, -29)), "seam")
+  .cut(both(panel), "panel").cut(port.bevel({ axis: "x" }, mm(3)).paint(black), "port").cut(track.bevel({ axis: "x" }, mm(2)).paint(black), "track")
+  .cut(block(9, 30, 32, 0, -45, 0).paint(black), "slot")
+
+// Trigger guard: one bent strap.
+const guard = sweep(rect(mm(12), mm(3.2)), line([at(0, -44, -44), at(0, -79, -36), at(0, -80, 34)], { round: mm(9) }))
+
+// Controls: a magazine button behind a fence on the right, a bolt catch on the left.
+const knurl = cylinder({ radius: mm(5), height: mm(5), axis: "x", segments: 20 }).bevel("all", mm(0.8)).at(at(17, -34, -40))
+const fence = side([[-52, -26], [-30, -26], [-30, -29], [-48, -30], [-49, -42], [-52, -42]], 5).bevel("all", mm(0.8), { fit: true }).move({ x: mm(16) })
+const paddle = side([[-50, -20], [-40, -20], [-41, -28], [-44, -40], [-49, -40]], 5).bevel("all", mm(1)).move({ x: mm(-16.5) })
+const controls = union(knurl, fence, paddle)
+const screw = cylinder({ radius: mm(3.6), height: mm(3), axis: "x", segments: 16 }).bevel("top", mm(0.6)).cut(extrude(ngon(6, mm(1.8)), mm(3), { axis: "x" }).move({ x: mm(1.5) }), "socket")
+const screws = both(screw.at(at(23.2, 9, -144)).add(screw.at(at(23.2, -11 + 3, -144))))
+
+// --- Rails ----------------------------------------------------------------
+const rail = (a, slots) => along([[-10.6, 0], [10.6, 0], [10.6, 5], [8, 10], [-8, 10], [-10.6, 5]].map(([x, y]) => [x, y + 25]), a, a + slots * 10 + 5)
+  .cut(block(30, 6, 5.2, 0, 35, a + 7.5).row(slots, [0, 0, mm(10)]), "notch")
+const rails = union(rail(-140, 21).slice(at(0, 25, 72), "front"), rail(-438, 8))
+const spine = along([[-10, 20], [10, 20], [7, 31], [-7, 31]], -356, -136).bevel("all", mm(1))
+
+// --- Handguard, barrel and brake --------------------------------------------
+const octagon = (w, top, low, cut) => [[-w + cut, -low], [w - cut, -low], [w, -low + cut], [w, top - cut], [w - cut, top], [-w + cut, top], [-w, top - cut], [-w, -low + cut]]
+const vent = extrude(slot(mm(32), mm(8)), mm(20), { axis: "x" }).at(at(24, -1, -400)).row(6, [0, 0, mm(44)])
+// Small slots on the upper chamfers, half a step behind the ones on the sides.
+const slit = extrude(slot(mm(22), mm(5)), mm(16), { axis: "x" }).turn("z", 45).at(at(18.5, 22, -378)).row(5, [0, 0, mm(44)])
+const under = extrude(slot(mm(8), mm(8)).add(slot(mm(32), mm(8)).turn(90)), mm(20), { axis: "y" }).at(at(0, -30, -380)).row(5, [0, 0, mm(44)])
+const handguard = along(octagon(23, 27, 30, 10), -446, -136)
+  .slice(at(0, 27, -446), [0, 0.45, 1]).bevel("all", mm(2))
+  .cut(along(octagon(18.5, 22, 25, 8), -460, -150), "inside")
+  .cut(both(vent), "vent").cut(both(slit), "slit").cut(under, "under")
+  .cut(both(block(4, 1.2, 330, 23.8, -13.4, -290)), "seam")
+const nut = along(octagon(21, 24, 27, 9), -152, -132)
+const barrel = revolve([[0, -514], [8, -514], [8, -440], [9.5, -436], [9.5, -330], [12, -326], [12, -130], [0, -130]].map(([r, z]) => [mm(r), mm(z)]), { axis: "z" }).move(at(0, 0, 0))
+const gas = union(rod(4, -390, -140).move({ y: mm(17) }), side([[-396, -10], [-366, -10], [-366, 20], [-390, 20]], 20).bevel("all", mm(2)))
+const brake = revolve([[0, -578], [9, -578], [11.5, -575], [11.5, -522], [9.5, -518], [9.5, -508], [0, -508]].map(([r, z]) => [mm(r), mm(z)]), { axis: "z" }).move(at(0, 0, 0))
+  .cut(rod(4, -600, -512), "crown")
+  .cut(block(40, 9, 8, 0, 0, -564).turn("y", 0).row(3, [0, 0, mm(14)]), "port")
+
+// --- Grip -----------------------------------------------------------------
+const gripShape = extrude(outline([[mm(12), mm(BORE - 42)], [mm(16), mm(BORE - 66)], curve([[mm(24), mm(BORE - 90)]], [mm(42), mm(BORE - 148)]),
+  [mm(84), mm(BORE - 140)], curve([[mm(62), mm(BORE - 86)], [mm(56), mm(BORE - 74)]], [mm(68), mm(BORE - 42)])]), mm(31), { axis: "x" })
+  .bevel({ angle: [30, 180] }, mm(7), { segments: 3, fit: true })
+const groove = extrude(slot(mm(22), mm(3.2)), mm(4), { axis: "x" }).at(at(15.8, 0, 0)).row(9, [0, mm(-6.4), mm(2.2)]).move([0, mm(-80), mm(41)])
+const grip = gripShape.cut(both(groove), "groove")
+
+// --- Stock ----------------------------------------------------------------
+const buffer = union(rod(15, 78, 250), rod(18, 80, 90).bevel("all", mm(1.5)))
+  .cut(rod(11, 70, 136, { segments: 24 }).paint(black), "bore")
+const sleeve = along(octagon(19, 19, 20, 9), 126, 288).slice(at(0, 19, 126), [0, 0.5, 1]).bevel("all", mm(2.5)).cut(rod(15.2, 100, 262, { segments: 24 }), "bore")
+const web = side([[150, -12], [288, -12], [290, -122], [266, -122], [226, -68], [158, -30]], 25, 5)
+  .bevel("all", mm(3)).cut(side([[206, -30], [268, -30], [270, -96], [262, -96], [236, -62], [206, -44]], 60, 5), "window")
+const cheek = side([[142, 14], [272, 14], [272, 27], [160, 27]], 30).bevel("all", mm(6), { segments: 3, fit: true })
+const butt = side([[286, 24], [296, 22], [304, -20], [303, -110], [297, -127], [286, -127]], 37)
+  .bevel("all", mm(4), { segments: 2, fit: true }).cut(block(60, 2.5, 5, 0, 8, 303).row(12, [0, mm(-10), 0]), "rib")
+const lever = side([[176, -28], [214, -28], [212, -36], [182, -36]], 14).bevel("all", mm(1.5))
+
+// The feet of the sights, each with two ears around the leaf.
+const mount = union(block(23, 6, 20, 0, 37.6, 0).bevel("top", mm(1.5)), both(side([[-6, 39], [6, 39], [4, 48], [-4, 48]], 3.4).bevel("all", mm(0.8)).move({ x: mm(8.2) })))
+const mounts = union(mount.move({ z: mm(50) }), mount.move({ z: mm(-424) }))
+
+const railTop = at(0, 35, -30)
+const lettering = spot(at(-14.5, -42, -93), "left")
+const body = part("body", [
+  union(receiver, guard, rails, spine, nut).paint(metal),
+  handguard.paint(polymer), grip.paint(polymer), sleeve.paint(polymer), web.paint(polymer),
+  cheek.paint(black), butt.paint(rubber), lever.paint(black),
+  ...(sights ? [mounts.paint(black)] : []), buffer.paint(dark), barrel.paint(dark), gas.paint(dark), brake.paint(dark), pins.paint(steel), screws.paint(steel), controls.paint(black),
+], {
+  decals: [
+    { text: "PE-7", at: lettering, size: mm(9), offset: [0, mm(6)], color: "#c9ced3" },
+    { text: "5.56 MM  NO. 0417", at: lettering, size: mm(3.6), offset: [0, mm(-5)], color: "#c9ced3" },
+  ],
+  sockets: {
+    muzzle: { at: brake.at("front"), accepts: ["suppressor", "flash"] },
+    grip: { at: grip.at("center"), accepts: ["hand"] },
+    optic: { at: railTop, accepts: ["sight"] },
+  },
+})
+
+// --- Moving parts -----------------------------------------------------------
+const bolt = union(rod(10.4, -96, 50, { segments: 24 }).bevel("all", mm(1)), rod(7, -112, -94, { segments: 12 }))
+  .cut(block(8, 30, 30, 12, 6, 30), "flat")
+part("bolt", bolt.paint(steel), { parent: body, joint: slider({ axis: "z", limits: [0, mm(65)] }) })
+
+const stem = block(8, 4, 8, -17, 6, -124)
+const knob = side([[-131, 0], [-117, 0], [-115, 12], [-129, 12]], 18).bevel("all", mm(2)).cut(block(4, 40, 1.6, -9, 0, -127).row(3, [0, 0, mm(4)]), "rib").move({ x: mm(-29) })
+part("charging_handle", union(stem, knob).paint(accent), { parent: body, touches: [body], joint: slider({ axis: "z", limits: [0, mm(62)] }) })
+
+// Straight inside the well, then a steady curve towards the front.
+const curveAt = (d) => (z) => [z - d * d / 648, -96 - d]
+const steps = range(0, 1.01, 0.125)
+const strip = (front, back, a, frontEnd, backEnd) => [
+  ...steps.map((t) => curveAt(a + (frontEnd - a) * t)(front)),
+  ...steps.map((t) => curveAt(backEnd + (a - backEnd) * t)(back)),
+]
+const shell = side([[-61, -16], [-122, -16], ...strip(-122, -61, 0, 90, 108)], 22.6).bevel({ angle: [40, 180] }, mm(2))
+const ribs = both(union(...[-112, -98, -84].map((z) => side(strip(z, z + 5, 2, 82 + (z + 112) * 0.3, 83.5 + (z + 112) * 0.3), 3))).move({ x: mm(11.3) }))
+const foot = side([[-140, -181], [-74, -201], [-78, -214], [-144, -194]], 27).bevel("all", mm(2))
+part("magazine", [shell.cut(ribs, "groove").paint(black), foot.paint(accent)], { parent: body, joint: slider({ axis: [0, -1, 0], limits: [0, 0.18] }) })
+
+const triggerPin = at(0, -38, 1)
+const trigger = extrude(outline([[mm(-5), mm(BORE - 33)], [mm(8), mm(BORE - 33)], curve([[mm(3), mm(BORE - 52)]], [mm(1), mm(BORE - 72)]), [mm(-4), mm(BORE - 73)], curve([[mm(0), mm(BORE - 56)]], [mm(-6), mm(BORE - 44)])]), mm(7), { axis: "x" })
+  .bevel("all", mm(1), { fit: true })
+part("trigger", trigger.paint(steel), { parent: body, touches: [body], joint: hinge({ axis: "x", at: triggerPin, limits: [-10, 0] }) })
+
+const dial = cylinder({ radius: mm(6.5), height: mm(6), axis: "x", segments: 20 }).bevel("bottom", mm(0.8)).at(at(-17.5, -28, 42))
+const thumb = side([[42, -24], [42, -32], [22, -30.5], [20, -28], [22, -25]], 3.4).bevel("all", mm(0.8)).move({ x: mm(-20.4) })
+part("selector", union(dial, thumb).paint(accent), { parent: body, touches: [body], joint: hinge({ axis: "x", at: at(-16, -28, 42), limits: [0, 90] }) })
+
+if (sights) {
+  // Both fold down towards the middle, out of the way of an optic.
+  const plate = (points) => extrude(polygon(pt(points)), mm(5), { axis: "z" })
+  const rear = plate([[-6, 41.6], [6, 41.6], [6, 52], [10, 56], [10, 66], [5, 71], [-5, 71], [-10, 66], [-10, 56], [-6, 52]])
+    .bevel({ angle: [60, 180] }, mm(1.2)).cut(cylinder({ radius: mm(3.2), height: 1, axis: "z", segments: 20 }).at(at(0, 62, 0)), "aperture")
+  const front = plate([[-6, 41.6], [6, 41.6], [6, 50], [11, 54], [11, 71], [8, 71], [6, 58], [1.2, 56], [1, 64], [-1, 64], [-1.2, 56], [-6, 58], [-8, 71], [-11, 71], [-11, 54], [-6, 50]])
+  for (const [name, leaf, z, limits] of [["rear_sight", rear, 50, [-90, 0]], ["front_sight", front, -424, [0, 90]]]) {
+    part(name, leaf.move({ z: mm(z) }).paint(black), { parent: body, touches: [body], joint: hinge({ axis: "x", at: at(0, 44.2, z), limits }) })
+  }
+}
+clip("fire", { seconds: 0.12, tracks: {
+  trigger: [[0, 0], [0.02, -10], [0.08, -10], [0.12, 0]],
+  bolt: [[0, 0], [0.02, 0], [0.05, mm(65), "smooth"], [0.1, 0]],
+} })
+clip("reload", { seconds: 2.4, tracks: {
+  magazine: [[0, 0], [0.4, 0.18, "smooth"], [1, 0.18, "smooth"], [1.5, 0]],
+  charging_handle: [[0, 0], [1.7, 0, "smooth"], [2, mm(62)], [2.15, 0]],
+  bolt: [[0, 0], [1.7, 0, "smooth"], [2, mm(62)], [2.15, 0]],
+} })
+budget({ triangles: 16000, size: [0.08, 0.3, 0.9] })

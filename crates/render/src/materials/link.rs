@@ -75,6 +75,31 @@ pub fn link_rtt(source: String, rtt: bool) -> String {
         )
 }
 
+#[allow(dead_code)]
+const VERTEX: &str = "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{";
+/// All 16 places between the stages are taken, so where a vertex lies in the
+/// atlas travels beside the one that holds a single number.
+#[allow(dead_code)]
+const BLEND: &str = "@location(12) blend_v:f32,";
+/// The forward shader with the read of baked light on opaque models. Only
+/// the programs that `Demand::lit_vertex` starts have the bindings for it.
+#[allow(dead_code)]
+pub fn link_baked(source: String) -> String {
+    debug_assert!(source.contains(VERTEX) && source.contains(BLEND));
+    let entry = |name: &str, more: &str| VERTEX.replace("fn visual(", &format!("fn {name}(")) + &format!("var o=visual_vertex(inst,corner);{more}return o;}}\n");
+    source
+        .replace(VERTEX, &[entry("visual", ""), entry("visual_lit", "baked_vertex(&o,inst,model_vertex_number(corner));"), "fn visual_vertex(inst:u32,corner:u32)->Varying{".into()].concat())
+        .replace("/*OE_BAKED_DECL*/", include_str!("../shaders/baked.wgsl"))
+        .replace(BLEND, "@location(12) blend_light:vec3f,")
+        .replace(".blend_v", ".blend_light.x")
+        .replace("/*OE_BAKED_READ*/", "baked_read(v);")
+        .replace("/*OE_BAKED_MIRROR*/", "if textureNumLevels(local_radiance)>1u{return baked_mirror(index,ray,r);}")
+        .replace("/*OE_BAKED_BOUNCE*/", "else if baked_here{\n           bounce=baked_towards(diffuse_n);\n           toward=baked_towards(gather_n);\n       }")
+        .replace("/*OE_BAKED_ALONE*/", "&&!baked_here")
+        // It knows its corners already, so no screen pass darkens them again.
+        .replace("/*OE_BAKED_SHARE*/", "*select(1.,0.,baked_here)")
+}
+
 /// Injects custom programmable WGSL materials and `@group(0) @binding(16)`
 /// `oe_mat_params` when the project defines at least one programmable
 /// `MaterialAsset`. Returns `source` unchanged otherwise.

@@ -5,7 +5,7 @@
 //! A kept piece is made again when
 //! - the `Look` of its actor differs from that of the last frame: it moved,
 //!   changed its colour, faded, was hidden or has overrides or an animation,
-//! - its part changes to or from the detailed mesh, or leaves the traced scene,
+//! - its part changes to another level of detail, or leaves the traced scene,
 //! - the page of its model has moved in the index buffer,
 //! - the program or a parameter of its material has changed,
 //! - `Planner::forget` runs: the origin of the world moved, materials were
@@ -69,6 +69,9 @@ pub(super) struct Leaves {
 pub(super) struct Made {
     /// With its place as that of the last frame, and glowing steadily.
     pub object: Object,
+    /// Where its baked light lies while it stands like this, or 0. Whether
+    /// that light holds under the sun of a frame is asked when it is drawn.
+    pub light: u32,
     pub start: u32,
     pub count: u32,
     pub program: Program,
@@ -85,10 +88,16 @@ pub(super) struct Made {
     pub custom_masked: bool,
     pub shadow_masked: bool,
     pub shadow_master: u32,
+    /// Whether it casts a shadow in a traced picture.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub traced: bool,
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub blend: bool,
     pub family: usize,
     pub weight: f32,
     pub roughness: f32,
-    /// How much of a shadow it casts. Clear glass casts none.
+    /// How much of a shadow it casts. Clear glass casts none, nor does what
+    /// its material keeps from it.
     pub shade: f32,
     pub glow_map: u32,
     pub texture: Option<u32>,
@@ -185,8 +194,9 @@ pub(super) struct Rest {
     bounds: Bounds,
     sways: bool,
     /// What the rows were made for: where the model starts, where the detailed
-    /// mesh does if that is drawn, and whether the traced scene holds the part.
-    made_for: (u32, Option<u32>, bool),
+    /// mesh does and which of its levels is drawn, if one is, and whether the
+    /// traced scene holds the part.
+    made_for: (u32, Option<(u32, u8)>, bool),
     pub rows: Vec<Row>,
 }
 impl Rest {
@@ -226,7 +236,7 @@ impl Rest {
         (all, seen)
     }
     /// Forget the rows when they were made for something else.
-    pub fn fit(&mut self, base: u32, high: Option<u32>, traced: bool) {
+    pub fn fit(&mut self, base: u32, high: Option<(u32, u8)>, traced: bool) {
         let now = (base, high, traced);
         if std::mem::replace(&mut self.made_for, now) != now {
             self.rows.iter_mut().for_each(|r| r.ready = false);

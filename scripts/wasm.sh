@@ -21,5 +21,5 @@ fi
 scripts/with-env python3 -B scripts/release_env.py cargo build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
 mkdir -p "$out"
 scripts/with-env wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
-scripts/with-env python3 -B scripts/release_env.py verify "$out/player_bg.wasm"
+scripts/with-env python3 -B scripts/release_env.py game "$out/player_bg.wasm"
 wc -c "$out/player_bg.wasm"

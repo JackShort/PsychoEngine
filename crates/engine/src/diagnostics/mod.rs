@@ -6,9 +6,11 @@ use std::path::Path;
 mod buffer;
 pub(crate) mod guide;
 mod measure;
+pub mod layers;
 mod preview;
 mod request;
 mod sheet;
+mod views;
 
 const BUDGET: usize = 1024 * 1024 * 1024;
 /// Active local lights are prioritized into renderer clusters while allowing
@@ -19,7 +21,10 @@ const MAX_DIM: u32 = 16384;
 const FLOATS: &[&str] = &[
     "color", "direct", "indirect", "specular", "shadow", "albedo", "bounce", "emission", "fog",
     "normals", "material", "velocity", "localRadiance", "airVisibility", "skin", "cloud",
+    "uv", "position", "geomNormals", "tangents", "bitangents", "tangentSign", "backfaces", "matcap",
 ];
+/// Views drawn from another buffer: see [`views::buffer_of`].
+const DERIVED: &[&str] = &["roughness", "metallic", "ao", "uvChecker"];
 const OVERLAYS: &[&str] = &[
     "bounds",
     "colliders",
@@ -254,7 +259,8 @@ impl Observation<'_> {
         }
         let range: [f32; 2] = serde_json::from_value(out["depthRange"].clone())?;
         let exposure = out["frame"]["exposure"].as_f64().unwrap_or(1.) as f32;
-        let mut keys = self.input["args"]["passes"]
+        let asked = if self.input["args"]["views"].is_array() { "views" } else { "passes" };
+        let mut keys = self.input["args"][asked]
             .as_array()
             .unwrap()
             .iter()
@@ -273,33 +279,45 @@ impl Observation<'_> {
             }
         }
         // Build the base image first, independent of requested channel order.
-        keys.sort_by_key(|&k| k != "color");
+        // Views of one buffer follow each other.
+        keys.sort_by_key(|&k| (k != "color", views::buffer_of(k), views::buffer_of(k) != k));
         let mut color = None;
+        let mut held: Option<(String, Vec<u8>)> = None;
         for key in keys {
             if SIGHT.contains(&key) {
                 out["buffers"][scope][key] = out["buffers"][scope]["sight"].clone();
-                let rgba = preview::render(key, &sight, exposure, range, None);
+                let rgba = preview::render(key, &sight, buffer::Kind::Sight, self.width, exposure, range, &|_| true, None);
                 self.image(out, scope, key, &rgba, "sight")?;
                 continue;
             }
-            let raw = self.raw(scope, key, &files[key])?;
-            self.buffer(out, scope, key, &raw)?;
+            let from = views::buffer_of(key);
+            // Roughness, metalness and occlusion are read once.
+            if held.as_ref().is_none_or(|(name, _)| name != from) {
+                let raw = self.raw(scope, from, &files[from])?;
+                self.buffer(out, scope, from, &raw)?;
+                held = Some((from.to_owned(), raw));
+            }
+            let raw = &held.as_ref().unwrap().1;
+            out["buffers"][scope][key] = out["buffers"][scope][from].clone();
             let stops = self.input["args"]["previewStops"][key]
                 .as_f64()
                 .unwrap_or(0.) as f32;
             let rgba = preview::render(
                 key,
-                &raw,
+                raw,
+                buffer::Kind::of(from)?,
+                self.width,
                 exposure * stops.exp2(),
                 range,
+                &|_| true,
                 background.or(color.as_deref()),
             );
-            self.image(out, scope, key, &rgba, key)?;
+            self.image(out, scope, key, &rgba, from)?;
             if key == "color" {
                 measure::tone(out, scope, &rgba, &sight);
                 color = Some(rgba);
             } else if key == "cost" {
-                measure::cost(out, scope, &raw, &sight)
+                measure::cost(out, scope, raw, &sight)
             }
         }
         Ok(sight)

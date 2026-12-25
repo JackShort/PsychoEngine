@@ -238,7 +238,7 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
             continue;
         };
         let points = corners(indices, stream);
-        let m = &piece.material;
+        let m = piece.coarse_material();
         let normals: Vec<Vec3> = indices.chunks_exact(3).map(|t| t.iter().map(|&i| normal(stream.vertices[i as usize].normal)).sum()).collect();
         // Mesh terrain is a sheet with solid ground below it.
         let solid =

@@ -4,6 +4,7 @@ Used by scripts/build.sh, scripts/wasm.sh and the built-in package builders.
 Cargo's encoded option preserves whitespace and existing target flags.
 """
 import os
+import re
 import struct
 import sys
 import subprocess
@@ -14,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SEP = "\x1f"
 # The build scripts of crates/pe and crates/desktop ask for this much.
 WINDOWS_STACK = 8 << 20
+# Part of the path tracer's own shader. Only an authoring player holds it.
+TRACER = b"fn path_trace("
+# Begins a line of every other tool that only an authoring player holds.
+MARK = b"pe-authoring-only: "
 
 
 def mappings(env):
@@ -90,6 +95,19 @@ def verify(path):
             raise ValueError(f"{Path(path).name} contains an absolute local path ({kind}). Rebuild using scripts/build.sh.")
 
 
+def for_game(path):
+    """Fail packaging if a player that ships with games holds an authoring tool.
+
+    The texts are lines of the tools' shaders, the same ones that
+    crates/engine/src/desktop.rs looks for."""
+    data = Path(path).read_bytes()
+    if TRACER in data:
+        raise ValueError(f"{Path(path).name} holds the path tracer, which no game ships with. Build it without the feature path-tracer.")
+    if tool := re.search(re.escape(MARK) + rb"([a-z0-9-]+)", data):
+        name = tool[1].decode()
+        raise ValueError(f"{Path(path).name} holds the authoring tool {name}, which no game ships with. Build it without the feature that brings it.")
+
+
 def host(path):
     """On Apple targets the linker adds its own absolute object paths."""
     path = Path(path)
@@ -120,6 +138,10 @@ if __name__ == "__main__":
     if command == "verify":
         for path in rest:
             verify(path)
+    elif command == "game":
+        for path in rest:
+            verify(path)
+            for_game(path)
     elif command == "host":
         host(*rest)
     elif command == "stack":
@@ -131,4 +153,4 @@ if __name__ == "__main__":
         env = for_cargo(os.environ, "wasm32-unknown-unknown" in rest)
         run(command, rest, env)
     else:
-        raise SystemExit("Expected verify, host, stack, rustc or cargo")
+        raise SystemExit("Expected verify, game, host, stack, rustc or cargo")

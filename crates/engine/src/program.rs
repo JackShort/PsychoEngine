@@ -74,7 +74,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             };
             bytes.fetch_add(reply.len(),Ordering::Relaxed);
             let result:Value=serde_json::from_str(&reply)?;
-            if matches!(op,"render.capture"|"render.sweep"|"runtime.capture"|"film.direct"|"film.preview"|"film.encode"|"job.wait"){
+            if op!="runtime.selection"&&crate::registry::pictures(op){
                 let media=if op=="job.wait"{&result["result"]}else{&result};
                 thumbs.lock().unwrap().extend(media["thumbnails"].as_array().into_iter().flatten().cloned());
                 previews.lock().unwrap().extend(media["previews"].as_array().into_iter().flatten().cloned());

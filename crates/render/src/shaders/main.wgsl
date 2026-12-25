@@ -14,6 +14,7 @@ struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 /*OE_MATERIAL_DETAIL*/
 /*OE_MATERIAL_VIRTUAL*/
 /*OE_RTT_DECL*/
+/*OE_BAKED_DECL*/
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
@@ -1099,6 +1100,7 @@ fn local_tap(index:u32,ray:vec3f)->vec4f{
 // Rough lobes cross cube faces in direction space. Misses contribute zero
 // radiance and zero coverage, preserving the distant lighting term.
 fn local_lobe(index:u32,ray:vec3f,r:f32)->vec4f{
+    /*OE_BAKED_MIRROR*/
     if r<.18{return local_tap(index,ray);}
     let axis=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(ray.y)>.95);
     let u=normalize(cross(axis,ray))*(r*r*.61);
@@ -2031,7 +2033,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if s.lightmapped{
            bounce=s.baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
            toward=bounce;
-       }else if allow_light{
+       }/*OE_BAKED_BOUNCE*/else if allow_light{
            // Beyond the probe grids this is the directional sky.
            let pair=indirect_pair(p,diffuse_n,gather_n);
            bounce=pair.n;
@@ -2143,7 +2145,10 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        }
        lobe_axis.w=axis_weight;
        let local=tress.surface;
-       let diffuse=base*(1.-metal*.698);
+       // A full metal keeps some matte light, so that it reads without much to
+       // reflect. A conductor keeps none (world::shading::Shading::conductor).
+       let conducts=model_slot&&layer.family==0u&&layer.weight>0.;
+       let diffuse=base*(1.-metal*select(.698,1.,conducts));
        var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
        var gi=select(diffuse*bounce*ao,s.baked_indirect,s.lightmapped);
        var diffuse_tint=diffuse*ao;
@@ -2310,7 +2315,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
        c=mix(horizon(-V),c,through);
        var ambient_share=1.;
-       if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
+       if f.settings.z==0u{ambient_share=sat(through*luma(gi/*OE_BAKED_SHARE*/+ambient_spec)/max(1e-6,luma(c)));}
        switch f.settings.z{
           case 1u:{c=direct;}
           case 2u:{c=gi;}
@@ -2339,7 +2344,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
           case 20u:{c=split*env_ref;}
           case 21u:{c=local.diffuse;}
           case 22u:{c=f0;}
-          case 23u:{c=vec3f(spec_rough,metal,0.);}
+          case 23u:{c=vec3f(spec_rough,select(metal,metal/.698,conducts),0.);}
           // One where the reference's surface model holds: no coat, glass,
           // skin, hair, sheen, foliage, bake or scaled reflection. Then the
           // share of the reflection that traced hits and box probes replace.
@@ -2367,9 +2372,9 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
        if flesh{reflection*=layer.rough;}
        if glossy_note!=0u{reflection=0.;}
-       let gi_ok=allow_light&&!s.lightmapped&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       let gi_ok=allow_light&&!s.lightmapped/*OE_BAKED_ALONE*/&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
        /*OE_GLOSSY_DITHER*/
-       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
+       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi/*OE_BAKED_SHARE*/*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
    }
    var o:Pixel;
    o.color=vec4f(c,color_alpha);
@@ -2513,9 +2518,9 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
-@fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true,false,false);}
-@fragment fn deep_surface(v:Varying)->Pixel{return shade_surface(v,true,false,true);}
-@fragment fn living_surface(v:Varying)->Pixel{return shade_surface(v,true,true,false);}
+@fragment fn model_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false);}
+@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,true);}
+@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,true,false);}
 
 // Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
 // Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and
@@ -2562,7 +2567,6 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let has_coat=(flags&CGBUF_HAS_COAT)!=0u;
    let has_sheen=(flags&CGBUF_HAS_SHEEN)!=0u;
    let is_fabric=(flags&CGBUF_FABRIC)!=0u;
-   let cloth=(flags&CGBUF_CLOTH)!=0u;
    let coat_w=select(0.,cs.x,has_coat);
    let coat_r_base=cs.y;
    let sheen_w=select(0.,cs.z,has_sheen);
@@ -2571,12 +2575,13 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
    let fabric_r=select(cs.w,rough,has_sheen);
    var layer=Coating(0u,0.,0.,.04);
    if is_fabric{layer=Coating(5u,fabric_w,fabric_r,.04);}
+   else if (flags&CGBUF_CONDUCTOR)!=0u{layer.weight=1./127.;}
    let lit=LitInput(
        q.pos.xy, 1./max(axial,1e-5),
        p, V, dist,
        n, gn, n,
        base, ao, rough, metal, wetness, spec_var,
-       64u, allow_light, unlit, canopy, organic, cloth,
+       64u, allow_light, unlit, canopy, organic, false,
        false, false, false, layer,
        emission, false, vec3f(0.), false,
        sheen_w, sheen_r, vec3f(1.),

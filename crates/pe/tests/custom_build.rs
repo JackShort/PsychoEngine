@@ -485,6 +485,10 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
         artifact_path.display()
     );
     assert!(artifact_bytes > 0, "compiled binary must be non-empty");
+    assert!(
+        engine::desktop::Authoring::of(&fs::read(&artifact_path).unwrap()).is_empty(),
+        "a built game holds an authoring tool"
+    );
 
     // Execute the freshly compiled custom desktop binary and verify it registers
     // ONLY `atmosphere` + `my_custom_plugin` (and zero unused first-party plugins!).
@@ -906,6 +910,25 @@ fn web_custom_build_isolates_optional_portable_ui() {
             !min_crates.contains(&forbidden),
             "minimal --no-plugins web build unexpectedly links {forbidden}:\n{min_tree_out}"
         );
+    }
+
+    // No feature of any crate brings the path tracer, whatever is chosen.
+    let every_out = tmp.0.join("every-web");
+    run_pe_ok(
+        &tmp.0,
+        &["build", "--custom", "--target", "web", "--output", every_out.to_str().unwrap(), "--all-plugins"],
+    );
+    for (folder, target) in [(&minimal_out, "wasm32-unknown-unknown"), (&every_out, "wasm32-unknown-unknown"), (&every_out, "all")] {
+        let features = Command::new("cargo")
+            .current_dir(folder)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args(["tree", "--offline", "--target", target, "-e", "normal,features", "-i", "render"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&features.stdout);
+        assert!(features.status.success() && text.contains("render"), "{}", String::from_utf8_lossy(&features.stderr));
+        assert!(!text.contains("feature \"path-tracer\""), "a custom web build turns on the path tracer:\n{text}");
     }
 
     // 2. `--target web --plugins ui` pulls in `pe-ui` with `render` feature and links `interface`.

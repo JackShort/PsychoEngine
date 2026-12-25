@@ -51,6 +51,7 @@ pub mod plugin;
 pub use plugin::link_shader;
 mod instances;
 mod refinement;
+mod baked;
 mod visbuffer;
 pub(crate) mod custom_gbuf;
 mod residency;
@@ -104,7 +105,7 @@ mod traced;
 pub mod pipeline_batch;
 #[cfg(not(target_arch="wasm32"))]mod backend;
 #[cfg(not(target_arch="wasm32"))]pub mod journal;
-#[cfg(not(target_arch="wasm32"))]pub use backend::GAVE_OUT;
+#[cfg(not(target_arch="wasm32"))]pub use backend::{ComputeDevice, GAVE_OUT, compute_device};
 #[cfg(windows)]mod dxil_cache;
 mod debug_draw;
 #[doc(hidden)]

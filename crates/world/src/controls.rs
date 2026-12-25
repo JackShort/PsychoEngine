@@ -44,6 +44,31 @@ pub fn source(p: &crate::Project) -> &Value {
         .or_else(|| p.game.play.as_ref().map(|p| &p.controls))
         .unwrap_or(&Value::Null)
 }
+/// Every field that `controls`, one of its `actions` and one of its `axes`
+/// may have. `keys` is another word for `key`.
+pub const FIELDS: &[&str] = &[
+    "move", "look", "lookDelta", "cursor", "actions", "axes", "invertY", "deadzone", "moveDeadzone", "lookDeadzone",
+    "sensitivity", "trigger", "players",
+];
+pub const ACTION: &[&str] = &["id", "label", "key", "keys", "button", "mouse", "touch"];
+pub const AXIS: &[&str] = &["id", "label", "labels", "negative", "positive", "buttons", "touch"];
+/// Check controls that somebody just wrote. A field nothing reads is named,
+/// where `resolve` passes over it so that older games keep working.
+pub fn check(source: &Value) -> Result<()> {
+    let mut bad = vec![];
+    let mut look = |v: &Value, place: String, known: &[&str]| {
+        for k in v.as_object().into_iter().flat_map(|m| m.keys()).filter(|k| !known.contains(&k.as_str())) {
+            bad.push(format!("{place}{k} is not read. {} are", known.join(", ")));
+        }
+    };
+    look(source, "controls.".into(), FIELDS);
+    for (list, known) in [("actions", ACTION), ("axes", AXIS)] {
+        for (i, v) in source[list].as_array().into_iter().flatten().enumerate() {
+            look(v, format!("controls.{list}[{i}]."), known);
+        }
+    }
+    if bad.is_empty() { resolve(source, &Value::Null).map(|_| ()) } else { Err(bad.join(". ")) }
+}
 /// Each override replaces one direction. A string changes only the primary
 /// key. A complete object can also clear a device or replace its aliases.
 pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
@@ -261,7 +286,7 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
             id,
             1,
             action["label"].as_str().unwrap_or(id),
-            action.get("key").unwrap_or(&key),
+            action.get("key").or(action.get("keys")).unwrap_or(&key),
             action.get("button").unwrap_or(&pad),
             &action["mouse"],
             None,
@@ -397,6 +422,17 @@ mod tests {
         for bad in [json!("capture"), json!(false), json!(null)] {
             assert!(resolve(&json!({"cursor":bad}), &Value::Null).is_err());
         }
+    }
+    #[test]
+    fn a_field_nothing_reads_is_named_when_controls_are_written() {
+        let written = json!({"move":false,"actions":[{"id":"crank","label":"Turn","keys":["KeyC","Space"]}]});
+        check(&written).unwrap();
+        assert_eq!(resolve(&written, &Value::Null).unwrap()["bindings"][0]["keys"], json!(["KeyC", "Space"]));
+        let bad = check(&json!({"mouse":true,"actions":[{"id":"a","binding":"KeyC"}],"axes":[{"id":"b","min":"KeyD"}]})).unwrap_err();
+        for part in ["controls.mouse", "controls.actions[0].binding", "controls.axes[0].min", "id, label, key"] {
+            assert!(bad.contains(part), "{bad}");
+        }
+        assert!(check(&json!({"actions":[{"id":"a","key":"KeyC"},{"id":"b","key":"KeyC"}]})).is_err());
     }
     #[test]
     fn look_delta_reserves_only_the_first_seats_pointer_axes() {

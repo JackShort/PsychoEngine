@@ -172,6 +172,13 @@ impl Cuts {
         }
         out
     }
+    /// The records of one copy, and the place of the first among all.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn copy(&self, groups: &[Group], element: usize) -> (u32, Vec<Record>) {
+        let e = &self.elements[element];
+        let own = groups.iter().find(|g| e.nodes[1] > 0 && (g.slot, g.piece) == (e.slot, e.piece));
+        (e.nodes[0], own.map_or(vec![], |g| records(g, e.nodes[0], element as u32)))
+    }
     pub(super) fn weigh(&self) -> usize {
         [&self.nodes, &self.placements, &self.addresses, &self.status, &self.commands, &self.compacted, &self.sw_queue, &self.feedback, &self.floors, &self.grants]
             .into_iter()

@@ -449,7 +449,7 @@ impl LiveInspector {
                     tex(11, &s.materials.maps[1]),
                     buf(13, &t.acceleration),
                     tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
-                    tex(32, &t.reflection_map.view),
+                    tex(32, t.reflections()),
                     tex(33, &s.local.image.view),
                     buf(44, &s.local.book),
                     tex(45, &s.local.profiles.view),

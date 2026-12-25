@@ -76,6 +76,38 @@ class NativePlayer(unittest.TestCase):
         # The compiler's terms go in the notices before the receipt pins them.
         self.assertEqual(self.ran[-1][2:], ["shader_compiler.py", "--output", "windows-x64", "--arch", "x64", "--notices", "NATIVE-THIRD-PARTY-NOTICES.txt"])
 
+    def test_the_authoring_player_is_built_beside_the_one_that_ships(self):
+        built = []
+        def native(binary, jobs, features=()):
+            built.append((binary.relative_to(self.root).as_posix(), features))
+            binary.write_bytes(b"player" + "".join(features).encode())
+        with mock.patch.object(player, "native", side_effect=native), \
+             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
+            out = self.build("macos-arm64", "macos-arm64")
+        self.assertEqual(built, [("target/native/psychoengine-player", ()), ("target/native/authoring/psychoengine-player", ("path-tracer", "fluid-studio"))])
+        # The receipt, which packing needs, is for the one that ships.
+        self.assertEqual(out["sha256"], hashlib.sha256(b"player").hexdigest())
+        self.assertFalse((self.root / "target/native/authoring/psychoengine-player.json").exists())
+
+    def test_a_player_with_the_path_tracer_does_not_ship(self):
+        shader = (Path(player.__file__).resolve().parents[1] / "crates/render/src/shaders/path_trace.wgsl").read_bytes()
+        self.assertIn(player.release_env.TRACER, shader)
+        def native(binary, jobs, features=()):
+            binary.write_bytes(b"player" + shader)
+        with mock.patch.object(player, "native", side_effect=native), \
+             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
+            with self.assertRaisesRegex(ValueError, "holds the path tracer"):
+                self.build("macos-arm64", "macos-arm64")
+        self.assertFalse((self.root / "target/native/psychoengine-player.json").exists())
+
+    def test_a_player_with_an_authoring_tool_does_not_ship(self):
+        def native(binary, jobs, features=()):
+            binary.write_bytes(b"player// pe-authoring-only: kiln\nfn main() {}")
+        with mock.patch.object(player, "native", side_effect=native), \
+             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
+            with self.assertRaisesRegex(ValueError, "holds the authoring tool kiln"):
+                self.build("macos-arm64", "macos-arm64")
+
     def test_a_build_that_stops_leaves_no_receipt(self):
         self.build("macos-arm64", "windows-x64")
         receipt = self.root / "target/native/windows-x64/psychoengine-player.json"

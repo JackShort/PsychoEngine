@@ -1,0 +1,50 @@
+// What a recipe may not do to the language. Every check in the files below
+// uses these objects, so a recipe that changed one could get past the checks.
+//
+// There are no regular expressions. One such as /(a+)+b/ can take longer than
+// the age of the universe, and neither the step limit nor the time limit can
+// stop it once it has started.
+const noPattern = (name) => {
+  enter(name)
+  fail("no_patterns", "Recipes have no regular expressions, because one can run without end.", { fix: "text.includes(\"left\"), text.startsWith(\"arm_\"), or text.split(\"_\")" })
+}
+for (const name of ["exec", "test", "toString"]) RegExp.prototype[name] = function () { return noPattern(name) }
+for (const name of ["match", "matchAll", "search"]) String.prototype[name] = function () { return noPattern(name) }
+for (const name of ["replace", "replaceAll", "split"]) {
+  const plainly = String.prototype[name]
+  String.prototype[name] = function (what, ...rest) {
+    if (typeof what === "string" || what === undefined) return plainly.call(this, what, ...rest)
+    return noPattern(name)
+  }
+}
+// One call of these can go through millions of characters or items and still
+// be one step, so long ones are counted by size. `cost` is about nanoseconds
+// for each. The limit of time is looked at here too, since the interpreter
+// looks at it only every few thousand steps. Cost 0 is for calls that are
+// mostly quick however long the text is.
+const weigh = (on, cost, names) => {
+  for (const name of names) {
+    const plainly = on[name]
+    if (plainly) on[name] = function (...rest) {
+      const out = plainly.apply(this, rest)
+      const size = Math.max(this?.length ?? 0, typeof out === "string" || Array.isArray(out) ? out.length : 0, typeof rest[0] === "string" ? rest[0].length : 0)
+      if (size > 20000) host.spend(name, size * cost)
+      return out
+    }
+  }
+}
+weigh(String.prototype, 0, ["at", "charAt", "charCodeAt", "codePointAt", "slice", "substring", "substr", "startsWith", "endsWith"])
+weigh(String.prototype, 1, ["indexOf", "lastIndexOf", "includes", "trim", "trimStart", "trimEnd", "concat", "localeCompare"])
+weigh(String.prototype, 20, ["split", "replace", "replaceAll", "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase", "normalize", "repeat", "padStart", "padEnd"])
+for (const one of [Array.prototype, Object.getPrototypeOf(Int8Array.prototype)]) {
+  weigh(one, 1, ["indexOf", "lastIndexOf", "includes", "fill", "copyWithin", "reverse", "toReversed", "slice", "set", "with", "concat", "splice", "toSpliced", "shift", "unshift", "flat"])
+  weigh(one, 20, ["join", "toString", "toLocaleString", "sort", "toSorted"])
+}
+weigh(JSON, 20, ["parse", "stringify"])
+weigh(Object, 20, ["keys", "values", "entries", "getOwnPropertyNames"])
+for (const one of [Object, Function, Array, String, Number, Boolean, BigInt, Map, Set, WeakMap, WeakSet, RegExp]) {
+  Object.freeze(one)
+  Object.freeze(one.prototype)
+}
+for (const one of [Math, JSON, ...[[].values(), new Map().values(), new Set().values(), "".at, "a".concat, (function* () {})()].map((v) => Object.getPrototypeOf(v))]) Object.freeze(one)
+for (const one of [[].values(), (function* () {})()]) for (let up = Object.getPrototypeOf(one); up; up = Object.getPrototypeOf(up)) Object.freeze(up)

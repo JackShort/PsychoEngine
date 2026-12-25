@@ -1049,8 +1049,26 @@ pub(super) fn pass(name: &str) -> Result<(u32, bool)> {
         "motion" => (0, false),
         "objectId" => (4, false),
         "materialId" => (12, false),
+        // The path tracer alone has these.
+        "geomNormals" | "tangents" | "bitangents" | "tangentSign" | "uv" | "backfaces" | "position" | "roughness" | "metallic" | "ao"
+        | "matcap" => (0, false),
         _ => bail!("unknown film channel {name}"),
     })
+}
+/// The path tracer's buffer behind a pass of a traced film. None where the
+/// real-time renderer draws it: motion has no counterpart among the paths.
+pub(super) fn traced(name: &str) -> Option<&str> {
+    Some(match name {
+        "objectId" | "materialId" | "depth" => "sight",
+        "normal" => "normals",
+        "roughness" | "metallic" | "ao" => "material",
+        "motion" | "beauty" | "interface" | "specular" | "atmosphere" => return None,
+        other => other,
+    })
+}
+/// Whether a traced pass is a part of the light, which every path adds to.
+pub(super) fn light(name: &str) -> bool {
+    matches!(name, "direct" | "indirect" | "emission")
 }
 impl Director<'_> {
     pub fn plane(&self, frame: u32, name: &str, settings: &Settings) -> Result<Value> {
@@ -1059,7 +1077,11 @@ impl Director<'_> {
             let &(s, _) = views.iter().max_by(|a, b| a.1.total_cmp(&b.1)).context("uncovered frame")?;
             return Ok(json!({"op":"interface","sample":self.camera(s, frame as f64)?.central(),"options":settings.interface}));
         }
-        let (debug, integrate) = pass(name)?;
+        let (mut debug, integrate) = pass(name)?;
+        if settings.path_trace.is_some() && traced(name).is_some() {
+            // Paths start from an ordinary frame.
+            debug = 0;
+        }
         let mut samples = Vec::new();
         let mut previous = None;
         if !integrate {
@@ -1095,28 +1117,48 @@ impl Director<'_> {
         } else {
             for (shot, weight) in views {
                 let exposure = self.camera(shot, frame as f64)?.shutter / 360.;
-                let total = settings.temporal * settings.spatial;
+                // The parts of the light come from the very paths of the picture.
+                let traced = settings.path_trace.is_some();
+                let spatial = if traced { 1 } else { settings.spatial };
+                let total = settings.temporal * spatial;
                 let seed = sampling::frame_seed(
                     settings.sampling_seed, &self.take.recording.integrity, &shot.id, frame,
                 )?;
-                for (n, phase) in (0..).zip(settings.phases()) {
+                for (n, phase) in (0..).zip(settings.phases(spatial)) {
                     let camera = self.shutter_camera(shot, frame, frame as f64 + phase * exposure)?;
                     let mut shift = [0.; 2];
                     let mut lens = [0.; 2];
-                    if total > 1 {
+                    if total > 1 && !traced {
                         let d = |base| radical(n + 1, base, seed);
                         shift = [d(2) - 0.5, d(3) - 0.5];
                         let r = d(5).sqrt();
                         let phi = std::f64::consts::TAU * d(7);
                         lens = [r * phi.cos(), r * phi.sin()];
                     }
-                    samples.push(camera.stamp(json!({"tick":camera.tick,"camera":camera.optics(shift,lens),
-                        "reset":n==0,"weight":weight/total as f64,"shot":shot.id,"sample":n,"seed":seed,"takeTick":camera.raw})));
+                    let mut sample = json!({"tick":camera.tick,"camera":camera.optics(shift,lens),
+                        "reset":n==0,"weight":weight/total as f64,"shot":shot.id,"sample":n,"seed":seed,"takeTick":camera.raw});
+                    if traced {
+                        // Paths choose their own points in the pupil.
+                        sample["lens"] = json!([camera.pupil().0, camera.focus]);
+                    }
+                    samples.push(camera.stamp(sample));
                 }
             }
         }
         let mut command=json!({"op":"plane","channel":name,"debug":debug,"samples":samples,"previous":previous,
             "warmup":if integrate{settings.warmup}else{0},"measure":name=="beauty"});
+        if let Some(options) = &settings.path_trace {
+            let kept = |lit: bool| {
+                let own = settings.passes.iter().filter(|p| light(p) == lit).filter_map(|p| traced(p));
+                own.map(str::to_owned).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+            };
+            if name == "beauty" || light(name) {
+                let options = engine::path_trace::Options { passes: kept(true), ..options.clone() };
+                command["pathTrace"] = json!({"options":options,"moments":settings.temporal});
+            } else if traced(name).is_some() {
+                command["pathTrace"] = json!({"views":kept(false)});
+            }
+        }
         if name=="beauty" {
             // The film host applies color after shutter integration. Keep
             // it in the receipt without expanding the old game camera ABI.

@@ -196,6 +196,23 @@ pub fn open_headless<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<
     let (first, all) = allowed();
     attempts_with_fallback(first, all, force_software(), &FAILED, &FAILED_SOFTWARE, open)
 }
+/// The adapter, its device and its queue.
+pub type ComputeDevice = (w::AdapterInfo, w::Device, w::Queue);
+/// A device for computing without a renderer or a window, for authoring tools.
+/// It has every limit of its adapter, and is chosen as a renderer's is.
+pub fn compute_device() -> Result<ComputeDevice, String> {
+    use crate::render::native::wait;
+    open_headless(|attempt| {
+        let instance = w::Instance::new(w::InstanceDescriptor { backends: attempt.backends, flags: flags(attempt.backends), backend_options: options(), ..w::InstanceDescriptor::new_without_display_handle() });
+        let wanted = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, force_fallback_adapter: attempt.software, compatible_surface: None, ..Default::default() };
+        let adapter = wait(None, instance.request_adapter(&wanted)).map_err(|e| attempt.blame(e))?;
+        let info = adapter.get_info();
+        attempt.chose(info.backend);
+        let device = w::DeviceDescriptor { label: Some("compute"), required_limits: adapter.limits(), ..Default::default() };
+        let (device, queue) = wait(None, adapter.request_device(&device)).map_err(|e| attempt.blame(e))?;
+        Ok((info, device, queue))
+    })
+}
 /// Finish what `open` began, such as pipelines that compiled on another thread
 /// meanwhile. `Ok(None)` when the backend failed: the next `open` avoids it.
 pub fn finish<T>(attempt: &Attempt, result: Result<T, String>) -> Result<Option<T>, String> {

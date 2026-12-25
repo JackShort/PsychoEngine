@@ -78,6 +78,8 @@ const stage = {
 Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view, and the glass colour tints it more along longer paths through the piece. Smooth glass also reflects the opaque scene around it. Retain PBR maps for variation within a surface. All families share one shader.
 glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_materials_ior` are read on import. Transmission takes precedence when both optical layers are active. The report warns about separate coat or transmission maps the importer cannot represent. Override or clear the layer using `settings.materials.<name>.shading` with the desired values or `null`.
 
+`conductor: true`, for the `standard` family, lets metal reflect only. Without it a full metal keeps 30 percent of a matte surface's light, which reads well where there is little to reflect but looks painted beside real reflections. `castsShadow: false` keeps the pieces of a material out of every shadow map, whatever their object does. Models from [the modeler](modeler.md) set the first for metal and the second for faint materials other than glass, whose shadow the engine works out from its colour.
+
 ## Composable material slabs
 
 Beyond choosing one base `family`, `shading` accepts optional vertically stacked slabs that compose with energy conservation (`base -> sheen -> coat`), packed into the existing dynamic model delta table with zero extra texture or storage buffer bindings:

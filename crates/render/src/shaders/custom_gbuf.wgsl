@@ -790,7 +790,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     if has_coat{flags|=CGBUF_HAS_COAT;}
     if has_sheen{flags|=CGBUF_HAS_SHEEN;}
     if is_fabric{flags|=CGBUF_FABRIC;}
-    if cloth{flags|=CGBUF_CLOTH;}
+    if layer.family==0u&&layer.weight>0.{flags|=CGBUF_CONDUCTOR;}
 
     let z_bits=max(1u,bitcast<u32>(v.pos.z))|select(0u,0x80000000u,v.data.y<0.);
     let base_enc=vec4f(sqrt(clamp(base,vec3f(0.),vec3f(1.))),sat(ao));

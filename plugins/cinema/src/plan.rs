@@ -27,6 +27,8 @@ pub(super) struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_trace: Option<engine::path_trace::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<engine::interface_layer::Interface>,
     pub stems: Vec<String>,
     // Pin the exclusive end of the mix context for new extracts while
@@ -42,12 +44,13 @@ pub(super) struct Settings {
 impl Settings {
     /// When each sample is taken, as a part of the open shutter around its middle. A film
     /// shows one copy of a fast object for every distinct time, so each sample has its own.
-    /// One temporal sample freezes the picture.
-    pub fn phases(&self) -> impl Iterator<Item = f64> + use<> {
+    /// One temporal sample freezes the picture. `spatial` is 1 for a path-traced frame,
+    /// whose paths choose their own places in the pixel.
+    pub fn phases(&self, spatial: u32) -> impl Iterator<Item = f64> + use<> {
         let own = self.own_times == Some(1) && self.temporal > 1;
-        let shared = if own { 1 } else { self.spatial };
-        let count = f64::from(self.temporal * self.spatial / shared);
-        (0..self.temporal * self.spatial).map(move |n| (f64::from(n / shared) + 0.5) / count - 0.5)
+        let shared = if own { 1 } else { spatial };
+        let count = f64::from(self.temporal * spatial / shared);
+        (0..self.temporal * spatial).map(move |n| (f64::from(n / shared) + 0.5) / count - 0.5)
     }
     pub fn new(a: &Value, seq: &Sequence, preview: bool) -> Result<Self> {
         let preset = a
@@ -61,7 +64,19 @@ impl Settings {
         };
         let width = a.int("width", w)?;
         let height = a.int("height", h)?;
-        let temporal = a.int("temporal", t)?;
+        let path_trace = engine::path_trace::Options::parse(a)?;
+        ensure!(
+            path_trace.as_ref().is_none_or(|o| o.points.is_empty()),
+            "pathTrace points belong to a still from render.capture"
+        );
+        // Every path of a traced frame has its own place in the pixel and in
+        // the lens. Only movement needs separate moments, and enough of them.
+        let moments = match &path_trace {
+            Some(_) if seq.shutter == 0. => 1,
+            Some(_) => 8,
+            None => t,
+        };
+        let temporal = a.int("temporal", moments)?;
         let spatial = a.int("spatial", s)?;
         let warmup = a.int("warmup", bounces)?;
         let rays = a.int("rays", r)?;
@@ -113,7 +128,7 @@ impl Settings {
                     vec!["png".into(), "wav".into()]
                 }
             });
-        let passes: Vec<String> = a
+        let mut passes: Vec<String> = a
             .get("passes")
             .cloned()
             .map(serde_json::from_value)
@@ -147,8 +162,26 @@ impl Settings {
                 "preview requires PNG without WAV"
             );
         }
+        for pass in &mut passes {
+            // A still calls these by other names.
+            let known = match pass.as_str() {
+                "normals" => "normal",
+                "ids" | "objectIds" => "objectId",
+                "materialIds" => "materialId",
+                _ => continue,
+            };
+            *pass = known.into();
+        }
         for pass in &passes {
-            clock::pass(pass)?;
+            let (code, integrated) = clock::pass(pass)?;
+            if path_trace.is_some() {
+                ensure!(
+                    !matches!(pass.as_str(), "specular" | "atmosphere"),
+                    "a path-traced film has no pass {pass}. Its light is direct, indirect and emission, which add up to the picture"
+                );
+            } else {
+                ensure!(code != 0 || integrated || pass == "motion", "the film pass {pass} needs pathTrace. A still has it from render.capture passes");
+            }
             ensure!(
                 pass != "beauty" && unique.insert(pass),
                 "invalid or repeated pass {pass}"
@@ -191,6 +224,7 @@ impl Settings {
             motion_pairs: None,
             own_times: None,
             sampling_seed: sampling::parse(a)?,
+            path_trace,
             interface: engine::interface_layer::parse(a.get("interface"), [width, height])?,
             mix_through,
             preset: preset.into(),
@@ -265,7 +299,12 @@ impl Settings {
                 let views = seq.views(i).len() as u64;
                 self.planes()
                     .map(|p| {
-                        if clock::pass(p).is_ok_and(|v| v.1) {
+                        if self.path_trace.is_some() && clock::light(p) {
+                            // Kept from the picture.
+                            0
+                        } else if p == "beauty" && self.path_trace.is_some() {
+                            views * (self.warmup + 2 * self.temporal) as u64
+                        } else if clock::pass(p).is_ok_and(|v| v.1) {
                             views * (self.warmup + self.temporal * self.spatial) as u64
                         } else if p == "motion" {
                             2
@@ -311,9 +350,27 @@ pub(super) fn app(db: &Db, build: &str) -> Result<(PathBuf, Project, Vec<u8>, St
     let bytes = fs::read(project::local(&files, "orders.psbc")?)?;
     Ok((dir, p, bytes, proof.text("manifestSha256")?.to_owned()))
 }
+/// The programs that draw a film, and what pins them to its plan.
+pub(super) struct Runners {
+    /// The folder of the web player.
+    pub client: PathBuf,
+    /// The native player, for a path-traced film.
+    pub tracer: Option<PathBuf>,
+    pub renderer: Value,
+}
+pub(super) fn runners(dir: &Path, build: &str, traced: bool) -> Result<Runners> {
+    let (client, mut renderer) = client(dir, build)?;
+    let mut tracer = None;
+    if traced {
+        let (path, sha) = engine::desktop::tracer()?;
+        renderer["sha256"]["psychoengine-player"] = json!(sha);
+        tracer = Some(path);
+    }
+    Ok(Runners { client, tracer, renderer })
+}
 /// An older web release can be read by a separately installed film renderer
 /// with byte-for-byte compatible world inputs. Pin whichever runner is chosen.
-pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
+fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     let app = project::local(dir, &format!("app-{build}"))?;
     let home = engine::project::canonical(pack::root())?;
     let streamed = app.join("levels.json").is_file()
@@ -480,6 +537,9 @@ pub(super) fn summary(id: &str, plan: &Plan) -> Value {
           "shadows":s.shadows<4096,"rays":s.rays<96,"warmup":s.warmup<8}});
     result["samplingSeed"] = json!(s.sampling_seed);
     if let Some(v)=&s.interface { result["interface"]=json!(v); }
+    if let Some(options) = &s.path_trace {
+        result["pathTrace"] = json!({"settings":options});
+    }
     result["sampling"] = sampling::source(s.sampling_seed);
     if s.review.has("depthOfField") {
         result["apertureSampling"] = depth_of_field::sampling(s, true);
@@ -520,10 +580,10 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     let authored = store::read(&db.sql, &build_revision)?;
     engine::assets::check_rights(&authored)?;
     let (dir, p, code, seal) = app(db, &build)?;
-    let (player, renderer) = client(&dir, &build)?;
     let sequence = timeline::parse(&source, a)?;
     sequence.validate(&p)?;
     let mut settings = Settings::new(a, &sequence, preview)?;
+    let Runners { client: player, renderer, .. } = runners(&dir, &build, settings.path_trace.is_some())?;
     if settings.passes.iter().any(|p|p=="motion")
         && fs::read_to_string(player.join("player.js"))?.contains("filmMotionVersion(") {
         settings.motion_pairs = Some(1);
@@ -568,7 +628,9 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     for &index in &settings.frames {
         for (shot, _) in sequence.views(index) {
             let width = director.camera(shot, index as f64)?.shutter / 360.;
-            for phase in settings.phases() {
+            // A traced frame has its own moments beside those of the other passes.
+            let traced = settings.path_trace.iter().flat_map(|_| settings.phases(1));
+            for phase in settings.phases(settings.spatial).chain(traced) {
                 director.shutter_camera(shot, index, index as f64 + phase * width)?;
             }
         }

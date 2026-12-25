@@ -21,6 +21,8 @@ const SKIRT: f32 = 3.0;
 const TERRAIN_BYTES: u64 = 24;
 const PROXY_BYTES: u64 = 24;
 const INSTANCE_BYTES: u64 = 64;
+/// The path tracer reads the buffers that are drawn from.
+const READ: w::BufferUsages = if cfg!(any(test, feature = "path-tracer")) { w::BufferUsages::STORAGE } else { w::BufferUsages::empty() };
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -84,6 +86,16 @@ struct Gpu {
     asset_meshes: BTreeMap<String, (u64, Buffer, Buffer, u32)>,
     instances: Option<(Buffer, usize)>,
 }
+/// Triangles of the field as the path tracer takes them over.
+#[cfg(any(test, feature = "path-tracer"))]
+pub(crate) struct Laid<'a> {
+    pub vertices: &'a Buffer,
+    pub indices: &'a Buffer,
+    /// How many indices one copy has.
+    pub count: u32,
+    /// Rows of `Field::copies`. None for the ground, which lies as it is.
+    pub copies: Option<std::ops::Range<u32>>,
+}
 
 /// Streamed-world geometry owned by the renderer.
 #[derive(Default)]
@@ -108,6 +120,9 @@ pub(crate) struct Field {
     narrow: bool,
     /// A lamp has shone in this world.
     lamps: bool,
+    /// How much of each instance shows, and whether it is a tuft of plants.
+    #[cfg(any(test, feature = "path-tracer"))]
+    shows: Vec<(f32, bool)>,
     stands: stands::Stands,
     /// Pages and packages that the last `cell_wants` asked for.
     wanting: Option<usize>,
@@ -465,8 +480,8 @@ impl Field {
         });
         let shapes = build_builtin_shapes().map(|(v, i)| {
             (
-                upload(d, "far field", w::BufferUsages::VERTEX, &v),
-                upload(d, "far field", w::BufferUsages::INDEX, &i),
+                upload(d, "far field", w::BufferUsages::VERTEX | READ, &v),
+                upload(d, "far field", w::BufferUsages::INDEX | READ, &i),
                 i.len() as u32,
             )
         });
@@ -490,8 +505,8 @@ impl Field {
                 .get(id)
                 .is_none_or(|(rev, _, _, _)| *rev != entry.revision);
             if needs_upload {
-                let vb = upload(device, "streamed asset vb", w::BufferUsages::VERTEX, &entry.vertices);
-                let ib = upload(device, "streamed asset ib", w::BufferUsages::INDEX, &entry.indices);
+                let vb = upload(device, "streamed asset vb", w::BufferUsages::VERTEX | READ, &entry.vertices);
+                let ib = upload(device, "streamed asset ib", w::BufferUsages::INDEX | READ, &entry.indices);
                 g.asset_meshes
                     .insert(id.clone(), (entry.revision, vb, ib, entry.indices.len() as u32));
             }
@@ -646,6 +661,43 @@ impl Field {
         Ok(())
     }
 
+    /// Whether the last frame showed distant cells.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn drawn(&self) -> bool {
+        self.gpu.is_some() && self.reach != 0.
+    }
+    /// What the last frame drew, without the trees that are pictures.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn laid(&self) -> Vec<Laid<'_>> {
+        let Some(g) = self.gpu.as_ref().filter(|_| self.drawn()) else { return vec![] };
+        let ground = g.terrain.iter().map(|(vertices, indices, count)| Laid { vertices, indices, count: *count, copies: None });
+        let shapes = g.shapes.iter().zip(&self.builtin_ranges).map(|((v, i, n), &(start, count))| (v, i, *n, start, count));
+        let assets = self.asset_ranges.iter().filter_map(|(id, start, count)| g.asset_meshes.get(id).map(|(_, v, i, n)| (v, i, *n, *start, *count)));
+        let copies = shapes.chain(assets).filter(|c| c.4 > 0 && g.instances.is_some());
+        ground.chain(copies.map(|(vertices, indices, count, start, n)| Laid { vertices, indices, count, copies: Some(start..start + n) })).collect()
+    }
+    /// The rows that `laid` counts in, and what each shows.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn copies(&self) -> Option<(&Buffer, &[(f32, bool)])> {
+        self.gpu.as_ref()?.instances.as_ref().map(|(b, _)| (b, &self.shows[..]))
+    }
+    /// What turns a place in the frame into the ground's own wrapped metres:
+    /// east, height above the world's origin, and south.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn world(&self) -> [f32; 3] {
+        let phase = world_phase(self.origin, self.cell_size);
+        [phase[0], (self.origin[1] * self.cell_size as i32) as f32, phase[2]]
+    }
+    /// Trees that the last frame drew as pictures, with no model in their place.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn pictured(&self) -> usize {
+        if self.drawn() { self.stands.pictured() } else { 0 }
+    }
+    /// Let the next frame place as many distant trees as models as it can.
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(crate) fn stand_all(&mut self) {
+        self.stands.all = true;
+    }
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera. `frame` holds
     /// the frame and its light, and `lit` also draws the light of its lamps.
@@ -912,8 +964,8 @@ impl Renderer {
             }
             let g = field.gpu.as_mut().unwrap();
             g.terrain = (!ib.is_empty()).then(|| {
-                let v = upload(&self.device, "far ground", w::BufferUsages::VERTEX, &vb);
-                let i = upload(&self.device, "far ground", w::BufferUsages::INDEX, &ib);
+                let v = upload(&self.device, "far ground", w::BufferUsages::VERTEX | READ, &vb);
+                let i = upload(&self.device, "far ground", w::BufferUsages::INDEX | READ, &ib);
                 (v, i, ib.len() as u32)
             });
             field.ground_stats = (
@@ -1198,6 +1250,10 @@ impl Renderer {
             }
         }
 
+        #[cfg(any(test, feature = "path-tracer"))]
+        {
+            field.shows = rows.iter().map(|r| (r.material[3].abs(), r.centre_mode[3] == MODE_VEGETATION)).collect();
+        }
         field.counts = [rows.len() as u32, standins as u32, static_visual_count];
         let (ground_verts, ground_tris, ground_bytes) = field.ground_stats;
         field.stats = json!({
@@ -1230,7 +1286,7 @@ impl Renderer {
                 let b = self.device.create_buffer(&w::BufferDescriptor {
                     label: Some("far proxies"),
                     size: cap as u64 * INSTANCE_BYTES,
-                    usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                    usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST | READ,
                     mapped_at_creation: false,
                 });
                 g.instances = Some((b, cap));
