@@ -215,7 +215,7 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,
+    clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,sun_tiles:crate::sun_tiles::Programs,
     vis:crate::visbuffer::VisPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,behind:crate::behind::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
@@ -270,7 +270,7 @@ impl Programs{
     let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
     Box::new(Self{
        surface,custom,sorters,
-       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),sun_tiles:crate::sun_tiles::Programs::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        particles:crate::particles::ParticlePrograms::new(d,look),
        select:scene_order::Stages::new(d,&culling),behind:crate::behind::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
@@ -2606,6 +2606,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
+      r.transport.news=r.world.visuals.as_ref().map(|m|m.news()).unwrap_or_default();
       let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
@@ -2629,8 +2630,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,stale,offline,skip_maps);
-      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,
+          std::array::from_fn(|k|r.world.visuals.as_ref().map(|v|v.sun_casters(k)).unwrap_or_default()),&self.program.sun_tiles,stale,offline,skip_maps);
+      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,[&r.local.plan.updates,&r.local.plan.compositions],shadow_state.wind,&r.distant.tiles.tiles);
       if let Some(v)=&mut r.world.visuals{v.find_behind(&self.queue,camera.cluster_depth&&camera.debug==0&&!offline&&!stereo&&lenses.len()<2&&!camera.tiles_only);}
       #[cfg(not(target_arch="wasm32"))]
       self.prepare_notes(!matches!(camera.debug,4|12));
@@ -3771,7 +3773,8 @@ impl Renderer{
                     draw_pair_dynamic(&mut pass,level);
                 }
             }
-            Action::ComposeOverStatic=>{
+            // Only the wide maps draw in parts.
+            Action::ComposeOverStatic|Action::PatchStaticAndCompose=>{
                 r.distant.copy_static_to_live(e,level,&r.shadow[level].texture,level);
                 if r.distant.has_dynamic[level]{
                     journal.add(Pass::Shadow(level));
@@ -3837,7 +3840,10 @@ impl Renderer{
     #[cfg(target_arch="wasm32")]
     let noting=false;
     // Only what is drawn with notes can come in two draws.
+    #[cfg(not(target_arch="wasm32"))]
     let clumped=noting&&depth_cut&&geo.visuals.as_ref().is_some_and(|m|m.custom_gbuf_ranges().iter().all(|r|!r.cuts||!crate::visual::Visuals::may_note(r)||self.noted(r).is_some()));
+    #[cfg(target_arch="wasm32")]
+    let clumped=false;
     if let Some(c)=geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()){c.by_clumps(clumped);}
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.

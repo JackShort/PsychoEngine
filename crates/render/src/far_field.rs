@@ -709,7 +709,7 @@ impl Field {
     /// part of the fingerprints of what stands still there.
     pub(crate) fn cast(&mut self, d: &Device, q: &w::Queue, visuals: Option<&crate::visual::Visuals>, views: [CastView; crate::cascades::CASCADES], state: &mut ShadowState) {
         for (k, (found, count)) in self.stands.cast(d, q, visuals, views).into_iter().enumerate().filter(|(_, v)| v.1 > 0) {
-            for hash in [&mut state.static_hashes[k], &mut state.static_places[k]] {
+            for hash in [&mut state.static_hashes[k], &mut state.static_places[k], &mut state.others[k]] {
                 *hash = hash.wrapping_mul(0x100000001b3) ^ found;
             }
             state.static_counts[k] += count;

@@ -3,6 +3,7 @@
 //! cascades (`near`, `far`, `distant[0]`, `distant[1]`, `detail`).
 use super::*;
 use crate::shadow_cache::{Budget, Policy};
+use crate::sun_tiles::{Casters, Parts, SunTiles, Turn};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
     DynamicKey, Eye, Frustum, Gather, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
@@ -30,6 +31,8 @@ pub(crate) struct ShadowState {
     pub static_counts: [u32; CASCADES],
     /// The static fingerprints without the casters' detail levels.
     pub static_places: [u64; CASCADES],
+    /// Of static casters that are not among the models of the scene.
+    pub others: [u64; CASCADES],
     pub dynamic_hashes: [u64; CASCADES],
     pub dynamic_counts: [u32; CASCADES],
     pub wind_hashes: [u64; CASCADES],
@@ -70,6 +73,9 @@ pub(super) struct Distant {
     layers: Vec<w::TextureView>,
     static_cache: [Option<StaticLayer>; CASCADES],
     policy: Policy,
+    pub tiles: SunTiles,
+    /// What of each wide map to clear in the kept depth, and to put back in the live one.
+    parts: [[Option<Parts>; 2]; DISTANT],
     uniforms: Vec<Buffer>,
     /// Light view each layer was last drawn with. Shading keeps using it
     /// until the layer's next turn.
@@ -136,6 +142,8 @@ impl Distant {
             layers,
             static_cache: std::array::from_fn(|_| None),
             policy: Policy::default(),
+            tiles: SunTiles::default(),
+            parts: Default::default(),
             uniforms,
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
@@ -180,7 +188,7 @@ impl Distant {
             sample_count: 1,
             dimension: w::TextureDimension::D2,
             format: DEPTH,
-            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC | w::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -311,6 +319,8 @@ impl Distant {
         fp: &FrustumPlan,
         frame: u32,
         state: &ShadowState,
+        casters: [Casters<'_>; DISTANT],
+        programs: &crate::sun_tiles::Programs,
         cut_or_reset: bool,
         offline: bool,
         skip: bool,
@@ -340,6 +350,7 @@ impl Distant {
         // Held distant layers retain their live state between scheduled turns.
         let mut trial = self.caches;
         let mut want = [false; CASCADES];
+        let mut turns: [Option<Turn>; DISTANT] = Default::default();
         for k in 0..CASCADES {
             if skip {
                 self.reasons[k].push(RefreshReason::SkipMaps);
@@ -377,25 +388,35 @@ impl Distant {
                 state.static_counts[k],
             );
             let force = fresh || (k >= 2 && !self.valid[k - 2]);
-            let decision = trial[k].decide_explained(RefreshInput {
-                static_key: sk,
-                dynamic_key: dk,
-                center_bits: fp.centers[k],
-                width_bits: fp.widths[k],
-                wind_hash: state.wind_hashes[k],
-                non_wind_hash: state.non_wind_dynamic_hashes[k],
-                force_full: force,
-                cut_or_reset,
-                offline,
-                allow_static_cache: !offline,
-                held: fp.lasts[k],
-                places: state.static_places[k],
-                sway_turns: if k == 1 && !offline { SWAY_TURNS } else { 0 },
-                cadence_due: fp.cadence_due[k],
-            });
+            // In the same view a wide map draws only what changed.
+            let turn = k.checked_sub(2).filter(|&layer| layer < DISTANT && !force && trial[k].keeps(&sk, state.others[k]));
+            let turn = turn.and_then(|layer| self.tiles.look(layer, casters[layer].stills));
+            let decision = if let Some(turn) = turn {
+                let some = !turn.tiles.is_empty();
+                turns[k - 2] = some.then_some(turn);
+                trial[k].renew(sk, some, state.static_places[k], dk, state.wind_hashes[k], state.non_wind_dynamic_hashes[k])
+            } else {
+                trial[k].decide_explained(RefreshInput {
+                    static_key: sk,
+                    dynamic_key: dk,
+                    center_bits: fp.centers[k],
+                    width_bits: fp.widths[k],
+                    wind_hash: state.wind_hashes[k],
+                    non_wind_hash: state.non_wind_dynamic_hashes[k],
+                    force_full: force,
+                    cut_or_reset,
+                    offline,
+                    allow_static_cache: !offline,
+                    held: fp.lasts[k],
+                    places: state.static_places[k],
+                    others: state.others[k],
+                    sway_turns: if k == 1 && !offline { SWAY_TURNS } else { 0 },
+                    cadence_due: fp.cadence_due[k],
+                })
+            };
             want[k] = matches!(
                 decision.action,
-                Action::BuildStaticAndCompose | Action::ComposeOverStatic
+                Action::BuildStaticAndCompose | Action::ComposeOverStatic | Action::PatchStaticAndCompose
             );
             self.actions[k] = decision.action;
             self.reasons[k] = decision.reasons;
@@ -453,6 +474,30 @@ impl Distant {
             }
             debug_assert_eq!(trial[k].has_static_texture, self.static_cache[k].is_some());
         }
+        self.tiles.begin();
+        self.parts = Default::default();
+        for (layer, casters) in casters.into_iter().enumerate() {
+            let k = 2 + layer;
+            match self.actions[k] {
+                Action::Skip => continue,
+                Action::Full => {
+                    self.tiles.forget(layer);
+                    continue;
+                }
+                Action::BuildStaticAndCompose => self.tiles.build(layer, casters.stills),
+                Action::PatchStaticAndCompose => {
+                    if let Some(turn) = turns[layer].take() {
+                        self.parts[layer][0] = Parts::new(d, programs, &turn.tiles.rects(), side, None);
+                        self.tiles.renew(layer, turn);
+                    }
+                }
+                Action::ComposeOverStatic => {}
+            }
+            self.tiles.lay(layer, casters.movers);
+            if let Some(back) = &self.tiles.back[layer] {
+                self.parts[layer][1] = Parts::new(d, programs, back, side, Some(self.static_view(k)));
+            }
+        }
         self.caches = trial;
         self.policy.record(self.actions);
         self.near_draws = self.near_draws.saturating_add(u32::from(self.actions[0] != Action::Skip));
@@ -502,6 +547,30 @@ impl Distant {
             let label = if detail { "detail sun cascade" } else { "distant sun cascade" };
             let ts = || timer.map(|c| c.render(crate::timing::Timer::lighting_pair(if detail { DETAIL_PAIR } else { 2 + layer })));
             let has_dyn = self.has_dynamic[cascade];
+            // The kept depth where the live map differs from it, and what moves over that.
+            let compose = |e: &mut w::CommandEncoder, timestamp_writes| {
+                let known = self.tiles.back.get(layer).is_some_and(Option::is_some);
+                let parts = self.parts.get(layer).and_then(|p| p[1].as_ref());
+                if !known {
+                    self.copy_static_to_live(e, cascade, &self.image.texture, layer);
+                }
+                if !has_dyn && parts.is_none() {
+                    return;
+                }
+                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some(label),
+                    timestamp_writes,
+                    color_attachments: &[],
+                    depth_stencil_attachment: z_load(&self.layers[layer]),
+                    ..Default::default()
+                });
+                if let Some(parts) = parts {
+                    parts.restore(&mut pass, &p.sun_tiles);
+                }
+                if has_dyn {
+                    b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind[cascade]);
+                }
+            };
             match action {
                 Action::Skip => {}
                 Action::Full => {
@@ -527,31 +596,24 @@ impl Distant {
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
                         far(&mut pass, cascade);
                     }
-                    self.copy_static_to_live(e, cascade, &self.image.texture, layer);
-                    if has_dyn {
-                        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                            label: Some(label),
-                            timestamp_writes: None,
-                            color_attachments: &[],
-                            depth_stencil_attachment: z_load(&self.layers[layer]),
-                            ..Default::default()
-                        });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind[cascade]);
-                    }
+                    compose(e, None);
                 }
-                Action::ComposeOverStatic => {
-                    self.copy_static_to_live(e, cascade, &self.image.texture, layer);
-                    if has_dyn {
+                Action::PatchStaticAndCompose => {
+                    if let Some([Some(parts), _]) = self.parts.get(layer) {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some(label),
                             timestamp_writes: ts(),
                             color_attachments: &[],
-                            depth_stencil_attachment: z_load(&self.layers[layer]),
+                            depth_stencil_attachment: z_load(self.static_view(cascade)),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind[cascade]);
+                        parts.clear(&mut pass, &p.sun_tiles);
+                        b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
+                        far(&mut pass, cascade);
                     }
+                    compose(e, None);
                 }
+                Action::ComposeOverStatic => compose(e, ts()),
             }
         }
     }

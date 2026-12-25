@@ -1674,6 +1674,8 @@ struct Planner {
     sun_wind_hash: [u64; crate::cascades::CASCADES],
     sun_non_wind_dynamic_hash: [u64; crate::cascades::CASCADES],
     sun_actions: [crate::cascades::Action; crate::cascades::CASCADES],
+    /// What stands still in the wide sun maps, see sun_tiles.rs.
+    stills: [Vec<crate::sun_tiles::Still>; crate::cascades::DISTANT],
     sun_drawn_parts: [usize; crate::cascades::CASCADES],
     sun_drawn_draws: [usize; crate::cascades::CASCADES],
     sun_piece_masks: Vec<(u8, u8)>,
@@ -2010,6 +2012,7 @@ impl Planner {
             sun_wind_hash: [0; crate::cascades::CASCADES],
             sun_non_wind_dynamic_hash: [0; crate::cascades::CASCADES],
             sun_actions: [crate::cascades::Action::Skip; crate::cascades::CASCADES],
+            stills: Default::default(),
             sun_drawn_parts: [0; crate::cascades::CASCADES],
             sun_drawn_draws: [0; crate::cascades::CASCADES],
             sun_piece_masks: vec![],
@@ -2170,6 +2173,7 @@ impl Planner {
         self.sun_dynamic_count = [0; crate::cascades::CASCADES];
         self.sun_wind_hash = [0; crate::cascades::CASCADES];
         self.sun_non_wind_dynamic_hash = [0; crate::cascades::CASCADES];
+        self.stills.iter_mut().for_each(Vec::clear);
         self.sun_piece_masks.clear();
         self.sun_unique_drawn = 0;
         self.sun_committed_attr.clear();
@@ -3096,7 +3100,10 @@ impl Planner {
     }
     /// Compile only the per-cascade sun shadow batches that will actually draw
     /// this frame, leaving skipped or cached static batches out of `instances`.
-    fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) {
+    fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2], tiles: &crate::sun_tiles::Due) {
+        // Of a map that draws some tiles, only what reaches into them.
+        let frustums = self.sun_frustums.unwrap_or_default();
+        let due = |k: usize, center: Vec3, half: Vec3| k.checked_sub(2).and_then(|k| tiles.get(k)?.as_ref()).is_none_or(|t| t.touches(frustums[k].rect(center, half + 0.02)));
         // `lamps` are the faces that draw what holds still, and those that
         // draw what moves over it.
         let wanted = |reach: Vec4, half: Vec3| lamps[usize::from(reach.w.is_sign_negative())].iter().any(|l| l.volume.touches(reach.truncate(), half + 0.01));
@@ -3109,6 +3116,11 @@ impl Planner {
         let mut drawn_triangles = 0usize;
         for (k, action) in actions.into_iter().enumerate() {
             if action.draws_static() {
+                self.sun_static[k].pending.retain(|p| due(k, p.reach.truncate(), p.half));
+                self.sun_static_attr[k].retain(|a| {
+                    let [lo, hi] = [a.bounds.min, a.bounds.max].map(Vec3::from_array);
+                    due(k, (lo + hi) * 0.5, (hi - lo) * 0.5)
+                });
                 let n = self.sun_static[k].pending.len();
                 self.sun_static[k].compile(&self.objects, &mut self.instances, false);
                 self.sun_drawn_parts[k] += n;
@@ -3159,7 +3171,12 @@ impl Planner {
         self.cut_draws.iter_mut().flatten().for_each(Vec::clear);
         self.cut_casters.sort_by_key(|c| (c.master, c.masked));
         for c in &self.cut_casters {
-            let drawn = [c.masks[0] & static_drawn_mask, c.masks[1] & dynamic_drawn_mask];
+            let mut drawn = [c.masks[0] & static_drawn_mask, c.masks[1] & dynamic_drawn_mask];
+            for k in 2..2 + crate::cascades::DISTANT {
+                if drawn[0] >> k & 1 != 0 && !due(k, c.reach.truncate(), c.half) {
+                    drawn[0] &= !(1 << k);
+                }
+            }
             let near = c.lamps && wanted(c.reach, c.half);
             let due = near || drawn != [0; 2];
             self.casts.push(crate::refinement::Cast { job: c.job, drawn: due, matrix: c.matrix, wind: c.wind });
@@ -3978,8 +3995,8 @@ impl Visuals {
     /// Compile only active sun shadow batches and upload `instances` once.
     /// Returns true if the storage instance buffer was reallocated and steady
     /// bind groups must be refreshed.
-    pub fn commit_shadows(&mut self, q: &dyn crate::post::Mail, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) -> bool {
-        self.planner.commit_shadow_batches(actions, lamps);
+    pub fn commit_shadows(&mut self, q: &dyn crate::post::Mail, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2], tiles: &crate::sun_tiles::Due) -> bool {
+        self.planner.commit_shadow_batches(actions, lamps, tiles);
         if let Some(c) = &mut self.cuts {
             c.cast(&self.device, q, &self.planner.casts);
         }
@@ -4270,6 +4287,16 @@ impl Visuals {
             self.planner.sun_dynamic_hash,
             self.planner.sun_dynamic_count,
         )
+    }
+    /// What a wide sun map has to draw.
+    pub(crate) fn sun_casters(&self, layer: usize) -> crate::sun_tiles::Casters<'_> {
+        let p = &self.planner;
+        let k = 2 + layer;
+        let Some(frustums) = p.sun_frustums.filter(|f| f[k].active) else { return Default::default() };
+        // A little more than the caster itself, for what an edge rounds.
+        let at = |reach: Vec4, half: Vec3| frustums[k].rect(reach.truncate(), half + 0.1);
+        let cuts = p.cut_casters.iter().filter(|c| c.masks[1] >> k & 1 != 0).map(|c| at(c.reach, c.half));
+        crate::sun_tiles::Casters { stills: &p.stills[layer], movers: p.sun_dynamic[k].pending.iter().map(|m| at(m.reach, m.half)).chain(cuts).collect() }
     }
     pub fn sun_static_places(&self) -> [u64; crate::cascades::CASCADES] {
         self.planner.sun_static_places

@@ -84,6 +84,7 @@ pub struct Policy {
     capacity: usize,
     builds: u64,
     hits: u64,
+    patches: u64,
     bypasses: u64,
     evictions: u64,
     full: u64,
@@ -141,6 +142,7 @@ impl Policy {
             match action {
                 Action::BuildStaticAndCompose => self.builds += 1,
                 Action::ComposeOverStatic => self.hits += 1,
+                Action::PatchStaticAndCompose => self.patches += 1,
                 Action::Full => self.full += 1,
                 Action::Skip => {}
             }
@@ -161,7 +163,7 @@ impl Policy {
             "nonCacheBytes":b.base,
             "headroomBytes":b.target.saturating_sub(b.base),
             "budgetBytes":b.limit, "layerBytes":b.layer, "capacity":self.capacity,
-            "usedBytes":bytes, "layers":layers, "hits":self.hits, "builds":self.builds,
+            "usedBytes":bytes, "layers":layers, "hits":self.hits, "builds":self.builds, "patches":self.patches,
             "bypasses":self.bypasses, "fullDraws":self.full, "evictions":self.evictions,
         })
     }

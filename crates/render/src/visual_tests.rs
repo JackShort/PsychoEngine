@@ -1387,7 +1387,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
     assert_eq!((plan.sun_static_count[3], plan.sun_dynamic_count[3]), (5, 1));
     let h0_static = plan.sun_static_hash;
     let h0_dynamic = plan.sun_dynamic_hash;
-    plan.commit_shadow_batches([Action::Full; CASCADES], [&[]; 2]);
+    plan.commit_shadow_batches([Action::Full; CASCADES], [&[]; 2], &Default::default());
     assert_eq!(plan.sun_unique_drawn, 6);
 
     // Frame 1: actor animates (`seconds: 0.2`) while static scene & tree stay unchanged.
@@ -1410,7 +1410,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
         Action::ComposeOverStatic,
         Action::ComposeOverStatic,
         Action::Skip,
-    ], [&[]; 2]);
+    ], [&[]; 2], &Default::default());
     assert_eq!(plan.instances.len() - base_instances, 4, "only 4 dynamic actor instances should be committed");
     assert_eq!(plan.sun_unique_drawn, 1);
     assert_eq!(plan.sun_drawn_parts[DETAIL_CASCADE], 0);
@@ -1488,8 +1488,54 @@ fn between_two_turns_a_cascade_gathers_what_moves_and_what_rests_since() {
     }
     assert_eq!(frame(&mut plan, 40, 3., None), (2, 0));
     assert_eq!(frame(&mut plan, 41, 3., Some(40)), (0, 0));
-    plan.commit_shadow_batches([Action::Skip; CASCADES], [&[]; 2]);
+    plan.commit_shadow_batches([Action::Skip; CASCADES], [&[]; 2], &Default::default());
     assert_eq!(plan.sun_drawn_parts[3], 0);
+}
+
+#[test]
+fn a_wide_map_draws_the_still_casters_that_reach_into_its_tiles() {
+    use crate::cascades::{Action, CASCADES, Frustum, matrix, reach};
+    use crate::sun_tiles::Tiles;
+    let house = |id: &str, x: f32| json!({"id":id,"name":id,"components":{"Transform":{"translation":[x,0,0]},"Visual":{"kind":"model","asset":"box"}}});
+    let proj = project(json!([house("west", -300.), house("middle", 0.), house("east", 300.),
+        {"id":"ship","name":"Ship","components":{"Driver":{},"Transform":{},"Visual":{"kind":"model","asset":"box"}}}]));
+    let (mut m, mut g) = (Manifest::default(), Stream::default());
+    triangle(&mut m, &mut g, "box");
+    m.visuals.slots = vec![0; 4];
+    let mut plan = Planner::new(&proj, &m, &mut g).unwrap();
+    let mut frustum = Frustum::from_clip(matrix(Vec3::ZERO, vec3(0.3, 0.9, 0.2).normalize(), 1024., 2048, reach(1024.)));
+    frustum.calm = true;
+    let mut frustums = [Frustum::default(); CASCADES];
+    frustums[3] = frustum;
+    let frame = |plan: &mut Planner, picture: u32| {
+        plan.sun_frustums = Some(frustums);
+        plan.picture = picture;
+        plan.extract(&m.visuals, &camera(), picture as f32 / 60., picture == 1, false, 64, None, |id| {
+            (id == "ship").then(|| Presentation { translation: [100. + picture as f32, 0., 0.], opacity: 1., ..Default::default() })
+        });
+    };
+    frame(&mut plan, 1);
+    frame(&mut plan, 2);
+    assert_eq!((plan.stills[0].len(), plan.stills[1].len(), plan.sun_dynamic_count[3]), (0, 3, 1));
+    // Each is told apart, stands where it is drawn and stays the same.
+    let old = plan.stills[1].clone();
+    frame(&mut plan, 3);
+    assert_eq!(plan.stills[1], old);
+    assert!(old[0].place != old[1].place && old[1].place != old[2].place);
+    let middle = frustum.clip.transform_point3(Vec3::ZERO);
+    let inside: Vec<_> = old.iter().map(|s| s.rect[0] < middle.x && middle.x < s.rect[2] && s.rect[1] < middle.y && middle.y < s.rect[3]).collect();
+    assert_eq!(inside, [false, true, false]);
+    // One tile at the middle, and the ship as ever.
+    let mut actions = [Action::Skip; CASCADES];
+    actions[3] = Action::PatchStaticAndCompose;
+    let mut tiles = Tiles::default();
+    tiles.add([middle.x, middle.y, middle.x, middle.y]);
+    plan.commit_shadow_batches(actions, [&[]; 2], &[None, Some(tiles)]);
+    assert_eq!((plan.sun_static[3].draws.len(), plan.sun_dynamic[3].draws.len(), plan.sun_drawn_parts[3]), (1, 1, 2));
+    // Without tiles all of them.
+    frame(&mut plan, 4);
+    plan.commit_shadow_batches(actions, [&[]; 2], &Default::default());
+    assert_eq!(plan.sun_drawn_parts[3], 4);
 }
 
 #[test]
@@ -1769,7 +1815,7 @@ fn lamps_draw_every_caster_in_their_reach_however_far_from_the_camera() {
     for (faces, drawn) in [(vec![], 0), (vec![face(Vec3::Y)], 0), (vec![face(Vec3::Y), face(Vec3::NEG_Y)], 1)] {
         let mut rows = |lamps: [&[Draw]; 2]| {
             plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
-            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps);
+            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps, &Default::default());
             plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>()
         };
         assert_eq!([rows([&faces, &[]]), rows([&[], &faces])], [drawn, 0]);
@@ -1777,7 +1823,7 @@ fn lamps_draw_every_caster_in_their_reach_however_far_from_the_camera() {
         for (lamps, rows) in [([&faces[..], &[]], 0), ([&[], &faces[..]], drawn)] {
             plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
             plan.shadow.pending.iter_mut().for_each(|p| p.reach.w = -p.reach.w);
-            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps);
+            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps, &Default::default());
             assert_eq!(plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>(), rows);
         }
     }
@@ -1805,7 +1851,7 @@ fn clustered_casters_of_kept_shadow_maps_are_told_of_and_take_no_rows() {
     for (first, others, drawn) in [(Action::Full, Action::Full, 2), (Action::Full, Action::Skip, 1), (Action::Skip, Action::Skip, 0)] {
         plan.extract(&m.visuals, &camera(), 1.0, true, false, 16, None, |_| None);
         let rows = plan.instances.len();
-        plan.commit_shadow_batches(std::array::from_fn(|k| if k == 0 { first } else { others }), [&[]; 2]);
+        plan.commit_shadow_batches(std::array::from_fn(|k| if k == 0 { first } else { others }), [&[]; 2], &Default::default());
         assert_eq!((plan.casts.len(), plan.casts.iter().filter(|c| c.drawn).count()), (2, drawn));
         assert_eq!(plan.instances.len() - rows, drawn);
     }
